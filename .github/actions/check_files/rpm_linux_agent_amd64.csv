@@ -20,7 +20,7 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /var/ossec/lib/rt_file.bpf.o,root,wazuh,750,file,-rwxr-x---,1562584,0.1
 /var/ossec/lib/libstdc++.so.6,root,wazuh,750,file,-rwxr-x---,2530376,0.1
 /var/ossec/lib/libsyscollector.so,root,wazuh,750,file,-rwxr-x---,1213288,0.1
-/var/ossec/lib/libcontainer_images.so,root,wazuh,750,file,-rwxr-x---,800000,0.5
+/var/ossec/lib/libcontainer_images.so,root,wazuh,750,file,-rwxr-x---,163000,0.5
 /var/ossec/lib/libsca.so,root,wazuh,750,file,-rwxr-x---,972792,0.1
 /var/ossec/lib/libagent_info.so,root,wazuh,750,file,-rwxr-x---,415824,0.1
 /var/ossec/lib/libagent_metadata.so,root,wazuh,750,file,-rwxr-x---,14224,0.1
