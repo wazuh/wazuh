@@ -168,7 +168,7 @@ elseif(NOT UNIT_TEST)
   set_target_properties(
     wazuh-syscheckd PROPERTIES LINKER_LANGUAGE CXX RUNTIME_OUTPUT_DIRECTORY
                                                    ${SRC_FOLDER}/build/bin)
-  target_link_libraries(wazuh-syscheckd PRIVATE syscheckd_lib)
+  target_link_libraries(wazuh-syscheckd PRIVATE syscheckd_lib fimebpf)
   # config drags in the agent module libraries; keep only the ones FIM uses
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(wazuh-syscheckd PRIVATE "LINKER:--as-needed")
