@@ -655,7 +655,7 @@ TEST_F(SyscollectorBaselineTest, TaskWithAFailedRowWriteLeavesItsTableWithoutBas
     ON_CALL(*spInfo, services()).WillByDefault([]()
     {
         // What DBSync's pipeline reports for a row whose write threw.
-        Syscollector::instance().notifyChange(DB_ERROR, nlohmann::json {{"exception", "disk I/O error"}}, SERVICES_TABLE);
+        Syscollector::instance().notifyChange(DB_ERROR, nlohmann::json {{"exception", "disk I/O error"}}, SERVICES_TABLE, true);
         return servicesData();
     });
 
@@ -681,7 +681,7 @@ TEST_F(SyscollectorBaselineTest, RearmHeldByAnIncompleteScanIsWarned)
     const auto spInfo {std::make_shared<NiceMock<MockSysInfo>>()};
     ON_CALL(*spInfo, packages(_)).WillByDefault([](const std::function<void(nlohmann::json&)>&)
     {
-        Syscollector::instance().notifyChange(DB_ERROR, nlohmann::json {{"exception", "disk I/O error"}}, PACKAGES_TABLE);
+        Syscollector::instance().notifyChange(DB_ERROR, nlohmann::json {{"exception", "disk I/O error"}}, PACKAGES_TABLE, true);
     });
     initModule(collectors, spInfo);
     Syscollector::instance().m_vdSyncEnabled = true;
