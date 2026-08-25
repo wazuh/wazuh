@@ -19,7 +19,7 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /var/ossec/lib/libstdc++.so.6,root,wazuh,750,file,-rwxr-x---,2599704,0.5
 /var/ossec/lib/libsyscollector.so,root,wazuh,750,file,-rwxr-x---,793656,0.5
 /var/ossec/lib/libsca.so,root,wazuh,750,file,-rwxr-x---,800872,0.5
-/var/ossec/lib/libcontainer_images.so,root,wazuh,750,file,-rwxr-x---,163000,0.5
+/var/ossec/lib/libcontainer_images.so,root,wazuh,750,file,-rwxr-x---,275000,0.5
 /var/ossec/lib/libagent_info.so,root,wazuh,750,file,-rwxr-x---,345184,0.5
 /var/ossec/lib/libagent_metadata.so,root,wazuh,750,file,-rwxr-x---,9744,0.5
 /var/ossec/lib/libcontainer_instances.so,root,wazuh,750,file,-rwxr-x---,835616,0.1
