@@ -1,6 +1,6 @@
 full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_error
 /var/ossec/var/selinux/wazuh.pp,root,wazuh,640,file,-rw-r-----,3515,0.1
-/var/ossec/bin/wazuh-syscheckd,root,root,750,file,-rwxr-x---,809272,0.1
+/var/ossec/bin/wazuh-syscheckd,root,root,750,file,-rwxr-x---,628328,0.1
 /var/ossec/bin/wazuh-execd,root,root,750,file,-rwxr-x---,612624,0.1
 /var/ossec/bin/wazuh-logcollector,root,root,750,file,-rwxr-x---,686520,0.1
 /var/ossec/bin/wazuh-control,root,root,750,file,-rwxr-x---,31609,0.1
@@ -14,12 +14,12 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /var/ossec/lib/libhttps_client.so,root,wazuh,750,file,-rwxr-x---,1337464,0.1
 /var/ossec/lib/libschema_validator.so,root,wazuh,750,file,-rwxr-x---,375816,0.1
 /var/ossec/lib/libsysinfo.so,root,wazuh,750,file,-rwxr-x---,3075736,0.1
-/var/ossec/lib/libfimdb.so,root,wazuh,750,file,-rwxr-x---,260080,0.1
+/var/ossec/lib/libfimdb.so,root,wazuh,750,file,-rwxr-x---,343848,0.1
 /var/ossec/lib/libbpf.so,root,wazuh,750,file,-rwxr-x---,444128,0.1
-/var/ossec/lib/libfimebpf.so,root,wazuh,750,file,-rwxr-x---,75744,0.1
+/var/ossec/lib/libfimebpf.so,root,wazuh,750,file,-rwxr-x---,497816,0.1
 /var/ossec/lib/modern.bpf.o,root,wazuh,750,file,-rwxr-x---,1299800,0.1
 /var/ossec/lib/libstdc++.so.6,root,wazuh,750,file,-rwxr-x---,2530376,0.1
-/var/ossec/lib/libsyscollector.so,root,wazuh,750,file,-rwxr-x---,912384,0.1
+/var/ossec/lib/libsyscollector.so,root,wazuh,750,file,-rwxr-x---,917224,0.1
 /var/ossec/lib/libsca.so,root,wazuh,750,file,-rwxr-x---,972792,0.1
 /var/ossec/lib/libagent_info.so,root,wazuh,750,file,-rwxr-x---,415824,0.1
 /var/ossec/lib/libagent_metadata.so,root,wazuh,750,file,-rwxr-x---,14224,0.1
