@@ -136,7 +136,9 @@ static fim_recovery_resync_outcome_t fim_recovery_resync_table(char* table_name,
         merror("Failed to increase version for each entry in %s; %s", table_name, retry_note);
         return FIM_RECOVERY_RESYNC_FAILED;
     }
-    // Get all synced items from the table
+    // sync=1 is the authoritative set of documents currently reported to the manager.
+    // Container FIM writes this flag after a successful report, so recovery restores
+    // admitted container rows while leaving rows withheld by the reporting limit out.
     cJSON* items = fim_db_get_every_element(table_name, "WHERE sync=1");
     if (!items) {
         merror("Failed to retrieve elements from table: %s; %s", table_name, retry_note);
