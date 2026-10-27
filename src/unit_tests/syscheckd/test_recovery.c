@@ -342,7 +342,7 @@ static void test_fim_recovery_resync_routes_container_rows_to_handler(void **sta
     expect_string(mock_container_row_handler, container_id, "abc123");
     expect_string(mock_container_row_handler, path, path);
 
-    assert_true(fim_recovery_persist_table_and_resync(FIMDB_FILE_TABLE_NAME, handle, &mock_directories));
+    assert_true(fim_recovery_persist_table_and_resync(FIMDB_FILE_TABLE_NAME, handle, &mock_directories, "retry note"));
     fim_recovery_set_container_row_handler(NULL);
 }
 
@@ -360,7 +360,7 @@ static void test_fim_recovery_resync_skips_container_rows_without_handler(void *
     fim_recovery_set_container_row_handler(NULL);
     expect_recovery_start(handle, test_items);
 
-    assert_true(fim_recovery_persist_table_and_resync(FIMDB_FILE_TABLE_NAME, handle, &mock_directories));
+    assert_true(fim_recovery_persist_table_and_resync(FIMDB_FILE_TABLE_NAME, handle, &mock_directories, "retry note"));
 }
 
 static void test_fim_recovery_resync_reports_container_row_failure(void **state) {
@@ -378,7 +378,7 @@ static void test_fim_recovery_resync_reports_container_row_failure(void **state)
     expect_string(mock_container_row_handler, path, "/tmp/c.txt");
     expect_string(__wrap__merror, formatted_msg, "Failed to recover container file abc123:/tmp/c.txt");
 
-    assert_true(fim_recovery_persist_table_and_resync(FIMDB_FILE_TABLE_NAME, handle, &mock_directories));
+    assert_true(fim_recovery_persist_table_and_resync(FIMDB_FILE_TABLE_NAME, handle, &mock_directories, "retry note"));
     fim_recovery_set_container_row_handler(NULL);
     mock_container_row_result = 1;
 }
