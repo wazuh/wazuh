@@ -33,6 +33,7 @@ typedef struct test_struct {
 } test_struct_t;
 
 extern analysisd_state_t analysisd_state;
+extern eps_history_t eps_history;
 extern queue_status_t queue_status;
 extern OSHash *analysisd_agents_state;
 
@@ -357,6 +358,29 @@ void test_asys_create_state_json(void ** state) {
 
     assert_non_null(cJSON_GetObjectItem(eps, "seconds_over_limit"));
     assert_int_equal(cJSON_GetObjectItem(eps, "seconds_over_limit")->valueint, 1254);
+
+    assert_int_equal(cJSON_GetObjectItem(eps, "maximum")->valueint, 100);
+    assert_int_equal(cJSON_GetObjectItem(eps, "timeframe")->valueint, 30);
+    assert_int_equal(cJSON_GetObjectItem(eps, "seconds_with_drops")->valueint, 0);
+    assert_true(cJSON_IsArray(cJSON_GetObjectItem(eps, "episodes")));
+    assert_int_equal(cJSON_GetArraySize(cJSON_GetObjectItem(eps, "episodes")), 0);
+    assert_null(cJSON_GetObjectItem(eps, "current_episode"));
+    assert_int_equal(cJSON_GetObjectItem(eps, "episodes_total")->valueint, 0);
+
+    const char* windows[] = { "1m", "5m", "1h" };
+    const char* counters[] = { "admitted", "dropped", "received" };
+
+    for (int w = 0; w < 3; w++) {
+        for (int c = 0; c < 3; c++) {
+            cJSON* peak = cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "peaks"), windows[w]), counters[c]);
+
+            assert_true(cJSON_IsNumber(cJSON_GetObjectItem(peak, "value")));
+            assert_true(cJSON_IsNumber(cJSON_GetObjectItem(peak, "timestamp")));
+        }
+    }
+    assert_true(cJSON_IsArray(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "per_second"), "received")));
+    assert_true(cJSON_IsArray(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "per_second"), "dropped")));
+    assert_true(cJSON_IsNumber(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "per_second"), "start")));
 
     assert_non_null(cJSON_GetObjectItem(metrics, "events"));
     cJSON* events = cJSON_GetObjectItem(metrics, "events");
@@ -864,10 +888,584 @@ void test_cmp_agent_id(void ** state) {
     assert_int_equal(cmp_agent_id(&a, &c), 0);
 }
 
+static void reset_eps_history() {
+    memset(&eps_history, 0, sizeof(eps_history));
+    analysisd_state.events_received = 0;
+    analysisd_state.eps_state_breakdown.events_dropped = 0;
+    analysisd_state.eps_state_breakdown.events_dropped_not_eps = 0;
+    analysisd_state.eps_state_breakdown.seconds_with_drops = 0;
+}
+
+static void eps_second(time_t now, unsigned int received, unsigned int dropped, unsigned int admitted) {
+    analysisd_state.events_received += received;
+    analysisd_state.eps_state_breakdown.events_dropped += dropped;
+    w_eps_sample_second(now, admitted);
+}
+
+static cJSON* get_eps_json(cJSON* state_json) {
+    return cJSON_GetObjectItem(cJSON_GetObjectItem(state_json, "metrics"), "eps");
+}
+
+static void assert_peak(cJSON* eps, const char* window, const char* counter, int value, int timestamp) {
+    cJSON* peak = cJSON_GetObjectItem(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "peaks"), window), counter);
+
+    assert_non_null(peak);
+    assert_int_equal(cJSON_GetObjectItem(peak, "value")->valueint, value);
+    assert_int_equal(cJSON_GetObjectItem(peak, "timestamp")->valueint, timestamp);
+}
+
+void test_w_eps_sample_second_peaks_by_window(void ** state) {
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    eps_second(1000, 3000, 0, 100);
+    eps_second(1200, 500, 0, 100);
+    eps_second(1390, 200, 50, 100);
+
+    will_return(__wrap_time, 1400);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    assert_peak(eps, "1m", "received", 200, 1390);
+    assert_peak(eps, "1m", "dropped", 50, 1390);
+    assert_peak(eps, "1m", "admitted", 100, 1390);
+    assert_peak(eps, "5m", "received", 500, 1200);
+    assert_peak(eps, "5m", "admitted", 100, 1200);
+    assert_peak(eps, "1h", "received", 3000, 1000);
+    assert_peak(eps, "1h", "dropped", 50, 1390);
+    assert_peak(eps, "1h", "admitted", 100, 1000);
+    assert_int_equal(cJSON_GetObjectItem(eps, "seconds_with_drops")->valueint, 1);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_empty_window(void ** state) {
+    reset_eps_history();
+
+    eps_second(1000, 3000, 0, 100);
+
+    will_return(__wrap_time, 5000);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    assert_peak(eps, "1h", "received", 0, 0);
+    assert_peak(eps, "1m", "dropped", 0, 0);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_history_wraps(void ** state) {
+    reset_eps_history();
+
+    // Stamped at the request time, so only its position in the ring can take it out
+    eps_second(20000, 9999, 0, 0);
+
+    for (int i = 0; i < EPS_HISTORY_SECONDS; i++) {
+        eps_second(10000 + i, 1, 0, 0);
+    }
+
+    assert_int_equal(eps_history.count, EPS_HISTORY_SECONDS);
+
+    will_return(__wrap_time, 20000);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+
+    // The oldest sample was overwritten and the rest are older than one hour
+    assert_peak(get_eps_json(state_json), "1h", "received", 0, 0);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_episode(void ** state) {
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    eps_second(1990, 4000, 0, 100);
+    eps_second(2000, 500, 10, 100);
+    eps_second(2001, 800, 20, 100);
+    eps_second(2002, 100, 0, 100);
+    eps_second(2003, 100, 0, 100);
+    eps_second(2004, 100, 0, 100);
+    eps_second(2005, 100, 0, 100);
+
+    assert_true(eps_history.episode_open);
+    assert_int_equal(eps_history.episodes_count, 0);
+
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 30 events dropped from 1970-01-01T00:33:20Z to "
+                  "1970-01-01T00:33:21Z (2 s), peak 800 EPS received, maximum 100 EPS (timeframe 1 s).");
+
+    eps_second(2006, 100, 0, 100);
+
+    assert_false(eps_history.episode_open);
+    assert_int_equal(analysisd_state.eps_state_breakdown.seconds_with_drops, 2);
+
+    will_return(__wrap_time, 2010);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* episodes = cJSON_GetObjectItem(get_eps_json(state_json), "episodes");
+
+    assert_int_equal(cJSON_GetArraySize(episodes), 1);
+    cJSON* episode = cJSON_GetArrayItem(episodes, 0);
+    assert_int_equal(cJSON_GetObjectItem(episode, "start")->valueint, 2000);
+    assert_int_equal(cJSON_GetObjectItem(episode, "end")->valueint, 2001);
+    assert_int_equal(cJSON_GetObjectItem(episode, "seconds")->valueint, 2);
+    assert_int_equal(cJSON_GetObjectItem(episode, "dropped")->valueint, 30);
+    assert_int_equal(cJSON_GetObjectItem(episode, "peak_received")->valueint, 800);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_episodes_wrap(void ** state) {
+    reset_eps_history();
+
+    for (int e = 0; e < EPS_EPISODES_MAX + 1; e++) {
+        time_t start = 1000 + e * 100;
+
+        eps_second(start, 200, e + 1, 100);
+
+        // All the episodes close within one warning interval: only the first one is a warning
+        if (e == 0) {
+            expect_any(__wrap__mwarn, formatted_msg);
+        } else {
+            expect_any(__wrap__mdebug2, formatted_msg);
+        }
+
+        for (int i = 1; i <= EPS_EPISODE_CLOSE_SECONDS; i++) {
+            eps_second(start + i, 50, 0, 50);
+        }
+    }
+
+    will_return(__wrap_time, 3000);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* episodes = cJSON_GetObjectItem(get_eps_json(state_json), "episodes");
+
+    assert_int_equal(cJSON_GetArraySize(episodes), EPS_EPISODES_MAX);
+    // The total shows that one episode is no longer in the list
+    assert_int_equal(cJSON_GetObjectItem(get_eps_json(state_json), "episodes_total")->valueint, EPS_EPISODES_MAX + 1);
+    assert_int_equal(cJSON_GetObjectItem(cJSON_GetArrayItem(episodes, 0), "dropped")->valueint, 2);
+    assert_int_equal(cJSON_GetObjectItem(cJSON_GetArrayItem(episodes, EPS_EPISODES_MAX - 1), "dropped")->valueint, EPS_EPISODES_MAX + 1);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_window_boundary(void ** state) {
+    reset_eps_history();
+
+    eps_second(1000, 300, 0, 100);
+    eps_second(1001, 200, 0, 100);
+
+    will_return(__wrap_time, 1060);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    // A sample exactly one window old is out of that window
+    assert_peak(eps, "1m", "received", 200, 1001);
+    assert_peak(eps, "5m", "received", 300, 1000);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_dropped_not_eps(void ** state) {
+    reset_eps_history();
+
+    analysisd_state.eps_state_breakdown.events_dropped_not_eps += 7;
+    eps_second(1000, 100, 3, 100);
+
+    will_return(__wrap_time, 1010);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    assert_peak(eps, "1m", "dropped", 10, 1000);
+    assert_int_equal(cJSON_GetObjectItem(eps, "seconds_with_drops")->valueint, 1);
+    assert_true(eps_history.episode_open);
+    assert_int_equal(eps_history.current.dropped, 10);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_episode_intermittent_drops(void ** state) {
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    eps_second(2000, 500, 10, 100);
+
+    for (int i = 1; i < EPS_EPISODE_CLOSE_SECONDS; i++) {
+        eps_second(2000 + i, 100, 0, 100);
+    }
+
+    // Drops again before the episode closes: the same episode goes on
+    eps_second(2005, 400, 5, 100);
+
+    for (int i = 1; i < EPS_EPISODE_CLOSE_SECONDS; i++) {
+        eps_second(2005 + i, 100, 0, 100);
+    }
+
+    assert_true(eps_history.episode_open);
+    assert_int_equal(eps_history.episodes_count, 0);
+
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 15 events dropped from 1970-01-01T00:33:20Z to "
+                  "1970-01-01T00:33:25Z (6 s), peak 500 EPS received, maximum 100 EPS (timeframe 1 s).");
+
+    eps_second(2010, 100, 0, 100);
+
+    assert_false(eps_history.episode_open);
+    assert_int_equal(eps_history.episodes_count, 1);
+    assert_int_equal(analysisd_state.eps_state_breakdown.seconds_with_drops, 2);
+}
+
+static void eps_episode(time_t start, unsigned int dropped) {
+    eps_second(start, 200, dropped, 100);
+
+    for (int i = 1; i <= EPS_EPISODE_CLOSE_SECONDS; i++) {
+        eps_second(start + i, 50, 0, 50);
+    }
+}
+
+static void eps_quiet_seconds(time_t start, int seconds) {
+    for (int i = 0; i < seconds; i++) {
+        eps_second(start + i, 50, 0, 50);
+    }
+}
+
+void test_w_eps_sample_second_episode_warning_interval(void ** state) {
+    // An episode takes 1 + EPS_EPISODE_CLOSE_SECONDS samples and closes on the last one
+    const int episode_samples = 1 + EPS_EPISODE_CLOSE_SECONDS;
+
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    // First closed episode: warning
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 1 events dropped from 1970-01-01T00:33:20Z to "
+                  "1970-01-01T00:33:20Z (1 s), peak 200 EPS received, maximum 100 EPS (timeframe 1 s).");
+    eps_episode(2000, 1);
+
+    // Closes one sample before the interval ends: same message at debug level
+    eps_quiet_seconds(3000, EPS_EPISODE_WARNING_INTERVAL - 1 - episode_samples);
+    expect_string(__wrap__mdebug2, formatted_msg, "EPS drop episode: 2 events dropped from 1970-01-01T02:46:40Z to "
+                  "1970-01-01T02:46:40Z (1 s), peak 200 EPS received, maximum 100 EPS (timeframe 1 s).");
+    eps_episode(10000, 2);
+
+    // The episodes are kept whatever the log level
+    assert_int_equal(eps_history.episodes_count, 2);
+
+    reset_eps_history();
+
+    expect_any(__wrap__mwarn, formatted_msg);
+    eps_episode(2000, 1);
+
+    // Closes exactly when the interval ends: warning again
+    eps_quiet_seconds(3000, EPS_EPISODE_WARNING_INTERVAL - episode_samples);
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 3 events dropped from 1970-01-01T02:46:40Z to "
+                  "1970-01-01T02:46:40Z (1 s), peak 200 EPS received, maximum 100 EPS (timeframe 1 s).");
+    eps_episode(10000, 3);
+}
+
+void test_w_eps_sample_second_episode_warning_interval_clock_steps(void ** state) {
+    reset_eps_history();
+
+    expect_any(__wrap__mwarn, formatted_msg);
+    eps_episode(2000, 1);
+
+    // The interval is counted in samples: a clock one day ahead or behind does not bring a new warning
+    expect_any(__wrap__mdebug2, formatted_msg);
+    eps_episode(2000 + 86400, 2);
+
+    expect_any(__wrap__mdebug2, formatted_msg);
+    eps_episode(1000, 3);
+}
+
+void test_w_eps_sample_second_episode_peak_ignores_seconds_without_drops(void ** state) {
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    eps_second(1999, 7000, 0, 100);
+    eps_second(2000, 500, 10, 100);
+    // The highest value arrives after the last second with drops, while the episode is still open
+    eps_second(2001, 9000, 0, 100);
+
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 10 events dropped from 1970-01-01T00:33:20Z to "
+                  "1970-01-01T00:33:20Z (1 s), peak 500 EPS received, maximum 100 EPS (timeframe 1 s).");
+    eps_quiet_seconds(2002, EPS_EPISODE_CLOSE_SECONDS - 1);
+
+    assert_int_equal(eps_history.episodes[0].peak_received, 500);
+}
+
+void test_w_eps_sample_second_same_second(void ** state) {
+    reset_eps_history();
+
+    // Two iterations of the loop in the same second are one sample
+    eps_second(1000, 100, 1, 60);
+    eps_second(1000, 200, 2, 40);
+    eps_second(1001, 50, 0, 50);
+
+    assert_int_equal(eps_history.count, 2);
+    assert_int_equal(analysisd_state.eps_state_breakdown.seconds_with_drops, 1);
+    assert_int_equal(eps_history.current.seconds, 1);
+    assert_int_equal(eps_history.current.peak_received, 300);
+    // The second call is not another second without drops
+    eps_second(1001, 50, 0, 50);
+    assert_int_equal(eps_history.seconds_without_drops, 1);
+
+    will_return(__wrap_time, 1001);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    // Peaks and series give the same value for the second
+    assert_peak(eps, "1m", "received", 300, 1000);
+    assert_peak(eps, "1m", "dropped", 3, 1000);
+    assert_peak(eps, "1m", "admitted", 100, 1000);
+    assert_int_equal(cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "per_second"), "received"), 0)->valueint, 300);
+    assert_int_equal(cJSON_GetArrayItem(cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "per_second"), "received"), 1)->valueint, 100);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_episode_in_progress(void ** state) {
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    for (int i = 0; i < EPS_EPISODE_WARNING_INTERVAL - 1; i++) {
+        eps_second(10000 + i, 200, 1, 100);
+    }
+
+    // Drops that do not stop: the episode is reported while it is open, once per interval
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode in progress: 3600 events dropped from 1970-01-01T02:46:40Z to "
+                  "1970-01-01T03:46:39Z (3600 s), peak 200 EPS received, maximum 100 EPS (timeframe 1 s).");
+    eps_second(10000 + EPS_EPISODE_WARNING_INTERVAL - 1, 200, 1, 100);
+
+    eps_second(10000 + EPS_EPISODE_WARNING_INTERVAL, 300, 2, 100);
+
+    will_return(__wrap_time, 10000 + EPS_EPISODE_WARNING_INTERVAL);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+    cJSON* current = cJSON_GetObjectItem(eps, "current_episode");
+
+    assert_int_equal(cJSON_GetArraySize(cJSON_GetObjectItem(eps, "episodes")), 0);
+    assert_int_equal(cJSON_GetObjectItem(eps, "episodes_total")->valueint, 0);
+    assert_non_null(current);
+    assert_int_equal(cJSON_GetObjectItem(current, "start")->valueint, 10000);
+    assert_int_equal(cJSON_GetObjectItem(current, "end")->valueint, 10000 + EPS_EPISODE_WARNING_INTERVAL);
+    assert_int_equal(cJSON_GetObjectItem(current, "seconds")->valueint, EPS_EPISODE_WARNING_INTERVAL + 1);
+    assert_int_equal(cJSON_GetObjectItem(current, "dropped")->valueint, EPS_EPISODE_WARNING_INTERVAL + 2);
+    assert_int_equal(cJSON_GetObjectItem(current, "peak_received")->valueint, 300);
+
+    cJSON_Delete(state_json);
+
+    // The closing line follows the usual policy: first closed episode, warning
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 3602 events dropped from 1970-01-01T02:46:40Z to "
+                  "1970-01-01T03:46:40Z (3601 s), peak 300 EPS received, maximum 100 EPS (timeframe 1 s).");
+    eps_quiet_seconds(10000 + EPS_EPISODE_WARNING_INTERVAL + 1, EPS_EPISODE_CLOSE_SECONDS);
+
+    will_return(__wrap_time, 10000 + EPS_EPISODE_WARNING_INTERVAL + EPS_EPISODE_CLOSE_SECONDS);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    state_json = asys_create_state_json();
+    eps = get_eps_json(state_json);
+
+    assert_null(cJSON_GetObjectItem(eps, "current_episode"));
+    assert_int_equal(cJSON_GetArraySize(cJSON_GetObjectItem(eps, "episodes")), 1);
+    assert_int_equal(cJSON_GetObjectItem(eps, "episodes_total")->valueint, 1);
+
+    cJSON_Delete(state_json);
+}
+
+static cJSON* get_per_second(cJSON* eps, const char* field) {
+    return cJSON_GetObjectItem(cJSON_GetObjectItem(eps, "per_second"), field);
+}
+
+static int per_second_at(cJSON* eps, const char* counter, int offset) {
+    return cJSON_GetArrayItem(get_per_second(eps, counter), offset)->valueint;
+}
+
+static int per_second_sum(cJSON* eps, const char* counter) {
+    int total = 0;
+
+    for (int i = 0; i < cJSON_GetArraySize(get_per_second(eps, counter)); i++) {
+        total += per_second_at(eps, counter, i);
+    }
+
+    return total;
+}
+
+void test_w_eps_per_second_series(void ** state) {
+    reset_eps_history();
+
+    eps_second(1000, 300, 0, 100);
+    eps_second(1001, 500, 20, 100);
+    // 1002 has no sample
+    eps_second(1003, 100, 0, 100);
+
+    will_return(__wrap_time, 1010);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    // The series starts at the first sample and ends at the newest one, not at the request time
+    assert_int_equal(get_per_second(eps, "start")->valueint, 1000);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "received")), 4);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "dropped")), 4);
+    assert_int_equal(per_second_at(eps, "received", 0), 300);
+    assert_int_equal(per_second_at(eps, "received", 1), 500);
+    assert_int_equal(per_second_at(eps, "dropped", 1), 20);
+    assert_int_equal(per_second_at(eps, "received", 2), 0);
+    assert_int_equal(per_second_at(eps, "received", 3), 100);
+    assert_int_equal(per_second_sum(eps, "dropped"), 20);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_per_second_full(void ** state) {
+    reset_eps_history();
+
+    for (int i = 0; i < EPS_PER_SECOND_SECONDS + 10; i++) {
+        eps_second(1000 + i, i, 0, 100);
+    }
+
+    will_return(__wrap_time, 2000);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    // Only the last seconds are returned
+    assert_int_equal(get_per_second(eps, "start")->valueint, 1010);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "received")), EPS_PER_SECOND_SECONDS);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "dropped")), EPS_PER_SECOND_SECONDS);
+    assert_int_equal(per_second_at(eps, "received", 0), 10);
+    assert_int_equal(per_second_at(eps, "received", EPS_PER_SECOND_SECONDS - 1), EPS_PER_SECOND_SECONDS + 9);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_per_second_out_of_range(void ** state) {
+    reset_eps_history();
+
+    eps_second(800, 9000, 90, 100);
+    eps_second(1000, 300, 3, 100);
+    eps_second(1130, 5000, 40, 100);
+    // Clock stepped back: the newest sample is older than the previous one
+    eps_second(1050, 70, 0, 100);
+
+    will_return(__wrap_time, 1050);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    assert_int_equal(get_per_second(eps, "start")->valueint, 1000);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "received")), 51);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "dropped")), 51);
+    assert_int_equal(per_second_at(eps, "received", 0), 300);
+    assert_int_equal(per_second_at(eps, "dropped", 0), 3);
+    assert_int_equal(per_second_at(eps, "received", 50), 70);
+    // 800 is before the series and 1130 after its end
+    assert_int_equal(per_second_sum(eps, "received"), 370);
+    assert_int_equal(per_second_sum(eps, "dropped"), 3);
+    // Peaks skip the sample stamped after the request time
+    assert_peak(eps, "1m", "received", 300, 1000);
+    assert_peak(eps, "1m", "dropped", 3, 1000);
+    assert_peak(eps, "1h", "received", 9000, 800);
+
+    cJSON_Delete(state_json);
+}
+
+void test_w_eps_sample_second_episode_clock_back(void ** state) {
+    reset_eps_history();
+    Config.eps.timeframe = 1;
+
+    eps_second(2000, 500, 10, 100);
+    // Clock stepped back while the episode is open: it never ends before it starts
+    eps_second(1990, 300, 5, 100);
+
+    for (int i = 1; i < EPS_EPISODE_CLOSE_SECONDS; i++) {
+        eps_second(1990 + i, 100, 0, 100);
+    }
+
+    expect_string(__wrap__mwarn, formatted_msg, "EPS drop episode: 15 events dropped from 1970-01-01T00:33:10Z to "
+                  "1970-01-01T00:33:10Z (2 s), peak 500 EPS received, maximum 100 EPS (timeframe 1 s).");
+
+    eps_second(1990 + EPS_EPISODE_CLOSE_SECONDS, 100, 0, 100);
+
+    assert_false(eps_history.episode_open);
+    assert_int_equal(eps_history.episodes[0].start, 1990);
+    assert_int_equal(eps_history.episodes[0].end, 1990);
+    // The duration is counted in samples, whatever the clock did
+    assert_int_equal(eps_history.episodes[0].seconds, 2);
+}
+
+void test_w_eps_per_second_no_samples(void ** state) {
+    reset_eps_history();
+
+    will_return(__wrap_time, 1000);
+    will_return(__wrap_limit_reached, 0);
+    will_return(__wrap_limit_reached, true);
+
+    cJSON* state_json = asys_create_state_json();
+    cJSON* eps = get_eps_json(state_json);
+
+    // Nothing was observed: no values, instead of zeros
+    assert_int_equal(get_per_second(eps, "start")->valueint, 1000);
+    assert_true(cJSON_IsArray(get_per_second(eps, "received")));
+    assert_true(cJSON_IsArray(get_per_second(eps, "dropped")));
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "received")), 0);
+    assert_int_equal(cJSON_GetArraySize(get_per_second(eps, "dropped")), 0);
+
+    cJSON_Delete(state_json);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         // Test asys_create_state_json
         cmocka_unit_test_setup_teardown(test_asys_create_state_json, test_setup, test_teardown),
+        // Test w_eps_sample_second
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_peaks_by_window, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_empty_window, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_history_wraps, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episodes_wrap, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_window_boundary, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_dropped_not_eps, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode_intermittent_drops, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode_clock_back, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode_warning_interval, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode_warning_interval_clock_steps, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode_peak_ignores_seconds_without_drops, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_same_second, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_sample_second_episode_in_progress, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_per_second_series, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_per_second_full, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_per_second_out_of_range, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_w_eps_per_second_no_samples, test_setup, test_teardown),
         // Test asys_create_agents_state_json
         cmocka_unit_test_setup_teardown(test_asys_create_agents_state_json, test_setup_agent, test_teardown_agent),
         // Test get_node

@@ -61,9 +61,13 @@ void load_limits(unsigned int eps, unsigned int timeframe, bool maximum_found) {
     }
 }
 
-void update_limits(void) {
+unsigned int update_limits(void) {
+    unsigned int consumed = 0;
+
     if (limits.enabled) {
         w_mutex_lock(&limit_eps_mutex);
+
+        consumed = limits.circ_buf[limits.current_cell];
 
         if (limits.current_cell < limits.timeframe - 1) {
             limits.current_cell++;
@@ -77,6 +81,8 @@ void update_limits(void) {
 
         w_mutex_unlock(&limit_eps_mutex);
     }
+
+    return consumed;
 }
 
 void get_eps_credit(void) {
