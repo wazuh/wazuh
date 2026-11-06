@@ -100,7 +100,6 @@
 #define FIM_WARN_REG_WILDCARD_LIST              "(6963): Could not list every key matching the registry wildcard '%s'. Its monitored keys are kept until they are removed."
 #define FIM_WARN_REG_WILDCARD_ROOT              "(6964): Registry wildcard '%s' does not start with a supported root key. It is not monitored."
 #define FIM_WARN_WHODATA_PROVIDER_UNSUPPORTED   "(6967): The whodata 'provider' option is only available on Linux. Ignoring it."
-#define FIM_WARN_EBPF_DIRS_MAP_FULL             "(6984): eBPF monitored directories map is full. Some whodata events will be lost."
 #define FIM_WARN_DIFF_PENDING_FULL              "(6985): Too many report_changes scratch folders could not be removed. '%s' will be removed at the next restart."
 #define FIM_WARN_AUDIT_PLUGIN_OPEN              "(6990): Could not open the Audit plugin configuration file '%s' to check its permissions: %s (%d). Who-data is not affected."
 #define FIM_WARN_AUDIT_PLUGIN_STAT              "(6991): Could not check the permissions of the Audit plugin configuration file '%s': %s (%d). Who-data is not affected."

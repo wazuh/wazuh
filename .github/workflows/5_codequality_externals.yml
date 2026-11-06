@@ -23,7 +23,6 @@ on:
       - "src/deps.lock.mk"
       - "src/external/CMakeLists.txt"
       - "src/cmake/WazuhExternalFlags.cmake"
-      - "src/syscheckd/src/ebpf/src/modern.bpf.c"
       # packages/externals/** holds the inputs of the notices check: generate.py, components.json and
       # texts/*.txt (license texts copied into THIRD-PARTY-NOTICES). The root README.md table is read
       # too (test_deps.py test_third_party_readme_matches_inventory) but is not listed:

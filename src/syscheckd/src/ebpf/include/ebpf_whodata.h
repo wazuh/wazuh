@@ -38,13 +38,6 @@ void fimebpf_initialize(bool (*fim_conf)(const char*),
                         unsigned int syscheckQueueSize);
 
 /**
- * @brief Sets the directories the BPF programs report events for. Has no effect before the healthcheck loads them.
- *
- * @param paths NULL-terminated array of directory paths (may be NULL).
- */
-void fimebpf_set_monitored_dirs(char **paths);
-
-/**
  * @brief eBPF whodata healthcheck
  *
  * @return err code.
@@ -58,9 +51,8 @@ int ebpf_whodata_healthcheck();
  */
 int ebpf_whodata();
 
-int init_bpfobj();
-
-int healthcheck_event(void* ctx, void* data, size_t data_sz);
+struct rt_file_event;
+void healthcheck_event(const struct rt_file_event* event, void* ctx);
 
 #ifdef __cplusplus
 }
