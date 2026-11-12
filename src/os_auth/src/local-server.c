@@ -65,7 +65,8 @@ typedef enum auth_local_err {
     ETOKENSTOREFAILED,
     EREENROLLINPROGRESS,
     EIDENTITYUNRECORDED,
-    EREENROLLLATE
+    EREENROLLLATE,
+    EIDEXHAUSTED
 } auth_local_err;
 
 
@@ -141,7 +142,10 @@ static const struct {
     /* The caller's deadline had already passed when this manager got to apply the request.
      * Nothing was mutated: the agent keeps the credentials it holds and may try again. A
      * transient outcome, not a verdict on the credential -- remoted maps it accordingly. */
-    { 9032, "Enrollment deadline expired" }
+    { 9032, "Enrollment deadline expired" },
+    // No automatic id is left: the counter reached AGENT_ID_MAX. Distinct from 9013, which is the
+    // operator's max_agents: ids are never reused, so this one does not clear by removing agents.
+    { 9033, "No agent ID left" }
 };
 
 // Dispatch local request. STATIC: the unit tests drive the token verbs and `add` through it.
@@ -1152,7 +1156,7 @@ again:
      * there: removing them does not give an ID back. */
     if (!id && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
         merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
-        ierror = EAGLIM;
+        ierror = EIDEXHAUSTED;
         goto fail;
     }
 
@@ -1174,10 +1178,8 @@ again:
         goto fail;
     }
     if (index == OS_ADDAGENT_ID_EXHAUSTED) {
-        /* Answered with the code of the agent limit: the registry takes no more agents either way.
-         * The log names the cause, which no option raises. */
         merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
-        ierror = EAGLIM;
+        ierror = EIDEXHAUSTED;
         goto fail;
     }
     if (index < 0) {

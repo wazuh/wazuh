@@ -1605,6 +1605,26 @@ static void test_local_add_accepts_the_highest_insertable_id(void **state) {
     keys.id_counter = id_counter;
 }
 
+/* An exhausted id counter is not the operator's max_agents: it answers 9033, not 9013. */
+static void test_local_add_reports_an_exhausted_id_counter_as_9033(void **state) {
+    (void)state;
+    unsigned int keysize = keys.keysize;
+    int id_counter = keys.id_counter;
+    keys.id_counter = AGENT_ID_MAX;
+    EXPECT_LOG_DEBUG2();
+    expect_string(__wrap__merror, formatted_msg,
+                  "Unable to add agent: full-agent. No automatic agent ID is left (the last one is 99999999).");
+
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"full-agent\",\"ip\":\"any\"}}");
+    assert_int_equal(response_error(response), 9033);
+    assert_string_equal(cJSON_GetObjectItem(response, "message")->valuestring, "No agent ID left");
+    cJSON_Delete(response);
+    assert_int_equal(keys.keysize, keysize);
+    assert_int_equal(keys.id_counter, AGENT_ID_MAX);
+
+    keys.id_counter = id_counter;
+}
+
 static void test_local_add_returns_and_queues_a_reenroll_secret(void **state) {
     (void)state;
     EXPECT_LOG_INFO();
@@ -3408,6 +3428,7 @@ int main(void) {
         cmocka_unit_test(test_reenroll_on_worker_forwards_kid_and_bearer),
         cmocka_unit_test(test_local_dispatch_unknown_function_is_9003),
         cmocka_unit_test(test_local_add_accepts_the_highest_insertable_id),
+        cmocka_unit_test(test_local_add_reports_an_exhausted_id_counter_as_9033),
     };
     int failed = cmocka_run_group_tests(tests, NULL, NULL);
     failed += cmocka_run_group_tests(token_tests, setup_token_env, teardown_token_env);
