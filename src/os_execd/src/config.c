@@ -84,6 +84,10 @@ int ExecdConfig(const char *cfgfile)
 
     OS_XML xml;
 
+    if (!config_owner_allowed(cfgfile)) {
+        return (-1);
+    }
+
     /* Read XML file */
     if (OS_ReadXML(cfgfile, &xml) < 0)
     {

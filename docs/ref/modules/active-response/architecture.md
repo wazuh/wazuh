@@ -625,7 +625,7 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
   unspecified address or an `<allowlist>` entry (see [Configuration](configuration.md#allowlist)).
 - **Commands**: the shipped executables accept only `enable` and `disable`, and only `continue` and
   `abort` as execd's answer.
-- **Log file**: `logs/active-responses.log` is created `wazuh:wazuh` mode `0660`.
+- **Log file**: `logs/active-responses.log` is created `root:wazuh` mode `0660`.
 
 Troubleshooting procedures are in [Configuration](configuration.md#troubleshooting).
 

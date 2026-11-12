@@ -191,15 +191,16 @@ case "$1" in
         fi
     fi
 
-    # logs/ belongs to ${USER}, which could leave a link or a FIFO at the log's name: touch, chown
-    # and chmod follow a link as root, and opening a FIFO blocks dpkg. The name is never opened. A
-    # regular file only gets chown -h; anything else is replaced by an empty log built in
-    # ${WAZUH_TMP_DIR} and renamed over it.
+    # active-responses.log belongs to root: active responses append to it as root, which
+    # fs.protected_regular=2 refuses in the sticky logs/ unless the file belongs to the directory's
+    # owner. ${USER} could leave a link or a FIFO at the log's name: touch, chown and chmod follow a
+    # link as root, and opening a FIFO blocks dpkg. The name is never opened. A regular file only gets
+    # chown -h; anything else is replaced by an empty log built in ${WAZUH_TMP_DIR} and renamed over it.
     if [ -f ${DIR}/logs/active-responses.log ] && [ ! -L ${DIR}/logs/active-responses.log ]; then
-        chown -h ${USER}:${GROUP} ${DIR}/logs/active-responses.log 2> /dev/null || true
+        chown -h root:${GROUP} ${DIR}/logs/active-responses.log 2> /dev/null || true
     else
         { : > ${WAZUH_TMP_DIR}/active-responses.log \
-            && install_file ${WAZUH_TMP_DIR}/active-responses.log 0660 ${USER}:${GROUP} ${DIR}/logs/active-responses.log; } \
+            && install_file ${WAZUH_TMP_DIR}/active-responses.log 0660 root:${GROUP} ${DIR}/logs/active-responses.log; } \
             || echo "WARNING: could not create ${DIR}/logs/active-responses.log." >&2
     fi
 

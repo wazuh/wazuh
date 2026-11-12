@@ -3,8 +3,8 @@ Copyright (C) Wazuh Inc.
 Created by Wazuh, Inc. <info@wazuh.com>.
 This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 """
+import os
 import re
-from pathlib import Path
 
 from wazuh_testing.constants.paths.logs import WAZUH_LOG_PATH
 from wazuh_testing.tools.monitors import file_monitor
@@ -13,7 +13,7 @@ from wazuh_testing.utils import callbacks
 
 def clear_log():
     """Empty ossec.log, so the next wait only sees what the agent logs from now on."""
-    Path(WAZUH_LOG_PATH).write_text('')
+    os.truncate(WAZUH_LOG_PATH, 0)
 
 
 def wait_for_log(pattern: str, timeout: int, accumulations: int = 1):

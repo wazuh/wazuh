@@ -270,6 +270,19 @@ static int read_main_elements(const OS_XML *xml, int modules,
     return (0);
 }
 
+bool config_owner_allowed(const char *cfgfile)
+{
+#if defined(CLIENT) && !defined(WIN32)
+    struct stat cfg_stat;
+
+    if (stat(cfgfile, &cfg_stat) == 0 && !w_is_root_owned(&cfg_stat)) {
+        merror(FILE_NOT_ROOT_OWNED, cfgfile);
+        return false;
+    }
+#endif
+    return true;
+}
+
 /* Read the config files */
 int ReadConfig(int modules, const char *cfgfile, void *d1, void *d2)
 {
@@ -290,6 +303,10 @@ int ReadConfig(int modules, const char *cfgfile, void *d1, void *d2)
 
     if ((modules & CAGENT_CONFIG) && !getDefine_Int_default("agent", "remote_conf", 0, 1, 1)) {
       return 0;
+    }
+
+    if (!(modules & CAGENT_CONFIG) && !config_owner_allowed(cfgfile)) {
+        return (OS_INVALID);
     }
 
     if (OS_ReadXML(cfgfile, &xml) < 0) {

@@ -35,7 +35,7 @@ from wazuh_testing.tools.simulators.agent_simulator import create_agents, connec
 from wazuh_testing.tools.simulators.authd_simulator import AuthdSimulator
 from wazuh_testing.tools.simulators.remoted_simulator import RemotedSimulator
 from wazuh_testing.utils import configuration, database, file, mocking, services
-from wazuh_testing.utils.file import remove_file, truncate_file
+from wazuh_testing.utils.file import remove_file
 from wazuh_testing.utils.manage_agents import remove_agents
 import wazuh_testing.utils.configuration as wazuh_configuration
 from wazuh_testing.utils.services import control_service
@@ -46,6 +46,18 @@ AUTHD_PENDING_PURGES_PATH = os.path.join(WAZUH_PATH, 'queue', 'authd', 'pending-
 # The manager configuration directory is fixed: a custom installation home never moves it.
 MANAGER_CONF_DIR = '/etc/wazuh-manager'
 MANAGER_CERTS_DIR = os.path.join(MANAGER_CONF_DIR, 'certs')
+
+
+def truncate_file(file_path: str) -> None:
+    """Empty a file, creating it only if it is missing: with O_CREAT, fs.protected_regular=2 refuses to
+    let root open the agent's own log in the sticky logs/."""
+    with open(file_path, 'r+' if os.path.exists(file_path) else 'w') as f:
+        f.truncate()
+
+
+# Every test module imports the helper from the framework after this file is loaded.
+file.truncate_file = truncate_file
+
 
 # - - - - - - - - - - - - - - - - - - - - - - - - -Pytest configuration - - - - - - - - - - - - - - - - - - - - - - -
 
