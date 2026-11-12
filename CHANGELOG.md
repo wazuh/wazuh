@@ -50,6 +50,7 @@
 | [#38483](https://github.com/wazuh/wazuh/issues/38483) | Restricted WPK downloads over `POST /download` to the agent that has an open upgrade task for that file: any other request gets the same 404 as a missing file, and a task manager that cannot answer gets 503 without the file being opened. |
 | [#41990](https://github.com/wazuh/wazuh/issues/41990) | Fixed a lock-order inversion in the wazuh-db client the vulnerability scanner uses (`SocketDBWrapper`): a query held its response lock while sending, and the socket's reader thread holds the socket lock while it delivers a response, so the two took the same locks in opposite order and ThreadSanitizer reported a potential deadlock. A query now sends without holding the response lock. Queries are still sent one at a time and their results do not change. |
 | [#42248](https://github.com/wazuh/wazuh/issues/42248) | Fixed the inventory sync server logging a `/stateful` session rejected with `403` for its cluster name, as the ones an agent queued before a cluster rename are, with the agent id mismatch warning. That case now has its own throttled warning, which names the cluster the session claims and the manager's own. The response is unchanged. |
+| [#41103](https://github.com/wazuh/wazuh/issues/41103) | Fixed `POST /agents/insert` accepting agent ids up to 99999999, which could raise the agent id counter to its limit and block every later enrollment for good. Inserted ids are now capped at 9999999, and the 4.x migration tool warns about agents above the cap. |
 
 ### Agent
 
