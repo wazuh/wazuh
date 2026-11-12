@@ -160,9 +160,9 @@ Checked before the keystore is mutated:
 
 The agent limit is not on that list because it is not a separate check: `OS_AddNewAgent()` enforces
 `max_agents` itself and returns `OS_ADDAGENT_LIMIT_REACHED`, which becomes `9013`. The id-assignment
-counter (`id_counter`) reaching `99999999` returns `OS_ADDAGENT_ID_EXHAUSTED` and is answered with the
-same `9013`: both are "no capacity left" conditions and neither leaves a corrupted record behind. The
-log line tells them apart.
+counter (`id_counter`) reaching `99999999` returns `OS_ADDAGENT_ID_EXHAUSTED` instead, which becomes
+`9033`: removing agents clears the first and never the second, since ids are not reused. Neither
+leaves a corrupted record behind.
 
 **The name is checked by two different validators, and the difference is intentional.** The TLS
 port 1515 path applies `OS_IsValidName()` — 2–128 characters, no leading `.`, a restricted charset.
@@ -368,7 +368,7 @@ The local socket answers a numeric code that the server API maps onto its own, a
 | 9003 / 9004 / 9005 / 9006 / 9014 / 9017 | no such function/argument/name/IP, invalid groups, invalid agent name | `400` |
 | 9007 / 9008 / 9012 | duplicate IP, name or id | `409` |
 | 9010 / 9011 | no such agent id / agent id not found | — |
-| 9013 | `max_agents` reached, or the id-assignment counter (`id_counter`) exhausted at `99999999` (an agent id has at most eight digits) | `503` — the latter is reachable from ordinary self-enrollment, since it never sends an id of its own |
+| 9013 | `max_agents` reached (`1777` through the server API) | `503` |
 | 9015 / 9016 | request not valid on a worker / cannot reach the master | `503` |
 | 9018 | the id still has a pending deletion | — |
 | 9019 / 9020 | invalid caller-supplied key / id (id outside `[1, 9999999]`, or `0`) | `400` — unreachable from here in practice: self-enrollment never sends a key or an id, mapped for completeness |
@@ -380,6 +380,7 @@ The local socket answers a numeric code that the server API maps onto its own, a
 | 9030 | *Re-enrollment already in progress* — another rotation holds that agent's reservation. A wait, not a credential problem | `409`, counter `remoted.enroll.reenroll.rejected_in_progress` |
 | 9031 | *Identity transition could not be recorded* — the [identity journal](#the-identity-journal) could not take the line, so no credential is handed out at all | `503` (the server API's `1772`) |
 | 9032 | *Enrollment deadline expired* — the `deadline_ms` the caller stamped on the `add` had already passed, so the enrollment or rotation was discarded without touching anything. A worker refuses either shape with it before forwarding; the master refuses either shape under the keystore lock, before the credential is journalled. See [the deadline remoted stamps](enrollment-lifecycle.md#the-deadline-remoted-stamps) | `503` like a timeout — the agent's credential is intact and the right answer is *retry*. Counted as `remoted.enroll.authd_error` **and** [`remoted.enroll.discarded_late`](../remoted/metrics.md#agent-enrollment--remotedenroll) only when it reaches a remoted that is still waiting; a discard decided after remoted stopped waiting reaches nobody, and the `INFO` line in [Observability](#observability) is what reports it |
+| 9033 | *No agent ID left* — the id-assignment counter (`id_counter`) is at `99999999` (an agent id has at most eight digits), so no automatic id is left (`1778` through the server API) | `503` — reachable from ordinary self-enrollment, since it never sends an id of its own |
 
 ## Agent removal
 
@@ -563,7 +564,7 @@ The re-enrollment secret is retained in `agent.reenroll_secret` in `global.db` a
 | `Shutting down with N agent deletion(s) still being recorded` | they stay in the journal and are reconciled on the next start |
 | `Agent ID 'N' still has a pending deletion, rejecting the insertion.` | the `9018` path of an explicit-id insertion |
 | `Unable to add agent: NAME. Agent limit (N) reached.` | `9013`: the keystore holds `authd.max_agents` agents |
-| `Unable to add agent: NAME. No automatic agent ID is left (the last one is 99999999).` | `9013`: the id counter reached `99999999`, so the enrollment is refused instead of handing out a ninth digit. No option raises it; an agent can still be added with an explicit id that is free (`POST /agents/insert`). An enrollment that would replace an existing agent is refused before that agent is removed |
+| `Unable to add agent: NAME. No automatic agent ID is left (the last one is 99999999).` | `9033`: the id counter reached `99999999`, so the enrollment is refused instead of handing out a ninth digit. No option raises it; an agent can still be added with an explicit id that is free (`POST /agents/insert`). An enrollment that would replace an existing agent is refused before that agent is removed |
 | `Refusing the identity transition of agent 'N': …` / `Refusing the operation: N identity transitions are still waiting…` | the identity journal is at its 5000-entry admission bound; the request was answered `9031` |
 | `Could not record the identity transition of agent 'N' in '…'` | the append itself failed (for example an unwritable `queue/authd/`); `9031` |
 | `Recovered N identity transition(s) that the previous run did not finish writing to the database.` | startup found credentials still owed; the writer applies them on its own clock |

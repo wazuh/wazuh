@@ -391,8 +391,8 @@ or network before. Refusals: `9026`
 
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
-digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9013` ("Maximum number of
-agents reached"; the log says `No automatic agent ID is left`). `POST /agents/insert` accepts one digit
+digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9033` ("No agent ID
+left"; the log says `No automatic agent ID is left`). `POST /agents/insert` accepts one digit
 less, `[1, 9999999]`, and refuses an id above it with `9020` (the server API refuses it when it validates
 the request, with a `400`). An inserted id raises the automatic id counter to it and the counter never goes
 back, so the seven-digit cap keeps a single insertion from leaving no automatic id: at least 90,000,000
@@ -523,7 +523,8 @@ A successful `add` responds with:
 `get` answers the `add` shape without `reenroll_secret`, a successful `remove` responds with
 `{"error": 0, "data": "Agent deleted successfully."}`, and any failure responds with
 `{"error": <code>, "message": "<description>"}` (for example `9007` "Duplicate IP", `9013` "Maximum
-number of agents reached", or `9022`–`9031` for the token, re-enrollment and identity-journal paths — see the
+number of agents reached", `9033` "No agent ID left", or `9022`–`9032` for the token, re-enrollment and
+identity-journal paths — see the
 [error code table](architecture.md#error-codes)).
 
 **Per-request force override:** the `force` object on an `add` request, when present, completely

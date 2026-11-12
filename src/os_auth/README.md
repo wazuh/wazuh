@@ -45,7 +45,7 @@ it would erase why.
 | RF-11 | Answer the indexer purge synchronously so the caller learns whether the documents are gone | **superseded by D3** — authd's ownership ends at the durable row; the purge's own outcome is the task's status, not this daemon's business |
 | RF-12 | Survive a restart without losing work the system has no other record of | partially met — the deletion journal ([the journal](#the-journal), including `last_id`/`last_seq`) and identity journal (RNF-9) are replayed at startup; the identity recovery gaps are listed in [Enrollment](#enrollment) |
 | RF-13 | Expose the enrollment password to workers as the cluster syncs it down | kept (the authpass watcher; fails closed until the file arrives) |
-| RF-14 | Refuse to auto-assign an id past `INT_MAX`, the largest value `client.keys` and the database can store, reject a caller-supplied id above 9999999 (seven digits, so an insertion can never push the counter out of the eight digits agents accept), and store a caller-supplied one in its canonical spelling (`0042` → `042`) | kept (`OS_IsValidAgentInsertID`, `OS_CanonicalAgentInsertID`, `OS_ADDAGENT_LIMIT_REACHED`) — D9 |
+| RF-14 | Refuse to auto-assign an id past `INT_MAX`, the largest value `client.keys` and the database can store, reject a caller-supplied id above 9999999 (seven digits, so an insertion can never push the counter out of the eight digits agents accept), and store a caller-supplied one in its canonical spelling (`0042` → `042`) | kept (`OS_IsValidAgentInsertID`, `OS_CanonicalAgentInsertID`, `OS_ADDAGENT_ID_EXHAUSTED`) — D9 |
 | RF-15 | Mint and revoke enrollment tokens on the master, mint only for an address the listener certificate names, and consume one use when an agent enrolls with one; list tokens on either node role | kept ([enrollment](#enrollment); `token_cli.c`, `enrollment_token_mint.c`, `enrollment_token_store.c`) — D11 |
 | RF-16 | Return a re-enrollment secret with local-socket enrollments and let those agents rotate their keys under the same id without a deletion | kept (`local_reenroll`, `add_rotate`, `global set-agent-credentials`) — D12; port 1515 does not deliver this secret to the agent |
 
@@ -59,7 +59,7 @@ it would erase why.
 | RNF-4 | An id is never handed out twice, across restarts and across a rebuilt counter | `last_id` in the state file + in-memory reservation; invariant 4 |
 | RNF-5 | Fail towards "cleaned up later", never towards "deleted something alive" | every ordering decision in the removal path; invariant 5 |
 | RNF-6 | Deterministic shutdown: no thread can park the daemon on a network budget | there is no network call left in this daemon's deletion path; the writer's wazuh-db calls are bounded by `authd.wdb_timeout` |
-| RNF-7 | Every refusal is observable and attributable to one guard | one message per guard in `w_auth_check_replace_agent()`; the `9001`–`9032` table |
+| RNF-7 | Every refusal is observable and attributable to one guard | one message per guard in `w_auth_check_replace_agent()`; the `9001`–`9033` table |
 | RNF-8 | Unit-testable orchestration without a live indexer or manager | seams + the suites in [Tests](#tests) |
 | RNF-9 | Record local-socket credentials before returning them, and retry pending database persistence | the identity journal (`identity_journal.c`) records the transition before the answer and the writer replays it until `global commit`; a line that cannot be written refuses the operation (`9031`) — invariant 7, D13, `test_identity_journal.c`; recovery gaps are listed below |
 
@@ -101,14 +101,14 @@ it, inventory-sync applies it — and all three depend on these:
 | D16 | **The local socket logs a refusal at the level of whose fault it is** (`local_log_refusal()`) | Every refusal went to `ERROR`, so a token exhausted or revoked, a duplicate or a write sent to a worker looked like a daemon fault. `ERROR` is kept for this daemon failing (`9001`, `9009`, `9016`, `9029`, `9031`), `WARNING` for capacity (`9013`, `9021`), debug level for the re-enrollment verdicts anyone reaching `/enroll` can fire (`9026`–`9028`, `9030`), `INFO` for the rest. `9032` is not one of the dispatcher's: `local_add_clustered()` on a worker and `local_reenroll()` and `local_add_ex()` on the master decide it and answer with their own response, so each logs its own throttled `INFO` line where the discard happens — otherwise a single-node master would refuse an enrollment and report it nowhere. The duplicate-IP and duplicate-name refusals, which a retrying agent repeats at its own rate, go through the client-rejection throttle on every door, and a worker relays a master's refusal from port 1515 in the local socket's shape (`Error <code>: <message>.`), throttled |
 | D17 | **Networks are not indexed in the keystore's IP tree** (`keytree_ip_key()` in `shared/os_crypto/shared/keys.c`) | The tree answers "which agent holds this one address" — the duplicate-IP check and remoted's lookup of an ID-less legacy frame. A network was indexed by its base address with the prefix stripped, so a host equal to that base address was refused as its duplicate while every other host in the range was accepted, and two agents registered with one network shared, and on deletion removed, a single key. Only single addresses are indexed now (the registered form), and a key is removed only by the agent it maps to |
 | D18 | **A re-enrollment keeps the groups of the existing record** (`local_reenroll()`, `add_rotate()`) | The groups an agent is in are the operator's to set, through the server API's group assignment; a re-enrollment only rotates the agent's credentials. The rotation node carries no group, so the writer updates the credentials and leaves the groups as they are. The request's `groups` are not checked either: they are not used, and refusing a rotation because of them would keep an agent on its old credentials for a value with no effect. Every door reaches this one place (remoted on the master, a worker forwarding through the cluster, the local socket), and a first enrollment applies its groups as before. The agent re-sends its configured groups, so nothing changes for it |
-| D19 | **An agent id has at most eight digits, an inserted one at most seven** (`AGENT_ID_MAX`, `AGENT_INSERT_ID_MAX`, `OS_IsValidAgentInsertID()`, `OS_AddNewAgent()`) | `OS_IsValidID()` accepts at most eight characters, and the re-enrollment `kid`, the identity journal loader and the deletion journal loader all use it, as does the agent for the id it is given, so the automatic counter stops at `99999999` (`9013`). The counter follows an explicit id — automatic ids must never land on an id that is in use or whose purge is pending — and never goes back, so one insertion at `99999999` would leave no automatic id for good. An explicit id is therefore refused above `9999999` (`9020`), one digit below the counter's bound: an insertion alone always leaves 90,000,000 automatic ids. Narrows the range D9 checks |
+| D19 | **An agent id has at most eight digits, an inserted one at most seven** (`AGENT_ID_MAX`, `AGENT_INSERT_ID_MAX`, `OS_IsValidAgentInsertID()`, `OS_AddNewAgent()`) | `OS_IsValidID()` accepts at most eight characters, and the re-enrollment `kid`, the identity journal loader and the deletion journal loader all use it, as does the agent for the id it is given, so the automatic counter stops at `99999999` (`9033`). The counter follows an explicit id — automatic ids must never land on an id that is in use or whose purge is pending — and never goes back, so one insertion at `99999999` would leave no automatic id for good. An explicit id is therefore refused above `9999999` (`9020`), one digit below the counter's bound: an insertion alone always leaves 90,000,000 automatic ids. Narrows the range D9 checks |
 
 ## Layout
 
 | Path | Contents |
 |---|---|
 | `src/main-server.c` | `main()`, the thread bodies (remote server, writer), the deletion's phase 3/4 and startup reconciliation |
-| `src/local-server.c` | the local Unix-socket protocol: `add`, `remove`, `get`, the four `token_*` verbs, and their error table (`9001`–`9032`) |
+| `src/local-server.c` | the local Unix-socket protocol: `add`, `remove`, `get`, the four `token_*` verbs, and their error table (`9001`–`9033`) |
 | `src/authcom.c` | the plain-text side of the same socket: `getconfig auth`, answered outside the JSON protocol |
 | `src/auth.c` | shared state (`keys`, `config`, the queues), the port-1515 request parser (`w_auth_parse_data()`), enrollment validation, force-replacement, the enrollment password (load, generate, read), the deletion journal and the reusable-id guard |
 | `src/identity_journal.c` | `queue/authd/pending-identities`: the credential written down before it is handed out. Append on the request path, compaction during writer/startup/failed-rotation cleanup, and startup reconciliation that judges each line against `client.keys` (D13) |
@@ -578,13 +578,15 @@ what explains a jump in the ids handed out.
 Because ids are never reused, a manager that is long-lived or churns through enough agents can drive
 the counter to `AGENT_ID_MAX` (`99999999`, D19) on its own — no out-of-range input anywhere.
 `OS_AddNewAgent()` refuses to increment past that point and returns `OS_ADDAGENT_ID_EXHAUSTED`, apart
-from the `OS_ADDAGENT_LIMIT_REACHED` of an ordinary `max_agents` refusal so the log can name the cause
-(`No automatic agent ID is left (the last one is 99999999)`): the enrollment fails with the same
-`9013 Maximum number of agents reached` (the local socket, `503` at `/enroll`) or the plain-text
-`ERROR: No agent ID left` (port 1515), and nothing is written to either store. Self-enrollment never sends an id, so
-no format check can rule this out up front the way an out-of-range explicit id is rejected.
-An inserted id cannot get it there: insertion is capped one digit lower, at `9999999` (below), so it
-can never raise the counter past that.
+from the `OS_ADDAGENT_LIMIT_REACHED` of an ordinary `max_agents` refusal, so the log names the cause
+(`No automatic agent ID is left (the last one is 99999999)`): the enrollment fails with
+`9033 No agent ID left` (the local socket, `503` at `/enroll`, `1778` through the server API) or the
+plain-text `ERROR: No agent ID left` (port 1515), and nothing is written to either store. Removing
+agents does not clear it, since ids are not reused; an insertion with an explicit, unused id still
+succeeds. Self-enrollment never sends an id, so no format check can rule this out up front the way an
+out-of-range explicit id is rejected. An inserted id cannot get it there: insertion is capped one digit
+lower, at `9999999` (below), so it can never raise the counter past that. A counter raised by an
+insertion above `9999999` before 5.0.1, or by such an id in a copied `client.keys`, can already be there.
 
 `queue/` survives an upgrade and a plain package removal. A full purge of the package, or an install
 into a clean tree, takes the file with it: the counter starts over while the indexer still holds the
@@ -779,6 +781,6 @@ would make "the row is outstanding" and "the query failed" the same case.
   `client.keys` does not carry it.
 - **Agent ids have at most eight digits.** `OS_IsValidID()` caps the re-enrollment `kid` and the agent
   applies the same rule to the answer, so authd never hands out a longer id: the automatic counter stops
-  at `99999999` (`9013`). `POST /agents/insert` accepts one digit less, `[1, 9999999]` (`9020` above
+  at `99999999` (`9033`). `POST /agents/insert` accepts one digit less, `[1, 9999999]` (`9020` above
   it), so an insertion alone always leaves 90,000,000 automatic ids — D19. An agent holding a longer id
   (inserted before 5.0.1, or carried in a migrated `client.keys`) still cannot re-enroll.
