@@ -167,12 +167,11 @@ replacement going ahead with a purge that cannot be recorded.
 **Replacement never reuses the id.** The replacing agent is a new registration and receives a new
 id; the replaced id is not handed out again. The one case where a caller can name an id is
 `POST /agents/insert`, and there authd refuses rather than replacing: an id outside
-`[1, 99999999]` (an explicit agent id has at most eight digits), or `0` (reserved for the manager),
-answers `9020 Invalid agent ID` (the server API
-refuses it earlier, when it validates the request, with a `400`) before any keystore lookup even runs; an id that belongs to an existing agent
-answers `9012 Duplicate ID`, and one whose purge is still pending answers
-`9018 Agent ID has a pending deletion` (the server API reports it as `1763`). Delete the agent, let
-its purge finish, and then the id can be reused.
+`[1, 9999999]`, or `0` (reserved for the manager), answers `9020 Invalid agent ID` on the local socket
+before any keystore lookup even runs, and the server API rejects it itself with a 400 before it
+reaches authd; an id that belongs to an existing agent answers `9012 Duplicate ID`, and one whose
+purge is still pending answers `9018 Agent ID has a pending deletion` (the server API reports it as
+`1763`). Delete the agent, let its purge finish, and then the id can be reused.
 
 **A named id is stored in its canonical spelling.** An agent id is a string, so `0042`, `42` and `042`
 would otherwise be three identities for one number — remoted resolves all of them to the same agent,
@@ -393,10 +392,11 @@ or network before. Refusals: `9026`
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
 digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9013` ("Maximum number of
-agents reached"; the log says `No automatic agent ID is left`), and `POST /agents/insert` refuses an id above `99999999` with `9020` (the server API refuses it
-when it validates the request, with a `400`). An inserted id raises the automatic id counter to it, so the agents enrolled afterwards get
-the ids that follow; inserting `99999999` leaves no automatic id. Widening the range is a change to the
-agent, the id assigner and the deletion recovery together.
+agents reached"; the log says `No automatic agent ID is left`). `POST /agents/insert` accepts one digit
+less, `[1, 9999999]`, and refuses an id above it with `9020` (the server API refuses it when it validates
+the request, with a `400`). An inserted id raises the automatic id counter to it and the counter never goes
+back, so the seven-digit cap keeps a single insertion from leaving no automatic id: at least 90,000,000
+remain. Widening the range is a change to the agent, the id assigner and the deletion recovery together.
 
 ### Changing the master node
 
@@ -468,7 +468,7 @@ A request is a single-line JSON object:
     leading `!`, a non-contiguous dotted mask and anything that is not an address answer
     `9006 No such IP`.
   - `id` (optional) — request a specific agent ID instead of letting authd assign the next one; must
-    be a positive integer of at most eight digits (no greater than `99999999`, leading zeros aside)
+    be a positive integer of at most seven digits (no greater than `9999999`, leading zeros aside)
     and other than `0` (reserved for the manager), or the request fails with `9020 Invalid agent ID`.
     The automatic id counter is raised to it, so automatic ids continue after it
   - `groups` (optional) — comma-separated centralized group(s) to assign; repeated names are
