@@ -17,12 +17,12 @@ on:
       # Not listed: .github/actions/upload_s3_artifact. It only uploads the coverage report after
       # build.py has given its verdict, and the agent package workflows list it and run it on a PR.
       # --- The driver. `python build.py --readytoreview <module>` imports ci/{build_tools,run_check,
-      # utils}.py and reads ci/input/astyle.config (run_check.py runAStyleCheck) and
+      # utils}.py, checks it against .clang-format (run_check.py runClangFormat) and reads
       # ci/input/test_tool_config.json (run_check.py runReadyToReview). ci/input/rtr_input.json is
       # read by nothing.
       - "src/build.py"
       - "src/ci/*.py"
-      - "src/ci/input/astyle.config"
+      - ".clang-format"
       - "src/ci/input/test_tool_config.json"
       # pytest suite build.py runs on the test tool outputs (run_check.py runTestToolCheck: file
       # cases after the ASAN run on agent, registry cases after the Wine run on winagent); a failure
