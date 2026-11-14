@@ -1661,6 +1661,21 @@ void test_fim_has_configured_paths_with_directories(void **state) {
     assert_true(result);
 }
 
+#if defined(__linux__) && !defined(TEST_WINAGENT)
+void test_fim_has_configured_paths_container_only(void **state) {
+    OSList *directories = syscheck.directories;
+    syscheck.directories = NULL;
+    syscheck.container_enabled = 1;
+
+    assert_true(fim_has_configured_paths());
+
+    syscheck.container_enabled = 0;
+    assert_false(fim_has_configured_paths());
+
+    syscheck.directories = directories;
+}
+#endif
+
 #ifdef TEST_WINAGENT
 void test_fim_has_configured_registries_only_wildcards(void **state) {
     registry_t *original_registry = syscheck.registry;
@@ -1851,6 +1866,9 @@ int main(void) {
         cmocka_unit_test(test_fim_has_configured_directories_null_list),
         cmocka_unit_test(test_fim_has_configured_directories_with_directories),
         cmocka_unit_test(test_fim_has_configured_paths_with_directories),
+#if defined(__linux__) && !defined(TEST_WINAGENT)
+        cmocka_unit_test(test_fim_has_configured_paths_container_only),
+#endif
 #ifdef TEST_WINAGENT
         cmocka_unit_test(test_fim_has_configured_registries_only_wildcards),
         cmocka_unit_test(test_fim_has_configured_registries_none),
