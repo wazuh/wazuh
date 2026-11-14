@@ -51,6 +51,7 @@
 | [#42450](https://github.com/wazuh/wazuh/issues/42450) | Removed a redundant JSON serialization round trip from Syscollector string sanitization. |
 | [#42058](https://github.com/wazuh/wazuh/issues/42058) | Updated the bundled libyaml to 0.2.5: YAML files may now use the `%YAML 1.2` directive and unquoted URLs inside flow sequences; SCA policies load unchanged. |
 | [#42532](https://github.com/wazuh/wazuh/issues/42532) | Syscollector no longer reports host TCP ports in `time_wait` with `<ports all="yes">`, so closed connections stop adding and deleting port rows on every scan. |
+| [#41412](https://github.com/wazuh/wazuh/issues/41412) | Replaced AStyle with clang-format as the only code style tool. |
 
 #### Removed
 
