@@ -141,9 +141,20 @@ def runClangFormat(moduleName, fix=False):
         - ValueError: Raises an exception when one or more files do not follow the coding style.
     """
     utils.printHeader(moduleName=moduleName, headerKey="clangformat")
-    base = "HEAD^1" if os.environ.get("GITHUB_BASE_REF") else subprocess.run(
-        ["git", "merge-base", "HEAD", "origin/main"], stdout=subprocess.PIPE, check=True, text=True,
-        cwd=utils.rootPath()).stdout.strip()
+    # Upward merges (merge-* branches) bring code from release branches without clang-format.
+    if os.environ.get("GITHUB_HEAD_REF", "").startswith("merge-"):
+        utils.printInfo(msg="[ClangFormat: SKIPPED on upward merge]")
+        return
+    base = "HEAD^1"
+    if not os.environ.get("GITHUB_BASE_REF"):
+        # Outside a pull request, compare with where the branch left origin/main. A run without it (a manual RTR
+        # run on a release branch checks out that branch alone) has nothing to compare with.
+        mergeBase = subprocess.run(["git", "merge-base", "HEAD", "origin/main"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True, cwd=utils.rootPath())
+        if mergeBase.returncode != 0:
+            utils.printInfo(msg="[ClangFormat: SKIPPED, origin/main not available]")
+            return
+        base = mergeBase.stdout.strip()
     gitClangFormat = ["git", "clang-format", "--extensions", "c,h,cpp,hpp"]
     if fix:
         subprocess.run(gitClangFormat + ["--force", base, "--", moduleName], cwd=utils.rootPath())
