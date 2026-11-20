@@ -83,6 +83,7 @@
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
 | [#42307](https://github.com/wazuh/wazuh/issues/42307) | Fixed an SCA policy variable with an empty name hanging the SCA module at 100% CPU or growing its memory without bound. The variable is now ignored with a warning. |
+| [#41722](https://github.com/wazuh/wazuh/issues/41722) | Fixed `<stats_report>yes</stats_report>` and `<config_report>yes</config_report>` being silently ignored. |
 
 ## Prior versions
 
