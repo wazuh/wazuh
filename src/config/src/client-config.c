@@ -151,6 +151,8 @@ int Read_Agent(const OS_XML *xml, XML_NODE node, void *d1, __attribute__((unused
                     return (OS_INVALID);
                 }
                 OS_ClearNode(chld_node);
+            } else if (node[i]->content[strspn(node[i]->content, " \t\r\n")]) {
+                mwarn("Ignoring the value of <%s>: set it with <enabled> and <interval>.", node[i]->element);
             }
         } else if (strcmp(node[i]->element, xml_agent_config_report) == 0) {
             if ((chld_node = OS_GetElementsbyNode(xml, node[i]))) {
@@ -159,6 +161,8 @@ int Read_Agent(const OS_XML *xml, XML_NODE node, void *d1, __attribute__((unused
                     return (OS_INVALID);
                 }
                 OS_ClearNode(chld_node);
+            } else if (node[i]->content[strspn(node[i]->content, " \t\r\n")]) {
+                mwarn("Ignoring the value of <%s>: set it with <enabled> and <interval>.", node[i]->element);
             }
         } else if (strcmp(node[i]->element, xml_agent_enrollment) == 0) {
             /* Recorded on the tag, not inside the branch below: OS_GetElementsbyNode()
