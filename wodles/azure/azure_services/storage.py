@@ -10,8 +10,10 @@ import re
 import sys
 from datetime import datetime, timedelta, timezone
 from hashlib import md5
-from json import dumps, loads
+from io import TextIOWrapper
+from json import dumps, load
 from os.path import abspath, dirname
+from tempfile import TemporaryFile
 from typing import Optional
 
 from azure.core.exceptions import AzureError, ClientAuthenticationError, HttpResponseError, ResourceExistsError, \
@@ -520,7 +522,7 @@ def get_blobs(
                 # Process the data as a JSON
                 if json_file:
                     try:
-                        content_list = loads(content)
+                        content_list = load(content)
                         records = content_list['records']
                     except (ValueError, TypeError, RecursionError) as e:
                         logging.error(
@@ -554,7 +556,7 @@ def get_blobs(
                             )
                 # Process the data as plain text
                 else:
-                    for line in [s for s in str(content).splitlines() if s]:
+                    for line in (s for raw_line in content for s in raw_line.splitlines() if s):
                         if json_inline:
                             msg = '{"azure_tag": "azure-storage"'
                             if tag:
@@ -605,7 +607,7 @@ def download_blob(container_client, blob, offset=None, number_of_retries=3):
     Returns
     -------
     tuple
-        The blob contents and the number of bytes downloaded.
+        The blob contents, as a text file, and the number of bytes downloaded.
 
     Raises
     ------
@@ -619,9 +621,16 @@ def download_blob(container_client, blob, offset=None, number_of_retries=3):
     while attempt <= number_of_retries:
         try:
             logging.info(f"Getting data from blob {blob.name}{f' from byte {offset}' if offset else ''}")
-            data = container_client.download_blob(blob, offset=offset, encoding="UTF-8", max_concurrency=2)
+            data = container_client.download_blob(blob, offset=offset, max_concurrency=2)
             # Large blobs are read in chunks, which also fail if the blob changes meanwhile
-            return data.readall(), data.size
+            content = TextIOWrapper(TemporaryFile(), encoding='UTF-8')
+            data.readinto(content.buffer)
+            content.seek(0)
+            # Fail on invalid UTF-8 before anything is sent, as decoding the whole blob did
+            for _ in content:
+                pass
+            content.seek(0)
+            return content, data.size
         except ResourceModifiedError as e:
             if attempt == number_of_retries:
                 raise e
