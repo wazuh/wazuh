@@ -95,28 +95,9 @@ Key differences from the previous format:
 
 This change standardizes event data for downstream processing and makes forwarded events directly comparable to native Windows Event Viewer exports.
 
-### Member name enrichment
-
-When collecting the `Security` channel, the Windows agent fills an existing empty or `-` `MemberName` from `MemberSid` if it can resolve the account. The name reflects the time of collection, not necessarily the time of the event. The original Windows event and the forwarded `MemberSid` are not modified.
-
-Native Windows event:
-
-```xml
-<Data Name='MemberName'>-</Data>
-<Data Name='MemberSid'>S-1-5-21-3362136261-2111957958-1377730528-1006</Data>
-```
-
-Forwarded event:
-
-```xml
-<Data Name='MemberName'>DOMAIN\account</Data>
-<Data Name='MemberSid'>S-1-5-21-3362136261-2111957958-1377730528-1006</Data>
-```
-
-The agent keeps the original XML if the SID cannot be resolved or if the enriched event would exceed the queue's message limit. Other channels, including `ForwardedEvents`, are not enriched.
-
 !!! note
     This change applies to **Windows agents only**. The `<log_format>eventchannel</log_format>` configuration is unchanged.
+    On the `Security` channel, the agent can fill an empty or `-` `MemberName` with the account name resolved from `MemberSid` at collection time. The SID itself is unchanged.
 
 ---
 
