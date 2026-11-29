@@ -89,6 +89,7 @@ static void test_ineligible_events(void **state) {
         EVENT(MEMBER_SID), EVENT(MISSING_NAME),
         EVENT("<Data Name='MemberName'>/existing</Data>" MEMBER_SID),
         EVENT(MISSING_NAME "<Data Name='MemberSid'/>"),
+        EVENT(MISSING_NAME "<Data Name='MemberSid'>-</Data>"),
         EVENT(MISSING_NAME "<Data Name='MemberSid'>S-invalid</Data>"),
         EVENT(MISSING_NAME MISSING_NAME MEMBER_SID), EVENT(MEMBER_SID MISSING_NAME MEMBER_SID),
         EVENT("<Data Other=\" Name='MemberName' \">-</Data>" MEMBER_SID),
@@ -111,6 +112,8 @@ static void test_member_lookup_failure(void **state) {
     expect_utf8_LookupAccountSid_call(NULL, strdup("DOMAIN"), TRUE);
     check_event("Security", event, event, NULL);
     expect_utf8_LookupAccountSid_call(strdup("alice"), NULL, TRUE);
+    check_event("Security", event, event, NULL);
+    expect_utf8_LookupAccountSid_call(strdup(""), strdup("DOMAIN"), TRUE);
     check_event("Security", event, event, NULL);
     expect_utf8_LookupAccountSid_call(strdup("bad\x01"), strdup("DOMAIN"), TRUE);
     check_event("Security", event, event, NULL);

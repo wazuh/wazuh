@@ -20,6 +20,12 @@ All notable changes to this project will be documented in this file.
 - Fixed the Windows eventchannel decoder never extracting the `UserID` attribute of the `<Security>` element, so `win.system.securityUserID` was missing from every event, including those of rule 60611. ([#41876](https://github.com/wazuh/wazuh/pull/41876))
 - Fixed analysisd inverting the result of the `address_match_key_value` CDB list lookup, which kept a rule from matching an address or subnet listed with the expected value and made it match addresses that were not in the list. CDB list lookups no longer read past the listed value with an anchored `check_value` nor miss or mismatch entries when several rule-matching threads search the same list, a rule with a `match_key_value` or `address_match_key_value` lookup and no `check_value` now raises a warning when loaded, and destroying a ruleset (logtest session expiry, ruleset reload) now releases the file descriptor and memory map of each CDB list it opened. ([#41862](https://github.com/wazuh/wazuh/pull/41862))
 
+### Agent
+
+#### Fixed
+
+- Fixed missing account names in forwarded Windows Security events by resolving `MemberSid` when `MemberName` is empty or `-`. ([#41951](https://github.com/wazuh/wazuh/pull/41951))
+
 ### Ruleset
 
 #### Fixed
