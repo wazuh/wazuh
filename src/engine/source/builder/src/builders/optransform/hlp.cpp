@@ -15,10 +15,9 @@ namespace
 {
 using namespace builder::builders;
 
-static_assert(
-    std::is_same_v<rapidjson::Document::AllocatorType, rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>>,
-    "HLP transforms require RapidJSON's MemoryPoolAllocator<CrtAllocator>: parser mappers retain string_views into "
-    "the event while mutating it, so replacing the allocator may invalidate those views.");
+static_assert(std::is_base_of_v<rapidjson::MemoryPoolAllocator<json::BaseAllocator>, json::Document::AllocatorType>,
+              "HLP transforms require the engine pool allocator: parser mappers retain string_views into "
+              "the event while mutating it, so replacing the allocator may invalidate those views.");
 
 enum class HLPParserType
 {
@@ -36,7 +35,6 @@ enum class HLPParserType
     DATE,
     IP,
     URI,
-    USERAGENT,
     FQDN,
     FILE,
     JSON,
@@ -68,7 +66,6 @@ auto parserGetter(HLPParserType parserType)
         case HLPParserType::DATE: return hlp::parsers::getDateParser;
         case HLPParserType::IP: return hlp::parsers::getIPParser;
         case HLPParserType::URI: return hlp::parsers::getUriParser;
-        case HLPParserType::USERAGENT: return hlp::parsers::getUAParser;
         case HLPParserType::FQDN: return hlp::parsers::getFQDNParser;
         case HLPParserType::FILE: return hlp::parsers::getFilePathParser;
         case HLPParserType::JSON: return hlp::parsers::getJSONParser;
@@ -127,8 +124,11 @@ TransformOp specificHLPBuilder(const Reference& targetField,
     }
 
     hlp::parser::Parser parser;
-    hlp::Params params {
-        .name = "parser", .targetField = targetField.jsonPath(), .stop = {""}, .options = hlpOptionsList};
+    // The parser name is what a failure trace prints ("Parser <name> failed at: ..."): name it after its target
+    hlp::Params params {.name = fmt::format("<{}>", targetField.dotPath()),
+                        .targetField = targetField.jsonPath(),
+                        .stop = {""},
+                        .options = hlpOptionsList};
 
     parser = parserBuilder(params);
 
@@ -258,14 +258,6 @@ TransformOp uriParseBuilder(const Reference& targetField,
     return detail::specificHLPBuilder(targetField, opArgs, buildCtx, parserGetter(HLPParserType::URI));
 }
 
-// +parse_useragent/[$ref|value]
-TransformOp userAgentParseBuilder(const Reference& targetField,
-                                  const std::vector<OpArg>& opArgs,
-                                  const std::shared_ptr<const IBuildCtx>& buildCtx)
-{
-    return detail::specificHLPBuilder(targetField, opArgs, buildCtx, parserGetter(HLPParserType::USERAGENT));
-}
-
 // +parse_fqdn/[$ref|value]
 TransformOp fqdnParseBuilder(const Reference& targetField,
                              const std::vector<OpArg>& opArgs,
@@ -314,7 +306,7 @@ TransformOp dsvParseBuilder(const Reference& targetField,
     return detail::specificHLPBuilder(targetField, opArgs, buildCtx, parserGetter(HLPParserType::DSV));
 }
 
-// +parse_key_value/[$ref|value]
+// +parse_kv/[$ref|value]
 TransformOp keyValueParseBuilder(const Reference& targetField,
                                  const std::vector<OpArg>& opArgs,
                                  const std::shared_ptr<const IBuildCtx>& buildCtx)

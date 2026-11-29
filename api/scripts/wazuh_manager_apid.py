@@ -186,12 +186,14 @@ def drop_privileges(run_as_root: bool) -> None:
     setuid() leave them in place, so the dropped process would otherwise keep group access to
     whatever root's groups can read.
 
+    Only the command line (-r) keeps root; api.yaml has no option for it.
+
     Parameters
     ----------
     run_as_root : bool
         The API keeps running as root (-r).
     """
-    if not run_as_root and api_conf['drop_privileges']:
+    if not run_as_root:
         os.setgroups([])
         os.setgid(common.wazuh_gid())
         os.setuid(common.wazuh_uid())
@@ -319,6 +321,36 @@ def _bind_listening_sockets(hosts, port: int, retries: int = BIND_MAX_RETRIES,
                 raise SystemExit(0) from exc
 
 
+def _check_bind_addresses(hosts, port: int) -> None:
+    """Bind every configured address once and release it, to fail a start that can never bind.
+
+    Runs before pyDaemon(): after it, the launch has already returned 0 to wazuh-manager-control
+    and a bind failure only ends the daemon. A port in use is not failed here, since the bind
+    after daemonizing retries it.
+
+    Parameters
+    ----------
+    hosts : str or list of str
+        Host or hosts to bind on.
+    port : int
+        Port to bind on every host.
+
+    Raises
+    ------
+    OSError
+        No address could be bound, a host could not be resolved, or the bind failed for a reason
+        other than the address being in use.
+    """
+    try:
+        sockets = _bind_listening_sockets(hosts, port, retries=0)
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            return
+        raise
+    for sock in sockets:
+        sock.close()
+
+
 def start(params: dict):
     """Run the Wazuh API.
 
@@ -426,6 +458,7 @@ def start(params: dict):
     app.add_error_handler(ProblemException, error_handler.problem_error_handler)
     app.add_error_handler(403, error_handler.problem_error_handler)
     app.add_error_handler(RecursionError, error_handler.recursion_error_handler)
+    app.add_error_handler(UnicodeDecodeError, error_handler.unicode_decode_error_handler)
 
     # API configuration logging
     logger.debug(f'Loaded API configuration: {api_conf}')
@@ -490,7 +523,30 @@ def test_config(config_file: str):
         Path of the file
     """
     try:
-        read_yaml_config(config_file=config_file)
+        # A file named on purpose must exist: reading a missing one gives the defaults, which would pass.
+        if config_file is not None and not os.path.isfile(config_file):
+            raise FileNotFoundError(f"'{config_file}' does not exist or is not a regular file")
+        config = read_yaml_config(config_file=config_file)
+
+        # These checks previously ran only during API startup, after the configuration test had
+        # already returned success. Keep the test mode aligned with the values startup consumes.
+        if config['logs']['max_size']['enabled']:
+            from api.alogging import APILoggerSize
+            APILoggerSize(config['logs']['max_size']['size'])
+
+        if config['https']['enabled']:
+            import ssl
+            from api.api_exception import APIError
+
+            ciphers = config['https']['ssl_ciphers'] or DEFAULT_SSL_CIPHERS
+            context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+            try:
+                context.set_ciphers(ciphers)
+            except ssl.SSLError as exc:
+                try:
+                    context.set_ciphers(ciphers.upper())
+                except ssl.SSLError:
+                    raise APIError(2003, details=f'No usable cipher in https.ssl_ciphers: {ciphers}') from exc
     except Exception as exc:
         print(f"Configuration not valid. ERROR: {exc}")
         sys.exit(1)
@@ -592,6 +648,8 @@ if __name__ == '__main__':
 
     try:
         if args.config_file is not None:
+            if not os.path.isfile(args.config_file):
+                raise APIError(2004, details=f"'{args.config_file}' does not exist or is not a regular file")
             api_conf.update(read_yaml_config(config_file=args.config_file))
     except APIError as e:
         print(f"Error when trying to start the Wazuh API. {e}")
@@ -653,6 +711,15 @@ if __name__ == '__main__':
         except APIError as e:
             print(f"Error when trying to start the Wazuh API. {e}")
             sys.exit(1)
+
+    # Check the configured addresses as the service user while still in the foreground, so an
+    # address this host can never bind fails the launch instead of only the daemon.
+    try:
+        _check_bind_addresses(uvicorn_params['host'], uvicorn_params['port'])
+    except OSError as e:
+        logger.error(e)
+        print(f"Error when trying to start the Wazuh API. {e}")
+        sys.exit(1)
 
     # Daemonize unless running in the foreground (pyDaemon exits the parent with 0 and sends stdout
     # and stderr to /dev/null, so every start-up check must come before it)

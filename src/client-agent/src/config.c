@@ -119,6 +119,13 @@ int ClientConf(const char *cfgfile)
     if (ReadConfig(ATAMPERING, cfgfile, atc, NULL) < 0) {
         return OS_INVALID;
     }
+
+    /* The group's shared agent.conf, read after ossec.conf so a value it sets wins: that is the order
+     * the package's uninstaller (prerm/%preun) enforces it in. Without this read, a group that turned
+     * protection on blocked the uninstall while getconfig and the module report still said "no". */
+    if (remote_conf) {
+        ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, atc, NULL);
+    }
 #endif
 
     /* Last, so it sees everything ossec.conf had to say about <ssl>. Deliberately below the
@@ -345,6 +352,17 @@ bool w_agent_validate_ssl_ca(const agent *cfg)
         return true;
     }
 
+    /* A verifying mode set by the operator (WAZUH_SSL_VERIFICATION=full or certificate on a token
+     * install) with no CA of its own and no anchor yet is not missing its CA: the enrollment token
+     * waiting on disk is about to install AGENT_ANCHOR_CA, and the post-bootstrap
+     * w_agent_resolve_ssl_posture() then makes it the CA. Refusing here would end the start before
+     * the bootstrap could run, so the check is deferred to the caller's second call, made once the
+     * bootstrap has finished. */
+    if ((!ca || *ca == '\0') && w_is_file(AGENT_ANCHOR_CA) == 0 && w_is_file(AGENT_ENROLLMENT_TOKEN_FILE) != 0) {
+        mdebug1("TLS CA check deferred: the enrollment token will install '%s'.", AGENT_ANCHOR_CA);
+        return true;
+    }
+
     /* A verifying mode without a readable CA can never connect: the https_client module
      * fails closed on this, per its own validation. */
     if (!ca || !w_is_file(ca)) {
@@ -388,6 +406,35 @@ bool w_agent_validate_ssl_ca(const agent *cfg)
     w_x509_free_all(parsed, ca_count);
 
     return true;
+}
+
+/* An agent whose anchor is missing or unreadable, with no <verification_mode> of its own and no
+ * marker saying it ever held one, resolves to 'none' exactly like a stock install that was never
+ * given trust material, and it starts and connects without checking the manager. The transport's
+ * own "TLS verification is DISABLED" warning says that much but not why, so the operator cannot
+ * tell this apart from a choice somebody made. Named here, with the file and the fix.
+ *
+ * Not part of w_agent_validate_ssl_ca(): that runs before the enrollment-token bootstrap, so it
+ * would fire on the first boot of every token install, just before the bootstrap writes the anchor
+ * and the posture is resolved again. */
+void w_agent_warn_unverified_without_anchor(const agent *cfg)
+{
+    if (cfg->ssl.verification_mode != AGENT_VERIFY_NONE || cfg->ssl.verification_mode_explicit) {
+        return;
+    }
+
+    if (w_is_file(AGENT_ANCHOR_CA) != 0) {
+        return;
+    }
+
+#ifndef WIN32
+    /* (4126) already named the anchor, and a better fix, at startup. */
+    if (IsFile(AGENT_DELIVERED_CA) == 0 && IsLink(AGENT_DELIVERED_CA) != 0) {
+        return;
+    }
+#endif
+
+    mwarn(AG_SSL_NONE_NO_ANCHOR, AGENT_ANCHOR_CA);
 }
 
 // Helper for translating the verification_mode enum to a string for JSON output.

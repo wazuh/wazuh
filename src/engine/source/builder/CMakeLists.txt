@@ -127,12 +127,13 @@ add_executable(builder_utest
 	${UNIT_SRC_DIR}/policy/factory_test.cpp
 	${UNIT_SRC_DIR}/policy/assetBuilder_test.cpp
 	${UNIT_SRC_DIR}/builders/helperParser_test.cpp
+	# Schema type compatibility through the production build path (real Schema + registry)
+	${UNIT_SRC_DIR}/builders/dateNanosCompat_test.cpp
 	# # Filter Builders
 	${UNIT_SRC_DIR}/builders/opfilter/filter_test.cpp
 	${UNIT_SRC_DIR}/builders/opfilter/exists_test.cpp
 	${UNIT_SRC_DIR}/builders/opfilter/startsWith_test.cpp
 	${UNIT_SRC_DIR}/builders/opfilter/endsWith_test.cpp
-	${UNIT_SRC_DIR}/builders/opfilter/intCmp_test.cpp
 	${UNIT_SRC_DIR}/builders/opfilter/numberCmp_test.cpp
 	${UNIT_SRC_DIR}/builders/opfilter/strCmp_test.cpp
 	${UNIT_SRC_DIR}/builders/opfilter/regex_test.cpp
@@ -164,6 +165,7 @@ add_executable(builder_utest
 	${UNIT_SRC_DIR}/builders/opmap/networkCommunityId_test.cpp
 	${UNIT_SRC_DIR}/builders/opmap/arrayObj_to_MapKv_test.cpp
 	${UNIT_SRC_DIR}/builders/opmap/array_extract_key_obj_test.cpp
+	${UNIT_SRC_DIR}/builders/opmap/arrayToObject_diff_test.cpp
 
 	# Enrichment Builders
 	${UNIT_SRC_DIR}/builders/enrichment/geo_test.cpp
@@ -173,6 +175,7 @@ add_executable(builder_utest
 	# # Transform Builders
 	${UNIT_SRC_DIR}/builders/optransform/strTransform_test.cpp
 	${UNIT_SRC_DIR}/builders/optransform/jsonTransform_test.cpp
+	${UNIT_SRC_DIR}/builders/optransform/deleteFieldsWithValue_diff_test.cpp
 	${UNIT_SRC_DIR}/builders/optransform/array_test.cpp
 	${UNIT_SRC_DIR}/builders/optransform/objectGet_test.cpp
 	# ${UNIT_SRC_DIR}/builders/optransform/windows_test.cpp
@@ -198,6 +201,7 @@ target_link_libraries(builder_utest
 	PRIVATE
 	builder
 	builder::mocks
+	schemf
 	schemf::mocks
 	cmstore::mocks
 	store::mocks
@@ -222,6 +226,8 @@ set(BENCH_SRC_DIR ${SRC_DIR}/builders/enrichment/benchmark/src/)
 
 add_executable(builder_benchmark
     ${BENCH_SRC_DIR}/geoEnrichment_bench.cpp
+    ${SRC_DIR}/builders/opmap/benchmark/src/stringReplace_bench.cpp
+    ${SRC_DIR}/builders/opmap/benchmark/src/arrayToObject_bench.cpp
 )
 target_include_directories(builder_benchmark
     PRIVATE
@@ -235,5 +241,8 @@ target_link_libraries(builder_benchmark
     benchmark::benchmark
     benchmark::benchmark_main
 )
+
+# Stage benchmark of the indexer output (a diagnostic, not the performance gate)
+add_subdirectory(benchmark)
 
 endif(ENGINE_BUILD_BENCHMARK)

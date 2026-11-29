@@ -20,17 +20,15 @@ int* __wrap_wdb_disconnect_agents(int keepalive, const char* sync_status, __attr
     return mock_ptr_type(int*);
 }
 
+void (*wdb_get_agent_info_hook)(int id) = NULL;
+
 cJSON* __wrap_wdb_get_agent_info(int id, __attribute__((unused)) int* sock)
 {
     check_expected(id);
+    if (wdb_get_agent_info_hook) {
+        wdb_get_agent_info_hook(id);
+    }
     return mock_ptr_type(cJSON*);
-}
-
-int* __wrap_wdb_get_agents_by_connection_status(const char* status, __attribute__((unused)) int* sock)
-{
-    check_expected(status);
-
-    return mock_ptr_type(int*);
 }
 
 rb_tree* __wrap_wdb_get_all_agents_rbtree(__attribute__((unused)) int* sock)
@@ -113,6 +111,12 @@ char* __wrap_wdb_get_agent_group(int id, __attribute__((unused)) int* wdb_sock)
 cJSON* __wrap_wdb_get_distinct_agent_groups(__attribute__((unused)) int* sock)
 {
     return mock_ptr_type(cJSON*);
+}
+
+time_t __wrap_get_agent_date_added(int agent_id)
+{
+    check_expected(agent_id);
+    return mock_type(time_t);
 }
 
 int __wrap_wdb_insert_agent(int id,

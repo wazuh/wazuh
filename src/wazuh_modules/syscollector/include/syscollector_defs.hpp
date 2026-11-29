@@ -53,6 +53,9 @@
     FRIEND_TEST(SyscollectorIdentityTest, VDRecoveryAttachesTheDataContext);                                           \
     FRIEND_TEST(SyscollectorIdentityTest, PlainRecoveryLeavesTheVDContextAlone);                                       \
     FRIEND_TEST(SyscollectorIdentityTest, DeferredVDRecoveryDoesNotAttachContext);                                     \
+    FRIEND_TEST(SyscollectorIdentityTest, VDRecoveryClearsTheMismatchesStoredByThePlainProtocol);                      \
+    FRIEND_TEST(SyscollectorIdentityTest, PlainRecoveryLeavesTheStoredMismatchesToItsClean);                           \
+    FRIEND_TEST(SyscollectorIdentityTest, FailedVDCleanKeepsTheStoredMismatches);                                      \
     FRIEND_TEST(SyscollectorIdentityTest, IdentityChangedQueryReportsAChangedId);                                      \
     FRIEND_TEST(SyscollectorIdentityTest, IdentityChangedQueryIgnoresAnUnchangedId);                                   \
     FRIEND_TEST(SyscollectorIdentityTest, IdentityChangedQueryReportsAnUnknownId);                                     \
@@ -78,13 +81,38 @@
     FRIEND_TEST(SyscollectorIdentityTest, RefusedRecoveryDataCleanStampsAndMovesOn);                                   \
     FRIEND_TEST(SyscollectorIdentityTest, StopBetweenTablesLeavesTheRestUnstamped);                                    \
     FRIEND_TEST(SyscollectorIdentityTest, RecoveryInterruptedByStopLeavesTheTableUnstamped);                           \
+    FRIEND_TEST(SyscollectorIdentityTest, RecoveryLogsCompletedWhenTheQueueRunsDry);                                   \
+    FRIEND_TEST(SyscollectorIdentityTest, RecoveryLogsStillQueuedWhenTheCycleReachedItsBlockLimit);                    \
+    FRIEND_TEST(SyscollectorIdentityTest, RecoveryLogsStillQueuedWhenTheVDProtocolReachedItsBlockLimit);               \
+    FRIEND_TEST(SyscollectorIdentityTest, RecoveryLogsInterruptedWhenTheCycleWasStoppedBetweenBlocks);                 \
+    friend class SyscollectorBaselineTest;                                                                             \
+    FRIEND_TEST(SyscollectorBaselineTest, ReenabledCollectorRefillsItsTableWithoutReporting);                          \
+    FRIEND_TEST(SyscollectorBaselineTest, ReenabledCollectorReportsWhenFirstScanEventsAreRequested);                   \
+    FRIEND_TEST(SyscollectorBaselineTest, CollectorDisabledSinceInstallIsNotReportedWhenEnabled);                      \
+    FRIEND_TEST(SyscollectorBaselineTest, CleanupClearsTheBaselineOfTheTablesItEmpties);                               \
+    FRIEND_TEST(SyscollectorBaselineTest, TaskSkippedByAStopLeavesItsTableWithoutBaseline);                            \
+    FRIEND_TEST(SyscollectorBaselineTest, TaskThatThrowsLeavesItsTableWithoutBaseline);                                \
+    FRIEND_TEST(SyscollectorBaselineTest, ConcurrentMetadataWritesKeepEveryKey);                                       \
+    FRIEND_TEST(SyscollectorBaselineTest, SyncSessionDoesNotArmTheVDMarker);                                           \
+    FRIEND_TEST(SyscollectorBaselineTest, FirstScanSessionArmsTheVDMarker);                                            \
+    FRIEND_TEST(SyscollectorBaselineTest, DisabledLaneAtStartClearsTheVDMarkerAndHoldsTheLane);                        \
+    FRIEND_TEST(SyscollectorBaselineTest, PendingRearmHoldsTheVDSession);                                              \
+    FRIEND_TEST(SyscollectorBaselineTest, RearmWaitsForACompleteScan);                                                 \
+    FRIEND_TEST(SyscollectorBaselineTest, RearmResendsTheVDInventoryAsOneFirstScan);                                   \
+    FRIEND_TEST(SyscollectorBaselineTest, FailedRequeueKeepsTheRearmPending);                                          \
+    FRIEND_TEST(SyscollectorBaselineTest, StopDuringTheRearmKeepsItPending);                                           \
+    FRIEND_TEST(SyscollectorBaselineTest, RequeuedLaneIsReleasedUntilTheFirstScanLands);                               \
+    FRIEND_TEST(SyscollectorBaselineTest, NextRunRequeuesALaneWhoseFirstScanNeverLanded);                              \
+    FRIEND_TEST(SyscollectorBaselineTest, TaskWithAFailedRowWriteLeavesItsTableWithoutBaseline);                       \
+    FRIEND_TEST(SyscollectorBaselineTest, RearmHeldByAnIncompleteScanIsWarned);                                        \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_LocalTransportUnavailableWithinToleranceLogsDeferred);                 \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_LocalTransportUnavailableAtToleranceLogsDeferred);                     \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_LocalTransportUnavailablePastToleranceLogsWarning);                    \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_GenericFailureWithinToleranceLogsDeferred);                            \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_GenericFailurePastToleranceLogsWarning);                               \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_VDGenericFailureWithinToleranceLogsDeferred);                          \
-    FRIEND_TEST(SyscollectorImpTest, SyncModule_VDGenericFailurePastToleranceLogsWarning)
+    FRIEND_TEST(SyscollectorImpTest, SyncModule_VDGenericFailurePastToleranceLogsWarning);                             \
+    FRIEND_TEST(SyscollectorImpTest, SyncModule_VDFeedNotReadyLogsDeferredEvenPastTolerance)
 #else
 #define SYSCOLLECTOR_FRIEND_TEST_DECLARATIONS
 #endif // SYSCOLLECTOR_UNIT_TESTING

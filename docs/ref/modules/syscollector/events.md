@@ -47,6 +47,9 @@ All Syscollector events share a common structure:
 | `memory_total` | `host.memory.total` |
 | `memory_free` | `host.memory.free` |
 | `memory_used` | `host.memory.used` |
+| *(derived, not stored)* | `host.memory.usage` |
+
+Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `memory_used / memory_total`, a fraction between `0` and `1` (not a percentage), and is `null` when the total is unknown.
 
 ```json
 {
@@ -65,9 +68,10 @@ All Syscollector events share a common structure:
                 "speed": 2904
             },
             "memory": {
-                "free": 2257872,
-                "total": 4972208,
-                "used": 54
+                "free": 2311041024,
+                "total": 5091541000,
+                "usage": 0.5461,
+                "used": 2780499976
             },
             "serial_number": "Intel Corporation"
         }
@@ -456,6 +460,8 @@ All Syscollector events share a common structure:
 | `login_tty` | `login.tty` |
 | `login_type` | `login.type` |
 
+On macOS, `user.groups` holds the account's primary group, the local groups that list the account as a member, and the groups a directory service such as Active Directory or LDAP gives the account, as `getgrouplist()` returns them. A local group the account reaches only through local nested groups is not listed, so a group that nests `everyone` does not change every account. A local group that nests a group of the directory service, directly or through other local groups, as `admin` does with the groups chosen in "Allow administration by", is listed for the accounts that are in that directory group. `group.users` follows the same rule. `user.roles` follows every nested group, as `sudo` does. When the group memberships cannot be read after the accounts were listed, the users and groups inventories are not updated in that scan (an error is logged) and keep their stored values; the next scan reads the directory again. A local group record that cannot be read in a scan is treated as having no members in that scan, so the accounts that list it as a group other than their primary group lose it in `user.groups` and `group.users` (an account whose primary group it is keeps it); a user record that cannot be read only loses the memberships listed by GUID. The accounts and groups stay in the inventory, and these changes are reported as modified, and again when the record reads again. When no group or user record can be read, including when the directory returns none, the memberships count as unreadable.
+
 On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2` database and any session open at scan time, and is `null` where the host records none. `user.auth_failures.count` counts the `btmp` records, including the rotated generation, that are newer than the account's last login, and is `-1` (not collected) where the host keeps no usable record of either; `user.auth_failures.timestamp` is `null` when no failure is counted.
 
 ```json
@@ -552,7 +558,9 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "is_hidden": false,
             "name": "daemon",
             "users": [
-                "daemon:pollinate:vboxadd"
+                "daemon",
+                "pollinate",
+                "vboxadd"
             ],
             "uuid": null
         }
@@ -774,12 +782,16 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 
 ## Event Processing
 
-Syscollector events are processed by the Inventory Harvester and stored directly in Wazuh Indexer without going through traditional rule processing, since they represent inventory state rather than security events.
+Syscollector produces two kinds of events from each detected change:
+
+- **Stateful documents** (the ECS documents described above, without the `collector`/`module`/`event` wrapper) are validated against the index schema, subject to the manager's document limits, and queued in the local sync database. They reach the manager in Agent Sync Protocol sessions sent over the agent's HTTPS connection to remoted, which forwards them to the [Inventory Sync Server](../inventory-sync-server/README.md). It writes them directly to the `wazuh-states-inventory-*` indices of the Wazuh Indexer without going through the engine's rule processing, since they represent inventory state rather than security events. Syscollector's VD sessions (packages, OS and hotfixes) also drive the vulnerability scan.
+- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. They are not generated for an agent's very first scan when `notify_first_scan` is `no`, nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters).
 
 ## Integration
 
 Access syscollector inventory data through:
 
-- **Wazuh API**: REST endpoints for querying current inventory state
 - **Wazuh Dashboard**: Built-in inventory visualization
-- **Direct Database**: Query Wazuh Indexer for raw event data
+- **Wazuh Indexer**: Query the `wazuh-states-inventory-*` indices directly
+
+The manager's REST API has no inventory endpoints in this version.

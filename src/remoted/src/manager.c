@@ -16,6 +16,7 @@
 #include "wazuhdb_queries_op.h"
 #include "os_net.h"
 #include "sha256_op.h"
+#include "agent_metadata_db.h"
 #include <pthread.h>
 
 #if defined(__FreeBSD__) || defined(__MACH__)
@@ -448,6 +449,9 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
             if (OS_SUCCESS == lookfor_agent_group(key->id, data->message, &data->group, wdb_sock)) {
                 group_t *aux = NULL;
 
+                /* The legacy event header reads the groups from the metadata cache. */
+                agent_meta_set_groups(key->id, data->group);
+
                 w_mutex_lock(&files_mutex);
 
                 if (aux = OSHash_Get_ex(groups, data->group), !aux) {
@@ -622,7 +626,12 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     if (!is_multigroup || create_merged) {
         if (create_merged) {
             if (disk_storage) {
-                if (finalfp = wfopen(merged_tmp, "w"), finalfp == NULL) {
+                /* merged.mg is 0660, the mode the cluster syncs it with */
+                int oldmask = umask(0007);
+                finalfp = wfopen(merged_tmp, "w");
+                umask(oldmask);
+
+                if (finalfp == NULL) {
                     merror("Unable to create merged file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                     return;
                 }
@@ -666,7 +675,11 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                 if (disk_storage) {
                     OS_MoveFile(merged_tmp, merged);
                 } else {
-                    if (finalfp = wfopen(merged, "w"), finalfp == NULL) {
+                    int oldmask = umask(0007);
+                    finalfp = wfopen(merged, "w");
+                    umask(oldmask);
+
+                    if (finalfp == NULL) {
                         merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged, errno, strerror(errno));
                         os_free(finalbuf);
                         return;

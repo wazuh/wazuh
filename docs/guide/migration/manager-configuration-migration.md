@@ -58,8 +58,9 @@ Replace `<ossec_config>` with `<wazuh_config>` throughout the file.
 ### Strict XML
 
 5.0 parses `wazuh-manager.conf` as **well-formed XML** validated against a JSON Schema
-(`/etc/wazuh-manager/wazuh-manager.schema.json`; `bin/wazuh-manager-conf validate` reports the same verdict the
-daemons apply). Constructs the 4.x parser tolerated are now rejected at startup, each reported as
+(`/etc/wazuh-manager/wazuh-manager.schema.json`; `bin/wazuh-manager-conf validate` reports the verdict the
+daemons apply to the file, durations and sizes included; `bin/wazuh-manager-control check` adds the credential
+check and every daemon's own `-t`, which is everything a start checks). Constructs the 4.x parser tolerated are now rejected at startup, each reported as
 `(1244): Invalid configuration at '<pointer or file>': <detail>`:
 
 - **A single root.** Multiple sibling `<wazuh_config>` blocks are no longer merged — keep one root.
@@ -72,6 +73,12 @@ daemons apply). Constructs the 4.x parser tolerated are now rejected at startup,
   (`/remote/connection: unknown option`), as are duplicated elements the schema declares unique.
 - **Booleans are `yes`/`no`**, checked strictly; numbers must be digits; every option is typed by the
   schema (see the [generated reference](../../ref/configuration/manager/reference.md)).
+- **Durations and sizes are bounded.** A size is at least one byte in any unit (`0K` is refused), a
+  duration or size has at most as many digits as its unit allows (a duration at most 999999999 seconds:
+  9 digits in seconds, 7 in minutes, 5 in hours, 4 in days, 3 in weeks), and `<remote><legacy><rids_closing_time>`
+  is at least 1 second — 4.x fell back to its default on `0`, 5.0 refuses it.
+- **Addresses are checked.** `<cluster><bind_addr>` must be a host name or an IP address, and every
+  `<indexer><hosts><host>` an `http://` or `https://` URL that names a host (an IPv6 address in brackets).
 - **`<cluster>` and `<indexer>` are required sections**, and `<cluster><key>` and `<indexer><hosts>`
   cannot be omitted within them: every manager runs as a cluster node and needs at least one indexer
   host to start `wazuh-manager-analysisd` (the installer always generates both). The 4.x
@@ -185,8 +192,9 @@ rejected and the manager will not start; there is no automatic migration.
 
 The section is preserved, but `wazuh-manager-authd` now enforces TLS 1.3 as the minimum protocol version for agent enrollment. Besides updating the certificate paths to the manager's configuration directory, this requires two additional changes:
 
-- `<ciphers>` must be a colon-separated list of TLS 1.3 ciphersuite names (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`). A 4.x-style OpenSSL cipher-list string does not match the schema's pattern, so the configuration is rejected (`(1244): Invalid configuration at '/auth/ciphers': does not satisfy 'pattern' [...]`) and the manager does not start. A `TLS_`-prefixed name that is not one of these suites passes the schema but is refused by `wazuh-manager-authd` itself (`Invalid TLS 1.3 cipher suite '<token>' in 'ciphers' option`).
+- `<ciphers>` must be a colon-separated list of TLS 1.3 ciphersuite names (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`). A 4.x-style OpenSSL cipher-list string does not match the schema's pattern, so the configuration is rejected (`(1244): Invalid configuration at '/auth/ciphers': does not satisfy 'pattern' [...]`) and the manager does not start. Any other name, a `TLS_`-prefixed one included, is the same schema error: the pattern lists exactly these five suites.
 - `<ssl_auto_negotiate>` was removed entirely. Leaving it in place is now an unknown option (`ERROR: (1244): Invalid configuration at '/auth/ssl_auto_negotiate': unknown option (does not satisfy 'additionalProperties') [...]`) and blocks the manager from starting.
+- `<use_password>` now defaults to `yes` (it was `no` in 4.x). A migrated `<auth>` section that does not set it starts requiring the shared enrollment password: the master generates one in `/etc/wazuh-manager/authd.pass` at its first start when the file does not exist, and agents enrolling on port 1515 must present it. Set `<use_password>no</use_password>` explicitly to keep enrolling without a password.
 
 **4.x:**
 ```xml
@@ -227,8 +235,9 @@ The following 4.x sections must be removed. The 5.0 schema admits only the secti
 `logging`, `remote`, `auth`, `wdb`, `vulnerability-detection`, `indexer`, `task-manager` and
 `cluster`, so leaving any of these in place is a **startup error**:
 `(1244): Invalid configuration at '/<section>': unknown option (does not satisfy 'additionalProperties') [...]`
-(or `duplicate element <section>` when the block is repeated, as `<localfile>` and `<wodle>` usually
-are), and `wazuh-manager-control start` starts nothing.
+(the same message when the block is repeated, as `<localfile>` and `<wodle>` usually are;
+`duplicate element <section>` is reported only for a repeated section 5.0 does know, such as
+`<global>`), and `wazuh-manager-control start` starts nothing.
 
 | Section | Notes |
 |---------|-------|
@@ -287,7 +296,7 @@ In 4.x the section had an `<enabled>` flag. In 5.0 the indexer connection is alw
 
 **Certificate paths changed**
 
-In 4.x the certificates pointed to Filebeat's certificate directory. In 5.0, Filebeat is no longer used, the manager connects to the indexer directly, so the paths must point to the manager's own certificates.
+In 4.x the certificates pointed to Filebeat's certificate directory. In 5.0, Filebeat is no longer used, the manager connects to the indexer directly, so the paths must point to the manager's own certificates. The 5.0 manager needs only the indexer's CA: it authenticates with the `wazuh-manager` user and the indexer password from the keystore, so `<certificate>` and `<key>` are left out unless the indexer requires client certificates ([Indexer Client configuration](../../ref/modules/indexer_client/configuration.md#client-certificate)).
 
 **4.x:**
 ```xml
@@ -316,15 +325,13 @@ In 4.x the certificates pointed to Filebeat's certificate directory. In 5.0, Fil
     <certificate_authorities>
       <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
     </certificate_authorities>
-    <certificate>/etc/wazuh-manager/certs/indexer-connector.pem</certificate>
-    <key>/etc/wazuh-manager/certs/indexer-connector-key.pem</key>
   </ssl>
 </indexer>
 ```
 
 > [!NOTE]
-> The 5.0 installer generates the `<indexer>` section with these absolute paths, in the manager's
-> configuration directory `/etc/wazuh-manager`. Keep them there: every TLS path the manager is configured
+> The 5.0 installer generates the `<indexer>` section with this absolute path, in the manager's
+> configuration directory `/etc/wazuh-manager`. Keep it there: every TLS path the manager is configured
 > with must name a file directly inside `/etc/wazuh-manager/certs`. A relative path resolves against the
 > installation directory `/var/wazuh-manager`, so it is outside `certs/`, and the start is refused
 > (`Invalid credentials. Exiting`). The schema accepts such a path; the credential check does not. See
@@ -348,6 +355,14 @@ cluster is always active: a 4.x standalone manager (`<disabled>yes</disabled>`) 
 The other 4.x options carry over: `<name>`, `<node_name>`, `<node_type>`, `<key>`, `<port>`,
 `<bind_addr>`, `<nodes>` and `<hidden>`. `<key>` is now mandatory and must be exactly 32 alphanumeric
 characters; `<hidden>` is still accepted but has no effect.
+
+> **Warning: set `<bind_addr>` and `<nodes>` explicitly.** Their 5.0 defaults are loopback:
+> `bind_addr` defaults to `127.0.0.1` and `nodes` to a single `127.0.0.1`, and the generated
+> configuration of a fresh 5.0 install writes the same values. A 4.x block that relied on 4.x
+> defaults by leaving either out gets these instead: a master without `<bind_addr>` listens on
+> loopback only, so no worker on another host can join, and a worker without `<nodes>` dials
+> `127.0.0.1` instead of the master. Write the master's address in `<bind_addr>` on the master and
+> in `<nodes>` on every node.
 
 **4.x:**
 ```xml
@@ -578,6 +593,7 @@ manager is still up and leaves it running. Remove these 4.x options:
 |--------|-------|
 | `https.ssl_protocol` | No longer configurable |
 | `experimental_features` | Experimental features toggle removed |
+| `drop_privileges` | The API always runs as `wazuh-manager`; only `wazuh-manager-apid -r` keeps root |
 | `upload_configuration.integrations` (`virustotal.public_key`) | VirusTotal is no longer configured in the manager — see [VirusTotal migration](virustotal-migration.md) |
 
 ```yaml
@@ -655,6 +671,11 @@ The following interval settings are new in 5.0 and appear in the `intervals.mast
 | `sync_disconnected_agent_cluster_name_delay` | `300` | Seconds the master waits before its one-time sync of the cluster name of disconnected agents (once per `wazuh-manager-clusterd` start) |
 | `metrics_frequency` | `600` | Seconds between metrics snapshots written to the indexer; `0` disables them, and a value below `600` is raised to `600` |
 | `metrics_bulk_size` | `100` | Documents per bulk request when a metrics snapshot is written |
+
+`metrics_frequency` and `metrics_bulk_size` are internal `cluster.json` intervals like the others in this
+table, read by the master's metrics snapshot task: they are not operator options, have no
+`wazuh-manager.conf` or `api.yaml` counterpart, and the installed `cluster.json` is replaced on every
+installation and upgrade.
 
 ### New `common` section
 

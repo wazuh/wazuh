@@ -51,6 +51,7 @@ void expect_wfopen(const char * __filename, const char * __modes, FILE *ret);
 
 FILE *__wrap_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode);
 void expect_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode, FILE *ret);
+void expect_w_fopen_nofollow_errno(const char * basedir, const char * filename, const char * mode, FILE *ret, int error);
 FILE *__wrap_w_fopen_vetted_follow(const char * path, const char * mode);
 void expect_w_fopen_vetted_follow(const char * path, const char * mode, FILE *ret);
 
@@ -69,9 +70,9 @@ void expect_wreaddir_call(const char *dir, char **files);
 #ifndef WIN32
 off_t __wrap_FileSize(const char * path);
 #else
-DWORD __wrap_FileSizeWin(const char * file);
+int64_t __wrap_FileSizeWin(const char * file);
 #endif
-void expect_FileSize(const char *path, int ret);
+void expect_FileSize(const char *path, int64_t ret);
 
 int __wrap_rename_ex(const char *source, const char *destination);
 void expect_rename_ex(const char *source, const char *destination, int ret);

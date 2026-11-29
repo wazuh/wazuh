@@ -23,6 +23,8 @@
 ///< Size of hash table to save the status file
 #define LOCALFILES_TABLE_SIZE 40
 
+#define FILE_HEAD_SIZE 4096
+
 ///< JSON path wich contains the files position of last read
 #ifdef WIN32
 #define LOCALFILE_STATUS "queue\\logcollector\\file_status.json"
@@ -261,8 +263,9 @@ typedef struct w_msg_queue_t
     w_queue_t* msg_queue;
     pthread_mutex_t mutex;
     pthread_cond_t available;
-    time_t last_warned;              ///< Last time the "queue is full" warning fired for this target
-    unsigned long dropped_since_warning; ///< Lines dropped for this target since last_warned
+    time_t last_warned;              ///< Last time a "queue is full" or "accepting lines again" warning fired for this target
+    unsigned long dropped_since_warning; ///< Lines dropped for this target and not yet reported
+    const char * target_name;        ///< Cached on push so pop can name the target in the recovery warning
 } w_msg_queue_t;
 
 /* Hash table of queues */
@@ -293,6 +296,8 @@ typedef struct file_status
     int64_t offset;      ///< Position to read
     EVP_MD_CTX* context; ///< It stores the hashed data calculated so far
     os_sha1 hash;        ///< Content file SHA1 hash
+    int64_t head_offset; ///< Bytes covered by head_hash, up to FILE_HEAD_SIZE
+    os_sha1 head_hash;   ///< SHA1 hash of the first head_offset bytes
 } os_file_status_t;
 
 extern w_input_range_t* w_input_threads_range;
@@ -396,6 +401,14 @@ void w_macos_release_log_show(void);
  * @brief This function is called to release macOS log's "stream" resources
  */
 void w_macos_release_log_stream(void);
+
+/**
+ * @brief Reads the macOS `log` output every MACOS_LOG_READ_INTERVAL_MS until its process stops
+ *
+ * @param arg Unused
+ * @return NULL
+ */
+void * w_macos_log_reader(void * arg);
 #endif
 
 #endif /* LOGREADER_H */

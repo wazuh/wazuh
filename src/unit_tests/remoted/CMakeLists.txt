@@ -31,7 +31,7 @@ list(APPEND remoted_flags "-Wl,--wrap,_mdebug2 -Wl,--wrap,_mdebug1 -Wl,--wrap,w_
                             -Wl,--wrap,wdb_update_agent_data -Wl,--wrap,linked_queue_push_ex \
                             -Wl,--wrap,wdb_update_agent_connection_status -Wl,--wrap,wdb_update_agent_status_code -Wl,--wrap,SendMSG -Wl,--wrap,StartMQ \
                             -Wl,--wrap,get_ipv4_string -Wl,--wrap,get_ipv6_string \
-                            -Wl,--wrap,wdb_get_agent_group -Wl,--wrap,compare_wazuh_versions \
+                            -Wl,--wrap,wdb_get_agent_group -Wl,--wrap,compare_wazuh_versions -Wl,--wrap,agent_meta_set_groups \
                             -Wl,--wrap,wdb_set_agent_groups_csv -Wl,--wrap,w_is_single_node \
                             -Wl,--wrap,wdb_get_agent_info \
                             -Wl,--wrap,rem_inc_send_ack -Wl,--wrap,rem_inc_recv_ctrl_request -Wl,--wrap,rem_inc_recv_ctrl_keepalive \
@@ -62,7 +62,7 @@ list(APPEND remoted_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,accep
                             -Wl,--wrap,uhttp_client_reset_headers -Wl,--wrap,uhttp_client_add_header \
                             -Wl,--wrap,uhttp_post \
                             -Wl,--wrap,batch_queue_enqueue_ex \
-                            -Wl,--wrap,w_mutex_lock -Wl,--wrap,w_mutex_unlock -Wl,--wrap,getDefine_Int -Wl,--wrap,getDefine_Int_default \
+                            -Wl,--wrap,w_mutex_lock -Wl,--wrap,w_mutex_unlock -Wl,--wrap,getDefine_Int -Wl,--wrap,getDefine_Int_default -Wl,--wrap,getDefine_Int_nonfatal \
                             -Wl,--wrap,wnotify_add -Wl,--wrap,SendMSG -Wl,--wrap,rem_inc_recv_events \
                             -Wl,--wrap,rem_inc_recv_discarded -Wl,--wrap,rem_inc_recv_events_failed \
                             -Wl,--wrap,rem_inc_recv_upgrade_ack -Wl,--wrap,rem_inc_send_ack \
@@ -111,12 +111,22 @@ list(APPEND remoted_flags "-Wl,--wrap,time -Wl,--wrap,rem_get_input_bytes_used -
 list(APPEND remoted_names "test_remcom")
 list(APPEND remoted_flags "-Wl,--wrap,rem_create_state_json -Wl,--wrap,OS_BindUnixDomain -Wl,--wrap,select -Wl,--wrap,close -Wl,--wrap,accept \
                            -Wl,--wrap,OS_RecvSecureTCP -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,getRemoteConfig \
-                           -Wl,--wrap,assign_group_to_agent -Wl,--wrap,getpid \
+                           -Wl,--wrap,assign_group_to_agent -Wl,--wrap,req_sender -Wl,--wrap,getpid \
                            -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,w_query_agentd \
                            ${DEBUG_OP_WRAPPERS}")
 
+# request.c is included by the test (its dispatcher is static); the request table is real, only the
+# keystore lookup, its lock and the answer written back to the local caller are wrapped.
+list(APPEND remoted_names "test_request")
+list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,key_lock_read -Wl,--wrap,key_unlock \
+                           -Wl,--wrap,w_get_agent_net_protocol_from_keystore \
+                           -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,w_query_agentd")
+
 list(APPEND remoted_names "test_queue")
 list(APPEND remoted_flags "-Wl,--wrap,rem_inc_recv_discarded -Wl,--wrap,_mdebug2 -Wl,--wrap,_mwarn -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop")
+
+list(APPEND remoted_names "test_agent_metadata_db")
+list(APPEND remoted_flags "-W -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,w_query_agentd")
 
 list(APPEND remoted_names "test_legacy_task_delivery")
 list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,close -Wl,--wrap,getpid -Wl,--wrap,sleep \
@@ -154,7 +164,7 @@ foreach(counter RANGE ${count})
     # wrap -- even a test that never calls the code path. Harmless where it is not needed.
     target_link_libraries(
         ${remoted_test_name}
-        "-Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,remoted_module_tls_ca_matches_leaf -Wl,--wrap,remoted_module_tls_leaf_signer_pem"
+        "-Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,remoted_module_tls_ca_matches_leaf -Wl,--wrap,remoted_module_tls_leaf_signer_pem -Wl,--wrap,remoted_module_validate_tls -Wl,--wrap,remoted_module_init_tls_library"
     )
 
     if(NOT remoted_test_flags STREQUAL " ")

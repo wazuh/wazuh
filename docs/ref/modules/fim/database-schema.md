@@ -2,6 +2,8 @@
 
 The FIM module uses multiple database schemas to store and manage file integrity monitoring data. The architecture includes both local FIMDB databases for state comparison and sync protocol databases for reliable message persistence.
 
+> **`db_status_field_dm`:** every table synchronized through DBSync also has the column `db_status_field_dm INTEGER DEFAULT 1` in the live database. DBSync adds it at start for change detection; it is internal and not part of the DDL shown here.
+
 ## Wazuh Common Schema (WCS)
 
 The schemas according to the Wazuh Common Schema (WCS) are available in `src/external/indexer-plugins` and are downloaded during the agent build process as part of external dependencies (`make deps`):
@@ -218,7 +220,7 @@ CREATE TABLE IF NOT EXISTS persistent_queue (
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `id` | TEXT | - | Unique identifier for FIM entry (SHA1 hash of file path) |
+| `id` | TEXT | - | Unique identifier for FIM entry (SHA1 of the file path; for registry rows, SHA1 of `arch:path` for keys and `path:arch:value` for values, with `arch` as a number: `0` for the 32-bit view, `1` for the 64-bit view) |
 | `idx` | TEXT | - | Index identifier for grouping related entries |
 | `data` | TEXT | - | JSON serialized FIM data |
 | `operation` | INTEGER | - | Type of operation (0=CREATE, 1=UPDATE, 2=DELETE) |
@@ -242,10 +244,24 @@ enum class SyncStatus : int {
 
 ```c
 enum class CreateStatus : int {
-    EXISTING = 0,     // Message existed prior to current session
-    NEW = 1,          // Message newly created during current session
-    NEW_DELETED = 2   // Message created then deleted before sync
+    EXISTING = 0,     // Message may already be known to the manager
+    NEW = 1,          // Message created and never part of a session
+    NEW_DELETED = 2   // Message created, then deleted while its creation was being synchronized
 };
+```
+
+A `DELETE` of a `NEW` message that is still pending removes both, since the manager never saw the creation. Once a message has been part of a session it is `EXISTING`, whether the session succeeded or failed, because a failed session may still have been applied by the manager; its later `DELETE` is always sent.
+
+### Integrity Progress Table
+
+The same database also holds a table used by the sync protocol's integrity checks:
+
+```sql
+CREATE TABLE IF NOT EXISTS integrity_progress (
+    idx TEXT PRIMARY KEY NOT NULL,
+    mismatches INTEGER NOT NULL,
+    last_mismatch_ms INTEGER NOT NULL
+);
 ```
 
 ---

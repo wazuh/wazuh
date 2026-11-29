@@ -344,7 +344,7 @@ TEST(ShutdownRace, StopSequenceSurvivesAnInFlightForward)
         });
 
     HttpServerConfig config;
-    config.port = static_cast<std::uint16_t>(20000 + (::getpid() % 10000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = cert.certPath;
     config.privateKeyPath = cert.keyPath;
     server->start(config);
@@ -445,7 +445,7 @@ TEST(ShutdownRace, StopSequenceSurvivesAnInFlightStream)
         remoted::http::ResponseMode::Streamable);
 
     HttpServerConfig config;
-    config.port = static_cast<std::uint16_t>(24000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     server->start(config);
@@ -500,7 +500,7 @@ TEST(ShutdownRace, StopSequenceSurvivesConnectionsAcceptedButNeverWritten)
         auto server = makeHttpServer();
 
         HttpServerConfig config;
-        config.port = static_cast<std::uint16_t>(26000 + ((::getpid() + iteration) % 5000));
+        config.port = remoted::test::findFreePort();
         config.certificatePath = certOpt->certPath;
         config.privateKeyPath = certOpt->keyPath;
         server->start(config);
@@ -647,11 +647,14 @@ TEST(ShutdownRace, StopSequenceSurvivesADownloadLookupInFlight)
         Method::Post,
         "/download",
         remoted::endpoints::download::makeHandler(
-            {}, downloadMetrics, std::make_shared<remoted::control::RegistryAgentGroupSource>(registry, lookup, 60)),
+            {},
+            downloadMetrics,
+            std::make_shared<remoted::control::RegistryAgentGroupSource>(registry, lookup, 60),
+            nullptr),
         remoted::http::ResponseMode::Streamable);
 
     HttpServerConfig config;
-    config.port = static_cast<std::uint16_t>(29000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     server->start(config);
@@ -742,11 +745,12 @@ TEST(ShutdownRace, GrantedDownloadLookupAfterStopAcceptingDoesNotUseFreedPool)
         remoted::endpoints::download::makeHandler(
             resource.paths,
             downloadMetrics,
-            std::make_shared<remoted::control::RegistryAgentGroupSource>(registry, lookup, 60)),
+            std::make_shared<remoted::control::RegistryAgentGroupSource>(registry, lookup, 60),
+            nullptr),
         remoted::http::ResponseMode::Streamable);
 
     HttpServerConfig config;
-    config.port = static_cast<std::uint16_t>(30000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     server->start(config);

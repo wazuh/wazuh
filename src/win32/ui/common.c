@@ -363,7 +363,7 @@ int get_ossec_server()
      * pair whenever both are present. <agent><manager> is the 5.x block; <client>
      * is kept because a WPK upgrade never rewrites ossec.conf, and the installer
      * writes <endpoint> under whichever block a preserved 4.x file already has
-     * (InstallerScripts.vbs), matching Read_Legacy_Client()'s own precedence.
+     * (installer_conf.c), matching Read_Legacy_Client()'s own precedence.
      */
     const char *(xml_agentendpoint[]) = {"ossec_config", "agent", "manager", "endpoint", NULL};
     const char *(xml_serverendpoint[]) = {"ossec_config", "client", "server", "endpoint", NULL};
@@ -386,8 +386,8 @@ int get_ossec_server()
 
     /* Block precedence first, tag second: <agent><manager> is checked in full
      * (endpoint, then its own deprecated address) before ever looking at
-     * <client><server> -- mirrors Read_Legacy_Client()'s address_taken gate
-     * (client-config.c), which skips the legacy block entirely once <agent>
+     * <client><server> -- mirrors Settle_Legacy_Client()
+     * (legacy-client-manager.c), which drops the legacy targets once <agent>
      * has resolved anything, regardless of which tag it used. Checking
      * endpoint-anywhere before address-anywhere would let a legacy
      * <client><server><endpoint> (from an installer-patched preserved 4.x

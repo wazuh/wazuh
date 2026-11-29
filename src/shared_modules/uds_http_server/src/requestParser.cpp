@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -135,6 +136,13 @@ namespace wazuh::uds_http
             pendingName.shrink_to_fit();
             pendingValue.shrink_to_fit();
 
+            // The map keeps the last value; remember that the name repeated so a handler can still
+            // insist on exactly one. Bounded by maxHeaderCount names, inside the derived overhead.
+            if (owner->m_request.headers.count(pendingName) != 0)
+            {
+                owner->m_request.duplicateHeaders.insert(pendingName);
+            }
+
             owner->m_request.headers.insert_or_assign(std::move(pendingName), std::move(pendingValue));
             pendingName.clear();
             pendingValue.clear();
@@ -198,6 +206,7 @@ namespace wazuh::uds_http
             commitPendingHeader();
 
             owner->m_request.method = methodFrom(parser.method);
+            owner->m_methodSupported = isSupported(parser.method);
             owner->m_declaredContentLength = parser.content_length;
 
             // Chunked bodies are refused rather than supported. The peer always sends
@@ -209,10 +218,12 @@ namespace wazuh::uds_http
             {
                 owner->m_rejectStatus = 411;
             }
-            else if (parser.content_length > owner->m_limits.maxBodySize)
+            else if (parser.content_length > owner->m_limits.maxBodySize ||
+                     parser.content_length > owner->m_request.body.max_size())
             {
                 // Decided from the DECLARED length, so an oversized body is refused without reading
-                // one byte of it.
+                // one byte of it. The second bound applies even with no limit: a length no body
+                // buffer can ever hold is refused here, not discovered by a failed allocation later.
                 owner->m_rejectStatus = 413;
             }
 
@@ -236,6 +247,22 @@ namespace wazuh::uds_http
                 return HPE_USER;
             }
 
+            // Grown here rather than by append(), whose geometric growth could leave up to twice the
+            // declared length allocated: doubling, but never past the declared length, so a complete
+            // body ends with exactly the capacity a full reserve would have given it. Into a fresh
+            // buffer, because reserve() on a non-empty string may round the request up to twice its
+            // current capacity, while a fresh one is sized exactly. Only the unbounded mode gets here
+            // with spare room missing; a full reserve never runs short.
+            const auto needed = body.size() + length;
+            if (needed > body.capacity())
+            {
+                const auto declared = static_cast<std::size_t>(owner->m_declaredContentLength);
+                std::string grown;
+                grown.reserve(std::max(needed, std::min(declared, body.capacity() * 2)));
+                grown.append(body);
+                body.swap(grown);
+            }
+
             body.append(at, length);
             return 0;
         }
@@ -251,8 +278,22 @@ namespace wazuh::uds_http
                 case HTTP_PATCH: return Method::Patch;
                 default: break;
             }
-            // Any other verb is one no route can match, so routing answers 405 for it.
+            // Any other verb has no Method value: isSupported() is false for it, and routing answers
+            // 404 or 405 without matching a route.
             return Method::Get;
+        }
+
+        static bool isSupported(std::uint8_t method)
+        {
+            switch (method)
+            {
+                case HTTP_GET:
+                case HTTP_POST:
+                case HTTP_PUT:
+                case HTTP_DELETE:
+                case HTTP_PATCH: return true;
+                default: return false;
+            }
         }
 
         /**
@@ -290,7 +331,14 @@ namespace wazuh::uds_http
                 s.on_message_complete = [](llhttp_t* p)
                 {
                     of(p)->messageComplete = true;
-                    return 0;
+                    // Stop at the end of the FIRST message. One request per connection is the
+                    // contract, but a peer may still pipeline a second one into the same read:
+                    // letting llhttp run on would parse it into this same request (its target
+                    // appended to ours), pause again at its head and report HeadersReady after
+                    // the request was already complete -- a state the session never answers, so
+                    // the connection hung until a phase timeout. Whatever follows is ignored; the
+                    // response carries Connection: close.
+                    return static_cast<int>(HPE_PAUSED);
                 };
                 return s;
             }();
@@ -345,11 +393,33 @@ namespace wazuh::uds_http
         m_impl->paused = false;
         llhttp_resume(&m_impl->parser);
 
-        // Bounded: the caller has already compared declaredContentLength() against its cap, so this
-        // cannot be used to make us allocate more than one permitted body.
+        // With a finite limit the declared length is at most one permitted body (checked at the
+        // head, and by the caller against its own caps), so it is reserved whole. With none, the
+        // declared length is only the peer's word: reserve a bounded start and let onBody() grow it
+        // with the bytes that actually arrive.
         if (m_declaredContentLength > 0)
         {
-            m_request.body.reserve(static_cast<std::size_t>(m_declaredContentLength));
+            auto initial = static_cast<std::size_t>(m_declaredContentLength);
+            if (m_limits.maxBodySize == UdsHttpServerConfig::UNLIMITED_BODY_SIZE)
+            {
+                initial = std::min(initial, UNBOUNDED_INITIAL_RESERVE);
+            }
+            try
+            {
+                m_request.body.reserve(initial);
+            }
+            catch (const std::length_error&)
+            {
+                m_impl->spent = true;
+                m_rejectStatus = 413;
+                return Feed::Reject;
+            }
+            catch (...)
+            {
+                m_impl->spent = true;
+                m_rejectStatus = 500;
+                return Feed::Reject;
+            }
         }
 
         // Moved out first, so an append during execute cannot reallocate the buffer being read.
@@ -379,13 +449,20 @@ namespace wazuh::uds_http
 
     RequestParser::Feed RequestParser::interpret(int error, const char* data, std::size_t length)
     {
+        if (error == HPE_PAUSED && m_impl->messageComplete)
+        {
+            // Paused by on_message_complete: the request is whole. Any bytes after it (a pipelined
+            // request) are deliberately dropped -- see the callback.
+            return Feed::Complete;
+        }
+
         if (error == HPE_PAUSED)
         {
             // llhttp stopped inside on_headers_complete. error_pos is the resume point, so
             // everything from it to the end of the chunk is body (or the start of a pipelined
-            // request, which we do not support -- the peer sends Connection: close and one request
-            // per connection). requestParser_test pins this byte accounting exactly, because an
-            // off-by-one here would silently corrupt every body that shares a read with its head.
+            // request, which we do not serve -- parsing stops at the end of the first message).
+            // requestParser_test pins this byte accounting exactly, because an off-by-one here
+            // would silently corrupt every body that shares a read with its head.
             const auto* resumeAt = llhttp_get_error_pos(&m_impl->parser);
             if (resumeAt != nullptr && data != nullptr && resumeAt >= data && resumeAt < data + length)
             {

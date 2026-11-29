@@ -61,8 +61,20 @@ static void* run_authpass_watcher(void *arg);
 /* Signal handler */
 static void handler(int signum);
 
+/* Load the listener's TLS material the way the start does (used by -t) */
+static int authd_test_tls_material(const char *home_path);
+
+/* Open the agent keys file the way the start does, as the current identity (used by -t) */
+static int authd_test_keys_file(const char *keys_file, const char *user, const char *group, bool write_access);
+
+/* Drop to the service user as the start does, then judge the agent keys file (used by -t) */
+static int authd_test_keys_access(const char *user, const char *group, bool write_access);
+
 /* Exit handler */
 static void cleanup();
+
+/* Read the authd.debug internal option and, on a start, apply it */
+static void authd_apply_debug_option(int cli_debug_level, int test_config);
 
 /* Shared variables */
 static char *authpass = NULL;
@@ -91,6 +103,29 @@ pthread_cond_t cond_pending = PTHREAD_COND_INITIALIZER;
 
 static int g_stopFD[2] = {-1, -1};
 
+/* authd.debug, the debug level a start without -d runs at. It is read on `-t` too: getDefine_Int_default()
+ * exits on an out-of-range value, so reading it only on the start path let `wazuh-manager-control check`
+ * and every -t pass a value that then failed the start itself. The test run only judges it; raising the
+ * verbosity stays a start's business, as before. A -d on the command line wins and skips the option, on
+ * both paths alike (the control script passes the same flags to each). Range and default unchanged. */
+static void authd_apply_debug_option(int cli_debug_level, int test_config)
+{
+    if (cli_debug_level != 0) {
+        return;
+    }
+
+    int debug_level = getDefine_Int_default("authd", "debug", 0, 2, 0);
+
+    if (test_config) {
+        return;
+    }
+
+    while (debug_level != 0) {
+        nowDebug();
+        debug_level--;
+    }
+}
+
 /* Print help statement */
 static void help_authd(char * home_path)
 {
@@ -107,7 +142,7 @@ static void help_authd(char * home_path)
     print_out("    -g <group>  Group to run as. Default: %s.", GROUPGLOBAL);
     print_out("    -D <dir>    Directory to chdir into. Default: %s.", home_path);
     print_out("    -p <port>   Manager port. Default: %d.", DEFAULT_PORT);
-    print_out("    -P          Force shared-password enrollment on (enabled by default in the installer-shipped config, but off by default in the daemon itself); password read from %s or generated.", AUTHD_PASS);
+    print_out("    -P          Force shared-password enrollment on, even when the configuration sets <use_password> to no (it is on by default); password read from %s or generated.", AUTHD_PASS);
     print_out("    -c          TLS 1.3 cipher suite list (default: %s)", DEFAULT_CIPHERS);
     print_out("    -v <path>   Full path to CA certificate used to verify clients.");
     print_out("    -s          Used with -v, enable source host verification.");
@@ -133,6 +168,99 @@ static void help_authd(char * home_path)
     print_out(" ");
     os_free(home_path);
     exit(1);
+}
+
+/* The test run's share of the start: the port-1515 listener's TLS material (certificate, key and,
+ * when configured, the agents' CA) loaded through the same os_ssl_keys() call the start makes, so a
+ * file the start would refuse ("Unable to read CA certificate file") fails `-t` -- and with it
+ * `wazuh-manager-control check` and every start that runs it -- instead of leaving authd down after
+ * a restart. Loaded only when the start would load it: a disabled authd or a closed legacy listener
+ * never reads these files. Returns 0 when the material loads or is not used, -1 otherwise. */
+static int authd_test_tls_material(const char *home_path) {
+    SSL_CTX *test_ctx;
+
+    if (config.flags.disabled || !config.flags.remote_enrollment || !config.flags.legacy_enrollment) {
+        return 0;
+    }
+
+    if (test_ctx = os_ssl_keys(1, home_path, config.ciphers, config.manager_cert, config.manager_key, config.agent_ca), !test_ctx) {
+        merror("SSL context setup failed (certificate '%s', key '%s', CA '%s'): the enrollment listener on "
+               "port %hu would not start.", config.manager_cert, config.manager_key,
+               config.agent_ca ? config.agent_ca : "none", config.port);
+        return -1;
+    }
+
+    SSL_CTX_free(test_ctx);
+    return 0;
+}
+
+/* The test run's share of the start's client.keys open. A start opens the file for appending (creating it
+ * when absent) after dropping to the service user, and remoted reads it as that user too; a file the
+ * service user cannot open (owned by root:root, say) used to pass `-t` -- and with it
+ * `wazuh-manager-control check` -- and then stop authd and remoted at start, leaving the node down. The
+ * file is opened read/write ("r+": no creation, no truncation, nothing written) when the start would
+ * write it, read-only when only remoted reads it (a disabled authd). An absent file passes a read-only
+ * probe, as remoted tolerates one; for a write probe it passes when the start could create it, that is
+ * when its directory takes a new entry. Returns 0 when it opens, -1 otherwise, with one error line
+ * naming the file, the identity and the owner and mode it needs. */
+static int authd_test_keys_file(const char *keys_file, const char *user, const char *group, bool write_access) {
+    FILE *fp = wfopen(keys_file, write_access ? "r+" : "r");
+    int error;
+
+    if (fp) {
+        fclose(fp);
+        return 0;
+    }
+
+    error = errno;
+
+    if (error == ENOENT) {
+        char dir[PATH_MAX];
+
+        if (!write_access) {
+            return 0;
+        }
+
+        snprintf(dir, sizeof(dir), "%s", keys_file);
+
+        if (access(dirname(dir), W_OK | X_OK) == 0) {
+            return 0;
+        }
+
+        error = errno;
+    }
+
+    merror("Unable to open %s (key file) for %s as user '%s': %s (%d). It must be owned by %s:%s with mode "
+           "0660.", keys_file, write_access ? "reading and writing" : "reading", user, strerror(error), error,
+           user, group);
+    return -1;
+}
+
+/* Run the client.keys probe as the start runs: on the service user and group, set with the same calls.
+ * Only a root run can switch identity; any other runs the probe as itself, which is what its start
+ * would be left with. The test run exits right after, so nothing needs to be restored. */
+static int authd_test_keys_access(const char *user, const char *group, bool write_access) {
+    if (geteuid() == 0) {
+        const uid_t uid = Privsep_GetUser(user);
+        const gid_t gid = Privsep_GetGroup(group);
+
+        if (uid == (uid_t) - 1 || gid == (gid_t) - 1) {
+            merror(USER_ERROR, user, group, strerror(errno), errno);
+            return -1;
+        }
+
+        if (Privsep_SetGroup(gid) < 0) {
+            merror(SETGID_ERROR, group, errno, strerror(errno));
+            return -1;
+        }
+
+        if (Privsep_SetUser(uid) < 0) {
+            merror(SETUID_ERROR, user, errno, strerror(errno));
+            return -1;
+        }
+    }
+
+    return authd_test_keys_file(KEYS_FILE, user, group, write_access);
 }
 
 static void set_non_blocking(int fd) {
@@ -356,14 +484,7 @@ int main(int argc, char **argv)
         }
 
         /* Set the Debug level */
-        if (debug_level == 0 && test_config == 0) {
-            /* Get debug level */
-            debug_level = getDefine_Int_default("authd", "debug", 0, 2, 0);
-            while (debug_level != 0) {
-                nowDebug();
-                debug_level--;
-            }
-        }
+        authd_apply_debug_option(debug_level, test_config);
 
         // Return -1 if not configured
         if (authd_read_config(WAZUHCONF) < 0) {
@@ -409,11 +530,33 @@ int main(int argc, char **argv)
         }
     }
 
+    /* The options libwazuh reads when it starts a thread (wazuh.thread_stack_size): judged here, on both
+     * paths, because the first thread starts after daemonizing, where a refusal no longer reaches -t. */
+    w_validate_shared_internal_options();
+
     /* Exit here if test config is set */
     if (test_config) {
         /* Start-up does not require the certificate files to exist; the test run does. */
         if (w_mconf_validate(WAZUHCONF) < 0) {
             merror_exit(CONFIG_ERROR, WAZUHCONF);
+        }
+        /* The files must also hold what the listener loads: a CA that is not a PEM certificate
+         * passes the validation above and still stops the start. */
+        if (authd_test_tls_material(home_path) < 0) {
+            merror_exit(CONFIG_ERROR, WAZUHCONF);
+        }
+        /* The enrollment password the master's start would load (and refuse when invalid), judged here
+         * because the start reads it only after daemonizing, where a refusal no longer reaches
+         * wazuh-manager-control. A worker only ever reads the master's copy, so it never refuses.
+         * The check's own error is the last line on purpose: wazuh-manager-control logs only that one. */
+        if (!config.flags.disabled && config.flags.remote_enrollment && config.flags.use_password &&
+            w_is_worker() == 0 && w_authd_check_password_file(AUTHD_PASS) < 0) {
+            exit(1);
+        }
+        /* Last: it drops to the service user. client.keys as the start opens it -- read/write, or
+         * read-only when authd is disabled and only remoted reads it. */
+        if (authd_test_keys_access(user, group, !config.flags.disabled) < 0) {
+            exit(1);
         }
         exit(0);
     }
@@ -570,7 +713,7 @@ int main(int argc, char **argv)
         if (ctx = os_ssl_keys(1, home_path, config.ciphers, config.manager_cert, config.manager_key, config.agent_ca), !ctx) {
             merror("SSL context setup failed (certificate '%s', key '%s'). authd reuses the HTTPS agent "
                    "listener's pair, issued at installation and never reissued at start: check that both files "
-                   "are owned by the service user and mode 0640, or provision them; see 'Credentials' in the "
+                   "are owned by root:wazuh-manager with mode 0640, or provision them; see 'Credentials' in the "
                    "installation guide. Exiting.", config.manager_cert, config.manager_key);
             exit(1);
         }
@@ -750,6 +893,41 @@ static void sweep_idle_clients(void) {
     }
 }
 
+/* Validates and adds an agent on the node that owns the keystore.
+ *
+ * A request whose name or IP already belongs to another agent needs that agent's row from wazuh-db, and
+ * the row is read with mutex_keys RELEASED: it is the lock the writer and every enrollment take, and
+ * wazuh-db can take as long as it likes to answer. So the keystore is validated under the lock, the lock
+ * is dropped for the read, and the validation starts over with the row in hand -- the holder is looked up
+ * again each time, since it may have changed meanwhile. Validating, removing the replaced agents and
+ * adding the new one still happen in a single hold of the lock. */
+static bool enroll_on_master(struct client *client, const char *key_hash, const char *source, char *response, char **new_key) {
+    w_auth_holders_t holders;
+    char peer_ip[IPSIZE + 1] = {0};
+    bool enrolled = false;
+    w_err_t validation;
+
+    memset(&holders, 0, sizeof(holders));
+    /* The source address identifies the agent only where agents are registered by it: without
+     * use_source_ip it may be a balancer's, and says nothing about who asks. */
+    holders.peer_ip = w_auth_peer_ip(source, peer_ip, sizeof(peer_ip));
+
+    do {
+        w_mutex_lock(&mutex_keys);
+        validation = w_auth_validate_data(response, client->ip, client->agentname, client->centralized_group, key_hash, &holders);
+        if (OS_SUCCESS == validation) {
+            enrolled = OS_SUCCESS == w_auth_add_agent(response, client->ip, client->agentname, &client->new_id, new_key);
+        }
+        w_mutex_unlock(&mutex_keys);
+
+        if (OS_NOTFOUND == validation) {
+            w_auth_holders_read(&holders);
+        }
+    } while (OS_NOTFOUND == validation);
+
+    return enrolled;
+}
+
 static void process_message(struct client *client) {
     char response[2048] = {0};
     client->enrollment_ok = FALSE;
@@ -821,20 +999,26 @@ static void process_message(struct client *client) {
 
     if (OS_SUCCESS == auth_parse_result) {
         if (config.worker_node) {
-            minfo("Dispatching request to master node");
+            /* Debug, as on the local socket: any peer fires it at will, and what matters is logged
+             * anyway: the master logs the agent it adds, and this node the master's refusal, below. */
+            mdebug1("Dispatching request to master node");
             // The force registration settings are ignored for workers. The master decides.
-            if (0 == w_request_agent_add_clustered(response, client->agentname, client->ip, client->centralized_group, key_hash, &client->new_id, &new_key, NULL, NULL, NULL, NULL, NULL, NULL, source, NULL)) {
+            int master_error_code = 0;
+            if (0 == w_request_agent_add_clustered(response, client->agentname, client->ip, client->centralized_group, key_hash, &client->new_id, &new_key, NULL, NULL, NULL, NULL, NULL, NULL, source, &master_error_code)) {
                 client->enrollment_ok = TRUE;
+            } else if (master_error_code > 0) {
+                /* The master's verdict, in the shape the local socket relays it ("Error <code>: <message>."),
+                 * throttled like this node's own client rejections: an agent retrying a refused enrollment
+                 * must not fill the log. */
+                const char *message = response;
+                if (!strncmp(message, "ERROR: ", 7)) {
+                    message += 7;
+                }
+                w_auth_log_client_rejection(false, "Error %d: %s.", master_error_code, message);
             }
         }
         else {
-            w_mutex_lock(&mutex_keys);
-            if (OS_SUCCESS == w_auth_validate_data(response, client->ip, client->agentname, client->centralized_group, key_hash)) {
-                if (OS_SUCCESS == w_auth_add_agent(response, client->ip, client->agentname, &client->new_id, &new_key)) {
-                    client->enrollment_ok = TRUE;
-                }
-            }
-            w_mutex_unlock(&mutex_keys);
+            client->enrollment_ok = enroll_on_master(client, key_hash, source, response, &new_key);
         }
     }
 
@@ -843,7 +1027,13 @@ static void process_message(struct client *client) {
         snprintf(client->write_buffer, MAX_SSL_MSG_SIZE, "OSSEC K:'%s %s %s %s'", client->new_id, client->agentname, client->ip, new_key);
         client->write_len = strlen(client->write_buffer);
 
-        mdebug1("Agent key generated for '%s' (requested by %s)", client->agentname, client->ip);
+        if (config.worker_node) {
+            /* The master that issued the key already logged it at INFO */
+            mdebug1("Agent key generated for '%s' (requested by %s)", client->agentname, source);
+        } else {
+            /* The audit line a forwarded enrollment leaves on the master (local-server.c), worded alike */
+            minfo("Agent key generated for agent '%s' (requested by %s)", client->agentname, source);
+        }
     } else {
         snprintf(client->write_buffer, MAX_SSL_MSG_SIZE, "%s. %s", response, "Unable to add agent");
         client->write_len = strlen(client->write_buffer);

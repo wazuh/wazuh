@@ -29,8 +29,10 @@ python3 endpoint_coverage.py --write   # regenerate COVERAGE.md
 
 It also fails when:
 
-- a stage calls a path the spec does not declare, unless it asserts 404 (unknown-route tests);
-- a stage asserts something other than 405 on an undeclared method, or 405 on a declared one;
+- a stage calls a path the spec does not declare, unless it asserts 404 (unknown-route tests), or 401
+  in a test marked `undeclared_route` (the answer without a valid token);
+- a stage asserts something other than 405 on an undeclared method, or 401 in a test marked
+  `undeclared_route`, or 405 on a declared one;
 - an entry of [coverage_exceptions.yaml](coverage_exceptions.yaml) has no reason, names an unknown
   operation or bucket, or is stale (the bucket is covered, or not required);
 - [COVERAGE.md](COVERAGE.md) differs from what the tavern files and the spec produce.
@@ -59,6 +61,7 @@ suffix and `_endpoints.tavern.yaml` (`test_agent_GET_endpoints` → `agent`,
 python3 select_tests.py --files framework/wazuh/mitre.py src/remoted/main.c
 python3 select_tests.py --base origin/main     # what CI does on a pull request
 python3 select_tests.py --test-list agent_GET_endpoints,cluster_endpoints
+python3 select_tests.py --all                  # every test file (a workflow_dispatch run with no test list)
 python3 select_tests.py --check                # validate rules, groups and workflow paths
 ```
 

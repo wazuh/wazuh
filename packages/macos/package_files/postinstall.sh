@@ -25,54 +25,125 @@ if [ -f "${UPGRADE_FILE_FLAG}" ]; then
     upgrade="true"
     rm -f ${UPGRADE_FILE_FLAG}
     echo "Restoring configuration files from ${DIR}/config_files/ to ${DIR}/etc/"
-    rm -rf ${DIR}/etc/{ossec.conf,client.keys,local_internal_options.conf,shared}
-    cp -rf ${DIR}/config_files/{ossec.conf,client.keys,local_internal_options.conf,shared} ${DIR}/etc/
-    rm -rf ${DIR}/config_files/
+
+    # The backup holds, per config name, a copy of the regular file or the symlink or hard link
+    # itself (preinstall renamed a link aside before the payload was laid). Rename it over the
+    # package default with a plain mv, which puts a link back as a link without touching its target:
+    # -h is not used because it does not exist before macOS 12.5 (Apple file_cmds-353) and the agent
+    # supports older releases, and by this point the destination is the package's regular file.
+    # Anything else that was at a config name (a directory, a FIFO) is not restored. That, a failed
+    # restore, or a backup preinstall could not take (its marker) makes this script exit non-zero at
+    # the end, so the installer does not report a successful upgrade.
+    restore_failed=""
+    [ -e ${DIR}/config_files/backup_failed ] && restore_failed="yes"
+    for conf in ossec.conf client.keys local_internal_options.conf; do
+        if [ ! -e ${DIR}/config_files/${conf} ] && [ ! -L ${DIR}/config_files/${conf} ]; then
+            continue
+        elif [ -f ${DIR}/config_files/${conf} ] || [ -L ${DIR}/config_files/${conf} ]; then
+            if ! mv -f ${DIR}/config_files/${conf} ${DIR}/etc/${conf}; then
+                echo "WARNING: could not restore ${DIR}/etc/${conf}; the backup is kept for recovery." >&2
+                restore_failed="yes"
+            fi
+        else
+            echo "WARNING: ${DIR}/etc/${conf} was not a regular file or a link; not restored, the package default is in place and the entry is kept for recovery." >&2
+            restore_failed="yes"
+        fi
+    done
+
+    # etc/shared is a directory: replace the package copy with the backup without destroying it
+    # first. Move the installed one aside, move the backup into place, and put the original back if
+    # that fails, so a failed move never leaves etc/shared missing (and no mv -h, as above).
+    if [ -d ${DIR}/config_files/shared ] && [ ! -L ${DIR}/config_files/shared ]; then
+        rm -rf ${DIR}/etc/shared.save
+        mv -f ${DIR}/etc/shared ${DIR}/etc/shared.save 2> /dev/null
+        if mv -f ${DIR}/config_files/shared ${DIR}/etc/shared; then
+            rm -rf ${DIR}/etc/shared.save
+        else
+            [ -e ${DIR}/etc/shared.save ] && mv -f ${DIR}/etc/shared.save ${DIR}/etc/shared
+            echo "WARNING: could not restore ${DIR}/etc/shared; a copy is kept for recovery." >&2
+            restore_failed="yes"
+        fi
+    elif [ -e ${DIR}/config_files/shared ] || [ -L ${DIR}/config_files/shared ]; then
+        echo "WARNING: ${DIR}/config_files/shared is not a directory; not restored, the package-installed ${DIR}/etc/shared is left in place." >&2
+        rm -rf ${DIR}/config_files/shared
+    fi
+
+    # Drop the backup once everything was restored or deliberately dropped. If a restore failed,
+    # keep what is left under a name the next upgrade's preinstall will not wipe, so an operator
+    # can still recover it after re-running the installer (only the first such run is preserved; a
+    # later failure is cleaned by the next preinstall).
+    if [ -z "${restore_failed}" ]; then
+        rm -rf ${DIR}/config_files/
+    elif [ ! -e ${DIR}/config_files.unrestored ]; then
+        mv ${DIR}/config_files ${DIR}/config_files.unrestored \
+            && echo "WARNING: configuration that could not be restored is kept at ${DIR}/config_files.unrestored for recovery." >&2
+    fi
 fi
 
-# Default for all directories
+# harden_tree MODE OWNER DIR: set MODE and OWNER on DIR and everything under it, acting only on a
+# directory or a single-link entry — never on a symlink or on anything with more than one hard link
+# (a regular file, FIFO or socket the wazuh account may have linked to something outside the
+# install), so chmod/chown cannot reach that external inode. macOS has no protected_hardlinks, so
+# every recursive step over a wazuh-writable tree goes through this.
+harden_tree() {
+    find "$3" ! -type l \( -type d -o -links 1 \) -exec chmod "$1" {} + -exec chown "$2" {} +
+}
+
+# Default for all directories. Parts of the tree (etc/, logs/, var/, queue/ sub-dirs) are writable
+# by the wazuh account, so the hard-link-safe walk is used instead of a plain chmod -R / chown -R.
 echo "Seting permissions and ownership for directories and files"
-chmod -R 750 ${DIR}/
-chown -R root:${GROUP} ${DIR}/
+harden_tree 750 root:${GROUP} ${DIR}
 
 chown -R root:wheel ${DIR}/bin
 chown -R root:wheel ${DIR}/lib
 
-# To the ossec queue (default for agentd to read)
-chown -R ${USER}:${GROUP} ${DIR}/queue/{diff,sockets,rids}
+# The ossec queue (default for agentd to read). queue/sockets is group-writable, so a hard link the
+# wazuh account plants inside it must be skipped, not chowned/chmodded through.
+harden_tree 770 ${USER}:${GROUP} ${DIR}/queue/sockets
+harden_tree 750 ${USER}:${GROUP} ${DIR}/queue/diff
+harden_tree 750 ${USER}:${GROUP} ${DIR}/queue/rids
 
-chmod -R 770 ${DIR}/queue/sockets
-chmod -R 750 ${DIR}/queue/{diff,rids}
-
-# For the logging user
+# For the logging user. logs/ is writable by the wazuh account, so the chown and the file chmod
+# must skip a hard link it may have planted there, whose target would otherwise be re-owned and
+# re-moded. Directories cannot be hard-linked by an unprivileged user.
 chmod 770 ${DIR}/logs
-chown -R ${USER}:${GROUP} ${DIR}/logs
-find ${DIR}/logs/ -type d -exec chmod 750 {} \;
-find ${DIR}/logs/ -type f -exec chmod 660 {} \;
+find ${DIR}/logs ! -type l \( -type d -o -links 1 \) -exec chown ${USER}:${GROUP} {} +
+find ${DIR}/logs/ -type d -exec chmod 750 {} +
+find ${DIR}/logs/ -type f -links 1 -exec chmod 660 {} +
 
-chown -R root:${GROUP} ${DIR}/tmp
+# tmp is 1750 (not group-writable), so nothing can be planted in it; keep the chown off any hard
+# link anyway, for consistency with the walks above.
+find ${DIR}/tmp ! -type l \( -type d -o -links 1 \) -exec chown root:${GROUP} {} +
 chmod 1750 ${DIR}/tmp
 
 chmod 770 ${DIR}/etc
 chown ${USER}:${GROUP} ${DIR}/etc
-chmod 640 ${DIR}/etc/internal_options.conf
-chown root:${GROUP} ${DIR}/etc/internal_options.conf
-chmod 640 ${DIR}/etc/local_internal_options.conf
-chown root:${GROUP} ${DIR}/etc/local_internal_options.conf
-chmod 640 ${DIR}/etc/client.keys
-chown root:${GROUP} ${DIR}/etc/client.keys
-chmod 640 ${DIR}/etc/localtime
-chmod 770 ${DIR}/etc/shared # ossec must be able to write to it
-chown -R root:${GROUP} ${DIR}/etc/shared
-find ${DIR}/etc/shared/ -type f -exec chmod 660 {} \;
-chown root:${GROUP} ${DIR}/etc/ossec.conf
-chmod 640 ${DIR}/etc/ossec.conf
-chown root:${GROUP} ${DIR}/etc/wpk_root.pem
-chmod 640 ${DIR}/etc/wpk_root.pem
+# etc/ is owned by the wazuh account, so a file in it may be a link that account planted. Set the
+# mode and owner only on a regular file with a single hard link that is not a symlink, so a planted
+# symlink or hard link (macOS has no protected_hardlinks) leaves its target untouched.
+harden_etc_file() {
+    if [ -f "$2" ] && [ ! -L "$2" ] && [ -n "$(find "$2" -prune -links 1 2>/dev/null)" ]; then
+        chmod "$1" "$2"
+        [ "${3:-}" = nochown ] || chown root:${GROUP} "$2"
+    fi
+}
+harden_etc_file 640 ${DIR}/etc/internal_options.conf
+harden_etc_file 640 ${DIR}/etc/local_internal_options.conf
+harden_etc_file 640 ${DIR}/etc/client.keys
+harden_etc_file 640 ${DIR}/etc/localtime nochown
+# etc/shared only when it is a real directory (a trailing-slash find would follow a symlinked
+# shared into its target); inside it skip a symlink and a hard-linked file, so chown/chmod cannot
+# reach a file outside the installation.
+if [ -d ${DIR}/etc/shared ] && [ ! -L ${DIR}/etc/shared ]; then
+    chmod 770 ${DIR}/etc/shared # ossec must be able to write to it
+    find ${DIR}/etc/shared ! -type l \( -type d -o -links 1 \) -exec chown root:${GROUP} {} +
+    find ${DIR}/etc/shared -type f -links 1 -exec chmod 660 {} +
+fi
+harden_etc_file 640 ${DIR}/etc/ossec.conf
+harden_etc_file 640 ${DIR}/etc/wpk_root.pem
 
-# For the /var/run
-chmod -R 770 ${DIR}/var
-chown -R root:${GROUP} ${DIR}/var
+# For the /var/run. var/incoming is group-writable, so use the hard-link-safe walk.
+harden_tree 770 root:${GROUP} ${DIR}/var
 # Only root writes the WPK files root then installs, so the group cannot swap one after the
 # signature check.
 chmod 750 ${DIR}/var/upgrade
@@ -94,6 +165,7 @@ if [ -z "${upgrade}" ]; then
 
     if [ -f "${INSTALLATION_SCRIPTS_DIR}/src/init/gen_wazuh.sh" ]; then
         ${INSTALLATION_SCRIPTS_DIR}/src/init/gen_wazuh.sh conf agent ${DIST_NAME} ${DIST_VER}.${DIST_SUBVER} ${DIR} > ${DIR}/etc/ossec.conf
+        ${INSTALLATION_SCRIPTS_DIR}/src/init/add_localfiles.sh ${DIR} >> ${DIR}/etc/ossec.conf
         chown root:wazuh ${DIR}/etc/ossec.conf
         chmod 0640 ${DIR}/etc/ossec.conf
     else
@@ -157,12 +229,13 @@ echo "Removing temporary files..."
 rm -rf ${DIR}/packages_files
 
 # Remove old ossec user and group if exists and change ownwership of files
+# chown -h re-owns a symlink itself, never the file it points to.
 if [[ $(dscl . -read /Groups/ossec) ]]; then
     echo "Changing group from Ossec to Wazuh"
-    find ${DIR}/ -group ossec -user root -exec chown root:wazuh {} \; > /dev/null 2>&1 || true
+    find ${DIR}/ -group ossec -user root -exec chown -h root:wazuh {} \; > /dev/null 2>&1 || true
     if [[ $(dscl . -read /Users/ossec) ]]; then
         echo "Changing user from Ossec to Wazuh"
-        find ${DIR}/ -group ossec -user ossec -exec chown wazuh:wazuh {} \; > /dev/null 2>&1 || true
+        find ${DIR}/ -group ossec -user ossec -exec chown -h wazuh:wazuh {} \; > /dev/null 2>&1 || true
         echo "Removing Ossec user"
         sudo /usr/bin/dscl . -delete "/Users/ossec"
     fi
@@ -218,4 +291,22 @@ fi
 if [ -n "${upgrade}" ] && [ -n "${restart}" ]; then
     echo "Restarting Wazuh..."
     launchctl bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist
+fi
+
+# A configuration file that could not be kept must not look like a clean upgrade, and neither must
+# one the agent cannot read: a config kept as a link is not re-owned, so the file it points to may
+# be out of reach of the account the agent runs as, and the agent does not start. The read check is
+# skipped when sudo cannot run as that account at all, so it never fails an upgrade on its own.
+config_unreadable=""
+if [ -n "${upgrade}" ] && sudo -u ${USER} /usr/bin/true 2> /dev/null; then
+    for conf in ossec.conf client.keys; do
+        if ! sudo -u ${USER} /bin/test -r ${DIR}/etc/${conf}; then
+            echo "WARNING: the ${USER} account cannot read ${DIR}/etc/${conf}; the agent will not start until it can. For a linked file, check the owner, group and mode of the file it points to." >&2
+            config_unreadable="yes"
+        fi
+    done
+fi
+if [ -n "${restore_failed}" ] || [ -n "${config_unreadable}" ]; then
+    echo "ERROR: the agent configuration is not all in place after the upgrade; see the warnings above." >&2
+    exit 1
 fi

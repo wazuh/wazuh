@@ -34,27 +34,33 @@ typedef enum {
     W_ENROLL_OK = 0,              /**< 200: keys parsed and written to client.keys. */
     W_ENROLL_ERR_TRANSPORT,       /**< No HTTP response at all (invalid transport
                                     *   config, connect/TLS failure). */
-    W_ENROLL_ERR_INVALID_REQUEST, /**< 400: malformed request. */
-    W_ENROLL_ERR_AUTH_RETRY,      /**< Any 401 that is not `unknown_agent`. #39064 splits the two
-                                    *   statuses by STATUS, not by how final the class sounds:
-                                    *   "retry 401", because every one of these can be fixed
-                                    *   without the agent doing anything -- a clock the manager
-                                    *   refused (`stale_token`), a token the served node has not
-                                    *   synced yet (`token_unknown`, and `token_expired` /
-                                    *   `token_revoked`, which reach a 401 only from remoted's
-                                    *   lagging replica), a manager that could not judge the
+    W_ENROLL_ERR_INVALID_REQUEST, /**< 400: malformed request, or authd's 9014 (a group that does not
+                                    *   exist). The token bootstrap retries only the latter. */
+    W_ENROLL_ERR_AUTH_RETRY,      /**< Any 401 that is neither `unknown_agent` nor a refusal of
+                                    *   the enrollment token itself (`token_expired`,
+                                    *   `token_revoked`: W_ENROLL_ERR_AUTH_FATAL). Every one of
+                                    *   these can be fixed without the agent doing anything -- a
+                                    *   clock the manager refused (`stale_token`), a token the
+                                    *   served node has not synced yet (`token_unknown`), a manager
+                                    *   that could not judge the
                                     *   credential (`enrollment_key_unavailable`), no usable
                                     *   credential presented (`invalid_request`), or a credential
                                     *   the manager refused outright (`invalid_signature`, which
                                     *   must never re-enroll but is still worth retrying: the fix
                                     *   is on the manager). Also any 401 whose class could not be
-                                    *   read, which is the fail-safe reading (design §2.9 rule 3). */
+                                    *   read, which is the fail-safe reading (design §2.9 rule 3).
+                                    *   The token bootstrap retries `enrollment_key_unavailable`
+                                    *   without a limit; `invalid_request` and `invalid_signature`
+                                    *   for a window on a credential-less token (authd.pass missing
+                                    *   or wrong), and never on a credential-bearing one (its own
+                                    *   key failing); any other or no class for a window. */
     W_ENROLL_ERR_AUTH_FATAL,      /**< Nothing the agent can retry into success. From the wire that
-                                    *   is a 403 and only a 403: authd's authoritative verdict on a
-                                    *   bearer whose signature the manager already VERIFIED
-                                    *   (9022 unknown/revoked, 9023 expired, 9024 no uses left), so
-                                    *   re-signing cannot help and a new enrollment token has to be
-                                    *   minted. try_enroll_to_server() also reports it for a request
+                                    *   is the manager refusing an enrollment token whose signature
+                                    *   it already VERIFIED (w_enrollment_token_refusal()): a 401
+                                    *   `token_expired`/`token_revoked` from remoted, or authd's 403
+                                    *   9022 unknown/revoked, 9023 expired, 9024 no uses left. Re-signing
+                                    *   cannot help and a new enrollment token has to be minted.
+                                    *   try_enroll_to_server() also reports it for a request
                                     *   this agent could not even build, which no manager is going
                                     *   to change its mind about either. The caller must stop, not
                                     *   back off. */
@@ -63,18 +69,20 @@ typedef enum {
                                     *   class can only come from authd's 9026, which only a
                                     *   re-enrollment bearer can provoke -- a password or token
                                     *   enrollment asserts no identity -- so it means exactly one
-                                    *   thing: the stored re-enrollment secret is dead. */
+                                    *   thing: the stored re-enrollment secret is dead. Final for the
+                                    *   token bootstrap. */
     W_ENROLL_ERR_DISABLED,        /**< 403 whose nested envelope carries code 0: enrollment
                                     *   administratively disabled on the manager. Retried by the
-                                    *   enrollment loops (an operator can re-enable it), not
-                                    *   transient for the token bootstrap. */
+                                    *   enrollment loops and by the token bootstrap, without a
+                                    *   limit (an operator can re-enable it). */
     W_ENROLL_ERR_FORBIDDEN,       /**< Any other 403 that is not a token verdict: refused before
                                     *   the /enroll handler ran (e.g. a client certificate whose SAN
                                     *   does not list the peer address), a code this agent does not
                                     *   know, or a body that could not be read. Not "disabled", so
-                                    *   it is logged with the manager's own reason, but handled like
-                                    *   it: retried by the enrollment loops, not transient for the
-                                    *   token bootstrap. */
+                                    *   it is logged with the manager's own reason. Retried by the
+                                    *   enrollment loops; final for the token bootstrap, which
+                                    *   exits with that reason (repeating the request does not
+                                    *   change a refused certificate). */
     W_ENROLL_ERR_DUPLICATE,       /**< 409: duplicate agent. */
     W_ENROLL_ERR_SERVER           /**< 500/503, or any other/malformed response. */
 } w_enroll_status_t;

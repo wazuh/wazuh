@@ -18,7 +18,7 @@ For module overview and architecture, see [Client Module](README.md).
 
 Configures the agent's connection to the Wazuh manager.
 
-`<client>` is the 4.X name of this block and is renamed to `<agent>` in 5.0; the inner block is `<manager>`. A configuration left by a 4.X agent still starts, and two things are read out of the legacy block: `<client><server><address>`, with the port defaulting to `1517`, and the whole `<client><enrollment>` sub-block, so an upgraded agent keeps the identity it enrolls with. Every other option directly inside `<client>` is ignored and warned about at startup; the options nested in its `<server>` block are dropped without a message. Rename the block to `<agent><manager>` to keep them all.
+`<client>` is the 4.X name of this block and is renamed to `<agent>` in 5.0; the inner block is `<manager>`. A configuration left by a 4.X agent still starts, and two things are read out of the legacy block: the manager in `<client><server>`, an `<address>` with the port defaulting to `1517` or an `<endpoint>`, and the whole `<client><enrollment>` sub-block, so an upgraded agent keeps the identity it enrolls with. When the block names several managers the agent connects to one and names the others in a warning. Every other option directly inside `<client>` is ignored and warned about at startup; the other options nested in its `<server>` block, such as `<port>` and `<protocol>`, are dropped without a message. Rename the block to `<agent><manager>` to keep them all.
 
 ### manager
 
@@ -254,7 +254,7 @@ Agent configuration profile (used with centralized configuration via `agent.conf
 Interval between agent keep-alive notifications to the manager.
 
 - **Default value:** `10`
-- **Allowed values:** Positive integer (seconds).
+- **Allowed values:** Non-negative integer (seconds, digits only). `0` means the default (`10`).
 - **Note:** This is not what decides when the agent is marked `disconnected`. The manager uses
   `<global><agents_disconnection_time>` (default `15m`) against the last keepalive it recorded, so
   `notify_time` only has to be comfortably below that figure — see
@@ -346,8 +346,9 @@ connection, enroll, and delete this file. No credential crosses the unverified c
 pin mismatch aborts with a named error and no enrollment is attempted.
 
 The file is also deleted, unused, whenever it can no longer be consumed -- on an agent that
-already holds an anchor or an identity, and when the manager reports the token as unknown,
-revoked or out of uses. It is a credential; it is not left at rest once it is spent.
+already holds an anchor or an identity, and when the manager reports the token as expired,
+revoked, out of uses, or unknown to the master. A worker that has not received the token yet is
+retried instead. It is a credential; it is not left at rest once it is spent.
 
 Failures are split into permanent and transient. A
 transient one -- an unreachable manager, a misprovisioned CA, a `5xx` -- is retried in place, on
@@ -446,6 +447,7 @@ Delay in seconds after successful enrollment before starting normal agent operat
 - **Default value:** `20`
 - **Allowed values:** Positive integer (seconds) from `1` upward
 - **Note:** Allows time for manager to process new agent before receiving events; `0` is invalid and rejected by parser
+- **Enrollment token:** not applied after an enrollment-token bootstrap. The agent connects at once, and a node that has not loaded the new key yet answers `401 unknown_agent`, which the agent retries with that key for up to `agent.https_unknown_agent_retry` (see [HTTPS Connection Timing](#https-connection-timing)) instead of re-enrolling.
 
 #### use_source_ip
 
@@ -544,11 +546,17 @@ and ignored, with a warning.
 
 ## Anti-Tampering Configuration (`<anti_tampering>`)
 
-Protects against unauthorized agent modifications and uninstallation.
+Protects the agent package against uninstallation.
 
-**Platform:** Linux/Unix only (not available on Windows or macOS)
+**Platform:** Linux agents installed from a DEB or RPM package: their uninstaller enforces it. Windows
+agents do not know the section, and a configuration holding it is invalid there.
 
-**Note:** To disable anti-tampering, remove or comment out the entire `<anti_tampering>` block. There is no disable option within the block.
+**Where to set it:** the agent's local `ossec.conf`, or the group's `agent.conf` inside an
+`<agent_config os="Linux">` block (see [Centralized configuration](../agent-management/centralized-configuration.md)).
+A value in the group's `agent.conf` wins over the local one. A commented-out block counts as absent.
+
+**To turn it off:** set `package_uninstallation` to `no`, or remove the block. The section has no other
+option: any other child, `<disabled>` included, makes the configuration invalid.
 
 ### package_uninstallation
 
@@ -556,7 +564,9 @@ Prevent agent package uninstallation.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Behavior:** When enabled, prevents `apt remove`, `yum remove`, etc.
+- **Behavior:** When `yes`, removing the package (`apt remove`, `yum remove`, ...) is refused unless it is
+  validated against the Server API with the `VALIDATION_HOST` and `VALIDATION_TOKEN` (or
+  `VALIDATION_LOGIN`) variables, from the environment or a root-owned `etc/uninstall_validation.env`.
 
 ---
 
@@ -600,8 +610,20 @@ figure against `<global><agents_disconnection_time>` before raising either.
 ```ini
 # Per-request budget for /control, /stateless, /stats and /config, in
 # milliseconds (default: 10000, range 1000-600000). Covers DNS, TCP, TLS and
-# transfer -- there is no separate connect or handshake timeout.
+# transfer -- there is no separate connect or handshake timeout. It does not
+# apply to /enroll, which has its own budget below.
 agent.https_request_timeout=10000
+
+# Per-request budget for POST /enroll, in milliseconds (default: 35000,
+# range 1000-600000). It applies to every enrollment the agent sends: the
+# first-boot token bootstrap, wazuh-agent-auth, and re-enrollment. All of them
+# read it from internal_options.conf / local_internal_options.conf in the
+# installation directory, so an override in local_internal_options.conf holds
+# for each. It has to stay above what the manager still spends on the request
+# -- remoted's http_request_timeout (30 s by default) -- so the agent receives
+# the manager's answer instead of abandoning an enrollment that is applied
+# anyway. Below 30000 the agent logs a warning once.
+agent.https_enroll_timeout=35000
 
 # Per-request budget for large transfers: /stateful and both POST /download
 # kinds, config and WPK (default: 90000, range 1000-3600000)
@@ -615,6 +637,17 @@ agent.https_backoff_cap=60000
 # Retry cadence for Startup after the manager rejects the agent's version,
 # in seconds (default: 60, range 1-86400)
 agent.https_rejected_retry_interval=60
+
+# How long a 401 unknown_agent (a manager node that has not synced this
+# agent's key yet) is retried with the current credential before
+# re-enrolling, in milliseconds (default: 30000, range 1000-600000). An
+# attempt started just before the end still runs to its request timeout.
+agent.https_unknown_agent_retry=30000
+
+# Compress request bodies with zstd (default: 1, range 0-1). On a 415 the
+# agent retries once uncompressed and disables compression for that stream;
+# see the remoted timing-tuning page for the manager-side switch.
+agent.https_compression_enabled=1
 
 # Largest WPK accepted by a remote_upgrade download, in bytes
 # (default: 209715200 = 200 MiB)
@@ -667,8 +700,9 @@ defaults). A first synchronization larger than that, such as the Windows registr
 several intervals to reach the indexer, and items queued after it wait their turn. Syscollector's
 vulnerability detection sync is bounded too, but it has no byte budget, so its first block already
 carries everything queued. FIM's recovery resync (after an agent ID change or a failed integrity check)
-runs while it holds the scan locks, so it sends at most 10 blocks per table whatever this option says,
-and the regular cycle sends the rest. The value is read once, when the agent starts.
+queues every entry while it holds the scan locks and sends them after releasing them, in one cycle with
+this same limit; if entries are left, it logs that they will be sent in the next synchronization. The
+value is read once, when the agent starts.
 
 ### Buffer Settings
 
@@ -679,8 +713,8 @@ agent.warn_level=90
 # Normal level for buffer usage percentage (default: 70)
 agent.normal_level=70
 
-# Tolerance for buffer fluctuations (default: 10)
-agent.tolerance=10
+# Seconds the buffer must stay full before the agent reports flooding (1-600, 0 uses the default, default: 15)
+agent.tolerance=15
 ```
 
 ### Log Rotation Settings
@@ -689,16 +723,16 @@ agent.tolerance=10
 # Compress rotated logs (0=no, 1=yes, default: 1)
 monitord.compress=1
 
-# Days to keep rotated logs (default: 365)
-monitord.keep_log_days=365
+# Days to keep rotated logs (0-500, default: 31)
+monitord.keep_log_days=31
 
-# Time of day to rotate logs (hh:mm format, default: 00:00)
-monitord.day_wait=0
+# Seconds to wait after midnight before the daily rotation (0-600, default: 10)
+monitord.day_wait=10
 
-# Maximum log file size in MB before rotation (default: 0 = unlimited)
-monitord.size_rotate=0
+# Log file size in MB that triggers a rotation (0-4096, 0 = no size-based rotation, default: 512)
+monitord.size_rotate=512
 
-# Number of daily rotations to keep (default: 12)
+# Maximum number of rotations per day (1-256, default: 12)
 monitord.daily_rotations=12
 
 # Enable automatic log rotation (0=no, 1=yes, default: 1)

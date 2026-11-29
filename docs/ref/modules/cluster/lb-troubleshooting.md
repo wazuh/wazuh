@@ -36,7 +36,8 @@ A newly enrolled agent is known to the master immediately and to the workers a f
 Requests routed to a worker in between are rejected. The measured windows, per replicated file, are
 in [§7.1 of the architecture page](lb.md#71-replicated-state-brief-401s-after-enrollment).
 
-The agent recovers unattended. A real agent enrolling through a balancer typically meets **three
+The agent recovers unattended, by retrying or, when it takes the `unknown_agent` answer for the loss
+of its identity, by enrolling again once more; neither needs action. A real agent enrolling through a balancer typically meets **three
 different errors in the same burst** — a `503`, a `401`, and possibly a TLS error under passthrough
 — all from the same cause.
 
@@ -99,10 +100,11 @@ address to the manager, the address check fails. The metric is
 
 ## 3. `404` on every request
 
-**One node has a different `global_prefix`.** What that looks like depends on the balancing model:
-under termination, a third of *requests* fail across the whole fleet; under passthrough, a third of
-*agents* land there and fail **every** request for the life of the connection. The second is the
-report you are more likely to receive.
+**One node has a different `global_prefix`.** Without stickiness on the balancer, a third of
+*requests* fail across the whole fleet (on a three-node cluster), under passthrough as under
+termination: a 5.x agent opens a new connection per request, so every agent reaches that node now
+and then. With source-address stickiness, a third of *agents* land there and fail **every** request
+instead.
 
 This is the hardest failure to spot, because the node produces **no counter and no per-request log
 line**: the request is discarded by the router before any route runs. A node rejecting 100% of agent
@@ -161,7 +163,8 @@ instead, counted in `remoted.download.not_found`.
 **Confirm it is this and not something else:**
 
 * It affects only configuration downloads. WPK downloads are not gated this way.
-* `remoted.download.denied` increments on the refusing node:
+* `remoted.download.denied` increments on the refusing node (WPK downloads refused for lack of an
+  upgrade task answer `404` and are counted in `remoted.download.wpk_denied`):
 
   ```bash
   curl -s --unix-socket /var/wazuh-manager/queue/sockets/remote-admin-http.sock \
@@ -188,8 +191,10 @@ Check on the manager:
 
 ```bash
 curl -s --unix-socket /var/wazuh-manager/queue/sockets/remote-admin-http.sock \
-  http://localhost/metrics | grep body_too_large
+  http://localhost/metrics | jq '.metrics[] | select(.name | contains("body_too_large")) | {name, value}'
 ```
+
+The dump is a single line of JSON, so `grep` would print all of it; `jq` picks the metric out.
 
 > Do not look for it in `remoted.http.stateless.responses.413`. That bucket stays at zero, because
 > the authentication middleware answers before the route runs. The counter above is the one that
@@ -266,6 +271,17 @@ The node also logs both causes, throttled: `the local wazuh-manager-db has no ro
 first, and `wazuh-manager-db is not answering` or `could not be read from wazuh-manager-db in time`
 for the second.
 
+### `{"error":"Service unavailable","code":503}` on a WPK download
+
+Only on `POST /download` with `resource_type: wpk`. The node's task manager (`wazuh-manager-modulesd`)
+did not answer the authorization lookup within `remoted.control_tm_deadline` (2000 ms by default), or
+answered something other than `200`; nothing is opened. It is counted in
+`remoted.download.wpk_auth_unavailable`, and remoted logs `Task manager WPK authorization timeout` or
+`Failed to reach the task manager socket`, throttled. The response carries a `Retry-After` drawn between
+20 and 40 s, which outlasts a `wazuh-manager-control reload` (it restarts the task manager but not
+remoted). A 5.0.0 agent waits that long, tries `agent.https_download_attempts` times (2 by default) and
+then abandons the upgrade, so launch it again once that node's task manager answers.
+
 ### Back-pressure
 
 `503` on event routes means the node accepted the credential but could not hand the batch
@@ -274,7 +290,7 @@ that node's pipeline is degraded.
 
 ```bash
 curl -s --unix-socket /var/wazuh-manager/queue/sockets/remote-admin-http.sock \
-  http://localhost/metrics | grep -E 'forwarder|budget.rejected'
+  http://localhost/metrics | jq '.metrics[] | select(.name | test("forwarder|budget\\.rejected")) | {name, value}'
 ```
 
 ### Early in a deployment
@@ -393,17 +409,29 @@ A node can lose a dependency and keep answering the liveness probe. With `wazuh-
 Events keep flowing while groups, configuration hashes, configuration downloads and task delivery
 all fail.
 
-**No central layer flags it.** Verified on a node in exactly that state:
+**The usual places do not flag it.** On a node in exactly that state:
 
 | Where you would look | What it reports |
 |---|---|
 | The balancer's health check | healthy, same session count as the other nodes |
 | `cluster_control -l` | the node is listed, like any other |
-| Server API `/cluster/nodes` | the node is present, and carries no status field |
+| Server API `GET /cluster/nodes` | the node is present, and carries no status field |
 | Agent list | agents still `active` |
 
-So the node cannot be found by asking anything centrally. Only its own log says so. It has to be
-found by asking each node directly, which is what the commands below do.
+### Find it with the node readiness endpoint
+
+The Server API on the master asks each node for its daemons' readiness:
+
+```bash
+curl -k -H "Authorization: Bearer $TOKEN" \
+  "https://<master>:55000/cluster/<node_name>/status?pretty=true"
+```
+
+A degraded node answers `"ready": false`, and the daemon at fault says why: for
+`wazuh-manager-db`, `running: false` when the process is gone, or `running: true` with
+`ready: false` when it runs but its own status endpoint is unreachable or does not report `ok`
+(the state in which it cannot read `global.db`). Query every node by name (`cluster_control -l`
+lists them).
 
 ### Find it by asking every node directly
 
@@ -416,24 +444,29 @@ done
 ```
 
 A node logging `Cannot serve /control startup: wazuh-manager-db is not answering` (remoted), or
-`Cannot connect to 'queue/sockets/wdb.sock'` in a loop (the C daemons), is the one.
+`Cannot connect to 'queue/sockets/wdb.sock'` or `Cannot find 'queue/sockets/wdb.sock'` in a loop
+(the C daemons), is the one.
 
 ### Verify the daemons really started
 
 The startup sequence reports success per daemon, but a daemon that dies immediately afterwards is
-not caught. Check the process list rather than the startup output:
+not caught. Ask for the status rather than reading the startup output; it checks every daemon's pid
+file against the live processes and exits `1` when one is down:
 
 ```bash
-ps -eo args | grep -oE 'wazuh-manager-[a-z]+' | sort -u
+/var/wazuh-manager/bin/wazuh-manager-control status
 ```
 
-Expect `analysisd`, `clusterd`, `db`, `modulesd` and `remoted` on every node, `authd` unless
-`auth.disabled` is set, and `apid` on the master only.
+Expect `wazuh-manager-analysisd`, `wazuh-manager-clusterd`, `wazuh-manager-db`,
+`wazuh-manager-modulesd` and `wazuh-manager-remoted` running on every node, `wazuh-manager-authd`
+unless `auth.disabled` is set, and `wazuh-manager-apid` on the master only. In a process list the
+two Python daemons appear as `python3 …/wazuh_manager_clusterd.py` and
+`python3 …/wazuh_manager_apid.py`, not under their `wazuh-manager-` names.
 
 ### Take it out of rotation manually
 
-Until a dependency-aware readiness signal exists, the only reliable remedy is to remove the node
-from the balancer yourself and restart it.
+The agent-facing health probe does not reflect the node's dependencies, so a balancer keeps sending
+agents there: remove the node from the balancer yourself and restart it.
 
 ---
 
@@ -444,6 +477,7 @@ from the balancer yourself and restart it.
 | `401` right after enrolling | replication window | **yes**, clears within ~25 s |
 | `401` persistent | clock drift | no |
 | `401 token_unknown` | token not replicated yet | **yes**, clears within ~15 s |
+| `401 token_expired` / `token_revoked` | the token itself is dead | no, final: the agent deletes its token file; create a new token |
 | `403` on configuration download | a group change that node has not applied yet | **briefly**, within a round or two (10 s each) |
 | `404` on everything | `global_prefix` mismatch, or path rewriting | no |
 | `413` | batch over the 5 MiB auth cap | **yes**, the agent splits it |

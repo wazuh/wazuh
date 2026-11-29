@@ -39,7 +39,7 @@ TCP port on which the enrollment service listens.
 - **Note:** While port 1515's listener starts (see the table under
   [`legacy_enrollment`](#legacy_enrollment)), the port must differ from `remote.https.port`, `cluster.port`
   and, when the legacy listener is enabled, `remote.legacy.port`. When the listener does not start, the port
-  is left out of the distinct-ports check.
+  is left out of the distinct-ports check ([the rule](../remoted/configuration.md#listener-ports-must-not-collide)).
 - **Note:** The `-p` [command-line flag](README.md#command-line-options) overrides this value.
 
 ### ipv6
@@ -59,6 +59,9 @@ Register agents using their source IP address instead of `any`.
 - **Note:** On `POST /enroll` the connection's address always wins over an `ip` in the body. On port
   1515 it only applies to a request without an `IP:` field; an explicit `IP:` is registered as sent.
   Additions over the local socket (the server API) are not affected.
+- **Note:** When enabled, an enrollment from the network replaces the agent holding the requested IP only
+  when the request comes from that address, or when that agent also holds the requested name (see
+  [`force`](#force)).
 - **Note:** When enabled, agents can only connect from the IP they enrolled from. Both listeners
   enforce this: the classic one via `OS_IsAllowedDynamicID()`, and the HTTPS one via the `ip` column
   check described in
@@ -87,13 +90,13 @@ suppression for the agents it deletes.
 
 Require agents to provide a shared enrollment password.
 
-- **Default value:** `no` (the configuration shipped by the installer sets it to `yes`)
+- **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** The `-P` [command-line flag](README.md#command-line-options) forces this to `yes`; no flag turns it off.
 
-When enabled, the password is read from `/etc/wazuh-manager/authd.pass` (its first line). If the file does not exist, the master's `wazuh-manager-authd` generates a random password on start (32 bytes straight from the CSPRNG, written as 64 lowercase hexadecimal characters), stores it in that file with mode `0640`, and reuses it on later starts. It does so only while [`remote_enrollment`](#remote_enrollment) is `yes`: with it off no enrollment path needs the password. A password written by hand is not held to that format: a first line of 3 to 4095 characters, not all whitespace, is accepted (trailing CR/LF removed). If the file exists but is empty, too long or otherwise invalid, the master's `wazuh-manager-authd` does not start. In a cluster, the password belongs to the master and is distributed to the workers automatically; a worker rejects enrollment until it receives the file.
+When enabled, the password is read from `/etc/wazuh-manager/authd.pass` (its first line). If the file does not exist, the master's `wazuh-manager-authd` generates a random password on start (32 bytes straight from the CSPRNG, written as 64 lowercase hexadecimal characters), stores it in that file with mode `0660`, and reuses it on later starts. It does so only while [`remote_enrollment`](#remote_enrollment) is `yes`: with it off no enrollment path needs the password. A password written by hand is not held to that format: a first line of 16 to 4095 bytes (a non-ASCII character counts as more than one), not all whitespace, is accepted (trailing CR/LF removed). The minimum keeps the password out of reach of online guessing, which the manager does not throttle per source; `wazuh-manager-remoted` applies the same rule to the same file for `POST /enroll`. If the file exists but is empty, shorter than 16 bytes, too long or otherwise invalid, the master's `wazuh-manager-authd` does not start, and the error names the cause: `wazuh-manager-authd -t` checks the file, so `wazuh-manager-control start`, `restart` and `check` refuse with that error (code `20` in `-j` output) before any daemon runs. In a cluster, the password belongs to the master and is distributed to the workers automatically; a worker rejects enrollment until it receives the file.
 
-**Agent-side setup:** a 5.0 agent registers with an [enrollment token](README.md#enrollment-tokens), which carries its own credential, and `use_password` has no bearing on a token enrollment. It still sends a password over `POST /enroll` when the file named by [`<enrollment><authorization_pass_path>`](../client/configuration.md#authorization_pass_path) (default `etc/authd.pass`) exists and it holds no re-enrollment secret, but nothing writes the endpoint's default `etc/authd.pass` any more: `WAZUH_REGISTRATION_PASSWORD` was removed, a fresh 5.0 install never creates the file, and the 5.0 package upgrade deletes one left by a 4.x install. A path an operator names explicitly in `<enrollment><authorization_pass_path>` is theirs and is left alone.
+**Agent-side setup:** a 5.0 agent registers with an [enrollment token](README.md#enrollment-tokens), which carries its own credential, and `use_password` has no bearing on a token enrollment. An agent sends a password only from the file named by [`<enrollment><authorization_pass_path>`](../client/configuration.md#authorization_pass_path); that page says when the agent reads it and why no installer writes it.
 
 **Password rotation:** The generated password persists across restarts. To rotate it (for example after a security incident), delete `/etc/wazuh-manager/authd.pass` on the master and restart `wazuh-manager-authd`. A new random password will be generated, persisted, and distributed to workers automatically. If the CSPRNG fails, `wazuh-manager-authd` exits instead of writing a weaker password. The reuse of an existing password is logged at `INFO` level on every start.
 
@@ -142,7 +145,10 @@ Colon-separated list of TLS 1.3 cipher suites accepted by the enrollment TLS ses
 
 ### ssl_agent_ca
 
-Path to the CA certificate used to verify agent client certificates during mutual TLS.
+Path to the CA certificate used to verify agent client certificates during the TLS handshake of the
+**port-1515 listener only** (legacy 4.x enrollment). When set, a 4.x agent without a certificate
+this CA signed cannot complete the handshake. `POST /enroll` never reads it: the HTTPS listener's
+client-certificate policy is remoted's own (`remote.https`).
 
 - **Default value:** empty (agent certificate verification disabled)
 - **Allowed values:** Path to a PEM-encoded CA certificate, absolute or relative to the Wazuh install
@@ -151,9 +157,10 @@ Path to the CA certificate used to verify agent client certificates during mutua
 
 ### ssl_verify_host
 
-Verify that the agent certificate names the address the agent connects from: a matching subject
-alternative name is looked for first, then the subject CN. Requires `ssl_agent_ca` to be set;
-without it the option has no effect. A certificate that does not match closes the connection.
+Verify that the agent certificate presented on port 1515 names the address the agent connects
+from: a matching subject alternative name is looked for first, then the subject CN. Requires
+`ssl_agent_ca` to be set; without it the option has no effect, and like `ssl_agent_ca` it plays no
+part in `POST /enroll`. A certificate that does not match closes the connection.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
@@ -167,6 +174,8 @@ present the same manager identity; `POST /enroll` itself is served with `remote.
 
 - **Default value:** `/etc/wazuh-manager/certs/remoted.pem` (absolute, in the manager's configuration directory). The configuration generated by the installer writes the value of `remote.https.certificate` here. authd does not generate a certificate of its own: see [Manager certificate](README.md#manager-certificate)
 - **Allowed values:** Absolute path to a PEM-encoded certificate **directly inside `/etc/wazuh-manager/certs`**. The schema accepts any path, but the credential check of `wazuh-manager-control start` refuses one anywhere else, or a relative one (`Invalid credentials`, error 22 with `-j`); it also checks the file exists before any daemon starts
+- **Note:** Both checks apply even with [`disabled`](#disabled) set to `yes`: the file must exist and
+  sit directly in `/etc/wazuh-manager/certs`; only its content goes unjudged while authd is disabled.
 - **Note:** `ssl_manager_cert` and `ssl_manager_key` must be set together or not at all; setting only one is rejected by the configuration validator.
 - **Note:** The `-x` [command-line flag](README.md#command-line-options) overrides this value.
 
@@ -184,6 +193,18 @@ Sub-element that controls forced re-enrollment behavior when an agent already ex
 keystore with the requested name or IP. Every enabled guard has to allow the replacement, in the
 order of the [guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes). A local
 socket `add` can replace this block per request (see [Local socket enrollment protocol](README.md#local-socket-enrollment-protocol)).
+
+With [`use_source_ip`](#use_source_ip) enabled, one rule applies before any guard to an enrollment that
+arrives from the network (port 1515, or `POST /enroll` through remoted): the agent that holds the requested
+IP can be replaced only when that IP is the address the request comes from, or when that agent is also the
+one that holds the requested name. Otherwise the enrollment is refused with `Duplicate IP`, and the log
+line ends in `can't be replaced by its IP: the request does not come from that address.` (only the first
+refusal of each kind within 90 seconds is logged). A request made through the Server API or the CLI has no
+such restriction.
+
+With `use_source_ip` disabled, the default, the rule does not apply and the guards below decide alone: the
+address a request comes from may be a load balancer's or a NAT gateway's, so it is not used to tell agents
+apart.
 
 **Sub-options:**
 
@@ -209,9 +230,12 @@ the hash is ignored.
 Minimum time an agent must have been disconnected before it can be forcibly re-enrolled. The `enabled` attribute gates this check. The value is the duration; `enabled` controls whether the check is active.
 
 - **Default value:** `1h` with `enabled="yes"`
-- **Allowed values:** Time value with optional suffix — `s`, `m`, `h`, `d`; attribute `enabled`: `yes`/`no`
+- **Allowed values:** Seconds, or a number with a suffix `s`, `m`, `h` or `d` (no weeks), at most 999999999 seconds; attribute `enabled`: `yes`/`no`
+- **Note:** With `enabled="yes"`, an agent that is active (or whose status is not `disconnected`) is never
+  replaced, and one disconnected for less than the value is refused. An agent that has never connected
+  passes this guard.
 
-```xml
+```xml,fragment
 <!-- Enable the check, require 2h disconnection -->
 <disconnected_time enabled="yes">2h</disconnected_time>
 
@@ -224,7 +248,7 @@ Minimum time an agent must have been disconnected before it can be forcibly re-e
 Minimum time since an agent was last registered before a forced re-enrollment is permitted. This prevents an agent from being replaced immediately after its initial enrollment.
 
 - **Default value:** `1h`
-- **Allowed values:** Time value with optional suffix — `s`, `m`, `h`, `d`
+- **Allowed values:** Seconds, or a number with a suffix `s`, `m`, `h` or `d` (no weeks), at most 999999999 seconds; `0` disables this guard
 
 ### agents / allow_higher_versions
 
@@ -235,7 +259,7 @@ Accept enrollment from agents running a newer Wazuh version than the manager.
 
 **Note:** This option controls the **enrollment gate**: port 1515 and remoted's `POST /enroll` both read it. There is an independent option with the same name under `<remote><agents>` that controls the **connection gate** (remoted's agent connections). Both must be set to `yes` for a higher-version agent to both enroll and connect. Setting them differently — for example allowing enrollment but not connection — will result in agents that obtain keys but cannot communicate, which is difficult to diagnose.
 
-```xml
+```xml,fragment
 <agents>
   <allow_higher_versions>no</allow_higher_versions>
 </agents>
@@ -260,7 +284,8 @@ Every option below is read once at start with a compiled-in default. Three thing
 - **The shipped file is empty.** It carries only comments, so tuning one of these means adding the
   `name=value` line yourself.
 - **An out-of-range or non-numeric value is fatal**, not clamped: the daemon refuses to start and
-  names the option it rejected.
+  names the option it rejected. `wazuh-manager-authd -t` reads every option below too, so
+  `wazuh-manager-control check` refuses such a value before anything stops.
   Put comments on separate lines beginning with `#`; an inline comment becomes part of the value.
 - **The file is per node and is never synchronized.** Nothing in a cluster propagates it.
 
@@ -291,7 +316,8 @@ wazuh_modules.manager_task_max_pending_deletes=20000
 ### authd.debug
 
 The daemon's debug level when it is started without `-d`: `1` is debug, `2` is verbose debug. It is
-not read when `-d` is given on the command line.
+not read when `-d` is given on the command line. Without `-d`, `wazuh-manager-authd -t` reads and
+range-checks it as the start does, but does not raise its own verbosity with it.
 
 - **Default value:** `0`
 - **Allowed values:** `0` to `2`
@@ -412,7 +438,7 @@ Standard enrollment with password protection:
 
 ### Secure Configuration with TLS
 
-Mutual TLS with client certificate verification:
+Mutual TLS with client certificate verification on the port-1515 listener:
 
 ```xml
 <auth>

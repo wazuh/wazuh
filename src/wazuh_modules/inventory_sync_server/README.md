@@ -17,7 +17,7 @@ Three documentation layers cover this module, each with its own job:
 
 - **This README** — the developer's map: how the pieces fit, which invariants are load-bearing,
   where to touch what, and WHY it is built this way ([requirements](#requirements),
-  [design decisions](#design-decisions-d1d30), [developer FAQ](#developer-faq)).
+  [design decisions](#design-decisions-d1d31), [developer FAQ](#developer-faq)).
 - **[`docs/ref/modules/inventory-sync-server/`](../../../docs/ref/modules/inventory-sync-server/README.md)**
   — the operator- and integrator-facing reference:
   [architecture](../../../docs/ref/modules/inventory-sync-server/architecture.md),
@@ -38,7 +38,7 @@ purge means for enrollment.
 
 Distilled (and translated) from the migration's design corpus, where they were extracted from the
 legacy module's observable behavior before this rewrite. They are inlined here because the corpus
-is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d30)
+is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d31)
 below. Status: **kept** = the module provides it; **superseded by D-n** = deliberately replaced.
 
 ### Functional (RF)
@@ -81,7 +81,7 @@ pipeline satisfies it structurally rather than by discipline:
 
 | # | Requirement | How |
 |---|---|---|
-| REQ-SYNC-1 | Locking contract explicit and verifiable, not a caller convention | one PRIVATE connector per worker — no shared staging to lock |
+| REQ-SYNC-1 | Locking contract explicit and verifiable, not a caller convention | one PRIVATE adapter per worker over one shared `indexer_client` Client — no shared staging to lock |
 | REQ-SYNC-2 | Never HTTP nor sleeps under the staging mutex | staging and I/O both live on the worker; nothing else contends |
 | REQ-SYNC-3 | Completion notifies with per-session ownership, not a global vector + flag | `registerNotify` is NOT used at all; `flush()` returning is the signal |
 | REQ-SYNC-4 | Ack only after the WHOLE session is durable | group commit answers after its flush; "200 means flushed" |
@@ -100,12 +100,12 @@ pipeline satisfies it structurally rather than by discipline:
 | REQ-VDQ-4 | No silent drop; degrade with explicit coalescing | **superseded by D22** — the lane is short and synchronous; a full lane answers `503` and the agent re-POSTs (nothing to coalesce) |
 | REQ-VDQ-5 | Redefine the ack contract for VD sessions (scan decoupled from ack) | **superseded by D22** — the OPPOSITE was chosen: the scan gates the response; `200` guarantees scan + ingest |
 | REQ-VDQ-6 | Two-phase shutdown: stop admitting → drain/abort → reset the orchestrator | kept (lane stop before scanner reset; coordinator unregisters first) |
-| REQ-VDQ-7 | REAL scan parallelism needs scanner work (shared_lock + per-worker chains), not just a queue | **kept** — `ScanOrchestrator` now takes a `shared_lock` and checks out a per-slot `Slot` (its own chains + its own `IndexerConnectorSync`) for each scan; `vd_workers`/the scanner's `scanWorkers` both default to half the host's cores (minimum 1) and can be overridden with an explicit value |
+| REQ-VDQ-7 | REAL scan parallelism needs scanner work (shared_lock + per-worker chains), not just a queue | **kept** — `ScanOrchestrator` now takes a `shared_lock` and checks out a per-slot `Slot` (its own orchestration chains) for each scan; `vd_workers`/the scanner's `scanWorkers` both default to half the host's cores (minimum 1) and can be overridden with an explicit value |
 | REQ-VDQ-8 | Feed-update coordination reformulated over queue state, not module internals | kept (`ServerScanCoordinator` answers from the shared `AgentInFlightRegistry` alone: pause + bounded quiesce wait) |
 | REQ-VDQ-9 | No RocksDB in the VD path (or at all) | kept (D9 — the module has NO local store) |
 | REQ-VDQ-10 | Queue observability: depth, ages, outcomes, durations | kept (`vd.lane.*`, `vd.scans.*` metrics — see [Statistics](#statistics-d18)) |
 
-## Design decisions (D1–D30)
+## Design decisions (D1–D31)
 
 The numbered decisions the requirements above refer to, in their original numbering. The
 [official architecture page](../../../docs/ref/modules/inventory-sync-server/architecture.md)
@@ -143,6 +143,8 @@ carries the narrative version of the load-bearing ones; this is the complete cat
 | D28 | One agent may have only `inventory_sync_server_max_sessions_per_agent` sessions (default 2) admitted and not yet answered, across the pipeline and the scan lane, counted by the validated agent id. One more is answered `503` and counted as `sync.agent_busy.total`. remoted caps what an agent has open on its side, but it gives up at its downstream deadline (`remoted.downstream_stateful_response_timeout`, 20 s) and frees the agent's slot there, while nothing here cancels admitted work. Without a count of its own, one agent could re-send on every timeout and fill the global `sync_queue_bytes` and the scan lane for everyone. The count is taken right after validation (`AgentSessionLimiter`) and released when the session is answered: the endpoint wraps the responder in an `AdmittedSessionResponder`, and the worker, the lane or a shutdown always answers through it, whether or not anyone is still listening. Two is the session being applied plus one re-send after such a timeout. The re-sends after that are refused instead of queued as duplicates of work already in progress. Kept as a count, not deduplicated by session: the server has no session id (D3) |
 | D29 | Nothing an agent sends can make `stageBulk()` throw. A throw there fails the worker's whole open batch, other agents' co-batched sessions included, because the pipeline cannot tell it from a connector failure (the buffer state is unknown after a failed `bulkIndex`). Two inputs did. A non-object value on the overlay's path (`"wazuh":"x"`, `"wazuh":{"agent":[1]}`, …) made `operator[]` throw, so the overlay is now built once per session and applied with `merge_patch()`, which replaces such a value; the agent's other `wazuh.*` fields survive, as before. `Start` strings that are not valid UTF-8 made every document's `dump()` throw (nlohmann checks UTF-8 when serializing, the Verifier never looks inside a string), so validation answers them `400` (step 9, after D25), with nlohmann's own `dump()` as the judge. As a backstop, any other `nlohmann::json::exception` while building a document skips that DOCUMENT with a WARN (D24's family). Only connector errors still leave `stageBulk()`, and those really do poison the batch |
 | D30 | A by-query (metadata, groups, a Cleans deletion, the by-query half of a whole-agent deletion) whose version-conflict allowance runs out is answered `503` with `Retry-After` and the reason body `indexer contention`, counted as `sync.indexer.conflict.exhausted`, not `500`. The connector reports it as `ConflictsExhausted`, apart from a shard failure: nothing was corrupted, every document the query reached is at the version a writer left it, and what kept the conflicts alive through three attempts is a competing writer of the same agent's documents, almost always a duplicate of the same session re-sent by the agent after remoted stopped waiting (D28). A `500` is read as a server failure by the agent, by remoted's counters and by the QA gates; the contention is retryable, so it is told apart and the delay (the connector's own `max_retry_duration_seconds`: the first copy cannot keep conflicting longer than its allowance) keeps the re-send from racing the first copy again. The rewrite the groups query does on every document of the agent stays: the version stamp it sets is the fence the bulk path's `external_gte` deltas are ordered against, so an unstamped document would let a stale delta through |
+| D31 | `ServerScanCoordinator`'s quiesce wait does not count the CALLER's own scan-lane hold. An on-demand rescan (`POST /_internal/vd/scan`) runs `triggerAgentScan()` synchronously on the lane worker that acquired the agent, and the scanner fences that agent from inside the scan; the wait counted the lane's own hold as in flight, so every on-demand scan waited the full 30 s bound for itself before scanning. The registry records the thread of each acquisition and `waitUntilIdle(…, ignoreCallersScanHold)` treats a scan-lane hold of the calling thread as idle. Nothing else is exempt: a pipeline session, or a scan another thread holds, is still waited for. The fence is not simply skipped for on-demand scans because the scanner, behind the neutral boundary, does not know who holds what; the registry does |
+| D32 | The allowlist names the agents' state indices exactly (`AGENT_STATE_INDICES`), it does not match them by prefix. With a prefix, a session could name any `wazuh-states-inventory-<x>`, `wazuh-states-fim-<x>` or `wazuh-states-sca-<x>`: an index with no template, which the indexer creates on the first write with the mapping the agent's document implies (and one more index and its shards for each new name); an index that does not exist, in a delete; or a name the indexer refuses. The last two fail the bulk they travel in, and a bulk carries the co-batched sessions of other agents on the same worker. The price is a coupling: a new agent state index needs its name added here together with its index template, and an agent that names one this manager does not know has those documents skipped with the usual WARN |
 
 ## Layout
 
@@ -158,13 +160,14 @@ inventory_sync_server/
 │   ├── inventorySyncServerTestHooks.cpp # the factory-override hooks declared in include/
 │   ├── schema/syncSchema.hpp          # THE binding to the generated FlatBuffers code (alias fb::)
 │   ├── common/                        # agentId (canonical id), clusterIdentity, metricNames (D18),
-│   │                                  #   jsonNestingDepth (D24)
+│   │                                  #   jsonNestingDepth (D24), agentMetadataLimits (D26 + /stats, /config)
 │   ├── http_server/                   # udsHttpServerConfig: C-ABI config -> the shared transport's config
 │   ├── endpoints/                     # route policies: syncEndpoint (POST /stateful),
 │   │                                  #   deleteAgentEndpoint (POST /_internal/agents/delete),
-│   │                                  #   vdScanEndpoint (POST /_internal/vd/scan), stats, config,
+│   │                                  #   vdScanEndpoint (POST /_internal/vd/scan), stats, config
+│   │                                  #   (+ reportedAgentMetadata: the agent's groups/host they copy),
 │   │                                  #   metricsEndpoint (GET /metrics)
-│   ├── indexer/                       # seam over the shared indexer_connector: interfaces + adapters
+│   ├── indexer/                       # seam over the shared indexer_client: interfaces, adapters, the deletion sweeper
 │   ├── sync/                          # the ingestion pipeline:
 │   │   ├── agentSessionLimiter.hpp    #   per-agent cap on pending sessions (D28)
 │   │   ├── fullSessionValidator.*     #   request-level validation (verifier, identity, shape)
@@ -175,6 +178,7 @@ inventory_sync_server/
 │   └── vd/                            # the vulnerability-detection lane:
 │       ├── IVdScanner.hpp             #   what the lane needs from a scanner (feedReady, scan, scanAgent)
 │       ├── vdScannerFactory.hpp       #   declares makeProductionVdScanner()
+│       ├── vdScannerAdapter.hpp       #   BasicVdScannerAdapter<TFacade>: the adapter body, facade-agnostic (unit-tested over a fake)
 │       ├── vdScannerAdapter.cpp       #   the ONE TU that includes the scanner's headers
 │       ├── vdScanLane.*               #   bounded queue + workers: scan -> ok -> index -> respond
 │       ├── agentInFlightRegistry.hpp  #   per-agent cross-lane exclusion (pipeline <-> lane)
@@ -238,11 +242,12 @@ memoised so a retry never rebuilds what already works:
 
 1. `AgentInFlightRegistry` — created FIRST (in the attempt's configuration snapshot) and reset
    LAST, because both the pipeline and the lane hold release listeners pointing into it.
-2. `IndexerSession` (shared by both connectors) — its constructor validates the `<indexer>`
-   configuration synchronously and throws on nonsense, but does NOT require the indexer to be
-   reachable. That split is the startup gate's contract: **gate on "configuration is valid",
+2. The `indexer_client` runtime handle — owned by modulesd's main thread and validated against
+   `<indexer>` before the fork; building the `Client` throws on nonsense but does NOT require the
+   indexer to be reachable. That split is the startup gate's contract: **gate on "configuration is valid",
    never on "host is up"**, so the indexer is free to start after modulesd.
-3. The **sync** connector, then the **async** connector (used by `/stats` and `/config`).
+3. The `indexer_client` `Client` (one consumer, two buckets: `inventory` and `agent-state`, used by
+   `/stats`, `/config` and the by-id deletes) and the `AgentDeleteSweeper` over its query handle.
 4. `SyncPipeline` (with the registry): ONE sync connector PER WORKER, worker 0 reusing the sync
    connector above, which also serves as the admission-check slot the endpoint sees. Then the
    `VdScanLane` with its own `vd_workers` connectors and the production `IVdScanner` adapter, and
@@ -259,64 +264,100 @@ touching freed state. Two details of that order are non-obvious and load-bearing
 - The registry is reset only after both consumers are joined; resetting it earlier would leave
   release listeners with dangling `this` pointers across a stop/start cycle.
 
-### The connector flush-interval override
+### The indexer adapter (`indexer_client`)
 
-The pipeline's and the lane's sync connectors are created with `flush_interval_seconds` forced to
-`0`, regardless of configuration (`PIPELINE_CONNECTOR_FLUSH_INTERVAL_SECS`), and `0` means the
-connector never starts its background flush thread. This is correctness, not tuning: a TIMER flush
-that fails discards the buffer and has **no responder to report to**, so the worker's own `flush()`
-would then find an empty buffer, return cleanly, and answer `200` for data that never reached the
-indexer. The workers own every flush — that is the entire durability contract behind "200 means
-flushed", and with no timer thread there is no second owner of the staging buffer for it to race.
-The `..._indexer_sync_flush_interval_seconds` internal option is therefore accepted-but-ignored for
-these connectors (documented as such).
+Sync I/O goes through `IndexerClientSyncAdapter` (`src/indexer/indexerClientSyncAdapter.*`), an
+`IIndexerConnectorSync` over the shared `indexer_client` library. Neither this module nor the vulnerability scanner links the legacy connector library, directly or through content_manager.
 
-What the override prevents, with the timer thread drawn as the second owner it used to be:
+- **One `Client`, two buckets.** The module registers the consumer `inventory_sync_server` with the
+  buckets `inventory` and `agent-state` (the runtime rejects a second `Client` of one consumer, so both
+  specs go in one `IndexerClientFactory(…, std::vector<BucketSpec>)` call); one adapter per
+  pipeline or scan-lane worker shares `inventory`. Each adapter
+  takes `writer("inventory")` and `query()` once at construction (they are null after
+  `requestClose()`, in which case construction throws).
+- **Bucket spec** (`inventoryBucketSpec`): `bulk.maxBytes` = `indexer_sync_connector_max_bulk_size`;
+  `quotaBytes = clamp(max(64 MiB, bulk + 2048 + 1 MiB), <= global quota)`, with the bulk clipped
+  and a WARN when it does not fit; retry attempts/duration/delay from the `indexer_sync_max_retry_*`
+  options; overflow `Block` (2 s in production); 409 is success, except on the versioned upsert
+  (`IndexVersionedScript`), which carries its own `Retry` policy: `retry_on_conflict` =
+  `UPDATE_RETRY_ON_CONFLICT` (5) because a concurrent versioned upsert can hit a version conflict, so the update op retries on conflict; a 409 that survives it is requeued until the bucket's retry budget
+  fails the session; ambiguous 5xx is retried; not ordered.
+- **Chunks.** A worker stages adds in an open `Group`; before the add that would pass the per-worker
+  cap (`chunkCap` = 0.8 * quota / (2 * (pipeline + lane workers)), defined in `indexer_client/chunking.hpp` and shared with the
+  vulnerability scanner) the chunk is committed. At most one
+  committed-or-abandoned chunk is unresolved per worker besides the open one; its results are
+  harvested (ticket and Group dropped) before the next commit. Two operations on the same
+  `(index, _id)` are never unresolved at once.
+- **Result per session.** `endSession()` and `flushSessions(n)` return a `SessionOutcome` for each
+  session of the batch, built from the ranges of its own adds. Healthy sessions get `200` even when
+  another session of the batch fails. An add refused by the library marks only its session
+  failed, without throwing. `flushSessions` defaults to all-or-nothing over `flush()` for
+  fakes that do not override it.
+- **Deadlines.** A batch's deadline starts at its first add and is `statefulBudget =
+  clamp(d + 3 s, 5 s, 18 s)`; each query of an immediate session gets the same budget; the
+  whole-agent by-query (`deleteAgentByQuery`) gets `deleteBudget = min(3 * d + 25 s, 540 s)`.
+  `d` is `indexer_sync_max_retry_duration_seconds`; the retry duration of writes and of immediate
+  queries is `min(d, statefulBudget - 3 s)` (so at most 15 s; 15 s when `d` is `0`), and the
+  deletion by-query's is `min(d, deleteBudget - 3 s)`, so a by-query's version conflict surfaces
+  before the deadline. On expiry, only unresolved sessions fail
+  (`503`); the open chunk is abandoned (`cancel(tag)` without waiting) and the next add opens a new
+  deadline. The adapter's own later writes and by-queries still wait for it; a caller
+  about to hand the agent to ANOTHER adapter calls `settleAbandoned()` first (the scan lane does).
+  The pipeline never waits: before answering a failed session while `holdsAbandonedWrite()` is true it
+  takes one more (reentrant) Pipeline count on the agent in the `AgentInFlightRegistry`, and drops it
+  once the write resolves, `requestTimeout` + 5 s pass (`SyncPipelineConfig::abandonedWriteHold`), or
+  the worker exits (WARN when it gives up). Its shard keeps serving every agent, the held one
+  included; only the scan lane parks the agent meanwhile.
+- **Stop.** The module sets a `closing` flag before `requestClose()`; every wait slices (250 ms) and
+  returns when it flips. After the workers are joined the module calls `awaitClosed(now + 1 s)`;
+  what remains belongs to sessions already answered `503`.
+- **Failure mapping.** `translateCause` maps each library cause to one of the seam's classes, and
+  `failureResponse`/`failureMetric` (`src/indexer/connectorFailure.hpp`) turn the class into the HTTP
+  answer and the `sync.bulk.flush.failures.*` suffix. The table is in the operator reference:
+  [Failure causes and HTTP answers](../../../docs/ref/modules/inventory-sync-server/architecture.md#failure-causes-and-http-answers).
+- **The `agent-state` bucket** (`agentStateBucketSpec`). Carries `POST /stats`,
+  `POST /config` (one `post` each, by the endpoints) and the two by-id deletes of an agent deletion.
+  `ordered`, overflow `Reject` (a full quota is a `503`, not a wait), 409 success, ambiguous 5xx `Retry`, and retry
+  with **no** attempt or duration limit (the v1 async queue buffered through outages too; the quota bounds it).
+  `retry.cap` = `indexer_async_max_retry_delay_seconds` (<= 0 → 15 s); `bulk.maxBytes` =
+  `indexer_async_bulk_max_bytes` (<= 0 → 4 MiB); `quotaBytes = min(max(requested, bulk + 6 KiB, 16 KiB), top)` with
+  `requested` = `indexer_async_max_queue_bytes` (0 → global / 4) and `top = max(global / 4, min(16 KiB, global / 2))`.
+  The 16 KiB floor lets the two deletes of a deletion share one `Group`; the top leaves `inventory` the rest. When the
+  bulk does not fit it is clipped to `quota - 6 KiB` (or `quota / 2`); a clipped bulk or a capped request logs a WARN.
+  `inventoryBucketSpec` then receives the **remainder** `global - agent-state quota` as its `quotaBudget`, so a
+  full `agent-state` can never starve `/stateful`. `agent-state` is built first. The options that no longer have an
+  effect (`indexer_async_flush_interval_seconds`, `_request_timeout_seconds`, `_logger_queue_size`, `_logger_threads`,
+  `indexer_monitoring_interval_seconds`) log one WARN at startup when they are not at their default.
+- **Health.** `IClient::health().anyUsable()` gates `/stateful`, `/stats`, `/config` and the deletion, and drives the
+  heartbeat's availability transitions log. A `post` the bucket refuses (`QueueFull`, `Unavailable`, closing)
+  answers `503` with a throttled log per cause; `/stats` and `/config` still have no `sync.requests.total.*`.
+- **Metrics.** The 52 metrics of each bucket (`…inventory.*` and `…agent_state.*`; the name is sanitized, `-` → `_`)
+  are published by pull in the module's `GET /metrics`;
+  `sync.indexer.bulk.*` come from the bucket (0 again if the Client is rebuilt) and
+  `sync.indexer.conflict.retries` from the process-wide query metrics.
 
-```mermaid
-sequenceDiagram
-    participant W as pipeline worker
-    participant BUF as connector buffer<br/>(m_bulkData + its mutex)
-    participant T as connector TIMER thread<br/>(only if flush_interval_seconds > 0)
-    participant IDX as indexer
-    W->>BUF: stage session S1
-    W->>BUF: stage session S2
-    Note over W,BUF: S1 and S2 are staged and UNANSWERED
-    T->>BUF: timer expires, takes the mutex, sends the buffer
-    BUF->>IDX: POST /_bulk
-    IDX-->>BUF: 500
-    BUF->>BUF: buffer cleared, exception thrown
-    T->>T: caught and logged ("Error processing bulk")
-    Note over T: there is no responder on this thread:<br/>the failure ends here
-    W->>BUF: flush()
-    BUF-->>W: buffer empty, returns CLEANLY
-    W-->>W: answers 200 to S1 and S2
-    Note over W: "200 means flushed" violated — both agents<br/>drop their outbox for data that never landed
-```
+### The connector flush-interval override (previous connector)
 
-With `flush_interval_seconds = 0` the `T` lane does not exist, so the interleaving above is not
-merely unlikely — it is unrepresentable.
+Before the indexer_client adapter the pipeline's and the lane's sync connectors were created with `flush_interval_seconds`
+forced to `0` so that no timer flush could discard a buffer behind a worker's back. The indexer_client
+adapter has no timer flush at all: every chunk is committed by the worker that staged it and its
+results are harvested by that worker, so "200 means confirmed" holds by construction. The
+`..._indexer_sync_flush_interval_seconds` internal option is accepted but ignored (a WARN says so).
 
-Two config families feed the connectors and must not be crossed: the `<indexer>` block (hosts,
-TLS, credentials — owned by the shared connector) and the module's `indexer_sync_*` /
-`indexer_async_*` internal-option overlays (buffer sizes, retry ceilings — owned here). The
-adapter in `src/indexer/indexerConnectorConfig.*` is where the overlay is applied.
+Two config families feed the indexer side and must not be crossed: the `<indexer>` block (hosts and
+TLS, read by the process's `indexer_client` runtime) and the module's `indexer_sync_*` / `indexer_async_*`
+internal options. `indexer_sync_*` feed the `inventory` bucket (`inventoryBucketSpec()` and `budgets()` in
+`src/indexer/indexerClientSyncAdapter.*`); `indexer_async_*` feed the `agent-state` bucket
+(`agentStateBucketSpec()`, same files). The runtime itself is tuned by the `wazuh_modules.indexer_client_*`
+family (19 keys, `kSchema` in `src/shared_modules/indexer_client/src/config/runtimeConfig.cpp`), validated by
+modulesd's `wm_indexer_runtime_configure` before the fork, so `-t` fails on it too; a key under that prefix that
+is not in the schema is an error. The operator tables are in
+[configuration.md](../../../docs/ref/modules/inventory-sync-server/configuration.md).
 
-Both families include a `..._request_timeout_seconds` option (60 s default, range 1–3600),
-mapped to the connectors' `request_timeout_seconds`: the cap on any single HTTP request against
-the indexer. The connectors themselves also accept `0` (no bound), but that is the
-unbounded-blocking behavior the cap exists to prevent, so `0` is deliberately not reachable
-through these internal options.
-
-A third, session-level option — `inventory_sync_server_indexer_monitoring_interval_seconds`
-(10 s default, range 1–3600, mapped to `monitoring_interval_seconds`) — sets how often the
-shared session's health monitor polls each host with `GET /_cat/health`. It is one option, not a
-sync/async pair, because both connectors share the session's single monitor. It bounds how stale
-the availability verdict behind the `503` admission gate can be: a host's death or recovery is
-noticed within roughly one interval (plus up to 5 s of probe timeout per unresponsive host, as
-the round is sequential). Lowering it tightens detection at the cost of more health-check
-traffic; `0` (which would busy-loop the monitor thread) is rejected by the connector and
-unreachable here.
+`..._indexer_sync_request_timeout_seconds` and `..._indexer_async_request_timeout_seconds` no longer apply: the
+per-request timeout is the runtime's `wazuh_modules.indexer_client_request_timeout_ms` (a WARN says so when the old
+option is set). `..._indexer_monitoring_interval_seconds` no longer applies either: the runtime probes the hosts
+(`indexer_client_probe_interval_ms`) and the module asks `health().anyUsable()`.
 
 ## The request path
 
@@ -325,7 +366,7 @@ sequenceDiagram
     participant R as remoted
     participant S as connection strand
     participant Q as shard worker (SyncPipeline)
-    participant IDX as indexer (worker's connector)
+    participant IDX as indexer (worker's adapter)
     participant VQ as VD scan lane
     R->>S: POST /stateful + X-Wazuh-Agent-Id
     Note over S: admission: in-flight byte budget (max_inflight_bytes) /<br/>connection cap → 503 declares > TOTAL budget → 413
@@ -375,8 +416,9 @@ request also holds its in-flight byte reservation).
 
 An agent id is a **string**: `001` is agent 001, and `1`, `01` or `0001` are not other spellings of
 it. `common/agentId.hpp` defines the one canonical spelling — digits that fit a 32-bit unsigned value,
-zero-padded to at least three characters (`001`, `1000`) — by delegating to remoted's own
-`jwt/canonicalAgentId.hpp`, the rule its token verifier enforces on `kid`/`sub`. Every document `_id`,
+zero-padded to at least three characters (`001`, `1000`) — by delegating to the shared
+`src/shared_modules/utils/jwt/canonicalAgentId.hpp`, the rule remoted's token verifier enforces on
+`kid`/`sub`. Every document `_id`,
 `wazuh.agent.id` and query uses that form, and the session stores the AUTHENTICATED id, never the
 claim. `isCanonicalAgentId()` gates every `X-Wazuh-Agent-Id` (`/stateful`, `/stats`, `/config`) and
 the claim compared against it; `canonicalAgentId()` normalizes the `agent_id` of the two `_internal`
@@ -387,7 +429,7 @@ it: the agent serializes `Start.agentid` canonically whatever its `client.keys` 
 
 ### The pipeline (`sync/syncPipeline.*`, `sync/sessionProcessor.*`)
 
-One worker (and ONE private `IndexerConnectorSync`) per shard; a session lands on
+One worker (and ONE private `IndexerClientSyncAdapter`, over the module's single Client) per shard; a session lands on
 `hash(agentId) % workers`. Per-agent ordering is therefore a property of the topology, not of a
 lock: two requests of the same agent traverse the same FIFO. Sessions classify into two kinds:
 
@@ -395,7 +437,13 @@ lock: two requests of the same agent traverse the same FIFO. Sessions classify i
   invalid operations (a bad enum is a `400` BEFORE anything is staged), skipping per-document
   problems with a WARN (a bad document never fails the request), building
   `_id = {cluster}_{agent}_{id}` (skipped when that exceeds the indexer's 512-byte limit — D27), overlaying authoritative `wazuh.*` fields so a payload cannot
-  impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0`. Staged
+  impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0`.
+  An upsert whose `data` has a dotted member name that would expand into `wazuh.*` is skipped before
+  the overlay (`common/jsonMemberNames.hpp`): the overlay rewrites the nested `wazuh.agent.id` only, a
+  literal `"wazuh.agent.id"` (or `"agent.id"` inside `wazuh`) is a different key to nlohmann and survives
+  it, and the indexer expands that name into a second value of the overlaid field. A dotted name only
+  expands below the object holding it, so the check covers root names whose first segment is `wazuh`
+  and the root `wazuh` object; dotted names elsewhere stay in their own subtree and are staged. Staged
   sessions join the worker's open batch; the **group commit** flushes when the batch bytes reach
   the threshold or the shard's queue drains, and only then answers every batched session `200`.
 - **Immediate** (cleans, checksum, metadata/groups, deletions): executes its own I/O and responds
@@ -447,24 +495,34 @@ sequenceDiagram
     W-->>C: 200
 ```
 
-Failure mapping is centralized in the worker: a connector failure answers `503` when
-`isAvailable()` says the indexer is the problem (agent retries, like any not-ready), `503` with
-`Retry-After` when a by-query ran out of its version-conflict allowance (D30: retryable contention,
-the agent re-sends after the delay) and `500` otherwise (agent still retries; the log is
-operator-actionable). A staging failure poisons the
+Failure mapping is centralized in the worker and decided by the failure's cause alone, with no
+second `isAvailable()` query: `503` for transient causes, `503` with `Retry-After` when a
+by-query ran out of its version-conflict allowance (retryable contention, the agent re-sends
+after the delay) and `500` otherwise (agent still retries; the log is operator-actionable). See
+[the adapter section](#the-indexer-adapter-indexer_client) and the operator table. A staging failure poisons the
 open batch — everything is answered through the same mapping and the connector buffer drained —
 because a half-staged session inside a shared buffer is unrecoverable state; idempotent re-POSTs
 are what make that safe.
 
 The checksum verification (`executeChecksum`) pages the agent's documents with `search_after`
 (1000 per page by default — `inventory_sync_server_session_query_batch_size` —, deterministic
-order), aggregates SHA-1, and answers `200`/`409 {"status":"checksum_mismatch"}`. One attempt, no
-retry loop.
+order), aggregates SHA-1, and answers `200`/`409 {"status":"checksum_mismatch"}`. No retry loop of its
+own: only the indexer client's, which repeats a retryable read within the bucket's retry budget
+before the failure reaches the worker. Its reads ask the indexer for
+`allow_partial_search_results=false`: when the indexer cannot answer over every shard (a node
+restarting, for instance) it answers `5xx` instead of a partial result, and the indexer client also
+refuses a `200` that reports failed shards. Either way the read fails with a transient cause once the
+retries are spent, and the session is answered `503`
+with the generic body and no `Retry-After`, never `409`, because no mismatch was calculated. This is
+the third result of the check. A read rejected for good (an indexer `4xx`) answers `500`, like any
+other cause of the mapping above. The `503` increments `sync.requests.total.503` and no shed,
+conflict or flush-failure counter.
 
 ### The allowlist (`sync/stateIndexAllowlist.hpp`)
 
-The per-document authorization layer: agent sessions may only touch
-`wazuh-states-inventory-*`, `wazuh-states-fim-*`, `wazuh-states-sca`(`-*`), and — clean-only —
+The per-document authorization layer: agent sessions may only touch the state indices named in
+`AGENT_STATE_INDICES` (the three `wazuh-states-fim-*`, the thirteen `wazuh-states-inventory-*` and
+`wazuh-states-sca`, one per index template the indexer ships; exact names, see D32), and — clean-only —
 `wazuh-states-vulnerabilities` (its documents are produced exclusively by the scanner). Documents
 outside it are skipped with a WARN; a session whose every document was skipped answers a no-op
 `200`. Whole-agent deletions use their own scope instead — `AGENT_DELETION_SCOPE_BY_QUERY`
@@ -504,7 +562,13 @@ runs no scanner at all — there is no version to disagree about, and the sessio
 legitimate-skip path that indexes the agent's inventory without scanning it, D23), run the scan
 inside a try/catch (a throw
 answers `500` with ZERO indexing), then stage the inventory bulk and `flush()` — one session per
-flush, no group commit in this lane — and answer `200`.
+flush, no group commit in this lane — and answer `200`. If the staging or the flush fails, the
+lane `discard()`s, answers by the cause, and only then calls `settleAbandoned()` before releasing
+the agent: a chunk the failure cancelled with its `_bulk` already on the wire is waited for (the
+runtime's `requestTimeout` + 5 s at most, read from `RuntimeRef::snapshot()`; cut by `closing` or
+the runtime's shutdown; a WARN when it gives up). The pipeline's by-query barrier only sees its own
+connector, so releasing the agent earlier would let a `Cleans` delete-by-query overtake that late
+write and its documents come back — the same reason as VD's `VdScanWriter::abandon()`.
 
 **`IVdScanner`** is the lane's entire view of the scanner: `feedReady()`, `scannerRunning()`
 (whether this node runs a scanner at all — what gates the `feed_offset` check, D23),
@@ -536,7 +600,8 @@ disconnected agents — see [vulnerability-scanner's
 architecture.md](../../../docs/ref/modules/vulnerability-scanner/architecture.md#feed-update-rescan-scanvd--rescandisconnectedagents)
 for both paths) and a session scan for the SAME agent never race: it can pause an agent (both
 lanes then treat it as busy) and wait, bounded (30 s, configurable for tests), for what is running
-to drain; on timeout it lifts the fence and reports failure. There is no fleet-wide coordination here — each feed-update rescan fences
+to drain; on timeout it lifts the fence and reports failure. The caller's own scan-lane hold is not
+waited for (D31): an on-demand rescan fences its agent from the very lane worker that holds it. There is no fleet-wide coordination here — each feed-update rescan fences
 only the one agent it is about to scan, the same way a lane session does. On `stop()` it
 unregisters FIRST, before the lane dies under the scanner's feet.
 
@@ -586,7 +651,9 @@ it never does.
 Manager's dispatcher, executing a durable `agent_delete_indexer` row that authd created after
 removing the agent from `client.keys` and wazuh-db. remoted has no downstream route to it, and
 `_internal` marks it as a contract between two daemons of the same version with no compatibility
-promise. POST because the dispatcher's C-side HTTP helper (`uhttp_*`, libcurl) only speaks POST.
+promise. POST because the dispatcher's HTTP client (`UdsHttpClient` in
+`src/wazuh_modules/task_manager/src/handlers/udsHttpClient.hpp`, a per-worker libcurl handle) only
+speaks POST.
 
 **The agent id travels in the BODY** — `{"agent_id": "7"}` — not in `X-Wazuh-Agent-Id`. The dispatcher
 POSTs a task row's `PAYLOAD` verbatim and sets no headers of its own, so the body is the only channel
@@ -596,43 +663,30 @@ this task type's `4xx` comes back to the dispatcher as *retryable* — rejecting
 re-queue the deletion forever rather than fail it.
 
 The handler validates that body (→ `400`) and gates on indexer availability (→ `503`; the caller
-retries rather than losing the deletion). Then it queues
-**two halves, one per writer** — a document can only be deleted in the right ORDER by the connector
-that writes it, which is why the scope is split into `AGENT_DELETION_SCOPE_BY_QUERY` and
-`AGENT_DELETION_SCOPE_BY_ID`:
+retries rather than losing the deletion), then **enqueues** a `SyncPipeline::Item` with `Kind::DeleteAgent` on the
+TARGET agent's shard. The whole deletion runs in that shard's **worker** (`SessionProcessor::executeDeleteAgent`),
+as an immediate: the batch is cut and answered first, then `until = now + deleteBudget` is fixed
+(`min(3 * d + 25 s, 540 s)`) and, with `AgentDeletionDeps::byId` set by the facade:
 
-1. **By id, on the ASYNC connector, first.** One `bulkDelete(agentId, index)` for each of
-   `wazuh-agent-config` and `wazuh-agent-stats` — the two documents `POST /config` and `POST /stats`
-   write through that connector's accumulating queue, keyed by the agent id. Queueing the deletes on
-   that same queue is the only way to order them after a report it has already accepted: the queue is
-   FIFO. It also needs no index refresh, unlike a search-based delete. First, before the enqueue
-   below, because every microsecond of delay is one more microsecond in which a report could slip in
-   behind the deletion.
-2. **By query, on the pipeline.** A `SyncPipeline::Item` with `Kind::DeleteAgent` on the TARGET
-   agent's shard — the deletion orders FIFO against that agent's in-flight sessions, and respects a
-   scan in flight through the same registry. The worker treats it like an immediate: batch cut, then
-   one `deleteByQuery(index, agent, cluster)` per entry in `AGENT_DELETION_SCOPE_BY_QUERY`
-   (`wazuh-states-*`), and one `flush()`.
+1. `cancel(agent)` on the `agent-state` bucket (drops the agent's queued `/stats` and `/config` writes);
+2. **one `Group`** with the deletes of `AGENT_DELETION_SCOPE_BY_ID` (`wazuh-agent-config`, `wazuh-agent-stats`) tagged
+   with the agent and committed at once — two loose `submit`s would each wait `bulk.maxAge` (5 s);
+3. the by-query over `AGENT_DELETION_SCOPE_BY_QUERY` (`wazuh-states-*`) through `deleteAgentByQuery`, which fixes its
+   own `now + deleteBudget`;
+4. `Ticket::wait` on the Group until `until`, in slices of at most 250 ms that watch `closing` and `ready()`.
 
-A missing index counts as success inside the connector, and deleting a document that is not there is
-a no-op the whole chain ignores, so repeating a deletion is harmless and stays quiet — the callers'
-whole retry contract.
+By-id and by-query share the one absolute `until`. A by-id result `Failed(ItemPermanent)` with 404
+`index_not_found_exception` counts as success (parity with the by-query's missing-index rule,
+`sessionProcessor.cpp`), without changing the library's classification. A refusal, a failure, the deadline or
+`closing` calls `cancel(agent)` without waiting and throws `ConnectorError` with the failure class of its cause (→ `failureResponse`).
+On success the agent is `note()`d to the `AgentDeleteSweeper`. A missing index counts as success on both halves, so
+repeating a deletion is harmless and stays quiet — the callers' whole retry contract. Two overlapping deletions of
+one agent run one after the other on the same shard; `Item::byIdDeletes` no longer exists.
 
-**This route answers at COMPLETION: the `200` means the delete-by-query has run AND flushed.** The
-dispatcher records its manager-task row `completed` on that 200, so a 200 meaning "queued" would
-record a purge that has not happened — and a modulesd crash right after it would lose the queued
-deletion while the row already read `completed`. The item therefore carries its responder onto the
-`Item` and the pipeline's own `respond()` answers. That is what makes `completed` mean purged.
-
-It needed no pipeline change: the worker has always answered a `DeleteAgent` item, there has just
-never been anyone to answer.
-
-**What `completed` does not cover:** the by-id half. Those two deletes are queued on the async
-connector and are fire-and-forget by construction — that queue is FIFO, which is the only thing that
-can order them behind a report it has already accepted, and it exposes nothing to wait on. So the 200
-promises the state documents were deleted and flushed, and promises only that the other two deletions
-were queued. Closing that would mean giving up the ordering property the by-id half exists for; what
-limits it is idempotency, since a retried deletion re-queues them.
+**This route answers at COMPLETION: the `200` means the by-query ran and flushed AND the by-id deletes were
+confirmed.** The dispatcher records its manager-task row `completed` on that 200, so a 200 meaning "queued" would
+record a purge that has not happened — and a modulesd crash right after it would lose the queued deletion while the
+row already read `completed`. The item carries its responder and the pipeline's own `respond()` answers.
 
 **Its own response backstop, 900 s** (`RouteOptions::responseTimeoutSec`). The transport's server-wide
 backstop is 300 s and is written around the peer's deadline being the shorter one; the Task Manager
@@ -645,6 +699,42 @@ globally keeps the leak backstop intact for everyone else. It must stay above
 **Capacity is the caller's.** `RouteClass::Control` requires a route doing real work to shed its own
 capacity module-side; this one has no queue, so the bound is the Task Manager's concurrency cap of 4
 for `agent_delete_indexer` — at most four deletions in flight.
+
+### The post-deletion sweep (`indexer/agentDeleteSweeper.*`)
+
+`cancel(agent)` lifts the ambiguous-retry **pin** of a report that timed out on a node (IC README § Ordered
+buckets), so that node may still apply it after the delete reached another one: strict order is not claimed for the
+by-id half, and the sweeper covers the residue. `AgentDeleteSweeper(IQuery, window, deadline, closing)` has its own
+thread and condvar; the worker calls `note(agentId)` once the by-id deletes succeeded. A **fixed tick** runs at most
+one pass per `window` (= `MetricsSnapshot::requestTimeout + 5 s`: margin for a 1–5 s `refresh_interval`), over
+the ids whose note is at least one window old (each waits between W and 2W). A pass issues **one delete-by-query per
+index** (a missing index does not void the other) with `terms` on `_id`, `proceedOnConflicts`, ids in chunks of at
+most 10 000, **without `refresh`** (the role may lack `indices:admin/refresh`), each with `deadline` =
+`deleteBudget`. `residual` = the documents deleted. Each DBQ is **sent once** (`retry.maxAttempts = 1`,
+`retry.maxDuration = 1 ms` so a 429 is not waited out, `conflictAttempts = 1`; with the single attempt the indexer client
+sends each DBQ on a new connection and without `Expect: 100-continue`, one TCP/TLS handshake each, so libcurl never resends it by itself after a reused
+connection died without an answer): the query layer would resend the id list built before the request left, even after
+`forget()` withdrew one of its ids. A failed chunk's ids return once to
+the next pass, which rebuilds the list without the withdrawn ids, then are dropped (`dropped`); nothing is sent without due ids (at most `2 * ceil(n / 10 000)` DBQs per pass). `stop()` wakes,
+joins and drops what is pending (counted). Counters: `sync.agent_delete.sweep.{runs,failures,residual,dropped,forgotten}`
+(`common/metricNames.hpp`). Best effort: zero residue is not guaranteed.
+
+**An id enrolled again.** authd lets an operator reuse an explicit agent id (`POST /agents/insert` with `id`) as soon
+as the deletion task is terminal, which is the moment the worker `note()`s the id. Without more, a new agent with that
+id that reports inside the window would lose its `wazuh-agent-config`/`wazuh-agent-stats` documents to the old agent's
+sweep. So the `/config` and `/stats` handlers call `forget(agentId)` once `post()` admitted their write (they hold the
+sweeper weakly, wired by the facade like the writer). `forget()` removes every pending note of the id and, if the pass
+in progress holds it, marks it so the chunks not sent yet leave it out and it is never requeued (counted once in
+`forgotten`). With nothing pending it is one atomic load, no lock: every report calls it. The hook is the write, not a
+new sync session: the swept indices are exactly the documents those two routes write, a session writes neither, and an
+agent may report `/stats` before any session. The old agent's key is revoked by then, so the write is the new agent's,
+and its `index` replaces any late document of the old one (same `_id`). Two residues remain: a delete-by-query already
+in flight with the id cannot be recalled (it is never resent, though), and a late write of the old agent landing after the new agent's first
+report survives until the new agent's next report replaces it.
+
+**Effects**: a pin freezes the `agent-state` bucket for at most
+`ambiguous_retry_window_ms`; with a full quota the deletes compete with `/stats` and `/config` (a refused deletion
+is a `503` the dispatcher retries); an idle bucket waits `bulk.maxAge` (5 s) to send, except the deletion's Group.
 
 ### What replaced what
 
@@ -671,22 +761,18 @@ not make the deletion report failure — that is what makes it worth knowing:
   EVERY deletion failed with `403`. The refresh was removed until the privilege is granted; restoring
   it is a follow-up. `authd.purge_delay` (default 120 s) is what makes it a non-event in practice.
 
-**The window that used to sit next to it**, and how it was closed: a `POST /config` or `POST /stats`
-report still in the async connector's queue when the deletion ran landed AFTER the delete-by-query and
-recreated that agent's document — permanently, since nothing overwrites it and nothing re-runs a
-deletion. The by-query pass could neither drain that queue (it runs on the other connector) nor, being
-a SEARCH, see a document that had not been refreshed yet. Those two indices are now deleted by id on
-the async queue itself, so the report is applied first and the delete behind it. Pinned by
-`test_a_report_in_flight_does_not_survive_the_deletion` in the qa suite and by
-`ADeletionIsQueuedBehindAReportTheAsyncConnectorHasAlreadyAccepted` in the unit suite.
+**The window that used to sit next to it**, and how it is closed: a `POST /config` or `POST /stats` report still
+queued when the deletion ran could land AFTER the delete-by-query and recreate that agent's document — permanently,
+since nothing overwrites it and nothing re-runs a deletion. The by-query pass could neither drain that queue nor,
+being a SEARCH, see a document that had not been refreshed yet. Those two indices are deleted **by id on the
+`agent-state` bucket itself**: `cancel(agent)` drops what is queued, and the ordered bucket sends no delete before
+the earlier operations of its key resolve. One residue remains — the pin lifted by `cancel` — and the sweep above
+covers it, best effort.
 
-Two properties the by-query pass had are deliberately given up for those two indices, both without
-loss: cluster scoping (their `_id` carries no cluster prefix, so two clusters sharing one indexer
-already collide on WRITE — the scoping was never real) and reaching a document whose `_id` is not the
-form this manager writes today (only ever produced by a caller that bypasses remoted, which
-normalizes the agent id). What is genuinely traded away is the belt-and-braces: if the async queue
-sheds the delete (over `max_queue_bytes`), nothing else deletes those two documents — the same
-exposure their WRITES already have. What was NOT done, deliberately: moving the reports onto the
+Two properties the by-query pass had are deliberately given up for those two indices, both without loss: cluster
+scoping (their `_id` carries no cluster prefix, so two clusters sharing one indexer already collide on WRITE) and
+reaching a document whose `_id` is not the form this manager writes today (only ever produced by a caller that
+bypasses remoted, which normalizes the agent id). What was NOT done, deliberately: moving the reports onto the
 pipeline. They accumulate and push in batches by design.
 
 ## Transport (`src/http_server/`)
@@ -795,9 +881,13 @@ application (`sessionProcessor_test`), workers/ordering/group-commit/failure map
 and the cross-lane interlock (`vdScanLane_test`), deletion (`deleteAgentEndpoint_test`), the
 startup gate and teardown order (`indexerGating_test`), schema pinning (`schemaRoundtrip_test`),
 the transport configuration (`udsHttpServerConfig_test`; the transport itself is tested in
-`src/shared_modules/uds_http_server/test/`) — and `statefulEndpointE2E_test`, which boots the REAL
-module through the C ABI and drives the full contract matrix over a real socket with only the
-indexer faked.
+`src/shared_modules/uds_http_server/test/`), the remaining seams one file each
+(`agentInFlightRegistry_test`, `agentSessionLimiter_test`, `serverScanCoordinator_test`,
+`vdScanEndpoint_test`, `vdScannerAdapter_test`, `statsEndpoint_test`, `configEndpoint_test`,
+`reportedAgentMetadata_test`, `metricsEndpoint_test`, `jsonNestingDepth_test`, `clusterIdentity_test`,
+`indexerConnectorConfig_test`, `indexerSyncSeam_test`, `inventorySyncServerModule_test`) — and
+`statefulEndpointE2E_test`, which boots the REAL module through the C ABI and drives the full
+contract matrix over a real socket with only the indexer faked.
 
 ```bash
 cmake --build src/build -j --target inventory_sync_server_utest
@@ -821,6 +911,8 @@ ctest --test-dir src/build -L inventory_sync_server_utest -V     # or run the bi
   session's `Start.feed_offset` from the scanner's actual current offset unless the input JSON
   sets one explicitly — queried fresh on every `503`-retry attempt, not just once, so a session
   built before the feed finished loading never goes stale by the time it's resent.
+  The indexer credentials come from the top-level `username`/`password` of the input config,
+  handed to the runtime as `indexer_client::Credentials`; the tool seeds no keystore.
 
 ## Load & benchmarking
 
@@ -842,7 +934,7 @@ What it pins about THIS module (scenario map in
   `feed_offset` gate's `409 version_mismatch`), `contract_delete_under_load`.
 - **`feed_offset` for VDFirst/VDSync sessions**: `agent` mode learns it live from remoted's
   `/control` `vd_feed_offset` (the same signal a real agent uses); `uds` mode has no `/control` to
-  learn it from, so pass `-vd-feed-offset` explicitly against a target whose feed offset is not 0
+  learn it from, so pass `--vd-feed-offset` explicitly against a target whose feed offset is not 0
   — see [SCENARIOS.md](../../../tools/manager_benchmark/SCENARIOS.md) for which scenarios need it.
 - **Real captured payloads** (`real_*` scenarios) for production-shaped sessions, including a full
   first connection at fidelity (the 27,726-document Windows FIM registry corpus in one session).
@@ -902,10 +994,11 @@ target); and `Item::enqueuedAt` is stamped by the endpoint, so a default (epoch)
   logs and `GET /metrics` — and the agent's reaction is identical: retry later. The two VD gates
   differ because the AGENT reacts differently: `Retry-After` schedules the re-POST, and "scan
   capacity exhausted" is a normal-cycle retry.
-- **Why one connector per worker + group commit?** A shared connector is a shared staging buffer,
-  which is a lock, which is REQ-SYNC-2's root cause (HTTP under the staging mutex — the legacy's
-  deadlock family). Private connectors make ordering topological, and the group commit amortizes
-  `_bulk` overhead under load while degrading to flush-per-request when idle.
+- **Why one adapter per worker + group commit?** A shared staging buffer is a lock, which is
+  REQ-SYNC-2's root cause (HTTP under the staging mutex — the legacy's deadlock family). Each worker
+  stages into its own adapter (its own open chunk and key barrier) over the one shared Client, so
+  ordering stays topological, and the group commit amortizes `_bulk` overhead under load while
+  degrading to flush-per-request when idle.
 - **Why is `sync_queue_bytes` GLOBAL and not per shard?** It bounds total memory awaiting workers
   — the failure it prevents (a flood of accepted sessions exhausting RAM) is process-wide, and a
   per-shard split would let a skewed fleet blow the total while every individual shard looks fine.
@@ -917,8 +1010,8 @@ target); and `Item::enqueuedAt` is stamped by the endpoint, so a default (epoch)
   outbox on `200`. The deletion route holds to it too, and that is what changed: its `200` means the
   delete-by-query flushed, so the Task Manager row behind it can read `completed` and mean purged.
   Anything weaker (accepted, staged, timer-flushed-later) makes data loss invisible to the only
-  party that can retry — that is also why the connectors' timer flush is overridden
-  ([the flush-interval override](#the-connector-flush-interval-override)).
+  party that can retry — that is also why the adapter has no timer flush at all
+  ([the flush-interval override](#the-connector-flush-interval-override-previous-connector)).
 
 ## Operational notes
 

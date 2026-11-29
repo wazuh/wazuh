@@ -21,7 +21,7 @@ The API system spans five tightly-coupled locations in the repository:
 │  Python CLI tools    │  ─────────────────────────► │  wazuh-manager-analysisd  │
 │  (engine-suite)      │  ◄───────────────────────── │  (httpsrv::Server)        │
 │                      │                             │                           │
-│  Uses APIClient      │   Unix socket path          │  httplib server on UDS,   │
+│  Uses APIClient      │   Unix socket path          │  HTTP server on UDS,      │
 │  from                │                             │  routes to handler        │
 │  api-communication   │                             │  functions                │
 └──────────────────────┘                             └───────────────────────────┘
@@ -78,7 +78,7 @@ api/
 │   ├── src/handlers.cpp
 │   └── test/src/unit/handlers_test.cpp
 │
-├── event/                                      # Event ingestion handler (pushEvent) + NDJson parser
+├── event/                                      # Event ingestion handler (pushEvent) + NDJson parser (stamps each event with its reception time)
 │   ├── include/api/event/
 │   │   ├── handlers.hpp
 │   │   └── ndJsonParser.hpp
@@ -129,10 +129,14 @@ api/
 All handlers share a single type alias defined in `adapter/include/api/adapter/adapter.hpp`:
 
 ```cpp
-using RouteHandler = std::function<void(const httplib::Request&, httplib::Response&)>;
+using RouteHandler = httpsrv::RouteHandler; // std::function<void(const httpsrv::Request&, httpsrv::Response&)>
 ```
 
-This is a standard `httplib` request/response callback.
+`httpsrv::Request` and `httpsrv::Response` (`httpsrv/interface/httpsrv/types.hpp`) are transport-neutral:
+the handler never sees the HTTP library that serves it. The request carries `method`, `target` (query string
+included), `body` (a `std::string_view`, valid for the duration of the call) and the headers, looked up with
+`header(name)` in any case. The response is `status` (an `int`), `body` and `contentType`, set together with
+`setContent(body, type)`.
 
 ### 2. Adapter Utilities
 
@@ -140,14 +144,14 @@ The `adapter` module (header-only) provides template helpers for the proto↔HTT
 
 | Utility | Purpose |
 |---------|---------|
-| `parseRequest<Req, Res>(req)` | Deserialize JSON body → protobuf `Req`. Returns `ResOrErrorResp<Req>` (a 400 `Failed to parse protobuff json request: …` on failure) |
+| `parseRequest<Req, Res>(req)` | Deserialize JSON body → protobuf `Req`. Returns `ResOrErrorResp<Req>` (a 400 `Failed to parse protobuff json request: …` on failure, the parser message cut to `MAX_PARSE_ERROR_LENGTH` = 256 characters by `truncateForMessage`) |
 | `userResponse<Res>(res)` | Serialize protobuf `Res` → 200 JSON response |
 | `userErrorResponse<Res>(msg)` | 400 error with protobuf error envelope |
 | `internalErrorResponse<Res>(msg)` | 500 error with protobuf error envelope |
 | `getReqAndHandler<Req, Res, IHandler>(req, weakPtr)` | Combines `weak_ptr` lock + request parse (most common entry point). Returns `ResOrErrorResp<std::tuple<std::shared_ptr<IHandler>, Req>>` |
-| `isError` / `getErrorResp` / `getRes` | Inspect a `ResOrErrorResp<T>`: test for error, build the error `httplib::Response`, take the value |
-| `createRequest<Req>(req)` | Protobuf → `httplib::Request` (for testing) |
-| `parseResponse<Res>(res)` | `httplib::Response` → protobuf (for testing) |
+| `isError` / `getErrorResp` / `getRes` | Inspect a `ResOrErrorResp<T>`: test for error, build the error `httpsrv::Response`, take the value |
+| `createRequest<Req>(req)` | Protobuf → `httpsrv::Request` owning its JSON body (for testing) |
+| `parseResponse<Res>(res)` | `httpsrv::Response` → protobuf (for testing) |
 
 ### 3. Handler Pattern (Convention-Based)
 
@@ -160,9 +164,13 @@ adapter::RouteHandler activateDumper(const std::shared_ptr<::dumper::IDumper>& d
 ```
 
 **b) Inline `registerHandlers()` function wiring routes to the server**
+
+It takes an `httpsrv::IRouteRegistrar` (`httpsrv/interface/httpsrv/irouteregistrar.hpp`), not a concrete
+server, so a module does not depend on the transport that serves it. `addRoute` takes an optional
+`httpsrv::RouteOptions` (route class and body cap) after the handler.
 ```cpp
 inline void registerHandlers(const std::shared_ptr<::dumper::IDumper>& dumper,
-                             const std::shared_ptr<httpsrv::Server>& server)
+                             const std::shared_ptr<httpsrv::IRouteRegistrar>& server)
 {
     server->addRoute(httpsrv::Method::POST, "/_internal/event-dumper/activate", activateDumper(dumper));
     server->addRoute(httpsrv::Method::POST, "/_internal/event-dumper/deactivate", deactivateDumper(dumper));
@@ -193,6 +201,7 @@ adapter::RouteHandler activateDumper(const std::shared_ptr<::dumper::IDumper>& d
 
         // 3. Execute domain logic via the interface
         dumper->activate();
+        LOG_INFO_L(lambdaName.c_str(), "Event dumper activated: every incoming event is now written to its log");
 
         // 4. Build and return the protobuf response
         ResponseType eResponse;
@@ -260,7 +269,7 @@ Proto files are the **single source of truth**. Both C++ and Python code are gen
 - **C++**: `src/engine/source/proto/include/eMessages/*.pb.{cc,h}` (committed to the repo)
 - **Python**: `src/engine/tools/api-communication/src/api_communication/proto/*_pb2.{py,pyi}` (committed to the repo)
 
-**How to regenerate** (from the repository root, in the single CMake tree under `src/` — build directory src/build, see the `wazuh-build` skill; the engine has no CMake presets of its own):
+**How to regenerate** (from the repository root, in the single CMake tree under `src/` — build directory src/build, see `docs/dev/build-sources.md`; the engine has no CMake presets of its own):
 
 ```bash
 cmake -S src -B src/build -DENGINE_GENERATE_PROTO=ON
@@ -342,7 +351,7 @@ Provides 5 CLI entry points that exercise the API via `api-communication`:
 
 | CLI Command | Module | Domain |
 |------------|--------|--------|
-| `engine-router` | `engine_router` | Route CRUD, table, `ingest` (sends a `QueuePost_Request`, which `get_endpoint` does not map — the command fails; the engine has no such route) |
+| `engine-router` | `engine_router` | Route CRUD and table (`add`, `delete`, `get`, `list`, `reload`, `update`); `router.proto` still declares `QueuePost_Request`, which no route serves and `get_endpoint` does not map |
 | `engine-test` | `engine_test` | Tester sessions, integration test runs |
 | `engine-event-dumper` | `engine_event_dumper` | Event Dumper activate/deactivate/status |
 | `engine-public` | `engine_public` | Content validation, IOC, logtest cleanup, status |
@@ -499,7 +508,9 @@ Route → proto mapping, from the `registerHandlers()` functions. The operator c
 |------|--------|------|---------|
 | `/events/enriched` | POST | NDJSON (parsed by `api::event::protocol::parseNDJson`, `event/include/api/event/ndJsonParser.hpp`) | `api::event::handlers::pushEvent(orchestrator, dumper, agentMetadataCache)` |
 
-This route is the exception to the conventions above: it is not protobuf-based (errors are `{"error": "...", "code": 400|500}`), it has no `registerHandlers()` (`main.cpp` adds it directly with `addRoute`), and it lives on the second `httpsrv::Server` ("Event services", socket setting `analysisd.server_enriched_events_socket`, default `engine-ingest-http.sock`), created only when `analysisd.server_enable_event_processing` is true. Its contract is `docs/ref/modules/engine/spec-events.yaml`.
+This route is the exception to the conventions above: it is not protobuf-based (errors are `{"error": "...", "code": 400|500}`), it has no `registerHandlers()` (`api::event::makeIngestServer()` adds it), and it lives on the second `httpsrv::Server` ("Event ingest", socket setting `analysisd.server_enriched_events_socket`, default `engine-ingest-http.sock`), created only when `analysisd.server_enable_event_processing` is true. The shared transport uses two I/O threads, independently of the available CPU count. Its bounded executor runs `max(2, nproc/4)` synchronous handlers, which parse batches and enqueue events for the router's separate workers. Its contract is `docs/ref/modules/engine/spec-events.yaml`.
+
+`parseNDJson` stamps every event it hands to the hook with its reception time: it takes the stamp (`receivedAtNs`, nanoseconds since the epoch) once per event, in batch order, on the HTTP thread and before the event is queued (`postEvent`). The default stamp source is `base::utils::time::receptionClock()`, a process-wide strictly increasing clock, so events of a batch keep their order and no two events share a stamp. The parser does not write `@timestamp` or `wazuh.event.id`: the router worker formats the stamp as an ISO 8601 UTC string with nine decimals into `@timestamp` and generates the event id (a decoder may overwrite `@timestamp` later). See [Reception timestamp](../router/README.md#reception-timestamp).
 
 ---
 
@@ -564,7 +575,7 @@ namespace api::example::handlers
 adapter::RouteHandler exampleAction(const std::shared_ptr<::example::IExample>& example);
 
 inline void registerHandlers(const std::shared_ptr<::example::IExample>& example,
-                             const std::shared_ptr<httpsrv::Server>& server)
+                             const std::shared_ptr<httpsrv::IRouteRegistrar>& server)
 {
     server->addRoute(httpsrv::Method::POST, "/_internal/example/action", exampleAction(example));
 }
@@ -977,10 +988,9 @@ INSTANTIATE_TEST_SUITE_P(
         // Bad request case
         ExampleHandlerT(
             []() {
-                httplib::Request req;
-                req.body = "not json";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                // The body is a view: build test requests with fromOwned, never by assigning a temporary.
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::example::IExample>& h) {
                 return exampleAction(h);

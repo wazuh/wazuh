@@ -118,7 +118,7 @@ INSTANTIATE_TEST_SUITE_P(
                              makeValue(R"("field1")"),
                              makeValue(R"("field2")"),
                              makeValue(R"("field3")")}},
-        HlpParserTestParam {"parse_key_value",
+        HlpParserTestParam {"parse_kv",
                             keyValueParseBuilder,
                             R"({"source": "key1=val1 key2=val2"})",
                             {makeValue(R"("=")"), makeValue(R"(" ")"), makeValue(R"("\"")"), makeValue(R"("\\")")}},
@@ -128,11 +128,7 @@ INSTANTIATE_TEST_SUITE_P(
                             R"({"source": "[content]"})",
                             {makeValue(R"("[")"), makeValue(R"("]")")}},
         HlpParserTestParam {"parse_alphanumeric", alphanumericParseBuilder, R"({"source": "abc123"})", {}},
-        HlpParserTestParam {"parse_user_agent",
-                            userAgentParseBuilder,
-                            R"({"source": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})",
-                            {}},
-        HlpParserTestParam {"parse_file_path", filePathParseBuilder, R"({"source": "/usr/local/bin/test"})", {}}),
+        HlpParserTestParam {"parse_file", filePathParseBuilder, R"({"source": "/usr/local/bin/test"})", {}}),
     [](const testing::TestParamInfo<HlpParserTestParam>& info) { return info.param.name; });
 
 // =============================================================================
@@ -312,6 +308,9 @@ TEST_F(HlpTestModeTest, ParserFailureWithTestModeTrace)
     EXPECT_FALSE(result.success());
     EXPECT_TRUE(result.hasTrace());
     EXPECT_THAT(result.trace(), testing::HasSubstr("->"));
+    // The failing parser is named after its target field, not a generic "parser"
+    EXPECT_THAT(result.trace(), testing::HasSubstr("Parser <target> failed at: not-an-ip"));
+    EXPECT_THAT(result.trace(), testing::Not(testing::HasSubstr("Parser parser")));
 }
 
 // =============================================================================
@@ -328,7 +327,7 @@ TEST_F(HlpTestModeTest, ParserFailureWithTestModeTrace)
 // specificHLPBuilder's captured sourceValue is fully consumed by
 // hlp::parser::run before any mapper writes to the event (hlp.cpp:164-165),
 // and because json::Json::setString() itself copies the value into an
-// independent temporary rapidjson::Value before committing the overwrite
+// independent temporary json::Value before committing the overwrite
 // (json.cpp). Neither guarantee was covered by a test, so pin both here
 // against real, shipped parsers.
 class HlpAliasingTest : public BaseBuilderTest
@@ -379,7 +378,7 @@ TEST_F(HlpAliasingTest, DateParserTargetEqualsSourceWithShortValue)
 // Section 5: nesting depth limit of the parsers that build a structure
 // =============================================================================
 //
-// parse_json, parse_xml and parse_key_value build a JSON structure from the
+// parse_json, parse_xml and parse_kv build a JSON structure from the
 // source text, and json::Json::MAX_DEPTH bounds how deep it can nest. A source
 // one level over the limit fails with a test-mode trace that names the limit
 // and leaves the event untouched; a source exactly at the limit is mapped.
@@ -518,25 +517,29 @@ TEST_F(HlpDepthTest, JsonAtLimitIsMapped)
 TEST_F(HlpDepthTest, XmlOverLimitFailsWithTrace)
 {
     auto op = buildInTestMode(xmlParseBuilder);
-    expectTooDeep(op, nestedXmlElements(DEPTH_LIMIT + 1));
+    // The root of the document is the first container: MAX_DEPTH nested elements are one too many
+    expectTooDeep(op, nestedXmlElements(DEPTH_LIMIT));
 }
 
 TEST_F(HlpDepthTest, XmlAtLimitIsMapped)
 {
     auto op = buildInTestMode(xmlParseBuilder);
-    expectMapped(op, nestedXmlElements(DEPTH_LIMIT), nestedXmlPath(DEPTH_LIMIT));
+    // The root of the document is the first container: MAX_DEPTH - 1 nested elements fill the cap
+    expectMapped(op, nestedXmlElements(DEPTH_LIMIT - 1), nestedXmlPath(DEPTH_LIMIT - 1));
 }
 
 TEST_F(HlpDepthTest, XmlWindowsOverLimitFailsWithTrace)
 {
     auto op = buildInTestMode(xmlParseBuilder, {makeValue(R"("windows")")});
-    expectTooDeep(op, nestedXmlElements(DEPTH_LIMIT + 1));
+    // The root of the document is the first container: MAX_DEPTH nested elements are one too many
+    expectTooDeep(op, nestedXmlElements(DEPTH_LIMIT));
 }
 
 TEST_F(HlpDepthTest, XmlWindowsAtLimitIsMapped)
 {
     auto op = buildInTestMode(xmlParseBuilder, {makeValue(R"("windows")")});
-    expectMapped(op, nestedXmlElements(DEPTH_LIMIT), nestedXmlPath(DEPTH_LIMIT));
+    // The root of the document is the first container: MAX_DEPTH - 1 nested elements fill the cap
+    expectMapped(op, nestedXmlElements(DEPTH_LIMIT - 1), nestedXmlPath(DEPTH_LIMIT - 1));
 }
 
 TEST_F(HlpDepthTest, KeyValueOverLimitFailsWithTrace)

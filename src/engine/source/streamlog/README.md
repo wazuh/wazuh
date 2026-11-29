@@ -46,7 +46,7 @@ With the defaults (`analysisd.streamlog_base_path` = `<home>/logs/`, pattern `${
 | **Retention Policies** | Configurable limits on rotated file count (`maxFiles`) and total rotated size (`maxAccumulatedSize`). Oldest files are deleted first. |
 | **Crash Recovery** | The current file path and counter are persisted to the `store::IStore`; on restart, the file is resumed or a pending compression is scheduled. |
 | **Zero-Copy Enqueue** | Writers `std::move` messages into the queue — no copies on the hot path. |
-| **Lazy channels** | `ensureAndGetWriter()` creates a channel on first use under `<basePath>/<name>/` (it calls `isolatedBasePath()` itself); for an existing channel the `cfg` argument is ignored. |
+| **Lazy channels** | `ensureAndGetWriter()` creates a channel on first use under `<basePath>/<name>/` (it calls `isolatedBasePath()` itself); for an existing channel the `cfg` argument is ignored. `streamlog::validateChannelName()` (in `ilogger.hpp`) checks a name without creating anything: the builder's `file` output uses it for test-mode builds, which call `ensureAndGetWriter()` only on their first event, so validating a policy leaves no channel behind. |
 
 ---
 
@@ -509,15 +509,15 @@ streamlog::LogManager::isolatedBasePath("example-channel", cfg);
 
 ### Running tests
 
-Both test executables are registered with `gtest_discover_tests`, so `ctest` sees the GTest names (`ChannelHandlerTest.*`, `LogManagerTest.*`, `ChannelHandlerComponentTest.*`, `LogManagerComponentTest.*`), not the executable names; filter with `ctest -R '^ChannelHandlerTest\.'` or run the binary with `--gtest_filter`. Lane reproduction is in the `wazuh-testing` skill.
+Both test executables are registered with `gtest_discover_tests`, so `ctest` sees the GTest names (`ChannelHandlerTest.*`, `LogManagerTest.*`, `ChannelHandlerComponentTest.*`, `LogManagerComponentTest.*`), not the executable names; filter with `ctest -R '^ChannelHandlerTest\.'` or run the binary with `--gtest_filter`. Lane reproduction: `docs/dev/test-execution.md` and `.github/workflows/5_testunit_engine.yml`.
 
 ### Test overview
 
 | Suite | File | ~Tests | Coverage |
 |-------|------|--------|----------|
-| `ChannelHandlerTest` | `unit/channel_test.cpp` | 34 | Validation, writing, rotation (size & time), compression, store persistence, error paths. |
+| `ChannelHandlerTest` | `unit/channel_test.cpp` | 35 | Validation, writing, rotation (size & time), compression, store persistence, error paths. |
 | `LogManagerTest` | `unit/logger_test.cpp` | 17 | Channel creation, destroy, writer lifecycle, edge cases. |
-| `ChannelHandlerComponentTest` | `component/channel_test.cpp` | 74 | Real-filesystem rotation, compression, retention, crash recovery, concurrency. |
+| `ChannelHandlerComponentTest` | `component/channel_test.cpp` | 76 | Real-filesystem rotation, compression, retention, crash recovery, concurrency. |
 | `LogManagerComponentTest` | `component/logger_test.cpp` | 22 | Real-filesystem channel management and concurrent writers. |
 
 ---

@@ -1132,6 +1132,8 @@ void test_HandleSecureMessage_OldMessage_NoShutdownMessage(void** state)
 
 void test_HandleSecureMessage_invalid_message(void** state)
 {
+    rem_reject_log_reset(); // a quiet log: the rejection is the first of its kind
+
     char buffer[OS_MAXSTR + 1] = "!1234!";
     message_t message = {.buffer = buffer, .size = 6, .sock = 1};
     struct sockaddr_in peer_info;
@@ -1182,9 +1184,6 @@ void test_HandleSecureMessage_invalid_message(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1201,8 +1200,9 @@ void test_HandleSecureMessage_invalid_message(void** state)
 
 void test_HandleSecureMessage_different_sock(void** state)
 {
-    char buffer[OS_MAXSTR + 1] = "!12!";
-    message_t message = {.buffer = buffer, .size = 4, .sock = 1};
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
     struct sockaddr_in peer_info;
     w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
     w_rr_queue_t * events_queue = batch_queue_init(10);
@@ -1239,6 +1239,15 @@ void test_HandleSecureMessage_different_sock(void** state)
     expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedDynamicID, 0);
 
+    // ReadSecMSG: the frame authenticates, so the conflict is real
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
     expect_function_call(__wrap_key_unlock);
 
     expect_string(__wrap__mwarn, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
@@ -1256,9 +1265,6 @@ void test_HandleSecureMessage_different_sock(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1273,8 +1279,99 @@ void test_HandleSecureMessage_different_sock(void** state)
     batch_queue_free(events_queue);
 }
 
+/* A frame that decrypts but is not ahead of the stored counters (a replay) never takes over the
+ * agent's session, even when that session has been idle longer than the overtake window. */
+void test_HandleSecureMessage_stale_frame_does_not_take_over(void** state)
+{
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+    w_rr_queue_t * events_queue = batch_queue_init(10);
+    batch_queue_set_dispose(events_queue, (void (*)(void *))dispose_evt_item);
+
+    logr.connection_overtake_time = 60;
+
+    keyentry** keyentries;
+    os_calloc(1, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    key->id = strdup("001");
+    key->sock = 4;
+    key->keyid = 1;
+    key->rcvd = 100;         // idle beyond the window: a fresh frame would take over
+    key->conflict_ts = 0;
+
+    keys.keyentries[0] = key;
+
+    global_counter = 0;
+    current_ts = 200;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+
+    // OS_IsAllowedDynamicID
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "12");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, 0);
+
+    // ReadSecMSG: the frame authenticates, but its counters are not ahead of the stored ones
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_STALE);
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Frame for agent ID '001' from '127.0.0.1' is not newer than the last one accepted from that agent: "
+                  "it cannot take over the agent's current connection.");
+
+    expect_function_call(__wrap_key_unlock);
+
+    expect_function_call(__wrap_key_lock_read);
+
+    // OS_DeleteSocket: only the replaying connection is closed
+    expect_value(__wrap_OS_DeleteSocket, sock, message.sock);
+    will_return(__wrap_OS_DeleteSocket, 0);
+
+    expect_function_call(__wrap_key_unlock);
+
+    // nb_close_socket
+    expect_value(__wrap_nb_close_socket, sock, message.sock);
+    will_return(__wrap_nb_close_socket, true);
+    expect_function_call(__wrap_rem_dec_tcp);
+
+
+    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
+
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    // The session is untouched: same socket, same last-received time, no conflict recorded
+    assert_int_equal(key->sock, 4);
+    assert_int_equal(key->rcvd, 100);
+    assert_int_equal(key->conflict_ts, 0);
+
+    os_free(key->id);
+    os_free(key);
+    os_free(keyentries);
+    indexed_queue_free(control_msg_queue);
+    batch_queue_free(events_queue);
+}
+
 void test_HandleSecureMessage_different_sock_2(void** state)
 {
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     char buffer[OS_MAXSTR + 1] = "12!";
     message_t message = {.buffer = buffer, .size = 4, .sock = 1};
     struct sockaddr_in peer_info;
@@ -1312,6 +1409,15 @@ void test_HandleSecureMessage_different_sock_2(void** state)
     expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedIP, 0);
 
+    // ReadSecMSG: the frame authenticates, so the conflict is real
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, buffer);
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, message.size);
+    will_return(__wrap_ReadSecMSG, buffer);
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
     expect_function_call(__wrap_key_unlock);
 
     expect_string(__wrap__mwarn, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
@@ -1329,9 +1435,6 @@ void test_HandleSecureMessage_different_sock_2(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1348,8 +1451,8 @@ void test_HandleSecureMessage_different_sock_2(void** state)
 
 void test_HandleSecureMessage_conflict_first_seen(void** state)
 {
-    char buffer[OS_MAXSTR + 1] = "!12!";
-    message_t message = {.buffer = buffer, .size = 4, .sock = 1};
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
     struct sockaddr_in peer_info;
     w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
     w_rr_queue_t * events_queue = batch_queue_init(10);
@@ -1386,6 +1489,15 @@ void test_HandleSecureMessage_conflict_first_seen(void** state)
     expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedDynamicID, 0);
 
+    // ReadSecMSG: the frame authenticates, so the conflict is real
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
     expect_function_call(__wrap_key_unlock);
 
     expect_string(__wrap__mdebug2, formatted_msg, "Agent ID '001' reconnected from '127.0.0.1' before its previous session was closed.");
@@ -1403,9 +1515,6 @@ void test_HandleSecureMessage_conflict_first_seen(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1424,8 +1533,9 @@ void test_HandleSecureMessage_conflict_first_seen(void** state)
 
 void test_HandleSecureMessage_conflict_persists(void** state)
 {
-    char buffer[OS_MAXSTR + 1] = "!12!";
-    message_t message = {.buffer = buffer, .size = 4, .sock = 1};
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
     struct sockaddr_in peer_info;
     w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
     w_rr_queue_t * events_queue = batch_queue_init(10);
@@ -1462,6 +1572,15 @@ void test_HandleSecureMessage_conflict_persists(void** state)
     expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedDynamicID, 0);
 
+    // ReadSecMSG: the frame authenticates, so the conflict is real
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
     expect_function_call(__wrap_key_unlock);
 
     expect_string(__wrap__mwarn, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
@@ -1479,9 +1598,6 @@ void test_HandleSecureMessage_conflict_persists(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1496,7 +1612,101 @@ void test_HandleSecureMessage_conflict_persists(void** state)
     batch_queue_free(events_queue);
 }
 
-void test_HandleSecureMessage_close_idle_sock(void** state)
+/* One authenticated duplicate-session frame, with the throttled key-in-use line expected at the given level. */
+static void expect_authenticated_conflict(message_t *message, bool warning)
+{
+    expect_function_call(__wrap_key_lock_read);
+
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "12");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, 0);
+
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
+    expect_function_call(__wrap_key_unlock);
+
+    if (warning) {
+        expect_string(__wrap__mwarn, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
+    } else {
+        expect_string(__wrap__mdebug1, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
+    }
+
+    expect_function_call(__wrap_key_lock_read);
+
+    expect_value(__wrap_OS_DeleteSocket, sock, message->sock);
+    will_return(__wrap_OS_DeleteSocket, 0);
+
+    expect_function_call(__wrap_key_unlock);
+
+    expect_value(__wrap_nb_close_socket, sock, message->sock);
+    will_return(__wrap_nb_close_socket, true);
+    expect_function_call(__wrap_rem_dec_tcp);
+
+
+    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
+
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+}
+
+/* Two hosts sharing one key keep producing the conflict at their send rate: the WARNING is throttled
+ * like the other rejections, the repeat inside the window goes to debug level. */
+void test_HandleSecureMessage_conflict_warning_is_throttled(void** state)
+{
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+    w_rr_queue_t * events_queue = batch_queue_init(10);
+    batch_queue_set_dispose(events_queue, (void (*)(void *))dispose_evt_item);
+
+    logr.connection_overtake_time = 60;
+    current_ts = 200;
+
+    keyentry** keyentries;
+    os_calloc(1, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    key->id = strdup("001");
+    key->sock = 4;
+    key->keyid = 1;
+    key->rcvd = 200;         // not idle, no overtake
+    key->conflict_ts = 100;  // conflict older than the window -> warn
+
+    keys.keyentries[0] = key;
+
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_authenticated_conflict(&message, true);
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    strcpy(buffer, "!12!AAA");
+    expect_authenticated_conflict(&message, false);
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    os_free(key->id);
+    os_free(key);
+    os_free(keyentries);
+    indexed_queue_free(control_msg_queue);
+    batch_queue_free(events_queue);
+}
+
+/* A frame ahead of the counters, on a connection other than the agent's, takes the session over and the
+ * old connection is closed. */
+static void fresh_frame_takes_over(time_t last_received, bool session_stale, const char * takeover_log)
 {
     char buffer[OS_MAXSTR + 1] = "12!";
     message_t message = {.buffer = buffer, .size = 4, .sock = 1};
@@ -1521,7 +1731,8 @@ void test_HandleSecureMessage_close_idle_sock(void** state)
     key->id = strdup("001");
     key->sock = 4;
     key->keyid = 1;
-    key->rcvd = 0;
+    key->rcvd = last_received;
+    key->session_stale = session_stale;
     key->ip->ip = "127.0.0.1";
     key->name = strdup("name");
 
@@ -1539,7 +1750,7 @@ void test_HandleSecureMessage_close_idle_sock(void** state)
     expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedIP, 1);
 
-    expect_string(__wrap__mdebug2, formatted_msg, "Idle socket [4] from agent ID '001' will be closed.");
+    expect_string(__wrap__mdebug2, formatted_msg, takeover_log);
 
     // ReadSecMSG
     expect_value(__wrap_ReadSecMSG, keys, &keys);
@@ -1566,9 +1777,6 @@ void test_HandleSecureMessage_close_idle_sock(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 4);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
     expect_string(__wrap__mdebug1, formatted_msg, "Stripped 1 trailing null byte(s) from event payload of agent '001'");
@@ -1584,6 +1792,8 @@ void test_HandleSecureMessage_close_idle_sock(void** state)
 
     HandleSecureMessage(&message, control_msg_queue, events_queue);
 
+    assert_false(key->session_stale);
+
     os_free(key->id);
     os_free(key->name);
     os_free(key->ip);
@@ -1591,6 +1801,18 @@ void test_HandleSecureMessage_close_idle_sock(void** state)
     os_free(keyentries);
     indexed_queue_free(control_msg_queue);
     batch_queue_free(events_queue);
+}
+
+void test_HandleSecureMessage_close_idle_sock(void** state)
+{
+    fresh_frame_takes_over(0, false, "Idle socket [4] from agent ID '001' will be closed.");
+}
+
+/* A session that a stale frame opened (a replay, or an agent whose counter was reset) is taken over at
+ * once, although it is not idle: it must not keep the holder of the newer counters out. */
+void test_HandleSecureMessage_close_unproven_sock(void** state)
+{
+    fresh_frame_takes_over(61, true, "Unproven socket [4] from agent ID '001' will be closed.");
 }
 
 void test_HandleSecureMessage_close_idle_sock_2(void** state)
@@ -1663,9 +1885,6 @@ void test_HandleSecureMessage_close_idle_sock_2(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 4);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
@@ -1691,6 +1910,7 @@ void test_HandleSecureMessage_close_idle_sock_2(void** state)
 
 void test_HandleSecureMessage_close_idle_sock_disabled(void** state)
 {
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     char buffer[OS_MAXSTR + 1] = "12!";
     message_t message = {.buffer = buffer, .size = 4, .sock = 1};
     struct sockaddr_in peer_info;
@@ -1729,6 +1949,15 @@ void test_HandleSecureMessage_close_idle_sock_disabled(void** state)
     expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedIP, 1);
 
+    // ReadSecMSG: the frame authenticates, so the conflict is real
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, buffer);
+    expect_value(__wrap_ReadSecMSG, id, 1);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, message.size);
+    will_return(__wrap_ReadSecMSG, buffer);
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
     expect_function_call(__wrap_key_unlock);
 
     expect_string(__wrap__mwarn, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
@@ -1746,9 +1975,6 @@ void test_HandleSecureMessage_close_idle_sock_disabled(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1766,6 +1992,7 @@ void test_HandleSecureMessage_close_idle_sock_disabled(void** state)
 
 void test_HandleSecureMessage_close_idle_sock_disabled_2(void** state)
 {
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     char buffer[OS_MAXSTR + 1] = "!12!AAA";
     message_t message = {.buffer = buffer, .size = 7, .sock = 1};
     struct sockaddr_in peer_info;
@@ -1805,6 +2032,15 @@ void test_HandleSecureMessage_close_idle_sock_disabled_2(void** state)
     expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedDynamicID, 1);
 
+    // ReadSecMSG: the frame authenticates, so the conflict is real
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 1);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
     expect_function_call(__wrap_key_unlock);
 
     expect_string(__wrap__mwarn, formatted_msg, "Agent key already in use: agent ID '001' (source IP: 127.0.0.1)");
@@ -1822,9 +2058,6 @@ void test_HandleSecureMessage_close_idle_sock_disabled_2(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
 
@@ -1840,8 +2073,11 @@ void test_HandleSecureMessage_close_idle_sock_disabled_2(void** state)
     batch_queue_free(events_queue);
 }
 
-void test_HandleSecureMessage_close_idle_sock_recv_fail(void** state)
+/* An empty frame never authenticates: the agent's quiet session must survive it untouched. */
+void test_HandleSecureMessage_idle_sock_kept_on_empty_frame(void** state)
 {
+    rem_reject_log_reset(); // a quiet log: the rejection is the first of its kind
+
     char buffer[OS_MAXSTR + 1] = "12!";
     message_t message = {.buffer = buffer, .size = 0, .sock = 1};
     struct sockaddr_in peer_info;
@@ -1865,7 +2101,8 @@ void test_HandleSecureMessage_close_idle_sock_recv_fail(void** state)
     key->id = strdup("001");
     key->sock = 4;
     key->keyid = 1;
-    key->rcvd = 0;
+    key->rcvd = 0;          // idle past the overtake window
+    key->conflict_ts = 7;
     key->ip->ip = "127.0.0.1";
 
     keys.keyentries[1] = key;
@@ -1878,59 +2115,35 @@ void test_HandleSecureMessage_close_idle_sock_recv_fail(void** state)
 
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_IsAllowedDynamicID
     expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedIP, 1);
-
-    expect_string(__wrap__mdebug2, formatted_msg, "Idle socket [4] from agent ID '001' will be closed.");
 
     expect_string(__wrap__mwarn, formatted_msg, "Received message is empty from '127.0.0.1'");
 
     expect_function_call(__wrap_key_unlock);
 
-    // Close new socket
+    // Only the new socket is closed
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
     expect_value(__wrap_OS_DeleteSocket, sock, message.sock);
     will_return(__wrap_OS_DeleteSocket, 0);
 
     expect_function_call(__wrap_key_unlock);
 
-    // nb_close_socket
     expect_value(__wrap_nb_close_socket, sock, message.sock);
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
-
-    // Close idle socket
-    expect_function_call(__wrap_key_lock_read);
-
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
-
-    expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 4);
-    expect_value(__wrap_rem_setCounter, counter, 0);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
     expect_function_call(__wrap_rem_inc_recv_unknown);
 
     HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    assert_int_equal(key->sock, 4);
+    assert_int_equal(key->rcvd, 0);
+    assert_int_equal(key->conflict_ts, 7);
 
     os_free(key->id);
     os_free(key->ip);
@@ -1940,10 +2153,14 @@ void test_HandleSecureMessage_close_idle_sock_recv_fail(void** state)
     batch_queue_free(events_queue);
 }
 
-void test_HandleSecureMessage_close_idle_sock_decrypt_fail(void** state)
+/* A frame that claims a quiet agent's ID but does not decrypt proves nothing about its sender: it is
+ * rejected like any bad frame, and the agent's session (socket, rcvd, conflict_ts) is left as it was. */
+void test_HandleSecureMessage_idle_sock_kept_on_decrypt_fail(void** state)
 {
-    char buffer[OS_MAXSTR + 1] = "12!";
-    message_t message = {.buffer = buffer, .size = 4, .sock = 1};
+    rem_reject_log_reset(); // a quiet log: the rejection is the first of its kind
+
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
     struct sockaddr_in peer_info;
     w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
     w_rr_queue_t * events_queue = batch_queue_init(10);
@@ -1965,6 +2182,199 @@ void test_HandleSecureMessage_close_idle_sock_decrypt_fail(void** state)
     key->id = strdup("001");
     key->sock = 4;
     key->keyid = 1;
+    key->rcvd = 0;          // idle past the overtake window
+    key->conflict_ts = 7;
+    key->ip->ip = "127.0.0.1";
+
+    keys.keyentries[1] = key;
+
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "12");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, 1);
+
+    // ReadSecMSG: the frame does not decrypt
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 1);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_ENCKEY);
+
+    expect_function_call(__wrap_key_unlock);
+
+    expect_string(__wrap__mwarn, formatted_msg, "Decrypt the message fail from '127.0.0.1', socket 1");
+
+    // Only the new socket is closed
+    expect_function_call(__wrap_key_lock_read);
+
+    expect_value(__wrap_OS_DeleteSocket, sock, message.sock);
+    will_return(__wrap_OS_DeleteSocket, 0);
+
+    expect_function_call(__wrap_key_unlock);
+
+    expect_value(__wrap_nb_close_socket, sock, message.sock);
+    will_return(__wrap_nb_close_socket, true);
+    expect_function_call(__wrap_rem_dec_tcp);
+
+
+    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
+
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    assert_int_equal(key->sock, 4);
+    assert_int_equal(key->rcvd, 0);
+    assert_int_equal(key->conflict_ts, 7);
+
+    os_free(key->id);
+    os_free(key->ip);
+    os_free(key);
+    os_free(keyentries);
+    indexed_queue_free(control_msg_queue);
+    batch_queue_free(events_queue);
+}
+
+/* A frame that does not decrypt while the agent's session is active is no evidence of a shared key:
+ * no "Agent key already in use" warning, no conflict recorded, and the active session stays. */
+static void run_active_sock_decrypt_fail_test(time_t conflict_ts)
+{
+    rem_reject_log_reset(); // a quiet log: the rejection is the first of its kind
+
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+    w_rr_queue_t * events_queue = batch_queue_init(10);
+    batch_queue_set_dispose(events_queue, (void (*)(void *))dispose_evt_item);
+
+    logr.connection_overtake_time = 60;
+    current_ts = 200;
+
+    keyentry** keyentries;
+    os_calloc(1, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    os_calloc(1, sizeof(os_ip), key->ip);
+
+    key->id = strdup("001");
+    key->sock = 4;
+    key->keyid = 1;
+    key->rcvd = 200;                // not idle
+    key->conflict_ts = conflict_ts;
+    key->ip->ip = "127.0.0.1";
+
+    keys.keyentries[0] = key;
+
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "12");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, 0);
+
+    // ReadSecMSG: the frame does not decrypt
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 0);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, 3);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_ENCKEY);
+
+    expect_function_call(__wrap_key_unlock);
+
+    // The only warning is the throttled pre-authentication rejection
+    expect_string(__wrap__mwarn, formatted_msg, "Decrypt the message fail from '127.0.0.1', socket 1");
+
+    expect_function_call(__wrap_key_lock_read);
+
+    expect_value(__wrap_OS_DeleteSocket, sock, message.sock);
+    will_return(__wrap_OS_DeleteSocket, 0);
+
+    expect_function_call(__wrap_key_unlock);
+
+    expect_value(__wrap_nb_close_socket, sock, message.sock);
+    will_return(__wrap_nb_close_socket, true);
+    expect_function_call(__wrap_rem_dec_tcp);
+
+
+    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
+
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    assert_int_equal(key->sock, 4);
+    assert_int_equal(key->rcvd, 200);
+    assert_int_equal(key->conflict_ts, conflict_ts);
+
+    os_free(key->id);
+    os_free(key->ip);
+    os_free(key);
+    os_free(keyentries);
+    indexed_queue_free(control_msg_queue);
+    batch_queue_free(events_queue);
+}
+
+// A conflict already older than the window: an authenticated frame would warn, this one must not.
+void test_HandleSecureMessage_active_sock_decrypt_fail_no_key_in_use_warning(void** state)
+{
+    run_active_sock_decrypt_fail_test(100);
+}
+
+// No conflict yet: an unauthenticated frame must not open one.
+void test_HandleSecureMessage_active_sock_decrypt_fail_records_no_conflict(void** state)
+{
+    run_active_sock_decrypt_fail_test(0);
+}
+
+/* UDP has no connection to close, but a frame that does not decrypt is still a pre-authentication
+ * rejection: the same throttled line, naming the source address and never the claimed agent. */
+void test_HandleSecureMessage_udp_decrypt_fail(void** state)
+{
+    rem_reject_log_reset(); // a quiet log: the rejection is the first of its kind
+
+    char buffer[OS_MAXSTR + 1] = "12!";
+    message_t message = {.buffer = buffer, .size = 4, .sock = USING_UDP_NO_CLIENT_SOCKET};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+    w_rr_queue_t * events_queue = batch_queue_init(10);
+    batch_queue_set_dispose(events_queue, (void (*)(void *))dispose_evt_item);
+
+    current_ts = 61;
+
+    logr.connection_overtake_time = 60;
+
+    keyentry** keyentries;
+    os_calloc(2, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    os_calloc(1, sizeof(os_ip), key->ip);
+
+    key->id = strdup("001");
+    key->sock = -1;
+    key->keyid = 1;
     key->rcvd = 0;
     key->ip->ip = "127.0.0.1";
 
@@ -1978,11 +2388,8 @@ void test_HandleSecureMessage_close_idle_sock_decrypt_fail(void** state)
 
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_IsAllowedDynamicID
     expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
     will_return(__wrap_OS_IsAllowedIP, 1);
-
-    expect_string(__wrap__mdebug2, formatted_msg, "Idle socket [4] from agent ID '001' will be closed.");
 
     // ReadSecMSG
     expect_value(__wrap_ReadSecMSG, keys, &keys);
@@ -1991,51 +2398,11 @@ void test_HandleSecureMessage_close_idle_sock_decrypt_fail(void** state)
     expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
     will_return(__wrap_ReadSecMSG, message.size);
     will_return(__wrap_ReadSecMSG, buffer);
-    will_return(__wrap_ReadSecMSG, -1);
+    will_return(__wrap_ReadSecMSG, KS_ENCKEY);
 
     expect_function_call(__wrap_key_unlock);
 
-    expect_string(__wrap__mwarn, formatted_msg, "Decrypt the message fail from '127.0.0.1', socket 1");
-
-    // Close new socket
-    expect_function_call(__wrap_key_lock_read);
-
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, message.sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
-
-    expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, message.sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 1);
-    expect_value(__wrap_rem_setCounter, counter, 0);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [1]");
-
-    // Close idle socket
-    expect_function_call(__wrap_key_lock_read);
-
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
-
-    expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 4);
-    expect_value(__wrap_rem_setCounter, counter, 0);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
+    expect_string(__wrap__mwarn, formatted_msg, "Decrypt the message fail from '127.0.0.1'");
 
     expect_function_call(__wrap_rem_inc_recv_unknown);
 
@@ -2140,9 +2507,6 @@ void test_HandleSecureMessage_close_idle_sock_control_msg_succes(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, 4);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
@@ -3098,9 +3462,6 @@ void test_handle_new_tcp_connection_wnotify_fail(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, sock_client);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [12]");
 
@@ -3175,8 +3536,6 @@ void test_handle_new_tcp_connection_refused_at_unauthenticated_cap(void** state)
  * expect_string() is given, so the disconnect message must outlive this frame: callers pass a literal. */
 static void expect_close_sock(int sock, const char* disconnected_msg)
 {
-    expect_value(__wrap_rem_setCounter, fd, sock);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_function_call(__wrap_key_lock_read);
     expect_value(__wrap_OS_DeleteSocket, sock, sock);
@@ -3271,11 +3630,9 @@ void test_reap_unauthenticated_connections_reports_pending_refusals(void** state
     assert_int_equal(unauthenticated_refused_warned, 1060);
 }
 
-/* _close_sock() up to nb_close_socket(): the counter and the keystore */
+/* _close_sock() up to nb_close_socket(): the keystore */
 static void expect_close_sock_until_close(int sock)
 {
-    expect_value(__wrap_rem_setCounter, fd, sock);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_function_call(__wrap_key_lock_read);
     expect_value(__wrap_OS_DeleteSocket, sock, sock);
@@ -3426,6 +3783,248 @@ void test_HandleSecureMessage_ping_udp_send_fails(void** state)
     HandleSecureMessage(&message, NULL, NULL);
 }
 
+/* Rejections of unauthenticated frames: one WARNING per reason and window, the rest at debug level
+ * and counted into the next WARNING, which names the real period it covers. */
+void test_rem_log_rejected_frame_throttles_per_reason(void** state)
+{
+    rem_reject_log_reset();
+
+    current_ts = 1000;
+    expect_string(__wrap__mwarn, formatted_msg, "Received message is empty from '192.0.2.1'");
+    rem_log_rejected_frame(REM_REJECT_EMPTY, "Received message is empty from '%s'", "192.0.2.1");
+
+    // Same reason inside the window: debug level only
+    current_ts = 1010;
+    expect_string(__wrap__mdebug1, formatted_msg, "Received message is empty from '192.0.2.2'");
+    rem_log_rejected_frame(REM_REJECT_EMPTY, "Received message is empty from '%s'", "192.0.2.2");
+
+    // Another reason is not hidden by the first one's window
+    expect_string(__wrap__mwarn, formatted_msg, "Decrypt the message fail from '192.0.2.3', socket 7");
+    rem_log_rejected_frame(REM_REJECT_DECRYPT, "Decrypt the message fail from '%s', socket %d", "192.0.2.3", 7);
+
+    // Past the window: a WARNING that reports the suppressed one and the real period
+    current_ts = 1100;
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Received message is empty from '192.0.2.4' (and 1 more like it in the last 100 s)");
+    rem_log_rejected_frame(REM_REJECT_EMPTY, "Received message is empty from '%s'", "192.0.2.4");
+}
+
+/* A message that ends its own sentence gets the count before that full stop, not after it. */
+void test_rem_log_rejected_frame_summary_has_one_full_stop(void** state)
+{
+    rem_reject_log_reset();
+
+    current_ts = 1000;
+    expect_string(__wrap__mwarn, formatted_msg, "Too big message size from '192.0.2.1', socket 39.");
+    rem_log_rejected_frame(REM_REJECT_SIZE, "Too big message size from '%s', socket %d.", "192.0.2.1", 39);
+
+    current_ts = 1010;
+    expect_string(__wrap__mdebug1, formatted_msg, "Too big message size from '192.0.2.1', socket 39.");
+    rem_log_rejected_frame(REM_REJECT_SIZE, "Too big message size from '%s', socket %d.", "192.0.2.1", 39);
+
+    current_ts = 1100;
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Too big message size from '192.0.2.1', socket 39 (and 1 more like it in the last 100 s)");
+    rem_log_rejected_frame(REM_REJECT_SIZE, "Too big message size from '%s', socket %d.", "192.0.2.1", 39);
+}
+
+/* An event drained while the engine is unreachable: every one is counted, but the warning comes at
+ * most once per window and reports how many it covers. */
+static evt_item_t *new_evt_item(const char *raw)
+{
+    evt_item_t *e = NULL;
+    os_calloc(1, sizeof(*e), e);
+    os_strdup(raw, e->raw);
+    e->len = strlen(raw);
+    return e;
+}
+
+void test_drop_consumer_throttles_warning(void** state)
+{
+    atomic_store(&s_engine_drop_log.last, 0);
+    atomic_store(&s_engine_drop_log.pending, 0);
+    atomic_store(&s_engine_drop_log.since, 0);
+
+    // First drop: a warning at once
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1000);
+    expect_string(__wrap__mwarn, formatted_msg, "Dropped 1 event(s) so far: unable to connect with analysisd.");
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 1"), NULL);
+
+    // Inside the window: counted, no line
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1010);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 2"), NULL);
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1050);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 3"), NULL);
+
+    // Past the window: one warning covering the suppressed drops and the period they span (from 1010)
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1100);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Dropped 3 event(s) in the last 90 s: unable to connect with analysisd.");
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 4"), NULL);
+
+    // Two more inside the new window, then the engine is back: the tail is reported at once
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1110);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 5"), NULL);
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1120);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 6"), NULL);
+
+    // The period is the one the two drops span (1110 to 1130), not the time since the last warning
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1130);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Dropped 2 event(s) in the last 20 s: unable to connect with analysisd.");
+    rem_flush_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+
+    // Nothing left to report: silent
+    rem_flush_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+
+    // A new outage right after: the report above did not restart the window, so the warning comes 90 s
+    // after the previous one (1100), counting only the new drops and the period they span (from 1140)
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1140);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 7"), NULL);
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1190);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Dropped 2 event(s) in the last 50 s: unable to connect with analysisd.");
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 8"), NULL);
+
+    // A lone drop long after: the period is its own, not the hour since the previous line
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 4790);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Dropped 1 event(s) in the last 1 s: unable to connect with analysisd.");
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 9"), NULL);
+
+    // The events queue's own throttle is a separate cause, not held shut by this one
+    atomic_store(&s_events_queue_drop_log.last, 0);
+    atomic_store(&s_events_queue_drop_log.pending, 0);
+    atomic_store(&s_events_queue_drop_log.since, 0);
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1101);
+    expect_string(__wrap__mwarn, formatted_msg, "Events queue discarded 1 event(s) so far.");
+    maybe_log_events_queue_drop();
+
+    // Leave the events queue quiet for the tests that rely on time() returning 0
+    atomic_store(&s_events_queue_drop_log.last, 0);
+    atomic_store(&s_events_queue_drop_log.pending, 0);
+    atomic_store(&s_events_queue_drop_log.since, 0);
+}
+
+/* A frame claiming an ID that is not registered for its source address names the address and the
+ * claim, never an agent: nothing has decrypted yet. */
+void test_HandleSecureMessage_unregistered_id_names_no_agent(void** state)
+{
+    char buffer[OS_MAXSTR + 1] = "!009!payload";
+    message_t message = {.buffer = buffer, .size = 12, .sock = USING_UDP_NO_CLIENT_SOCKET};
+    struct sockaddr_in peer_info = {0};
+
+    rem_reject_log_reset();
+    current_ts = 61;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = 0x0100007F;
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "009");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, -1);
+    expect_function_call(__wrap_key_unlock);
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Message from '127.0.0.1' claims agent ID '009', which is not registered for that source address.");
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+
+    HandleSecureMessage(&message, NULL, NULL);
+}
+
+/* Over TCP, a frame claiming an unregistered ID closes its connection at once, like every other
+ * rejection before decryption, instead of leaving it to the unauthenticated timeout. */
+void test_HandleSecureMessage_unregistered_id_closes_tcp_connection(void** state)
+{
+    char buffer[OS_MAXSTR + 1] = "!009!payload";
+    message_t message = {.buffer = buffer, .size = 12, .sock = 7};
+    struct sockaddr_in peer_info = {0};
+
+    rem_reject_log_reset();
+    current_ts = 61;
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = 0x0100007F;
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "009");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, -1);
+    expect_function_call(__wrap_key_unlock);
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Message from '127.0.0.1' claims agent ID '009', which is not registered for that source address.");
+
+    // _close_sock
+    expect_function_call(__wrap_key_lock_read);
+    expect_value(__wrap_OS_DeleteSocket, sock, 7);
+    will_return(__wrap_OS_DeleteSocket, 0);
+    expect_function_call(__wrap_key_unlock);
+    expect_value(__wrap_nb_close_socket, sock, 7);
+    will_return(__wrap_nb_close_socket, true);
+    expect_function_call(__wrap_rem_dec_tcp);
+    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [7]");
+
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+
+    HandleSecureMessage(&message, NULL, NULL);
+}
+
+/* An unterminated "!<id>!" header is a WARNING naming the source address only. */
+void test_HandleSecureMessage_unterminated_id_header(void** state)
+{
+    char buffer[OS_MAXSTR + 1] = "!12abc";
+    message_t message = {.buffer = buffer, .size = 6, .sock = USING_UDP_NO_CLIENT_SOCKET};
+    struct sockaddr_in peer_info = {0};
+
+    rem_reject_log_reset();
+    current_ts = 61;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = 0x0100007F;
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_string(__wrap__mwarn, formatted_msg, "Incorrectly formatted message from '127.0.0.1'.");
+    expect_function_call(__wrap_rem_inc_recv_unknown);
+
+    HandleSecureMessage(&message, NULL, NULL);
+}
+
 /* send_msg_nowait() as send_control_ack() drives it: full_sock is set only on SEND_MSG_QUEUE_FULL */
 int __wrap_send_msg_nowait(const char* agent_id, const char* msg, ssize_t msg_length, int* full_sock)
 {
@@ -3518,11 +4117,23 @@ void test_handle_incoming_data_from_udp_socket_success(void** state)
 void test_handle_incoming_data_from_tcp_socket_too_big_message(void** state)
 {
     int sock_client = 8;
+    sockbuffer_t slots[9];
+    sockbuffer_t *saved_slots = netbuffer_recv.buffers;
+    struct sockaddr_in *peer = (struct sockaddr_in *)&slots[sock_client].peer_info;
+
+    rem_reject_log_reset(); // a quiet log: the rejection is the first of its kind
+
+    // The length prefix comes before any authentication: the line names the peer's address (kept
+    // in the connection's netbuffer slot since accept()) and goes through the per-reason throttle.
+    memset(slots, 0, sizeof(slots));
+    peer->sin_family = AF_INET;
+    peer->sin_addr.s_addr = inet_addr("192.0.2.8");
+    netbuffer_recv.buffers = slots;
 
     expect_value(__wrap_nb_recv, sock, sock_client);
     will_return(__wrap_nb_recv, -2);
 
-    expect_string(__wrap__mwarn, formatted_msg, "Too big message size from socket [8].");
+    expect_string(__wrap__mwarn, formatted_msg, "Too big message size from '192.0.2.8', socket 8.");
 
     expect_function_call(__wrap_key_lock_read);
 
@@ -3537,13 +4148,12 @@ void test_handle_incoming_data_from_tcp_socket_too_big_message(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, sock_client);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [8]");
 
     handle_incoming_data_from_tcp_socket(sock_client);
+
+    netbuffer_recv.buffers = saved_slots;
 }
 
 void test_handle_incoming_data_from_tcp_socket_case_0(void** state)
@@ -3568,9 +4178,6 @@ void test_handle_incoming_data_from_tcp_socket_case_0(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, sock_client);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [7]");
 
@@ -3603,9 +4210,6 @@ void test_handle_incoming_data_from_tcp_socket_case_1(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, sock_client);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [7]");
 
@@ -3664,9 +4268,6 @@ void test_handle_outgoing_data_to_tcp_socket_case_1_EPIPE(void** state)
     will_return(__wrap_nb_close_socket, true);
     expect_function_call(__wrap_rem_dec_tcp);
 
-    // rem_setCounter
-    expect_value(__wrap_rem_setCounter, fd, sock_client);
-    expect_value(__wrap_rem_setCounter, counter, 0);
 
     expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [10]");
 
@@ -3694,6 +4295,46 @@ void test_handle_outgoing_data_to_tcp_socket_success(void** state)
 // itself lives entirely in the real (unwrapped) getDefine_Int_default()/
 // parse_define_int_value() and is not reachable through this mock.
 
+/* remote.https.max_body_size at or below remoted.auth_max_body_size warns; above it, or 0 (the module's
+ * 10 MiB default), says nothing. */
+void test_w_remoted_check_body_caps(void** state)
+{
+    remoted_module_config_t rm_config;
+    memset(&rm_config, 0, sizeof(rm_config));
+    rm_config.auth_max_body_size = 5242880;
+
+    rm_config.http_max_body_size = 0;
+    w_remoted_check_body_caps(&rm_config);
+
+    rm_config.http_max_body_size = 10485760;
+    w_remoted_check_body_caps(&rm_config);
+
+    rm_config.http_max_body_size = 1024;
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "'remote.https.max_body_size' (1024 bytes) is not above 'remoted.auth_max_body_size' (5242880 bytes): "
+                  "an agent request between the two is closed with no answer instead of being refused with 413, and the "
+                  "agent keeps resending it. Set 'remote.https.max_body_size' above 5242880 bytes.");
+    w_remoted_check_body_caps(&rm_config);
+
+    rm_config.http_max_body_size = 5242880;
+    expect_any(__wrap__mwarn, formatted_msg);
+    w_remoted_check_body_caps(&rm_config);
+}
+
+// The engine's ingest cap is read last, through getDefine_Int_nonfatal() with the engine's own range:
+// result 1 (valid, value used), 0 (absent) or -1 (invalid).
+static void expect_engine_cap_read(int result, int value)
+{
+    expect_string(__wrap_getDefine_Int_nonfatal, high_name, "analysisd");
+    expect_string(__wrap_getDefine_Int_nonfatal, low_name, "server_enriched_events_max_body_bytes");
+    expect_value(__wrap_getDefine_Int_nonfatal, min, 33554432);
+    expect_value(__wrap_getDefine_Int_nonfatal, max, 1073741824);
+    will_return(__wrap_getDefine_Int_nonfatal, result);
+    if (result == 1) {
+        will_return(__wrap_getDefine_Int_nonfatal, value);
+    }
+}
+
 void test_remoted_module_https_config_defaults(void** state)
 {
     (void) state;
@@ -3718,6 +4359,7 @@ void test_remoted_module_https_config_defaults(void** state)
     will_return(__wrap_getDefine_Int_default, 8192);
     will_return(__wrap_getDefine_Int_default, 65536); // http_stream_chunk_size
     will_return(__wrap_getDefine_Int_default, 1);     // http_content_encoding_enabled (1 = enabled)
+    will_return(__wrap_getDefine_Int_default, 1);     // http_response_content_encoding_enabled (1 = enabled)
     // memory-management. These mirror secure.c's own defaults deliberately: the wrapper is a plain
     // FIFO that ignores the default_val argument, so this test cannot VERIFY a default -- carrying
     // the real numbers at least stops it reading as if 512/256 were still the ones in force.
@@ -3741,6 +4383,7 @@ void test_remoted_module_https_config_defaults(void** state)
     will_return(__wrap_getDefine_Int_default, 30); // jwt_clock_skew
     will_return(__wrap_getDefine_Int_default, 5242880); // auth_max_body_size
     will_return(__wrap_getDefine_Int_default, 33554432); // auth_max_decoded_body_size
+    expect_engine_cap_read(0, 0); // analysisd.server_enriched_events_max_body_bytes
 
     remoted_module_https_config(&rm_config);
 
@@ -3781,6 +4424,7 @@ void test_remoted_module_https_config_defaults(void** state)
     assert_int_equal(rm_config.auth_max_body_size, 5242880);
     assert_int_equal(rm_config.auth_max_decoded_body_size, 33554432);
     assert_true(rm_config.http_content_encoding_enabled);
+    assert_true(rm_config.http_response_content_encoding_enabled);
 }
 
 void test_remoted_module_https_config_custom_values(void** state)
@@ -3808,6 +4452,9 @@ void test_remoted_module_https_config_custom_values(void** state)
     will_return(__wrap_getDefine_Int_default, 0);       // http_content_encoding_enabled: 0 = disabled, the
                                                        // opposite of its default, so a field wired to the
                                                        // wrong queue slot fails the assert below
+    will_return(__wrap_getDefine_Int_default, 1);       // http_response_content_encoding_enabled: enabled
+                                                       // while the request flag is off, so the two
+                                                       // slots cannot be swapped unnoticed
     // memory-management
     will_return(__wrap_getDefine_Int_default, 33554432);
     will_return(__wrap_getDefine_Int_default, 256);
@@ -3829,6 +4476,7 @@ void test_remoted_module_https_config_custom_values(void** state)
     will_return(__wrap_getDefine_Int_default, 20); // jwt_clock_skew
     will_return(__wrap_getDefine_Int_default, 31457280);
     will_return(__wrap_getDefine_Int_default, 67108864); // auth_max_decoded_body_size
+    expect_engine_cap_read(1, 67108864); // analysisd.server_enriched_events_max_body_bytes
 
     remoted_module_https_config(&rm_config);
 
@@ -3869,6 +4517,7 @@ void test_remoted_module_https_config_custom_values(void** state)
     assert_int_equal(rm_config.auth_max_body_size, 31457280);
     assert_int_equal(rm_config.auth_max_decoded_body_size, 67108864);
     assert_false(rm_config.http_content_encoding_enabled);
+    assert_true(rm_config.http_response_content_encoding_enabled);
 }
 
 void test_remoted_module_https_config_decoded_cap_below_wire_cap(void** state)
@@ -3882,6 +4531,7 @@ void test_remoted_module_https_config_decoded_cap_below_wire_cap(void** state)
         will_return(__wrap_getDefine_Int_default, 1); // http_*
     }
     will_return(__wrap_getDefine_Int_default, 1); // http_content_encoding_enabled
+    will_return(__wrap_getDefine_Int_default, 1); // http_response_content_encoding_enabled
     for (int i = 0; i < 6; ++i) {
         will_return(__wrap_getDefine_Int_default, 1); // memory-management
     }
@@ -3892,6 +4542,7 @@ void test_remoted_module_https_config_decoded_cap_below_wire_cap(void** state)
     will_return(__wrap_getDefine_Int_default, 30);       // jwt_clock_skew
     will_return(__wrap_getDefine_Int_default, 8388608);  // auth_max_body_size: 8 MiB
     will_return(__wrap_getDefine_Int_default, 2097152);  // auth_max_decoded_body_size: 2 MiB
+    expect_engine_cap_read(1, 67108864); // analysisd.server_enriched_events_max_body_bytes
 
     expect_string(__wrap__mwarn,
                   formatted_msg,
@@ -3902,6 +4553,115 @@ void test_remoted_module_https_config_decoded_cap_below_wire_cap(void** state)
 
     assert_int_equal(rm_config.auth_max_body_size, 8388608);
     assert_int_equal(rm_config.auth_max_decoded_body_size, 8388608);
+}
+
+// Queues the getDefine_Int_default() values of remoted_module_https_config() up to and including the
+// decoded cap, in its FIFO order; the engine's ingest cap follows with expect_engine_cap_read().
+static void queue_https_config_caps(int wire_cap, int decoded_cap)
+{
+    for (int i = 0; i < 13; ++i) {
+        will_return(__wrap_getDefine_Int_default, 1); // http_*
+    }
+    will_return(__wrap_getDefine_Int_default, 1); // http_content_encoding_enabled
+    will_return(__wrap_getDefine_Int_default, 1); // http_response_content_encoding_enabled
+    for (int i = 0; i < 6; ++i) {
+        will_return(__wrap_getDefine_Int_default, 1); // memory-management
+    }
+    for (int i = 0; i < 8; ++i) {
+        will_return(__wrap_getDefine_Int_default, 1); // downstream_*
+    }
+    will_return(__wrap_getDefine_Int_default, 60);          // jwt_max_age
+    will_return(__wrap_getDefine_Int_default, 30);          // jwt_clock_skew
+    will_return(__wrap_getDefine_Int_default, wire_cap);    // auth_max_body_size
+    will_return(__wrap_getDefine_Int_default, decoded_cap); // auth_max_decoded_body_size
+}
+
+// A decoded cap above the engine's ingest cap would let remoted accept a batch the engine refuses before
+// reading it, and the agent would get a 503 instead of the 413 that makes it split the batch: lowered to the
+// engine's cap, with a warning.
+void test_remoted_module_https_config_decoded_cap_above_engine_cap(void** state)
+{
+    (void) state;
+    remoted_module_config_t rm_config = {0};
+    queue_https_config_caps(5242880, 134217728); // 5 MiB wire, 128 MiB decoded
+    expect_engine_cap_read(1, 67108864); // 64 MiB engine
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "'remoted.auth_max_decoded_body_size' (134217728) is above "
+                  "'analysisd.server_enriched_events_max_body_bytes' (67108864), the largest batch the engine accepts; "
+                  "using 67108864.");
+
+    remoted_module_https_config(&rm_config);
+
+    assert_int_equal(rm_config.auth_max_body_size, 5242880);
+    assert_int_equal(rm_config.auth_max_decoded_body_size, 67108864);
+}
+
+// The engine's key absent: the engine runs with its 64 MiB default, so that is the cap compared.
+void test_remoted_module_https_config_engine_cap_absent_uses_the_engine_default(void** state)
+{
+    (void) state;
+    remoted_module_config_t rm_config = {0};
+    queue_https_config_caps(5242880, 134217728); // 5 MiB wire, 128 MiB decoded
+    expect_engine_cap_read(0, 0);
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "'remoted.auth_max_decoded_body_size' (134217728) is above "
+                  "'analysisd.server_enriched_events_max_body_bytes' (67108864), the largest batch the engine accepts; "
+                  "using 67108864.");
+
+    remoted_module_https_config(&rm_config);
+
+    assert_int_equal(rm_config.auth_max_body_size, 5242880);
+    assert_int_equal(rm_config.auth_max_decoded_body_size, 67108864);
+}
+
+// An engine value remoted cannot use skips the check with a warning: no default stands in for it, remoted
+// keeps its own caps and keeps running.
+void test_remoted_module_https_config_engine_cap_invalid_is_reported_and_skipped(void** state)
+{
+    (void) state;
+    remoted_module_config_t rm_config = {0};
+    queue_https_config_caps(67108864, 134217728); // 64 MiB wire, 128 MiB decoded
+    expect_engine_cap_read(-1, 0);
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "'analysisd.server_enriched_events_max_body_bytes' is not an integer between 33554432 and 1073741824; "
+                  "remoted's body caps are not checked against the engine's ingest cap.");
+
+    remoted_module_https_config(&rm_config);
+
+    assert_int_equal(rm_config.auth_max_body_size, 67108864);
+    assert_int_equal(rm_config.auth_max_decoded_body_size, 134217728);
+}
+
+// A wire cap above the engine's ingest cap: the decoded cap is lowered only down to the wire cap, and the wire
+// cap is reported but kept, since it applies to every authenticated route.
+void test_remoted_module_https_config_wire_cap_above_engine_cap(void** state)
+{
+    (void) state;
+    remoted_module_config_t rm_config = {0};
+    queue_https_config_caps(67108864, 134217728); // 64 MiB wire, 128 MiB decoded
+    expect_engine_cap_read(1, 33554432); // 32 MiB engine
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "'remoted.auth_max_decoded_body_size' (134217728) is above "
+                  "'analysisd.server_enriched_events_max_body_bytes' (33554432), the largest batch the engine accepts; "
+                  "using 67108864.");
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "'remoted.auth_max_body_size' (67108864) is above 'analysisd.server_enriched_events_max_body_bytes' "
+                  "(33554432): the engine refuses an uncompressed batch larger than that. Lower the first or raise the "
+                  "second.");
+
+    remoted_module_https_config(&rm_config);
+
+    assert_int_equal(rm_config.auth_max_body_size, 67108864);
+    assert_int_equal(rm_config.auth_max_decoded_body_size, 67108864);
 }
 
 // Tests remoted_enrollment_config
@@ -4027,6 +4787,7 @@ void test_w_remoted_build_module_config_all_fields_populated(void** state)
     test_logr.https.ca = "/etc/remoted-https/ca.crt";
     test_logr.https.ca_certificate = "/etc/remoted-https/listener-ca.crt";
     test_logr.https.ciphers = "HIGH:!ADH";
+    test_logr.https.groups = "X25519:P-256";
     test_logr.https.verification_mode = REMOTED_HTTPS_VERIFY_CERTIFICATE;
     test_logr.https.max_body_size = 12345;
     test_logr.https.dual_stack = REMOTED_HTTPS_DUAL_STACK_YES;
@@ -4050,6 +4811,7 @@ void test_w_remoted_build_module_config_all_fields_populated(void** state)
     will_return(__wrap_getDefine_Int_default, 8192);
     will_return(__wrap_getDefine_Int_default, 65536); // http_stream_chunk_size
     will_return(__wrap_getDefine_Int_default, 1);     // http_content_encoding_enabled (1 = enabled)
+    will_return(__wrap_getDefine_Int_default, 1);     // http_response_content_encoding_enabled (1 = enabled)
     // memory-management
     will_return(__wrap_getDefine_Int_default, 268435456);
     will_return(__wrap_getDefine_Int_default, 512);
@@ -4071,6 +4833,7 @@ void test_w_remoted_build_module_config_all_fields_populated(void** state)
     will_return(__wrap_getDefine_Int_default, 30); // jwt_clock_skew
     will_return(__wrap_getDefine_Int_default, 10485760);
     will_return(__wrap_getDefine_Int_default, 33554432); // auth_max_decoded_body_size
+    expect_engine_cap_read(1, 67108864); // analysisd.server_enriched_events_max_body_bytes
 
     // remoted_enrollment_config(): the `auth` section is a "normally enabled" authd config, then
     // its own getDefine_Int_default calls.
@@ -4081,6 +4844,12 @@ void test_w_remoted_build_module_config_all_fields_populated(void** state)
     will_return(__wrap_getDefine_Int_default, 0);   // authd_response_timeout (0 = worker-aware default)
     will_return(__wrap_getDefine_Int_default, 256); // authd_max_queue_size
     will_return(__wrap_getDefine_Int_default, 8);   // authd_worker_threads
+
+    // max_body_size (12345) is not above auth_max_body_size (10485760): the configuration warns
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "'remote.https.max_body_size' (12345 bytes) is not above 'remoted.auth_max_body_size' (10485760 "
+                  "bytes): an agent request between the two is closed with no answer instead of being refused with "
+                  "413, and the agent keeps resending it. Set 'remote.https.max_body_size' above 10485760 bytes.");
 
     remoted_module_config_t rm_config;
     w_remoted_build_module_config(&test_logr, &rm_config);
@@ -4100,6 +4869,7 @@ void test_w_remoted_build_module_config_all_fields_populated(void** state)
     assert_string_equal(rm_config.ca_path, "/etc/remoted-https/ca.crt");
     assert_string_equal(rm_config.ca_certificate_path, "/etc/remoted-https/listener-ca.crt");
     assert_string_equal(rm_config.ciphers, "HIGH:!ADH");
+    assert_string_equal(rm_config.groups, "X25519:P-256");
     // cluster_name is populated by HandleSecure() itself, not this helper.
     assert_string_equal(rm_config.cluster_name, "");
 
@@ -4126,9 +4896,9 @@ void test_w_remoted_build_module_config_all_fields_populated(void** state)
 
 static void queue_control_config_defines(int keepalive_throttle)
 {
-    will_return(__wrap_getDefine_Int_default, 60);    // control_groups_refresh_interval
+    will_return(__wrap_getDefine_Int_default, 1);     // control_groups_refresh_interval
     will_return(__wrap_getDefine_Int_default, 4);     // control_wdb_request_connections
-    will_return(__wrap_getDefine_Int_default, 2000);  // control_wdb_roundtrip_deadline
+    will_return(__wrap_getDefine_Int_default, 5000);  // control_wdb_roundtrip_deadline
     will_return(__wrap_getDefine_Int_default, 5000);  // control_wdb_request_deadline
     will_return(__wrap_getDefine_Int_default, 10000); // control_wdb_max_queue_size
     will_return(__wrap_getDefine_Int_default, 4);     // control_tm_concurrency
@@ -4174,12 +4944,99 @@ void test_remoted_module_control_config_silent_below_disconnection_time(void** s
     memset(&rm_config, 0, sizeof(rm_config));
     remoted_module_control_config(&rm_config);
 
-    assert_int_equal(rm_config.wdb_roundtrip_deadline_ms, 2000);
+    assert_int_equal(rm_config.wdb_roundtrip_deadline_ms, 5000);
     assert_int_equal(rm_config.wdb_request_deadline_ms, 5000);
     assert_int_equal(rm_config.wdb_max_queue_size, 10000);
     assert_int_equal(rm_config.keepalive_throttle_sec, 449);
     assert_int_equal(rm_config.vd_scan_read_timeout_sec, 5);
     assert_int_equal(rm_config.vd_scan_write_timeout_sec, 5);
+}
+
+/* Tests w_remoted_validate_module_config: what `remoted -t` resolves of the module configuration,
+ * ending with the HTTPS listener's TLS material loaded through the module (wrapped here; the loading
+ * itself is pinned by remotedModule_test.cpp's RemotedModuleValidateTls cases). */
+
+// Every getDefine_Int_default the builder makes, in its fixed order (same queue as the
+// w_remoted_build_module_config test above), plus its `auth` section.
+static void queue_validate_module_config_build(void)
+{
+    // http_*
+    will_return(__wrap_getDefine_Int_default, 0);
+    will_return(__wrap_getDefine_Int_default, 0);
+    will_return(__wrap_getDefine_Int_default, 10);
+    will_return(__wrap_getDefine_Int_default, 10);
+    will_return(__wrap_getDefine_Int_default, 30);
+    will_return(__wrap_getDefine_Int_default, 2048);
+    will_return(__wrap_getDefine_Int_default, 256);
+    will_return(__wrap_getDefine_Int_default, 8192);
+    will_return(__wrap_getDefine_Int_default, 64);
+    will_return(__wrap_getDefine_Int_default, 4);
+    will_return(__wrap_getDefine_Int_default, 2);
+    will_return(__wrap_getDefine_Int_default, 8192);
+    will_return(__wrap_getDefine_Int_default, 65536); // http_stream_chunk_size
+    will_return(__wrap_getDefine_Int_default, 1);     // http_content_encoding_enabled
+    will_return(__wrap_getDefine_Int_default, 1);     // http_response_content_encoding_enabled
+    // memory-management
+    will_return(__wrap_getDefine_Int_default, 268435456);
+    will_return(__wrap_getDefine_Int_default, 256);
+    will_return(__wrap_getDefine_Int_default, 32);
+    will_return(__wrap_getDefine_Int_default, 128);
+    will_return(__wrap_getDefine_Int_default, 6);
+    will_return(__wrap_getDefine_Int_default, 0);
+    // downstream_*
+    will_return(__wrap_getDefine_Int_default, 2);
+    will_return(__wrap_getDefine_Int_default, 5);
+    will_return(__wrap_getDefine_Int_default, 5);
+    will_return(__wrap_getDefine_Int_default, 20);
+    will_return(__wrap_getDefine_Int_default, 20);
+    will_return(__wrap_getDefine_Int_default, 0);
+    will_return(__wrap_getDefine_Int_default, 0);
+    will_return(__wrap_getDefine_Int_default, 10485760);
+    // jwt_* / auth_*
+    will_return(__wrap_getDefine_Int_default, 60);
+    will_return(__wrap_getDefine_Int_default, 30);
+    will_return(__wrap_getDefine_Int_default, 5242880);
+    will_return(__wrap_getDefine_Int_default, 33554432);
+    expect_engine_cap_read(1, 67108864); // analysisd.server_enriched_events_max_body_bytes
+
+    expect_string(__wrap_w_mconf_section, section, "auth");
+    will_return(__wrap_w_mconf_section, mock_auth_section(0, 1, 1, 1, 1));
+    will_return(__wrap_getDefine_Int_default, 10);  // enroll_password_refresh_interval
+    will_return(__wrap_getDefine_Int_default, 2);   // authd_connect_timeout
+    will_return(__wrap_getDefine_Int_default, 0);   // authd_response_timeout
+    will_return(__wrap_getDefine_Int_default, 256); // authd_max_queue_size
+    will_return(__wrap_getDefine_Int_default, 8);   // authd_worker_threads
+}
+
+void test_w_remoted_validate_module_config_tls_loads(void** state)
+{
+    (void) state;
+    logr.global.agents_disconnection_time = 900;
+
+    queue_validate_module_config_build();
+    queue_control_config_defines(60);
+    will_return(__wrap_remoted_module_validate_tls, NULL);
+    will_return(__wrap_remoted_module_validate_tls, 0);
+
+    // No expect_string for __wrap__merror_exit: exiting here fails the test.
+    w_remoted_validate_module_config();
+}
+
+void test_w_remoted_validate_module_config_tls_refused(void** state)
+{
+    (void) state;
+    logr.global.agents_disconnection_time = 900;
+
+    queue_validate_module_config_build();
+    queue_control_config_defines(60);
+    will_return(__wrap_remoted_module_validate_tls,
+                "The configured TLS CA 'certs/remoted-key.pem' holds no certificate the listener can load (load_verify_file)");
+    will_return(__wrap_remoted_module_validate_tls, -1);
+    expect_string(__wrap__merror_exit, formatted_msg,
+                  "Cannot start the HTTPS agent listener: The configured TLS CA 'certs/remoted-key.pem' holds no "
+                  "certificate the listener can load (load_verify_file).");
+
+    expect_assert_failure(w_remoted_validate_module_config());
 }
 
 /* Tests w_remoted_check_tls_files: the preflight that fails closed before remoted writes its PID file. The
@@ -4435,6 +5292,7 @@ void test_w_remoted_build_module_config_null_https_strings_leave_buffers_empty(v
     will_return(__wrap_getDefine_Int_default, 8192);
     will_return(__wrap_getDefine_Int_default, 65536); // http_stream_chunk_size
     will_return(__wrap_getDefine_Int_default, 1);      // http_content_encoding_enabled
+    will_return(__wrap_getDefine_Int_default, 1);      // http_response_content_encoding_enabled
     will_return(__wrap_getDefine_Int_default, 268435456);
     will_return(__wrap_getDefine_Int_default, 512);
     will_return(__wrap_getDefine_Int_default, 32); // max_handshakes_per_source
@@ -4453,6 +5311,7 @@ void test_w_remoted_build_module_config_null_https_strings_leave_buffers_empty(v
     will_return(__wrap_getDefine_Int_default, 30);
     will_return(__wrap_getDefine_Int_default, 10485760);
     will_return(__wrap_getDefine_Int_default, 33554432); // auth_max_decoded_body_size
+    expect_engine_cap_read(1, 67108864); // analysisd.server_enriched_events_max_body_bytes
 
     // remoted_enrollment_config(): no `auth` section available (document not loaded) --
     // enrollment_enabled must fail closed, not default to enabled.
@@ -4477,6 +5336,7 @@ void test_w_remoted_build_module_config_null_https_strings_leave_buffers_empty(v
     assert_string_equal(rm_config.ca_path, "");
     assert_string_equal(rm_config.ca_certificate_path, "");
     assert_string_equal(rm_config.ciphers, "");
+    assert_string_equal(rm_config.groups, "");
 
     assert_false(rm_config.enrollment_enabled);
 }
@@ -4718,6 +5578,208 @@ void test_flush_batch_skips_a_dropped_batch(void **state) {
     bulk_free(&ctx.bulk);
 }
 
+/* batch_was_sent: after flush_batch, only a batch that reached uhttp_post counts as an engine answer */
+
+void test_batch_was_sent_is_false_for_an_empty_batch(void **state) {
+    uhttp_client_t *cli = (uhttp_client_t *)0x1;
+    dispatch_ctx_t ctx = {.agent_id = "7"};
+    uhttp_result_t res = {0};
+    bulk_init(&ctx.bulk, 64);
+    assert_int_equal(ctx.bulk.len, 0);
+
+    // No header call and no post are queued: any of them would fail the test.
+    assert_int_equal(flush_batch(cli, &ctx, &res), 0);
+    assert_false(batch_was_sent(&ctx));
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_batch_was_sent_is_false_for_a_dropped_batch(void **state) {
+    uhttp_client_t *cli = (uhttp_client_t *)0x1;
+    dispatch_ctx_t ctx = {.agent_id = "x1", .drop = 1};
+    uhttp_result_t res = {0};
+    bulk_init(&ctx.bulk, 64);
+    bulk_append_fmt(&ctx.bulk, "E stray\n");
+    assert_true(ctx.bulk.len > 0);
+
+    // No header call and no post are queued: any of them would fail the test.
+    assert_int_equal(flush_batch(cli, &ctx, &res), 0);
+    assert_false(batch_was_sent(&ctx));
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_batch_was_sent_is_false_when_the_identity_header_fails(void **state) {
+    uhttp_client_t *cli = (uhttp_client_t *)0x1;
+    dispatch_ctx_t ctx = {.agent_id = "7"};
+    uhttp_result_t res = {0};
+    fill_batch(&ctx, 3);
+    atomic_store(&s_last_identity_header_warn, 0);
+
+    expect_function_call(__wrap_uhttp_client_reset_headers);
+    will_return(__wrap_uhttp_client_reset_headers, 0);
+    expect_function_call(__wrap_uhttp_client_add_header);
+    expect_string(__wrap_uhttp_client_add_header, header_line, "X-Wazuh-Agent-Id: 007");
+    will_return(__wrap_uhttp_client_add_header, 1);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    expect_value(__wrap_time, time, 0);
+    will_return(__wrap_time, 1000);
+    expect_string(__wrap__mwarn, formatted_msg, "Discarding a batch of agent '7': unable to set its identity header.");
+    // No uhttp_post is queued: a call would fail the test.
+
+    assert_int_equal(flush_batch(cli, &ctx, &res), 0);
+    assert_false(batch_was_sent(&ctx));
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_batch_was_sent_is_true_after_a_post(void **state) {
+    uhttp_client_t *cli = (uhttp_client_t *)0x1;
+    dispatch_ctx_t ctx = {.agent_id = "7"};
+    uhttp_result_t res = {0};
+    fill_batch(&ctx, 2);
+
+    expect_function_call(__wrap_uhttp_client_reset_headers);
+    will_return(__wrap_uhttp_client_reset_headers, 0);
+    expect_function_call(__wrap_uhttp_client_add_header);
+    expect_string(__wrap_uhttp_client_add_header, header_line, "X-Wazuh-Agent-Id: 007");
+    will_return(__wrap_uhttp_client_add_header, 0);
+    will_return(__wrap_uhttp_post, NULL);
+    will_return(__wrap_uhttp_post, 0);
+    will_return(__wrap_uhttp_post, 200);
+
+    assert_int_equal(flush_batch(cli, &ctx, &res), 0);
+    assert_int_equal(res.http_status, 200);
+    assert_true(batch_was_sent(&ctx));
+
+    bulk_free(&ctx.bulk);
+}
+
+/* note_engine_answer: only a batch that was sent ends the outage and reports the pending drops */
+
+typedef struct {
+    time_t last;
+    size_t pending;
+    time_t since;
+} engine_drop_log_snapshot_t;
+
+static engine_drop_log_snapshot_t save_engine_drop_log(void) {
+    engine_drop_log_snapshot_t snap = {
+        .last = atomic_load(&s_engine_drop_log.last),
+        .pending = atomic_load(&s_engine_drop_log.pending),
+        .since = atomic_load(&s_engine_drop_log.since),
+    };
+    return snap;
+}
+
+static void restore_engine_drop_log(const engine_drop_log_snapshot_t *snap) {
+    atomic_store(&s_engine_drop_log.last, snap->last);
+    atomic_store(&s_engine_drop_log.pending, snap->pending);
+    atomic_store(&s_engine_drop_log.since, snap->since);
+}
+
+/* Two drops inside the warning window (opened at 1000): counted, no line yet (pending 2, since 1010). */
+static void leave_two_engine_drops_pending(void) {
+    atomic_store(&s_engine_drop_log.last, 1000);
+    atomic_store(&s_engine_drop_log.pending, 0);
+    atomic_store(&s_engine_drop_log.since, 0);
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1010);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 1"), NULL);
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1020);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+    drop_consumer(new_evt_item("event 2"), NULL);
+}
+
+/* A sent batch after an ignored one: the drops are still there, all of them, with their period. */
+static void expect_the_pending_drops_are_still_reported(void) {
+    dispatch_ctx_t sent = {.agent_id = "7"};
+    bool engine_offline = true;
+    bulk_init(&sent.bulk, 64);
+    bulk_append_fmt(&sent.bulk, "E event\n");
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1030);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Dropped 2 event(s) in the last 20 s: unable to connect with analysisd.");
+    note_engine_answer(&sent, &engine_offline);
+    assert_false(engine_offline);
+
+    bulk_free(&sent.bulk);
+}
+
+void test_note_engine_answer_ignores_a_dropped_batch(void **state) {
+    engine_drop_log_snapshot_t snap = save_engine_drop_log();
+    leave_two_engine_drops_pending();
+
+    dispatch_ctx_t ctx = {.agent_id = "x1", .drop = 1};
+    bool engine_offline = true;
+    bulk_init(&ctx.bulk, 64);
+    bulk_append_fmt(&ctx.bulk, "E stray\n");
+    assert_true(ctx.bulk.len > 0);
+
+    // No time and no mwarn are queued: a report would fail the test.
+    note_engine_answer(&ctx, &engine_offline);
+    assert_true(engine_offline);
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 2);
+
+    bulk_free(&ctx.bulk);
+    expect_the_pending_drops_are_still_reported();
+    restore_engine_drop_log(&snap);
+}
+
+void test_note_engine_answer_ignores_an_empty_batch(void **state) {
+    engine_drop_log_snapshot_t snap = save_engine_drop_log();
+    leave_two_engine_drops_pending();
+
+    dispatch_ctx_t ctx = {.agent_id = "7"};
+    bool engine_offline = true;
+    bulk_init(&ctx.bulk, 64);
+    assert_int_equal(ctx.bulk.len, 0);
+
+    // No time and no mwarn are queued: a report would fail the test.
+    note_engine_answer(&ctx, &engine_offline);
+    assert_true(engine_offline);
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 2);
+
+    bulk_free(&ctx.bulk);
+    expect_the_pending_drops_are_still_reported();
+    restore_engine_drop_log(&snap);
+}
+
+void test_note_engine_answer_recovers_after_a_posted_batch(void **state) {
+    engine_drop_log_snapshot_t snap = save_engine_drop_log();
+    leave_two_engine_drops_pending();
+
+    dispatch_ctx_t ctx = {.agent_id = "7"};
+    bool engine_offline = true;
+    bulk_init(&ctx.bulk, 64);
+    bulk_append_fmt(&ctx.bulk, "E event\n");
+
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 1030);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Dropped 2 event(s) in the last 20 s: unable to connect with analysisd.");
+    note_engine_answer(&ctx, &engine_offline);
+    assert_false(engine_offline);
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 0);
+
+    // Nothing left to report: a second answer is silent (no time and no mwarn are queued)
+    note_engine_answer(&ctx, &engine_offline);
+    assert_false(engine_offline);
+
+    bulk_free(&ctx.bulk);
+    restore_engine_drop_log(&snap);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -4742,15 +5804,21 @@ int main(void)
         cmocka_unit_test(test_HandleSecureMessage_NewMessage_NoShutdownMessage),
         cmocka_unit_test(test_HandleSecureMessage_OldMessage_NoShutdownMessage),
         cmocka_unit_test(test_HandleSecureMessage_different_sock),
+        cmocka_unit_test(test_HandleSecureMessage_stale_frame_does_not_take_over),
         cmocka_unit_test(test_HandleSecureMessage_different_sock_2),
         cmocka_unit_test(test_HandleSecureMessage_conflict_first_seen),
         cmocka_unit_test(test_HandleSecureMessage_conflict_persists),
+        cmocka_unit_test(test_HandleSecureMessage_conflict_warning_is_throttled),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock),
+        cmocka_unit_test(test_HandleSecureMessage_close_unproven_sock),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_2),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_disabled),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_disabled_2),
-        cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_recv_fail),
-        cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_decrypt_fail),
+        cmocka_unit_test(test_HandleSecureMessage_idle_sock_kept_on_empty_frame),
+        cmocka_unit_test(test_HandleSecureMessage_idle_sock_kept_on_decrypt_fail),
+        cmocka_unit_test(test_HandleSecureMessage_active_sock_decrypt_fail_no_key_in_use_warning),
+        cmocka_unit_test(test_HandleSecureMessage_active_sock_decrypt_fail_records_no_conflict),
+        cmocka_unit_test(test_HandleSecureMessage_udp_decrypt_fail),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_control_msg_succes),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock_2),
@@ -4792,6 +5860,14 @@ int main(void)
         cmocka_unit_test(test_HandleSecureMessage_ping_tcp_socket_gone),
         cmocka_unit_test(test_HandleSecureMessage_ping_udp),
         cmocka_unit_test(test_HandleSecureMessage_ping_udp_send_fails),
+        // Tests the throttled rejections of unauthenticated legacy frames
+        cmocka_unit_test(test_rem_log_rejected_frame_throttles_per_reason),
+        cmocka_unit_test(test_rem_log_rejected_frame_summary_has_one_full_stop),
+        // Tests the throttled warning for events dropped while the engine is unreachable
+        cmocka_unit_test(test_drop_consumer_throttles_warning),
+        cmocka_unit_test(test_HandleSecureMessage_unregistered_id_names_no_agent),
+        cmocka_unit_test(test_HandleSecureMessage_unregistered_id_closes_tcp_connection),
+        cmocka_unit_test(test_HandleSecureMessage_unterminated_id_header),
         // Tests send_control_ack
         cmocka_unit_test(test_send_control_ack_queued),
         cmocka_unit_test(test_send_control_ack_agent_not_reading),
@@ -4809,9 +5885,14 @@ int main(void)
         cmocka_unit_test(test_handle_outgoing_data_to_tcp_socket_case_1_EPIPE),
         cmocka_unit_test(test_handle_outgoing_data_to_tcp_socket_success),
         // Tests remoted_module_https_config
+        cmocka_unit_test(test_w_remoted_check_body_caps),
         cmocka_unit_test(test_remoted_module_https_config_defaults),
         cmocka_unit_test(test_remoted_module_https_config_custom_values),
         cmocka_unit_test(test_remoted_module_https_config_decoded_cap_below_wire_cap),
+        cmocka_unit_test(test_remoted_module_https_config_decoded_cap_above_engine_cap),
+        cmocka_unit_test(test_remoted_module_https_config_engine_cap_absent_uses_the_engine_default),
+        cmocka_unit_test(test_remoted_module_https_config_engine_cap_invalid_is_reported_and_skipped),
+        cmocka_unit_test(test_remoted_module_https_config_wire_cap_above_engine_cap),
         // Tests remoted_enrollment_config
         cmocka_unit_test(test_remoted_enrollment_config_enabled_and_flags_passed_through),
         cmocka_unit_test(test_remoted_enrollment_config_authd_disabled_wins),
@@ -4823,6 +5904,9 @@ int main(void)
         // Tests remoted_module_control_config
         cmocka_unit_test(test_remoted_module_control_config_warns_when_throttle_reaches_disconnection_time),
         cmocka_unit_test(test_remoted_module_control_config_silent_below_disconnection_time),
+        // Tests w_remoted_validate_module_config
+        cmocka_unit_test(test_w_remoted_validate_module_config_tls_loads),
+        cmocka_unit_test(test_w_remoted_validate_module_config_tls_refused),
         // Tests w_remoted_check_tls_files
         cmocka_unit_test(test_w_remoted_check_tls_files_ok),
         cmocka_unit_test(test_w_remoted_check_tls_files_cert_missing),
@@ -4847,6 +5931,15 @@ int main(void)
         cmocka_unit_test(test_set_batch_identity_reports_a_reset_failure),
         cmocka_unit_test(test_flush_batch_sends_after_setting_the_identity_header),
         cmocka_unit_test(test_flush_batch_discards_and_counts_when_the_header_fails),
-        cmocka_unit_test(test_flush_batch_skips_a_dropped_batch)};
+        cmocka_unit_test(test_flush_batch_skips_a_dropped_batch),
+        // Tests batch_was_sent
+        cmocka_unit_test(test_batch_was_sent_is_false_for_an_empty_batch),
+        cmocka_unit_test(test_batch_was_sent_is_false_for_a_dropped_batch),
+        cmocka_unit_test(test_batch_was_sent_is_false_when_the_identity_header_fails),
+        cmocka_unit_test(test_batch_was_sent_is_true_after_a_post),
+        // Tests note_engine_answer
+        cmocka_unit_test(test_note_engine_answer_ignores_a_dropped_batch),
+        cmocka_unit_test(test_note_engine_answer_ignores_an_empty_batch),
+        cmocka_unit_test(test_note_engine_answer_recovers_after_a_posted_batch)};
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

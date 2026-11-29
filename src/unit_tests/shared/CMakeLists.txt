@@ -40,7 +40,8 @@ else()
                                     -Wl,--wrap=fim_db_teardown -Wl,--wrap=getpid \
                                     -Wl,--wrap=access -Wl,--wrap=CreateFile -Wl,--wrap=opendir -Wl,--wrap=stat \
                                     -Wl,--wrap=utf8_CreateFile -Wl,--wrap=utf8_stat64 -Wl,--wrap=QueryDosDeviceA \
-                                    -Wl,--wrap=convert_windows_string -Wl,--wrap=wstr_split ${DEBUG_OP_WRAPPERS}")
+                                    -Wl,--wrap=convert_windows_string -Wl,--wrap=wstr_split -Wl,--wrap=utf8_DeleteFile \
+                                    -Wl,--wrap=utf8_RemoveDirectory ${DEBUG_OP_WRAPPERS}")
 endif()
 
 if(${TARGET} STREQUAL "winagent")
@@ -139,7 +140,7 @@ endif()
 
 list(APPEND shared_tests_names "test_queue_op")
 set(QUEUE_OP_BASE_FLAGS "-Wl,--wrap=pthread_mutex_lock,--wrap=pthread_mutex_unlock,--wrap=pthread_cond_wait \
-                         -Wl,--wrap=pthread_cond_signal,--wrap=pthread_cond_timedwait")
+                         -Wl,--wrap=pthread_cond_signal,--wrap=pthread_cond_timedwait -Wl,--wrap,_merror_exit")
 if(${TARGET} STREQUAL "winagent")
 list(APPEND shared_tests_flags "${QUEUE_OP_BASE_FLAGS} -Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck \
                                 -Wl,--wrap=is_fim_shutdown -Wl,--wrap=_imp__dbsync_initialize \
@@ -221,7 +222,7 @@ list(APPEND shared_tests_flags "-Wl,--wrap,wdb_get_agent_info -Wl,--wrap,_mdebug
                                 -Wl,--wrap,fseek -Wl,--wrap,fwrite -Wl,--wrap,remove -Wl,--wrap,fgetc -Wl,--wrap,popen \
                                 -Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck \
                                 -Wl,--wrap=is_fim_shutdown -Wl,--wrap=_imp__dbsync_initialize \
-                                -Wl,--wrap=fim_db_teardown ${DEBUG_OP_WRAPPERS}")
+                                -Wl,--wrap=fim_db_teardown -Wl,--wrap,OS_GetIPv4FromIPv6 ${DEBUG_OP_WRAPPERS}")
 else()
 list(APPEND shared_tests_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,external_socket_connect \
                                 -Wl,--wrap,sleep -Wl,--wrap,strerror -Wl,--wrap,getpid -Wl,--wrap,close \
@@ -229,7 +230,8 @@ list(APPEND shared_tests_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,
                                 -Wl,--wrap,fflush -Wl,--wrap,fgets -Wl,--wrap,fgetpos -Wl,--wrap,fopen -Wl,--wrap,fread \
                                 -Wl,--wrap,fseek -Wl,--wrap,fwrite -Wl,--wrap,remove -Wl,--wrap,fgetc -Wl,--wrap,popen \
                                 -Wl,--wrap,OS_SendSecureTCPCluster -Wl,--wrap,OS_RecvSecureClusterTCP \
-                                -Wl,--wrap,sysinfo_networks -Wl,--wrap,sysinfo_free_result ${DEBUG_OP_WRAPPERS}")
+                                -Wl,--wrap,socket -Wl,--wrap,connect -Wl,--wrap,getsockname -Wl,--wrap,setsockopt \
+                                -Wl,--wrap,OS_GetIPv4FromIPv6 ${DEBUG_OP_WRAPPERS}")
 endif()
 
 if(NOT ${TARGET} STREQUAL "winagent")
@@ -271,7 +273,8 @@ endif()
 
 list(APPEND shared_tests_names "test_log_builder")
 if(${TARGET} STREQUAL "winagent")
-list(APPEND shared_tests_flags "-Wl,--wrap,getDefine_Int -Wl,--wrap,getDefine_Int_default -Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck \
+list(APPEND shared_tests_flags "-Wl,--wrap,getDefine_Int -Wl,--wrap,getDefine_Int_default -Wl,--wrap,getPrimaryIP \
+                                -Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck \
                                 -Wl,--wrap=is_fim_shutdown -Wl,--wrap=_imp__dbsync_initialize \
                                 -Wl,--wrap=fim_db_teardown")
 else()
@@ -346,7 +349,7 @@ list(APPEND shared_tests_flags "-Wl,--wrap,strerror \
 endif()
 
 list(APPEND shared_tests_names "test_syscheck_op")
-set(SYSCHECK_OP_BASE_FLAGS "-Wl,--wrap,rmdir_ex -Wl,--wrap,wreaddir -Wl,--wrap,getpwuid_r -Wl,--wrap,w_getgrgid \
+set(SYSCHECK_OP_BASE_FLAGS "-Wl,--wrap,rmdir_ex -Wl,--wrap,rmdir -Wl,--wrap,getpid -Wl,--wrap,wreaddir -Wl,--wrap,getpwuid_r -Wl,--wrap,w_getgrgid \
                             -Wl,--wrap,wstr_split -Wl,--wrap,OS_ConnectUnixDomain -Wl,--wrap,OS_SendSecureTCP \
                             -Wl,--wrap,sysconf -Wl,--wrap,win_strerror -Wl,--wrap,wfopen ${DEBUG_OP_WRAPPERS}")
 if(${TARGET} STREQUAL "winagent")
@@ -422,6 +425,11 @@ else()
 list(APPEND shared_tests_flags "-Wl,--wrap,pthread_mutex_lock -Wl,--wrap,pthread_mutex_unlock")
 endif()
 
+if(NOT ${TARGET} STREQUAL "winagent")
+list(APPEND shared_tests_names "test_sig_op")
+list(APPEND shared_tests_flags "-Wl,--wrap,_exit -Wl,--wrap,CreateThread -Wl,--wrap,_minfo -Wl,--wrap,_merror")
+endif()
+
 list(APPEND shared_tests_names "test_url")
 list(APPEND shared_tests_flags "-Wl,--wrap,curl_slist_free_all -Wl,--wrap,curl_easy_cleanup \
                                 -Wl,--wrap,curl_easy_init -Wl,--wrap,curl_easy_setopt -Wl,--wrap,wfopen \
@@ -476,6 +484,9 @@ list(APPEND shared_tests_names "test_cluster_utils")
 list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS}")
 list(APPEND shared_tests_names "test_logging_config")
 list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS}")
+# No debug_op wrappers: it reads back what the real logger writes.
+list(APPEND shared_tests_names "test_debug_op")
+list(APPEND shared_tests_flags " ")
 endif()
 
 if(NOT ${TARGET} STREQUAL "winagent")
@@ -507,6 +518,12 @@ foreach(counter RANGE ${count})
     # for agent/winagent, matching how the real agent/winagent build compiles
     # this file. Left undefined for manager, exercising the no-op fallback.
     if("${test_name}" STREQUAL "test_startup_gate_op" AND NOT ${TARGET} STREQUAL "manager")
+        target_compile_definitions(${test_name} PRIVATE CLIENT)
+    endif()
+
+    # Same for test_agent_op: the agent library resolves WAZUHCONF and WAZUHCONFIG
+    # with CLIENT, so the test must expect the agent's paths too.
+    if("${test_name}" STREQUAL "test_agent_op" AND NOT ${TARGET} STREQUAL "manager")
         target_compile_definitions(${test_name} PRIVATE CLIENT)
     endif()
 

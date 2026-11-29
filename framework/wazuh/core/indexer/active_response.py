@@ -562,15 +562,55 @@ class ActiveResponseHelpers:
         async with get_indexer_client() as client:
             for index, doc_ids in docs_by_index.items():
                 resp = await client.mget(index=index, body={"ids": list(doc_ids)})
+                found = {}
                 for event in resp.get("docs", []):
                     # `found` without `_source` is an index that does not store it: the reference
                     # then reads as not visible and expires with the grace window.
                     if event.get("found") and "_source" in event:
-                        idx = event["_index"]
-                        doc_id = event["_id"]
-                        events.setdefault(idx, {})[doc_id] = event["_source"]
+                        found[event["_id"]] = event["_source"]
+
+                # A data stream cannot be read by id: under its name mget finds nothing, although
+                # the document is in one of its backing indices. A reference that names the stream
+                # (or an alias) is looked up with an ids query instead, under the same allow-listed
+                # name, so it resolves rather than being held for the grace window and discarded.
+                missing = doc_ids - found.keys()
+                if missing and not index.startswith(".ds-"):
+                    found.update(await ActiveResponseHelpers._search_events_by_id(client, index, missing))
+
+                # Keyed by the name the response carries, which is what the caller looks up.
+                if found:
+                    events.setdefault(index, {}).update(found)
 
         return events
+
+    @staticmethod
+    async def _search_events_by_id(client: Any, index: str, doc_ids: Set[str]) -> Dict[str, Any]:
+        """Look events up by id through a search, for a name mget cannot read by id.
+
+        Parameters
+        ----------
+        client : Any
+            Indexer client.
+        index : str
+            Allow-listed index, data stream or alias name.
+        doc_ids : Set[str]
+            Ids not found by mget.
+
+        Returns
+        -------
+        Dict[str, Any]
+            {doc_id: event_source} for the documents found. Empty when the search fails: the
+            references then read as not visible, as before.
+        """
+        try:
+            resp = await client.search(
+                index=index,
+                body={"query": {"ids": {"values": sorted(doc_ids)}}, "size": len(doc_ids)},
+            )
+            return {hit["_id"]: hit["_source"] for hit in resp["hits"]["hits"] if "_source" in hit}
+        except Exception as e:
+            ActiveResponseHelpers.logger.debug(f"Could not search events by id in `{index}`: {e}")
+            return {}
 
 
 class ActiveResponseBuilder:
@@ -615,6 +655,8 @@ class ActiveResponseBuilder:
         self.dispatched = 0
         self.held = 0
         self.discards: Counter = Counter()
+        #: Whether dispatch() had anything to handle (set by it).
+        self.worked = False
         self._bookmark_file = (
             bookmark_file if bookmark_file is not None else ActiveResponseBookmarkFile()
         )
@@ -882,7 +924,9 @@ class ActiveResponseBuilder:
         if self.discards:
             losses = ", ".join(f"{reason}={n}" for reason, n in sorted(self.discards.items()))
             summary += f" Discarded: {losses}."
-        self.logger.info(summary)
+        # A cycle that found nothing to do runs every polling interval: keep it out of the INFO log.
+        self.worked = bool(read or msgs_sent or self.held or self.discards)
+        (self.logger.info if self.worked else self.logger.debug)(summary)
 
         # THE CURSOR CONTRACT, in one place. The bookmark is a high-water mark of what was READ,
         # not of what was delivered, and it moves once per page rather than once per active
@@ -972,13 +1016,18 @@ class ActiveResponseFetchTask:
         )
         ActiveResponseHelpers.logger = self.logger
 
-    async def active_response_processing(self) -> None:
+    async def active_response_processing(self) -> bool:
         """Execute one full cycle of AR processing.
 
         Raises
         ------
         WazuhException
             If there is a connection issue with the indexer.
+
+        Returns
+        -------
+        bool
+            Whether the cycle had any active response to handle.
         """
         try:
             builder = ActiveResponseBuilder(
@@ -986,23 +1035,27 @@ class ActiveResponseFetchTask:
             )
             await builder.fetch_ars(validate=True)
             await builder.enrich_ar_with_events_info()
-            builder.dispatch()
+            return bool(builder.dispatch().worked)
         except IndexerUnavailableError:
             self.logger.warning("Cannot connect to Wazuh Indexer")
+            return False
 
     async def run(self) -> None:
         """Run the task loop indefinitely."""
         while True:
             before = perf_counter()
-            self.logger.info("Starting")
+            # Every polling interval, mostly with nothing to do: the cycle is logged at INFO only when it
+            # handled something.
+            self.logger.debug("Starting")
+            worked = True
             try:
-                await self.active_response_processing()
+                worked = await self.active_response_processing()
             except Exception as e:
                 self.logger.error(
                     f"Error during active response processing: {e}.",
                 )
             finally:
                 after = perf_counter()
-                self.logger.info(f"Finished in {(after - before):.3f}s.")
+                (self.logger.info if worked else self.logger.debug)(f"Finished in {(after - before):.3f}s.")
 
             await asyncio.sleep(self.polling_interval)

@@ -101,6 +101,7 @@ RulesetDeployment RulesetSpaceSink::deployment() const noexcept
 {
     RulesetDeployment deployment;
     deployment.enabled = m_policyEnabled;
+    deployment.policyMissing = m_policyMissing;
 
     try
     {
@@ -122,6 +123,11 @@ RulesetDeployment RulesetSpaceSink::deployment() const noexcept
         // Reported as not available: the status must never take the sync down with it.
     }
     return deployment;
+}
+
+void RulesetSpaceSink::requestShutdown() noexcept
+{
+    m_shutdownRequested.store(true, std::memory_order_relaxed);
 }
 
 void RulesetSpaceSink::collectOrphanNamespaces() noexcept
@@ -182,8 +188,10 @@ content_manager::SessionDecision RulesetSpaceSink::beginSession(const content_ma
     if (info.kind == SessionKind::NoChange && info.remoteToken.empty())
     {
         LOG_DEBUG("[{}] Space '{}' has no policy in the indexer", LOG_MODULE_NAME, m_space);
+        m_policyMissing = true;
         return SessionDecision::Skip;
     }
+    m_policyMissing = false;
 
     // A policy is usable only if it is enabled AND carries integrations. Either field missing or
     // ill-typed is a malformed document: the cycle aborts and the deployed ruleset stays in force,
@@ -378,7 +386,16 @@ content_manager::CommitResult RulesetSpaceSink::commit(const content_manager::Co
         // The namespace was imported but nothing points at it, so it is garbage; removing it here
         // is what keeps the store from accumulating one dead namespace per failed cycle.
         discardStaging();
-        LOG_ERROR("[{}] Failed to sync the namespace in route for space '{}': {}", LOG_MODULE_NAME, m_space, e.what());
+        if (m_shutdownRequested.load(std::memory_order_relaxed))
+        {
+            LOG_INFO(
+                "[{}] Synchronization aborted for space '{}' by the shutdown: {}", LOG_MODULE_NAME, m_space, e.what());
+        }
+        else
+        {
+            LOG_ERROR(
+                "[{}] Failed to sync the namespace in route for space '{}': {}", LOG_MODULE_NAME, m_space, e.what());
+        }
         return CommitResult {CommitStatus::RejectedRetrySame, e.what()};
     }
 

@@ -655,18 +655,23 @@ float DirSize(const char *path) {
 
 int CreatePID(const char *name, int pid)
 {
-    char file[256];
+    char filename[256];
+    char file[sizeof(OS_PIDFILE) + sizeof(filename)];
     FILE *fp;
 
-    snprintf(file, 255, "%s/%s-%d.pid", OS_PIDFILE, name, pid);
+    snprintf(filename, sizeof(filename), "%s-%d.pid", name, pid);
+    snprintf(file, sizeof(file), "%s/%s", OS_PIDFILE, filename);
 
-    fp = wfopen(file, "a");
+    /* var/run is writable by the service account, so the name may be a link, hard link or FIFO that account
+     * planted, and a daemon may create its pid file before it drops privileges: the file is opened without
+     * following a link, only a lone regular file is written, and its mode is set through the descriptor. */
+    fp = w_fopen_nofollow(OS_PIDFILE, filename, "a");
     if (!fp) {
         return (-1);
     }
 
     fprintf(fp, "%d\n", pid);
-    if (chmod(file, 0640) != 0) {
+    if (fchmod(fileno(fp), 0640) != 0) {
         merror(CHMOD_ERROR, file, errno, strerror(errno));
         fclose(fp);
         return (-1);
@@ -1302,10 +1307,11 @@ int checkBinaryFile(const char *f_name) {
     fpos_t fp_pos;
     int64_t offset;
     int64_t rbytes;
+    int64_t len;
 
     str[OS_MAXSTR] = '\0';
 
-    fp = wfopen(f_name, "r");
+    fp = wfopen(f_name, "rb");
 
      if (!fp) {
         merror("Unable to open file '%s' due to [(%d)-(%s)].", f_name, errno, strerror(errno));
@@ -1324,16 +1330,17 @@ int checkBinaryFile(const char *f_name) {
             return 1;
         }
 
-        /* Get the last occurrence of \n */
-        if (str[rbytes - 1] == '\n') {
-            str[rbytes - 1] = '\0';
+        /* A read without \n (last line or a line longer than OS_MAXSTR) must be checked too */
+        len = rbytes;
 
-            if ((long)strlen(str) != rbytes - 1)
-            {
-                mdebug2("Line contains some zero-bytes (valid=" FTELL_TT "/ total=" FTELL_TT ").", FTELL_INT64 strlen(str), FTELL_INT64 rbytes - 1);
-                fclose(fp);
-                return 1;
-            }
+        if (str[len - 1] == '\n') {
+            str[--len] = '\0';
+        }
+
+        if ((int64_t)strlen(str) != len) {
+            mdebug2("Line contains some zero-bytes (valid=" FTELL_TT "/ total=" FTELL_TT ").", FTELL_INT64 strlen(str), FTELL_INT64 len);
+            fclose(fp);
+            return 1;
         }
     }
     fclose(fp);
@@ -2116,6 +2123,26 @@ static int should_preserve_path(const char * relative_path, const char ** ignore
     return 0;
 }
 
+/* Builds the path of a directory entry and its path relative to the base directory, both in buffers of size
+ * bytes. Returns 0 if it does not fit. */
+static int cldir_entry_paths(const char * name, const char * base_dir, const char * entry, char * path,
+                             char * relative_path, size_t size) {
+    size_t base_len = strlen(base_dir);
+    int length = snprintf(path, size, "%s/%s", name, entry);
+
+    if (length < 0 || (size_t)length >= size) {
+        return 0;
+    }
+
+    if (strncmp(base_dir, path, base_len) == 0 && path[base_len] == '/') {
+        snprintf(relative_path, size, "%s", path + base_len + 1);
+    } else {
+        snprintf(relative_path, size, "%s", entry);
+    }
+
+    return 1;
+}
+
 /**
  * @brief Internal recursive implementation to clean a directory while preserving ignored paths
  *
@@ -2124,17 +2151,135 @@ static int should_preserve_path(const char * relative_path, const char ** ignore
  * to the original base directory throughout the recursion to correctly calculate relative
  * paths for matching against the ignore list.
  *
+ * On Windows the directory is listed with the wide-character API, so entry names are compared and removed
+ * as UTF-8, the encoding of the ignore list. readdir() would return them in the ANSI code page.
+ *
  * @param name The current directory to clean (changes during recursion)
  * @param base_dir The original base directory (remains constant during recursion)
  * @param ignore NULL-terminated array of relative paths to preserve (can be NULL)
  * @return 0 on success, -1 on error
  */
+#ifdef WIN32
+/* A path of MAX_PATH UTF-16 units takes up to three UTF-8 bytes per unit */
+#define CLDIR_WIN_PATH_SIZE (MAX_PATH * 3 + 1)
+
+static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore);
+static int w_win32_to_errno(DWORD error);
+bool w_win_reparse_tag_is_plain(DWORD tag);
+
+/* Sets errno from a Win32 error, since callers check it for ENOENT. Always returns -1. */
+static int cldir_win_error(DWORD error) {
+    errno = w_win32_to_errno(error);
+    return -1;
+}
+
+/* Junctions, symlinks and unknown reparse points are removed without following them. Plain ones, such as cloud
+ * file placeholders, hold their own content. */
+static int cldir_win_is_link(const WIN32_FIND_DATAW * fd) {
+    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !w_win_reparse_tag_is_plain(fd->dwReserved0);
+}
+
+/* Removes a file, or a directory and its content. */
+static int cldir_remove_entry(const char * path, const char * base_dir, const WIN32_FIND_DATAW * fd) {
+    if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        return utf8_DeleteFile(path) ? 0 : cldir_win_error(GetLastError());
+    }
+
+    if (!cldir_win_is_link(fd) && cldir_ex_ignore_recursive(path, base_dir, NULL) < 0) {
+        return -1;
+    }
+
+    return utf8_RemoveDirectory(path) ? 0 : cldir_win_error(GetLastError());
+}
+
+static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+    DWORD error;
+    wchar_t *wpattern;
+    char *entry;
+    char path[CLDIR_WIN_PATH_SIZE];
+    char relative_path[CLDIR_WIN_PATH_SIZE];
+    int result = 0;
+
+    if (is_network_path(name)) {
+        errno = EACCES;
+        mwarn(NETWORK_PATH_EXECUTED, name);
+        return -1;
+    }
+
+    if (snprintf(path, sizeof(path), "%s\\*", name) >= (int)sizeof(path)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+
+    if (wpattern = auto_to_wide(path), !wpattern) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    hFind = FindFirstFileW(wpattern, &fd);
+    error = GetLastError();
+    os_free(wpattern);
+
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return cldir_win_error(error);
+    }
+
+    do {
+        if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) {
+            continue;
+        }
+
+        if (entry = wide_to_utf8(fd.cFileName), !entry) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        if (!cldir_entry_paths(name, base_dir, entry, path, relative_path, sizeof(path))) {
+            os_free(entry);
+            errno = ENAMETOOLONG;
+            result = -1;
+            break;
+        }
+        os_free(entry);
+
+        if (should_preserve_path(relative_path, ignore)) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !cldir_win_is_link(&fd)) {
+                // Recursively clean the directory, preserving protected files
+                if (cldir_ex_ignore_recursive(path, base_dir, ignore) < 0) {
+                    result = -1;
+                    break;
+                }
+
+                // If it still contains protected files, the removal fails, which is fine
+                utf8_RemoveDirectory(path);
+            }
+            continue;
+        }
+
+        // Not in ignore list, remove it
+        if (cldir_remove_entry(path, base_dir, &fd) < 0) {
+            result = -1;
+            break;
+        }
+    } while (FindNextFileW(hFind, &fd));
+
+    // A listing that stops early must not read as a clean directory
+    if (result == 0 && (error = GetLastError()) != ERROR_NO_MORE_FILES) {
+        result = cldir_win_error(error);
+    }
+
+    FindClose(hFind);
+    return result;
+}
+#else
 static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore) {
     DIR *dir;
     struct dirent *dirent = NULL;
     char path[PATH_MAX + 1];
     char relative_path[PATH_MAX + 1];
-    size_t base_len = strlen(base_dir);
 
     dir = wopendir(name);
 
@@ -2148,15 +2293,9 @@ static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, c
             continue;
         }
 
-        if (snprintf(path, PATH_MAX + 1, "%s/%s", name, dirent->d_name) > PATH_MAX) {
+        if (!cldir_entry_paths(name, base_dir, dirent->d_name, path, relative_path, sizeof(path))) {
             closedir(dir);
             return -1;
-        }
-
-        if (strncmp(base_dir, path, base_len) == 0 && path[base_len] == '/') {
-            snprintf(relative_path, PATH_MAX + 1, "%s", path + base_len + 1);
-        } else {
-            snprintf(relative_path, PATH_MAX + 1, "%s", dirent->d_name);
         }
 
         if (should_preserve_path(relative_path, ignore)) {
@@ -2182,9 +2321,45 @@ static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, c
 
     return closedir(dir);
 }
+#endif
+
+#ifdef WIN32
+/* Converts the ignore list to the UTF-8 names the files get on disk. auto_to_utf8() reads a name that is not
+ * valid UTF-8 in the ANSI code page, as wfopen() does when it creates the file. */
+static char ** cldir_win_ignore_list(const char ** ignore) {
+    char **list = NULL;
+    size_t count = 0;
+
+    if (!ignore) {
+        return NULL;
+    }
+
+    while (ignore[count]) {
+        count++;
+    }
+
+    os_calloc(count + 1, sizeof(char *), list);
+
+    for (size_t i = 0; i < count; i++) {
+        if (list[i] = auto_to_utf8(ignore[i]), !list[i]) {
+            os_strdup(ignore[i], list[i]);
+        }
+    }
+
+    return list;
+}
+#endif
 
 int cldir_ex_ignore(const char * name, const char ** ignore) {
+#ifdef WIN32
+    char **list = cldir_win_ignore_list(ignore);
+    int result = cldir_ex_ignore_recursive(name, name, (const char **)list);
+
+    free_strarray(list);
+    return result;
+#else
     return cldir_ex_ignore_recursive(name, name, ignore);
+#endif
 }
 
 
@@ -2805,6 +2980,8 @@ static int w_win32_to_errno(DWORD error) {
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
         return EEXIST;
+    case ERROR_DIR_NOT_EMPTY:
+        return ENOTEMPTY;
     case ERROR_DISK_FULL:
         return ENOSPC;
     case ERROR_INVALID_NAME:
@@ -3051,8 +3228,7 @@ bool w_path_names_fd(const char *path, int fd) {
 /* The flags w_openat_nofollow_vetted() requires on top of the access mode */
 #define W_VETTED_OPEN_FLAGS (O_CLOEXEC | O_NONBLOCK | O_NOCTTY)
 
-/* w_openat_nofollow_vetted() on a path: the name inside its directory */
-static int w_open_path_vetted(const char *path, int oflags, mode_t mode) {
+int w_open_path_vetted(const char *path, int oflags, mode_t mode) {
     const char *slash = strrchr(path, '/');
     char dir[PATH_MAX];
     size_t dir_length;
@@ -5534,6 +5710,54 @@ FILE * w_fopen_vetted_follow(const char * path, const char * mode) {
 }
 
 
+/**
+ * @brief Opens a gzip file for w_compress_gzfile() and w_uncompress_gzfile()
+ *
+ * On Windows, gzopen() leaves a descriptor that child processes inherit and that blocks renaming or
+ * deleting the file, so the file is opened on a non-inheritable handle instead.
+ *
+ * @param path File to open
+ * @param mode "w" to create or truncate it, "rb" to read it
+ *
+ * @return zlib file, or NULL on error with errno set
+ */
+static gzFile w_gzopen_private(const char *path, const char *mode) {
+#ifdef WIN32
+    const bool write = strchr(mode, 'w') != NULL;
+    HANDLE hFile;
+    gzFile gzfp;
+    int fd;
+
+    // wCreateFile() sets errno itself only when it rejects a network path
+    errno = 0;
+    hFile = wCreateFile(path, write ? GENERIC_WRITE : GENERIC_READ,
+                        FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                        write ? CREATE_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+    if (hFile == INVALID_HANDLE_VALUE) {
+        if (errno == 0) {
+            errno = w_win32_to_errno(GetLastError());
+        }
+        return NULL;
+    }
+
+    if (fd = _open_osfhandle((intptr_t)hFile, _O_BINARY | (write ? _O_WRONLY : _O_RDONLY)), fd < 0) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+
+    // From here on the descriptor owns the handle
+    if (gzfp = gzdopen(fd, mode), gzfp == NULL) {
+        _close(fd);
+        return NULL;
+    }
+
+    return gzfp;
+#else
+    return gzopen(path, mode);
+#endif
+}
+
 int w_compress_gzfile(const char *filesrc, const char *filedst) {
     FILE *fd;
     gzFile gz_fd;
@@ -5597,7 +5821,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
 #endif
 
     /* Open compressed file */
-    gz_fd = gzopen(filedst, "w");
+    gz_fd = w_gzopen_private(filedst, "w");
     if (!gz_fd) {
         fclose(fd);
         merror("in w_compress_gzfile(): gzopen error %s (%d):'%s'",
@@ -5662,7 +5886,7 @@ int w_uncompress_gzfile(const char *gzfilesrc, const char *gzfiledst) {
     }
 
     /* Open compressed file */
-    gz_fd = gzopen(gzfilesrc, "rb");
+    gz_fd = w_gzopen_private(gzfilesrc, "rb");
     if (!gz_fd) {
         merror("in w_uncompress_gzfile(): gzopen error %s (%d):'%s'",
                 gzfilesrc,
@@ -5710,7 +5934,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
     fpos_t begin;
     FILE *fp;
 
-    fp = wfopen(file, "r");
+    fp = w_fopen_vetted_follow(file, "r");
 
     if (!fp) {
         mdebug1(OPEN_UNABLE, file);
@@ -5918,7 +6142,11 @@ end:
 }
 
 #ifdef WIN32
-DWORD FileSizeWin(const char * file) {
+int64_t w_get_file_size_from_info(const BY_HANDLE_FILE_INFORMATION * info) {
+    return (int64_t)(((uint64_t)info->nFileSizeHigh << 32) | info->nFileSizeLow);
+}
+
+int64_t FileSizeWin(const char * file) {
     HANDLE h1;
     BY_HANDLE_FILE_INFORMATION lpFileInfo;
 
@@ -5932,7 +6160,7 @@ DWORD FileSizeWin(const char * file) {
         mdebug2(FILE_ERROR, file);
     } else {
         CloseHandle(h1);
-        return lpFileInfo.nFileSizeHigh + lpFileInfo.nFileSizeLow;
+        return w_get_file_size_from_info(&lpFileInfo);
     }
 
     return -1;
@@ -5942,7 +6170,7 @@ float DirSize(const char *path) {
     WIN32_FIND_DATAW fdFile;
     HANDLE hFind = NULL;
     float folder_size = 0.0;
-    float file_size = 0.0;
+    int64_t file_size = 0;
 
     wchar_t *wPathInput = auto_to_wide(path);
     if (!wPathInput) {

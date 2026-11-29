@@ -43,9 +43,12 @@ info:
     With `<remote><https><verification_mode>full`, any route (including `GET /` and `GET /cacerts`)
     answers `403` `{"error":"Client certificate does not match the peer address","code":403}` when
     the client certificate does not carry the connecting peer's address. A path that matches no
-    route answers `404` `{"error":"not_found"}` and closes the connection. Any route can also
-    answer `500` `{"error":"Internal server error","code":500}` when its handler fails
-    unexpectedly, whether or not the route lists it.
+    route -- or a known path with the wrong method: no route answers `405` -- answers `404`
+    `{"error":"not_found"}` and closes the connection. Every route can answer `500`
+    `{"error":"Internal server error","code":500}` when its handler fails unexpectedly (the auth
+    gateway catches the exception), and every authenticated route the capacity `503`
+    `{"error":"Service unavailable","code":503}` of the in-flight byte budget and the per-agent
+    share, in the flat shape, whatever error shape the route's own answers use.
 
     The module's own statistics are not served here. They live on a separate manager-local Unix
     socket (`queue/sockets/remote-admin-http.sock`), unreachable from an agent.
@@ -135,14 +138,14 @@ paths:
         CA that expired with the file untouched is refused from the next request on, and one whose
         `notBefore` was ahead of this node's clock is served once its window opens -- the route
         answers `503 ca_mismatch` instead of handing out a CA that would make every verifying agent
-        fail its handshake against this manager (RF-27). The certificate monitor (at start and every
+        fail its handshake against this manager. The certificate monitor (at start and every
         24 h) only re-logs this same verdict; it does not decide the response. The converse rotation -- a *different but valid* CA written over the file without
         restarting -- is served on the very next request; a new *leaf* certificate still needs a
         restart to load, so rotate CA and certificate together and restart remoted.
 
         Every `200` also carries `Wazuh-CA-Generation` (see below): the generation this bundle is
         published under -- `0` when there is a bundle to serve but no guard vouched for it -- never
-        a hash of the file or of the certificates it carries (issue #39319, RF-4).
+        a hash of the file or of the certificates it carries.
 
         What an agent MAY do with the response differs by *why* it called this route, and the two
         cases must not be conflated:
@@ -179,8 +182,7 @@ paths:
                 a stamped one a guard refused both answer `0` alike. Present on every `200`, never on
                 a `404` or a `503` (there is no bundle to attach a generation to). Never a hash of
                 the file or of the certificates it carries: this header exists to be compared with
-                `/control`'s `ca_generation` on a refresh, not to prove anything about content
-                (issue #39319, RF-4).
+                `/control`'s `ca_generation` on a refresh, not to prove anything about content.
               schema: { type: integer, minimum: 0 }
           content:
             application/x-pem-file:
@@ -277,8 +279,8 @@ paths:
         expected) is an invalid token.
 
         The `request-target` is the raw path + query exactly as sent (no percent-decoding, no query
-        reordering, no normalization) and is matched by the router as is; the token does not cover it,
-        nor the body.
+        reordering, no normalization) and is matched by the router as is -- case-sensitive, and any
+        percent-encoded path answers 404 -- ; the token does not cover it, nor the body.
 
         The body MAY optionally be compressed with `Content-Encoding: zstd`. Decompression happens
         only **after** authentication succeeds, so an unauthenticated request never spends CPU/memory
@@ -288,7 +290,7 @@ paths:
         `413` here means the frame didn't fit in the capacity free at that moment, or would decode
         past `remoted.auth_max_decoded_body_size` (32 MiB default), and a highly-compressed body can
         never balloon past either in memory first. Any `Content-Encoding`
-        value other than `zstd` is rejected with `415` (so is `zstd` itself when
+        value other than `zstd`, an empty one included, is rejected with `415` (so is `zstd` itself when
         `remoted.http_content_encoding_enabled` is `0`); a missing header is treated as an
         uncompressed body, unchanged from today.
 
@@ -303,8 +305,12 @@ paths:
         carrier. Names are compared after JSON unescaping; off-path repetitions are not rejected
         by the identity check. A cache hit reuses validation of the same id and exact header bytes.
         Send the H-line id exactly as it appears in the token's `sub`; different zero padding
-        is rejected. Invalid H-line JSON and ambiguous or mismatched identity are rejected by the
-        engine before enqueueing. The engine also validates H/E framing. Its 400 is relayed as
+        is rejected. Build the `wazuh` fields from nested objects
+        (`{"wazuh":{"agent":{"id":...}}}`): a root member name whose first segment is `wazuh`
+        (`"wazuh.agent.id"`) or a dotted member name anywhere inside `wazuh` (`"agent.id"`) is
+        refused, because the indexer would expand it into a second value of the same field.
+        Invalid H-line JSON, such a dotted member name and ambiguous or mismatched identity are
+        rejected by the engine before enqueueing. The engine also validates H/E framing. Its 400 is relayed as
         the same neutral `400 Invalid event batch` response.
       requestBody:
         required: true
@@ -443,7 +449,7 @@ paths:
         `agent.config_token` back verbatim as the `resource_id` -- the token is opaque to the
         agent, which never derives that identifier from `agent.groups` itself; the manager derives
         the same selector from the agent's own groups and serves a request without one as well),
-        `ca_generation` (issue #39319, RF-3: the generation the CA bundle `GET /cacerts` would serve
+        `ca_generation` (the generation the CA bundle `GET /cacerts` would serve
         right now is published under, costing this hot path no extra file read -- see that route's
         own description for what an agent does with a rotation once it sees one here), a strictly
         higher `vd_feed_offset` (request a re-scan via `POST /scan/vd`), and `tasks` when the manager
@@ -472,12 +478,12 @@ paths:
             examples:
               startup:
                 summary: Sent on connect or after a configuration reload
-                value: { type: startup, version: "5.0.0" }
+                value: { type: startup, version: "v5.0.0" }
               notify:
-                summary: Periodic keepalive, with host metadata on first report or on change
+                summary: Periodic keepalive; the agent carries `host` on every notify once it has collected it
                 value:
                   type: notify
-                  agent: { version: "5.0.0" }
+                  agent: { version: "v5.0.0" }
                   host:
                     hostname: ubuntu-test
                     architecture: x86_64
@@ -491,7 +497,10 @@ paths:
           description: |
             Message accepted. The body depends on `type`: `startup` returns the agent's limits,
             cluster name and groups; `notify` returns change-detection hashes, `ca_generation`, the
-            VD feed offset and any pending tasks; `shutdown` returns an empty object.
+            VD feed offset and any pending tasks; `shutdown` returns an empty object. On a `notify`
+            every field is always present: `tasks` is `[]` when there is no work, `config_hash` is
+            the literal `"0"` when the selector resolves to no `merged.mg` (or it cannot be hashed),
+            and `config_token` is never empty (`default` for an empty selector).
           content:
             application/json:
               schema:
@@ -538,11 +547,15 @@ paths:
             `startup` only -- `notify` deliberately skips the version check to keep the hot path
             fast. A well-formed version that is merely too high for this manager's policy is a `409`
             instead; see that response.
-            The route's own rejections carry only `error` (no `code`); the shared ones keep the
-            `ErrorResponse` shape.
+            The route's own rejections carry only `error` (no `code`); the shared ones
+            (`Missing required header: protocol-version`, `Unsupported protocol-version`,
+            `Malformed compressed body`) keep the `ErrorResponse` shape.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/CodeOnlyError" }
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/CodeOnlyError"
+                  - $ref: "#/components/schemas/ErrorResponse"
               examples:
                 invalidBody:
                   summary: Empty body or over 64 KiB
@@ -558,8 +571,11 @@ paths:
                   summary: startup only, malformed version
                   value: { error: "invalid_version" }
                 invalidHostInfo:
-                  summary: notify only (a host field over its length limit)
+                  summary: notify only (host or host.os not an object, a host field not a string, or one over its length limit)
                   value: { error: "invalid_host_info" }
+                missingProtocolVersion:
+                  summary: Shared rejection, flat shape with `code`
+                  value: { error: "Missing required header: protocol-version", code: 400 }
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409":
           description: |
@@ -572,8 +588,8 @@ paths:
             state and re-trying `startup` on a slow cadence, whereas the `400` above is terminal.
 
             Either way the manager also writes `status_code = invalid_version` to global.db; a
-            well-formed version is stored as reported, while a malformed one is stored as the `N/A`
-            sentinel.
+            well-formed version is stored with a `v` prefix (`5.1.0` as `v5.1.0`), while a malformed
+            one is stored as the `N/A` sentinel.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/CodeOnlyError" }
@@ -582,11 +598,18 @@ paths:
                   value: { error: "invalid_version" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedContentEncoding" }
+        "500": { $ref: "#/components/responses/InternalError" }
         "503":
           description: |
-            A dependency this route needs is not answering, so the request cannot be served right
-            now -- but the condition clears by itself when that dependency returns, and the agent
-            retries it as back-pressure rather than as a server fault.
+            Two producers, two shapes. The shared transport answers the flat
+            `{"error":"Service unavailable","code":503}` when this agent already holds its share
+            (`remoted.max_requests_per_agent` open requests or `remoted.max_inflight_bytes_per_agent`
+            decoded bytes) or the in-flight byte budget is exhausted; see `ServiceUnavailable`.
+
+            The route itself answers `dependency_unavailable` when a dependency it needs is not
+            answering, so the request cannot be served right now -- but the condition clears by
+            itself when that dependency returns, and the agent retries it as back-pressure rather
+            than as a server fault.
 
             Today that dependency is `wazuh-manager-db`, consulted to resolve the agent's groups
             whenever the manager holds no fresh membership for the agent (established within
@@ -606,10 +629,16 @@ paths:
             The manager's log names the dependency and what to check.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/DependencyUnavailable" }
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/DependencyUnavailable"
+                  - $ref: "#/components/schemas/ErrorResponse"
               examples:
                 dependencyUnavailable:
                   value: { error: "dependency_unavailable", dependency: "wazuh-db" }
+                capacity:
+                  summary: The shared transport's own shed, flat shape
+                  value: { error: "Service unavailable", code: 503 }
 
   /stateful:
     post:
@@ -628,8 +657,9 @@ paths:
         authenticated identity as `X-Wazuh-Agent-Id`.
 
         Because the downstream answer **is** the session result, this is the one route whose
-        statuses and bodies are passed through as produced by the sync server, and the only route
-        whose `503` may carry a `Retry-After` (relayed when digits-only, at most 6 digits). The sync server cross-checks the
+        statuses and bodies are passed through as produced by the sync server, and one of the two routes
+        whose `503` may carry a `Retry-After` (relayed when digits-only, at most 6 digits; the other is
+        a `wpk` download, see `/download`). The sync server cross-checks the
         FlatBuffer's `Start.agentid` against the forwarded header and answers `403` on a mismatch.
 
         It also carries its own, longer response deadline
@@ -690,7 +720,8 @@ paths:
         "503":
           description: |
             Out of capacity, the sync server was unreachable or did not answer in time, or it shed
-            the session itself. The only route whose `503` may carry a `Retry-After`: relayed from the
+            the session itself. One of the two routes whose `503` may carry a `Retry-After` (the other is a
+            `wpk` download): relayed from the
             sync server when it sends a digits-only value of at most 6 digits, or set by remoted to
             `remoted.downstream_stateful_retry_after` (20 s by default, `0` omits it) when
             `remoted.downstream_stateful_response_timeout` elapsed.
@@ -717,6 +748,7 @@ paths:
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
         - $ref: "#/components/parameters/ContentEncoding"
+        - $ref: "#/components/parameters/AcceptEncoding"
       description: |
         Serves the two files an agent pulls from the manager: its centralized configuration
         (`merged.mg`) and a WPK upgrade package. The only route that answers with a **streamed**
@@ -749,15 +781,25 @@ paths:
         never takes part in building the path. The path is built from the derived groups, each
         validated as a group name (no `/`, not `.` or `..`).
 
-        **`wpk` downloads are not authorized this way.** A package's authority is the agent's
-        pending upgrade task, which `/control` does not carry, so any authenticated agent may still
-        fetch a staged package; stock packages are signature-verified by the agent against
+        **`wpk` downloads are authorized by task, not by group.** A package is served only if the
+        authenticated agent has an open `remote_upgrade` task for exactly that file in the task
+        manager; otherwise the answer is the same 404 as a missing package, and `503` if the task
+        manager cannot answer. Stock packages are also signature-verified by the agent against
         `wpk_root.pem` before installing.
 
         A failed transfer is a truncation, never a short success: the terminating chunk is withheld
         so the agent retries rather than installing an incomplete file. The descriptor is re-`fstat`ed
         after every chunk, and a size or mtime change aborts the transfer rather than serving a
         mixture of two versions.
+
+        **Response compression.** A `config` answer is zstd-compressed when
+        `remoted.http_response_content_encoding_enabled` is on and `Accept-Encoding` offers `zstd`; the
+        response then carries `Content-Encoding: zstd`, stays chunked (no `Content-Length`) and is one
+        zstd frame (level 3) that decompresses to the `merged.mg` file. A WPK, an error, a request
+        without the offer, the option off, or a manager that cannot spare the compressor's memory
+        (it takes it from the in-flight byte budget and leaves at least half of it free, and never less
+        than `https.max_body_size` plus 4 KiB) answers exactly as an uncompressed response does. No `Vary` header is sent.
+        `config_hash` is computed over the plain file.
       requestBody:
         required: true
         content:
@@ -777,6 +819,9 @@ paths:
         "200":
           description: |
             The resource, streamed with chunked transfer encoding.
+          headers:
+            Content-Encoding:
+              $ref: "#/components/headers/Content-Encoding"
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
@@ -822,9 +867,10 @@ paths:
                   value: { error: "Client certificate does not match the peer address", code: 403 }
         "404":
           description: |
-            Absent, not a regular file, or `O_NOFOLLOW` refused a symlink -- deliberately
-            indistinguishable to the agent. For `config` it also covers a derived selector that maps
-            to no path, or whose `merged.mg` does not exist on this node.
+            Absent, not a regular file, or `O_NOFOLLOW` refused a symlink or, for `wpk`, the agent has
+            no open `remote_upgrade` task for that file -- deliberately indistinguishable to the agent.
+            For `config` it also covers a derived selector that maps to no path, or whose `merged.mg`
+            does not exist on this node.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -834,7 +880,7 @@ paths:
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedContentEncoding" }
         "500":
-          description: An unexpected `errno` while opening or stat-ing the resource.
+          description: An unexpected `errno` while opening or stat-ing the resource, or a handler failure.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorResponse" }
@@ -843,13 +889,26 @@ paths:
                   value: { error: "Internal server error", code: 500 }
         "503":
           description: |
-            Either the server shed the request (its in-flight byte budget is exhausted), or -- for a
-            `config` download -- the agent's group membership could not be established from the
-            node's local `wazuh-manager-db` (the fallback used when the agent registry cannot vouch
-            for the agent): the database did not answer in time, it has no row for the agent yet, or
-            the agent's membership changed on the node while it was being read.
-            Both clear by themselves; the agent retries a `503` as back-pressure. No `Retry-After` is
-            sent. The manager's log names the dependency when it is `wazuh-manager-db`.
+            Either the server is out of capacity (the in-flight byte budget is exhausted, or this
+            agent already holds its share: `remoted.max_requests_per_agent` open requests or
+            `remoted.max_inflight_bytes_per_agent` decoded bytes), or -- for a `config` download --
+            the agent's group membership could not be established from the node's local
+            `wazuh-manager-db` (the fallback used when the agent registry cannot vouch for the
+            agent): the database did not answer in time, it has no row for the agent yet, or the
+            agent's membership changed on the node while it was being read.
+            For `wpk`, a task manager that does not answer within `remoted.control_tm_deadline`, or
+            answers anything but a valid `200`, also produces it, and only that case carries a
+            `Retry-After`: a whole number of seconds drawn per response between 20 and 40, longer
+            than a `reload`, which restarts the task manager while remoted keeps serving.
+            Both clear by themselves; the agent retries a `503` as back-pressure, waiting the larger
+            of the `Retry-After` and its own backoff. The manager's log names the dependency when it
+            is `wazuh-manager-db`.
+          headers:
+            Retry-After:
+              description: |
+                Only on a `wpk` download the task manager could not authorize: seconds to wait
+                before the next attempt, between 20 and 40.
+              schema: { type: integer, minimum: 20, maximum: 40 }
           content:
             application/json:
               schema:
@@ -923,6 +982,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedContentEncoding" }
+        "500": { $ref: "#/components/responses/InternalError" }
         "503": { $ref: "#/components/responses/ServiceUnavailable" }
 
   /config:
@@ -982,6 +1042,7 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedContentEncoding" }
+        "500": { $ref: "#/components/responses/InternalError" }
         "503": { $ref: "#/components/responses/ServiceUnavailable" }
 
   /scan/vd:
@@ -1030,11 +1091,15 @@ paths:
         "400":
           description: |
             Malformed or rejected request (including agent id `000`, which is `invalid_agent_id`).
-            The route's own rejections carry only `error`; the shared ones keep the `ErrorResponse`
-            shape.
+            The route's own rejections carry only `error`; the shared ones
+            (`Missing required header: protocol-version`, `Unsupported protocol-version`,
+            `Malformed compressed body`) keep the `ErrorResponse` shape.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/CodeOnlyError" }
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/CodeOnlyError"
+                  - $ref: "#/components/schemas/ErrorResponse"
               examples:
                 invalidBody:
                   summary: Empty or over 4 KiB
@@ -1064,14 +1129,23 @@ paths:
                   value: { error: version_mismatch, current_version: 12345680 }
         "413": { $ref: "#/components/responses/PayloadTooLarge" }
         "415": { $ref: "#/components/responses/UnsupportedContentEncoding" }
+        "500": { $ref: "#/components/responses/InternalError" }
         "503":
           description: |
             Not accepted; the agent retries on its next notify cycle and its pending state survives.
-            The `error` code names the actual cause for an operator reading the exchange.
+            The `error` code names the actual cause for an operator reading the exchange. The
+            shared transport's capacity shed (byte budget, or this agent's own share) answers the
+            flat `{"error":"Service unavailable","code":503}` instead.
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/ScanVdError" }
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/ScanVdError"
+                  - $ref: "#/components/schemas/ErrorResponse"
               examples:
+                capacity:
+                  summary: The shared transport's own shed, flat shape
+                  value: { error: "Service unavailable", code: 503 }
                 scanQueueFull:
                   summary: Also indexer_unavailable / task_create_failed
                   value: { error: "scan_queue_full" }
@@ -1141,7 +1215,7 @@ paths:
               enroll:
                 value:
                   name: web-server-01
-                  version: "5.0.0"
+                  version: "v5.0.0"
                   groups: "default,web-servers"
                   ip: 10.0.0.15
       responses:
@@ -1388,6 +1462,14 @@ components:
         type: string
         example: 'Bearer error="invalid_token", error_description="unknown_agent"'
 
+    Content-Encoding:
+      description: |
+        `zstd` when the body is compressed; absent otherwise. Sent only on a `config` answer to a
+        request that offered `zstd` in `Accept-Encoding`.
+      schema:
+        type: string
+        enum: ["zstd"]
+
   responses:
     Unauthorized:
       description: |
@@ -1410,6 +1492,20 @@ components:
               value: { error: "Invalid client authentication", code: stale_token }
             invalidSignature:
               value: { error: "Invalid client authentication", code: invalid_signature }
+            invalidRequest:
+              summary: No usable `Authorization` header (challenge `Bearer error="invalid_request"`)
+              value: { error: "Invalid client authentication", code: invalid_request }
+
+    InternalError:
+      description: |
+        The route's handler raised an unexpected error; the auth gateway catches it and answers
+        this flat body so the daemon keeps running. A bug signal, not a condition to retry around.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            internalError:
+              value: { error: "Internal server error", code: 500 }
 
     PayloadTooLarge:
       description: |
@@ -1474,6 +1570,19 @@ components:
       schema:
         type: string
         enum: ["zstd"]
+      example: "zstd"
+
+    AcceptEncoding:
+      name: Accept-Encoding
+      in: header
+      required: false
+      description: |
+        Offers `zstd` for the response body (`q` weights per RFC 9110 section 12.4.2; `zstd;q=0`, a
+        malformed weight or another parameter on any `zstd` element means `zstd` is not offered,
+        even if another element offers it; `gzip`, `identity` and `*` do not offer `zstd`). Honored only on `/download`, and only when
+        `remoted.http_response_content_encoding_enabled` is on.
+      schema:
+        type: string
       example: "zstd"
 
   schemas:
@@ -1583,21 +1692,27 @@ components:
             The agent's product version. Rejected with `409 invalid_version` if its major or minor
             is higher than the manager's and `<remote><agents><allow_higher_versions>` is `no`, or
             with `400 invalid_version` if it is malformed (empty, over 64 characters, or not
-            `[v]MAJOR[.MINOR[.PATCH[.EXTRA]]]` with an optional `+`/`-` suffix).
-          example: "5.0.0"
+            `[v]MAJOR[.MINOR[.PATCH[.EXTRA]]]` with an optional `+`/`-` suffix). `5.0.0`, `v5.0.0` and
+            `V5.0.0` are all accepted; the manager stores the version as `v5.0.0`.
+          example: "v5.0.0"
 
     ControlNotify:
       type: object
       required: [type]
       description: |
-        Periodic keepalive. Unlike `startup`, `version` lives under `agent`. `host` is optional and
-        sent on the first keepalive or whenever a value changes.
+        Periodic keepalive. Unlike `startup`, `version` lives under `agent`. `host` is optional:
+        the 5.x agent sends it on every notify once it has collected its host metadata (its own
+        `ip` from the first successful connection on), and the manager writes it to wazuh-db only
+        when the keepalive throttle allows (the first host-carrying notify always does).
       properties:
         type: { type: string, enum: [notify] }
         agent:
           type: object
           properties:
-            version: { type: string, example: "5.0.0" }
+            version:
+              type: string
+              description: Not validated here (only `startup` validates it); stored with a `v` prefix (`v5.0.0`) whichever spelling arrives.
+              example: "v5.0.0"
         host:
           type: object
           properties:
@@ -1724,18 +1839,30 @@ components:
             alone is accepted) unless `authd`'s `<auth><agents><allow_higher_versions>` is `yes` --
             not `remote`'s, which governs `/control`. `authd`'s local socket performs no version
             check of its own, so this endpoint enforces it.
-          example: "5.0.0"
+          example: "v5.0.0"
         groups:
           type: string
-          description: Comma-separated, passed through to `authd` unchanged.
+          description: |
+            Comma-separated, passed through to `authd` unchanged. A list naming no group (`""`,
+            `","`) is the same as no `groups` field: the agent joins `default`.
           example: "default,web-servers"
         ip:
           type: string
           description: |
-            A syntactic IPv4/IPv6/CIDR value, or one of two sentinels: `any` (no override) or `src`
-            (use the observed peer address -- the agent-side sentinel, mirroring legacy port 1515's
-            own wire sentinel). Never forwarded to `authd` literally as `src`. If the manager's
-            `use_source_ip` is enabled it overrides whatever the body claims.
+            An IPv4 or IPv6 address, optionally with a mask, or one of two sentinels: `any` (no
+            override) or `src` (use the observed peer address -- the agent-side sentinel, mirroring
+            legacy port 1515's own wire sentinel). Never forwarded to `authd` literally as `src`. An
+            IPv4 mask may be a prefix length or dotted (`255.255.0.0`), and an IPv4 address may come
+            IPv4-mapped (`::ffff:a.b.c.d`); a dotted mask is rewritten as its prefix length
+            (`10.22.0.0/255.255.0.0` -> `10.22.0.0/16`). Answered `400` (`Invalid field: ip`) for anything
+            else: a non-contiguous dotted mask, a leading `!`, an empty or
+            out-of-range prefix. A value this check accepts can still be refused by `authd`, which
+            judges the address again before registering it: `::/0` passes here and is answered `400`
+            with authd's own code, `{"error":{"code":9006,"message":"No such IP"}}`. Port 1515's `IP:`
+            field takes the same grammar. The response's
+            `ip` is the registered form: a full-length mask (`/32`, `/128`) is the bare address,
+            and is a duplicate (`409`) of an agent already registered at it. If the manager's `use_source_ip` is
+            enabled it overrides whatever the body claims.
           example: 10.0.0.15
         key_hash:
           type: string
@@ -1771,5 +1898,5 @@ components:
             `WAZUH-REENROLL-KEY` derivation (see `WazuhEnrollAuthentication`), the only thing that lets
             the agent re-enroll later keeping this `id` instead of appearing as a new agent. Handed
             out once per (re-)enrollment; each successful re-enrollment replaces both `key` and
-            `reenroll_secret`. Absent only when the master node's `authd` predates this field.
+            `reenroll_secret`. Absent only when `authd` sends none.
           example: 0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0

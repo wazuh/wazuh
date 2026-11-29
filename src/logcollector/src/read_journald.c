@@ -113,8 +113,13 @@ bool w_journald_can_read(unsigned long owner_id) {
 
     if (w_journal_rotation_detected(gs_journald_global.journal_ctx)) {
 
-        if (seek_and_refresh_timestamp() < 0)
+        // Resume from the last read entry: only-future-events applies at startup only
+        int ret = w_journal_context_seek_timestamp(gs_journald_global.journal_ctx,
+                                                   gs_journald_global.journal_ctx->timestamp);
+        if (ret < 0)
         {
+            merror(LOGCOLLECTOR_JOURNAL_LOG_FAIL_SEEK, strerror(-ret));
+            gs_journald_global.is_disabled = true;
             return false;
         }
 
@@ -151,8 +156,11 @@ void * read_journald(logreader * lf, int * rc, __attribute__((unused)) int drop_
         w_journal_entry_free(entry);
 
         if (entry_str == NULL) {
+            // The cursor already moved past this entry: skip it and keep reading the newer ones.
+            // It still counts toward maximum_lines so a run of these cannot extend the pass.
             mdebug1(LOGCOLLECTOR_JOURNAL_LOG_FAIL_GET);
-            break;
+            count_logs++;
+            continue;
         }
 
         // Copy the message to the buffer

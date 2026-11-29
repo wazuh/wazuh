@@ -11,8 +11,7 @@ relayed back to the agent IS the session result — no acks, no retransmission, 
 - **One request = one session** (`FullSession`): delta data, cleans, integrity checksums, and
   metadata/group reconciliation, all answered synchronously with the contract's status codes
   (`200` ok/noop, `400`, `403` identity mismatch, `409` checksum mismatch (or `version_mismatch`
-  for a VDFirst/VDSync session whose `feed_offset` is stale), `413` over budget, `500` failed with
-  nothing indexed, `503` + optional `Retry-After`).
+  for a VDFirst/VDSync session whose `feed_offset` is stale), `413` over budget, `500` failed and the session must be sent again (the indexer rejected items of the batch, or a vulnerability scan failed), `503` + optional `Retry-After`; no `Retry-After` when the indexer answered `5xx` to a checksum read).
 - **Per-agent ordering by construction**: sessions are applied by workers sharded on the agent id
   (one indexer connector per worker, group-commit bulk flushes), so two requests of the same agent
   can never be reordered.
@@ -27,10 +26,12 @@ relayed back to the agent IS the session result — no acks, no retransmission, 
   `wazuh-manager-authd` created when the agent was removed. It reaches every index holding
   the agent's documents in two halves, one per writer: `wazuh-states-*` by delete-by-query on the
   agent's worker shard (so it orders correctly against in-flight sessions of that same agent), and
-  the `wazuh-agent-config` / `wazuh-agent-stats` documents by document id, queued on the asynchronous
-  connector that writes them (so it orders after a `/config` or `/stats` report that connector has
-  accepted but not yet pushed). It answers at COMPLETION — the `200` means the delete-by-query ran
-  and flushed — which is what lets the task be recorded as `completed` and have that mean purged.
+  the `wazuh-agent-config` / `wazuh-agent-stats` documents by document id, deleted through the
+  `agent-state` bucket that writes them (so it orders after a `/config` or `/stats` report that bucket
+  has accepted, and a best-effort sweep removes what a late write leaves). The whole deletion runs in
+  the agent's shard worker. It answers at COMPLETION — the `200` means the delete-by-query ran and
+  flushed and the by-id deletes were confirmed — which is what lets the task be recorded as `completed`
+  and have that mean purged.
 - **On-demand scan endpoint** (`POST /_internal/vd/scan`): manager-internal and UDS-local, called by
   the Task Manager's dispatcher to rescan one agent on the same scan lane, so the scan can never run
   while a session of that agent is being applied. Also answered at completion.
@@ -87,7 +88,13 @@ agent's documents). The situations an operator will recognize:
   compression exists for).
 - **Steady state**: small periodic deltas per module.
 - **Checksum reconciliation**: the agent periodically sends a checksum-of-checksums
-  (`ModuleCheck`); a `409` answer tells it to full-resync that module.
+  (`ModuleCheck`). A `409` answer is one mismatch observation: the agent repeats the check, and a
+  mismatch confirmed on every attempt makes it full-resync that module. A third result: if the
+  indexer answered `5xx` to the checksum read, the session is answered `503` (no `Retry-After`,
+  never `409`) and the check ends there without a verdict, also when it follows a `409`: no
+  resync happens. The agent's sender retries the same request within its attempt budget first, so
+  one refused check is answered `503` more than once; the check ends when the last of those
+  answers reaches the agent's sync protocol, and the agent tries again at its next periodic check.
 - **Full resync**: two ordinary requests — clean the module's indices, then re-send the full
   dataset. Their order is guaranteed by the per-agent worker shard.
 - **Agent deletion**: when an agent is removed, authd records a deletion task and the Task Manager's
@@ -103,13 +110,15 @@ agent's documents). The situations an operator will recognize:
   sessions, the pipeline's admission queue, and the VD lane's capacity — see the
   [503 troubleshooting entry](configuration.md#requests-are-answered-503-under-load) for which
   option matches which gate. Sheds are expected backpressure: agents retry on their own.
-- **What does `Retry-After` mean?** Only one `503` carries it: the CVE feed is still downloading,
-  or the vulnerability scanner is enabled here but still starting up, so vulnerability-detection
-  sessions are rejected *without processing* and the agent re-sends the same session after the
-  given seconds. No other `503` schedules the retry for the agent.
-- **Why did an agent full-resync out of nowhere?** Its `ModuleCheck` answered `409` — the
-  manager-side checksum of that module's documents did not match the agent's. The resync is the
-  repair, not the problem.
+- **What does `Retry-After` mean?** Two `503`s carry it. One is the CVE feed still downloading, or
+  the vulnerability scanner enabled here but still starting up: vulnerability-detection sessions
+  are rejected *without processing* and the agent re-sends the same session after the given
+  seconds. The other is a by-query that ran out of its version-conflict allowance against a
+  competing writer. No other `503` carries it, including the one for a checksum read the indexer
+  answered `5xx`: the agent's own backoff schedules that retry.
+- **Why did an agent full-resync out of nowhere?** Its `ModuleCheck` answered `409` on every
+  attempt of the check — the manager-side checksum of that module's documents did not match the
+  agent's. The resync is the repair, not the problem.
 - **I deleted an agent and its documents are still in the indexer.** The purge is a durable
   `agent_delete_indexer` task that authd records and the [Task Manager](../task_manager/README.md)
   runs no earlier than `authd.purge_delay` (120 s by default) after the removal, then retries with no
@@ -118,10 +127,13 @@ agent's documents). The situations an operator will recognize:
   deletion(s) with 503 ... no configured indexer host is currently healthy`). Once it succeeds the
   module logs `Deletion of agent <id> state documents completed`. Documents can still survive a
   successful deletion in two narrow cases: a `wazuh-states-*` document written inside the index
-  refresh interval is invisible to the deletion's search, and the `wazuh-agent-config` /
-  `wazuh-agent-stats` deletes, which are only queued in memory, are lost if modulesd stops before
-  they are pushed. Repeating the deletion clears both; it is idempotent, so re-running it is always
-  safe. `src/wazuh_modules/inventory_sync_server/tools/send_delete_agent.py --verify` repeats it and
+  refresh interval is invisible to the deletion's search, and a late `/stats` or `/config` write
+  (one that timed out on an indexer node and was applied there after the delete) can recreate its
+  document; a best-effort sweep removes the latter a little over a request-timeout later (see
+  [Architecture](architecture.md#the-post-deletion-sweep)). The by-id deletes themselves are no longer
+  fire-and-forget: the `200` is sent only once the indexer confirmed them, and a stop or an indexer
+  failure in between answers `503` so the task is retried. Repeating the deletion clears what is left;
+  it is idempotent, so re-running it is always safe. `src/wazuh_modules/inventory_sync_server/tools/send_delete_agent.py --verify` repeats it and
   counts the agent's documents before and after, which is the quickest way to see what a `200`
   actually did (see [Test Tools](test-tools.md)).
 - **Where are the metrics?** `GET /metrics` on the module's socket, UDS-local (agents can never
@@ -144,14 +156,16 @@ agent's documents). The situations an operator will recognize:
 - [Vulnerability Scanner](../vulnerability-scanner/README.md) - executed synchronously by the scan
   lane for VD sessions; coordinates feed-update scans through a shared per-agent registry.
 - [Keystore](../keystore/README.md) - the encrypted credential store the indexer connectors read.
-- [Indexer Connector](../indexer_connector/README.md) - the library used to reach the indexer.
+- [Indexer Client](../indexer_client/README.md) - the library this module reaches the indexer through, in
+  the runtime modulesd owns, configured by the
+  [`indexer_client_*` options](../indexer_client/configuration.md#the-wazuh_modulesindexer_client_-family).
 
 ## Development
 
 Two in-repo companions to these pages (plain paths — they live outside this book):
 
 - `src/wazuh_modules/inventory_sync_server/README.md` — the developer's map of the module: the
-  functional/non-functional requirements catalog, the full set of design decisions (D1–D30), the
+  functional/non-functional requirements catalog, the full set of design decisions (D1–D31), the
   annotated schema, the developer FAQ, and where to touch what.
 - `tools/manager_benchmark/` — the load harness: the same wire as a real fleet over UDS or
   through remoted, the `contract_*` scenarios that pin this module's `400`/`413`/`503` contracts,

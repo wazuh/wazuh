@@ -9,13 +9,14 @@ from functools import lru_cache
 from api.authentication import get_security_conf
 from wazuh.core import common
 from wazuh.core.decorators import dapi_allower
-from wazuh.core.exception import WazuhError, WazuhResourceNotFound
+from wazuh.core.exception import WazuhError, WazuhPermissionError, WazuhResourceNotFound
 from wazuh.core.results import AffectedItemsWazuhResult, WazuhResult
 from wazuh.core.security import invalid_users_tokens, invalid_roles_tokens, invalid_run_as_tokens, revoke_tokens, \
-    invalid_run_as_context_tokens, load_spec, sanitize_rbac_policy, update_security_conf, REQUIRED_FIELDS, \
-    SORT_FIELDS, SORT_FIELDS_GET_USERS
+    invalid_run_as_context_tokens, is_valid_rbac_policy, is_valid_security_rule, load_spec, sanitize_rbac_policy, \
+    update_security_conf, REQUIRED_FIELDS, SORT_FIELDS, SORT_FIELDS_GET_USERS
 from wazuh.core.utils import process_array
-from wazuh.rbac.decorators import expose_resources, require_every_role_update, require_role_update
+from wazuh.rbac.decorators import expose_resources, permitted_security_ids, require_every_role_update, \
+    require_role_action, require_role_update
 from wazuh.rbac.orm import AuthenticationManager, PoliciesManager, RolesManager, RolesPoliciesManager
 from wazuh.rbac.orm import SecurityError, MAX_ID_RESERVED
 from wazuh.rbac.orm import UserRolesManager, RolesRulesManager, RulesManager
@@ -87,6 +88,10 @@ def validate_password(password: str):
 def get_user_me(token: dict) -> AffectedItemsWazuhResult:
     """Get the information of the current user.
 
+    Every role of the token is listed by id and name. The role object, and the rule and policy objects
+    it links, are added only where the caller holds 'security:read' over that `role:id`, `rule:id` or
+    `policy:id`, as `get_roles`, `get_rules` and `get_policies` require.
+
     Parameters
     ----------
     token : dict
@@ -102,20 +107,38 @@ def get_user_me(token: dict) -> AffectedItemsWazuhResult:
     with AuthenticationManager() as auth:
         user_info = auth.get_user(token['sub'])
         user_info['roles'] = list()
-    roles = token['rbac_roles']
-    for role in roles:
+    # The endpoint needs no action, so each object is held to what the gated readers ask for by id.
+    role_ids = [int(role_id) for role_id in token['rbac_roles']]
+    readable_roles = permitted_security_ids('role:id', role_ids)
+    for role_id in role_ids:
         with RolesManager() as rm:
-            role = rm.get_role_id(role_id=role)
-            role.pop('users')
-            for index_r, rule_id in enumerate(role['rules']):
-                with RulesManager() as rum:
-                    role['rules'][index_r] = rum.get_rule(rule_id=int(rule_id))
-                    role['rules'][index_r].pop('roles')
-            for index_p, policy_id in enumerate(role['policies']):
-                with PoliciesManager() as pm:
-                    role['policies'][index_p] = pm.get_policy_id(policy_id=int(policy_id))
-                    role['policies'][index_p].pop('roles')
-            user_info['roles'].append(role)
+            role = rm.get_role_id(role_id=role_id)
+        if role == SecurityError.ROLE_NOT_EXIST:
+            continue
+        if role_id not in readable_roles:
+            user_info['roles'].append({'id': role['id'], 'name': role['name']})
+            continue
+
+        role.pop('users')
+        # A readable role lists the ids of its rules and policies (GET /security/roles); only the readable
+        # ones are expanded.
+        readable_rules = permitted_security_ids('rule:id', role['rules'])
+        readable_policies = permitted_security_ids('policy:id', role['policies'])
+        for index_r, rule_id in enumerate(role['rules']):
+            if int(rule_id) not in readable_rules:
+                role['rules'][index_r] = {'id': int(rule_id)}
+                continue
+            with RulesManager() as rum:
+                role['rules'][index_r] = rum.get_rule(rule_id=int(rule_id))
+                role['rules'][index_r].pop('roles')
+        for index_p, policy_id in enumerate(role['policies']):
+            if int(policy_id) not in readable_policies:
+                role['policies'][index_p] = {'id': int(policy_id)}
+                continue
+            with PoliciesManager() as pm:
+                role['policies'][index_p] = pm.get_policy_id(policy_id=int(policy_id))
+                role['policies'][index_p].pop('roles')
+        user_info['roles'].append(role)
 
     affected_items.append(user_info) if user_info else result.add_failed_item(id_=common.current_user.get(),
                                                                               error=WazuhError(5001))
@@ -218,7 +241,7 @@ def _check_reserved_target(user_id: int, current_user: str = None, run_as: bool 
 
 
 def _check_role_escalation(user_id: int, current_user: str = None, run_as_roles: bool = False,
-                           static_roles: bool = False):
+                           static_roles: bool = False, run_as: bool = False):
     """Refuse an operation over a user that would put roles the caller cannot assign within its reach.
 
     Linking a role to a user needs 'security:update' over the role (`set_user_role`). Enabling the
@@ -242,6 +265,12 @@ def _check_role_escalation(user_id: int, current_user: str = None, run_as_roles:
     static_roles : bool
         Count the roles linked to the target, and every role when its run_as flag is already on. A
         caller modifying its own account is exempt: it already holds all of them.
+    run_as : bool
+        Whether the request was made with a run_as token. Such a caller is never exempt as the target's
+        own account: the token's `sub` is the shared run_as account it logged in through, not the end user,
+        whose roles are only those the authorization context resolved to. Exempting it would let anyone
+        mapped to a role with 'security:update' over that account reset its password and take it over,
+        with every role it reaches.
 
     Raises
     ------
@@ -254,7 +283,7 @@ def _check_role_escalation(user_id: int, current_user: str = None, run_as_roles:
         with AuthenticationManager() as auth_manager:
             target = auth_manager.get_user_id(user_id)
             caller = auth_manager.get_user(current_user) if current_user is not None else None
-        if not target or (caller and caller['id'] == user_id):
+        if not target or (caller and caller['id'] == user_id and not run_as):
             return
         roles.update(target['roles'])
         run_as_roles = run_as_roles or target['allow_run_as']
@@ -378,8 +407,9 @@ def update_user(user_id: str = None, password: str = None, current_user: str = N
     WazuhError(5011)
         If the target is a reserved user and the caller is not a reserved user logged in without run_as.
     WazuhPermissionError(4000)
-        If the target is not the caller and the caller lacks 'security:update' over one of the target's
-        roles, or, when its run_as flag is on, over every role, those not created yet included.
+        If the target is not the caller, or the request was made with a run_as token, and the caller lacks
+        'security:update' over one of the target's roles, or, when its run_as flag is on, over every role,
+        those not created yet included.
 
     Returns
     -------
@@ -391,7 +421,7 @@ def update_user(user_id: str = None, password: str = None, current_user: str = N
     if password is not None:
         validate_password(password)
         _check_reserved_target(int(user_id[0]), current_user, run_as)
-        _check_role_escalation(int(user_id[0]), current_user, static_roles=True)
+        _check_role_escalation(int(user_id[0]), current_user, static_roles=True, run_as=run_as)
 
     result = AffectedItemsWazuhResult(all_msg='User was successfully updated',
                                       none_msg='User could not be updated')
@@ -695,7 +725,7 @@ def remove_policies(policy_ids: list = None) -> AffectedItemsWazuhResult:
     Returns
     -------
     AffectedItemsWazuhResult
-        Result of operation.
+        Result of operation. A policy linked to a role the caller lacks 'security:delete' over fails with 4000.
     """
     result = AffectedItemsWazuhResult(none_msg='No policy was deleted',
                                       some_msg='Some policies were not deleted',
@@ -703,6 +733,15 @@ def remove_policies(policy_ids: list = None) -> AffectedItemsWazuhResult:
     with PoliciesManager() as pm:
         for p_id in policy_ids:
             policy = pm.get_policy_id(int(p_id))
+            # Deleting a policy unlinks it from every role it is on, and removing a deny widens what those
+            # roles grant. So it asks for what `remove_role_policy` asks to unlink it: 'security:delete'
+            # over each of those roles. Reserved policies are refused below (4008) whatever the caller holds.
+            if int(p_id) > MAX_ID_RESERVED and isinstance(policy, dict):
+                try:
+                    require_role_action('security:delete', policy['roles'])
+                except WazuhPermissionError as e:
+                    result.add_failed_item(id_=int(p_id), error=e)
+                    continue
             policy_delete = pm.delete_policy(int(p_id))
             if policy_delete == SecurityError.ADMIN_RESOURCES:
                 result.add_failed_item(id_=int(p_id), error=WazuhError(4008))
@@ -740,6 +779,9 @@ def add_policy(name: str = None, policy: dict = None) -> AffectedItemsWazuhResul
     result = AffectedItemsWazuhResult(none_msg='Policy was not created',
                                       all_msg='Policy was successfully created')
     sanitize_rbac_policy(policy)
+    if not is_valid_rbac_policy(policy):
+        result.add_failed_item(id_=name, error=WazuhError(4006))
+        return result
     with PoliciesManager() as pm:
         status = pm.add_policy(name=name, policy=policy)
         if status == SecurityError.ALREADY_EXIST:
@@ -770,6 +812,8 @@ def update_policy(policy_id: str = None, name: str = None, policy: dict = None) 
     ------
     WazuhError(4001)
         If no name nor policy are provided.
+    WazuhPermissionError(4000)
+        If a new policy body is given and the caller lacks 'security:update' over any role the policy is linked to.
 
     Returns
     -------
@@ -780,8 +824,18 @@ def update_policy(policy_id: str = None, name: str = None, policy: dict = None) 
         raise WazuhError(4001)
     result = AffectedItemsWazuhResult(none_msg='Policy was not updated',
                                       all_msg='Policy was successfully updated')
-    policy is not None and sanitize_rbac_policy(policy)
+    if policy is not None:
+        sanitize_rbac_policy(policy)
+        if not is_valid_rbac_policy(policy):
+            result.add_failed_item(id_=int(policy_id[0]), error=WazuhError(4006))
+            return result
     with PoliciesManager() as pm:
+        # A new body changes what every linked role grants, so it asks for what `set_role_policy` asks to
+        # link a policy to a role: 'security:update' over each of those roles. Otherwise update over a
+        # policy linked to one's own role is enough to grant oneself anything, administrator included.
+        current = pm.get_policy_id(int(policy_id[0]))
+        if policy is not None and isinstance(current, dict):
+            require_role_update(current['roles'])
         status = pm.update_policy(policy_id=policy_id[0], name=name, policy=policy)
         if status == SecurityError.ALREADY_EXIST:
             result.add_failed_item(id_=int(policy_id[0]), error=WazuhError(4013))
@@ -880,6 +934,9 @@ def add_rule(name: str = None, rule: dict = None) -> AffectedItemsWazuhResult:
     """
     result = AffectedItemsWazuhResult(none_msg='Security rule was not created',
                                       all_msg='Security rule was successfully created')
+    if not is_valid_security_rule(rule):
+        result.add_failed_item(id_=name, error=WazuhError(4003))
+        return result
     with RulesManager() as rum:
         status = rum.add_rule(name=name, rule=rule)
         if status == SecurityError.ALREADY_EXIST:
@@ -901,12 +958,12 @@ def remove_rules(rule_ids: list = None) -> AffectedItemsWazuhResult:
     Parameters
     ----------
     rule_ids
-        Listo of rule ids (None for all rules).
+        List of rule ids (None for all rules).
 
     Returns
     -------
     AffectedItemsWazuhResult
-        Result of the operation.
+        Result of the operation. A rule linked to a role the caller lacks 'security:delete' over fails with 4000.
     """
     result = AffectedItemsWazuhResult(none_msg='No security rule was deleted',
                                       some_msg='Some security rules were not deleted',
@@ -914,6 +971,16 @@ def remove_rules(rule_ids: list = None) -> AffectedItemsWazuhResult:
     with RulesManager() as rum:
         for r_id in rule_ids:
             rule = rum.get_rule(int(r_id))
+            # Deleting a rule unlinks it from every role it is on, and the users it matched stop getting
+            # those roles: dropping a deny role widens what they can do. So it asks for what
+            # `remove_role_rule` asks to unlink it: 'security:delete' over each of those roles. Reserved
+            # rules are refused below (4008) whatever the caller holds.
+            if int(r_id) > MAX_ID_RESERVED and isinstance(rule, dict):
+                try:
+                    require_role_action('security:delete', rule['roles'])
+                except WazuhPermissionError as e:
+                    result.add_failed_item(id_=int(r_id), error=e)
+                    continue
             role_delete = rum.delete_rule(int(r_id))
             if role_delete == SecurityError.ADMIN_RESOURCES:
                 result.add_failed_item(id_=int(r_id), error=WazuhError(4008))
@@ -960,6 +1027,9 @@ def update_rule(rule_id: str = None, name: str = None, rule: dict = None) -> Aff
         raise WazuhError(4001)
     result = AffectedItemsWazuhResult(none_msg='Security rule was not updated',
                                       all_msg='Security rule was successfully updated')
+    if rule is not None and not is_valid_security_rule(rule):
+        result.add_failed_item(id_=int(rule_id[0]), error=WazuhError(4003))
+        return result
     with RulesManager() as rum:
         # A new body changes which authorization contexts every linked role maps to, so it asks for what
         # `set_role_rule` asks to link a rule to a role: 'security:update' over each of those roles.

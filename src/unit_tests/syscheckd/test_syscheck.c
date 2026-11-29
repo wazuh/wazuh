@@ -125,7 +125,12 @@ void test_fim_initialize(void **state)
     will_return(__wrap_w_query_agentd, "{}");  // Empty JSON
     will_return(__wrap_w_query_agentd, true);
 
+    // Distinct values so a swapped or repeated argument fails
+    syscheck.sync_wal_autocheckpoint_pages = 1000;
+    syscheck.sync_cache_size_kib = 256;
     expect_string(__wrap_asp_create, module, "fim");
+    expect_value(__wrap_asp_create, wal_autocheckpoint_pages, 1000);
+    expect_value(__wrap_asp_create, cache_size_kib, 256);
 
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
@@ -148,6 +153,7 @@ void test_read_internal(void **state)
     read_internal(0);
 
     assert_int_equal(syscheck.sync_wal_autocheckpoint_pages, 1);
+    assert_int_equal(syscheck.sync_cache_size_kib, 1);
 }
 
 void test_read_internal_debug(void **state)
@@ -168,7 +174,7 @@ int __wrap_Read_Syscheck_Config(const char * file)
     return mock();
 }
 
-int __wrap_rootcheck_init(int value, char * home_path)
+int __wrap_rootcheck_init(int value, const char * cfg)
 {
     return mock();
 }
@@ -226,6 +232,8 @@ void test_Start_win32_Syscheck_corrupted_config_file(void **state) {
     expect_wrapper_fim_db_init(0, 100000, 100000);
 
     expect_string(__wrap_asp_create, module, "fim");
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     // Schema validator initialization
@@ -273,6 +281,8 @@ void test_Start_win32_Syscheck_syscheck_disabled_1(void **state) {
     expect_string(__wrap__minfo, formatted_msg, FIM_DISK_QUOTA_LIMIT_DISABLED);
 
     expect_string(__wrap_asp_create, module, "fim");
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     snprintf(info_msg, OS_MAXSTR, "Started (pid: %d).", getpid());
@@ -321,6 +331,8 @@ void test_Start_win32_Syscheck_syscheck_disabled_2(void **state) {
     expect_string(__wrap__minfo, formatted_msg, FIM_DISK_QUOTA_LIMIT_DISABLED);
 
     expect_string(__wrap_asp_create, module, "fim");
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     snprintf(info_msg, OS_MAXSTR, "Started (pid: %d).", getpid());
@@ -402,6 +414,8 @@ void test_Start_win32_Syscheck_dirs_and_registry(void **state) {
     expect_wrapper_fim_db_init(0, 100000, 100000);
 
     expect_string(__wrap_asp_create, module, "fim");
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     snprintf(info_msg, OS_MAXSTR, "Started (pid: %d).", getpid());
@@ -464,6 +478,8 @@ void test_Start_win32_Syscheck_whodata_active(void **state) {
     expect_wrapper_fim_db_init(0, 100000, 100000);
 
     expect_string(__wrap_asp_create, module, "fim");
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     expect_string(__wrap__minfo, formatted_msg, FIM_FILE_SIZE_LIMIT_DISABLED);
@@ -488,6 +504,25 @@ void test_Start_win32_Syscheck_whodata_active(void **state) {
 
     free_directory(directory0);
     OSList_DeleteThisNode(syscheck.directories, syscheck.directories->first_node);
+}
+
+void test_initialize_syscheck_configuration_registry(void **state) {
+    syscheck_config config;
+
+    // Test_Syscheck() uses a stack configuration, so nothing can be left from the caller
+    memset(&config, 0xA5, sizeof(config));
+
+    assert_int_equal(initialize_syscheck_configuration(&config), OS_SUCCESS);
+    assert_null(config.registry);
+    assert_null(config.registry_wildcards);
+
+    // OSList_Destroy() cleans the nodes of the list
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    OSList_Destroy(config.directories);
 }
 
 #endif
@@ -661,6 +696,7 @@ int main(void) {
         /* Windows specific tests */
 #ifdef TEST_WINAGENT
     const struct CMUnitTest tests_win[] = {
+            cmocka_unit_test(test_initialize_syscheck_configuration_registry),
             cmocka_unit_test(test_Start_win32_Syscheck_no_config_file),
             cmocka_unit_test_setup_teardown(test_Start_win32_Syscheck_corrupted_config_file, setup_syscheck_config, teardown_syscheck_config),
             cmocka_unit_test(test_Start_win32_Syscheck_dirs_and_registry),

@@ -27,7 +27,8 @@ and version. Each WPK is distributed together with a SHA-1 checksum used to vali
 end.
 
 An agent on v5.0.0 or newer downloads its own WPK over HTTPS from the manager, having been handed a
-`remote_upgrade` task on its regular `POST /control` poll. An agent below v5.0.0 has the file pushed
+`remote_upgrade` task on its regular `POST /control` poll; `wazuh-manager-remoted` serves the file
+only to the agent holding that task, while the task is open. An agent below v5.0.0 has the file pushed
 to it by `wazuh-manager-remoted` instead, and installs it with its own 4.x upgrade module. Either way,
 this module only ever sees a file already on disk.
 
@@ -58,15 +59,15 @@ framework function as the API, broadcast to every cluster node.
 | Flag | Meaning |
 |------|---------|
 | `-a`, `--agents <ID> [<ID> …]` | Agents to upgrade. Without `-a` (and without `-l`) the help is printed |
-| `-l`, `--list_outdated` | List the agents older than the manager and exit |
+| `-l`, `--list_outdated` | List the agents older than the manager and exit; the list always comes from the master, also when run on a worker |
 | `-v`, `--version <version>` | Target version. Default: the manager's own version |
-| `-r`, `--repository <host/path>` | WPK repository. Default: `task-manager.wpk_repository`, else `packages.wazuh.com/<major>.x/wpk/` for the target version |
+| `-r`, `--repository <host/path>` | WPK repository. Default: `task-manager.wpk_repository`, else `packages.wazuh.com/<major>.x/wpk/` for the target version. Only that default is accepted: another repository is refused, set `task-manager.wpk_repository` to use it |
 | `-F`, `--force` | Skip the overridable version checks |
 | `--http` | Fetch the repository over HTTP instead of HTTPS |
 | `--package_type <rpm\|deb>` | Package family for a Linux agent whose distribution does not imply one |
 | `-f`, `--file <WPK>` | Custom WPK: a bare file name, or a path inside `/var/wazuh-manager/var/upgrade/`. The file must already be there (on every cluster node); the CLI exits with an error otherwise |
 | `-x`, `--execute <installer>` | Installer inside a custom WPK. Default: `upgrade.bat` for Windows agents, `upgrade.sh` otherwise |
-| `-s`, `--silent` | Print nothing on success or per-agent failure |
+| `-s`, `--silent` | Print nothing on success or per-agent failure, and no framework warning on standard error; an error that stops the command is still printed |
 | `-d`, `--debug` | Re-raise errors with a traceback |
 
 `-f` or `-x` selects the custom path, on which `-v`, `-r`, `-F`, `--http` and `--package_type` are
@@ -80,6 +81,9 @@ Note: Agents will execute upgrades autonomously. Use agent logs to track progres
 Agents that cannot be upgraded are listed first, as `Agent <ID> upgrade failed. Status: <error>`. The
 version rules and per-agent errors are in [Agent upgrades](../task_manager/agent-upgrades.md#version-constraints);
 building and signing a custom WPK is described in `tools/agent-upgrade/README.md`.
+
+The command exits `0` only when every requested agent got an upgrade task; it exits `1` when any
+agent got none (each one listed as above) or on an error, so a script can trust a `0`.
 
 To verify the result, check the agent's version (`GET /agents?agents_list=<ID>&select=version`) once
 it reconnects, or the agent's log.
@@ -119,6 +123,15 @@ task and handed it out; it never learns what came of it. The installer writes th
 `upgrade_result`, and the event carries it as `data.error` with `data.message`: `0` *Upgrade was
 successful* (`status` `Done`), `1` *Upgrade failed: intermediate version required*, `2` *Upgrade
 failed* (`status` `Failed`); any other value is reported as *Upgrade failed*.
+
+On Linux and macOS the installer is `pkg_installer.sh` (source `src/init/pkg_installer.sh`). It
+installs whatever version the WPK carries: a forced upgrade to the installed version reinstalls the
+package, and one to an older version installs it (the RPM with `rpm -Uvh --replacepkgs --oldpackage`,
+the DEB with `dpkg -i`). An RPM WPK is installed only over an agent installed from the
+`wazuh-agent` RPM; on any other agent it installs nothing and the result is `2`. The installer restarts
+the agent itself unless the package's own scripts already started a new `wazuh-agentd`, judged by its
+pid and start time against the daemon that ran before the install, so the pre-upgrade daemon left
+running is never taken for the restarted one.
 
 ### Sockets
 

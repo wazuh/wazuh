@@ -16,7 +16,7 @@ namespace
 {
     SyncModuleResult_t toCSyncModuleResult(const SyncModuleResult& cppResult)
     {
-        SyncModuleResult_t cResult;
+        SyncModuleResult_t cResult {};
 
         cResult.success = cppResult.success;
 
@@ -35,6 +35,8 @@ namespace
         cResult.local_transport_unavailable = cppResult.localTransportUnavailable;
 
         cResult.sent_anything = cppResult.sentAnything;
+
+        cResult.reached_block_limit = cppResult.reachedBlockLimit;
 
         return cResult;
     }
@@ -110,7 +112,7 @@ extern "C" {
 
     AgentSyncProtocolHandle* asp_create(const char* module, const char* db_path, asp_logger_t logger,
                                         uint64_t flush_batch_size, uint64_t flush_interval_ms,
-                                        uint64_t wal_autocheckpoint_pages)
+                                        uint64_t wal_autocheckpoint_pages, uint64_t cache_size_kib)
     {
         try
         {
@@ -127,6 +129,7 @@ extern "C" {
             const auto flushBatchSize = validQueueOption(flush_batch_size, "flush_batch_size", logger_wrapper);
             const auto flushInterval = validQueueOption(flush_interval_ms, "flush_interval_ms", logger_wrapper);
             const auto walAutocheckpointPages = validQueueOption(wal_autocheckpoint_pages, "wal_autocheckpoint_pages", logger_wrapper);
+            const auto cacheSizeKiB = validQueueOption(cache_size_kib, "cache_size_kib", logger_wrapper);
 
             std::optional<std::size_t> flushBatchSizeOpt =
                 flushBatchSize ? std::make_optional(static_cast<std::size_t>(*flushBatchSize)) : std::nullopt;
@@ -134,9 +137,11 @@ extern "C" {
                 flushInterval ? std::make_optional(std::chrono::milliseconds(*flushInterval)) : std::nullopt;
             std::optional<int32_t> walAutocheckpointPagesOpt =
                 walAutocheckpointPages ? std::make_optional(static_cast<int32_t>(*walAutocheckpointPages)) : std::nullopt;
+            std::optional<int32_t> cacheSizeKiBOpt =
+                cacheSizeKiB ? std::make_optional(static_cast<int32_t>(*cacheSizeKiB)) : std::nullopt;
 
             return reinterpret_cast<AgentSyncProtocolHandle*>(new AgentSyncProtocolWrapper(module, std::move(dbPathOpt), std::move(logger_wrapper), flushBatchSizeOpt, flushIntervalOpt,
-                                                                                           walAutocheckpointPagesOpt));
+                                                                                           walAutocheckpointPagesOpt, cacheSizeKiBOpt));
         }
         catch (const std::exception& ex)
         {
@@ -200,29 +205,6 @@ extern "C" {
             auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
 
             return toCSyncModuleResult(wrapper->impl->synchronizeModule(static_cast<Mode>(mode)));
-        }
-        catch (const std::exception& ex)
-        {
-            return {};
-        }
-        catch (...)
-        {
-            return {};
-        }
-    }
-
-    SyncModuleResult_t asp_sync_module_bounded(AgentSyncProtocolHandle* handle,
-                                               Mode_t mode,
-                                               uint32_t max_blocks)
-    {
-        try
-        {
-            if (!handle) return {false, {}, false, false, 0};
-
-            auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
-
-            return toCSyncModuleResult(wrapper->impl->synchronizeModuleBounded(static_cast<Mode>(mode),
-                                                                               static_cast<size_t>(max_blocks)));
         }
         catch (const std::exception& ex)
         {
@@ -312,31 +294,9 @@ extern "C" {
 
             auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
 
-            SyncModuleResult cppResult = wrapper->impl->synchronizeMetadataOrGroups(static_cast<Mode>(mode),
-                                                                                    indices_vec,
-                                                                                    global_version);
-
-            SyncModuleResult_t cResult;
-
-            cResult.success = cppResult.success;
-
-            strncpy(cResult.failure_reason, cppResult.failureReason.c_str(), SYNC_FAILURE_REASON_MAX_LEN - 1);
-
-            cResult.failure_reason[SYNC_FAILURE_REASON_MAX_LEN - 1] = '\0';
-
-            cResult.stopped = cppResult.stopped;
-
-            cResult.manager_not_ready = cppResult.managerNotReady;
-
-            cResult.consecutive_failures = cppResult.consecutiveFailures;
-
-            cResult.awaiting_prerequisite = cppResult.awaitingPrerequisite;
-
-            cResult.local_transport_unavailable = cppResult.localTransportUnavailable;
-
-            cResult.sent_anything = cppResult.sentAnything;
-
-            return cResult;
+            return toCSyncModuleResult(wrapper->impl->synchronizeMetadataOrGroups(static_cast<Mode>(mode),
+                                                                                  indices_vec,
+                                                                                  global_version));
         }
         catch (const std::exception& ex)
         {

@@ -265,21 +265,21 @@ into the equivalent data available through the Wazuh 5.0 IT Hygiene index.
 SELECT pid, name, path, cmdline, state, ppid, start_time, uid, gid FROM processes;
 ```
 
-**Wazuh 5.0 index** (`wazuh-states-inventory-processes-*`):
+**Wazuh 5.0 index** (`wazuh-states-inventory-processes`):
 
 | OSquery field (`data.osquery.columns.*`) | Wazuh 5.0 field | Notes |
 |---|---|---|
 | `pid` | `process.pid` | |
 | `name` | `process.name` | |
-| `cmdline` | `process.command_line` | Linux: first token of the command line (`argv[0]`). Windows and macOS: full command line, including arguments |
-| `cmdline` (remaining tokens) | `process.args` | Arguments after the command, space-separated |
+| `cmdline` | `process.command_line` | Full command line: the executable followed by its arguments |
+| `cmdline` (remaining tokens) | `process.args` | Arguments after the command, one array element per argument (macOS: a single element with the arguments joined by spaces) |
 | — | `process.args_count` | Count of arguments; no OSquery equivalent |
 | `state` | `process.state` | Single character: `S` (sleeping), `R` (running), `Z` (zombie), etc. |
 | `ppid` | `process.parent.pid` | Parent process PID |
 | `start_time` | `process.start` | OSquery: integer epoch; Wazuh 5.0: ISO 8601 timestamp |
 | — | `process.utime` | CPU time in user mode (clock ticks); no direct OSquery equivalent |
 | — | `process.stime` | CPU time in kernel mode (clock ticks); no direct OSquery equivalent |
-| `path` | — | Binary path not collected separately. On Linux, use `process.command_line`. On macOS, `process.command_line` is the binary path followed by `process.args`. On Windows, `process.command_line` is the raw command line (the command may be quoted and arguments keep their original quoting), so the path cannot be reliably derived from it |
+| `path` | — | Binary path not collected separately; it is the start of `process.command_line`. On Windows that is the raw command line (the command may be quoted and arguments keep their original quoting), so the path cannot be reliably derived from it |
 | `uid` | — | Not collected in Wazuh 5.0 |
 | `gid` | — | Not collected in Wazuh 5.0 |
 
@@ -426,7 +426,7 @@ SELECT pid, name, path, cmdline, state, ppid, start_time, uid, gid FROM processe
 ### Users
 
 In OSquery 4.x, user-related data was spread across multiple tables. In Wazuh
-5.0, the `states-inventory-users-*` index consolidates all of them into a
+5.0, the `wazuh-states-inventory-users-*` index consolidates all of them into a
 single document per user.
 
 **OSquery 4.x** — relevant source tables:
@@ -449,7 +449,7 @@ SELECT uid, gid FROM user_groups;
 SELECT header FROM sudoers;
 ```
 
-**Wazuh 5.0 index** (`wazuh-states-inventory-users-*`):
+**Wazuh 5.0 index** (`wazuh-states-inventory-users`):
 
 | OSquery source table | OSquery field | Wazuh 5.0 field | Notes |
 |---|---|---|---|
@@ -656,7 +656,7 @@ SELECT header FROM sudoers;
 ### Groups
 
 Similar to Users, Wazuh 5.0 consolidates data from two OSquery tables into each
-`states-inventory-groups-*` document: `groups` (group definitions from
+`wazuh-states-inventory-groups-*` document: `groups` (group definitions from
 `/etc/group`) and `user_groups` (membership relationships).
 
 **OSquery 4.x** — relevant source tables:
@@ -669,7 +669,7 @@ SELECT gid, gid_signed, groupname FROM groups;
 SELECT uid, gid FROM user_groups;
 ```
 
-**Wazuh 5.0 index** (`wazuh-states-inventory-groups-*`):
+**Wazuh 5.0 index** (`wazuh-states-inventory-groups`):
 
 | OSquery source table | OSquery field | Wazuh 5.0 field | Notes |
 |---|---|---|---|
@@ -823,7 +823,7 @@ SELECT id, description, sub_state, load_state, active_state, unit_file_state,
        fragment_path, source_path, user FROM systemd_units;
 ```
 
-**Wazuh 5.0 index** (`wazuh-states-inventory-services-*`):
+**Wazuh 5.0 index** (`wazuh-states-inventory-services`):
 
 | OSquery field (Windows `services`) | OSquery field (Linux `systemd_units`) | Wazuh 5.0 field | Notes |
 |---|---|---|---|
@@ -1080,7 +1080,7 @@ default, so in most cases no configuration change is needed:
     <os>yes</os>
     <network>yes</network>
     <packages>yes</packages>
-    <ports all="no">yes</ports>
+    <ports all="yes">yes</ports>
     <processes>yes</processes>
     <users>yes</users>
     <groups>yes</groups>
@@ -1159,16 +1159,16 @@ Rebuild any visualizations or dashboards using the field mapping tables in
 
 | Old index (4.x) | Old field path | New index (5.0) | New field |
 |---|---|---|---|
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.username` | `wazuh-states-inventory-users-*` | `user.name` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.uid` | `wazuh-states-inventory-users-*` | `user.id` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.name` (processes) | `wazuh-states-inventory-processes-*` | `process.name` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.pid` | `wazuh-states-inventory-processes-*` | `process.pid` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.groupname` | `wazuh-states-inventory-groups-*` | `group.name` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.gid` | `wazuh-states-inventory-groups-*` | `group.id` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.name` (chrome_extensions) | `wazuh-states-inventory-browser-extensions-*` | `package.name` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.identifier` | `wazuh-states-inventory-browser-extensions-*` | `package.id` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.id` (services) | `wazuh-states-inventory-services-*` | `service.id` |
-| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.active_state` | `wazuh-states-inventory-services-*` | `service.state` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.username` | `wazuh-states-inventory-users` | `user.name` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.uid` | `wazuh-states-inventory-users` | `user.id` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.name` (processes) | `wazuh-states-inventory-processes` | `process.name` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.pid` | `wazuh-states-inventory-processes` | `process.pid` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.groupname` | `wazuh-states-inventory-groups` | `group.name` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.gid` | `wazuh-states-inventory-groups` | `group.id` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.name` (chrome_extensions) | `wazuh-states-inventory-browser-extensions` | `package.name` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.identifier` | `wazuh-states-inventory-browser-extensions` | `package.id` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.id` (services) | `wazuh-states-inventory-services` | `service.id` |
+| `wazuh-alerts-*` (rule group `osquery`) | `data.osquery.columns.active_state` | `wazuh-states-inventory-services` | `service.state` |
 
 ### Step 6 – Recreate alerting monitors in 5.0
 
@@ -1200,7 +1200,7 @@ The OSquery wodle has been fully removed in Wazuh 5.0: a leftover block is ignor
 | Area | OSquery 4.x behavior | Wazuh 4.14+ / 5.0 IT Hygiene behavior |
 |---|---|---|
 | **Installation** | External binary (`osqueryd`) required on each endpoint | Built into the Wazuh agent; no extra install |
-| **Data destination** | Alerts in `wazuh-alerts-*` (rules 24000-24811, group `osquery`); fields under `data.osquery.*` | Stateful inventory indices (`states-inventory-*`) |
+| **Data destination** | Alerts in `wazuh-alerts-*` (rules 24000-24811, group `osquery`); fields under `data.osquery.*` | Stateful inventory indices (`wazuh-states-inventory-*`) |
 | **Query granularity** | Per-field SQL SELECT at query time | All fields for a category collected on each scan |
 | **On-demand queries** | `osqueryi` interactive shell | Not available; use `scan_on_start` or reduce the interval |
 | **Event-based tables** | Supported (e.g., `process_events`, `file_events`, `socket_events`) | Out of scope; use FIM for file events, Audit/Syscall monitoring for process and socket events |

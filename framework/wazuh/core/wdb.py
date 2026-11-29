@@ -20,6 +20,36 @@ DATE_FORMAT = re.compile(r'\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2}')
 
 logger = logging.getLogger('wazuh')
 
+# A single-quoted SQL string literal, with '' as the escaped quote (the form _substitute_params renders).
+_SQL_LITERAL = re.compile(r"('(?:[^']|'')*')")
+_GROUP_BY = re.compile(r"group by [^\s']+")
+
+
+def _strip_group_by(query: str) -> str:
+    """Remove the GROUP BY clause from a count query, never touching text inside string literals.
+
+    The query carries user-supplied values rendered as literals, so a value whose text looks like
+    `group by <token>` must stay intact: editing it would break the literal's quoting and let the rest of
+    the value be parsed as SQL. Only the first clause found outside literals is removed, with every other
+    occurrence of the same text outside literals.
+
+    Parameters
+    ----------
+    query : str
+        Count query to rewrite.
+
+    Returns
+    -------
+    str
+        Query without the GROUP BY clause.
+    """
+    # re.split with one capturing group alternates text outside literals (even indexes) and literals (odd ones)
+    parts = _SQL_LITERAL.split(query)
+    clause = next((m.group(0) for m in (_GROUP_BY.search(p) for p in parts[::2]) if m), None)
+    if clause is None:
+        return query
+    return ''.join(p if i % 2 else p.replace(clause, '') for i, p in enumerate(parts))
+
 
 class AsyncWazuhDBConnection:
     """
@@ -162,7 +192,8 @@ class WazuhDBConnection:
         """Check input queries have the correct format
 
         Accepted query formats:
-        - global sql sql_sentence
+        - global sql <select ...>
+        - mitre sql <select ...>
 
         Parameters
         ----------
@@ -175,25 +206,21 @@ class WazuhDBConnection:
             Database query not valid.
         """
         query_elements = query.split(" ")
-        sql_first_index = 2 if query_elements[0] == 'agent' else 1
 
         if query_elements[0] == 'mitre':
             input_val_errors = [
-                (query_elements[sql_first_index] == 'sql',
+                (query_elements[1] == 'sql',
                  'Incorrect WDB request type'),
                 (query_elements[2] == 'select',
                  'Wrong SQL query for Mitre database')
             ]
         else:
             input_val_errors = [
-                (query_elements[sql_first_index] == 'sql', "Incorrect WDB request type."),
-                (query_elements[0] == 'agent' or query_elements[0] == 'global' or query_elements[0] == 'task',
+                (query_elements[1] == 'sql', "Incorrect WDB request type."),
+                (query_elements[0] == 'global',
                  "The {} database is not valid".format(query_elements[0])),
-                (query_elements[1].isdigit() if query_elements[0] == 'agent' else True,
-                 "Incorrect agent ID {}".format(query_elements[1])),
-                (query_elements[sql_first_index + 1] == 'select' or query_elements[sql_first_index + 1] == 'delete' or
-                 query_elements[sql_first_index + 1] == 'update', 'Only "select", "delete" or "update" requests can be '
-                                                                  'sent to WDB'),
+                (query_elements[2] == 'select',
+                 'Only "select" requests can be sent to WDB'),
                 (';' not in query, "Found a not valid symbol in database query: ;")
             ]
 
@@ -345,7 +372,7 @@ class WazuhDBConnection:
         """
         return self._send(query, raw)
 
-    def execute(self, query, count=False, delete=False, update=False):
+    def execute(self, query, count=False):
         """
         Send a SQL query to wdb socket.
         """
@@ -373,48 +400,27 @@ class WazuhDBConnection:
 
         self.__query_input_validation(query_lower)
 
-        # only for delete queries
-        if delete:
-            regex = re.compile(r"\w+ \d+? (sql delete from ([a-z0-9,_ ]+)|\w+ delete$)")
-            if regex.match(query_lower) is None:
-                raise WazuhError(2004, "Delete query is wrong")
-            return self._send(query_lower)
-
-        # only for update queries
-        if update:
-            regex = re.compile(r"\w+ \d+? sql update ([\w\d,*_ ]+) set value = '([\w\d,*_ ]+)' where key (=|like)?"
-                               r" '([a-z0-9,*_%\- ]+)'")
-            if regex.match(query_lower) is None:
-                raise WazuhError(2004, "Update query is wrong")
-            return self._send(query_lower)
-
         # Remove text inside 'where' clause to prevent finding reserved words (offset/count)
         query_without_where = re.sub(r'where \([^()]*\)', 'where ()', query_lower)
 
         # if the query has already a parameter limit / offset, divide using it
         offset = 0
         if re.search(r'offset \d+', query_without_where):
-            offset = int(re.compile(r".* offset (\d+)").match(query_lower).group(1))
+            offset = int(re.compile(r".* offset (\d+)", re.DOTALL).match(query_lower).group(1))
             # Replace offset with a wildcard
             query_lower = ' :offset'.join(query_lower.rsplit((' offset {}'.format(offset)), 1))
 
         if not re.search(r'.?select count\([\w \*]+\)( as [^,]+)? from', query_without_where):
             lim = 0
             if re.search(r'limit \d+', query_without_where):
-                lim = int(re.compile(r".* limit (\d+)").match(query_lower).group(1))
+                lim = int(re.compile(r".* limit (\d+)", re.DOTALL).match(query_lower).group(1))
                 # Replace limit with a wildcard
                 query_lower = ' :limit'.join(query_lower.rsplit((' limit {}'.format(lim)), 1))
 
             regex = re.compile(r"\w+(?: \d*|)? sql select ([A-Z a-z0-9,*_` \.\-%\(\):\']+?) from")
             select = regex.match(query_lower).group(1)
-            gb_regex = re.compile(r"(group by [^\s]+)")
             countq = query_lower.replace(select, "count(*)", 1).replace(":limit", "").replace(":offset", "")
-            try:
-                group_by = gb_regex.search(query_lower)
-                if group_by:
-                    countq = countq.replace(group_by.group(1), '')
-            except IndexError:
-                pass
+            countq = _strip_group_by(countq)
 
             try:
                 total = list(self._send(countq)[0].values())[0]

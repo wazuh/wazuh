@@ -419,45 +419,6 @@ cJSON* wdb_global_select_agent_group(wdb_t *wdb, int id) {
     return result;
 }
 
-cJSON* wdb_global_find_agent(wdb_t *wdb, const char *name, const char *ip) {
-    sqlite3_stmt *stmt = NULL;
-    cJSON * result = NULL;
-
-    if (!wdb->transaction && wdb_begin2(wdb) < 0) {
-        mdebug1("Cannot begin transaction");
-        return NULL;
-    }
-
-    if (wdb_stmt_cache(wdb, WDB_STMT_GLOBAL_FIND_AGENT) < 0) {
-        mdebug1("Cannot cache statement");
-        return NULL;
-    }
-
-    stmt = wdb->stmt[WDB_STMT_GLOBAL_FIND_AGENT];
-
-    if (sqlite3_bind_text(stmt, 1, name, -1, NULL) != SQLITE_OK) {
-        merror("DB(%s) sqlite3_bind_text(): %s", wdb->id, sqlite3_errmsg(wdb->db));
-        return NULL;
-    }
-    if (sqlite3_bind_text(stmt, 2, ip, -1, NULL) != SQLITE_OK) {
-        merror("DB(%s) sqlite3_bind_text(): %s", wdb->id, sqlite3_errmsg(wdb->db));
-        return NULL;
-    }
-    if (sqlite3_bind_text(stmt, 3, ip, -1, NULL) != SQLITE_OK) {
-        merror("DB(%s) sqlite3_bind_text(): %s", wdb->id, sqlite3_errmsg(wdb->db));
-        return NULL;
-    }
-
-    result = wdb_exec_stmt(stmt);
-
-    if (!result) {
-        mdebug1("wdb_exec_stmt(): %s", sqlite3_errmsg(wdb->db));
-    }
-
-    return result;
-}
-
-
 cJSON* wdb_global_find_group(wdb_t *wdb, char* group_name) {
     sqlite3_stmt *stmt = NULL;
     cJSON * result = NULL;
@@ -1031,34 +992,6 @@ wdbc_result wdb_global_set_agent_group_hash(wdb_t *wdb, int id, char* csv, char*
     }
 }
 
-cJSON* wdb_global_get_groups_integrity(wdb_t* wdb, os_sha1 hash) {
-    sqlite3_stmt* stmt = wdb_init_stmt_in_cache(wdb, WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND);
-    if (stmt == NULL) {
-        return NULL;
-    }
-
-    cJSON* response = NULL;
-
-    switch (wdb_step(stmt)) {
-    case SQLITE_ROW:
-        response = cJSON_CreateArray();
-        cJSON_AddItemToArray(response, cJSON_CreateString("syncreq"));
-        return response;
-    case SQLITE_DONE:
-        response = cJSON_CreateArray();
-        os_sha1 hexdigest = {0};
-        if (OS_SUCCESS == wdb_get_global_group_hash(wdb, hexdigest) && !strcmp(hexdigest, hash)) {
-            cJSON_AddItemToArray(response, cJSON_CreateString("synced"));
-        } else {
-            cJSON_AddItemToArray(response, cJSON_CreateString("hash_mismatch"));
-        }
-        return response;
-    default:
-        mdebug1("DB(%s) SQLite: %s", wdb->id, sqlite3_errmsg(wdb->db));
-        return response;
-    }
-}
-
 int wdb_global_get_agent_max_group_priority(wdb_t *wdb, int id) {
     sqlite3_stmt *stmt = wdb_init_stmt_in_cache(wdb, WDB_STMT_GLOBAL_GROUP_PRIORITY_GET);
     if (stmt == NULL) {
@@ -1086,6 +1019,10 @@ int wdb_global_get_agent_max_group_priority(wdb_t *wdb, int id) {
 }
 
 wdbc_result wdb_global_assign_agent_group(wdb_t *wdb, int id, cJSON* j_groups, int priority, const char* create_agent_name) {
+    return wdb_global_assign_agent_group_ex(wdb, id, j_groups, priority, create_agent_name, NULL);
+}
+
+wdbc_result wdb_global_assign_agent_group_ex(wdb_t *wdb, int id, cJSON* j_groups, int priority, const char* create_agent_name, const char* create_register_ip) {
     cJSON* j_group_name = NULL;
     wdbc_result result = WDBC_OK;
     cJSON_ArrayForEach (j_group_name, j_groups) {
@@ -1103,9 +1040,14 @@ wdbc_result wdb_global_assign_agent_group(wdb_t *wdb, int id, cJSON* j_groups, i
                     if (OS_INVALID == insert_result) {
                         // Check if agent exists
                         if (!wdb_global_agent_exists(wdb, id)) {
-                            // Create agent in never_connected state
-                            const char *ip = "0.0.0.0";
-                            if (OS_INVALID == wdb_global_insert_agent(wdb, id, (char*)create_agent_name, (char*)ip, (char*)ip, NULL, NULL, NULL, time(NULL))) {
+                            // Create agent in never_connected state. The master sends the agent's registration
+                            // IP with its groups; the client.keys sync that follows only inserts missing agents,
+                            // so a placeholder written here would never be corrected. Without it (an older
+                            // payload), both addresses keep the 0.0.0.0 placeholder.
+                            const char *placeholder_ip = "0.0.0.0";
+                            const char *ip = create_register_ip ? NULL : placeholder_ip;
+                            const char *register_ip = create_register_ip ? create_register_ip : placeholder_ip;
+                            if (OS_INVALID == wdb_global_insert_agent(wdb, id, (char*)create_agent_name, (char*)ip, (char*)register_ip, NULL, NULL, NULL, time(NULL))) {
                                 mdebug1("Unable to create agent '%d' in never_connected state", id);
                                 result = WDBC_ERROR;
                             } else {
@@ -1341,9 +1283,15 @@ wdbc_result wdb_global_set_agent_groups(wdb_t *wdb, wdb_groups_set_mode_t mode, 
                 }
                 if (valid_groups = wdb_global_validate_groups(wdb, j_groups, agent_id), OS_SUCCESS == valid_groups) {
                     char* agent_name = NULL;
+                    char* register_ip = NULL;
 
                     // For override mode, require agent name
                     if (mode == WDB_GROUP_OVERRIDE) {
+                        cJSON* j_register_ip = cJSON_GetObjectItem(j_group_info, "register_ip");
+                        if (cJSON_IsString(j_register_ip) && j_register_ip->valuestring[0] != '\0') {
+                            register_ip = j_register_ip->valuestring;
+                        }
+
                         cJSON* j_agent_name = cJSON_GetObjectItem(j_group_info, "name");
                         if (j_agent_name && cJSON_IsString(j_agent_name)) {
                             agent_name = j_agent_name->valuestring;
@@ -1358,7 +1306,7 @@ wdbc_result wdb_global_set_agent_groups(wdb_t *wdb, wdb_groups_set_mode_t mode, 
                         }
                     }
 
-                    if (WDBC_ERROR == wdb_global_assign_agent_group(wdb, agent_id, j_groups, group_priority, agent_name)) {
+                    if (WDBC_ERROR == wdb_global_assign_agent_group_ex(wdb, agent_id, j_groups, group_priority, agent_name, register_ip)) {
                         ret = WDBC_ERROR;
                         if (wconfig.is_worker_node) {
                             mdebug1("There was an error assigning the groups to agent '%03d'. The agent-groups synchronization will retry it.", agent_id);
@@ -1836,34 +1784,6 @@ int wdb_global_agent_exists(wdb_t *wdb, int agent_id) {
     }
 }
 
-int wdb_global_reset_agents_connection(wdb_t *wdb, const char *sync_status) {
-    sqlite3_stmt *stmt = NULL;
-
-    if (!wdb->transaction && wdb_begin2(wdb) < 0) {
-        mdebug1("Cannot begin transaction");
-        return OS_INVALID;
-    }
-
-    if (wdb_stmt_cache(wdb, WDB_STMT_GLOBAL_RESET_CONNECTION_STATUS) < 0) {
-        mdebug1("Cannot cache statement");
-        return OS_INVALID;
-    }
-
-    stmt = wdb->stmt[WDB_STMT_GLOBAL_RESET_CONNECTION_STATUS];
-
-    if (sqlite3_bind_int(stmt, 1, RESET_BY_MANAGER) != SQLITE_OK) {
-        merror("DB(%s) sqlite3_bind_text(): %s", wdb->id, sqlite3_errmsg(wdb->db));
-        return OS_INVALID;
-    }
-
-    if (sqlite3_bind_text(stmt, 2, sync_status, -1, NULL) != SQLITE_OK) {
-        merror("DB(%s) sqlite3_bind_text(): %s", wdb->id, sqlite3_errmsg(wdb->db));
-        return OS_INVALID;
-    }
-
-    return wdb_exec_stmt_silent(stmt);
-}
-
 cJSON* wdb_global_get_agents_by_connection_status (wdb_t *wdb, int last_agent_id, const char* connection_status, wdbc_result* status) {
     sqlite3_stmt* stmt;
     //Prepare SQL query
@@ -2086,6 +2006,11 @@ int wdb_global_restore_backup(wdb_t** wdb, char* snapshot, bool save_pre_restore
 
             wdb_close(*wdb, true);
             unlink(global_path);
+
+            // The cached global group hash describes the database just removed: drop it whether
+            // or not the rename below succeeds, so the next request recalculates it from the file
+            // that is actually opened next.
+            wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_CLEAR, NULL);
 
             if (rename(global_tmp_path, global_path) != OS_SUCCESS) {
                 merror("Renaming %s to %s: %s", global_tmp_path, global_path, strerror(errno));

@@ -19,7 +19,7 @@
 
 AgentSyncProtocolHandle* __wrap_asp_create(const char* module, const char* db_path, asp_logger_t logger,
                                            uint64_t flush_batch_size, uint64_t flush_interval_ms,
-                                           uint64_t wal_autocheckpoint_pages);
+                                           uint64_t wal_autocheckpoint_pages, uint64_t cache_size_kib);
 
 void __wrap_asp_persist_diff(AgentSyncProtocolHandle* handle,
                              const char* id,
@@ -30,12 +30,6 @@ void __wrap_asp_persist_diff(AgentSyncProtocolHandle* handle,
 
 SyncModuleResult_t __wrap_asp_sync_module(AgentSyncProtocolHandle* handle,
                                           int mode);
-
-/// @brief Wrapper for asp_sync_module_bounded(). Scripted like __wrap_asp_sync_module(), and
-/// follows the same __wrap_asp_sync_module_use_full_result() switch.
-SyncModuleResult_t __wrap_asp_sync_module_bounded(AgentSyncProtocolHandle* handle,
-                                                  int mode,
-                                                  uint32_t max_blocks);
 
 /**
  * @brief Wrapper for asp_get_agent_id. Scripted with will_return(): 0 means "the provider has

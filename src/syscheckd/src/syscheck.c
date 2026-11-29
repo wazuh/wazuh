@@ -37,6 +37,7 @@ syscheck_config syscheck = {
     .fim_realtime_mutex = PTHREAD_MUTEX_INITIALIZER,
 #ifdef WIN32
     .fim_registry_scan_mutex = PTHREAD_MUTEX_INITIALIZER,
+    .registry_lock = PTHREAD_RWLOCK_INITIALIZER,
 #else
     .fim_symlink_mutex = PTHREAD_MUTEX_INITIALIZER,
 #endif
@@ -93,6 +94,7 @@ void read_internal(int debug_level)
     syscheck.sync_flush_batch_size = getDefine_Int_default("syscheck", "sync_flush_batch_size", 1, 100000, 100);
     syscheck.sync_flush_interval_ms = getDefine_Int_default("syscheck", "sync_flush_interval_ms", 50, 3600000, 500);
     syscheck.sync_wal_autocheckpoint_pages = getDefine_Int_default("syscheck", "sync_wal_autocheckpoint_pages", 100, 1000000, 1000);
+    syscheck.sync_cache_size_kib = getDefine_Int_default("syscheck", "sync_cache_size_kib", 64, 1048576, 256);
 
 #ifndef WIN32
     syscheck.max_audit_entries = getDefine_Int("syscheck", "max_audit_entries", 1, 4096);
@@ -508,6 +510,9 @@ bool fetch_document_limits_from_agentd(){
 }
 
 void fim_initialize() {
+    // The report_changes locks, before any path that can diff or delete a stored snapshot
+    fim_diff_init();
+
     // Create store data
 #ifndef WIN32
     FIMDBErrorCode ret_val = fim_db_init(FIM_DB_DISK,
@@ -563,7 +568,7 @@ void fim_initialize() {
     // 0 would select the built-in default; FIM always passes its configured values.
     syscheck.sync_handle = asp_create("fim", FIM_SYNC_PROTOCOL_DB_PATH, loggingFunction,
                                       (uint64_t)syscheck.sync_flush_batch_size, (uint64_t)syscheck.sync_flush_interval_ms,
-                                      (uint64_t)syscheck.sync_wal_autocheckpoint_pages);
+                                      (uint64_t)syscheck.sync_wal_autocheckpoint_pages, (uint64_t)syscheck.sync_cache_size_kib);
     if (!syscheck.sync_handle) {
         merror_exit("Failed to initialize AgentSyncProtocol");
     }
@@ -751,7 +756,7 @@ int Start_win32_Syscheck() {
     }
 
     /* Rootcheck config */
-    if (rootcheck_init(0) == 0) {
+    if (rootcheck_init(0, cfg) == 0) {
         syscheck.rootcheck = 1;
     } else {
         syscheck.rootcheck = 0;
@@ -788,6 +793,14 @@ int Start_win32_Syscheck() {
                 mdebug1(FIM_DIFF_FILE_SIZE_LIMIT, syscheck.registry[r].diff_size_limit, syscheck.registry[r].entry);
             }
             r++;
+        }
+
+        /* The keys matching each wildcard are listed when every scan expands it */
+        for (r = 0; syscheck.registry_wildcards && syscheck.registry_wildcards[r].entry; r++) {
+            char optstr[1024];
+            minfo(FIM_MONITORING_REGISTRY, syscheck.registry_wildcards[r].entry,
+                  syscheck.registry_wildcards[r].arch == ARCH_64BIT ? " [x64]" : "",
+                  syscheck_opts2str(optstr, sizeof(optstr), syscheck.registry_wildcards[r].opts));
         }
 
         /* Print directories to be monitored */
@@ -915,6 +928,29 @@ static bool fim_whodata_active_ebpf(const char *path) {
     return active;
 }
 
+void fim_ebpf_update_dirs() {
+    char **paths = NULL;
+    OSListNode *node_it;
+
+    if (!syscheck.enable_whodata || syscheck.whodata_provider != EBPF_PROVIDER) {
+        return;
+    }
+
+    w_rwlock_rdlock(&syscheck.directories_lock);
+    OSList_foreach(node_it, syscheck.directories) {
+        directory_t *dir_it = node_it->data;
+        if (dir_it->options & WHODATA_ACTIVE) {
+            char *real_path = fim_get_real_path(dir_it);
+            paths = os_AddStrArray(real_path, paths);
+            os_free(real_path);
+        }
+    }
+    w_rwlock_unlock(&syscheck.directories_lock);
+
+    fimebpf_set_monitored_dirs(paths);
+    free_strarray(paths);
+}
+
 void check_ebpf_availability() {
     minfo(FIM_EBPF_INIT);
     fimebpf_initialize(fim_whodata_active_ebpf, get_user, get_group, fim_whodata_event,
@@ -925,6 +961,7 @@ void check_ebpf_availability() {
         // Switch whodata eBPF to whodata audit
         syscheck.whodata_provider = AUDIT_PROVIDER;
     }
+    fim_ebpf_update_dirs();
 }
 #endif /* ENABLE_AUDIT */
 #endif /* __linux__ */

@@ -4227,7 +4227,7 @@ checks:
           - "Hide Artifacts"
     condition: all
     rules:
-      - 'not c:ss -lntu -> r:\s*127\.0\.0\.1:25\s*|\s*::1:25\s*'
+      - 'not c:ss -lntu -> r::25\s && !r:\s127\.0\.0\.1:25\s|\s\[::1\]:25\s|\s::1:25\s'
 
   # 2.2.16 Ensure nfs-utils is not installed or the nfs-server service is masked. (Automated)
   - id: 32576
@@ -7014,7 +7014,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%n %a\" {} + -> r:[\\w@-]+ -> !r:000|040|200|400|600|240|440|640"
+      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%n %a\" {} + -> r:\\s0*([1-7]\\d{3}|[1357]\\d\\d|\\d?[1235-7]\\d|\\d{0,2}[1-7])$"
 
   # 4.1.4.6 Ensure audit configuration files are owned by root. (Automated)
   - id: 32615
@@ -9795,7 +9795,7 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - "c:dnf list sudo -> r:^sudo\\.x86_64"
+      - "c:rpm -q sudo -> r:^sudo-"
 
   # 5.3.2 Ensure sudo commands use pty. (Automated)
   - id: 32661
@@ -11404,7 +11404,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - 'f:/etc/passwd -> !r:^[\w@-]+:x:'
+      - 'f:/etc/passwd -> r:(?-i)^[^:]*:(?!x:)'
 
   # 6.2.2 Ensure /etc/shadow password fields are not empty. (Automated)
   - id: 32686

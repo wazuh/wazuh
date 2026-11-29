@@ -10670,7 +10670,7 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'not f:/etc/default/grub -> r:^\s*\t*linux && !r:audit=1'
+      - 'not f:/boot/grub/grub.cfg -> r:^\s*\t*\s*linux && !r:memtest86 && !r:audit=1'
 
   # 6.3.1.4 Ensure audit_backlog_limit is sufficient. (Automated)
   - id: 28593
@@ -10736,7 +10736,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'not f:/etc/default/grub -> !r:audit_backlog_limit=\d+'
+      - 'not f:/boot/grub/grub.cfg -> r:^\s*\t*\s*linux && !r:memtest86 && !r:audit_backlog_limit='
+      - 'not f:/boot/grub/grub.cfg -> r:^\s*\t*\s*linux && !r:memtest86 && n:audit_backlog_limit=(\d+) compare < 8192'
 
   # 6.3.2.1 Ensure audit log storage size is configured. (Automated)
   - id: 28594
@@ -11929,7 +11930,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%n %a\" {} + -> r:[\\w@-]+ -> !r:000|040|200|400|600|240|440|640"
+      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%n %a\" {} + -> r:\\s0*([1-7]\\d{3}|[1357]\\d\\d|\\d?[1235-7]\\d|\\d{0,2}[1-7])$"
 
   # 6.3.4.6 Ensure audit configuration files owner is configured. (Automated)
   - id: 28608
@@ -13001,7 +13002,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'not f:/etc/passwd -> !r:^[\w@-]+:x:'
+      - 'not f:/etc/passwd -> r:(?-i)^[^:]*:(?!x:)'
 
   # 7.2.2 Ensure /etc/shadow password fields are not empty. (Automated)
   - id: 28679

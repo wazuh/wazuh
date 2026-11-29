@@ -12,6 +12,9 @@ on:
       # Link closure outside src/engine. The engine is configured inside the src/ tree
       # (add_subdirectory(engine) in src/CMakeLists.txt).
       - 'src/CMakeLists.txt'
+      # file(READ VERSION.json) in src/CMakeLists.txt -> -DVERSION, compiled into source/main.cpp; also the
+      # source of the fallback refs tools/get_git_refs.sh hands to `make deps`
+      - 'VERSION.json'
       # wazuh_link_jemalloc(wazuh-engine PLAIN) in src/engine/CMakeLists.txt, defined in src/cmake/WazuhJemalloc.cmake
       - 'src/cmake/**'
       # wazuhext and the vendored libraries the engine imports from src/external (add_subdirectory(external) in src/CMakeLists.txt)
@@ -22,35 +25,50 @@ on:
       # Ref list for every ref-based `make deps` download (GIT_REFS_LIST in src/Makefile)
       - 'tools/get_git_refs.sh'
       # Submodule gitlink: urlrequest, linked by conf and geo (target_link_libraries in
-      # source/conf/ and source/geo/CMakeLists.txt) and by indexer_connector. Moves together with HTTP_REQUEST_BRANCH.
+      # source/conf/ and source/geo/CMakeLists.txt). Moves together with HTTP_REQUEST_BRANCH.
       - 'src/shared_modules/http-request'
       # include_directories(${SHARED_MODULES}/utils) in src/engine/CMakeLists.txt: loggerHelper.h, proc.hpp, zlibHelper.hpp
       - 'src/shared_modules/utils/**'
-      # commonDefs.h, on the indexer_connector/keystore include path (include_directories(${SHARED_MODULES}/common) in indexer_connector/CMakeLists.txt)
+      # commonDefs.h, on the keystore include path
       - 'src/shared_modules/common/**'
       # base links manager_config (target_link_libraries(base) PRIVATE); schema embedded at build time
       # (MANAGER_CONFIG_SCHEMA_FILE -> embeddedSchema.hpp in manager_config/CMakeLists.txt)
       - 'src/shared_modules/manager_config/**'
-      # wiconnector links indexer_connector (target_link_libraries(wIndexerConnector_wIndexerConnector))
-      - 'src/shared_modules/indexer_connector/**'
-      # linked by indexer_connector (target_link_libraries(indexer_connector)); keyStore.hpp in
-      # wIndexerConnector_utest (its target_include_directories in source/wiconnector/CMakeLists.txt)
+      # indexer_client: the engine's runtime and Client; wIndexerConnector_utest also builds its mocks and fake (the
+      # bench feeds no engine target).
+      - 'src/shared_modules/indexer_client/**/CMakeLists.txt'
+      - 'src/shared_modules/indexer_client/include/**'
+      - 'src/shared_modules/indexer_client/src/**'
+      - 'src/shared_modules/indexer_client/tests/mocks/**'
+      - 'src/shared_modules/indexer_client/tests/fake/**'
+      # content_manager: linked by cmcontent and the engine (its target_link_libraries in source/cmcontent/CMakeLists.txt)
+      - 'src/shared_modules/content_manager/**'
+      # keyStore.hpp in wIndexerConnector_utest (its target_include_directories in
+      # source/wiconnector/CMakeLists.txt); the engine also links keystore_core
       - 'src/shared_modules/keystore/**'
+      # httpsrv links the shared HTTP-over-UDS transport (guarded add_subdirectory in
+      # source/httpsrv/CMakeLists.txt); its own tests are another component's tree.
+      - 'src/shared_modules/uds_http_server/**/CMakeLists.txt'
+      - 'src/shared_modules/uds_http_server/include/**'
+      - 'src/shared_modules/uds_http_server/src/**'
       # Other components' test trees, harnesses and tools: never linked into the engine.
       - '!src/shared_modules/utils/tests/**'
       - '!src/shared_modules/utils/benchmark/**'
       - '!src/shared_modules/utils/mocks/**'
       - '!src/shared_modules/utils/flatbuffers/**'
+      # Agent-JWT headers: included by remoted_module, authd, vulnerability_scanner and
+      # inventory_sync_server only -- by nothing the engine, keystore or manager_config compile
+      - '!src/shared_modules/utils/jwt/**'
       - '!src/shared_modules/manager_config/tests/**'
       - '!src/shared_modules/manager_config/cli/**'
-      - '!src/shared_modules/indexer_connector/tests/**'
-      - '!src/shared_modules/indexer_connector/qa/**'
-      - '!src/shared_modules/indexer_connector/testtool/**'
+      - '!src/shared_modules/content_manager/tests/**'
+      - '!src/shared_modules/content_manager/testtool/**'
       - '!src/shared_modules/keystore/tests/**'
       - '!src/shared_modules/keystore/qa/**'
       - '!src/shared_modules/keystore/testtool/**'
-      # READMEs and design docs build nothing.
+      # READMEs, design docs and license texts build nothing.
       - '!src/**/*.md'
+      - '!src/shared_modules/*/COPYING'
       # CI plumbing. upload_s3_artifact only uploads the sanitizer logs here; it stays out because
       # 5_testintegration_engine.yml exercises it on every engine PR.
       - '.github/workflows/5_testunit_engine.yml'
@@ -134,6 +152,73 @@ jobs:
           name: sanitizer-logs
           path: |
             ${{ runner.temp }}/asan*
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+      - name: "Compilation cache statistics"
+        if: always()
+        run: sccache --show-stats 2>/dev/null | grep -viE "cache location|bucket" || true
+
+  tsan:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    name: Build Manager (ThreadSanitizer)
+    runs-on: ubuntu-24.04
+    permissions:
+      id-token: write
+      contents: read
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install CMake
+        uses: ./.github/actions/reinstall_cmake
+      - name: "Configure AWS credentials for the compilation cache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+          role-duration-seconds: 7200
+      - name: "Set up sccache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/setup-sccache
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          region: ${{ secrets.CI_AWS_REGION }}
+          key-prefix: sccache/5.0.0
+
+      # The sanitizer runtime of the runner's GCC aborts at start ("FATAL: ThreadSanitizer: unexpected memory
+      # mapping") with the 32-bit ASLR entropy of the runner kernel (actions/runner-images#9491). CMake runs the
+      # test binaries while building (gtest_discover_tests), so this goes before the build, not only before ctest.
+      - name: Lower the ASLR entropy for ThreadSanitizer
+        run: sudo sysctl vm.mmap_rnd_bits=28
+
+      # ENGINE_TSAN=y sets ENGINE_ENABLE_TSAN at configure time (src/Makefile): the engine, its tests and the
+      # protobuf it links (src/engine/CMakeLists.txt, protobuf/build-tsan) are all built with the sanitizer.
+      - name: Build Wazuh manager
+        run: |
+          make deps -C src TARGET=manager -j$(nproc)
+          make -C src TARGET=manager ENGINE_TEST=y ENGINE_TSAN=y -j$(nproc)
+
+      # ThreadSanitizer reports false races through an uninstrumented libindexer_client.so: the tests that link
+      # wiconnector must load the instrumented copy (src/shared_modules/indexer_client/CMakeLists.txt).
+      - name: Check that the engine tests load the instrumented indexer client
+        run: ldd ${{env.BUILD_DIR}}/engine/source/wiconnector/wIndexerConnector_utest | grep -F '/lib/tsan/libindexer_client.so'
+
+      - name: Unit Test
+        working-directory: ${{env.BUILD_DIR}}/engine
+        env:
+          # halt_on_error=0: every report of a run is logged; the process still exits 66 so ctest marks the test failed
+          TSAN_OPTIONS: log_path=${{ runner.temp }}/tsan:halt_on_error=0:second_deadlock_stack=1:suppressions=${{ github.workspace }}/src/engine/tsan.supp
+        run: ctest -T test --output-on-failure --no-tests=error -j$(nproc)
+
+      - name: Upload TSAN logs
+        if: always()
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: sanitizer-logs-tsan
+          path: |
+            ${{ runner.temp }}/tsan*
           bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
           aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
           aws_region: ${{ secrets.CI_AWS_REGION }}

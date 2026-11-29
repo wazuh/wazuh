@@ -1,8 +1,8 @@
 # Upgrade
 
-This guide provides instructions for upgrading the Wazuh manager from an earlier 5.x version, and Wazuh agents to 5.x. The upgrade installs the new version's files and then restores the whole previous `/etc/wazuh-manager` and every `data/*` entry except `data/tzdb` over them (see [File preservation](#file-preservation)). A **package** upgrade (DEB or RPM) restarts a manager that was running when it started and leaves a stopped one stopped: the packages never enable or start the service on their own. An **`install.sh`** update always starts the manager at its end, whether or not it was running before.
+This guide provides instructions for upgrading the Wazuh manager from an earlier 5.x version, and Wazuh agents to 5.x. The upgrade installs the new version's files and then restores the whole previous `/etc/wazuh-manager` (except the `wazuh-manager.schema.json` copy, which stays the new one) and every `data/*` entry except `data/tzdb` over them (see [File preservation](#file-preservation)). A **package** upgrade (DEB or RPM) restarts a manager that was running when it started and leaves a stopped one stopped: the packages never enable or start the service on their own. An **`install.sh`** update always starts the manager at its end, whether or not it was running before.
 
-**Important**: Upgrading the Wazuh **manager** from version 4.x to 5.x is **not supported**: the 5.x package (and `install.sh`) refuses to install over a 4.x manager, or beside one, with `ERROR: Upgrade from Wazuh manager versions prior to 5.x is not supported.` A 5.x manager is always a fresh installation; [Manager migration from 4.x to 5.0](../guide/migration/manager-4x-to-5x.md) describes how to carry agent keys, registry, groups and API users into it. Wazuh **agents** upgrade to 5.x from 4.14.0 or later, and a 4.x agent can connect to a 5.x manager through the legacy listener (see [Compatibility](compatibility.md)).
+**Important**: Upgrading the Wazuh **manager** from version 4.x to 5.x is **not supported**. The 5.x DEB and RPM packages refuse to install while a 4.x manager is on the host: an upgrade of its package with `ERROR: Upgrade from Wazuh manager versions prior to 5.x is not supported.`, as `install.sh` refuses an update of an older installation, and a fresh install beside it with `ERROR: A Wazuh manager older than 5.0 is installed on this host: Wazuh manager 5.x can neither upgrade it nor be installed beside it.`, each followed by the detected version. Both are shown in full under [Install the 5.0 manager](../guide/migration/manager-4x-to-5x.md#2-install-the-50-manager). A 5.x manager is always a fresh installation; [Manager migration from 4.x to 5.0](../guide/migration/manager-4x-to-5x.md) describes how to carry agent keys, registry, groups and API users into it. Wazuh **agents** upgrade to 5.x from 4.14.0 or later, and a 4.x agent can connect to a 5.x manager through the legacy listener (see [Compatibility](compatibility.md)).
 
 ---
 
@@ -48,8 +48,13 @@ The package manager will automatically:
 - Stop the current service
 - Preserve your configuration and runtime data (see [File preservation](#file-preservation))
 - Install the new binaries
-- Resolve credentials with `bin/wazuh-manager-resolve-credentials --upgrade`, which fills in a missing password or keystore entry, imports the indexer's CA and client pair when they changed, and validates the manager's CA and server pairs without ever minting or issuing one (see [The resolver and its modes](getting-started/credentials.md#the-resolver-and-its-modes))
+- Resolve credentials with `bin/wazuh-manager-resolve-credentials --upgrade`, which fills in a missing password or keystore entry, imports the indexer's CA (and a configured client pair) when they changed, and validates the manager's CA and server pairs without ever minting or issuing one (see [The resolver and its modes](getting-started/credentials.md#the-resolver-and-its-modes))
 - Restart the service, only if it was running before the upgrade
+
+The package also deletes `/etc/systemd/system/wazuh-manager.service`, a copy of its unit that an earlier
+`install.sh` overlay on a Debian host may have written, so the unit it ships in `/usr/lib/systemd/system`
+is the one systemd loads. An `install.sh` run over a package rewrites that `/usr/lib` unit in place
+([Installed layout](getting-started/installation.md#installed-layout)).
 
 ### File preservation
 
@@ -57,7 +62,7 @@ During a 5.x to 5.x upgrade, the package and source upgrade scripts apply a **pr
 
 | Path | Result after upgrade |
 |---|---|
-| `/etc/wazuh-manager` | Preserved from the previous installation: the whole directory is copied back over the newly installed files. |
+| `/etc/wazuh-manager` | Preserved from the previous installation: the whole directory is copied back over the newly installed files, except `wazuh-manager.schema.json`, which is part of the product and always the new version's copy. `shared/` comes back exactly as it was: the update moves nothing between `shared/` and its groups, so a customised `shared/agent-template.conf` stays the template and is never sent to agents. |
 | `data/*` (except `data/tzdb`) | Preserved from the previous installation: copied back over the newly installed files. |
 | `data/tzdb` | Not preserved by the upgrade backup/restore flow; updated from the new package or source timezone database. |
 | `bin/`, libraries, assets | Replaced by the new package. |
@@ -67,23 +72,28 @@ This applies to `.deb`, `.rpm`, and source-based upgrades.
 File contents are preserved for the paths listed above. Ownership and modes depend on the stack:
 
 - **DEB and RPM** copy the preserved files back with `cp -a`, so their ownership and modes come back as they were. Both then re-own `data/ruleset/` and `data/kvdb-ioc/` to `wazuh-manager:wazuh-manager`, and the DEB `postinst` additionally re-applies the package's own ownership and modes to every path the package ships, with one script for the installation directory (`restore-permissions.sh`) and one for the configuration directory (`restore-permissions-conf.sh`). Below a directory `wazuh-manager` can write (such as `/etc/wazuh-manager`, `logs/` or `queue/`), a path that is, or passes through, a symbolic link is left untouched, and so is a file with a second hard link.
-- **Source** (`install.sh`) copies them back with `cp -R`, so the ownership and modes are the ones the installer assigns, not the ones the files had.
+- **Source** (`install.sh`) copies them back with `cp -a --remove-destination`, so their ownership and modes come back as they were, and then re-owns `data/ruleset/` and `data/kvdb-ioc/` to `wazuh-manager:wazuh-manager` as the packages do. Each destination is removed before it is created again: `/etc/wazuh-manager` and `data/` are writable by `wazuh-manager`, and a name there that became a symbolic or hard link during the update is replaced, never written through. A preserved directory whose destination has become a link is not replaced: the copy fails and the update stops, leaving the preserved files in the temporary directory it reports. A file the installer has just written therefore gets back the owner and mode it had before the update, not the ones the installer gave it; the start that follows judges the credential files' owners and modes (`Unsafe credentials. Exiting` on a mismatch — see [Credentials](getting-started/credentials.md)).
 
-**Seeing new defaults.** Because `/etc/wazuh-manager` and `data/*` are restored after the new files are installed, a file the new version ships under them that the previous installation also had — the configuration with its new default values, the `wazuh-manager.schema.json` copy, the engine outputs under `outputs/default/`, the metrics templates under `indexer-plugins/`, the engine store documents under `data/store/` — comes back with its previous content, so a change to it reaches fresh installations only. On DEB manager upgrades a `wazuh-manager.conf.new` side-file is written alongside the live config so you can compare changes manually. On RPM no equivalent side-file is generated for the preserved paths; compare against the package defaults manually if needed.
+**Seeing new defaults.** Because `/etc/wazuh-manager` and `data/*` are restored after the new files are installed, a file the new version ships under them that the previous installation also had — the configuration with its new default values, the engine outputs under `outputs/default/`, the metrics templates under `indexer-plugins/`, the engine store documents under `data/store/` — comes back with its previous content, so a change to it reaches fresh installations only. The `wazuh-manager.schema.json` copy is the exception: every installation and upgrade leaves the new version's copy (`root:wazuh-manager`, `0640`). On DEB manager upgrades a `wazuh-manager.conf.new` side-file is written alongside the live config so you can compare changes manually. It is generated as for a fresh installation, so it carries a newly generated random `<cluster><key>`: keep the live configuration's key when you adopt anything from it, since every node of a cluster must share the same key. On RPM no equivalent side-file is generated for the preserved paths; compare against the package defaults manually if needed.
 
-The `WAZUH_REMOTE_*` installation variables described in [Installation](getting-started/installation.md) also shape that `wazuh-manager.conf.new`, so an upgrade run with them exported produces a side-file that already carries those values. If one of them holds an invalid value the side-file is not written and the upgrade reports a warning and continues: the live configuration is preserved either way.
+The `WAZUH_REMOTE_*` installation variables described in [Installation](getting-started/installation.md) also shape that `wazuh-manager.conf.new`, so an upgrade run with them exported produces a side-file that already carries those values. If one of them holds an invalid value the side-file is not written and the upgrade continues after printing both
 
-Note also the indexer connector's trust anchor: a fresh installation names `/etc/wazuh-manager/certs/indexer-ca.pem` in `<indexer><ssl><certificate_authorities>`, while a configuration preserved from an earlier 5.0 build still names `certs/root-ca.pem`, which is now the agents' CA bundle only. Change that `<ca>` to `/etc/wazuh-manager/certs/indexer-ca.pem` in the live configuration (see [Indexer trust](getting-started/credentials.md#indexer-trust)).
+```text
+ERROR: Invalid value '<value>' for installation variable <NAME>: <reason>
+WARNING: could not generate /etc/wazuh-manager/wazuh-manager.conf.new. The current configuration is unchanged.
+```
 
-Note in particular `remote.https.global_prefix`: its schema default, `/wazuh-manager/`, is applied to every configuration the manager loads, preserved or not. A preserved `wazuh-manager.conf` with no `<global_prefix>` element therefore serves routes under `/wazuh-manager/`, exactly like a fresh install. Agents use the same prefix by default; only an agent whose `<manager><endpoint>` ends in a bare `/` expects unprefixed routes (see [Client configuration](modules/client/configuration.md#endpoint)). To keep such agents working, add `<global_prefix>/</global_prefix>` to the live configuration (and, on DEB, to `wazuh-manager.conf.new` before adopting it), then move them to the prefixed path as a coordinated agent-side change.
+The `ERROR:` line does not fail the upgrade: the live configuration is preserved either way.
 
 **If the upgrade fails.** Source-based upgrades attempt to restore preserved files automatically when the upgrade fails or is interrupted after the preserve step. If automatic restore fails, or if a package-based upgrade fails before restoration completes, the preserve directory is left in place for manual recovery:
 
 | Stack | Preserve directory |
 |---|---|
 | DEB | `/var/wazuh-manager/packages_files/manager_upgrade_preserve` |
-| RPM | `/var/wazuh-manager/tmp/manager_upgrade_preserve` |
+| RPM | `/var/wazuh-manager/packages_files/manager_upgrade_preserve` |
 | Source | `${TMPDIR:-/tmp}/wazuh-manager-upgrade-preserve.*` |
+
+The package preserve directories are root's and outside `/var/wazuh-manager/tmp/`, which every start of the manager empties, so starting the manager does not remove them. A source preserve directory lives in the system temporary directory, which the operating system may clean at boot: recover from it before rebooting.
 
 Once you have recovered the data, remove the preserve directory before retrying. DEB and RPM upgrades abort if they find an existing preserve backup. Source upgrades create a new temporary preserve directory for each attempt, so an older source preserve directory does not block a retry, but it should still be removed after manual recovery.
 
@@ -100,9 +110,9 @@ sudo tail -50 /var/wazuh-manager/logs/wazuh-manager.log
 
 # Check database integrity. Guarded: an unguarded sqlite3 would create the very
 # database it is checking, and an integrity check passes on an empty one.
-sudo sh -c '[ -f /var/wazuh-manager/queue/db/global.db ] \
-  && sqlite3 /var/wazuh-manager/queue/db/global.db "PRAGMA integrity_check" \
-  || echo "MISSING: /var/wazuh-manager/queue/db/global.db"'
+sudo sh -c 'if [ ! -f /var/wazuh-manager/queue/db/global.db ]; then echo "MISSING: /var/wazuh-manager/queue/db/global.db"; \
+  elif ! command -v sqlite3 > /dev/null; then echo "sqlite3 is not installed - install it (apt install sqlite3 / dnf install sqlite) to run this check"; \
+  else sqlite3 /var/wazuh-manager/queue/db/global.db "PRAGMA integrity_check"; fi'
 ```
 
 ### Cluster upgrade
@@ -224,9 +234,9 @@ sudo /var/wazuh-manager/bin/cluster_control -i
 
 # Check database integrity. Guarded: an unguarded sqlite3 would create the very
 # database it is checking, and an integrity check passes on an empty one.
-sudo sh -c '[ -f /var/wazuh-manager/queue/db/global.db ] \
-  && sqlite3 /var/wazuh-manager/queue/db/global.db "PRAGMA integrity_check" \
-  || echo "MISSING: /var/wazuh-manager/queue/db/global.db"'
+sudo sh -c 'if [ ! -f /var/wazuh-manager/queue/db/global.db ]; then echo "MISSING: /var/wazuh-manager/queue/db/global.db"; \
+  elif ! command -v sqlite3 > /dev/null; then echo "sqlite3 is not installed - install it (apt install sqlite3 / dnf install sqlite) to run this check"; \
+  else sqlite3 /var/wazuh-manager/queue/db/global.db "PRAGMA integrity_check"; fi'
 
 # Monitor logs for errors
 sudo tail -100 /var/wazuh-manager/logs/wazuh-manager.log | grep -i error
@@ -269,7 +279,6 @@ During a 5.x to 5.x agent upgrade the package scripts apply a **preserve / resto
 | `etc/` (`ossec.conf`, `client.keys`, `local_internal_options.conf`, `localtime`, ...) | Preserved from the previous installation. |
 | `bin/`, libraries | Replaced by the new package. |
 
-
 On DEB upgrades a `ossec.conf.new` side-file is written with the new default config for comparison.
 
 File contents, permissions, and ownership are preserved for the paths listed above. The upgrade does not normalize or reset any permissions or ownership set by the administrator.
@@ -302,6 +311,8 @@ Verify the agent is running:
 sudo systemctl status wazuh-agent
 ```
 
+The package restarts the agent only if it was running before the upgrade. If the agent does not start again, the upgrade still completes. It prints the errors the agent logged to `/var/ossec/logs/ossec.log` while starting, such as the manager refusing the enrollment, followed by a notice starting with `wazuh-agent: the agent did not start after the upgrade`. The agent stays stopped until the cause is fixed.
+
 #### Red Hat-based platforms
 
 Upgrade the package:
@@ -316,6 +327,8 @@ Verify the agent is running:
 sudo systemctl status wazuh-agent
 ```
 
+The package behaves as on Debian-based platforms when the agent does not start again after the upgrade.
+
 #### SUSE-based platforms
 
 Upgrade the package:
@@ -329,6 +342,8 @@ Verify the agent is running:
 ```bash
 sudo systemctl status wazuh-agent
 ```
+
+The package behaves as on Debian-based platforms when the agent does not start again after the upgrade.
 
 ### macOS
 
@@ -429,19 +444,20 @@ sudo ls -l /etc/wazuh-manager /etc/wazuh-manager/certs
 
 # Check database integrity. Guarded: an unguarded sqlite3 would create the very
 # database it is checking, and an integrity check passes on an empty one.
-sudo sh -c '[ -f /var/wazuh-manager/queue/db/global.db ] \
-  && sqlite3 /var/wazuh-manager/queue/db/global.db "PRAGMA integrity_check" \
-  || echo "MISSING: /var/wazuh-manager/queue/db/global.db"'
+sudo sh -c 'if [ ! -f /var/wazuh-manager/queue/db/global.db ]; then echo "MISSING: /var/wazuh-manager/queue/db/global.db"; \
+  elif ! command -v sqlite3 > /dev/null; then echo "sqlite3 is not installed - install it (apt install sqlite3 / dnf install sqlite) to run this check"; \
+  else sqlite3 /var/wazuh-manager/queue/db/global.db "PRAGMA integrity_check"; fi'
 ```
 
 **Issue: Agents not reconnecting after manager upgrade**
 
 ```bash
-# Verify manager is listening on agent ports
-sudo netstat -tulpn | grep wazuh-manager
+# Verify the manager is listening: 1517 (agents), 1514 (legacy agents, only when
+# enabled), 1515 (enrollment), 1516 (cluster), 55000 (Server API, master only)
+sudo ss -ltunp '( sport = :1514 or sport = :1515 or sport = :1516 or sport = :1517 or sport = :55000 )'
 
-# Check remoted process
-ps aux | grep wazuh-manager-remoted
+# Check that every daemon is running (remoted included)
+sudo /var/wazuh-manager/bin/wazuh-manager-control status
 
 # Review remoted logs
 sudo tail -f /var/wazuh-manager/logs/wazuh-manager.log | grep remoted
@@ -458,16 +474,16 @@ sudo grep -A10 "<cluster>" /etc/wazuh-manager/wazuh-manager.conf
 
 # Verify network connectivity
 ping <master_node_ip>
-telnet <master_node_ip> 1516
+bash -c '</dev/tcp/<master_node_ip>/1516' && echo open   # telnet and nc are not installed by default
 
-# Check cluster daemon
-ps aux | grep wazuh-manager-clusterd
+# Check the cluster daemon (a Python process, listed by status)
+sudo /var/wazuh-manager/bin/wazuh-manager-control status
 
 # Review cluster logs
 sudo tail -100 /var/wazuh-manager/logs/cluster.log
 
-# Restart cluster service
-sudo systemctl restart wazuh-manager
+# Restart the manager (check first: a refused start would leave it down)
+sudo /var/wazuh-manager/bin/wazuh-manager-control check && sudo systemctl restart wazuh-manager
 ```
 
 **Issue: Global database refused after an upgrade or a rollback**
@@ -498,7 +514,7 @@ If a previous package-based upgrade was interrupted, a preserve directory may st
 3. Remove the preserve directory, then retry the upgrade.
 
 ```bash
-# Example for manager DEB
+# Example for the manager DEB or RPM
 ls /var/wazuh-manager/packages_files/manager_upgrade_preserve/
 # Recover if needed, then:
 sudo rm -rf /var/wazuh-manager/packages_files/manager_upgrade_preserve
@@ -528,7 +544,7 @@ sudo grep -E "<endpoint>|<address>" /var/ossec/etc/ossec.conf
 
 # Check network connectivity to the manager. The agent channel is 1517; 1514 is the
 # legacy listener and an upgraded agent no longer uses it.
-nc -vz <manager_ip> 1517
+bash -c '</dev/tcp/<manager_ip>/1517' && echo open   # nc is not installed by default
 
 # Has the agent a trust anchor? A remote upgrade delivers one; a local package
 # upgrade does not. Without it the agent connects but verifies nothing, until

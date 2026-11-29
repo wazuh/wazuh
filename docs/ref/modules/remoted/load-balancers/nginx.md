@@ -269,7 +269,8 @@ the event can be ingested twice.
 In the other direction, remoted closes an idle connection after 10 s (`remoted.http_read_timeout`),
 and right after a `404` for an unknown path, the `403` of `verification_mode` `full` and a `503` shed
 by its in-flight byte budget. With `keepalive` in the upstream, keep `keepalive_timeout` below that,
-or a request sent on a connection remoted has just closed fails with `502`.
+or a request sent on a connection remoted has just closed may fail with `502` (a race: not reproduced with
+`keepalive_timeout 60s`, where nginx detected the close, but the rule is safe).
 
 ## 4. Health checks
 
@@ -285,6 +286,9 @@ NGINX Open Source only has **passive** health checks: it learns a manager is gon
 request fails, which means one request is spent discovering it. `max_fails` / `fail_timeout` control
 how long it stays out of rotation afterwards. Active health checks against remoted's health probe
 (`GET /wazuh-manager/` with the default `global_prefix`) require NGINX Plus; HAProxy does them out of the box, which is worth knowing when choosing.
+Passive checks need no client certificate of their own: they observe agent connections. An active
+TLS check added to the passthrough upstream (NGINX Plus, or a checker outside NGINX) does, once remoted
+requires client certificates — see [Health checks](README.md#46-health-checks).
 
 ## 5. Verifying the deployment
 
@@ -327,4 +331,4 @@ What each status code tells you:
 
 The load-balancer lab in the source tree runs one working configuration,
 `src/remoted/remoted_module/tools/load_balancer/base/nginx/nginx.conf` (passthrough on 1517,
-termination on 1518, plus legacy 1514/1515).
+termination on 1518, plus legacy 1514 and 1515 to every node).

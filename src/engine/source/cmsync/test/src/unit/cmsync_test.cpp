@@ -27,6 +27,8 @@
 
 using namespace ::testing;
 
+#include "captureLogs.hpp"
+
 namespace
 {
 
@@ -88,6 +90,32 @@ nlohmann::json policyPage(std::string_view space, const std::string& hash)
                                                   {"_source",
                                                    {{"space", {{"name", space}, {"hash", {{"sha256", hash}}}}},
                                                     {"document", {{"name", "policy/wazuh/0"}, {"enabled", true}}}}}}});
+}
+
+/// A cycle whose probe finds no policy for the space in the indexer.
+cmcontent::mocks::FakeTopicRegistry::Script policyMissing()
+{
+    cmcontent::mocks::FakeTopicRegistry::Script missing;
+    missing.outcome.status = content_manager::CycleStatus::Unchanged;
+    missing.driveSink = [](content_manager::IContentSink& sink)
+    {
+        content_manager::SessionInfo info;
+        info.kind = content_manager::SessionKind::NoChange;
+        EXPECT_EQ(sink.beginSession(info), content_manager::SessionDecision::Skip);
+    };
+    return missing;
+}
+
+/// A cycle whose probe finds the space's policy unchanged.
+cmcontent::mocks::FakeTopicRegistry::Script policyUnchanged(const std::string& hash)
+{
+    cmcontent::mocks::FakeTopicRegistry::Script unchanged;
+    unchanged.outcome.status = content_manager::CycleStatus::Unchanged;
+    unchanged.driveSink = [hash](content_manager::IContentSink& sink)
+    {
+        sink.beginSession(sessionOf(content_manager::SessionKind::NoChange, true, hash));
+    };
+    return unchanged;
 }
 
 cm::sync::SpaceStatus statusOf(const std::vector<cm::sync::SpaceStatus>& all, std::string_view space)
@@ -380,6 +408,57 @@ TEST_F(CMSyncTest, ShutdownStopsEveryTopicAndTheNextRun)
 }
 
 /*
+ * A cycle that fails because the engine is stopping: the engine stops this service before the router and
+ * the indexer connector, so such a failure is an abort, logged at INFO, and the space is still FAILED.
+ */
+
+TEST_F(CMSyncTest, AFailureDuringTheShutdownIsLoggedAsAnAbort)
+{
+    std::unique_ptr<cm::sync::CMSync> sync;
+    cmcontent::mocks::FakeTopicRegistry::Script failing;
+    failing.outcome.status = content_manager::CycleStatus::FailedTransport;
+    failing.outcome.detail = "Orchestrator has been shutdown";
+    failing.driveSink = [&sync](content_manager::IContentSink&)
+    {
+        sync->requestShutdown();
+    };
+    topics.script(topicOf(STANDARD), {failing});
+    topics.scriptStatus(topicOf(CUSTOM), content_manager::CycleStatus::Unchanged);
+
+    sync = build();
+    logging::setLevel(logging::Level::Info);
+    const auto logs = captureLogs([&]() { EXPECT_FALSE(sync->synchronize()); });
+    logging::setLevel(logging::Level::Warn);
+
+    EXPECT_EQ(
+        countAtLevel(logs.info,
+                     "info",
+                     "Synchronization aborted for space 'standard' by the shutdown: Orchestrator has been shutdown"),
+        1U)
+        << logs.info;
+    EXPECT_EQ(logs.warn.find("Failed to synchronize space"), std::string::npos) << logs.warn;
+    EXPECT_EQ(statusOf(sync->getSpacesStatus(), STANDARD).status, base::SyncStatus::FAILED);
+}
+
+TEST_F(CMSyncTest, AFailureWithoutTheShutdownIsAWarning)
+{
+    cmcontent::mocks::FakeTopicRegistry::Script failing;
+    failing.outcome.status = content_manager::CycleStatus::FailedTransport;
+    failing.outcome.detail = "indexer unreachable";
+    topics.script(topicOf(STANDARD), {failing});
+    topics.scriptStatus(topicOf(CUSTOM), content_manager::CycleStatus::Unchanged);
+
+    const auto sync = build();
+    logging::setLevel(logging::Level::Info);
+    const auto logs = captureLogs([&]() { sync->synchronize(); });
+    logging::setLevel(logging::Level::Warn);
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", "Failed to synchronize space 'standard': indexer unreachable"), 1U)
+        << logs.warn;
+    EXPECT_EQ(logs.info.find("Synchronization aborted for space"), std::string::npos) << logs.info;
+}
+
+/*
  * The early retry: synchronize() asks for an earlier run while a space has no route and its policy is
  * not known to be disabled (indexer failure, content not published, consumer not ready yet).
  */
@@ -511,4 +590,71 @@ TEST(CMSyncEarlyRetryInterval, IsTheRetryIntervalCappedAtTheRegularOne)
     EXPECT_EQ(cm::sync::earlyRetryInterval(30, 120), 30U);
     EXPECT_EQ(cm::sync::earlyRetryInterval(300, 120), 120U);
     EXPECT_EQ(cm::sync::earlyRetryInterval(0, 120), 0U) << "0 disables it";
+}
+
+/*
+ * What an operator sees while a space is absent from the indexer, and when a failed space recovers.
+ */
+
+TEST_F(CMSyncTest, AnUnpublishedSpaceIsLoggedOnceAtInfo)
+{
+    topics.script(topicOf(STANDARD), {policyMissing(), policyMissing()});
+    topics.scriptStatus(topicOf(CUSTOM), content_manager::CycleStatus::Unchanged);
+    const auto sync = build();
+
+    logging::setLevel(logging::Level::Info);
+    auto logs = captureLogs([&]() { sync->synchronize(); });
+    // Never deployed: a fresh install whose indexer is still loading its content.
+    EXPECT_NE(logs.info.find("Space 'standard' is not published in wazuh-indexer yet"), std::string::npos);
+    EXPECT_EQ(logs.warn.find("does not exist"), std::string::npos);
+
+    logs = captureLogs([&]() { sync->synchronize(); });
+    EXPECT_EQ(logs.info.find("is not published"), std::string::npos);
+    EXPECT_EQ(logs.warn.find("does not exist"), std::string::npos);
+    logging::setLevel(logging::Level::Warn);
+}
+
+TEST_F(CMSyncTest, ADeployedSpaceGoneFromTheIndexerWarnsOnceAndKeepsItsRoute)
+{
+    serve(STANDARD, "ns_standard", "same-hash");
+    topics.script(topicOf(STANDARD), {policyMissing(), policyMissing(), policyUnchanged("same-hash")});
+    topics.scriptStatus(topicOf(CUSTOM), content_manager::CycleStatus::Unchanged);
+    const auto sync = build();
+
+    logging::setLevel(logging::Level::Info);
+    auto logs = captureLogs([&]() { sync->synchronize(); });
+    EXPECT_NE(logs.warn.find("Space 'standard' does not exist in wazuh-indexer, the deployed content is kept"),
+              std::string::npos);
+    EXPECT_TRUE(statusOf(sync->getSpacesStatus(), STANDARD).available);
+
+    logs = captureLogs([&]() { sync->synchronize(); });
+    EXPECT_EQ(logs.warn.find("does not exist"), std::string::npos);
+
+    logs = captureLogs([&]() { sync->synchronize(); });
+    EXPECT_NE(logs.info.find("Space 'standard' is published in wazuh-indexer, resuming synchronization"),
+              std::string::npos);
+    EXPECT_EQ(statusOf(sync->getSpacesStatus(), STANDARD).status, base::SyncStatus::READY);
+    logging::setLevel(logging::Level::Warn);
+}
+
+TEST_F(CMSyncTest, AFailedSpaceFoundCurrentIsReportedBackInSync)
+{
+    serve(STANDARD, "ns_standard", "same-hash");
+    cmcontent::mocks::FakeTopicRegistry::Script failing;
+    failing.outcome.status = content_manager::CycleStatus::FailedTransport;
+    topics.script(topicOf(STANDARD), {failing, policyUnchanged("same-hash"), policyUnchanged("same-hash")});
+    topics.scriptStatus(topicOf(CUSTOM), content_manager::CycleStatus::Unchanged);
+    const auto sync = build();
+
+    sync->synchronize();
+    ASSERT_EQ(statusOf(sync->getSpacesStatus(), STANDARD).status, base::SyncStatus::FAILED);
+
+    logging::setLevel(logging::Level::Info);
+    auto logs = captureLogs([&]() { sync->synchronize(); });
+    EXPECT_NE(logs.info.find("Space 'standard' is back in sync with wazuh-indexer"), std::string::npos);
+
+    // Only the recovery is reported, not every unchanged cycle.
+    logs = captureLogs([&]() { sync->synchronize(); });
+    EXPECT_EQ(logs.info.find("back in sync"), std::string::npos);
+    logging::setLevel(logging::Level::Warn);
 }

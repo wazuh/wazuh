@@ -17,10 +17,11 @@ PersistentQueue::PersistentQueue(const std::string& dbPath,
                                  std::shared_ptr<IPersistentQueueStorage> storage,
                                  std::optional<std::size_t> flushBatchSize,
                                  std::optional<std::chrono::milliseconds> flushInterval,
-                                 std::optional<int32_t> walAutocheckpointPages)
+                                 std::optional<int32_t> walAutocheckpointPages,
+                                 std::optional<int32_t> cacheSizeKiB)
     : FLUSH_BATCH_SIZE(flushBatchSize.value_or(DEFAULT_FLUSH_BATCH_SIZE)),
       FLUSH_INTERVAL(flushInterval.value_or(DEFAULT_FLUSH_INTERVAL)),
-      m_storage(storage ? std::move(storage) : std::make_shared<PersistentQueueStorage>(dbPath, logger, nullptr, walAutocheckpointPages)),
+      m_storage(storage ? std::move(storage) : std::make_shared<PersistentQueueStorage>(dbPath, logger, nullptr, walAutocheckpointPages, cacheSizeKiB)),
       m_logger(std::move(logger))
 {
     if (!m_logger)
@@ -285,4 +286,22 @@ void PersistentQueue::deleteDatabase()
         m_logger(LOG_ERROR, std::string("PersistentQueue: Error deleting database: ") + ex.what());
         throw;
     }
+}
+
+std::optional<IntegrityProgress> PersistentQueue::getIntegrityProgress(const std::string& index)
+{
+    std::lock_guard<std::mutex> storageLock(m_storageMutex);
+    return m_storage->getIntegrityProgress(index);
+}
+
+void PersistentQueue::setIntegrityProgress(const std::string& index, const IntegrityProgress& progress)
+{
+    std::lock_guard<std::mutex> storageLock(m_storageMutex);
+    m_storage->setIntegrityProgress(index, progress);
+}
+
+void PersistentQueue::clearIntegrityProgress(const std::string& index)
+{
+    std::lock_guard<std::mutex> storageLock(m_storageMutex);
+    m_storage->clearIntegrityProgress(index);
 }

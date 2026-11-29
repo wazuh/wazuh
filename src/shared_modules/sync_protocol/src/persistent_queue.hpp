@@ -46,12 +46,15 @@ class PersistentQueue : public IPersistentQueue
         /// @param flushInterval Maximum time to wait before flushing a non-full buffer. If unset, DEFAULT_FLUSH_INTERVAL is used.
         /// @param walAutocheckpointPages Optional override for the default storage backend's WAL auto-checkpoint
         ///                               threshold, in pages. Ignored when an explicit @p storage is given.
+        /// @param cacheSizeKiB Optional override for the default storage backend's page cache size, in KiB.
+        ///                     Ignored when an explicit @p storage is given.
         explicit PersistentQueue(const std::string& dbPath,
                                  LoggerFunc logger,
                                  std::shared_ptr<IPersistentQueueStorage> storage = nullptr,
                                  std::optional<std::size_t> flushBatchSize = std::nullopt,
                                  std::optional<std::chrono::milliseconds> flushInterval = std::nullopt,
-                                 std::optional<int32_t> walAutocheckpointPages = std::nullopt);
+                                 std::optional<int32_t> walAutocheckpointPages = std::nullopt,
+                                 std::optional<int32_t> cacheSizeKiB = std::nullopt);
 
         /// @brief Destructor.
         ~PersistentQueue() override;
@@ -96,6 +99,15 @@ class PersistentQueue : public IPersistentQueue
         /// @brief Deletes the database file.
         /// This method closes the database connection and removes the database file from disk.
         void deleteDatabase() override;
+
+        /// @copydoc IPersistentQueue::getIntegrityProgress
+        std::optional<IntegrityProgress> getIntegrityProgress(const std::string& index) override;
+
+        /// @copydoc IPersistentQueue::setIntegrityProgress
+        void setIntegrityProgress(const std::string& index, const IntegrityProgress& progress) override;
+
+        /// @copydoc IPersistentQueue::clearIntegrityProgress
+        void clearIntegrityProgress(const std::string& index) override;
 
     private:
         /// @brief Used when no flush batch size override is given.

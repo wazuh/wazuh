@@ -81,29 +81,85 @@ static void remove_systemd_pidfile(void)
     unlink(path);
 }
 
-/* The PID file is what tells wazuh-control that agentd started, and what lets it stop one that
- * is still retrying. Published once the token bootstrap is about to retry, since its retries can
- * outlast wazuh-control's start deadline; otherwise only after startup's own checks, so any exit
- * before that point still ends the start as "did not start" and never gets the other daemons
- * launched. */
-static void publish_pid_files(uid_t uid, gid_t gid)
+static pthread_mutex_t pid_publish_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool pid_files_published = false;
+static bool token_bootstrap_finished = false;
+
+/* Published once an enrolling token bootstrap outlasts PID_PUBLISH_DELAY_S, because /enroll can run
+ * past wazuh-control's start deadline and a start that gives up would kill agentd mid-request;
+ * otherwise only after the startup checks, so an earlier exit still reads as "did not start". */
+/* Caller holds pid_publish_lock; returns -1 instead of exiting so the lock is never held across an
+ * exit. */
+static int publish_pid_files_locked(uid_t uid, gid_t gid)
 {
-    static bool published = false;
     char path[256];
 
-    if (published) {
-        return;
+    if (pid_files_published) {
+        return 0;
     }
 
     /* The name CreatePID() would give it, which is what wazuh-control looks for. */
     snprintf(path, sizeof(path), "%s/%s-%d.pid", OS_PIDFILE, ARGV0, (int)getpid());
 
     if (write_pid_file(path, uid, gid) < 0) {
-        merror_exit(PID_ERROR);
+        return -1;
     }
     write_systemd_pidfile(uid, gid);
     atexit(remove_systemd_pidfile);
-    published = true;
+    pid_files_published = true;
+
+    return 0;
+}
+
+static void publish_pid_files(uid_t uid, gid_t gid)
+{
+    w_mutex_lock(&pid_publish_lock);
+    const int rc = publish_pid_files_locked(uid, gid);
+    w_mutex_unlock(&pid_publish_lock);
+
+    if (rc < 0) {
+        merror_exit(PID_ERROR);
+    }
+}
+
+/* Well under wazuh-control's 40 s start budget (MAX_ITERATION), which also covers wazuh-execd,
+ * started first, and its one-second polling. */
+#define PID_PUBLISH_DELAY_S 25
+
+static uid_t pid_publish_uid;
+static gid_t pid_publish_gid;
+
+/* Publishes the PID files unless the bootstrap finishes first. The flag is read under the lock
+ * that publishing takes, so a result the main thread has already acted on is never overtaken. */
+static void *pid_publish_timer(__attribute__((unused)) void *arg)
+{
+    int rc = 0;
+
+    for (int waited = 0; waited < PID_PUBLISH_DELAY_S; waited++) {
+        bool done;
+
+        w_mutex_lock(&pid_publish_lock);
+        done = token_bootstrap_finished || pid_files_published;
+        w_mutex_unlock(&pid_publish_lock);
+
+        if (done) {
+            return NULL;
+        }
+        sleep(1);
+    }
+
+    w_mutex_lock(&pid_publish_lock);
+    if (!token_bootstrap_finished) {
+        rc = publish_pid_files_locked(pid_publish_uid, pid_publish_gid);
+    }
+    w_mutex_unlock(&pid_publish_lock);
+
+    /* Not merror_exit(): the main thread is mid-bootstrap, and its own publish retries the write. */
+    if (rc < 0) {
+        merror(PID_ERROR);
+    }
+
+    return NULL;
 }
 
 /* Start the agent daemon */
@@ -126,7 +182,7 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
         goDaemon();
     }
 
-    /* Once the PID file is out, which can be while the bootstrap is still retrying, wazuh-control
+    /* Once the PID file is out, which can be while the bootstrap is still running, wazuh-control
      * reload can SIGUSR1 this process before the reload handler is installed below, and the
      * default action would kill it. Ignored rather than handled: there is nothing to reload yet,
      * and a flag left pending would release the startup gate ahead of the first configuration
@@ -149,30 +205,49 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
      * w_agentd_keys_init()) -- rather than falling through to that loop, which enrolls
      * unverified and would defeat the whole point of the token path. A token the manager does
      * not accept yet (W_TOKEN_BOOTSTRAP_PENDING) is retried the same way, but only for
-     * W_TOKEN_BOOTSTRAP_PENDING_WINDOW_S.
+     * W_TOKEN_BOOTSTRAP_PENDING_WINDOW_S, as is a refused password. Refusals the manager's
+     * state can change come back TRANSIENT and retry here too.
      *
      * Only a token that was present and (after any transient retries) still failed does this.
      * An install with no token at all returns W_TOKEN_BOOTSTRAP_DONE from the gate, so the
-     * legacy password/mTLS enrollment loop still gets its normal chance -- as do an agent
-     * already holding an anchor and one already enrolled. */
+     * legacy password/mTLS enrollment loop still gets its normal chance -- as does an agent
+     * already holding an anchor. An agent already enrolled only tries to install the anchor, and
+     * gets DONE whatever the outcome: it has no enrollment for this gate to protect. */
     const bool anchor_before = (IsFile(AGENT_ANCHOR_CA) == 0);
     int token_bootstrap_delay = 0;
     time_t token_pending_since = 0;
+    time_t token_window_seen = 0;
     w_token_bootstrap_result_t token_bootstrap_result;
+
+    if (w_agent_token_bootstrap_will_enroll()) {
+        pid_publish_uid = (uid_t)uid;
+        pid_publish_gid = (gid_t)gid;
+        w_create_thread(pid_publish_timer, NULL);
+    }
 
     while ((token_bootstrap_result =
                 w_token_bootstrap_bound_pending(w_agent_token_bootstrap(uid, gid), &token_pending_since,
                                                 w_get_monotonic_time())) == W_TOKEN_BOOTSTRAP_TRANSIENT) {
+        /* Restart the ramp for each pending window, so one opened at retry_max still gets several tries. */
+        if (token_pending_since != 0 && token_pending_since != token_window_seen) {
+            token_window_seen = token_pending_since;
+            token_bootstrap_delay = 0;
+        }
+
         if (token_bootstrap_delay < agt->enrollment.retry_max) {
             token_bootstrap_delay += agt->enrollment.retry_delta;
         }
-        mdebug1("Token bootstrap: transient failure, retrying in %d seconds.", token_bootstrap_delay);
+        mdebug1("Token bootstrap: not finished, retrying in %d seconds.", token_bootstrap_delay);
         publish_pid_files((uid_t)uid, (gid_t)gid);
         sleep(token_bootstrap_delay);
     }
 
+    w_mutex_lock(&pid_publish_lock);
+    token_bootstrap_finished = true;
+    w_mutex_unlock(&pid_publish_lock);
+
     if (token_bootstrap_result == W_TOKEN_BOOTSTRAP_PERMANENT) {
-        merror_exit("Enrollment-token bootstrap failed; refusing to enroll unverified.");
+        merror_exit("Enrollment-token bootstrap failed: %s", w_agent_token_bootstrap_failure());
     }
 
     /* Only when this boot is the one that created the anchor. ClientConf() resolved the TLS
@@ -187,6 +262,16 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
     if (!anchor_before && IsFile(AGENT_ANCHOR_CA) == 0) {
         w_agent_resolve_ssl_posture(agt);
     }
+
+    /* main() may have deferred the CA check to this point: a verifying mode with no CA yet, and a
+     * token about to install the anchor. Checked again now that the bootstrap has run, so a token
+     * that did not deliver one still ends the start with (4118) instead of an agent that can never
+     * connect. */
+    if (!anchor_before && !w_agent_validate_ssl_ca(agt)) {
+        mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
+    }
+
+    w_agent_warn_unverified_without_anchor(agt);
 
     /* Set group ID */
     if (Privsep_SetGroup(gid) < 0) {

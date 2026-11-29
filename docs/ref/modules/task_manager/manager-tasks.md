@@ -41,6 +41,13 @@ somewhere else.
 Adding a type is one descriptor plus either a route or a handler. It is not a change to the
 executor, the scheduler, the store or the schema — `TASK_TYPE` is opaque to storage.
 
+**A type not in this table is accepted but never run.** Its rows stay `pending` until the next start
+of the module retires them (see [Ownership and stuck tasks](#ownership-and-stuck-tasks)), so each
+such type has an admission bound of its own: 100 pending rows, or the request's own positive
+`max_pending`. Beyond it the create answers `503 queue_full`, as for the built-in bounds. The default
+of 100 is a code constant, not an internal option; it exists so that a producer sending a misspelt
+type cannot grow the table without limit until a restart.
+
 **Isolation is a concurrency cap, not a dedicated thread.** A 300-second vulnerability scan must not
 sit in front of a bulk deletion, and a cap of one on `vd_scan` guarantees that. Only the two log
 rotations actually conflict — they rewrite the same files — so only they share a group, and the
@@ -134,9 +141,10 @@ attempt. It then retires every pending row whose type this build has no handler 
 
 **A watchdog observes; it cannot fix.** There is no cancellation primitive available, so a handler
 that overruns is reported, not stopped. What handlers do get is a cooperative stop token, checked
-between units of work, which is what lets a multi-batch sweep honour the 30-second shutdown budget
-instead of only stopping between tasks. The stall report runs on the sweep's cadence
-(`manager_task_sweep_interval`, 60 s): a handler running more than 30 s past its type's budget is
+between units of work, which is what lets a multi-batch sweep honour modulesd's shutdown budget
+instead of only stopping between tasks: the shutdown runs on modulesd's main thread, which joins the
+module threads until 28 s after the signal (T0+28 s) and then exits. The stall report runs on the
+sweep's cadence (`manager_task_sweep_interval`, 60 s): a handler running more than 30 s past its type's budget is
 reported at WARN on every sweep until it finishes — see [If a run overruns](schedules.md#if-a-run-overruns).
 
 ---
@@ -180,8 +188,10 @@ empty. Omit `status` to see every row of that type.
 
 The two return different shapes. The list is deliberately narrow — one row is `task_id`,
 `agent_id`, `status`, `create_time` and `last_error`, enough to see *what* failed and why without
-paging whole payloads. `/get` returns the full row: add `attempts`, `defer_count`, `owner`,
-`claim_time`, `next_attempt_at`, `end_time`, the `payload`, and — for a scheduled run — the
+paging whole payloads. `/get` returns the full row: add `attempts`, `defer_count`, `owner` and
+`claim_time` (present only while the row is `claimed`: both are cleared when it is requeued or
+reaches a terminal state, so a finished task does not show when it started),
+`next_attempt_at`, `end_time`, the `payload`, and — for a scheduled run — the
 `schedule_id` and `scheduled_run_at` it belongs to. Asking for an id that does not exist answers
 `404` rather than an empty row.
 
@@ -234,6 +244,9 @@ definition for wazuh_modules.<option>: '<value>'.`
 | `wazuh_modules.manager_task_claim_grace` | 30 s | 1–3600 | Slack before a claimed row is considered reclaimable |
 | `wazuh_modules.manager_task_wdb_timeout` | 10 s | 1–600 | Deadline on each agent-removal request the retention sweep sends to `wazuh-manager-authd`. The recurring handlers' wazuh-db queries use a fixed 10 s socket deadline instead |
 
+A `manager_task_backoff_base` or `manager_task_defer_base` above `manager_task_backoff_cap` is
+lowered to the cap when the module starts.
+
 `manager_task_max_attempts` and `manager_task_max_defer` are **defaults**. The registry carries
 per-type overrides, and `agent_delete_indexer` sets both to unbounded. Those overrides are not
 operator knobs: a deployment that gave agent deletion a finite budget would silently reintroduce
@@ -243,11 +256,15 @@ the orphaned documents this feature exists to prevent.
 
 | Option | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `wazuh_modules.manager_task_delete_timeout` | 600 s | 1–7200 | Deadline on one deletion call, and the type's watchdog budget. Must exceed the scan timeout; otherwise the module refuses to start (`Task manager failed to start: manager_task_delete_timeout (<n>s) must exceed manager_task_vd_scan_timeout (<m>s): …`). This pair is checked at module start, not by `wazuh-manager-modulesd -t` |
+| `wazuh_modules.manager_task_delete_timeout` | 600 s | 1–7200 | Deadline on one deletion call, and the type's watchdog budget. Must exceed the scan timeout; otherwise `wazuh-manager-modulesd -t` refuses the configuration before start |
 | `wazuh_modules.manager_task_vd_scan_timeout` | 300 s | 1–3600 | Deadline on one scan call, and the type's watchdog budget |
 | `wazuh_modules.manager_task_max_pending_deletes` | 20000 | 0–1000000 | Admission bound on pending deletions. `0` removes the bound |
 | `wazuh_modules.manager_task_max_pending_scans` | 64 | 0–1000000 | Admission bound on pending on-demand scans. `0` removes the bound |
-| `wazuh_modules.manager_task_create_timeout` | 2 s | 1–60 | Deadline on the vulnerability scanner's own call to create a row; read by the scanner when it starts, not by this module, so an out-of-range value passes `wazuh-manager-modulesd -t` and stops modulesd at the scanner's start instead |
+| `wazuh_modules.manager_task_create_timeout` | 2 s | 1–60 | Deadline on the vulnerability scanner's own call to create a row; read by the scanner's configuration reader, not by this module; an out-of-range value fails `wazuh-manager-modulesd -t` all the same |
+
+A type this build does not register is bounded by the request's positive `max_pending`, or 100
+pending rows without one — see
+[Task types](#task-types).
 
 The delete timeout must exceed the scan timeout because a scan holding an agent parks that agent's
 deletion behind it in the consumer's per-agent queue; with both deadlines equal, the deletion would

@@ -10,7 +10,7 @@ The **conf** module provides the unified configuration system for the Wazuh engi
 
 Each configuration option is declared as a typed **unit** (`UConf<T>`) tied to a key, an environment variable name, and a default value. At runtime, `Conf::get<T>(key)` resolves the final value by checking the three sources in priority order.
 
-The only consumer is [main.cpp](../main.cpp): it builds one `conf::Conf` over `/etc/wazuh-manager/wazuh-manager-internal-options.conf`, reads each setting with `confManager.get<T>(conf::key::…)` and passes the values to the module constructors. The operator-facing list of settings (keys, environment variables, defaults, ranges) is [configuration.md](../../../../docs/ref/modules/engine/configuration.md); the units themselves are registered in the `Conf` constructor in [src/conf.cpp](src/conf.cpp).
+The only consumer is [main.cpp](../main.cpp): it builds one `conf::Conf` over `/etc/wazuh-manager/wazuh-manager-internal-options.conf` (and a throw-away one under `-t`, only to call `load()`), reads each setting with `confManager.get<T>(conf::key::…)` and passes the values to the module constructors. The operator-facing list of settings (keys, environment variables, defaults, ranges) is [configuration.md](../../../../docs/ref/modules/engine/configuration.md); the units themselves are registered in the `Conf` constructor in [src/conf.cpp](src/conf.cpp).
 
 ## Architecture
 
@@ -49,6 +49,8 @@ Every configuration option is internally represented as a `UConf<T>` object (wra
 - **Environment variable name** — the OS env var to check first
 - **Default value** — fallback if neither env var nor file provides a value
 - **Type tag** (`UnitConfType`) — used during file validation
+- **Allowed range** (integer units only, optional) — an inclusive `conf::Range {min, max}` checked by `load()` on
+  the effective value
 
 Supported types:
 
@@ -67,7 +69,9 @@ When `Conf::get<T>(key)` is called:
 2. **File value**: If present in the loaded `OptionMap`, parse and return. If parsing fails, log a warning and fall through.
 3. **Default value**: Always succeeds — returns the hardcoded default.
 
-This means invalid environment variables or file values are gracefully degraded to the next source rather than causing errors at `get()` time.
+After a successful `load()` neither fallback can happen: `load()` refuses every environment variable and file value
+of a registered key that does not parse as the key's type (see [Validation](#validation)). The fallbacks remain
+only for a `get()` on a `Conf` that was never loaded.
 
 ### File Format
 
@@ -91,8 +95,9 @@ Parsing rules:
 - String lists use comma-separated values (bracket notation `[...]` is rejected)
 - Whitespace around keys and values is trimmed
 - Duplicate keys: last value wins
-- A line with no `=`, or with no `.` before the `=`, is logged as `Invalid configuration line ignored` and skipped
-- A missing or unreadable file is only a warning (`Failed to load configuration: …`); the engine starts on environment variables and defaults
+- A line with no `=`, or with no `.` before the `=`, is logged by its number (`Invalid configuration line <n> ignored`), never its content, and skipped
+- The file is read as root from a directory the service account can write, so it is opened without following a symbolic link and accepted only as a regular file with a single link, owned by root (or the reading user) and not writable by group or others
+- A missing file is only a warning (`Failed to load configuration: …`); a refused or unreadable one is logged as an error (`Ignoring configuration file …`, `Cannot open configuration file …` or `Cannot read configuration file …`). Either way the engine starts on environment variables and defaults, so a planted file cannot block a restart
 - An `analysisd.*` key that matches no registered unit is kept in the map but never validated nor read, so a misspelled key is silently ignored
 
 ### Standalone Mode
@@ -126,7 +131,7 @@ conf/
         │   ├── mockFileLoader.hpp  # GMock for IFileLoader
         │   └── utils.hpp           # Test helpers (setEnv/unsetEnv)
         └── component/
-            └── fileLoader_test.cpp # FileLoader component tests (22 cases)
+            └── fileLoader_test.cpp # FileLoader component tests (parsing and file refusal)
 ```
 
 ## Public Interface
@@ -137,8 +142,10 @@ conf/
 |--------|-------------|
 | `Conf(shared_ptr<IFileLoader>)` | Construct and register all default configuration units |
 | `addUnit<T>(key, envName, default)` | Register a new typed configuration option (before `load()`) |
-| `load()` | Load file configuration and validate types; can only be called once |
+| `addUnit<T>(key, envName, default, Range)` | Same, for an integer option with an inclusive allowed range; the default must be inside it |
+| `load()` | Load file configuration, check the type of every environment and file value, then every ranged option's effective value; can only be called once |
 | `get<T>(key)` | Resolve the configuration value with env → file → default priority |
+| `getRange(key)` | The allowed range of a key, or `std::nullopt` |
 
 ### `IFileLoader` / `FileLoader` (include/conf/fileLoader.hpp)
 
@@ -157,25 +164,43 @@ and `AGENT_METADATA_CACHE_MAX_BYTES` (default 134217728). Each zero limit indepe
 unlimited. The cache validates upper bounds; startup also validates TTL and cleanup intervals.
 See the [engine settings](../../../../docs/ref/modules/engine/configuration.md#agent-metadata-cache).
 
+The enriched-events ingest server is sized by three `size_t` keys: `SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES`
+(default 67108864), `SERVER_ENRICHED_EVENTS_MAX_CONNECTIONS` (default 1024) and
+`SERVER_ENRICHED_EVENTS_MAX_INFLIGHT_BYTES` (default 268435456). Their ranges are checked by
+`api::event::validateIngestLimits()` before the server listens. See the
+[engine settings](../../../../docs/ref/modules/engine/configuration.md#engine-api-server).
+
 ## Implementation Details
 
 ### Validation
 
-On `load()`, the file-loaded `OptionMap` is validated against the declared units. For each key present in the file:
+On `load()`, every registered unit checks its environment variable (when set) and its file value (when present)
+with the same parser `get<T>()` uses, for the unit's exact type `T`:
 
-- **INTEGER**: parsed with `std::stoll`, checked for trailing characters. Unsigned (`size_t`) units refuse a leading
-  `-` (after whitespace) and are parsed with `std::stoull`, so a negative file value stops start-up instead of wrapping
+- **INTEGER**: `internal::parseInteger<T>()` (`std::from_chars`): decimal digits only, with a leading `-` for
+  `int`/`int64_t`; whitespace, `+`, trailing characters, a negative value for `size_t` and a value `T` cannot hold
+  are refused
 - **STRING**: always valid
 - **STRING_LIST**: bracket notation `[...]` is rejected
 - **BOOL**: must be `"true"` or `"false"` (case-insensitive)
 
-Invalid values cause `load()` to throw `std::runtime_error`, preventing the engine from starting with a misconfigured file.
+A value that does not parse makes `load()` throw `std::runtime_error`
+`Invalid value for key '<key>' from the <source>: '<value>'. Expected <type>.`, exactly as an out-of-range value
+does, instead of falling back to the next source: a start and `-t` both refuse it.
+
+Then, for every unit registered with a `Range`, `load()` resolves the effective value exactly as `get<T>()` does
+(environment variable, else file, else default) and throws `std::runtime_error` when it is outside the range:
+`Invalid value for key '<key>' from the <source>: '<value>'. Allowed range: <min> to <max>.`, `<source>` being
+`internal options file` or `environment variable '<VAR>'`. The ranges are registered once, in the `Conf`
+constructor, and are the only copy: `main.cpp` no longer checks them, and both a start and `wazuh-manager-analysisd -t`
+call `load()`, so `-t` (and `wazuh-manager-control check`, which runs it) refuses every value a start would refuse.
+A range is checked even when the module that reads the key is disabled.
 
 ### Environment Variable Parsing
 
 `UConf<T>::getEnvValue()` handles per-type parsing:
 
-- **Integers**: Unsigned values reject negative environment inputs before conversion. Uses `std::stoll`/`std::stoull` with strict validation (no whitespace, no trailing chars, range checks)
+- **Integers**: `internal::parseInteger<T>()`, the same strict parser the file values use
 - **Strings**: Direct passthrough
 - **String lists**: Comma-separated with backslash escaping (`\,` for literal commas); bracket notation rejected
 - **Booleans**: Case-insensitive `"true"`/`"false"`
@@ -189,10 +214,13 @@ Invalid values cause `load()` to throw `std::runtime_error`, preventing the engi
 | Duplicate key or env name | `addUnit` throws `std::invalid_argument` |
 | `addUnit` after `load()` | Throws `std::logic_error` |
 | Double `load()` call | Throws `std::logic_error` |
-| Invalid file value type | `load()` throws `std::runtime_error` (`main.cpp` logs `Error loading configuration: …` and exits with failure) |
-| Missing or unreadable file | `FileLoader` logs a warning and returns an empty map |
-| Invalid env var at `get()` time | Warning logged, falls through to next source |
-| Invalid file value at `get()` time | Warning logged, falls through to default |
+| File or environment value that does not parse as the unit's type | `load()` throws `std::runtime_error` (`main.cpp` logs `Error loading configuration: …` and exits with failure; `-t` prints it to stderr and exits `1`) |
+| Effective value outside its range | `load()` throws `std::runtime_error`, handled as above |
+| Bad range at registration (empty, negative for `size_t`, default outside) | `addUnit` throws `std::logic_error` |
+| Missing file | `FileLoader` logs a warning and returns an empty map |
+| Refused or unreadable file (link, hard link, not regular, foreign owner, group/world-writable) | `FileLoader` logs an error and returns an empty map; `-t` prints it on stderr and still exits `0` |
+| Invalid env var at `get()` time (only without `load()`) | Warning logged, falls through to next source |
+| Invalid file value at `get()` time (only without `load()`) | Warning logged, falls through to default |
 | Unknown key at `get()` time | Throws `std::runtime_error` |
 
 ## CMake Targets
@@ -201,7 +229,7 @@ Invalid values cause `load()` to throw `std::runtime_error`, preventing the engi
 |--------|------|-------------|
 | `conf` | STATIC | Main library (Conf + FileLoader) |
 | `conf_utest` | EXECUTABLE | Unit tests (configuration + unit conf) |
-| `conf_ctest` | EXECUTABLE | Component tests (file loader parsing) |
+| `conf_ctest` | EXECUTABLE | Component tests (file loader parsing and file refusal) |
 
 **Dependencies:**
 
@@ -227,3 +255,8 @@ isolate from the filesystem. New environment regressions restore the caller's or
 - Valid multi-key files, duplicate keys (last wins), inline comments, escaped `#`, quoted values
 - Invalid lines, non-`analysisd` sections, empty files, whitespace-only lines
 - Special characters, very long values, missing newlines at EOF
+
+`FileLoaderRefusalTest` covers the file checks: a symlink, a hard-linked file, a FIFO, a directory and a group- or
+world-writable file are refused with no line of them in the log; a missing file stays a warning; a file of root and
+the caller's own file are read, and an invalid line is logged by number. The foreign-owner case runs without root too: `FileLoader` takes the
+reader's uid as an optional argument, so the test can claim to be another user.

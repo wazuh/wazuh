@@ -331,6 +331,62 @@ TEST(ValueValidatorTest, Date_AcceptsValidForms)
 }
 
 // ---------------------------------------------------------------------------
+// getDateNanosValidator
+// ---------------------------------------------------------------------------
+
+TEST(ValueValidatorTest, DateNanos_AcceptsTheRepresentableRange)
+{
+    auto v = getDateNanosValidator();
+    for (const auto* value : {R"("1970-01-01T00:00:00Z")",
+                              R"("2024-01-01T00:00:00.123456789Z")",
+                              R"("2262-04-11T00:00:00Z")",
+                              R"("2262-04-11T23:47:16.854775807Z")",
+                              R"("2262-04-11T23:47:16.854775807Zulu")",
+                              R"("1970-01-01")",
+                              R"("1970-01-01T01:00:00+01:00")",
+                              R"("2262-04-12T01:47:16.854775807+02:00")"})
+    {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(base::isError(v(json::Json {value})));
+    }
+}
+
+TEST(ValueValidatorTest, DateNanos_RejectsOutOfRange)
+{
+    auto v = getDateNanosValidator();
+    for (const auto* value : {R"("1969-12-31T23:59:59.999999999Z")",
+                              R"("0001-01-01T00:00:00Z")",
+                              R"("2262-04-11T23:47:16.854775808Z")",
+                              R"("2262-04-12T00:00:00Z")",
+                              R"("9999-12-31T23:59:59Z")",
+                              R"("1970-01-01T00:59:59+01:00")",
+                              R"("2262-04-11T23:47:16.854775807-00:01")"})
+    {
+        SCOPED_TRACE(value);
+        auto res = v(json::Json {value});
+        ASSERT_TRUE(base::isError(res));
+        EXPECT_THAT(base::getError(res).message, HasSubstr("date_nanos range"));
+    }
+}
+
+TEST(ValueValidatorTest, DateNanos_RejectsWhatTheDateValidatorRejects)
+{
+    auto v = getDateNanosValidator();
+    for (const auto* value :
+         {R"("not-a-date")", R"("2024-02-31T00:00:00Z")", R"("2024-01-01T00:00:00")", R"("2024-01-01T00:00:00+2:00")"})
+    {
+        SCOPED_TRACE(value);
+        auto res = v(json::Json {value});
+        ASSERT_TRUE(base::isError(res));
+        EXPECT_THAT(base::getError(res).message, HasSubstr("Invalid date"));
+    }
+
+    auto res = v(json::Json {"42"});
+    ASSERT_TRUE(base::isError(res));
+    EXPECT_THAT(base::getError(res).message, HasSubstr("string"));
+}
+
+// ---------------------------------------------------------------------------
 // getIpValidator
 // ---------------------------------------------------------------------------
 
@@ -578,6 +634,7 @@ TEST(GeoValidatorTest, String_WKT_Valid)
     auto v = getGeoValidator();
     EXPECT_FALSE(base::isError(v(json::Json {"\"POINT (-74.00 40.71)\""})));
     EXPECT_FALSE(base::isError(v(json::Json {"\"POINT(-74.00 40.71)\""})));
+    EXPECT_FALSE(base::isError(v(json::Json {"\"POINT(-74.00 40.71)  \""})));
 }
 
 TEST(GeoValidatorTest, String_WKT_Invalid)
@@ -585,6 +642,9 @@ TEST(GeoValidatorTest, String_WKT_Invalid)
     auto v = getGeoValidator();
     EXPECT_TRUE(base::isError(v(json::Json {"\"POINT (-74.00 40.71)garbageAtTheENd\""})));
     EXPECT_TRUE(base::isError(v(json::Json {"\"POINT)(-74.00 40.71)\""})));
+    EXPECT_TRUE(base::isError(v(json::Json {"\"POINT(-74.00 40.71)x\""})));
+    EXPECT_TRUE(base::isError(v(json::Json {"\"POINT(-74.00 40.71)  x\""})));
+    EXPECT_TRUE(base::isError(v(json::Json {"\"POINT(-74.00 40.71)\\t\""})));
 }
 
 TEST(GeoValidatorTest, String_Geohash_Valid)

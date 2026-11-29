@@ -22,12 +22,11 @@ target_include_directories(
           ${SRC_FOLDER}/shared_modules/utils # loggerHelper.h, singleton.hpp
           ${SRC_FOLDER}/shared_modules/common # commonDefs.h
           ${SRC_FOLDER}/external/cJSON # cJSON.h (pulled by commonDefs.h)
-          ${SRC_FOLDER}/external/cpp-httplib # httplib.h (for UDS HTTP client)
           ${SRC_FOLDER}/external/nlohmann) # nlohmann/json.hpp
 
 # ext_restinio pulls in ssl/crypto transitively (the shared jwt/ headers' EVP_MAC/EVP_KDF), so no explicit OpenSSL link
 # is needed here. ext_rapidjson: header-only, used to parse /download request bodies.
-# ext_zstd: zstdDecoder.cpp, for Content-Encoding: zstd request bodies.
+# ext_zstd: zstdDecoder.cpp (Content-Encoding: zstd request bodies) and zstdEncoder.cpp (response bodies).
 # ext_jwt_cpp: header-only JWT (HS256) library behind the agent authentication profile.
 # wazuh_metrics: the shared metric registry (shared_modules/metrics) behind control/metrics.hpp
 # and scanvd/scanVdMetrics.hpp. Defined later in the top-level configure (this module never
@@ -48,6 +47,13 @@ if(NOT TARGET wazuh_uds_http_server)
 endif()
 target_link_libraries(remoted_module PRIVATE pthread ext_restinio ext_rapidjson ext_zstd ext_jwt_cpp
                                              wazuh_metrics wazuh_uds_http_server ca_bundle)
+
+# The vendored asio compiled in this module's own TUs (RESTinio, the UDS client) would otherwise export
+# its template instantiations and GNU-unique statics, which every DSO embedding asio in the same process
+# binds to. --exclude-libs cannot reach them (no archive) and -fvisibility=hidden alone does not either
+# (asio/detail/push_options.hpp pushes default visibility), so the version script localizes them by name.
+target_link_options(remoted_module PRIVATE "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/remoted_module.map")
+set_property(TARGET remoted_module APPEND PROPERTY LINK_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/remoted_module.map)
 
 set_target_properties(remoted_module PROPERTIES BUILD_RPATH_USE_ORIGIN TRUE
                                                 BUILD_RPATH "$ORIGIN/../lib")

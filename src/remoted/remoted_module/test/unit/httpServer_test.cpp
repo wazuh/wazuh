@@ -9,6 +9,8 @@
  */
 
 #include "ca_bundle/ca_bundle.hpp"
+#include "common/zstdDecoder.hpp"
+#include "common/zstdEncoder.hpp"
 #include "http_server/IHttpServer.hpp"
 #include "http_server/RestinioHttpServer.hpp"
 #include "http_server/caCertificateSource.hpp"
@@ -63,6 +65,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <variant>
 #include <vector>
 
 using namespace remoted::http;
@@ -260,6 +263,8 @@ TEST(HttpServerConfigTest, DefaultsWhenEmpty)
     EXPECT_EQ(config.caPath, "/etc/wazuh-manager/certs/root-ca.pem");
     EXPECT_EQ(config.caCertificatePath, "/etc/wazuh-manager/certs/root-ca.pem");
     EXPECT_EQ(config.ciphers, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256");
+    // No module default: the TLS library's groups, or what OPENSSL_CONF sets, apply.
+    EXPECT_EQ(config.groups, "");
     EXPECT_EQ(config.verificationMode, ClientVerificationMode::None);
     // Unset, not Disabled: buildHttpServerConfig() intentionally leaves this distinct
     // from an explicit "no" so RestinioHttpServer::start()'s "dual_stack only applies to
@@ -300,6 +305,25 @@ TEST(HttpServerConfigTest, InFlightBytesStructWinsElseDefault)
     // Unset (<=0) -> built-in default (this setting is not env-driven).
     raw.max_inflight_bytes = 0;
     EXPECT_EQ(buildHttpServerConfig(raw).maxInFlightBytes, 256U * 1024U * 1024U);
+}
+
+TEST(HttpServerConfigTest, ResponseContentEncodingFlagFollowsItsOwnCAbiField)
+{
+    // The C field has no sentinel: zero means off, not "module default". The request flag is the
+    // body decoder's and never reaches the transport.
+    auto raw = zeroedConfig();
+    raw.http_content_encoding_enabled = true;
+    raw.http_response_content_encoding_enabled = false;
+    EXPECT_FALSE(buildHttpServerConfig(raw).responseContentEncodingEnabled);
+
+    raw.http_content_encoding_enabled = false;
+    raw.http_response_content_encoding_enabled = true;
+    EXPECT_TRUE(buildHttpServerConfig(raw).responseContentEncodingEnabled);
+}
+
+TEST(HttpServerConfigTest, ResponseContentEncodingDefaultsToEnabled)
+{
+    EXPECT_TRUE(HttpServerConfig {}.responseContentEncodingEnabled);
 }
 
 TEST(HttpServerConfigTest, MaxConnectionsStructWinsElseDefault)
@@ -358,6 +382,7 @@ TEST(HttpServerConfigTest, StructValuesWin)
     std::snprintf(raw.global_prefix, sizeof(raw.global_prefix), "/wazuh-manager/");
     std::snprintf(raw.ca_path, sizeof(raw.ca_path), "/custom/ca.pem");
     std::snprintf(raw.ciphers, sizeof(raw.ciphers), "HIGH:!ADH");
+    std::snprintf(raw.groups, sizeof(raw.groups), "X25519:P-256");
 
     const auto config = buildHttpServerConfig(raw);
 
@@ -384,6 +409,7 @@ TEST(HttpServerConfigTest, StructValuesWin)
     EXPECT_EQ(config.globalPrefix, "/wazuh-manager/");
     EXPECT_EQ(config.caPath, "/custom/ca.pem");
     EXPECT_EQ(config.ciphers, "HIGH:!ADH");
+    EXPECT_EQ(config.groups, "X25519:P-256");
     EXPECT_EQ(config.verificationMode, ClientVerificationMode::Certificate);
 }
 
@@ -528,6 +554,51 @@ TEST(HttpServerTest, StartWithValidTls13CiphersuitesDoesNotThrowFromCipherSetup)
     }
 
     EXPECT_NO_THROW(server->stop());
+}
+
+// The groups are set on the context that both the start and the configuration test build, after the
+// certificate and key are known to be readable, so these cases need real key material.
+TEST(HttpServerTest, ValidateTlsMaterialRefusesGroupsTheLibraryRejects)
+{
+    auto certOpt = remoted::test::generateTestCertificate("rmt_groups_bad");
+    if (!certOpt)
+    {
+        GTEST_SKIP() << "openssl not available to generate a test certificate";
+    }
+    remoted::test::ScratchFileCleanup cleanup {{certOpt->certPath, certOpt->keyPath}};
+
+    HttpServerConfig config;
+    config.certificatePath = certOpt->certPath;
+    config.privateKeyPath = certOpt->keyPath;
+    config.groups = "X25519:NOT-A-GROUP";
+
+    try
+    {
+        remoted::http::validateTlsMaterial(config);
+        FAIL() << "Expected validateTlsMaterial() to refuse an unknown key exchange group";
+    }
+    catch (const std::exception& e)
+    {
+        EXPECT_NE(std::string {e.what()}.find("key exchange groups 'X25519:NOT-A-GROUP'"), std::string::npos)
+            << e.what();
+    }
+}
+
+TEST(HttpServerTest, ValidateTlsMaterialAcceptsSupportedGroups)
+{
+    auto certOpt = remoted::test::generateTestCertificate("rmt_groups_ok");
+    if (!certOpt)
+    {
+        GTEST_SKIP() << "openssl not available to generate a test certificate";
+    }
+    remoted::test::ScratchFileCleanup cleanup {{certOpt->certPath, certOpt->keyPath}};
+
+    HttpServerConfig config;
+    config.certificatePath = certOpt->certPath;
+    config.privateKeyPath = certOpt->keyPath;
+    config.groups = "X25519:P-256:P-384:P-521";
+
+    EXPECT_NO_THROW(remoted::http::validateTlsMaterial(config));
 }
 
 TEST(HttpServerTest, StopWithoutStartIsSafe)
@@ -2347,7 +2418,7 @@ TEST(HttpServerTest, DiagnosticsCountARealAdmissionShed)
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(26000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = cert.certPath();
     config.privateKeyPath = cert.keyPath();
     config.maxBodySize = 1U * MiB;
@@ -2402,7 +2473,7 @@ TEST(HttpServerTest, DiagnosticsCountARealConnection)
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(21000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = cert.certPath();
     config.privateKeyPath = cert.keyPath();
     config.maxBodySize = 1U * MiB;
@@ -2519,7 +2590,7 @@ TEST(HandshakeGuardTest, StalledHandshakesAreClosedAndTheirSlotsServeAnHonestCli
     auto server = makeHttpServer();
     addHealthRoute(*server);
 
-    auto config = handshakeGuardConfig(cert, static_cast<std::uint16_t>(36000 + (::getpid() % 5000)));
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
     config.readTimeoutSec = 1;
     config.maxParallelConnections = 4;
     config.maxHandshakesPerSource = 0; // the deadline alone is under test here
@@ -2572,7 +2643,7 @@ TEST(HandshakeGuardTest, PerSourceCapClosesTheExcessAtOnce)
     auto server = makeHttpServer();
     addHealthRoute(*server);
 
-    auto config = handshakeGuardConfig(cert, static_cast<std::uint16_t>(37000 + (::getpid() % 5000)));
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
     config.readTimeoutSec = 60; // far beyond the test: nothing here may be closed by the deadline
     config.maxParallelConnections = 16;
     config.maxHandshakesPerSource = 2;
@@ -2628,7 +2699,7 @@ TEST(HandshakeGuardTest, FailedHandshakesDoNotUnderflowTheConnectionLevel)
         },
         /*countAgainstBudget=*/false);
 
-    auto config = handshakeGuardConfig(cert, static_cast<std::uint16_t>(38000 + (::getpid() % 5000)));
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
     ASSERT_NO_THROW(server->start(config));
 
     for (int i = 0; i < 3; ++i)
@@ -2650,6 +2721,117 @@ TEST(HandshakeGuardTest, FailedHandshakesDoNotUnderflowTheConnectionLevel)
     EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
     EXPECT_EQ(openDuringRequest.load(), 1U) << "the level must count exactly the one live connection";
     EXPECT_EQ(server->diagnostics().handshakeTimeoutsTotal, 0U);
+
+    server->stop();
+}
+
+// Connections created at the same moment on several I/O threads, all from one address -- what a
+// fleet behind one load-balancer address sends. Each of them must leave the handshake counters
+// exactly as it found them: once the storm is over nothing may still be counted as handshaking, the
+// handshaking level may never exceed the open one, and the address must get its whole per-source share
+// back. A connection id shared by two live connections broke all three, one handshake slot at a time,
+// until the address was refused for good.
+TEST(HandshakeGuardTest, ConnectionStormLeavesNoHandshakeCounted)
+{
+    constexpr std::size_t kCap = 64;
+    constexpr std::size_t kClientThreads = 16;
+    constexpr std::size_t kRounds = 1000;
+
+    TempCert cert;
+    auto server = makeHttpServer();
+    addHealthRoute(*server);
+
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
+    config.ioThreads = 4;
+    config.concurrentAccepts = 16;
+    config.maxParallelConnections = 1024;
+    config.maxHandshakesPerSource = kCap; // above the 2 * kClientThreads the storm holds at once
+    config.readTimeoutSec = 10;
+    ASSERT_NO_THROW(server->start(config));
+
+    // The storm: each round holds two connections at once, then closes both, so the server's
+    // handshake fails on EOF. A sampler watches the two levels meanwhile.
+    std::atomic<bool> storming {true};
+    std::atomic<std::uint64_t> samples {0};
+    std::atomic<std::uint64_t> violations {0};
+    std::thread sampler(
+        [&]
+        {
+            while (storming)
+            {
+                const auto d = server->diagnostics();
+                ++samples;
+                if (d.connectionsHandshaking > d.connectionsOpen)
+                {
+                    ++violations;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds {1});
+            }
+        });
+
+    std::vector<std::thread> clients;
+    for (std::size_t t = 0; t < kClientThreads; ++t)
+    {
+        clients.emplace_back(
+            [port = config.port]
+            {
+                for (std::size_t r = 0; r < kRounds; ++r)
+                {
+                    StalledConnection first {port};
+                    StalledConnection second {port};
+                    first.close();
+                    second.close();
+                }
+            });
+    }
+    for (auto& client : clients)
+    {
+        client.join();
+    }
+    storming = false;
+    sampler.join();
+
+    const bool drained = eventually(
+        [&]
+        {
+            const auto d = server->diagnostics();
+            return d.connectionsOpen == 0U && d.connectionsHandshaking == 0U;
+        },
+        std::chrono::seconds {10});
+    const auto afterStorm = server->diagnostics();
+
+    // The address's share: kCap handshakes from 127.0.0.1 must be let in at once. Every unit the storm
+    // left behind refuses one of them.
+    std::vector<std::unique_ptr<StalledConnection>> held;
+    for (std::size_t i = 0; i < kCap; ++i)
+    {
+        held.push_back(std::make_unique<StalledConnection>(config.port));
+    }
+    const auto settled = [&]
+    {
+        const auto d = server->diagnostics();
+        const auto admitted =
+            d.connectionsHandshaking - std::min(d.connectionsHandshaking, afterStorm.connectionsHandshaking);
+        const auto refused = d.handshakeRejectedPerSourceTotal - afterStorm.handshakeRejectedPerSourceTotal;
+        return admitted + refused >= kCap;
+    };
+    const bool sharesSettled = eventually(settled);
+    const auto refusedAfterStorm =
+        server->diagnostics().handshakeRejectedPerSourceTotal - afterStorm.handshakeRejectedPerSourceTotal;
+    for (auto& connection : held)
+    {
+        connection->close();
+    }
+
+    EXPECT_TRUE(drained) << "after " << kClientThreads * kRounds * 2 << " connections, handshaking "
+                         << afterStorm.connectionsHandshaking << " and open " << afterStorm.connectionsOpen
+                         << " instead of 0 and 0";
+    EXPECT_EQ(violations.load(), 0U) << "connections.handshaking exceeded connections.open in " << violations.load()
+                                     << " of " << samples.load() << " samples";
+    EXPECT_TRUE(sharesSettled) << "did not observe all " << kCap
+                               << " held connections admitted or refused before the wait expired";
+    EXPECT_EQ(refusedAfterStorm, 0U) << refusedAfterStorm << " of " << kCap
+                                     << " handshakes from the address were refused after the storm";
 
     server->stop();
 }
@@ -2826,7 +3008,7 @@ TEST(HttpServerStreamingTest, StreamsAMultiChunkBodyByteExactly)
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(21000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     server->start(config);
@@ -2883,7 +3065,7 @@ TEST(HttpServerStreamingTest, ChunkSizeFollowsTheConfiguredValue)
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(22000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     config.streamChunkSize = kChunk;
@@ -2942,7 +3124,7 @@ TEST(HttpServerStreamingTest, AbortedTransferSendsNoTerminatorAndReleasesTheSour
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(23000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     server->start(config);
@@ -3051,7 +3233,7 @@ TEST(HttpServerStreamingTest, HealthyTransferOutlastingTheRequestTimeoutIsNotCut
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(25000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     config.streamChunkSize = kChunk;
@@ -3111,7 +3293,7 @@ TEST(HttpServerStreamingTest, TrickleReaderKeepsTheTransferAliveBeyondTheWriteTi
 
     HttpServerConfig config;
     config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
-    config.port = static_cast<std::uint16_t>(26000 + (::getpid() % 5000));
+    config.port = remoted::test::findFreePort();
     config.certificatePath = certOpt->certPath;
     config.privateKeyPath = certOpt->keyPath;
     config.streamChunkSize = kChunk;
@@ -3143,6 +3325,275 @@ TEST(HttpServerStreamingTest, TrickleReaderKeepsTheTransferAliveBeyondTheWriteTi
         << "the trickle was not slow enough to outlast the configured timers";
     EXPECT_TRUE(complete) << "a trickling reader was cut off; the per-write timer did not rearm";
     EXPECT_EQ(decoded, payload);
+}
+
+// ---------------------------------------------------------------------------
+// Response compression installed by the transport (CompressingResponder in buildRouter)
+// ---------------------------------------------------------------------------
+
+namespace
+{
+    constexpr auto OFFER_ZSTD = "Accept-Encoding: zstd\r\n";
+
+    std::size_t countOccurrences(const std::string& head, const std::string& lowerNeedle)
+    {
+        std::string lowered(head.size(), '\0');
+        std::transform(head.begin(), head.end(), lowered.begin(), [](unsigned char c) { return std::tolower(c); });
+        std::size_t count = 0;
+        for (auto pos = lowered.find(lowerNeedle); pos != std::string::npos; pos = lowered.find(lowerNeedle, pos + 1))
+        {
+            ++count;
+        }
+        return count;
+    }
+
+    std::size_t compressorReservation(std::uint64_t sizeHint)
+    {
+        return remoted::common::ZstdEncoder::estimateMemory(sizeHint) +
+               remoted::common::ZstdEncoder::inputBufferSize(sizeHint) +
+               remoted::common::ZstdEncoder::outputBufferSize(sizeHint);
+    }
+
+    class CompressionWiringTest : public ::testing::Test
+    {
+    protected:
+        void SetUp() override
+        {
+            m_cert = remoted::test::generateTestCertificate("rmt_compression_wiring");
+            if (!m_cert)
+            {
+                GTEST_SKIP() << "openssl not available to generate a test certificate";
+            }
+            m_cleanup = std::make_unique<remoted::test::ScratchFileCleanup>(
+                std::vector<std::string> {m_cert->certPath, m_cert->keyPath});
+        }
+
+        void TearDown() override
+        {
+            for (auto& server : m_servers)
+            {
+                server->stop();
+            }
+        }
+
+        // Built directly, not through buildHttpServerConfig(): the flag under test is set explicitly.
+        HttpServerConfig baseConfig()
+        {
+            HttpServerConfig config;
+            config.caPublicationRecordPath = ""; // not under test here (avoids the default var/run WARN, addendum §1)
+            config.port = remoted::test::findFreePort();
+            config.certificatePath = m_cert->certPath;
+            config.privateKeyPath = m_cert->keyPath;
+            config.responseContentEncodingEnabled = true;
+            return config;
+        }
+
+        // Starts a server whose POST /stream streams m_payload with its exact size as the hint.
+        void startStreaming(const HttpServerConfig& config, bool compressible = true)
+        {
+            auto server = makeHttpServer();
+            server->addRoute(
+                Method::Post,
+                "/stream",
+                [this, compressible](std::shared_ptr<const HttpRequest> request,
+                                     std::shared_ptr<IHttpResponder> responder)
+                {
+                    // `request` (and with it the admission reservation) is held until stream() returns.
+                    StreamResponse response;
+                    response.headers.emplace_back("Content-Type", "application/octet-stream");
+                    response.source = std::make_shared<BufferByteSource>(m_payload);
+                    response.compressible = compressible;
+                    response.sizeHint = m_payload.size();
+                    responder->stream(std::move(response));
+                },
+                /*countAgainstBudget=*/true,
+                ResponseMode::Streamable);
+            server->start(config);
+            m_servers.push_back(std::move(server));
+        }
+
+        std::string post(const HttpServerConfig& config, const std::string& extraHeaders)
+        {
+            return remoted::test::sendSignedRequest(
+                config.port, remoted::test::testAgentKey(), "/stream", "{}", /*readLimit=*/0, extraHeaders);
+        }
+
+        // Asserts a complete chunked body with no Content-Encoding, carrying m_payload as is.
+        void expectPlain(const std::string& raw)
+        {
+            ASSERT_FALSE(raw.empty()) << "no response from the server";
+            const auto [head, body] = remoted::test::splitResponse(raw);
+            EXPECT_FALSE(headerPresent(head, "content-encoding")) << head;
+            std::vector<std::size_t> sizes;
+            bool complete = false;
+            EXPECT_EQ(remoted::test::decodeChunked(body, sizes, complete), m_payload);
+            EXPECT_TRUE(complete);
+        }
+
+        // Asserts a complete chunked body labelled zstd exactly once that decodes to m_payload.
+        void expectCompressed(const std::string& raw)
+        {
+            ASSERT_FALSE(raw.empty()) << "no response from the server";
+            const auto [head, body] = remoted::test::splitResponse(raw);
+            EXPECT_TRUE(headerPresent(head, "transfer-encoding: chunked")) << head;
+            EXPECT_FALSE(headerPresent(head, "content-length:")) << head;
+            EXPECT_EQ(countOccurrences(head, "content-encoding:"), 1U) << head;
+            EXPECT_TRUE(headerPresent(head, "content-encoding: zstd")) << head;
+
+            std::vector<std::size_t> sizes;
+            bool complete = false;
+            const auto frame = remoted::test::decodeChunked(body, sizes, complete);
+            EXPECT_TRUE(complete) << "the terminating 0-length chunk is missing";
+            const auto always = [](std::size_t)
+            {
+                return true;
+            };
+            const auto decoded = remoted::common::zstdDecode(frame, always, always);
+            ASSERT_TRUE(std::holds_alternative<std::string>(decoded));
+            EXPECT_EQ(std::get<std::string>(decoded), m_payload);
+        }
+
+        const std::string m_payload = patternPayload(70000);
+        std::vector<std::unique_ptr<IHttpServer>> m_servers;
+        std::optional<remoted::test::TestCertificate> m_cert;
+        std::unique_ptr<remoted::test::ScratchFileCleanup> m_cleanup;
+    };
+} // namespace
+
+TEST_F(CompressionWiringTest, OfferedAndEnabledCompresses)
+{
+    auto config = baseConfig();
+    config.responseContentEncodingEnabled = true;
+    startStreaming(config);
+
+    expectCompressed(post(config, OFFER_ZSTD));
+}
+
+TEST_F(CompressionWiringTest, NotOfferedIsPlain)
+{
+    const auto config = baseConfig();
+    startStreaming(config);
+
+    expectPlain(post(config, ""));
+    expectPlain(post(config, "Accept-Encoding: gzip\r\n"));
+}
+
+TEST_F(CompressionWiringTest, ADisabledFlagIsPlain)
+{
+    auto config = baseConfig();
+    config.responseContentEncodingEnabled = false;
+    startStreaming(config);
+
+    expectPlain(post(config, OFFER_ZSTD));
+}
+
+TEST_F(CompressionWiringTest, ANotCompressibleHintIsPlain)
+{
+    const auto config = baseConfig();
+    startStreaming(config, /*compressible=*/false);
+
+    expectPlain(post(config, OFFER_ZSTD));
+}
+
+TEST_F(CompressionWiringTest, ABufferedRouteIgnoresTheOffer)
+{
+    const auto config = baseConfig();
+    auto server = makeHttpServer();
+    server->addRoute(Method::Post,
+                     "/stream",
+                     [](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> responder)
+                     { responder->send(HttpResponse::json(200, R"({"ok":true})")); });
+    server->start(config);
+    m_servers.push_back(std::move(server));
+
+    const auto raw = post(config, OFFER_ZSTD);
+    ASSERT_FALSE(raw.empty()) << "no response from the server";
+    const auto [head, body] = remoted::test::splitResponse(raw);
+    EXPECT_NE(head.find(" 200 "), std::string::npos) << head;
+    EXPECT_FALSE(headerPresent(head, "content-encoding")) << head;
+    EXPECT_EQ(body, R"({"ok":true})");
+}
+
+TEST_F(CompressionWiringTest, ABudgetAtItsMinimumIsPlain)
+{
+    auto config = baseConfig();
+    config.maxInFlightBytes = config.maxBodySize + 4096;
+    startStreaming(config);
+
+    expectPlain(post(config, OFFER_ZSTD));
+}
+
+TEST_F(CompressionWiringTest, ABudgetJustAboveTheFloorCompressesAndOneByteLessDoesNot)
+{
+    // While the handler streams, the budget holds the admission of the "{}" request (2 + 4096);
+    // compressing must still leave maxBodySize + 4096 free.
+    const auto admission = std::size_t {2} + 4096;
+    const auto reservation = compressorReservation(m_payload.size());
+
+    auto exact = baseConfig();
+    exact.responseContentEncodingEnabled = true;
+    exact.maxInFlightBytes = exact.maxBodySize + 4096 + reservation + admission;
+    startStreaming(exact);
+    expectCompressed(post(exact, OFFER_ZSTD));
+
+    auto oneLess = baseConfig();
+    oneLess.responseContentEncodingEnabled = true;
+    oneLess.maxInFlightBytes = exact.maxInFlightBytes - 1;
+    startStreaming(oneLess);
+    expectPlain(post(oneLess, OFFER_ZSTD));
+}
+
+TEST_F(CompressionWiringTest, RepeatedAcceptEncodingLinesAreReadAsOneList)
+{
+    auto config = baseConfig();
+    startStreaming(config);
+
+    // A zstd;q=0 on any line withdraws the offer, whatever its position or the spelling of the name.
+    expectPlain(post(config, "Accept-Encoding: zstd\r\nAccept-Encoding: zstd;q=0\r\n"));
+    expectPlain(post(config, "Accept-Encoding: zstd\r\naccept-encoding: zstd;q=0\r\n"));
+    // An offer on a later line counts as well.
+    expectCompressed(post(config, "Accept-Encoding: gzip\r\nAccept-Encoding: zstd\r\n"));
+}
+
+TEST_F(CompressionWiringTest, CompressionNeverTakesMoreThanHalfTheBudget)
+{
+    // A small body cap keeps the admission minimum (maxBodySize + 4096) below the half of the budget, so
+    // the half is the floor: after reserving, as many bytes as were taken must remain free.
+    const auto admission = std::size_t {2} + 4096;
+    const auto reservation = compressorReservation(m_payload.size());
+
+    auto exact = baseConfig();
+    exact.maxBodySize = 4096;
+    exact.maxInFlightBytes = 2 * (reservation + admission);
+    ASSERT_GT(exact.maxInFlightBytes / 2, exact.maxBodySize + 4096);
+    startStreaming(exact);
+    expectCompressed(post(exact, OFFER_ZSTD));
+
+    auto twoLess = baseConfig();
+    twoLess.maxBodySize = 4096;
+    twoLess.maxInFlightBytes = exact.maxInFlightBytes - 2;
+    startStreaming(twoLess);
+    expectPlain(post(twoLess, OFFER_ZSTD));
+}
+
+TEST_F(CompressionWiringTest, AnAgentShareLargerThanHalfTheBudgetStaysFree)
+{
+    const auto admission = std::size_t {2} + 4096;
+    const auto reservation = compressorReservation(m_payload.size());
+
+    auto exact = baseConfig();
+    exact.maxBodySize = 4096;
+    exact.maxInFlightBytes = 4 * (reservation + admission);
+    exact.agentByteShare = exact.maxInFlightBytes - (reservation + admission);
+    ASSERT_GT(exact.agentByteShare, exact.maxInFlightBytes / 2);
+    startStreaming(exact);
+    expectCompressed(post(exact, OFFER_ZSTD));
+
+    auto oneMore = exact;
+    oneMore.port = remoted::test::findFreePort();
+    oneMore.agentByteShare = exact.agentByteShare + 1;
+    startStreaming(oneMore);
+    expectPlain(post(oneMore, OFFER_ZSTD));
 }
 
 // ---------------------------------------------------------------------------
@@ -3210,7 +3661,7 @@ namespace
         // Starts a fresh server with the given raw prefix and the two canonical routes.
         void startServer(const std::string& rawPrefix)
         {
-            m_port = static_cast<std::uint16_t>(29000 + (::getpid() % 4000) + m_portOffset++);
+            m_port = remoted::test::findFreePort();
             m_server = makeHttpServer();
             m_server->addRoute(
                 Method::Get,
@@ -3261,7 +3712,6 @@ namespace
         }
 
         std::uint16_t m_port {0};
-        int m_portOffset {0};
         std::shared_ptr<IHttpServer> m_server;
         std::optional<remoted::test::TestCertificate> m_cert;
         std::unique_ptr<remoted::test::ScratchFileCleanup> m_cleanup;
@@ -3302,31 +3752,33 @@ TEST_F(GlobalPrefixTransportTest, HealthAnswersBothSpellingsUnderPrefix)
     EXPECT_EQ(statusOf(remoted::test::sendGetRequest(m_port, "/wazuh-manager?probe=1")), 200);
 }
 
-TEST_F(GlobalPrefixTransportTest, CaseVariantMatches)
+TEST_F(GlobalPrefixTransportTest, CaseVariantIs404)
 {
     startServer("/wazuh-manager/");
 
-    // Pinned RESTinio behavior (spike S3): express matching is case-insensitive. Same surface
-    // as today -- on authenticated routes the MAC covers the real bytes either way.
-    EXPECT_EQ(statusOf(remoted::test::sendGetRequest(m_port, "/WAZUH-MANAGER/")), 200);
+    // The router matches the target exactly as sent (spike S3): a case variant of the prefix
+    // or of the route is a different target.
+    const auto upper = remoted::test::sendGetRequest(m_port, "/WAZUH-MANAGER/");
+    EXPECT_EQ(statusOf(upper), 404);
+    EXPECT_NE(upper.find(R"({"error":"not_found"})"), std::string::npos) << upper;
+    EXPECT_EQ(statusOf(post("/wazuh-manager/ECHO")), 404);
 }
 
-TEST_F(GlobalPrefixTransportTest, PercentEncodedSpellingsRouteButTheTargetStaysRaw)
+TEST_F(GlobalPrefixTransportTest, PercentEncodedSpellingsAre404)
 {
     startServer("/wazuh-manager/");
 
-    // Pinned RESTinio behavior: the express router percent-DECODES ordinary bytes before
-    // matching ("%2D" == '-', so this spelling routes), while an encoded slash ("%2F") never
-    // becomes a path separator (spike S5, and the second assertion below). Predates the prefix
-    // -- it applies to every route equally -- and is harmless under the verbatim-MAC contract:
-    // the handler-observed target stays the RAW encoded bytes, so the MAC covers exactly what
-    // was sent either way.
+    // RESTinio's express router would percent-DECODE ordinary bytes before matching ("%2D" ==
+    // '-'); the server refuses any percent-encoded path, so only the exact spelling routes and
+    // the handlers, the auth gateway and the rate-limit gates only ever see that spelling.
     const auto encoded = post("/wazuh%2Dmanager/echo");
-    EXPECT_EQ(statusOf(encoded), 200);
-    EXPECT_NE(encoded.find("/wazuh%2Dmanager/echo"), std::string::npos)
-        << "the transport must never hand the decoded spelling to handlers/auth: " << encoded;
-
+    EXPECT_EQ(statusOf(encoded), 404);
+    EXPECT_NE(encoded.find(R"({"error":"not_found"})"), std::string::npos) << encoded;
+    EXPECT_EQ(statusOf(post("/wazuh-manager/%65cho")), 404);
     EXPECT_EQ(statusOf(post("/wazuh-manager%2Fecho")), 404);
+
+    // The exact spelling still routes, a '%' in the query included.
+    EXPECT_EQ(statusOf(post("/wazuh-manager/echo?q=%41")), 200);
 }
 
 TEST_F(GlobalPrefixTransportTest, IdentityPrefixBehavesAsToday)
@@ -3349,7 +3801,7 @@ TEST_F(GlobalPrefixTransportTest, IdentityPrefixBehavesAsToday)
 
 TEST_F(GlobalPrefixTransportTest, StartWithInvalidPrefixThrowsAndStaysStopped)
 {
-    m_port = static_cast<std::uint16_t>(29000 + (::getpid() % 4000) + 500);
+    m_port = remoted::test::findFreePort();
     m_server = makeHttpServer();
     m_server->addRoute(Method::Get,
                        "/",

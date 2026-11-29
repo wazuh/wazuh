@@ -81,7 +81,7 @@ static void test_agent_manager_endpoint_is_read_verbatim(void **state) {
     assert_int_equal(config_inst.server_type, SERVER_HOST_USED);
 }
 
-/* The shape InstallerScripts.vbs writes into a preserved 4.x file that has no <agent>
+/* The shape the installer writes into a preserved 4.x file that has no <agent>
  * block: <client><server><endpoint>, not <client><server><address>. */
 static void test_client_server_endpoint_upgraded_4x_file_is_read(void **state) {
     (void) state;
@@ -118,8 +118,8 @@ static void test_endpoint_wins_over_address_when_both_present(void **state) {
 /* Both a 5.x <agent><manager> block and a leftover 4.x <client><server> block
  * present in the same file -- e.g. a config-management tool wrote the new
  * block without cleaning up the old one. <agent> must win, matching
- * Read_Legacy_Client()'s address_taken gate (client-config.c), which skips
- * the legacy <server> block entirely once <agent> has resolved anything. */
+ * Settle_Legacy_Client() (legacy-client-manager.c), which drops the legacy
+ * <server> targets once <agent> has resolved anything. */
 static void test_agent_block_wins_over_legacy_client_block_when_both_present(void **state) {
     (void) state;
 

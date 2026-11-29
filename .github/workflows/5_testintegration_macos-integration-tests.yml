@@ -42,9 +42,9 @@ on:
       base_branch:
         description: 'Base branch'
         required: true
-        default: 'main'
+        default: '5.0.0'
       build_run_id:
-        description: 'Run ID of the build workflow to download artifacts from (optional)'
+        description: 'Build run ID to download from (optional; default: latest successful build on base_branch)'
         required: false
         default: ''
       module_name:
@@ -85,7 +85,6 @@ jobs:
     env:
       BRANCH_NAME: ${{ github.head_ref || github.ref_name }}
       BRANCH_BASE: ${{ github.base_ref || inputs.base_branch }}
-      BUILD_WORKFLOW: 5_builderpackage_agent-macos.yml
       PACKAGES_PATH: /tmp/packages
       AGENT_PKG_REGEXP: wazuh-agent_.*arm64.*\.pkg
     runs-on: macos-15
@@ -103,6 +102,7 @@ jobs:
         uses: ./.github/actions/download_package
         with:
           build_run_id: ${{ inputs.build_run_id }}
+          base_branch: ${{ inputs.base_branch }}
           producer_workflow: 5_builderpackage_agent-macos
           name_regexp: ${{ env.AGENT_PKG_REGEXP }}
           path: ${{ env.PACKAGES_PATH }}
@@ -177,9 +177,11 @@ jobs:
             --html=results.html --self-contained-html -vv
           EXIT_CODE=$?
           set -e
+          # Exit 5 is "no tests collected". Every (module, tier) row of the modules list selects at
+          # least one test on this platform, so an empty selection means a -k expression, a marker or
+          # a tier stopped matching: a run that tested nothing must not report success.
           if [ $EXIT_CODE -eq 5 ]; then
-            echo "No tests were selected for this configuration. Skipping."
-            exit 0
+            echo "::error::pytest selected no tests for ${{ inputs.module_name }} (${{ inputs.shard_name }})"
           fi
           exit $EXIT_CODE
 

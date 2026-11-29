@@ -364,10 +364,61 @@ stages:
     response:
       <<: *unsupported_media_type
 
+  # The body is a context the schema accepts: with no Content-Type the framework decodes it as JSON before the
+  # handler runs, so only a valid body reaches the Content-Type check. No token is issued.
+  - name: A valid JSON context sent with no Content-Type header
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/user/authenticate/run_as"
+      method: POST
+      headers:
+        Authorization: "Basic {basic_auth_context}"
+      data: '{{"user_name": "admin"}}'
+    response:
+      status_code: 415
+      json:
+        title: Unsupported Media Type
+        error: 6002
+      verify_response_with:
+        - function: tavern_utils:test_no_internal_details
+
+---
+test_name: 415 on a body sent with no content-type
+
+# The JSON routes get a body their schema accepts: with no Content-Type the framework decodes it as JSON and
+# validates it before the handler runs, so only a valid body reaches the Content-Type check (and nothing is created).
+marks:
+  - parametrize:
+      key: [method, path, body]
+      vals:
+        - ["POST", "/groups", '{{"group_id": "tavern_no_ctype"}}']
+        - ["PUT", "/groups/default/configuration", "x"]
+        # Accepts application/octet-stream, the type a request with no Content-Type is reported as
+        - ["PUT", "/cluster/master-node/configuration", "<wazuh_config/>"]
+        - ["POST", "/security/users", '{{"username": "tavern_no_ctype", "password": "Tavern_NoCtype_1!"}}']
+
+stages:
+  - name: A body with no Content-Type header
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
+      method: "{method}"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      data: "{body}"
+    response:
+      status_code: 415
+      json:
+        title: Unsupported Media Type
+        error: 6002
+      verify_response_with:
+        - function: tavern_utils:test_no_internal_details
+
 ---
 test_name: 404 on routes the spec does not declare
 
 marks:
+  - undeclared_route
   - parametrize:
       key: path
       vals:
@@ -390,20 +441,120 @@ stages:
       method: GET
       headers:
         Authorization: "Bearer {test_login_token}"
-    response: &not_found
+    response:
       status_code: 404
       json:
         title: Not Found
       verify_response_with:
         - function: tavern_utils:test_no_internal_details
 
-  - name: Without a token, the same answer
+  - name: Without a token, the route is not disclosed
     request:
       verify: False
       url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
       method: GET
     response:
-      <<: *not_found
+      status_code: 401
+      json:
+        title: Unauthorized
+        detail: No authorization token provided
+      verify_response_with:
+        - function: tavern_utils:test_no_internal_details
+
+  - name: With an invalid token, the route is not disclosed
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
+      method: GET
+      headers:
+        Authorization: "Bearer invalid"
+    response:
+      status_code: 401
+      json:
+        title: Unauthorized
+        detail: Invalid token
+      verify_response_with:
+        - function: tavern_utils:test_no_internal_details
+
+---
+test_name: A declared route written with a trailing slash is not redirected
+
+marks:
+  - undeclared_route
+  - parametrize:
+      key: [method, path]
+      vals:
+        - ["GET", "/agents/"]
+        - ["GET", "/security/users/"]
+        - ["DELETE", "/cluster/status/"]
+
+stages:
+  - name: Without a token
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
+      method: "{method}"
+      # A followed 307 would land on the declared route and answer 401 as well. tavern only follows
+      # redirects under --tavern-always-follow-redirects, so say it here instead of relying on that
+      follow_redirects: False
+    response:
+      status_code: 401
+      json:
+        title: Unauthorized
+        detail: No authorization token provided
+
+  - name: With an invalid token
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
+      method: "{method}"
+      follow_redirects: False
+      headers:
+        Authorization: "Bearer invalid"
+    response:
+      status_code: 401
+      json:
+        title: Unauthorized
+        detail: Invalid token
+
+---
+test_name: An Expect header does not tell an undeclared route from a declared one
+
+marks:
+  - undeclared_route
+  - parametrize:
+      key: path
+      vals:
+        - /agents
+        - /nope
+
+stages:
+  - name: Without a token
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
+      method: GET
+      headers:
+        Expect: foo
+    response:
+      status_code: 401
+      json:
+        title: Unauthorized
+        detail: No authorization token provided
+
+  - name: With an invalid token
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}{path}"
+      method: GET
+      headers:
+        Expect: foo
+        Authorization: "Bearer invalid"
+    response:
+      status_code: 401
+      json:
+        title: Unauthorized
+        detail: Invalid token
 
 ---
 test_name: Security headers on success and error responses
@@ -421,7 +572,7 @@ stages:
       headers: &security_headers
         x-content-type-options: nosniff
         x-frame-options: deny
-        content-security-policy: none
+        content-security-policy: "default-src 'none'; frame-ancestors 'none'"
         cache-control: no-store
         referrer-policy: no-referrer, strict-origin-when-cross-origin
         strict-transport-security: max-age=63072000; includeSubdomains
@@ -873,7 +1024,7 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
     response:
-      status_code: 400
+      status_code: 404
       json:
         error: 1006
 
