@@ -123,14 +123,24 @@ FILE *__wrap_w_fopen_nofollow(const char * basedir, const char * filename, const
     check_expected(basedir);
     check_expected(filename);
     check_expected(mode);
-    return mock_type(FILE *);
+    FILE *ret = mock_type(FILE *);
+    const int error = mock_type(int);
+    if (ret == NULL && error != 0) {
+        errno = error;
+    }
+    return ret;
 }
 
 void expect_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode, FILE *ret) {
+    expect_w_fopen_nofollow_errno(basedir, filename, mode, ret, 0);
+}
+
+void expect_w_fopen_nofollow_errno(const char * basedir, const char * filename, const char * mode, FILE *ret, int error) {
     expect_string(__wrap_w_fopen_nofollow, basedir, basedir);
     expect_string(__wrap_w_fopen_nofollow, filename, filename);
     expect_string(__wrap_w_fopen_nofollow, mode, mode);
     will_return(__wrap_w_fopen_nofollow, ret);
+    will_return(__wrap_w_fopen_nofollow, error);
 }
 
 FILE *__wrap_w_fopen_regular(const char * pathname, const char * mode) {
@@ -201,13 +211,13 @@ off_t __wrap_FileSize(const char * path) {
     return mock();
 }
 #else
-DWORD __wrap_FileSizeWin(const char * file) {
+int64_t __wrap_FileSizeWin(const char * file) {
     check_expected(file);
     return mock();
 }
 #endif
 
-void expect_FileSize(const char *path, int ret) {
+void expect_FileSize(const char *path, int64_t ret) {
 #ifndef WIN32
     expect_string(__wrap_FileSize, path, path);
     will_return(__wrap_FileSize, ret);

@@ -25,6 +25,19 @@ For module overview and architecture, see [File Integrity Monitoring Overview](R
 
 ---
 
+## sregex patterns
+
+With `type="sregex"`, `nodiff` and `ignore` take an `sregex` pattern (`OSMatch` internally), and so does the `restrict` attribute of `directories`. It is not a regular expression:
+
+- `|` separates alternatives. The pattern matches when any alternative matches.
+- `^` at the start of an alternative anchors it to the start, and `$` at its end anchors it to the end. Without them, the alternative matches anywhere.
+- `!` as the first character of the whole pattern negates it: the pattern matches when no alternative matches.
+- Every other character is literal, including `.`, `*` and `\`. There are no escapes, character classes or wildcards: `\.pem$` matches only paths that end in `\.pem`, so write `.pem$`.
+- Matching is case-insensitive.
+- Patterns are matched against the full path of the file or directory, for example `/etc/ssl/private/server.key`.
+
+---
+
 ## Configuration Options
 
 ### diff
@@ -47,12 +60,12 @@ Configures diff-related settings for change reporting. This block contains sub-e
 
 #### diff > disk_quota
 
-Limits the total size of the `queue/diff/local` folder, which holds compressed file snapshots used for diff operations when `report_changes` is enabled. Once the limit is reached, diff information is suppressed from alerts until disk usage drops below the threshold.
+Limits the total size of the compressed snapshots used for diff operations when `report_changes` is enabled. They are stored under `queue/diff/file` (files) and `queue/diff/registry` (registry values). Once the limit is reached, diff information is suppressed from alerts until disk usage drops below the threshold.
 
 | Sub-element | Default | Allowed values | Description |
 |---|---|---|---|
 | `enabled` | `yes` | `yes`, `no` | Enable or disable the disk quota limit |
-| `limit` | `1GB` | Any positive number followed by `KB`, `MB`, or `GB` | Maximum allowed size |
+| `limit` | `1GB` | Any positive number followed by `KB`, `MB`, `GB` or `TB` (a bare number is KB; minimum 1 KB) | Maximum allowed size |
 
 #### diff > file_size
 
@@ -61,18 +74,18 @@ Limits the maximum individual file size eligible for diff reporting. Files excee
 | Sub-element | Default | Allowed values | Description |
 |---|---|---|---|
 | `enabled` | `yes` | `yes`, `no` | Enable or disable the per-file size limit |
-| `limit` | `50MB` | Any positive number followed by `KB`, `MB`, or `GB` | Maximum file size for diff |
+| `limit` | `50MB` | Any positive number followed by `KB`, `MB`, `GB` or `TB` (a bare number is KB; minimum 1 KB) | Maximum file size for diff |
 
 #### diff > nodiff
 
 List of files (one per line) for which diff content must never be computed or sent in alerts. This prevents sensitive data — such as private keys, credentials, or database config files — from leaking through alerts.
 
 - **Allowed values:** Any file path
-- **Attribute: `type`** — `sregex` to use a regex pattern to match multiple files
+- **Attribute: `type`** — `sregex` to match multiple files with an [`sregex` pattern](#sregex-patterns)
 
 ```xml
 <nodiff>/etc/ssl/private.key</nodiff>
-<nodiff type="sregex">\.key$|\.pem$|password</nodiff>
+<nodiff type="sregex">.key$|.pem$|password</nodiff>
 ```
 
 #### diff > registry_nodiff (Windows only)
@@ -133,9 +146,9 @@ Defines which directories to monitor. This is the primary configuration element 
 | `check_mtime` | `yes` | `yes`, `no` | Check the file modification time. |
 | `check_inode` | `yes` | `yes`, `no` | Check the file inode. Available on UNIX. On Windows, inode is always `0`. |
 | `check_device` | `yes` | `yes`, `no` | Check the file device identifier. Available on UNIX only. |
-| `restrict` | N/A | `sregex` | Limit monitoring to files whose names match the given regex. |
+| `restrict` | N/A | `sregex` | Limit monitoring to files whose full path matches the given [`sregex` pattern](#sregex-patterns). |
 | `tags` | N/A | Comma-separated strings | Attach custom tags to all alerts from this directory. |
-| `recursion_level` | `256` | Integer `0`–`320` | Maximum recursion depth. `0` means only the top-level directory is monitored. |
+| `recursion_level` | `256` | Integer `0`–`320` | Maximum recursion depth. `0` means only the top-level directory is monitored. A value above `320` is replaced by `syscheck.default_max_depth`, not clamped. |
 | `follow_symbolic_link` | `no` | `yes`, `no` | UNIX only. When enabled, symbolic links are followed and the linked content is monitored. When disabled, the link itself is monitored. |
 
 #### Attribute Precedence Rules
@@ -175,7 +188,7 @@ Disables or enables the entire syscheck module.
 
 ### file_limit
 
-Sets a hard cap on the number of files FIM can monitor. Once the database reaches this limit, newly discovered files are ignored until the count drops below it.
+Sets a hard cap on the number of files FIM can monitor. Once the database reaches this limit, newly discovered files are not added to the database until the count drops below it (events for them may still be generated).
 
 ```xml
 <file_limit>
@@ -187,7 +200,7 @@ Sets a hard cap on the number of files FIM can monitor. Once the database reache
 | Sub-element | Default | Allowed values | Description |
 |---|---|---|---|
 | `enabled` | `yes` | `yes`, `no` | Enable or disable the file limit |
-| `entries` | `100000` | Integer `1`–`2147483647` | Maximum number of files to monitor |
+| `entries` | `100000` | Integer `1`–`2147483647` | Maximum number of files to monitor. Values outside this range are accepted silently (not rejected at validation) |
 
 ---
 
@@ -196,7 +209,7 @@ Sets a hard cap on the number of files FIM can monitor. Once the database reache
 Sets how often syscheck runs a full scheduled scan, in seconds.
 
 - **Default value:** `43200` (12 hours)
-- **Allowed values:** Any positive integer (seconds)
+- **Allowed values:** Any positive integer (seconds). A value of `0` or an absurdly large one is accepted silently, not rejected
 
 ```xml
 <frequency>43200</frequency>
@@ -210,7 +223,7 @@ Files or directories to exclude from monitoring and scanning. Paths that match i
 
 - **Default value:** Varies by OS
 - **Allowed values:** Any file or directory path
-- **Attribute: `type`** — `sregex` to use a regex pattern
+- **Attribute: `type`** — `sregex` to match paths with an [`sregex` pattern](#sregex-patterns)
 
 ```xml
 <ignore>/etc/mtab</ignore>
@@ -287,7 +300,7 @@ On Linux, `-20` is highest priority and `19` is lowest. On Windows, values are m
 
 ### registry_ignore (Windows only)
 
-Registry entries to exclude from processing. Ignored keys and values are skipped during enumeration, so no events are generated for them and no further processing is performed.
+Registry keys to exclude from processing. Ignored keys are skipped during enumeration, so no events are generated for them and no further processing is performed. To exclude values by name, use `registry_ignore_value`, which takes the same `arch` and `type` attributes.
 
 - **Attribute: `arch`** — `32bit` (default), `64bit`, `both`
 - **Attribute: `type`** — `sregex` to use a regex pattern
@@ -306,6 +319,29 @@ only to the one it was written for.
 The `arch` of an ignore entry must equal the `arch` of the `<windows_registry>` entry it is meant to
 filter, and both default to `32bit`. An ignore written with `arch="64bit"` alone never matches a
 monitored entry left at the default, and nothing warns about it.
+
+---
+
+### registry_ignore_value (Windows only)
+
+Registry values to exclude from processing. Where `registry_ignore` skips whole keys, this skips
+individual values: the key and its other values are still monitored, and no event is generated for
+an ignored value.
+
+- **Attribute: `arch`** — `32bit` (default), `64bit`, `both`
+- **Attribute: `type`** — `sregex` to use a regex pattern
+
+```xml
+<registry_ignore_value>HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\W32Time\Config\LastKnownGoodTime</registry_ignore_value>
+<registry_ignore_value type="sregex">\\LastWrite</registry_ignore_value>
+```
+
+Each value is matched as `<key path>\<value name>`. Plain entries are a **case-insensitive prefix**
+of that string, so an entry that ends in the key path alone ignores every value of that key (and of
+its subkeys) while still reporting changes to the keys themselves. `type="sregex"` uses the same
+`OSMatch` syntax as `registry_ignore` and also applies to every monitored registry entry. The `arch`
+rule of `registry_ignore` applies too: the ignore entry must have the `arch` of the
+`<windows_registry>` entry it filters.
 
 ---
 
@@ -332,7 +368,7 @@ Sets a hard cap on the number of registry entries FIM can monitor.
 Restricts scheduled scans to a specific day of the week. One entry per line.
 
 - **Default value:** N/A
-- **Allowed values:** Day name (e.g., `monday`, `thursday`)
+- **Allowed values:** Day name or abbreviation (e.g., `monday`, `thu`), `weekdays` or `weekends`
 
 ```xml
 <scan_day>thursday</scan_day>
@@ -427,8 +463,8 @@ Controls how the agent synchronizes its local FIM database with the manager to e
 | Parameter | Default | Allowed values | Description |
 |---|---|---|---|
 | `enabled` | `yes` | `yes`, `no` | Enable or disable FIM synchronization persistence. When disabled, FIM only generates stateless events. |
-| `interval` | `300` (5 minutes) | Any integer ≥ 1, with optional suffix `s`, `m`, `h`, `d` | How often the agent initiates a sync with the manager. |
-| `integrity_interval` | `86400` (24h)| Any integer ≥ 1, with optional suffix `s`, `m`, `h`, `d` | How often the agent performs a full integrity validation by comparing checksums with the manager. |
+| `interval` | `300` (5 minutes) | Any integer ≥ 1, with optional suffix `s`, `m`, `h`, `d`, `w` | How often the agent initiates a sync with the manager. |
+| `integrity_interval` | `86400` (24h)| Any integer ≥ 1, with optional suffix `s`, `m`, `h`, `d`, `w` | How often the agent performs a full integrity validation by comparing checksums with the manager. |
 
 **Note:** Database files are stored at fixed paths: `queue/fim/db/fim.db` and `queue/fim/db/fim_sync.db`.
 
@@ -467,7 +503,7 @@ Configures who-data monitoring options. When a directory is monitored with `whod
 How often (in seconds) the Windows agent checks that Local Audit Policies and SACLs for who-data monitored directories are still correctly configured.
 
 - **Default value:** `300`
-- **Allowed values:** Integer `1`–`9999`
+- **Allowed values:** A non-negative integer (digits only). The agent checks only that the value is numeric; no upper bound is enforced. `0` means the default (`300`)
 
 ```xml
 <windows_audit_interval>300</windows_audit_interval>
@@ -651,7 +687,7 @@ For environments that require full audit trails on critical configuration files:
   <!-- Protect private key from diff leaking -->
   <diff>
     <nodiff>/etc/ssl/private.key</nodiff>
-    <nodiff type="sregex">\.pem$|\.key$</nodiff>
+    <nodiff type="sregex">.pem$|.key$</nodiff>
     <disk_quota>
       <enabled>yes</enabled>
       <limit>2GB</limit>
@@ -750,7 +786,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 3. Modify the content of `test.txt`.
 4. Wait for the next scheduled scan.
 
-**Expected result:** An alert with rule ID `550` (integrity checksum changed) is generated. The alert includes the modified file path, the changed attributes (hash, size, mtime), and the agent name.
+**Expected result:** A modified event is generated. The event includes the modified file path, the changed attributes (hash, size, mtime), and the agent name.
 
 ### UC-02: Detect new file creation
 
@@ -770,7 +806,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 2. Create a new file `newfile.txt` inside `/tmp/fim-test`.
 3. Wait for the next scheduled scan.
 
-**Expected result:** An alert with rule ID `554` (file added to the system) is generated with the new file's path and attributes.
+**Expected result:** An added event is generated with the new file's path and attributes.
 
 ### UC-03: Detect file deletion
 
@@ -781,7 +817,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 2. Delete the file.
 3. Wait for the next scheduled scan.
 
-**Expected result:** An alert with rule ID `553` (file deleted) is generated.
+**Expected result:** A deleted event is generated.
 
 ### UC-04: Real-time monitoring - immediate change detection
 
@@ -815,7 +851,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 1. Create `/tmp/fim-whodata` and wait for FIM to begin monitoring.
 2. As a specific user (e.g., `www-data`), modify a file inside the directory.
 
-**Expected result:** The generated alert includes `audit.effective_user.name`, `audit.process.name`, and `audit.process.id` fields identifying the user and process that made the change.
+**Expected result:** The generated alert includes `data.file.audit.effective_name`, `data.file.audit.process_name`, and `data.file.audit.process_id` fields (all who-data fields live under `data.file.audit.*`) identifying the user and process that made the change.
 
 ### UC-06: nodiff - sensitive file content not leaked
 
@@ -874,7 +910,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 2. Create an 11th file.
 3. Wait for the next scheduled scan.
 
-**Expected result:** No alert is generated for the 11th file. A warning log entry indicates the database limit has been reached.
+**Expected result:** Events are still generated for all the files found, including the 11th, even though the database holds only 10 entries. A warning log entry indicates the database limit has been reached.
 
 ### UC-09: Windows registry change detection
 
@@ -967,7 +1003,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 
 **Use `tags` to enrich alerts.** Adding descriptive tags to directory and registry entries (e.g., `tags="critical-config,pci-dss"`) makes downstream alert triage and SIEM correlation significantly faster.
 
-**Test `ignore` rules with regex carefully.** The `sregex` type uses POSIX extended regex. Always validate patterns against real file paths before deploying to production to avoid accidentally suppressing genuine alerts.
+**Test `sregex` patterns carefully.** `sregex` is not a regular expression (see [sregex patterns](#sregex-patterns)). A pattern written as a regex, such as `\.tmp$`, only matches paths that end in a literal `\.tmp`: an `ignore` or `nodiff` rule with it misses the files it was written for, and a `restrict` with it drops them. Always validate patterns against real file paths before deploying to production to avoid accidentally suppressing genuine alerts.
 
 ---
 
@@ -989,7 +1025,7 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 ### Who-data showing no user information
 
 - On Linux with `ebpf`: verify the kernel version supports eBPF (4.4+ recommended; 5.x+ for full support). If unsupported, set `<provider>audit</provider>`.
-- On Linux with `audit`: confirm `auditd` is installed and running. Check that `<startup_healthcheck>yes</startup_healthcheck>` did not report failures in the agent log.
+- On Linux with `audit`: confirm `auditd` is installed and running, and that the agent can restart it through `service auditd restart` or, on EL images without `initscripts-service`, `/usr/libexec/initscripts/legacy-actions/auditd/restart`. Check that `<startup_healthcheck>yes</startup_healthcheck>` did not report failures in the agent log.
 - On Windows: verify that `whodata="yes"` is set and that the Windows agent has sufficient permissions to configure SACLs.
 
 ### High CPU usage during scans

@@ -15,8 +15,6 @@
 #include "logcollector.h"
 #include "execd.h"
 #include "wmodules.h"
-#include "sysInfo.h"
-#include "sym_load.h"
 #include "os_net.h"
 #include "dll_load_notify.h"
 #include "startup_gate_op.h"
@@ -67,10 +65,6 @@ void wm_lifecycle_lock_init(void)
  * while stop_wmodules() is still joining module threads, so a slow shutdown
  * doesn't look hung to the SCM (issue 38428, defect #7). */
 extern void report_stop_progress(DWORD checkpoint, DWORD wait_hint_ms);
-
-void *sysinfo_module = NULL;
-sysinfo_networks_func sysinfo_network_ptr = NULL;
-sysinfo_free_result_func sysinfo_free_result_ptr = NULL;
 
 /** Prototypes **/
 int Start_win32_Syscheck();
@@ -322,7 +316,92 @@ STATIC void wm_start_modules_unless_shutting_down(void)
     LeaveCriticalSection(&wm_lifecycle_lock);
 }
 
-/* Locally start (after service/win init) */
+/* Runs the configuration readers whose failure makes local_start() exit, with the same checks; keep the
+ * two in sync. Like `wazuh-agentd -t` on Linux, it tests the configuration only: the client keys, the
+ * internal options local_start() reads itself and the syscheck section (Start_win32_Syscheck() only warns
+ * and disables FIM when it is wrong) are left out. Each reader logs its own reason. The internal options a
+ * reader reads end the process when they are out of range, before the caller can log the refusal; the
+ * agent is left running anyway. */
+STATIC bool config_readers_accept(const char *cfg)
+{
+    if (File_DateofChange(cfg) < 0) {
+        merror("Configuration file '%s' not found", cfg);
+        return false;
+    }
+
+    if (ClientConf(cfg) < 0 || !w_agent_validate_manager_address(agt, NULL)) {
+        merror(CONFIG_ERROR, cfg);
+        return false;
+    }
+
+    if (!Validate_IPv6_Link_Local_Interface(agt->server)) {
+        merror(AG_INV_INT);
+        merror(CONFIG_ERROR, cfg);
+        return false;
+    }
+
+    if (!w_agent_validate_ssl_ca(agt)) {
+        merror(CONFIG_ERROR, cfg);
+        return false;
+    }
+
+    /* ExecdConfig() exits on a file it cannot parse, but ClientConf() parsed the same file just above:
+     * that only happens if the file changes in between, and the agent is then left running anyway. */
+    if (ExecdConfig(cfg) < 0) {
+        merror(CONFIG_ERROR, cfg);
+        return false;
+    }
+
+    w_msg_hash_queues_init();
+
+    if (LogCollectorConfig(cfg) < 0 || wm_config() < 0) {
+        merror(CONFIG_ERROR, cfg);
+        return false;
+    }
+
+    return true;
+}
+
+/* Tells whether the configuration file is valid XML, logging why when it is not. It runs before logging is
+ * set up: the plain_ variant, unlike merror(), does not set it up by reading this same file. */
+bool config_file_parses(const char *cfg)
+{
+    OS_XML xml;
+    const bool parses = (OS_ReadXML(cfg, &xml) >= 0);
+
+    if (!parses) {
+        plain_merror(XML_ERROR, cfg, xml.err, xml.err_line);
+    }
+
+    OS_ClearXML(&xml);
+    return parses;
+}
+
+/* Tells whether a start would accept the configuration, without starting anything. Sets up logging and the
+ * process as local_start() does before it reads the configuration. The file must parse: os_logging_config(),
+ * run by w_logging_init(), ends the process on one that does not. It still ends the process on an invalid
+ * <logging><log_format>, and then the agent is left running anyway. */
+bool local_config_readers_accept(void)
+{
+    WSADATA wsaData;
+
+    w_logging_init();
+
+    if (WSAStartup(MAKEWORD(2, 0), &wsaData) != 0) {
+        merror("WSAStartup() failed");
+        return false;
+    }
+
+    os_calloc(1, sizeof(agent), agt);
+
+    const bool accepted = config_readers_accept(WAZUHCONF);
+
+    WSACleanup();
+    return accepted;
+}
+
+/* Locally start (after service/win init). config_readers_accept() runs the configuration readers this
+ * function exits on; a reader added or removed here must be added or removed there too. */
 int local_start()
 {
     // This must be always the first instruction
@@ -339,12 +418,6 @@ int local_start()
     while (debug_level != 0) {
         nowDebug();
         debug_level--;
-    }
-
-    if (sysinfo_module = so_get_module_handle("sysinfo"), sysinfo_module)
-    {
-        sysinfo_free_result_ptr = so_get_function_sym(sysinfo_module, "sysinfo_free_result");
-        sysinfo_network_ptr = so_get_function_sym(sysinfo_module, "sysinfo_networks");
     }
 
     /* Initialize logging module*/
@@ -369,13 +442,7 @@ int local_start()
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 
-    if (!(agt->server && agt->server[0].rip)) {
-        merror(AG_INV_IP);
-        mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
-    }
-
-    if (!Validate_Address(agt->server)){
-        merror(AG_INV_MNGIP, agt->server[0].rip);
+    if (!w_agent_validate_manager_address(agt, NULL)) {
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 
@@ -407,32 +474,41 @@ int local_start()
      * across both platforms and this caller must not collapse TRANSIENT and PERMANENT into the
      * same outcome the way a bare "!= 0" check would. A token the manager does not accept yet
      * (W_TOKEN_BOOTSTRAP_PENDING) is retried the same way, but only for
-     * W_TOKEN_BOOTSTRAP_PENDING_WINDOW_S.
+     * W_TOKEN_BOOTSTRAP_PENDING_WINDOW_S, as is a refused password. Refusals the manager's
+     * state can change come back TRANSIENT and retry here too.
      *
      * Only a token that was present and (after any transient retries) still failed does this. An
      * install with no token at all returns W_TOKEN_BOOTSTRAP_DONE from the gate, so the normal
-     * enrollment loop still gets its chance -- as do an agent already holding an anchor and one
-     * already enrolled.
+     * enrollment loop still gets its chance -- as does an agent already holding an anchor. An
+     * agent already enrolled only tries to install the anchor, and gets DONE whatever the
+     * outcome: it has no enrollment for this gate to protect.
      *
      * 0/0 for uid/gid: Windows runs the service as one account from start to finish, so
      * neither file the bootstrap writes is handed over to a second user (token_bootstrap.c). */
     const bool anchor_before = (IsFile(AGENT_ANCHOR_CA) == 0);
     int token_bootstrap_delay = 0;
     time_t token_pending_since = 0;
+    time_t token_window_seen = 0;
     w_token_bootstrap_result_t token_bootstrap_result;
 
     while ((token_bootstrap_result =
                 w_token_bootstrap_bound_pending(w_agent_token_bootstrap(0, 0), &token_pending_since,
                                                 w_get_monotonic_time())) == W_TOKEN_BOOTSTRAP_TRANSIENT) {
+        /* Restart the ramp for each pending window, so one opened at retry_max still gets several tries. */
+        if (token_pending_since != 0 && token_pending_since != token_window_seen) {
+            token_window_seen = token_pending_since;
+            token_bootstrap_delay = 0;
+        }
+
         if (token_bootstrap_delay < agt->enrollment.retry_max) {
             token_bootstrap_delay += agt->enrollment.retry_delta;
         }
-        mdebug1("Token bootstrap: transient failure, retrying in %d seconds.", token_bootstrap_delay);
+        mdebug1("Token bootstrap: not finished, retrying in %d seconds.", token_bootstrap_delay);
         sleep(token_bootstrap_delay);
     }
 
     if (token_bootstrap_result == W_TOKEN_BOOTSTRAP_PERMANENT) {
-        merror_exit("Enrollment-token bootstrap failed; refusing to enroll unverified.");
+        merror_exit("Enrollment-token bootstrap failed: %s", w_agent_token_bootstrap_failure());
     }
 
     /* Only when this boot is the one that created the anchor. ClientConf() resolved the TLS
@@ -447,6 +523,13 @@ int local_start()
     if (!anchor_before && IsFile(AGENT_ANCHOR_CA) == 0) {
         w_agent_resolve_ssl_posture(agt);
     }
+
+    /* The CA check above may have been deferred to this point (agentd.c does the same). */
+    if (!anchor_before && !w_agent_validate_ssl_ca(agt)) {
+        mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
+    }
+
+    w_agent_warn_unverified_without_anchor(agt);
 
     if (agt->notify_time == 0) {
         agt->notify_time = NOTIFY_TIME;
@@ -626,10 +709,6 @@ int local_start()
         }
 
         sleep(1);
-    }
-
-    if (sysinfo_module){
-        so_free_library(sysinfo_module);
     }
 
     WSACleanup();
@@ -854,80 +933,6 @@ int StartMQPredicated(__attribute__((unused)) const char *path, __attribute__((u
 int MQReconnectPredicated(__attribute__((unused)) const char *path, __attribute__((unused)) bool (fn_ptr)())
 {
     return (0);
-}
-
-char *get_agent_ip_legacy_win32()
-{
-    char agent_ip[IPSIZE + 1] = { '\0' };
-    cJSON *object;
-
-    if (sysinfo_network_ptr && sysinfo_free_result_ptr) {
-        const int error_code = sysinfo_network_ptr(&object);
-        if (error_code == 0) {
-            if (object) {
-                const cJSON *iface = cJSON_GetObjectItem(object, "iface");
-                if (iface) {
-                    const int size_ids = cJSON_GetArraySize(iface);
-                    for (int i = 0; i < size_ids; ++i){
-                        const cJSON *element = cJSON_GetArrayItem(iface, i);
-                        if(!element) {
-                            continue;
-                        }
-                        cJSON *gateway = cJSON_GetObjectItem(element, "gateway");
-                        if(gateway && cJSON_GetStringValue(gateway) && 0 != strcmp(gateway->valuestring, " ")) {
-
-                            const char * primaryIpType = NULL;
-                            const char * secondaryIpType = NULL;
-
-                            if (strchr(gateway->valuestring, ':') != NULL) {
-                                // Assume gateway is IPv6. IPv6 IP will be prioritary
-                                primaryIpType = "IPv6";
-                                secondaryIpType = "IPv4";
-                            } else {
-                                // Assume gateway is IPv4. IPv4 IP will be prioritary
-                                primaryIpType = "IPv4";
-                                secondaryIpType = "IPv6";
-                            }
-
-                            const cJSON * ip = cJSON_GetObjectItem(element, primaryIpType);
-                            if (!ip) {
-                                ip = cJSON_GetObjectItem(element, secondaryIpType);
-                                if (!ip) {
-                                    continue;
-                                }
-                            }
-                            const int size_proto_interfaces = cJSON_GetArraySize(ip);
-                            for (int j = 0; j < size_proto_interfaces; ++j) {
-                                const cJSON *element_ip = cJSON_GetArrayItem(ip, j);
-                                if(!element_ip) {
-                                    continue;
-                                }
-                                cJSON *address = cJSON_GetObjectItem(element_ip, "address");
-                                if (address && cJSON_GetStringValue(address))
-                                {
-                                    strncpy(agent_ip, address->valuestring, IPSIZE);
-                                    break;
-                                }
-                            }
-                            if (*agent_ip != '\0') {
-                                break;
-                            }
-                        }
-                    }
-                }
-                sysinfo_free_result_ptr(&object);
-            }
-        }
-        else {
-            merror("Unable to get system network information. Error code: %d.", error_code);
-        }
-    }
-
-    if (strchr(agent_ip, ':') != NULL) {
-        OS_ExpandIPv6(agent_ip, IPSIZE);
-    }
-
-    return strdup(agent_ip);
 }
 
 #endif

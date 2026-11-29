@@ -2,6 +2,7 @@
 #ifndef CMCONTENT_RULESET_SINK_HPP
 #define CMCONTENT_RULESET_SINK_HPP
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +27,7 @@ struct RulesetDeployment
     bool available {false};      ///< A route serves the space.
     std::string hash;            ///< Hash of the deployed ruleset; "" when no route serves it.
     std::optional<bool> enabled; ///< Whether the remote policy is enabled, as last probed; empty before.
+    bool policyMissing {false};  ///< The last probe found no policy for the space in the indexer.
 };
 
 /**
@@ -79,6 +81,16 @@ public:
      * from a deployed one.
      */
     void collectOrphanNamespaces() noexcept;
+
+    /**
+     * @brief Mark the engine as stopping.
+     *
+     * The engine stops the sync service before the router, so a commit still running can reach a
+     * router that is already shut down. Once this is called, a failed route swap is logged at INFO as
+     * an abort instead of at ERROR; the commit is still rejected and the staging namespace discarded.
+     * Thread-safe; called from the stopping thread while a cycle may run.
+     */
+    void requestShutdown() noexcept;
 
     /**
      * @copydoc content_manager::IContentSink::beginSession
@@ -139,8 +151,10 @@ private:
     std::string m_routeName;
 
     std::optional<bool> m_policyEnabled;
+    bool m_policyMissing {false};
     std::optional<cm::store::NamespaceId> m_stagingNamespaceId;
     Accumulator m_accumulator;
+    std::atomic<bool> m_shutdownRequested {false}; ///< Set by requestShutdown(); publishes no data.
 };
 
 } // namespace cmcontent

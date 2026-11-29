@@ -6,8 +6,11 @@ import json
 import logging
 import os
 import re
-import subprocess
+import selectors
+import signal
+import subprocess  # nosec B404 - runs the fixed verify-agent-conf binary with a list argv, never a shell
 import tempfile
+import time
 from configparser import NoOptionError, RawConfigParser
 from io import StringIO
 from os import path as os_path
@@ -133,7 +136,9 @@ def _insert_section(json_dst: dict, section_name: str, section_data: dict):
         Section be added.
     """
 
-    if CONF_SECTIONS.get(section_name, {}).get('type') == 'duplicate':
+    # A section this table does not describe (for example <labels> or a wodle such as aws-s3) is kept as written,
+    # one entry per occurrence, as a 'duplicate' section is: dropping it would hide part of the configuration.
+    if CONF_SECTIONS.get(section_name, {}).get('type', 'duplicate') == 'duplicate':
         if section_name in json_dst:
             json_dst[section_name].append(section_data)  # Append new values
         else:
@@ -216,7 +221,7 @@ def _read_option(section_name: str, opt: str) -> tuple:
                 _, opt_value[child_name] = _read_option(child_name, child)
     elif section_name == 'remote' and opt_name == 'https':
         # <remote><https> only has scalar leaf options (port, bind_addr, certificate,
-        # key, ca, verification_mode, ciphers, max_body_size). The generic branch below
+        # key, ca, verification_mode, ciphers, groups, max_body_size). The generic branch below
         # wraps every child value in a list, which is meant for repeatable elements, so
         # it's bypassed here the same way as <legacy>.
         opt_value = {}
@@ -552,7 +557,9 @@ def get_agent_conf(group_id: str = None, offset: int = 0, limit: int = common.DA
     WazuhResourceNotFound(1710)
         Group was not found.
     WazuhError(1006)
-        agent.conf does not exist or there is a problem with the permissions.
+        The file resolves outside the group directory.
+    WazuhResourceNotFound(1006)
+        The file does not exist.
     WazuhError(1101)
         Requested component does not exist.
 
@@ -573,10 +580,11 @@ def get_agent_conf(group_id: str = None, offset: int = 0, limit: int = common.DA
     base_path = os_path.realpath(base_path)
     if os_path.commonpath([base_path, shared_path]) != shared_path or \
             os_path.commonpath([os_path.realpath(agent_conf), base_path]) != base_path:
-        raise WazuhError(1006, agent_conf)
+        raise WazuhError(1006, filename)
 
+    # Name the file as requested: the absolute path would disclose the installation layout.
     if not os_path.exists(agent_conf):
-        raise WazuhError(1006, agent_conf)
+        raise WazuhResourceNotFound(1006, filename)
 
     try:
         # Read RAW file
@@ -617,7 +625,9 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
     WazuhResourceNotFound(1710)
         Group was not found.
     WazuhError(1006)
-        The file does not exist or there is a problem with the permissions.
+        The file resolves outside the group directory.
+    WazuhResourceNotFound(1006)
+        The file does not exist.
     WazuhError(1104)
         Invalid file type.
 
@@ -639,10 +649,11 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
     base_path = os_path.realpath(base_path)
     if os_path.commonpath([base_path, shared_path]) != shared_path or \
             os_path.commonpath([os_path.realpath(file_path), base_path]) != base_path:
-        raise WazuhError(1006, file_path)
+        raise WazuhError(1006, filename)
 
+    # Name the file as requested: the absolute path would disclose the installation layout.
     if not os_path.exists(file_path):
-        raise WazuhError(1006, file_path)
+        raise WazuhResourceNotFound(1006, filename)
 
     if raw:
         with open(file_path, 'r') as raw_data:
@@ -763,8 +774,252 @@ def get_internal_options_value(high_name: str, low_name: str, max_: int, min_: i
     return option
 
 
-def upload_group_configuration(group_id: str, file_content: str) -> str:
+# A leading XML declaration (`<?xml version="1.0" encoding="UTF-8"?>`), optionally after a byte order mark and
+# whitespace.
+XML_DECLARATION_REGEX = re.compile(r'\A\ufeff?\s*<\?xml(?:\s[^<>]*)?\?>')
+# verify-agent-conf's "<reader> remote configuration in '<file>' is corrupted." (RCONFIG_ERROR).
+REMOTE_CONFIG_CORRUPTED_CODE = '1207'
+# verify-agent-conf parses a few kilobytes in milliseconds; the bound exists so a verifier that never returns cannot
+# hold an API worker. It follows the API's `intervals.request_timeout`, staying this margin below it: the caller is
+# told 1115 "not applied" while its request is still alive, never a timeout for an upload that is applied afterwards,
+# and raising request_timeout raises the bound for a manager that needs longer.
+VERIFY_AGENT_CONF_TIMEOUT_MARGIN = 1
+# The bound when the API configuration cannot be read: the default request_timeout (10 s) less the margin.
+VERIFY_AGENT_CONF_TIMEOUT = 9
+# The tool stops at the first failing reader, so its ERROR lines are the last thing it prints, after any warnings:
+# the tail of a long output is kept as well as its head. The middle is read and discarded, so a chatty verifier
+# never blocks on a full pipe nor grows the worker's memory.
+VERIFY_AGENT_CONF_OUTPUT_LIMIT = 64 * 1024
+# What replaces the discarded middle of a truncated output.
+OUTPUT_GAP_MARKER = b'\n[...]\n'
+
+
+def _kill_process_group(process: subprocess.Popen):
+    """Kill a child started with start_new_session=True together with everything it spawned, then reap it."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.kill()
+    except OSError:
+        pass
+    process.wait()
+
+
+def _run_bounded(command: list, timeout: float, output_limit: int) -> tuple:
+    """Run a validator with a hard deadline and a bounded copy of its output.
+
+    stdout and stderr are merged. The child runs in its own session, so on timeout (or any error while waiting) its
+    whole process group is killed and reaped before returning.
+
+    Parameters
+    ----------
+    command : list
+        argv of the program (never run through a shell).
+    timeout : float
+        Seconds the program may run, output included.
+    output_limit : int
+        Bytes of output kept: the first half of the limit and the last half, joined by OUTPUT_GAP_MARKER when
+        something in between was dropped. The rest is drained and dropped.
+
+    Raises
+    ------
+    subprocess.TimeoutExpired
+        The program did not finish in time; it has been killed. `output` holds the kept output.
+    OSError
+        The program could not be started.
+
+    Returns
+    -------
+    tuple
+        (exit code, kept output as bytes, whether the output was truncated).
+    """
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,  # nosec B603
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    head_limit = output_limit // 2
+    tail_limit = output_limit - head_limit
+    head = bytearray()
+    tail = bytearray()
+    truncated = False
+
+    def kept() -> bytes:
+        return bytes(head + OUTPUT_GAP_MARKER + tail) if truncated else bytes(head + tail)
+
+    deadline = time.monotonic() + timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout, output=kept())
+                if not selector.select(remaining):
+                    continue
+                chunk = os.read(process.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                room = head_limit - len(head)
+                head += chunk[:room]
+                tail += chunk[room:]
+                if len(tail) > tail_limit:
+                    truncated = True
+                    del tail[:len(tail) - tail_limit]
+        try:
+            returncode = process.wait(timeout=max(deadline - time.monotonic(), 0))
+        except subprocess.TimeoutExpired as e:
+            e.output = kept()
+            raise
+    except BaseException:
+        _kill_process_group(process)
+        raise
+    finally:
+        process.stdout.close()
+    return returncode, kept(), truncated
+
+
+def _verify_agent_conf_timeout() -> int:
+    """Seconds verify-agent-conf may run: the API's request_timeout less VERIFY_AGENT_CONF_TIMEOUT_MARGIN, at least 1.
+
+    Returns
+    -------
+    int
+        The bound, or VERIFY_AGENT_CONF_TIMEOUT when the API configuration holds no usable request_timeout.
+    """
+    try:
+        # Imported here: the API configuration module imports the framework.
+        from api import configuration as api_configuration
+        request_timeout = api_configuration.api_conf['intervals']['request_timeout']
+        return max(int(request_timeout) - VERIFY_AGENT_CONF_TIMEOUT_MARGIN, 1)
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+        return VERIFY_AGENT_CONF_TIMEOUT
+
+
+def _run_verify_agent_conf(conf_path: str) -> tuple:
+    """Run bin/verify-agent-conf on a file, bounded in time and output.
+
+    Raises
+    ------
+    WazuhError(1115)
+        The verifier did not finish within `_verify_agent_conf_timeout()` seconds (it has been killed).
+
+    Returns
+    -------
+    tuple
+        (exit code, kept part of the merged output as bytes, whether the output was truncated).
+    """
+    command = [os_path.join(common.WAZUH_PATH, 'bin', 'verify-agent-conf'), '-f', conf_path]
+    timeout = _verify_agent_conf_timeout()
+    try:
+        return _run_bounded(command, timeout, VERIFY_AGENT_CONF_OUTPUT_LIMIT)
+    except subprocess.TimeoutExpired:
+        logger.error(f"verify-agent-conf did not finish within {timeout} seconds and was killed")
+        raise WazuhError(1115, extra_message=f'the configuration could not be verified within '
+                                             f'{timeout} seconds; it was not applied')
+
+
+def _section_path(tag: str, attributes, parent: tuple) -> tuple:
+    """Position key of an element: the tag (read case-insensitively, as the mask is applied) and the attributes of the
+    element and of each of its ancestors."""
+    return parent + ((tag.lower(), tuple(sorted(attributes))),)
+
+
+def _format_section_path(path: tuple) -> str:
+    """Human-readable form of a `_section_path` key, e.g. `agent_config[os="Linux"]/github/api_auth/api_token`."""
+    return '/'.join(tag + ''.join(f'[{name}="{value}"]' for name, value in attributes) for tag, attributes in path)
+
+
+def _restore_masked_values(document, current_conf_path: str, sensitive_names: tuple, mask_text: str):
+    """Put the current value back in every credential option of `document` that holds only the mask.
+
+    The API serves a group's agent.conf with its credential options (`sensitive_names`) masked as `mask_text` to a
+    caller without the read-secrets action. Sending that text back unchanged must keep the secrets, never store the
+    mask over them. A masked option is matched with the current file's option at the same place: same element names
+    and attributes from the top of the file down, and the same rank among the options found there. That needs the
+    current file to hold exactly as many options at that place as the new text; anything else is ambiguous and is
+    refused rather than guessed. A mask inside a comment is not an option and stays as written.
+
+    Parameters
+    ----------
+    document : xml.dom.minidom.Document
+        Parsed new configuration, wrapped in a single root element. Updated in place.
+    current_conf_path : str
+        Path of the group's current agent.conf.
+    sensitive_names : tuple
+        Names of the credential options, matched case-insensitively.
+    mask_text : str
+        The mask the API serves in place of a credential.
+
+    Raises
+    ------
+    WazuhError(1133)
+        A masked option has no unambiguous counterpart in the current file.
+    """
+    names = {name.lower() for name in sensitive_names}
+    if not names or not mask_text:
+        return
+
+    def text_of(element) -> str:
+        return ''.join(node.data for node in element.childNodes
+                       if node.nodeType in (node.TEXT_NODE, node.CDATA_SECTION_NODE))
+
+    def is_masked(element) -> bool:
+        return element.tagName.lower() in names and \
+            not any(node.nodeType == node.ELEMENT_NODE for node in element.childNodes) and \
+            text_of(element).strip() == mask_text
+
+    # Every element of the new text by position, and the positions that hold a mask
+    new_elements = {}
+    masked = []
+
+    def walk_new(element, parent: tuple):
+        for child in element.childNodes:
+            if child.nodeType != child.ELEMENT_NODE:
+                continue
+            path = _section_path(child.tagName, child.attributes.items(), parent)
+            new_elements.setdefault(path, []).append(child)
+            if is_masked(child):
+                masked.append((path, len(new_elements[path]) - 1, child))
+            walk_new(child, path)
+
+    walk_new(document.documentElement, ())
+    if not masked:
+        return
+
+    # The current file, read as every reader of a group file reads it. A file that cannot be read holds no counterpart
+    current_elements = {}
+    try:
+        current_root = load_wazuh_xml(current_conf_path)
+    except Exception:
+        current_root = None
+
+    def walk_current(element, parent: tuple):
+        for child in element:
+            if not isinstance(child.tag, str):
+                continue
+            path = _section_path(child.tag, child.attrib.items(), parent)
+            current_elements.setdefault(path, []).append(child)
+            walk_current(child, path)
+
+    if current_root is not None:
+        walk_current(current_root, ())
+
+    for path, rank, element in masked:
+        candidates = current_elements.get(path, [])
+        if len(candidates) != len(new_elements[path]) or len(candidates[rank]) != 0:
+            raise WazuhError(1133, extra_message=_format_section_path(path))
+        for node in list(element.childNodes):
+            element.removeChild(node)
+        element.appendChild(document.createTextNode(candidates[rank].text or ''))
+
+
+def upload_group_configuration(group_id: str, file_content: str, sensitive_names: tuple = (),
+                               mask_text: str = None) -> str:
     """Update group configuration.
+
+    A credential option (named in `sensitive_names`) whose value is exactly `mask_text`, as the API serves it to a
+    caller without the read-secrets action, keeps the value the group's current agent.conf holds at the same place
+    (see `_restore_masked_values`).
 
     Parameters
     ----------
@@ -772,6 +1027,10 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
         Group to update.
     file_content : str
         File content of the new configuration in a string.
+    sensitive_names : tuple
+        Names of the credential options whose mask is restored. Empty: none is.
+    mask_text : str
+        The mask the API serves in place of a credential.
 
     Raises
     ------
@@ -781,10 +1040,12 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
         Group was not found.
     WazuhError(1113)
         XML syntax error, or the content has no XML elements at all (plain text or a comment-only body).
+    WazuhError(1133)
+        A credential option sent back masked has no unambiguous counterpart in the current file.
     WazuhError(1114)
         Wazuh syntax error.
     WazuhError(1115)
-        Error executing verify-agent-conf.
+        verify-agent-conf failed without a parsable reason, or did not finish within its time bound.
     WazuhInternalError(1743)
         Error running Wazuh syntax validator.
     WazuhInternalError(1016)
@@ -817,8 +1078,15 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
             for character, replacement in custom_entities.items():
                 file_content = re.sub(replacement.replace('\\', '\\\\'), character, file_content)
 
+            # A standard XML declaration is only valid at the very start of a document, and the content is wrapped
+            # below, so drop a leading one. Nothing else is stripped: a DTD or an entity is still refused.
+            file_content = XML_DECLARATION_REGEX.sub('', file_content, count=1)
+
             # Beautify xml file using a defusedxml.minidom.parseString
             xml = parseString(f'<root>\n{file_content}\n</root>')
+
+            # A credential sent back masked keeps its current value (1133 when there is no unambiguous one)
+            _restore_masked_values(xml, os_path.join(group_path, 'agent.conf'), sensitive_names, mask_text)
 
             # Remove first line (XML specification: <? xmlversion="1.0" ?>), <root> and </root> tags, and empty lines
             pretty_xml = '\n'.join(filter(lambda x: x.strip(), xml.toprettyxml(indent='  ').split('\n')[2:-2])) + '\n'
@@ -833,6 +1101,11 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
                 pretty_xml = re.sub(replacement, character.replace('\\', '\\\\'), pretty_xml)
 
             tmp_file.write(pretty_xml)
+    except WazuhError:
+        # remove created temporary file
+        if os.path.exists(tmp_file_path):
+            remove(tmp_file_path)
+        raise
     except Exception as e:
         # remove created temporary file
         if os.path.exists(tmp_file_path):
@@ -845,9 +1118,12 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
 
         # check Wazuh xml format
         try:
-            subprocess.check_output([os_path.join(common.WAZUH_PATH, "bin", "verify-agent-conf"), '-f', tmp_file_path],
-                                    stderr=subprocess.STDOUT)
-        except subprocess.CalledProcessError as e:
+            returncode, raw_output, truncated = _run_verify_agent_conf(tmp_file_path)
+        except WazuhError:
+            raise
+        except Exception as e:
+            raise WazuhInternalError(1743, str(e))
+        if returncode != 0:
             # extract error message from output.
             # Example of raw output
             # 2019/01/08 14:51:09 verify-agent-conf: ERROR: (1230):
@@ -857,14 +1133,19 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
             # Example of desired output:
             # Invalid element in the configuration: 'agent_conf'.
             # Syscheck remote configuration in '/var/wazuh-manager/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
+            #
+            # The tool runs its readers in turn and the first one to fail adds a (1207) line naming itself, whatever
+            # the cause: an unknown section is reported by the Syscheck reader. That line says nothing the others do
+            # not, so it is kept only when it is the only one. The temporary file is reported as the group's file.
+            output = raw_output.decode(errors='replace').replace(tmp_file_path, f"{group_id}/agent.conf")
             output_regex = re.findall(pattern=r"\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} verify-agent-conf: ERROR: "
-                                              r"\(\d+\): ([\w \/ \_ \- \. ' :]+)", string=e.output.decode())
-            if output_regex:
-                raise WazuhError(1114, ' '.join(output_regex))
+                                              r"\((\d+)\): ([\w \/ \_ \- \. ' :]+)", string=output)
+            messages = [message for code, message in output_regex if code != REMOTE_CONFIG_CORRUPTED_CODE] or \
+                       [message for _, message in output_regex]
+            if messages:
+                raise WazuhError(1114, ' '.join(messages))
             else:
-                raise WazuhError(1115, e.output.decode())
-        except Exception as e:
-            raise WazuhInternalError(1743, str(e))
+                raise WazuhError(1115, output + (' [output truncated]' if truncated else ''))
 
         # move temporary file to group folder
         try:
@@ -882,7 +1163,8 @@ def upload_group_configuration(group_id: str, file_content: str) -> str:
         raise e
 
 
-def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.conf') -> str:
+def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.conf', sensitive_names: tuple = (),
+                      mask_text: str = None) -> str:
     """Update a group file.
 
     Parameters
@@ -893,6 +1175,10 @@ def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.con
         Upload data.
     file_name : str
         File name to update. Default: 'agent.conf'
+    sensitive_names : tuple
+        Names of the credential options whose mask is restored (see `upload_group_configuration`).
+    mask_text : str
+        The mask the API serves in place of a credential.
 
     Raises
     ------
@@ -920,7 +1206,7 @@ def upload_group_file(group_id: str, file_data: str, file_name: str = 'agent.con
         if len(file_data) == 0:
             raise WazuhError(1112)
 
-        return upload_group_configuration(group_id, file_data)
+        return upload_group_configuration(group_id, file_data, sensitive_names=sensitive_names, mask_text=mask_text)
     else:
         raise WazuhError(1111)
 

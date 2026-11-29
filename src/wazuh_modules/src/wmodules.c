@@ -16,6 +16,8 @@
 #include "os_net.h"
 #ifndef CLIENT
 #include "mconf-config.h"
+#include "indexer-config.h"
+#include "wm_indexer_runtime.h"
 #endif
 #include <sys/types.h>
 
@@ -37,6 +39,23 @@ int wm_debug_level;
 const char *wm_config_path = WAZUHCONF;
 #endif
 volatile sig_atomic_t wm_shutdown_requested = 0;
+
+char *wm_resolve_config_path(const char *path, const char *cwd) {
+    char *resolved = NULL;
+
+    if (path[0] == '/' || cwd == NULL || cwd[0] == '\0') {
+        os_strdup(path, resolved);
+        return resolved;
+    }
+
+    const size_t cwd_len = strlen(cwd);
+    const char *separator = cwd[cwd_len - 1] == '/' ? "" : "/";
+    const size_t size = cwd_len + strlen(separator) + strlen(path) + 1;
+
+    os_malloc(size, resolved);
+    snprintf(resolved, size, "%s%s%s", cwd, separator, path);
+    return resolved;
+}
 
 void wm_sleep_interruptible(int seconds) {
     for (int i = 0; i < seconds && !wm_shutdown_requested; i++) {
@@ -89,6 +108,9 @@ static const void *default_modules[] = {
  * @retval OS_INVALID if there is an error
  * */
 static int wm_initialize_default_modules(wmodule **wmodules);
+#ifndef CLIENT
+static bool wm_vulnerability_scanner_enabled(void);
+#endif
 
 // Read XML configuration and internal options
 
@@ -155,6 +177,9 @@ int wm_config() {
     }
 
     static const char *manager_sections[] = { "vulnerability-detection", "indexer", "task-manager" };
+    // Set when a reader answers with a positive value: it read its section, but another one it also needs
+    // was refused and it fell back to its defaults. The daemon still starts; `-t` fails on it (main.c).
+    bool degraded = false;
 
     for (size_t i = 0; i < sizeof(manager_sections) / sizeof(manager_sections[0]); i++) {
         cJSON *section = w_mconf_section(manager_sections[i]);
@@ -177,6 +202,10 @@ int wm_config() {
         if (rc < 0) {
             return OS_INVALID;
         }
+
+        if (rc > 0) {
+            degraded = true;
+        }
     }
 
     wmodule *module;
@@ -196,6 +225,15 @@ int wm_config() {
     if ((module = wm_inventory_sync_server_read()))
         wm_add(module);
 
+    // indexer_client runtime: when a consumer exists (inventory sync, or an enabled vulnerability scanner), loads its
+    // library and validates the wazuh_modules.indexer_client_* options against <indexer> before the fork (so "-t"
+    // fails on them too); without one it does nothing. It logs why it fails.
+    if (wm_indexer_runtime_configure(indexer_config,
+                                     wm_find_module(WM_INVENTORY_SYNC_SERVER_CONTEXT.name) != NULL
+                                         || wm_vulnerability_scanner_enabled()) < 0) {
+        return OS_INVALID;
+    }
+
     // The database module won't be available on agents
     if ((module = wm_database_read()))
         wm_add(module);
@@ -206,6 +244,12 @@ int wm_config() {
     wmodule * control_module;
     control_module = wm_control_read();
     wm_add(control_module);
+#endif
+
+#ifndef CLIENT
+    if (degraded) {
+        return 1;
+    }
 #endif
 
     return 0;
@@ -672,7 +716,8 @@ size_t wm_fim_query_json(const char* command, char** response) {
     }
 
     // Allocate buffer for response
-    os_calloc(OS_MAXSTR, sizeof(char), response_buffer);
+    // One byte more than the limit, so a response of exactly OS_MAXSTR bytes stays terminated.
+    os_calloc(OS_MAXSTR + 1, sizeof(char), response_buffer);
 
     // Receive response from syscheck
     recv_length = OS_RecvSecureTCP(sock, response_buffer, OS_MAXSTR);
@@ -733,44 +778,6 @@ cJSON *getModulesInternalOptions(void) {
     cJSON_AddItemToObject(root,"internal_options",internals);
 
     return root;
-}
-
-// Send message to a queue waiting for a specific delay
-int wm_sendmsg(int usec, int queue, const char *message, const char *locmsg, char loc) {
-
-#ifdef WIN32
-    int msec = usec / 1000;
-    Sleep(msec);
-#else
-    struct timeval timeout = {0, usec};
-    select(0, NULL, NULL, NULL, &timeout);
-#endif
-
-    if (SendMSG(queue, message, locmsg, loc) < 0) {
-        mdebug1("Unable to send message to queue: (%s)", strerror(errno));
-        return -1;
-    }
-
-    return 0;
-}
-
-// Send message to a queue waiting for a specific delay
-int wm_sendmsg_ex(int usec, int queue, const char *message, const char *locmsg, char loc, bool (*fn_prd)()) {
-
-#ifdef WIN32
-    int msec = usec / 1000;
-    Sleep(msec);
-#else
-    struct timeval timeout = {0, usec};
-    select(0, NULL, NULL, NULL, &timeout);
-#endif
-
-    if (SendMSGPredicated(queue, message, locmsg, loc, fn_prd) < 0) {
-        mdebug1("Unable to send message to queue: (%s)", strerror(errno));
-        return -1;
-    }
-
-    return 0;
 }
 
 /**
@@ -849,3 +856,38 @@ static int wm_initialize_default_modules(wmodule **wmodules) {
     }
     return OS_SUCCESS;
 }
+
+#ifndef CLIENT
+/**
+ * @brief Whether the vulnerability scanner will run: its module exists and `enabled` says yes.
+ *
+ * Same decision tree as wm_inventory_sync_server.c's vd_configured_enabled and the scanner's own
+ * start(): no "enabled" key -> enabled; a boolean as is; a string through w_parse_bool() (anything
+ * it does not read as "yes" is disabled); any other type -> enabled. Keep the three in step.
+ *
+ * @return true when the scanner is a consumer of the indexer_client runtime.
+ */
+static bool wm_vulnerability_scanner_enabled(void) {
+    const wmodule *module = wm_find_module(WM_VULNERABILITY_SCANNER_CONTEXT.name);
+    const wm_vulnerability_scanner_t *data;
+    const cJSON *enabled;
+
+    if (!module || !module->data) {
+        return false;
+    }
+
+    data = (const wm_vulnerability_scanner_t *)module->data;
+    enabled = data->vulnerability_detection ? cJSON_GetObjectItem(data->vulnerability_detection, "enabled") : NULL;
+
+    if (!enabled) {
+        return true;
+    }
+    if (cJSON_IsBool(enabled)) {
+        return cJSON_IsTrue(enabled);
+    }
+    if (cJSON_IsString(enabled)) {
+        return w_parse_bool(enabled->valuestring) == 1;
+    }
+    return true;
+}
+#endif

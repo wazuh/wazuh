@@ -55,19 +55,25 @@ setBuildCextra()
 UPGRADE_PRESERVE_DIR=""
 
 UPGRADE_PRESERVE_CP="cp -Rp"
+# The configuration directory and data/ are writable by the service account, so a name the restore
+# writes may by then be a link that account planted. A plain cp -R opens an existing destination and
+# writes through such a link, as root, content that account chose before the upgrade. Where cp can do
+# it (GNU coreutils, which every manager platform has), the restore therefore removes each destination
+# before creating it, and keeps the owner and mode each file had before the upgrade (-a), as the DEB
+# and RPM packages do: a file root re-created under its own name would otherwise pass for one root wrote.
+UPGRADE_PRESERVE_RESTORE_CP="cp -R"
 __cp_test_dir=$(mktemp -d 2>/dev/null)
 if [ -n "${__cp_test_dir}" ] && [ -d "${__cp_test_dir}" ]; then
     : > "${__cp_test_dir}/src" 2>/dev/null
     if cp -a "${__cp_test_dir}/src" "${__cp_test_dir}/dst" 2>/dev/null; then
         UPGRADE_PRESERVE_CP="cp -a"
     fi
+    if cp -a --remove-destination "${__cp_test_dir}/src" "${__cp_test_dir}/dst" 2>/dev/null; then
+        UPGRADE_PRESERVE_RESTORE_CP="cp -a --remove-destination"
+    fi
     rm -rf "${__cp_test_dir}"
 fi
 unset __cp_test_dir
-
-# Keep backup metadata for manual recovery, but restore without -p/-a so
-# source upgrades keep the ownership and modes assigned by the installer.
-UPGRADE_PRESERVE_RESTORE_CP="cp -R"
 
 # The configuration directory: fixed for the manager (CONF_DIR, see src/init/shared.sh), under the
 # installation directory for the agent.
@@ -107,9 +113,19 @@ RestoreUpgradePreserve()
 {
     [ -n "${UPGRADE_PRESERVE_DIR}" ] || return 0
 
+    # Only the manager restores with the owners and modes the files had, as its packages do; an agent
+    # keeps the ones its installer assigns.
+    if [ "X${INSTYPE}" != "Xmanager" ]; then
+        UPGRADE_PRESERVE_RESTORE_CP="cp -R"
+    fi
+
     if [ -d "${UPGRADE_PRESERVE_DIR}/etc" ]; then
         PRESERVE_ETC_DIR=$(InstalledEtcDir)
         mkdir -p "${PRESERVE_ETC_DIR}" || return 1
+        # The schema copy is product, not configuration: the one this run installed stays.
+        if [ "X${INSTYPE}" = "Xmanager" ] && [ -f "${PRESERVE_ETC_DIR}/wazuh-manager.schema.json" ]; then
+            rm -f "${UPGRADE_PRESERVE_DIR}/etc/wazuh-manager.schema.json" || return 1
+        fi
         ${UPGRADE_PRESERVE_RESTORE_CP} "${UPGRADE_PRESERVE_DIR}/etc/." "${PRESERVE_ETC_DIR}/" || return 1
     fi
 
@@ -119,6 +135,15 @@ RestoreUpgradePreserve()
         for DATA_ENTRY in "${UPGRADE_PRESERVE_DIR}/data/"* "${UPGRADE_PRESERVE_DIR}/data/."[!.]* "${UPGRADE_PRESERVE_DIR}/data/"..?*; do
             [ -e "${DATA_ENTRY}" ] || continue
             ${UPGRADE_PRESERVE_RESTORE_CP} "${DATA_ENTRY}" "${INSTALLDIR}/data/" || return 1
+        done
+
+        # The restore brings back the owners the files had, and the engine, which drops privileges, must
+        # be able to write these two: re-owned as the DEB and RPM packages do after their own restore.
+        # chown -R changes a link it meets, never what the link names.
+        for DATA_NAME in ruleset kvdb-ioc; do
+            if [ -d "${INSTALLDIR}/data/${DATA_NAME}" ] && [ ! -L "${INSTALLDIR}/data/${DATA_NAME}" ]; then
+                chown -R "${WAZUH_USER:-wazuh-manager}:${WAZUH_GROUP:-wazuh-manager}" "${INSTALLDIR}/data/${DATA_NAME}" || return 1
+            fi
         done
     fi
 
@@ -312,7 +337,14 @@ Install()
     #
     # It must never abort the installer, for the same reason the maintainer scripts tolerate it: an
     # unresolvable credential is reported by the service at start, where the answer is the one that
-    # matters.
+    # matters. But the installer must not report success over it either: --install and --upgrade
+    # exit 0 whatever they report, so, as the DEB postinst does, the outcome is read from standard
+    # error, where every problem is one `MISSING|INVALID|UNSAFE <subject>: <reason>` line (relayed
+    # as is, after the progress lines), and from a non-zero exit (usage, non-root, lock, internal
+    # error). The summary at the end of the installer reads CREDENTIALS_INCOMPLETE.
+    CREDENTIALS_INCOMPLETE="no"
+    CREDENTIALS_NEEDS_INSTALL="no"
+    CREDENTIALS_NEEDS_CA_KEY="no"
     if [ "X${INSTYPE}" = "Xmanager" ] && \
        [ "X$(normalizeYesNoOrDefault "${USER_RESOLVE_CREDENTIALS}" "yes")" != "Xno" ] && \
        [ -x "${INSTALLDIR}/bin/wazuh-manager-resolve-credentials" ]; then
@@ -321,7 +353,28 @@ Install()
         else
             CREDENTIALS_MODE="--install"
         fi
-        "${INSTALLDIR}/bin/wazuh-manager-resolve-credentials" ${CREDENTIALS_MODE} -H "${INSTALLDIR}" || true
+        CREDENTIALS_STATUS=0
+        { CREDENTIALS_ERR=$("${INSTALLDIR}/bin/wazuh-manager-resolve-credentials" ${CREDENTIALS_MODE} -H "${INSTALLDIR}" 2>&1 1>&3) || CREDENTIALS_STATUS=$?; } 3>&1
+        if [ -n "${CREDENTIALS_ERR}" ]; then
+            printf '%s\n' "${CREDENTIALS_ERR}" >&2
+        fi
+        if [ "${CREDENTIALS_STATUS}" -ne 0 ] || printf '%s\n' "${CREDENTIALS_ERR}" | grep -q -E '^(MISSING|INVALID|UNSAFE) '; then
+            CREDENTIALS_INCOMPLETE="yes"
+        fi
+        # Only --install issues the CA, the bundle and the server pairs, and an unsafe or invalid
+        # entry may have stopped the run before it did; anything else it reports missing (the
+        # indexer password, CA and client pair) the start completes once it is supplied.
+        if [ "${CREDENTIALS_STATUS}" -ne 0 ] || printf '%s\n' "${CREDENTIALS_ERR}" \
+            | grep -q -E "^(INVALID|UNSAFE) |^MISSING $(InstalledEtcDir)/(ca/|certs/(root-ca|remoted|apid)\.pem)"; then
+            CREDENTIALS_NEEDS_INSTALL="yes"
+        fi
+        # A CA staged without its key: --install keeps it and cannot issue the server pairs, so
+        # repeating it changes nothing; the node's pairs are staged instead (it never needs the key).
+        # Same branch and wording as the DEB postinst and the RPM %post.
+        if printf '%s\n' "${CREDENTIALS_ERR}" \
+            | grep -q -E "^MISSING $(InstalledEtcDir)/certs/(remoted|apid)\.pem: no CA key"; then
+            CREDENTIALS_NEEDS_CA_KEY="yes"
+        fi
     fi
 
     # Generate/init service units and enable boot-time startup.
@@ -1240,14 +1293,43 @@ main()
         control_script="wazuh-manager-control"
     fi
     echo ""
-    echo " - ${configurationdone}."
+    if [ "X${CREDENTIALS_INCOMPLETE}" = "Xyes" ]; then
+        echo " - WARNING: Credential resolution is incomplete: the manager does not start until every"
+        echo "   MISSING, INVALID or UNSAFE entry reported above is resolved."
+        if [ "X${CREDENTIALS_NEEDS_CA_KEY}" = "Xyes" ]; then
+            echo "   The CA in $(InstalledEtcDir)/ca was staged without its key, so no server certificate was issued here."
+            echo "   Place this node's certificate pairs it reports missing in $(InstalledEtcDir)/certs, then start the"
+            echo "   manager: no new --install is needed. This node does not need the root CA private key: do not copy it here."
+        elif [ "X${CREDENTIALS_NEEDS_INSTALL}" = "Xyes" ]; then
+            echo "   Fix them, then run: $INSTALLDIR/bin/wazuh-manager-resolve-credentials --install -H $INSTALLDIR"
+        else
+            echo "   Supply them as each entry above says, then start the manager."
+        fi
+    else
+        echo " - ${configurationdone}."
+    fi
     echo ""
-    echo " - ${tostart}:"
-    echo "      $INSTALLDIR/bin/${control_script} start"
-    echo ""
-    echo " - ${tostop}:"
-    echo "      $INSTALLDIR/bin/${control_script} stop"
-    echo ""
+    # A manager whose unit runInit() just registered is started through systemd, as the
+    # documentation and the packages tell operators to: the control script would put the
+    # daemons outside the unit's cgroup and sandbox. runInit() never enables the manager, so the
+    # hint enables it too. Any other case (no systemd, a refused registration, the agent) keeps
+    # the control script.
+    if [ "X$INSTYPE" = "Xmanager" ] && [ "X${notmodified}" != "Xyes" ] && \
+       [ "X${SERVICE_SYSTEMD_UNIT}" = "Xwazuh-manager" ]; then
+        echo " - ${tostart}:"
+        echo "      systemctl daemon-reload && systemctl enable --now wazuh-manager"
+        echo ""
+        echo " - ${tostop}:"
+        echo "      systemctl stop wazuh-manager"
+        echo ""
+    else
+        echo " - ${tostart}:"
+        echo "      $INSTALLDIR/bin/${control_script} start"
+        echo ""
+        echo " - ${tostop}:"
+        echo "      $INSTALLDIR/bin/${control_script} stop"
+        echo ""
+    fi
     echo " - ${configat} $(InstalledEtcDir)/${WAZUH_CONF}"
     echo ""
     if [ "X${INSTALLER_BRIEF_FLOW}" != "Xyes" ]; then
@@ -1283,8 +1365,12 @@ main()
 
 
     if [ "X$INSTYPE" = "Xmanager" ]; then
+        # 5.x agents enroll with a token minted here; nobody adds them to the manager. Printed
+        # directly rather than as a ${message} for the same reason as the agent's notice below.
         echo ""
-        echo " - ${addserveragent}"
+        echo " - To enroll agents, create an enrollment token (as root, with the manager running):"
+        echo ""
+        echo "      ${INSTALLDIR}/bin/wazuh-manager-authd --create-enrollment-token --address <WAZUH_MANAGER_ADDRESS>"
         echo ""
         echo "   ${moreinfo}"
         echo "   https://documentation.wazuh.com/"

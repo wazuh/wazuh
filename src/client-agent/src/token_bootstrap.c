@@ -36,6 +36,20 @@ STATIC void w_token_bootstrap_repair_anchor_ownership(int uid, int gid);
 #endif
 STATIC void w_token_bootstrap_chown_keys_file(int gid, bool quiet_on_failure);
 
+/* Whether the explicit-'none' warning was already issued; a variable of its own so unit tests can reset it. */
+STATIC bool g_token_none_warned = false;
+
+/* Whether the previous result was a manager refusal, so a run of them logs at info only once. */
+STATIC bool g_token_refused_before = false;
+/* Why the last W_TOKEN_BOOTSTRAP_PENDING was returned, for the message when its window runs out.
+ * An int so unit tests can reset it without the enum. */
+enum {
+    TOKEN_PENDING_UNKNOWN_TOKEN = 0,
+    TOKEN_PENDING_CLOCK,
+    TOKEN_PENDING_UNEXPLAINED
+};
+STATIC int g_token_pending_cause = TOKEN_PENDING_UNKNOWN_TOKEN;
+
 /**
  * @brief Reads the one-shot enrollment token file, mirroring
  *        w_enrollment_load_password()'s fopen/fgets read style (enrollment.c), sized for a
@@ -349,6 +363,35 @@ STATIC void w_token_bootstrap_chown_keys_file(int gid, bool quiet_on_failure) {
 
 #endif /* WIN32 */
 
+/* Retries what the manager's state can change; the rest is final. The list is on
+ * w_token_enroll_report_t (token_bootstrap.h). A credential-less token signs with authd.pass, so
+ * for it a 401 `invalid_request` (no password) or `invalid_signature` (a wrong one) is about the
+ * password, not the token. */
+static void token_enroll_classify_refusal(w_enroll_status_t status, bool has_key,
+                                          w_token_enroll_report_t *report) {
+    switch (status) {
+        case W_ENROLL_ERR_DUPLICATE:
+        case W_ENROLL_ERR_DISABLED:
+            report->refused = true;
+            break;
+        case W_ENROLL_ERR_INVALID_REQUEST:
+            report->refused = (report->authd_code == 9014);
+            break;
+        case W_ENROLL_ERR_AUTH_RETRY:
+            if (strcmp(report->auth_class, "enrollment_key_unavailable") == 0) {
+                report->refused = true;
+            } else if (strcmp(report->auth_class, "invalid_request") == 0 ||
+                       strcmp(report->auth_class, "invalid_signature") == 0) {
+                report->credential_pending = !has_key;
+            } else {
+                report->unexplained = true;
+            }
+            break;
+        default:
+            break;
+    }
+}
+
 /** One short, operator-facing sentence per failing step. Never NULL. */
 const char *w_agent_token_enroll_strerror(w_token_enroll_status_t status) {
     switch (status) {
@@ -373,6 +416,10 @@ const char *w_agent_token_enroll_strerror(w_token_enroll_status_t status) {
     }
 }
 
+/* Appended to every marker-write failure: what the operator loses, in the terms they can act on. */
+#define AG_ANCHOR_MARKER_RISK "Without it, losing the trust anchor later would turn TLS verification off " \
+                              "instead of stopping the agent."
+
 /**
  * @brief Records that this install has committed a trust anchor, by creating AGENT_ANCHOR_MARKER
  *        if it is not already there.
@@ -382,7 +429,9 @@ const char *w_agent_token_enroll_strerror(w_token_enroll_status_t status) {
  * one is never rewritten.
  *
  * Best effort: a marker that could not be written costs the deletion guard in
- * w_agent_validate_ssl_ca(), not the bootstrap, so a failure is logged and swallowed. Called
+ * w_agent_validate_ssl_ca(), not the bootstrap, so a failure is swallowed -- but logged as a
+ * warning, because without the marker a later loss of the anchor is indistinguishable from an
+ * install that never had one, and the agent would come up unverified instead of refusing. Called
  * both after a fresh commit and from the latch, so an install that predates #39321 -- or one
  * whose marker write failed once -- picks one up on a later boot.
  */
@@ -411,8 +460,8 @@ STATIC void w_token_bootstrap_mark_anchor_committed(int gid) {
      * runtime user choose the DIRECTORY it lands in by swapping `certs`. */
     if (dirfd = w_token_bootstrap_open_parent_nofollow(AGENT_ANCHOR_MARKER, dir, sizeof(dir),
                                                        &filename), dirfd < 0) {
-        mdebug1("Token bootstrap: could not open '%s' to write the anchor marker: %s (%d).", dir,
-                strerror(errno), errno);
+        mwarn("Token bootstrap: could not open '%s' to write the anchor marker: %s (%d). "
+              AG_ANCHOR_MARKER_RISK, dir, strerror(errno), errno);
         return;
     }
 
@@ -425,8 +474,8 @@ STATIC void w_token_bootstrap_mark_anchor_committed(int gid) {
     if (fd < 0) {
         /* EEXIST is the benign race of two starts at once, not a problem worth a line. */
         if (errno != EEXIST) {
-            mdebug1("Token bootstrap: could not write '%s': %s (%d).", AGENT_ANCHOR_MARKER,
-                    strerror(errno), errno);
+            mwarn("Token bootstrap: could not write '%s': %s (%d). " AG_ANCHOR_MARKER_RISK,
+                  AGENT_ANCHOR_MARKER, strerror(errno), errno);
         }
 
         return;
@@ -434,8 +483,8 @@ STATIC void w_token_bootstrap_mark_anchor_committed(int gid) {
 
 #ifndef WIN32
     if (fchown(fd, 0, gid) != 0) {
-        mdebug1("Token bootstrap: could not set ownership of '%s': %s (%d).", AGENT_ANCHOR_MARKER,
-                strerror(errno), errno);
+        mwarn("Token bootstrap: could not set ownership of '%s': %s (%d). " AG_ANCHOR_MARKER_RISK,
+              AGENT_ANCHOR_MARKER, strerror(errno), errno);
     }
 #else
     /* No second user to hand it to: the installation directory's own ACL already keeps
@@ -853,59 +902,6 @@ static void token_apply_client_identity(hc_config_t *config) {
     }
 }
 
-/**
- * @brief Whether a request that got no HTTP status failed because the manager refused the TLS
- *        handshake over the agent's client certificate, and which alert it sent.
- *
- * The alert arrives as libcurl's error text (OpenSSL's reason string, the same on every platform
- * the agent bundles OpenSSL on), with no HTTP status, so without this it reads as an unreachable
- * manager. Only the certificate-related alerts count: they mean the manager was reached and
- * refused this agent's identity, which retrying cannot change. Any other alert, or no alert at
- * all, keeps its existing classification.
- *
- * @param transport_error The request's transport error text.
- * @param reason Receives the alert as OpenSSL names it, e.g. "tlsv13 alert certificate required".
- * @param size Size of @p reason.
- */
-STATIC bool token_tls_rejection(const char *transport_error, char *reason, size_t size) {
-    static const char *const alerts[] = {
-        "alert certificate required", "alert unknown ca", "alert bad certificate",
-        "alert certificate expired", "alert certificate revoked", "alert certificate unknown",
-        "alert unsupported certificate", "alert access denied",
-    };
-    const char *match = NULL;
-    const char *start;
-    size_t len;
-
-    if (transport_error == NULL || reason == NULL || size == 0) {
-        return false;
-    }
-
-    for (size_t i = 0; i < sizeof(alerts) / sizeof(alerts[0]) && match == NULL; i++) {
-        match = strstr(transport_error, alerts[i]);
-    }
-
-    if (match == NULL) {
-        return false;
-    }
-
-    /* Back to the protocol prefix ("tlsv13 ", "sslv3 "), which OpenSSL puts after the last ':'. */
-    start = match;
-    while (start > transport_error && start[-1] != ':') {
-        start--;
-    }
-
-    len = strcspn(start, ",");
-    if (len >= size) {
-        len = size - 1;
-    }
-
-    memcpy(reason, start, len);
-    reason[len] = '\0';
-
-    return true;
-}
-
 w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
                                              w_token_enroll_report_t *report) {
     w_etoken_t token;
@@ -928,9 +924,14 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
     hc_enroll_result_t enroll_result;
     token_snapshot_t snapshot = {NULL};
     bool anchor_changed = false;
+    uint32_t enroll_timeout_ms;
 
     assert(opts != NULL);
     assert(opts->token_text != NULL);
+
+    /* Read before anything is fetched or staged: an invalid value ends the process, and must not
+     * leave a staged anchor behind. */
+    enroll_timeout_ms = opts->anchor_only ? 0 : w_enrollment_timeout_ms();
 
     if (report != NULL) {
         memset(report, 0, sizeof(*report));
@@ -967,11 +968,9 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
     if (!opts->anchor_only && agt->ssl.verification_mode_explicit
             && agt->ssl.verification_mode == AGENT_VERIFY_NONE) {
         /* The bootstrap retries, and the configuration cannot change between attempts. */
-        static bool warned = false;
-
-        if (!warned) {
+        if (!g_token_none_warned) {
             mwarn(AG_SSL_NONE_TOKEN_ENROLL_VERIFIED);
-            warned = true;
+            g_token_none_warned = true;
         } else {
             mdebug1(AG_SSL_NONE_TOKEN_ENROLL_VERIFIED);
         }
@@ -1018,7 +1017,7 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
             char tls_alert[96];
 
             if (fetch_result.http_code == 0
-                    && token_tls_rejection(fetch_result.transport_error, tls_alert, sizeof(tls_alert))) {
+                    && w_enrollment_tls_rejection(fetch_result.transport_error, tls_alert, sizeof(tls_alert))) {
                 fetch_transient = false;
                 token_report_fail(report, "/cacerts tls_rejected -- the manager refused the TLS handshake "
                        "(%s): check the <agent><ssl> certificate and key against its "
@@ -1237,26 +1236,17 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
     enroll_config.verify_mode = HC_VERIFY_FULL;
     strncpy(enroll_config.ca_path, anchor_file.name, sizeof(enroll_config.ca_path) - 1);
     token_apply_client_identity(&enroll_config);
+    enroll_config.enroll_timeout_ms = enroll_timeout_ms;
 
     memset(&enroll_request, 0, sizeof(enroll_request));
     strncpy(enroll_request.body_json, built_request.body_json, sizeof(enroll_request.body_json) - 1);
     enroll_request.log = mtLoggingFunctionsWrapper;
-    /* Never the configured authd.pass here: a token-based enrollment must not sign with a
-     * possibly-unrelated password. Nor any credential w_enrollment_build_request() resolved for
-     * itself -- its password AND the re-enrollment credential it may have loaded are both
-     * discarded, and only body_json is taken from it. The token is the only thing that may
-     * authenticate this request: it is the one credential the operator handed to this endpoint
-     * for this purpose.
-     *
-     * A credential-less token (token.has_key == false) does NOT fall back to a configured
-     * authd.pass either -- enrollment goes out with no credential at all.
-     * Confirmed against the manager's own EnrollmentAuthenticator
-     * (remoted/remoted_module/src/enrollment/enrollmentAuthenticator.hpp on
-     * enhancement/38991-identity): it has no notion of a "credential-less token" distinct from
-     * "no credential presented" -- sending no Authorization header falls through to whatever
-     * requirePassword is already configured, exactly like a classic no-password attempt.
-     * Silently reusing a configured password here would misrepresent to the manager (and any
-     * audit trail) what actually authenticated the request. */
+    /* A credential-bearing token never signs with the configured authd.pass, nor with the
+     * re-enrollment credential w_enrollment_build_request() may have loaded: only body_json is
+     * taken from it, and the token is the one credential the operator handed to this endpoint.
+     * A credential-less token carries nothing to sign with, so it presents the configured
+     * authd.pass, if any, as a regular enrollment would; the request is still verified against
+     * the pin-checked anchor. */
 
     if (token.has_key) {
         uint8_t derived_key[W_ETOKEN_KEY_BYTES];
@@ -1288,6 +1278,17 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
             w_etoken_free(&token);
             return W_TOKEN_ENROLL_ERR_CREDENTIAL;
         }
+    } else {
+        /* Read here rather than taken from built_request: w_enrollment_build_request() stops at a
+         * re-enrollment secret left by an earlier install and never reads authd.pass, and that
+         * secret is not this request's credential. */
+        char *password = w_enrollment_load_password(agt->enrollment.authorization_pass_path);
+
+        if (password != NULL) {
+            strncpy(enroll_request.password, password, sizeof(enroll_request.password) - 1);
+            memset(password, 0, strlen(password));
+            os_free(password);
+        }
     }
 
     memset(&enroll_result, 0, sizeof(enroll_result));
@@ -1303,16 +1304,24 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
          * is sent to investigate a manager that is behaving perfectly. */
         token_report_fail(report, "Could not copy the current agent key aside before enrolling, "
                           "so the enrollment was not attempted: %s (%d).", strerror(errno), errno);
+        OPENSSL_cleanse(enroll_request.password, sizeof(enroll_request.password));
+        OPENSSL_cleanse(enroll_request.enroll_key_hex, sizeof(enroll_request.enroll_key_hex));
         w_enroll_request_destroy(&built_request);
         token_anchor_discard(&anchor_file);
         w_etoken_free(&token);
         return W_TOKEN_ENROLL_ERR_ANCHOR;
     }
 
-    if (!hc_enroll(&enroll_config, &enroll_request, &enroll_result) || enroll_result.http_code == 0) {
+    const bool enroll_sent = hc_enroll(&enroll_config, &enroll_request, &enroll_result);
+
+    /* Used only to sign the request, so wiped on every exit. The kid stays, for the logs. */
+    OPENSSL_cleanse(enroll_request.password, sizeof(enroll_request.password));
+    OPENSSL_cleanse(enroll_request.enroll_key_hex, sizeof(enroll_request.enroll_key_hex));
+
+    if (!enroll_sent || enroll_result.http_code == 0) {
         char tls_alert[96];
         const bool tls_rejected = (enroll_result.http_code == 0
-                && token_tls_rejection(enroll_result.transport_error, tls_alert, sizeof(tls_alert)));
+                && w_enrollment_tls_rejection(enroll_result.transport_error, tls_alert, sizeof(tls_alert)));
 
         /* Reported, not only logged: wazuh-agent-auth silences the log's stderr echo, so the
          * operator would otherwise see the class and no cause. */
@@ -1324,6 +1333,11 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
             token_report_fail(report, "The verified enrollment request could not be sent%s%s.",
                               enroll_result.transport_error[0] != '\0' ? ": " : "",
                               enroll_result.transport_error[0] != '\0' ? enroll_result.transport_error : "");
+        }
+
+        /* No answer: the manager may still have registered the agent, which explains a later duplicate refusal. */
+        if (enroll_result.http_code == 0) {
+            w_enrollment_note_outcome_unknown(&enroll_result, enroll_request.enroll_kid);
         }
 
         if (report != NULL) {
@@ -1348,41 +1362,81 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
             /* The same reading w_enrollment_process_response() logs from, so the reason
              * wazuh-agent-auth prints is the one in ossec.log, whichever envelope carried it. */
             w_enroll_error_t error;
+            const char *refusal;
+
             w_enrollment_parse_error(&enroll_result, &error);
 
             snprintf(report->manager_message, sizeof(report->manager_message), "%s", error.message);
+            snprintf(report->auth_class, sizeof(report->auth_class), "%s", error.auth_class);
+            report->authd_code = error.authd_code;
 
-            report->pending = (enroll_result.http_code == 401 &&
-                               (strcmp(error.auth_class, "token_unknown") == 0 ||
-                                strcmp(error.auth_class, "stale_token") == 0));
+            /* The manager refusing the token itself: the one verdict on which the caller discards
+             * the token, so the same call decides both that and the line telling the operator. Not
+             * keyed on the status: a malformed request, a disabled enrollment or a duplicate agent
+             * is just as final for this attempt, yet may succeed later with the same token. */
+            refusal = w_enrollment_token_refusal(enroll_result.http_code, &error, NULL, 0);
+            report->token_rejected = (refusal != NULL);
+
+            /* The manager's own message cannot name the token, and for an expired or revoked one
+             * it does not even say which of the two. The class or code stays in the log, for the
+             * operator; the person reading this line only needs what happened and what to do. */
+            if (refusal != NULL) {
+                snprintf(report->token_refusal, sizeof(report->token_refusal),
+                         "enrollment token %s %s. Create a new enrollment token on the manager.",
+                         w_enrollment_token_id_or_unknown(enroll_request.enroll_kid), refusal);
+            }
+
+            /* Nothing readable in the body -- a load balancer's or proxy's own error page, or an
+             * empty answer -- leaves wazuh-agent-auth with the failure class alone, since the
+             * status is only logged and the command silences the log's echo. The status is the one
+             * fact left that tells "the manager said no" from "something in front of it failed".
+             * A refused token is not that case even without a message: its class or code came
+             * from the manager, and the refusal line already says what to do. */
+            if (error.message[0] == '\0' && report->detail[0] == '\0' && enroll_result.http_code == 404) {
+                /* Except a 404, which points at the path, not at what sits in front of the manager:
+                 * the manager always serves /enroll, and its router answers a route it does not
+                 * serve with a bare {"error":"not_found"}, which carries no reason. With an
+                 * embedded-CA token /cacerts is skipped, so a wrong prefix is first met here. The
+                 * path is capped so the text always fits the field. */
+                snprintf(report->detail, sizeof(report->detail),
+                         "/enroll answered HTTP 404: nothing serves /enroll under the path '/%.*s'. That path must "
+                         "match the prefix the manager serves.",
+                         100, report->endpoint);
+            } else if (refusal == NULL && error.message[0] == '\0' && report->detail[0] == '\0') {
+                snprintf(report->detail, sizeof(report->detail),
+                         "/enroll answered HTTP %ld with no message the agent could read; it may not "
+                         "have come from the manager itself (for example, a load balancer or proxy).",
+                         enroll_result.http_code);
+            }
+
+            report->clock_skew = (enroll_result.http_code == 401 &&
+                                  strcmp(error.auth_class, "stale_token") == 0);
+            report->pending = report->clock_skew ||
+                              (enroll_result.http_code == 401 &&
+                               strcmp(error.auth_class, "token_unknown") == 0);
         }
     }
 
     /* The kid this request actually signed with is the one on enroll_request: the enrollment
      * token's, derived and set above. built_request.enroll_kid is the RE-ENROLLMENT secret's, which
      * w_enrollment_build_request() leaves NULL whenever there is no secret on disk. Passing it
-     * named "unknown" in the one 403 an operator most needs to act on: the one telling them which
-     * enrollment token to re-mint. */
+     * named "unknown" in the one refusal an operator most needs to act on: the one telling them
+     * which enrollment token to re-mint. */
     w_enroll_status_t enroll_status = w_enrollment_process_response(&enroll_result,
                                                                    enroll_request.enroll_kid);
 
     if (enroll_status != W_ENROLL_OK) {
         /* w_enrollment_process_response() already logged the specific reason. TRANSPORT/SERVER
-         * are the manager's or the network's problem and may clear on their own. Every other
-         * answer is one that repeating this exact request cannot change -- a malformed request, a
-         * bad credential, enrollment disabled, a duplicate agent, or a 403 refusing the connection
-         * itself (a client certificate that does not list the peer address stays that way until it
-         * is reissued) -- except for report->pending, set above. */
+         * clear on their own; a refusal about the token is token_rejected or pending. Of the rest,
+         * token_enroll_classify_refusal() says which the manager's state can change. */
         if (report != NULL) {
             report->transient = (enroll_status == W_ENROLL_ERR_TRANSPORT ||
                                  enroll_status == W_ENROLL_ERR_SERVER);
-            /* Keyed on the status, deliberately, and NOT on `transient`: every fatal refusal is
-             * permanent, but so is a malformed request, an enrollment the manager has disabled,
-             * and a duplicate agent -- all of which may succeed later with the same token. This
-             * is authd's verdict on a bearer whose signature it already verified: unknown,
-             * revoked, or out of uses. Only the caller acts on it, because only the caller owns
-             * the token. */
-            report->token_rejected = (enroll_status == W_ENROLL_ERR_AUTH_FATAL);
+
+            if (!report->transient && !report->pending && !report->token_rejected &&
+                    enroll_status != W_ENROLL_ERR_AUTH_FATAL && enroll_result.http_code != 200) {
+                token_enroll_classify_refusal(enroll_status, token.has_key, report);
+            }
         }
 
         w_enroll_request_destroy(&built_request);
@@ -1497,10 +1551,36 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
     return W_TOKEN_ENROLL_OK;
 }
 
+/* Why the last bootstrap gave up, for the line its caller exits with. */
+static char g_token_bootstrap_failure[512];
+
+static void token_bootstrap_set_failure(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+static void token_bootstrap_set_failure(const char *fmt, ...) {
+    va_list args;
+
+    va_start(args, fmt);
+    vsnprintf(g_token_bootstrap_failure, sizeof(g_token_bootstrap_failure), fmt, args);
+    va_end(args);
+}
+
+const char *w_agent_token_bootstrap_failure(void) {
+    return g_token_bootstrap_failure[0] != '\0' ? g_token_bootstrap_failure : "refusing to enroll unverified.";
+}
+
+bool w_agent_token_bootstrap_will_enroll(void) {
+    return IsFile(AGENT_ANCHOR_CA) != 0 && FileSize(KEYS_FILE) <= 0 && IsFile(AGENT_ENROLLMENT_TOKEN_FILE) == 0;
+}
+
 w_token_bootstrap_result_t w_agent_token_bootstrap(int uid, int gid) {
     w_token_enroll_opts_t opts = {0};
     w_token_enroll_report_t report = {0};
+    w_token_enroll_status_t enroll_status;
     char *token_text = NULL;
+    /* An enrolled agent keeps running if the anchor can't be installed; an unenrolled one does not. */
+    bool already_enrolled = false;
+
+    g_token_bootstrap_failure[0] = '\0';
 
 #ifdef WIN32
     /* On Windows nothing is chowned at all, so the gid is unused too -- local_start() passes
@@ -1508,8 +1588,8 @@ w_token_bootstrap_result_t w_agent_token_bootstrap(int uid, int gid) {
     (void)gid;
 #endif
 
-    /* Both latches below discard the token on their way out. It is a one-shot credential, and
-     * once either of these is true it can never be used again -- but it was only ever deleted
+    /* The anchor latch below discards the token on its way out. It is a one-shot credential, and
+     * once an anchor is committed it can never be used again -- but it was only ever deleted
      * on the success path, so a reinstall over an enrolled agent left it sitting at rest
      * indefinitely with nothing left that would consume it. Removing it is not conditional on
      * having used it; it is conditional on it no longer being usable. */
@@ -1550,11 +1630,17 @@ w_token_bootstrap_result_t w_agent_token_bootstrap(int uid, int gid) {
          * cheap and idempotent. */
         w_token_bootstrap_chown_keys_file(gid, true);
 
-        unlink(AGENT_ENROLLMENT_TOKEN_FILE);
-        return W_TOKEN_BOOTSTRAP_DONE;
-    }
+        if (IsFile(AGENT_ENROLLMENT_TOKEN_FILE) != 0) {
+            return W_TOKEN_BOOTSTRAP_DONE;
+        }
 
-    if (IsFile(AGENT_ENROLLMENT_TOKEN_FILE) != 0) {
+        /* A token left here (typically by an in-place upgrade of an agent enrolled before 5.0)
+         * installs the anchor only, as --certs-only does: re-enrolling would change the agent id. */
+        minfo("Token bootstrap: this agent is already enrolled; installing the manager's CA "
+              "without re-enrolling.");
+        opts.anchor_only = true;
+        already_enrolled = true;
+    } else if (IsFile(AGENT_ENROLLMENT_TOKEN_FILE) != 0) {
         /* Legacy install, no token provided: not an error. */
         return W_TOKEN_BOOTSTRAP_DONE;
     }
@@ -1562,35 +1648,109 @@ w_token_bootstrap_result_t w_agent_token_bootstrap(int uid, int gid) {
     if ((token_text = w_agent_token_read_file(AGENT_ENROLLMENT_TOKEN_FILE)) == NULL) {
         merror("Could not read the enrollment token file '%s'.",
                AGENT_ENROLLMENT_TOKEN_FILE);
+
+        /* Rereading it cannot change the answer, and an enrolled agent has nothing to protect
+         * here: it starts as it did before the token arrived. */
+        if (already_enrolled) {
+            unlink(AGENT_ENROLLMENT_TOKEN_FILE);
+            return W_TOKEN_BOOTSTRAP_DONE;
+        }
+
+        token_bootstrap_set_failure("the enrollment token file '%s' could not be read; refusing to "
+                                    "enroll unverified.", AGENT_ENROLLMENT_TOKEN_FILE);
         return W_TOKEN_BOOTSTRAP_PERMANENT;
     }
 
     opts.token_text = token_text;
     opts.uid = uid;
     opts.gid = gid;
-    /* Nothing to roll back to: this path only runs when there is no anchor and no key. */
+    /* Nothing to roll back to: there is no anchor, and only an anchor-only run reaches here with a
+     * key, which it never touches. */
     opts.transactional = false;
 
-    if (w_agent_token_enroll(&opts, &report) != W_TOKEN_ENROLL_OK) {
+    if ((enroll_status = w_agent_token_enroll(&opts, &report)) != W_TOKEN_ENROLL_OK) {
         os_free(token_text);
+
+        /* An enrolled agent has no enrollment here to protect: it keeps its registration and runs
+         * as it did before the token arrived. Only a transient failure keeps the token, so the
+         * next start tries again. */
+        if (already_enrolled) {
+            merror("Token bootstrap: the manager's CA could not be installed; the agent keeps its "
+                   "registration and runs without a trust anchor.");
+
+            if (!report.transient) {
+                unlink(AGENT_ENROLLMENT_TOKEN_FILE);
+            }
+
+            return W_TOKEN_BOOTSTRAP_DONE;
+        }
 
         /* The token file is kept, so a retry within this boot -- or a later one -- still has
          * something to enroll with. The one exception is a token the manager has finally refused:
-         * unknown, revoked, or out of uses. Nothing on this path clears it (the anchor is never
-         * installed and client.keys never written, so neither latch above trips next boot), so
-         * keeping it would hand the same dead credential to the same refusal on every restart.
+         * expired, revoked, out of uses, or unknown to the master. Nothing on this path clears it
+         * (the anchor is never installed and client.keys never written, so neither latch above
+         * trips next boot), so keeping it would hand the same dead credential to the same refusal
+         * on every restart. Every other refusal keeps it: a final one (refused certificate,
+         * malformed request) may be fixed in the configuration, and a restart then reuses it.
          * Disposal is the caller's business, which is why the core only reports the verdict. */
         if (report.token_rejected) {
             unlink(AGENT_ENROLLMENT_TOKEN_FILE);
         }
 
-        if (report.pending) {
+        if (report.pending || report.unexplained) {
+            if (report.clock_skew) {
+                g_token_pending_cause = TOKEN_PENDING_CLOCK;
+            } else if (report.unexplained) {
+                g_token_pending_cause = TOKEN_PENDING_UNEXPLAINED;
+            } else {
+                g_token_pending_cause = TOKEN_PENDING_UNKNOWN_TOKEN;
+            }
             return W_TOKEN_BOOTSTRAP_PENDING;
+        }
+
+        /* A refusal the manager's state can change -- a group that does not exist yet, a duplicate
+         * agent, enrollment disabled. w_enrollment_process_response() already logged the manager's
+         * reason; the token is kept and the request repeated, verified as before. */
+        if (report.refused) {
+            return W_TOKEN_BOOTSTRAP_REFUSED;
+        }
+
+        /* Bounded like a pending token (w_token_bootstrap_bound_pending()): a missing or wrong
+         * authd.pass is fixed on the manager or in the agent's file, and neither is instant. */
+        if (report.credential_pending) {
+            minfo("Token bootstrap: the manager did not accept the agent's password; retrying.");
+            return W_TOKEN_BOOTSTRAP_PENDING_PASSWORD;
+        }
+
+        if (report.transient) {
+            return W_TOKEN_BOOTSTRAP_TRANSIENT;
         }
 
         /* Unchanged either way: this boot still refuses to enroll unverified. What changes is
          * that the next one starts with no token and takes the "legacy install" path. */
-        return report.transient ? W_TOKEN_BOOTSTRAP_TRANSIENT : W_TOKEN_BOOTSTRAP_PERMANENT;
+        if (report.token_rejected && report.token_refusal[0] != '\0') {
+            token_bootstrap_set_failure("%s", report.token_refusal);
+        } else if (enroll_status == W_TOKEN_ENROLL_ERR_ENROLL && report.http_code != 0 &&
+                   report.manager_message[0] != '\0') {
+            size_t reason_len = strlen(report.manager_message);
+
+            while (reason_len > 0 && report.manager_message[reason_len - 1] == '.') {
+                reason_len--;
+            }
+
+            token_bootstrap_set_failure("the manager refused the enrollment (HTTP %ld): %.*s; refusing to "
+                                        "enroll unverified.", report.http_code, (int)reason_len,
+                                        report.manager_message);
+        } else if (enroll_status == W_TOKEN_ENROLL_ERR_ENROLL && report.http_code != 0) {
+            token_bootstrap_set_failure("the manager refused the enrollment (HTTP %ld) without a reason "
+                                        "the agent could read; refusing to enroll unverified.",
+                                        report.http_code);
+        } else {
+            token_bootstrap_set_failure("%s; refusing to enroll unverified.",
+                                        w_agent_token_enroll_strerror(enroll_status));
+        }
+
+        return W_TOKEN_BOOTSTRAP_PERMANENT;
     }
 
     os_free(token_text);
@@ -1601,10 +1761,38 @@ w_token_bootstrap_result_t w_agent_token_bootstrap(int uid, int gid) {
 
 w_token_bootstrap_result_t w_token_bootstrap_bound_pending(w_token_bootstrap_result_t result,
                                                            time_t *pending_since, time_t now) {
-    if (result != W_TOKEN_BOOTSTRAP_PENDING) {
+    const bool password = (result == W_TOKEN_BOOTSTRAP_PENDING_PASSWORD);
+    const bool refused_before = g_token_refused_before;
+
+    g_token_refused_before = (result == W_TOKEN_BOOTSTRAP_REFUSED);
+
+    /* TRANSIENT does not end an episode: a 5xx or a timeout between two pending answers would
+     * otherwise restart the window for ever. */
+    if (result == W_TOKEN_BOOTSTRAP_TRANSIENT) {
         return result;
     }
 
+    /* A manager refusal does: the manager judged the request, and an hour of disabled enrollment
+     * must not use up the window a later pending answer gets. Unbounded, so logged once per run. */
+    if (result == W_TOKEN_BOOTSTRAP_REFUSED) {
+        *pending_since = 0;
+
+        if (refused_before) {
+            mdebug1("Token bootstrap: the manager still refuses the enrollment; retrying.");
+        } else {
+            minfo("Token bootstrap: the manager refused the enrollment; retrying with the same "
+                  "enrollment token.");
+        }
+
+        return W_TOKEN_BOOTSTRAP_TRANSIENT;
+    }
+
+    if (result != W_TOKEN_BOOTSTRAP_PENDING && !password) {
+        *pending_since = 0;
+        return result;
+    }
+
+    /* One window for both kinds: answers that alternate between them must still run out. */
     if (*pending_since == 0) {
         *pending_since = now;
     }
@@ -1613,9 +1801,34 @@ w_token_bootstrap_result_t w_token_bootstrap_bound_pending(w_token_bootstrap_res
         return W_TOKEN_BOOTSTRAP_TRANSIENT;
     }
 
-    merror("The manager still does not accept the enrollment token after %ld seconds. It may not "
-           "have reached this node, or it was deleted: mint a new token, or restart the agent to "
-           "try again.", (long)(now - *pending_since));
+    if (password) {
+        merror("The manager still refuses the agent's password after %ld seconds: authd.pass is "
+               "missing or does not match the manager's. Fix it and restart the agent.",
+               (long)(now - *pending_since));
+        token_bootstrap_set_failure("the manager did not accept the agent's password (authd.pass is "
+                                    "missing or wrong) within %ld seconds.", (long)(now - *pending_since));
+        return W_TOKEN_BOOTSTRAP_PERMANENT;
+    }
+
+    if (g_token_pending_cause == TOKEN_PENDING_CLOCK) {
+        merror("The manager still refuses the request's timestamp after %ld seconds: this host's clock "
+               "and the manager's disagree. Correct the clock and restart the agent.",
+               (long)(now - *pending_since));
+        token_bootstrap_set_failure("the manager refused the request's timestamp for %ld seconds (the "
+                                    "clocks disagree).", (long)(now - *pending_since));
+    } else if (g_token_pending_cause == TOKEN_PENDING_UNEXPLAINED) {
+        merror("The manager still refuses the enrollment after %ld seconds without naming a reason. "
+               "Something in front of it (a proxy or load balancer) may be answering instead; check "
+               "the path to the manager and restart the agent.", (long)(now - *pending_since));
+        token_bootstrap_set_failure("the manager refused the enrollment (HTTP 401) without a reason for "
+                                    "%ld seconds.", (long)(now - *pending_since));
+    } else {
+        merror("The manager still does not accept the enrollment token after %ld seconds. It may not "
+               "have reached this node, or it was deleted: mint a new token, or restart the agent to "
+               "try again.", (long)(now - *pending_since));
+        token_bootstrap_set_failure("the manager did not accept the enrollment token within %ld seconds.",
+                                    (long)(now - *pending_since));
+    }
 
     return W_TOKEN_BOOTSTRAP_PERMANENT;
 }

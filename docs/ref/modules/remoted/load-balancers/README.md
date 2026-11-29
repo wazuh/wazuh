@@ -71,8 +71,9 @@ Two consequences drive every rule on this page:
    reads it (see [4.8](#48-the-manager-sees-the-balancers-address)) — and, on the flip side, a header
    the manager relies on is not protected by it.
 
-There is one more property with no way around it: **remoted has no plaintext listener.** The
-connection to it is always TLS.
+There is one more property with no way around it: **the HTTPS events API has no plaintext
+listener.** The connection to port `1517` is always TLS (the legacy `1514` listener for 4.x agents
+is a separate protocol and not what this page balances).
 
 ## 3. The two deployment models
 
@@ -111,8 +112,8 @@ not a limitation of any product.
 
 | | Passthrough | Termination |
 |---|---|---|
-| Balances per | whole connection | **individual request** |
-| Agent gets "stuck" to one manager | yes, while its connection lives | no |
+| Balances per | whole connection — in practice per request, since a 5.x agent opens a new connection for each | **individual request** |
+| Agent gets "stuck" to one manager | no, unless the balancer adds stickiness (for example `balance source`) | no |
 | Can filter / cap request sizes | ❌ | ✅ |
 | Per-request logs and metrics | ❌ | ✅ |
 | Certificate agents validate | every manager's leaf (one CA), each carrying the agent-facing name | **one**, the balancer's |
@@ -126,7 +127,8 @@ security perimeter (traffic is decrypted there), and agent client certificates d
 manager.
 
 **Choose passthrough** if agent mTLS is a requirement, or if no machine in the path may see
-decrypted traffic.
+decrypted traffic. With agent mTLS on, the balancer's own TLS health probe needs a client certificate
+too ([4.6](#46-health-checks)).
 
 ## 4. Rules that apply to any proxy
 
@@ -152,8 +154,10 @@ untouched (passthrough). A prefix mismatch between agent and manager surfaces as
 If you cannot align the prefix end to end, give remoted its **own port or hostname**. Query
 strings and extra headers are fine — they are forwarded unchanged as long as the proxy does not
 rewrite the target. Repeated slashes are not: an empty segment (`/wazuh-manager//stateless`) does
-not route and is answered `404`. (Percent-encoded spellings of a path also route — the
-router decodes ordinary bytes for matching — so this changes nothing for a well-behaved client.)
+not route and is answered `404`. Neither does a percent-encoded spelling of a route
+(`/wazuh-manager/%73tateless`): matching is exact and case-sensitive, so it is answered `404` too —
+which changes nothing for a well-behaved client, as no route path contains a byte that needs
+encoding.
 
 ### 4.2. The backend connection must be TLS 1.3
 
@@ -194,9 +198,10 @@ flowchart LR
     R -->|"③ request budget, 30 s"| E["engine"]
 ```
 
-* **①** Balancers close idle connections (60 s on an AWS ALB). Agents keep connections open between
-  events, so this will happen. The failure is clean and immediate at transport level, nothing was
-  consumed, and the agent simply reconnects and resends.
+* **①** Balancers close idle connections (60 s on an AWS ALB). A 5.x agent opens a new TCP and TLS
+  connection for every request and closes it after the answer, so this rarely fires. When it does,
+  the failure is clean and immediate at transport level, nothing was consumed, and the agent simply
+  reconnects and resends.
 * **②** Must be **above 30 s** (for example 60 s), remoted's own per-request budget. A shorter
   value cuts off requests that were still legitimately in progress — and, if the proxy then retries
   them on another manager, the same event can be processed twice. A value exactly equal races
@@ -208,16 +213,30 @@ One more clock runs on the backend connection itself: remoted closes an idle kee
 after `remoted.http_read_timeout` (10 s by default). It also closes the connection after a `404` for a
 path no route matches, the `403` of `verification_mode` `full`, and a `503` shed by its in-flight byte
 budget; every other answer leaves it open. Keep the proxy's idle time for reusable backend connections below 10 s (NGINX:
-`keepalive_timeout 5s;` in the `upstream`), or a request sent on a connection remoted has already
-closed fails with `502`.
+`keepalive_timeout 5s;` in the `upstream`; HAProxy: `http-reuse never`, see
+[HAProxy 3.7](haproxy.md#37-backend-connection-reuse-http-reuse-never)), or a request sent on a connection remoted has already
+closed can fail with `502` (a race; not reproduced in testing).
 
 ### 4.6. Health checks
 
 remoted answers its health probe — `GET` on the global prefix itself, `GET /wazuh-manager/` by
 default (with or without the trailing slash) — with `200`, unauthenticated, with a small JSON body
 (`{"status":"ok","module":"remoted"}`). Use it as the health check (on AWS: path `/wazuh-manager/`,
-matcher `200`). A bare `GET /` answers `404` unless `global_prefix` is `/`. A plain TCP check also
-works, since the port only opens once the listener is ready.
+matcher `200`). A bare `GET /` answers `404` unless `global_prefix` is `/`. A plain TCP check only proves that
+the port is open: a hung (frozen) remoted keeps accepting connections and never answers them, so a TCP check keeps
+sending it traffic. Under TLS passthrough, probe over TLS (HAProxy `check-ssl`, see [HAProxy](haproxy.md#36-active-health-checks-and-their-limitation)).
+
+**Under passthrough with client certificates required, the probe must present one.** When
+[`verification_mode`](#6-verification_mode-read-this-before-enabling-it) is `certificate` or `full`,
+remoted refuses every TLS handshake that carries no client certificate, and a balancer's TLS probe is
+one more client to it. A probe without a certificate fails, the balancer marks **every** manager down,
+and agents get TLS errors although each manager is healthy. Give the probe a client certificate issued
+by a CA remoted trusts for client certificates (HAProxy: `crt <pem>` on the passthrough `server`
+lines, see [HAProxy 3.6](haproxy.md#36-active-health-checks-and-their-limitation)); under `full` it
+must also list, as an `IP:` SAN, the address the probe comes from. A balancer whose TLS probe cannot
+present a client certificate can only fall back to a TCP check, with the frozen-remoted blind spot
+described above. Under termination HAProxy's probe reuses the `server` line's TLS settings, so it
+presents the client certificate the balancer already sends remoted.
 
 > **Limitation to be aware of:** the health probe reports that the process is alive, not that the whole
 > pipeline is working. A manager whose analysis engine is down still answers `200` here while
@@ -366,10 +385,12 @@ the balancer preserves the client address at network level.
 > only what a proxy operator has to know.
 
 Under termination each request is routed independently, so **any manager can receive any request
-from any agent at any time**. Under passthrough the granularity is the **connection**, not the
-request: an agent that keeps one connection open stays on one node for its lifetime. Both models
-are supported; the deployment has to know which one it picked, because it decides how visible
-everything below is.
+from any agent at any time**. Under passthrough the granularity is the **connection**, but a 5.x
+agent opens a new connection for every request (and remoted closes one left idle for 10 s), so its
+consecutive requests also land on different nodes. Under either model, plan for every request of an
+agent reaching any node — including the first seconds after its enrollment, when a worker does not
+know it yet ([§7.1 of the cluster page](../../cluster/lb.md#71-replicated-state-brief-401s-after-enrollment)).
+Source-address stickiness on the balancer is an optional mitigation, not a requirement.
 
 Everything else about a balanced cluster is on the cluster pages, which own it:
 
@@ -397,7 +418,9 @@ Everything else about a balanced cluster is on the cluster pages, which own it:
 - [ ] Body size limit at or above the manager's `<remote><https><max_body_size>` (10 MiB by default)
 - [ ] Response timeout above 30 s (`remoted.http_request_timeout`)
 - [ ] Idle time of reusable backend connections below 10 s (`remoted.http_read_timeout`)
-- [ ] Health check against `GET <global_prefix>` (`GET /wazuh-manager/` by default)
+- [ ] Health check against `GET <global_prefix>` (`GET /wazuh-manager/` by default); under
+      passthrough with `verification_mode` `certificate` or `full`, the probe presents a client
+      certificate remoted trusts
 - [ ] Agents registered with `any` (or the balancer's range), `use_source_ip` off
 - [ ] PROXY protocol **disabled**
 - [ ] Response-based retries left off unless duplicates are acceptable

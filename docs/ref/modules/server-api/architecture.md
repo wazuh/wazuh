@@ -206,7 +206,24 @@ One socket is bound per address that each entry in `api.yaml`'s `host` (a list, 
 
 A real bind failure (the port already in use, permission denied, ...) is all-or-nothing per attempt: every socket opened so far in that attempt is closed before the next attempt or before raising. The one exception is an address whose family isn't available on this system at all -- opening the socket fails with `EAFNOSUPPORT` on a kernel booted with `ipv6.disable=1`, or the bind fails with `EADDRNOTAVAIL`/`EAFNOSUPPORT` when IPv6 is disabled through `net.ipv6.conf.all.disable_ipv6` -- which is what `asyncio.loop.create_server()` tolerated too: that address is skipped and the attempt proceeds with whatever else binds, so the API can end up serving on only one address family if the other one isn't available on this host at all. The attempt only fails this way if every address ends up skipped.
 
+Before it daemonizes, while still in the foreground and after dropping privileges (unless run with `-r`), the launcher binds every configured address once, with no retry, and closes those sockets again (`_check_bind_addresses()`). Any failure there other than a busy port ends the launch itself: an address this host cannot bind (not assigned to any interface, so every address is skipped and the error is `could not bind on any address out of [...]`), a host that cannot be resolved, or a permission error. The reason is logged in `api.log` at `ERROR` level and printed as `Error when trying to start the Wazuh API. <reason>`, and the launch exits with code 1, so `wazuh-manager-control start` reports `wazuh-manager-apid did not start correctly.` and exits 1. A busy port (`EADDRINUSE`) is not failed there: the bind after daemonizing retries it, as described below.
+
 ```
+                  ┌──────────────────────────────────────────────┐
+                  │  foreground, before daemonizing: bind every  │
+                  │  resolved 'host' address once, then close it │
+                  └──────────────────────────────────────────────┘
+                        │                          │
+            any error but EADDRINUSE   all bound, or EADDRINUSE
+                        │                          │
+       ┌────────────────▼───────────────┐          │
+       │ ERROR in api.log, exit 1;      │          │
+       │ wazuh-manager-control reports  │          │
+       │ did not start correctly        │          │
+       └────────────────────────────────┘          ▼
+                                      daemonize, write PID files
+                                                   │
+                                                   ▼
                   ┌──────────────────────────────────────────────┐
                   │  bind one socket per resolved 'host' address │
                   └──────────────────────────────────────────────┘
@@ -299,11 +316,11 @@ protocols are in use:
 
 | Socket | Owner | Used for |
 |--------|-------|----------|
-| `wdb.sock` | wazuh-manager-db | Database queries (length-prefixed), daemon statistics |
+| `wdb.sock` | wazuh-manager-db | Database queries (length-prefixed), daemon statistics, active configuration (`wazuh-manager-db` component) |
 | `wdb-http.sock` | wazuh-manager-db | Agent queries over HTTP (`wdb_http.py`), and the daemon's readiness for node status (`GET /v1/status`, read by `engine_http.py`) |
 | `engine-api-http.sock` | wazuh-manager-analysisd | Engine metrics and status (`engine_http.py`) |
-| `auth.sock` | wazuh-manager-authd | Agent registration and removal, enrollment tokens (length-prefixed) |
-| `remote.sock` | wazuh-manager-remoted | Daemon statistics (length-prefixed) |
+| `auth.sock` | wazuh-manager-authd | Agent registration and removal, enrollment tokens, active configuration (`auth` component) (length-prefixed) |
+| `remote.sock` | wazuh-manager-remoted | Daemon statistics, active configuration (`request` component) (length-prefixed) |
 | `remote-admin-http.sock` | wazuh-manager-remoted | Metrics, TLS listener state (`/cluster/{node_id}/daemons/remoted/tls`) and status (`engine_http.py`) |
 | `vd-http.sock` | wazuh-manager-modulesd (vulnerability scanner) | On-demand scans (`/agents/scan/vulnerability`) and status (`engine_http.py`) |
 | `task-http.sock` | wazuh-manager-modulesd (task manager) | Agent restart, reload and upgrade tasks (`task_http.py`) |
@@ -311,20 +328,21 @@ protocols are in use:
 | `control.sock` | wazuh-manager-modulesd (control module) | Manager restart and reload (`core/cluster/utils.py`) |
 | `cluster-internal.sock` | wazuh-manager-clusterd | The API's requests to the local cluster daemon (`core/cluster/local_client.py`) |
 
+`queue/sockets/` also holds `engine-ingest-http.sock` (the engine's event-ingest endpoint, used by remoted), `inventory-sync-http.sock` (modulesd's inventory-sync server) and `wmodules.sock` (modulesd's active configuration, read by `core/configuration.py` for the `wmodules` component). The API uses only the last; the full table is in the [architecture overview](../../architecture.md).
+
 ---
 
 ## Logging Architecture
 
 ### Custom Log Rotation (`core/wlogging.py`)
-- The `CustomFileRotatingHandler` class extends Python's logging to:
-  - Rotate log files when they reach a size threshold
-  - Compress rotated files with **gzip**
-  - Set file permissions to `0o640`
-  - Store rotated logs in a dedicated directory
+- `logs/api.log` and `logs/api.json` are rotated by the API process itself, with two handlers that extend Python's logging:
+  - `TimeBasedFileRotatingHandler` rotates at midnight (the default), `SizeBasedFileRotatingHandler` when the file reaches `logs.max_size.size` (when `logs.max_size.enabled` is `true`, which replaces the midnight rotation)
+  - The rotated file is compressed with **gzip** into `logs/api/<YYYY>/<Mon>/api.log-<DD>.gz` (`api.json-<DD>.gz`; a size rotation appends `_<n>`, counted from `1` within the day), the directory created with mode `0750` and the file set to `0640`
 
 ### API Access Logging (`api/alogging.py`)
 - Every API request generates an access log entry, including one for a request the API rejected: the entry is written after the response, so a body the OpenAPI validator refused has still been recorded
+- If a client disconnects before sending the body declared by `Content-Length`, the API treats the body as empty and continues request handling. The attempt still reaches the normal authentication and rate-limit checks and is written to the access log after the response; it does not produce an ASGI traceback
 - The entry carries the query string, and the request body whenever the caller was authenticated and the body is under `MAX_LOGGED_BODY_SIZE`, with sensitive values **masked** as `****` by `redact_sensitive_fields`, at any depth of the body and inside arrays
-- A field is masked when its name matches `password`, `passwd`, `pwd`, `key`, `token`, `secret`, `credential`, `credentials`, `authorization` or `cookie`, case-insensitively, either exactly or as the tail of a compound name — `api_key`, `x-api-key`, `clientSecret` and `accessToken` all match, `keyword` and `monkey` do not. Hyphens and camelCase boundaries are folded before matching, and the plain lowercased spelling is tested too, so `PaSsWoRd` is caught as well as `accessToken`
+- A field is masked when its name matches `password`, `passwd`, `pwd`, `passphrase`, `key`, `token`, `secret`, `credential`, `credentials`, `authorization`, `bearer`, `session_id` or `cookie`, case-insensitively, either exactly or as the tail of a compound name — `api_key`, `x-api-key`, `clientSecret`, `sessionId` and `accessToken` all match, `keyword` and `monkey` do not. `secret` also matches as any word of a compound name (`api_secret_value`), `secretary` does not. Hyphens and camelCase boundaries are folded before matching, and the plain lowercased spelling is tested too, so `PaSsWoRd` is caught as well as `accessToken`
 - This is a denylist: a secret sent under a field name outside that set is still written to the log
 - The `run_as` authorization context is **not** written out at `info` level. It is arbitrary third-party JSON under names the denylist cannot anticipate, so the entry carries only its `hash_auth_context`; raise `logs.level` to `debug` to see the context itself

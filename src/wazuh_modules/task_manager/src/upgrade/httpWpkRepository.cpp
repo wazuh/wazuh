@@ -11,12 +11,16 @@
 #include "httpWpkRepository.hpp"
 
 #include "os_cert_bundle.h"
+#include "taskManagerLog.hpp"
 
 #include <HTTPRequest.hpp>
 #include <IURLRequest.hpp>
 #include <secureCommunication.hpp>
 
 #include <atomic>
+#include <cstdint>
+#include <filesystem>
+#include <system_error>
 #include <utility>
 
 namespace
@@ -29,7 +33,7 @@ namespace
      *
      * It has to outlive everything, and a member would not. cURLMultiHandler stores this reference
      * at construction, and cURLHandlerCache -- a singleton keyed only on (thread id, handler type),
-     * shared with vulnerability_scanner and indexer_connector -- keeps that handler and reuses it
+     * shared with vulnerability_scanner -- keeps that handler and reuses it
      * without rebinding. A flag with any shorter life would be read after its owner was gone, by
      * requests belonging to other modules.
      *
@@ -68,6 +72,21 @@ namespace task_manager::upgrade
             // candidate paths in the tree rather than a second copy that drifts.
             m_caBundle = found;
         }
+    }
+
+    std::string HttpWpkRepository::userAgentFor(std::string_view managerVersion)
+    {
+        if (!managerVersion.empty() && managerVersion.front() == 'v')
+        {
+            managerVersion.remove_prefix(1);
+        }
+
+        std::string userAgent {"wazuh-manager"};
+        if (!managerVersion.empty())
+        {
+            userAgent.append("/").append(managerVersion);
+        }
+        return userAgent;
     }
 
     bool HttpWpkRepository::hasCaBundle() const
@@ -110,6 +129,7 @@ namespace task_manager::upgrade
             ConfigurationParameters {.timeout = static_cast<long>(m_options.versionsTimeout.count()),
                                      .handlerType = CurlHandlerTypeEnum::MULTI,
                                      .shouldRun = shouldRunFlag(),
+                                     .userAgent = m_options.userAgent,
                                      .maxResponseSize = MAX_VERSIONS_SIZE});
 
         if (!failed)
@@ -163,10 +183,32 @@ namespace task_manager::upgrade
                 .outputFile = destPath},
             ConfigurationParameters {.timeout = static_cast<long>(m_options.downloadTimeout.count()),
                                      .handlerType = CurlHandlerTypeEnum::MULTI,
-                                     .shouldRun = shouldRunFlag()});
+                                     .shouldRun = shouldRunFlag(),
+                                     .userAgent = m_options.userAgent,
+                                     .maxResponseSize = static_cast<size_t>(m_options.maxWpkSize)});
 
         if (!failed)
         {
+            // The limit above does not reach a body written to a file (see Options::maxWpkSize), so the
+            // size is judged here. A file whose size cannot be read is refused like an oversized one.
+            std::error_code ec;
+            const auto size {std::filesystem::file_size(destPath, ec)};
+            if (ec || size > m_options.maxWpkSize)
+            {
+                if (!ec)
+                {
+                    result.tooLarge = true;
+                    LOGFN_WARN(upgradeLogFn(),
+                               "Discarding the WPK downloaded from '%s': its size (%ju bytes) exceeds the limit "
+                               "(%ju bytes).",
+                               url.c_str(),
+                               static_cast<std::uintmax_t>(size),
+                               m_options.maxWpkSize);
+                }
+                std::filesystem::remove(destPath, ec);
+                return result;
+            }
+
             result.ok = true;
             result.httpStatus = 200;
         }

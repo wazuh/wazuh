@@ -123,6 +123,11 @@ static int teardown_cjson(void **state) {
 /* Tests */
 
 /* remove_empty_folders tests */
+static void expect_rmdir_call(const char *path, int ret) {
+    expect_string(__wrap_rmdir, path, path);
+    will_return(__wrap_rmdir, ret);
+}
+
 static void test_remove_empty_folders_success(void **state) {
 #ifndef TEST_WINAGENT
     char *input = "queue/diff/local/test-dir/";
@@ -148,7 +153,7 @@ static void test_remove_empty_folders_success(void **state) {
     snprintf(message, OS_SIZE_1024, "Removing empty directory '%s'.", first_subdir);
     expect_string(__wrap__mdebug1, formatted_msg, message);
 
-    expect_rmdir_ex_call(first_subdir, 0);
+    expect_rmdir_call(first_subdir, 0);
 
     expect_wreaddir_call(second_subdir, mock_directory_content);
 
@@ -191,14 +196,14 @@ static void test_remove_empty_folders_recursive_success(void **state) {
 
     expect_string(__wrap__mdebug1, formatted_msg, messages[0]);
 
-    expect_rmdir_ex_call(parent_dirs[0], 0);
+    expect_rmdir_call(parent_dirs[0], 0);
 
     // Remove dir1
     expect_wreaddir_call(parent_dirs[1], NULL);
 
     expect_string(__wrap__mdebug1, formatted_msg, messages[1]);
 
-    expect_rmdir_ex_call(parent_dirs[1], 0);
+    expect_rmdir_call(parent_dirs[1], 0);
 
     expect_wreaddir_call(parent_dirs[2], mock_directory_content);
 
@@ -235,9 +240,9 @@ static void test_remove_empty_folders_relative_path(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, messages[1]);
     expect_string(__wrap__mdebug1, formatted_msg, messages[2]);
 
-    expect_rmdir_ex_call(parent_dirs[0], 0);
-    expect_rmdir_ex_call(parent_dirs[1], 0);
-    expect_rmdir_ex_call(parent_dirs[2], 0);
+    expect_rmdir_call(parent_dirs[0], 0);
+    expect_rmdir_call(parent_dirs[1], 0);
+    expect_rmdir_call(parent_dirs[2], 0);
 
     ret = remove_empty_folders(input);
 
@@ -276,9 +281,9 @@ static void test_remove_empty_folders_absolute_path(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, messages[1]);
     expect_string(__wrap__mdebug1, formatted_msg, messages[2]);
 
-    expect_rmdir_ex_call(parent_dirs[0], 0);
-    expect_rmdir_ex_call(parent_dirs[1], 0);
-    expect_rmdir_ex_call(parent_dirs[2], 0);
+    expect_rmdir_call(parent_dirs[0], 0);
+    expect_rmdir_call(parent_dirs[1], 0);
+    expect_rmdir_call(parent_dirs[2], 0);
 
     ret = remove_empty_folders(input);
 
@@ -326,15 +331,42 @@ static void test_remove_empty_folders_error_removing_dir(void **state) {
     snprintf(remove_dir_message, OS_SIZE_1024, "Removing empty directory '%s'.", parent_dir);
     expect_string(__wrap__mdebug1, formatted_msg, remove_dir_message);
 
-    expect_rmdir_ex_call(parent_dir, -1);
+    expect_rmdir_call(parent_dir, -1);
 
     snprintf(dir_not_deleted_message, OS_SIZE_1024,
-        "Empty directory '%s' couldn't be deleted. ('Directory not empty')", parent_dir);
+        "Empty directory '%s' couldn't be deleted. ('%s')", parent_dir, strerror(EACCES));
     expect_string(__wrap__mwarn, formatted_msg, dir_not_deleted_message);
 
+    errno = EACCES;
     ret = remove_empty_folders(input);
 
     assert_int_equal(ret, -1);
+}
+
+static void test_remove_empty_folders_dir_filled_meanwhile(void **state) {
+#ifndef TEST_WINAGENT
+    char *input = "queue/diff/local/test-dir/";
+    static const char *parent_dir = "queue/diff/local/test-dir";
+#else
+    char *input = "queue/diff\\local\\test-dir\\";
+    static const char *parent_dir = "queue/diff\\local\\test-dir";
+#endif
+    char remove_dir_message[OS_SIZE_1024];
+    char kept_message[OS_SIZE_1024];
+
+    expect_wreaddir_call(parent_dir, NULL);
+
+    snprintf(remove_dir_message, OS_SIZE_1024, "Removing empty directory '%s'.", parent_dir);
+    expect_string(__wrap__mdebug1, formatted_msg, remove_dir_message);
+
+    // Another thread stored a file after the listing: the folder and its content are kept
+    expect_rmdir_call(parent_dir, -1);
+
+    snprintf(kept_message, OS_SIZE_1024, "Directory '%s' is no longer empty, it is kept.", parent_dir);
+    expect_string(__wrap__mdebug1, formatted_msg, kept_message);
+
+    errno = ENOTEMPTY;
+    assert_int_equal(remove_empty_folders(input), 0);
 }
 
 #ifndef TEST_WINAGENT
@@ -1822,7 +1854,10 @@ void test_w_list_all_keys_subkey_notnull(void** state) {
     expect_RegEnumKeyEx_call("DEVICEMAP", 10, ERROR_SUCCESS);
     expect_RegEnumKeyEx_call("RESOURCEMAP", 12, ERROR_SUCCESS);
 
-    char** query_result = w_list_all_keys(root_key, subkey);
+    int failed = 0;
+    char** query_result = w_list_all_keys(root_key, subkey, ARCH_64BIT, &failed);
+
+    assert_int_equal(failed, 0);
 
     for (int idx = 0; idx < 4; idx++) {
         assert_string_equal(query_result[idx], result[idx]);
@@ -1854,12 +1889,70 @@ void test_w_list_all_keys_subkey_null(void** state) {
     expect_RegEnumKeyEx_call("SOFTWARE", 9, ERROR_SUCCESS);
     expect_RegEnumKeyEx_call("SYSTEM", 7, ERROR_SUCCESS);
 
-    char** query_result = w_list_all_keys(root_key, subkey);
+    int failed = 0;
+    char** query_result = w_list_all_keys(root_key, subkey, ARCH_64BIT, &failed);
+
+    assert_int_equal(failed, 0);
 
     for (int idx = 0; idx < 6; idx++) {
         assert_string_equal(query_result[idx], result[idx]);
         os_free(query_result[idx]);
     }
+}
+
+void test_w_list_all_keys_32bit_view(void** state) {
+    FILETIME last_write_time = { 0, 1000 };
+    int failed = 0;
+
+    expect_RegOpenKeyEx_call(HKEY_LOCAL_MACHINE, "SOFTWARE", 0, KEY_READ | KEY_WOW64_32KEY, NULL, ERROR_SUCCESS);
+    expect_RegQueryInfoKey_call(1, 0, &last_write_time, ERROR_SUCCESS);
+    expect_RegEnumKeyEx_call("Vendor32", 9, ERROR_SUCCESS);
+
+    char** query_result = w_list_all_keys(HKEY_LOCAL_MACHINE, "SOFTWARE", ARCH_32BIT, &failed);
+
+    assert_int_equal(failed, 0);
+    assert_string_equal(query_result[0], "Vendor32");
+    assert_null(query_result[1]);
+    free_strarray(query_result);
+}
+
+void test_w_list_all_keys_missing_key(void** state) {
+    int failed = 0;
+
+    expect_RegOpenKeyEx_call(HKEY_LOCAL_MACHINE, "SOFTWARE\\Missing", 0, KEY_READ | KEY_WOW64_64KEY, NULL,
+                             ERROR_FILE_NOT_FOUND);
+
+    // A missing key has no subkeys, it is not a failure
+    assert_null(w_list_all_keys(HKEY_LOCAL_MACHINE, "SOFTWARE\\Missing", ARCH_64BIT, &failed));
+    assert_int_equal(failed, 0);
+}
+
+void test_w_list_all_keys_open_error(void** state) {
+    int failed = 0;
+
+    expect_RegOpenKeyEx_call(HKEY_LOCAL_MACHINE, "SOFTWARE\\Denied", 0, KEY_READ | KEY_WOW64_64KEY, NULL,
+                             ERROR_ACCESS_DENIED);
+
+    assert_null(w_list_all_keys(HKEY_LOCAL_MACHINE, "SOFTWARE\\Denied", ARCH_64BIT, &failed));
+    assert_int_equal(failed, 1);
+}
+
+void test_w_list_all_keys_enum_error(void** state) {
+    FILETIME last_write_time = { 0, 1000 };
+    int failed = 0;
+
+    expect_RegOpenKeyEx_call(HKEY_LOCAL_MACHINE, "SOFTWARE", 0, KEY_READ | KEY_WOW64_64KEY, NULL, ERROR_SUCCESS);
+    expect_RegQueryInfoKey_call(2, 0, &last_write_time, ERROR_SUCCESS);
+    expect_RegEnumKeyEx_call("First", 6, ERROR_NO_MORE_ITEMS);
+    expect_RegEnumKeyEx_call("Second", 7, ERROR_SUCCESS);
+
+    char** query_result = w_list_all_keys(HKEY_LOCAL_MACHINE, "SOFTWARE", ARCH_64BIT, &failed);
+
+    // The keys listed are kept together and the listing is reported as incomplete
+    assert_int_equal(failed, 1);
+    assert_string_equal(query_result[0], "Second");
+    assert_null(query_result[1]);
+    free_strarray(query_result);
 }
 
 void test_w_switch_root_key(void** state) {
@@ -1922,7 +2015,7 @@ void test_expand_wildcard_registers_star_only(void **state){
     expect_RegEnumKeyEx_call("SOFTWARE", 9, ERROR_SUCCESS);
     expect_RegEnumKeyEx_call("SYSTEM", 7, ERROR_SUCCESS);
 
-    expand_wildcard_registers(entry, paths);
+    expand_wildcard_registers(entry, paths, ARCH_64BIT);
 
     int i = 0;
     while(*paths != NULL){
@@ -1951,7 +2044,7 @@ void test_expand_wildcard_registers_invalid_path(void **state){
     expect_RegEnumKeyEx_call("SOFTWARE", 9, ERROR_SUCCESS);
     expect_RegEnumKeyEx_call("SYSTEM", 7, ERROR_SUCCESS);
 
-    expand_wildcard_registers(entry, paths);
+    expand_wildcard_registers(entry, paths, ARCH_64BIT);
 
     assert_null(*paths);
     os_free(paths);
@@ -2024,7 +2117,7 @@ void test_w_expand_by_wildcard_long_path_result(void **state) {
     expect_RegQueryInfoKey_call(1, 0, &last_write_time, ERROR_SUCCESS);
     expect_RegEnumKeyEx_call("BCD00000000", 12, ERROR_SUCCESS);
 
-    expand_wildcard_registers(entry, paths);
+    expand_wildcard_registers(entry, paths, ARCH_64BIT);
 
     assert_non_null(*orig_paths);
     assert_true(strlen(*orig_paths) > 256);
@@ -2032,6 +2125,37 @@ void test_w_expand_by_wildcard_long_path_result(void **state) {
 
     os_free(*orig_paths);
     os_free(orig_paths);
+}
+
+/* w_expand_by_wildcard: the matches that do not fit in max_items are discarded,
+ * so the vector keeps its NULL terminator. */
+void test_w_expand_by_wildcard_max_items(void **state) {
+    reg_path_struct **vector = NULL;
+    os_calloc(4, sizeof(reg_path_struct *), vector);
+    os_calloc(1, sizeof(reg_path_struct), vector[0]);
+    os_strdup("HKEY_LOCAL_MACHINE\\*", vector[0]->path);
+    vector[0]->has_wildcard = 1;
+
+    FILETIME last_write_time = { 0, 1000 };
+
+    expect_RegOpenKeyEx_call(HKEY_LOCAL_MACHINE, "", 0, KEY_READ | KEY_WOW64_64KEY, NULL, ERROR_SUCCESS);
+    expect_RegQueryInfoKey_call(3, 0, &last_write_time, ERROR_SUCCESS);
+    expect_RegEnumKeyEx_call("HARDWARE", 9, ERROR_SUCCESS);
+    expect_RegEnumKeyEx_call("SAM", 4, ERROR_SUCCESS);
+    expect_RegEnumKeyEx_call("SOFTWARE", 9, ERROR_SUCCESS);
+
+    assert_int_equal(w_expand_by_wildcard(vector, '*', 3, ARCH_64BIT), FIM_REG_EXPAND_TRUNCATED);
+
+    assert_int_equal(vector[0]->checked, 1);
+    assert_string_equal(vector[1]->path, "HKEY_LOCAL_MACHINE\\HARDWARE");
+    assert_string_equal(vector[2]->path, "HKEY_LOCAL_MACHINE\\SAM");
+    assert_null(vector[3]);
+
+    for (int i = 0; vector[i]; i++) {
+        os_free(vector[i]->path);
+        os_free(vector[i]);
+    }
+    os_free(vector);
 }
 
 #endif
@@ -2047,6 +2171,7 @@ int main(int argc, char *argv[]) {
         cmocka_unit_test(test_remove_empty_folders_absolute_path),
         cmocka_unit_test(test_remove_empty_folders_non_empty_dir),
         cmocka_unit_test(test_remove_empty_folders_error_removing_dir),
+        cmocka_unit_test(test_remove_empty_folders_dir_filled_meanwhile),
 
 #ifndef TEST_WINAGENT
         /* get_user tests */
@@ -2144,6 +2269,10 @@ int main(int argc, char *argv[]) {
         cmocka_unit_test(test_w_is_still_a_wildcard),
         cmocka_unit_test(test_w_list_all_keys_subkey_notnull),
         cmocka_unit_test(test_w_list_all_keys_subkey_null),
+        cmocka_unit_test(test_w_list_all_keys_32bit_view),
+        cmocka_unit_test(test_w_list_all_keys_missing_key),
+        cmocka_unit_test(test_w_list_all_keys_open_error),
+        cmocka_unit_test(test_w_list_all_keys_enum_error),
         cmocka_unit_test(test_w_switch_root_key),
         cmocka_unit_test(test_expand_wildcard_registers_star_only),
         cmocka_unit_test(test_expand_wildcard_registers_invalid_path),
@@ -2153,6 +2282,7 @@ int main(int argc, char *argv[]) {
         cmocka_unit_test(test_get_subkey_null),
         cmocka_unit_test(test_get_subkey_long_subkey),
         cmocka_unit_test(test_w_expand_by_wildcard_long_path_result),
+        cmocka_unit_test(test_w_expand_by_wildcard_max_items),
 #endif
     };
     return cmocka_run_group_tests(tests, NULL, NULL);

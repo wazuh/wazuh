@@ -70,7 +70,7 @@ cmlib --> indexer
 indexer --> cmlib
 ```
 
-The diagram shows the engine boundary and its relationships with the outside world. Events enter through the **Server** module, are routed by the **Orchestrator** to the active security policies, and are processed by the **Backend** using the executable graph produced by the **Builder**. Content (decoders, integrations, policies, KVDBs) is pulled from `wazuh-indexer` by the **Engine Content Manager** through the shared **Content Manager** library, which the engine links in-process; the **Indexer Connector** carries outbound processed events and the engine's own remote configuration.
+The diagram shows the engine boundary and its relationships with the outside world. Events enter through the **Server** module, are routed by the **Orchestrator** to the active security policies, and are processed by the **Backend** using the executable graph produced by the **Builder**. Content (decoders, integrations, policies, KVDBs) is pulled from `wazuh-indexer` by the **Engine Content Manager** through the shared **Content Manager** library, which the engine links in-process; the **Indexer Connector** carries outbound processed events, while the engine's own remote configuration is read through its `analysisd` indexer client.
 
 ---
 
@@ -87,7 +87,7 @@ The diagram shows the engine boundary and its relationships with the outside wor
 | KVDB | Per-space key-value lookups used by decoders and filters | [Key Value Databases (KVDBs)](./README.md#key-value-databases-kvdbs) |
 | IOC | Global Indicator-of-Compromise databases consumed by enrichment | [IOC enrichment](./README.md#ioc-enrichment) |
 | Geo | GeoIP/ASN enrichment using MaxMind databases | [Geo enrichment](./README.md#geo-enrichment) |
-| Indexer Connector | Engine's own `wazuh-indexer` channel: outbound events, inbound configuration | [Output process](./README.md#output-process) |
+| Indexer Connector | Engine's own `wazuh-indexer` channel: outbound events (the remote configuration is read through the `analysisd` indexer client) | [Output process](./README.md#output-process) |
 | Content Manager (shared library) | Downloads ruleset and IoC content from `wazuh-indexer`; linked in-process, shared with Vulnerability Detection | `src/engine/source/cmcontent/README.md` |
 | Stream Log | Async rotating log channels backing file outputs and the event dumper | [Output directory structure](./README.md#output-directory-structure) |
 | Configuration | Local settings (`analysisd.*` internal options, `WAZUH_*` environment variables, the `<indexer>` section of `wazuh-manager.conf`) plus runtime settings pulled from `wazuh-indexer` | [Engine configuration](./configuration.md) |
@@ -98,7 +98,9 @@ The diagram shows the engine boundary and its relationships with the outside wor
 
 ### Server
 
-Two HTTP servers running on Unix Domain Sockets under `/var/wazuh-manager/queue/sockets/`. The **events** socket, `engine-ingest-http.sock`, receives raw events (`POST /events/enriched`) from `wazuh-manager-remoted` and the vulnerability scanner. The **management API** socket, `engine-api-http.sock`, exposes the operations used by the Server API (metrics and status), the readiness check of `wazuh-manager-control start`, and the internal development tools: managing routes, running tester sessions, applying content changes, querying GeoIP/IOC state, reading the raw-event indexer status, controlling the event dumper, and reading metrics. Both sockets speak HTTP with JSON bodies; the schema for every request and response is defined in protobuf. See [api-reference.md](./api-reference.md).
+Two HTTP servers running on Unix Domain Sockets under `/var/wazuh-manager/queue/sockets/`. The **events** socket, `engine-ingest-http.sock`, receives raw events (`POST /events/enriched`) from `wazuh-manager-remoted` and the vulnerability scanner. The **management API** socket, `engine-api-http.sock`, exposes the operations used by the Server API (metrics and status), the readiness check of `wazuh-manager-control start`, and the internal development tools: managing routes, running tester sessions, applying content changes, querying GeoIP/IOC state, reading the raw-event indexer status, controlling the event dumper, and reading metrics. Both sockets speak HTTP. The events socket takes the H/E batch format (`application/x-wev1`: one `H <json-metadata>` header line, then one `E <queue>:<location>:<message>` line per event; see the [Events API Reference](./api-events-reference.md)); the management API takes JSON bodies whose request and response schemas are defined in protobuf (see [api-reference.md](./api-reference.md)). The events handler stamps each event with a reception timestamp on receipt, from a strictly increasing process clock, so the events of a batch keep their order and never share a stamp (network arrival order between concurrent requests is not guaranteed); decoders can overwrite `@timestamp`.
+
+The events socket runs on the manager's shared HTTP-over-UDS transport (the [UDS HTTP server library](../utils/uds-http-server/README.md)): one request per connection, a listen backlog of the system maximum, two I/O threads independent of CPU count, and a separate pool of `max(2, nproc/4)` handler threads with a bounded queue. Its body cap, connection cap and in-flight byte budget are the `analysisd.server_enriched_events_max_*` settings ([configuration](./configuration.md#engine-api-server)); a request over the body cap gets `413`, and a request the server cannot take right now gets `503` — never a refused connection. Its load and every `413`/`503` it answers are published as the `server.ingest.*` metrics ([Metrics](./README.md#metrics)). On stop it stops accepting and gives admitted requests until 10 s after the stop began (closing the listener counts against that time), then answers the rest `503`; closing the transport and waiting for a handler still running can make the stop itself take longer. The management API socket runs on the same transport, with one handler thread per CPU but one (between 4 and 16) and a 64-request queue (a full queue answers `503 Server busy`); `GET /status` is answered without waiting for those threads, so the readiness check is never delayed by a long import or test run. Its body cap is `analysisd.server_api_payload_max_bytes` (unlimited by default; `413` with a plain-text message above it), and its load is published as the `server.api.*` metrics.
 
 ### Orchestrator
 
@@ -134,9 +136,9 @@ The Geo module performs GeoIP and ASN lookups using MaxMind MMDB databases. Like
 
 ### Indexer Connector
 
-The Indexer Connector carries the engine's own `wazuh-indexer` traffic: **outbound** processed events (driven by policy outputs) and **inbound** runtime configuration (consumed by the Configuration module).
+The Indexer Connector carries the engine's **outbound** processed events (driven by policy outputs) and raw events to `wazuh-indexer`, posting them to the `events` and `raw` buckets of the `analysisd` indexer client. The **inbound** runtime configuration (consumed by the Configuration module) is read through the engine's `analysisd` indexer client.
 
-**Content downloads do not go through it.** Ruleset and IoC content is pulled by the shared **Content Manager** library (`shared_modules/content_manager`), the same library the Vulnerability Detection module uses. It opens no connection of its own: the engine builds one indexer connector and hands it to both, so there is one health monitor and one place to configure the indexer. Downloads use only the connector's synchronous read calls, never its indexing queue, so they do not delay events.
+**Content downloads do not go through it.** Ruleset and IoC content is pulled by the shared **Content Manager** library (`shared_modules/content_manager`), the same library the Vulnerability Detection module uses. Since the engine moved its reads to the `indexer_client` runtime, the library reaches the indexer through the engine's own `analysisd` indexer client, the same one the remote configuration read uses (see [Indexer client](./configuration.md#indexer-client-settings)); the event writes use that same client too (buckets `events` and `raw`), so the engine holds one connection to the indexer. Downloads never use the writes' buckets, so they do not delay events.
 
 ### Content Manager (shared library)
 
@@ -148,7 +150,7 @@ Stream Log provides asynchronous, rotating log channels with size-based and time
 
 ### Configuration
 
-The local configuration is loaded once at startup — `analysisd.*` internal options overridable by `WAZUH_*` environment variables, the `<indexer>` section of the XML `wazuh-manager.conf`, and the indexer credentials from the keystore (see [Engine configuration](./configuration.md#configuration-sources)); every module reads from it. Runtime parameters are also pulled periodically (`analysisd.remote_conf_sync_interval`) from `wazuh-indexer` as **remote configuration**, so operators can tune behaviour without restarting the engine; in this version the only one is `index_raw_events`, which switches the raw-event indexer on or off. A value the consuming module rejects is discarded and the previous one kept.
+The local configuration is loaded once at startup — `analysisd.*` internal options overridable by `WAZUH_*` environment variables, the `<indexer>` section of the XML `wazuh-manager.conf`, and the indexer credentials from the keystore (see [Engine configuration](./configuration.md#configuration-sources)); every module reads from it. Runtime parameters are also pulled periodically (`analysisd.remote_conf_sync_interval`) from `wazuh-indexer` as **remote configuration**, so operators can tune behaviour without restarting the engine; in this version the only one is `index_raw_events` (the `engine` section of the `.wazuh-settings` index, default `false`), which switches the raw-event indexer on or off. When it is on, every input event is also indexed unprocessed, with its `@timestamp` and `wazuh.event.id`, into the `wazuh-events-raw-v5` index; `POST /_internal/raweventindexer/status` reports the current state. A value the consuming module rejects is discarded and the previous one kept.
 
 ---
 
@@ -169,7 +171,7 @@ sequenceDiagram
     participant IC as Indexer Connector
     participant Indexer as wazuh-indexer
 
-    Remoted->>Server: Raw event (HTTP/UDS, JSON)
+    Remoted->>Server: H/E event batch (HTTP over UDS, application/x-wev1)
     Server->>Orchestrator: Forward event
     Orchestrator->>Backend: Fan-out (one copy per active policy)
     Note over Backend: pre-filter → decoders → enrichment → post-filter → outputs

@@ -6,6 +6,7 @@
 
 #include <json.hpp>
 #include <string>
+#include <vector>
 
 using namespace testing;
 
@@ -234,6 +235,211 @@ TEST_F(PolicyParserTest, InvalidConditionInChecksHandledGracefully)
     EXPECT_EQ(j["checks"].size(), 0);
 }
 
+namespace
+{
+    // Collects the ERROR lines the parser logs, to check what an operator would see.
+    std::vector<std::string>& ErrorLogs()
+    {
+        static std::vector<std::string> logs;
+        return logs;
+    }
+
+    void CaptureErrorLogs()
+    {
+        ErrorLogs().clear();
+        LoggingHelper::setLogCallback([](const modules_log_level_t level, const char* log)
+        {
+            if (level == LOG_ERROR)
+            {
+                ErrorLogs().emplace_back(log);
+            }
+        });
+    }
+
+    nlohmann::json PolicyWithChecks(const std::string& checksJson)
+    {
+        return nlohmann::json::parse(R"({"policy": {"id": "policy_id"}, "checks": )" + checksJson + "}");
+    }
+} // namespace
+
+TEST_F(PolicyParserTest, CheckWithoutConditionIsSkippedAndNamed)
+{
+    CaptureErrorLogs();
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return PolicyWithChecks(R"([
+            {"id": 3000, "title": "Valid", "condition": "all", "rules": ["f: /test exists"]},
+            {"id": 3001, "title": "No condition", "rules": ["f: /test exists"]},
+            {"id": 3002, "title": "Valid too", "condition": "any", "rules": ["f: /test exists"]}
+        ])");
+    };
+
+    PolicyParser parser("/var/ossec/etc/custom_policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    // The policy is kept with the valid checks only
+    ASSERT_TRUE(policyOpt);
+    ASSERT_EQ(j["checks"].size(), 2);
+    EXPECT_EQ(j["checks"][0]["id"], "3000");
+    EXPECT_EQ(j["checks"][1]["id"], "3002");
+
+    ASSERT_EQ(ErrorLogs().size(), 1);
+    EXPECT_EQ(ErrorLogs()[0],
+              "Failed to parse check '3001' of policy file '/var/ossec/etc/custom_policy.yml'. Skipping it. "
+              "Error: Missing or invalid condition");
+}
+
+TEST_F(PolicyParserTest, CheckWithNonStringConditionIsSkipped)
+{
+    CaptureErrorLogs();
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return PolicyWithChecks(R"([
+            {"id": "check1", "title": "List condition", "condition": ["all"], "rules": ["f: /test exists"]}
+        ])");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    ASSERT_TRUE(policyOpt);
+    EXPECT_EQ(j["checks"].size(), 0);
+    ASSERT_EQ(ErrorLogs().size(), 1);
+    EXPECT_NE(ErrorLogs()[0].find("check 'check1' of policy file 'policy.yml'"), std::string::npos);
+}
+
+TEST_F(PolicyParserTest, CheckWithoutIdIsSkipped)
+{
+    CaptureErrorLogs();
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return PolicyWithChecks(R"([
+            {"title": "No id", "condition": "all", "rules": ["f: /test exists"]},
+            {"id": {"nested": 1}, "title": "Object id", "condition": "all", "rules": ["f: /test exists"]},
+            {"id": "check3", "title": "Valid", "condition": "all", "rules": ["f: /test exists"]}
+        ])");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    ASSERT_TRUE(policyOpt);
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["id"], "check3");
+
+    ASSERT_EQ(ErrorLogs().size(), 2);
+
+    for (const auto& log : ErrorLogs())
+    {
+        EXPECT_EQ(log,
+                  "Failed to parse check without a valid id of policy file 'policy.yml'. Skipping it. "
+                  "Error: Missing or invalid id");
+    }
+}
+
+TEST_F(PolicyParserTest, RequirementsRulesWithoutConditionRejectPolicy)
+{
+    CaptureErrorLogs();
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(R"({
+            "policy": {"id": "policy_id"},
+            "requirements": {"title": "title", "rules": ["f: /etc/passwd exists"]},
+            "checks": [{"id": "check1", "title": "Title", "condition": "all", "rules": ["f: /test exists"]}]
+        })");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    EXPECT_FALSE(policyOpt);
+    // A rejected policy is not scanned, so nothing of it is stored either.
+    EXPECT_TRUE(j["policies"].empty());
+    EXPECT_TRUE(j["checks"].empty());
+    ASSERT_EQ(ErrorLogs().size(), 1);
+    EXPECT_EQ(ErrorLogs()[0],
+              "Failed to parse the requirements of policy file 'policy.yml'. Error: Missing or invalid condition");
+}
+
+TEST_F(PolicyParserTest, InvalidRequirementsConditionRejectsPolicyAndStoresNothing)
+{
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(R"({
+            "policy": {"id": "policy_id"},
+            "requirements": {"title": "title", "condition": "foo", "rules": ["f: /etc/passwd exists"]},
+            "checks": [{"id": "check1", "title": "Title", "condition": "all", "rules": ["f: /test exists"]}]
+        })");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    EXPECT_FALSE(policyOpt);
+    EXPECT_TRUE(j["policies"].empty());
+    EXPECT_TRUE(j["checks"].empty());
+}
+
+TEST_F(PolicyParserTest, NumericCheckIdMustBeAnInteger)
+{
+    CaptureErrorLogs();
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return PolicyWithChecks(R"([
+            {"id": 3001, "title": "Integer", "condition": "all", "rules": ["f: /test exists"]},
+            {"id": 3001.5, "title": "Fractional", "condition": "all", "rules": ["f: /test exists"]},
+            {"id": 4294967296, "title": "Beyond 32 bits", "condition": "all", "rules": ["f: /test exists"]},
+            {"id": -7, "title": "Negative", "condition": "all", "rules": ["f: /test exists"]}
+        ])");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    ASSERT_TRUE(policyOpt);
+    ASSERT_EQ(j["checks"].size(), 3);
+    EXPECT_EQ(j["checks"][0]["id"], "3001");
+    EXPECT_EQ(j["checks"][1]["id"], "4294967296");
+    EXPECT_EQ(j["checks"][2]["id"], "-7");
+
+    ASSERT_EQ(ErrorLogs().size(), 1);
+    EXPECT_EQ(ErrorLogs()[0],
+              "Failed to parse check without a valid id of policy file 'policy.yml'. Skipping it. "
+              "Error: Missing or invalid id");
+}
+
+TEST_F(PolicyParserTest, RequirementsWithoutRulesNeedNoCondition)
+{
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(R"({
+            "policy": {"id": "policy_id"},
+            "requirements": {"title": "title"},
+            "checks": [{"id": "check1", "title": "Title", "condition": "all", "rules": ["f: /test exists"]}]
+        })");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policyOpt = parser.ParsePolicy(j);
+
+    ASSERT_TRUE(policyOpt);
+    EXPECT_EQ(j["checks"].size(), 1);
+    ASSERT_EQ(j["policies"].size(), 1);
+    EXPECT_EQ(j["policies"][0]["id"], "policy_id");
+}
+
 TEST_F(PolicyParserTest, InvalidRuleIsHandledGracefully)
 {
     auto mockYamlToJson = [](const std::string&) -> nlohmann::json
@@ -452,6 +658,157 @@ TEST_F(PolicyParserTest, ComplianceValidation_NonObjectComplianceRemoved)
     ASSERT_TRUE(policyOpt);
     ASSERT_EQ(j["checks"].size(), 1);
     EXPECT_FALSE(j["checks"][0].contains("compliance"));
+}
+
+namespace
+{
+    std::vector<std::string>& WarningLogs()
+    {
+        static std::vector<std::string> logs;
+        return logs;
+    }
+
+    void CaptureWarningLogs()
+    {
+        WarningLogs().clear();
+        LoggingHelper::setLogCallback([](const modules_log_level_t level, const char* log)
+        {
+            if (level == LOG_WARNING)
+            {
+                WarningLogs().emplace_back(log);
+            }
+        });
+    }
+
+    YamlToJsonFunc PolicyDocument(const std::string& json)
+    {
+        return [json](const std::string&) -> nlohmann::json
+        {
+            return nlohmann::json::parse(json);
+        };
+    }
+} // namespace
+
+TEST_F(PolicyParserTest, CheckIdAlreadyUsedByAnotherPolicyIsSkipped)
+{
+    CaptureWarningLogs();
+
+    nlohmann::json j;
+
+    PolicyParser first("/etc/sca/first.yml", 30, false, PolicyDocument(R"({
+        "policy": {"id": "first"},
+        "checks": [{"id": 990001, "title": "First", "condition": "all", "rules": ["f:/etc/passwd"]}]
+    })"));
+    ASSERT_TRUE(first.ParsePolicy(j));
+
+    PolicyParser second("/etc/sca/second.yml", 30, false, PolicyDocument(R"({
+        "policy": {"id": "second"},
+        "checks": [
+            {"id": "990001", "title": "Duplicate", "condition": "all", "rules": ["f:/etc/group"]},
+            {"id": 990002, "title": "Second", "condition": "all", "rules": ["f:/etc/group"]}
+        ]
+    })"));
+    const auto secondPolicy = second.ParsePolicy(j);
+
+    ASSERT_TRUE(secondPolicy);
+    ASSERT_EQ(j["policies"].size(), 2);
+    ASSERT_EQ(j["checks"].size(), 2);
+    EXPECT_EQ(j["checks"][0]["id"], "990001");
+    EXPECT_EQ(j["checks"][0]["policy_id"], "first");
+    EXPECT_EQ(j["checks"][0]["title"], "First");
+    EXPECT_EQ(j["checks"][1]["id"], "990002");
+    EXPECT_EQ(j["checks"][1]["policy_id"], "second");
+
+    ASSERT_EQ(WarningLogs().size(), 1);
+    EXPECT_EQ(WarningLogs()[0],
+              "Duplicate check id '990001': already used by policy 'first'. Skipping it in policy 'second' "
+              "(policy file '/etc/sca/second.yml').");
+}
+
+TEST_F(PolicyParserTest, CheckIdRepeatedInTheSamePolicyKeepsTheFirst)
+{
+    CaptureWarningLogs();
+
+    PolicyParser parser("policy.yml", 30, false, PolicyDocument(R"({
+        "policy": {"id": "policy_id"},
+        "checks": [
+            {"id": "check1", "title": "First", "condition": "all", "rules": ["f:/etc/passwd"]},
+            {"id": "check1", "title": "Again", "condition": "all", "rules": ["f:/etc/group"]}
+        ]
+    })"));
+    nlohmann::json j;
+
+    ASSERT_TRUE(parser.ParsePolicy(j));
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["title"], "First");
+
+    ASSERT_EQ(WarningLogs().size(), 1);
+    EXPECT_EQ(WarningLogs()[0],
+              "Duplicate check id 'check1': already used by policy 'policy_id'. Skipping it in policy 'policy_id' "
+              "(policy file 'policy.yml').");
+}
+
+TEST_F(PolicyParserTest, CheckRejectedForAnotherReasonDoesNotReserveItsId)
+{
+    CaptureWarningLogs();
+
+    PolicyParser parser("policy.yml", 30, false, PolicyDocument(R"({
+        "policy": {"id": "policy_id"},
+        "checks": [
+            {"id": "check1", "title": "No condition", "rules": ["f:/etc/passwd"]},
+            {"id": "check1", "title": "Valid", "condition": "all", "rules": ["f:/etc/group"]}
+        ]
+    })"));
+    nlohmann::json j;
+
+    ASSERT_TRUE(parser.ParsePolicy(j));
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["title"], "Valid");
+    EXPECT_TRUE(WarningLogs().empty());
+}
+
+TEST_F(PolicyParserTest, PolicyIdAlreadyLoadedSkipsThePolicyFile)
+{
+    CaptureWarningLogs();
+
+    nlohmann::json j;
+
+    PolicyParser first("/etc/sca/first.yml", 30, false, PolicyDocument(R"({
+        "policy": {"id": "same"},
+        "checks": [{"id": "1", "title": "First", "condition": "all", "rules": ["f:/etc/passwd"]}]
+    })"));
+    ASSERT_TRUE(first.ParsePolicy(j));
+
+    PolicyParser second("/etc/sca/second.yml", 30, false, PolicyDocument(R"({
+        "policy": {"id": "same"},
+        "checks": [{"id": "2", "title": "Second", "condition": "all", "rules": ["f:/etc/group"]}]
+    })"));
+    EXPECT_FALSE(second.ParsePolicy(j));
+    EXPECT_TRUE(second.SkippedAsDuplicate());
+    EXPECT_FALSE(first.SkippedAsDuplicate());
+
+    EXPECT_EQ(j["policies"].size(), 1);
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["id"], "1");
+
+    ASSERT_EQ(WarningLogs().size(), 1);
+    EXPECT_EQ(WarningLogs()[0],
+              "Duplicate policy id 'same': already used by another policy file. Skipping policy file "
+              "'/etc/sca/second.yml'.");
+}
+
+TEST_F(PolicyParserTest, ListVariableKeepsItsElementsInTheRule)
+{
+    PolicyParser parser("policy.yml", 30, false, PolicyDocument(R"({
+        "variables": {"$list": "/etc/passwd,/etc/group"},
+        "policy": {"id": "policy_id"},
+        "checks": [{"id": "check1", "title": "List", "condition": "all", "rules": ["f:$list -> r:^root"]}]
+    })"));
+    nlohmann::json j;
+
+    ASSERT_TRUE(parser.ParsePolicy(j));
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["rules"][0], "f:/etc/passwd,/etc/group -> r:^root");
 }
 
 // NOLINTEND(bugprone-exception-escape)

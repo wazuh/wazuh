@@ -31,6 +31,28 @@ from wazuh.core.wazuh_socket import wazuh_sendsync
 
 authentication_funcs = {'check_token', 'check_user_master', 'get_permissions', 'get_security_conf'}
 
+# Functions that run even while a basic service is down, so that an operator can still log in, see what is
+# wrong and restart the manager through the API. Identified by (module, name) rather than by object, because
+# importing api.authentication or wazuh.security here would be circular, and because a request forwarded
+# through the cluster is rebuilt from exactly these two attributes.
+SERVICE_RECOVERY_FUNCS = frozenset({
+    # Token issuance and validation (login, run_as login, every authenticated request).
+    ('api.authentication', 'check_user_master'),
+    ('api.authentication', 'check_token'),
+    ('api.authentication', 'get_security_conf'),
+    ('wazuh.rbac.preprocessor', 'get_permissions'),
+    # Logout.
+    ('wazuh.security', 'revoke_current_user_tokens'),
+    # Status and health.
+    ('wazuh.core.manager', 'status'),
+    ('wazuh.manager', 'get_status'),
+    ('wazuh.cluster', 'get_status_json'),
+    ('wazuh.cluster', 'get_health_nodes'),
+    # Recovery.
+    ('wazuh.manager', 'restart'),
+    ('wazuh.manager', 'reload'),
+})
+
 node_info = wazuh.core.cluster.cluster.get_node()
 pools = common.mp_pools.get()
 if node_info['type'] == 'master':
@@ -40,6 +62,29 @@ if node_info['type'] == 'master':
             max_workers=aconf.api_conf['authentication_pool_size'],
             initializer=partial(spawn_process_pool_worker, API_AUTHENTICATION_PROCESS)
         )})
+
+
+SECRET_PARAMETERS = frozenset({'password', 'new_conf', 'key', 'key_hash', 'bearer', 'secret', 'token'})
+
+
+def redact_secrets(value):
+    """Copy of a request's parameters fit for a log line: every secret in it, at any depth, is masked.
+
+    Parameters
+    ----------
+    value : any
+        Parameters of a request, or a value nested in them.
+
+    Returns
+    -------
+    any
+        The same structure with the value of each key in SECRET_PARAMETERS replaced by '****'.
+    """
+    if isinstance(value, dict):
+        return {k: '****' if k in SECRET_PARAMETERS else redact_secrets(v) for k, v in value.items()}
+    if type(value) in (list, tuple):
+        return type(value)(redact_secrets(v) for v in value)
+    return value
 
 
 class DistributedAPI:
@@ -141,12 +186,10 @@ class DistributedAPI:
             Dictionary with API response or WazuhException in case of error.
         """
         try:
-            if 'password' in self.f_kwargs:
-                self.debug_log(f"Receiving parameters { {**self.f_kwargs, 'password': '****'} }")
-            elif 'token_nbf_time' in self.f_kwargs:
+            if 'token_nbf_time' in self.f_kwargs:
                 self.logger.debug(f"Decoded token {self.f_kwargs}")
             else:
-                self.debug_log(f"Receiving parameters {self.f_kwargs}")
+                self.debug_log(f"Receiving parameters {redact_secrets(self.f_kwargs)}")
 
             is_dapi_enabled = self.cluster_items['distributed_api']['enabled']
 
@@ -217,8 +260,11 @@ class DistributedAPI:
         The basic services wazuh needs to be running are: wazuh-manager-modulesd, wazuh-manager-remoted,
         wazuh-manager-analysisd
         and wazuh-manager-db
+
+        Login, logout, the status and health checks and the restart/reload of the manager are not refused (see
+        SERVICE_RECOVERY_FUNCS): they are what an operator needs to recover a node remotely.
         """
-        if self.f == wazuh.core.manager.status:
+        if (getattr(self.f, '__module__', None), getattr(self.f, '__name__', None)) in SERVICE_RECOVERY_FUNCS:
             return
 
         status = wazuh.core.manager.status()
@@ -697,7 +743,9 @@ class WazuhRequestQueue:
         request : bytes
             Request to add.
         """
-        self.logger.debug(f"Received request: {request}")
+        # The size only: a request carries whatever its caller sent (an enrollment's agent key and
+        # re-enrollment bearer, an uploaded configuration with the cluster key).
+        self.logger.debug(f"Received request ({len(request)} bytes)")
         self.request_queue.put_nowait(request.decode())
 
     @staticmethod
@@ -833,7 +881,10 @@ class SendSyncRequestQueue(WazuhRequestQueue):
             result = await wazuh_sendsync(**request)
             task_id = await node.send_string(result.encode())
         except Exception as e:
-            self.logger.error(f"Error in SendSync (parameters {request}): {str(e)}", exc_info=False)
+            # The daemon only, never the message: an enrollment forwarded to authd carries the agent's
+            # key and its re-enrollment bearer.
+            daemon_name = request.get('daemon_name') if isinstance(request, dict) else None
+            self.logger.error(f"Error in SendSync (daemon {daemon_name}): {str(e)}", exc_info=False)
             with contextlib.suppress(Exception):
                 await node.send_request(b"sendsyn_err", f"{name_2}{str(e)}".encode())
         else:

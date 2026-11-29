@@ -1414,7 +1414,15 @@ static int setup_local_defines(void **state)
           "agent.good_value=7\n"
           "agent.negative_value=-5\n"
           "agent.lone_minus=-\n"
-          "agent.inner_minus=1-2\n",
+          "agent.inner_minus=1-2\n"
+          "agent.wraps_to_two=4294967298\n"
+          "agent.wraps_to_zero=4294967296\n"
+          "agent.past_long_long=99999999999999999999\n"
+          "agent.below_int_min=-2147483649\n"
+          "agent.int_max=2147483647\n"
+          "agent.plus_sign=+5\n"
+          "agent.word_value=64MiB\n"
+          "agent.huge_value=2147483648\n",
           fp);
     fclose(fp);
 
@@ -1430,7 +1438,7 @@ static int teardown_local_defines(void **state)
     return 0;
 }
 
-/* Accepted, an empty value becomes 0, which passes the range check only where the minimum is 0. */
+/* Refused: an empty value carries no digit, even where 0 would be in range. */
 void getDefine_Int_default_empty_value_exits(void **state)
 {
     (void)state;
@@ -1488,6 +1496,171 @@ void getDefine_Int_default_inner_minus_exits(void **state)
 
     expect_assert_failure(getDefine_Int_default("agent", "inner_minus", -20, 19, 0));
 }
+
+/* A value past the int range is refused, never wrapped (4294967298 was read as 2, 4294967296 as 0). */
+void getDefine_Int_default_wrapping_value_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.wraps_to_two: '4294967298'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "wraps_to_two", 0, 2, 0));
+}
+
+void getDefine_Int_default_wrapping_to_zero_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.wraps_to_zero: '4294967296'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "wraps_to_zero", 0, 2, 0));
+}
+
+void getDefine_Int_default_past_long_long_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg,
+                  "(2302): Invalid definition for agent.past_long_long: '99999999999999999999'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "past_long_long", INT_MIN, INT_MAX, 0));
+}
+
+void getDefine_Int_default_below_int_min_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.below_int_min: '-2147483649'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "below_int_min", INT_MIN, INT_MAX, 0));
+}
+
+void getDefine_Int_default_int_max_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_default("agent", "int_max", 0, INT_MAX, 0), INT_MAX);
+}
+
+void getDefine_Int_default_plus_sign_exits(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for agent.plus_sign: '+5'.");
+
+    expect_assert_failure(getDefine_Int_default("agent", "plus_sign", 0, 10, 0));
+}
+
+/* getDefine_Int_nonfatal() never exits: __wrap__merror_exit has no expectation here, so a call fails the test. */
+void getDefine_Int_nonfatal_present_value_is_read(void **state)
+{
+    (void)state;
+    int value = 99;
+
+    assert_int_equal(getDefine_Int_nonfatal("agent", "good_value", 0, 10, &value), 1);
+    assert_int_equal(value, 7);
+}
+
+void getDefine_Int_nonfatal_absent_key_is_reported(void **state)
+{
+    (void)state;
+    int value = 99;
+
+    assert_int_equal(getDefine_Int_nonfatal("agent", "never_written", 0, 10, &value), 0);
+    assert_int_equal(value, 99);
+}
+
+/* Empty, not an integer, too large for an int, or out of range: -1, value untouched, no exit. */
+void getDefine_Int_nonfatal_invalid_value_is_reported(void **state)
+{
+    (void)state;
+    int value = 99;
+
+    assert_int_equal(getDefine_Int_nonfatal("agent", "blank_value", 0, 10, &value), -1);
+    assert_int_equal(getDefine_Int_nonfatal("agent", "word_value", 0, 1073741824, &value), -1);
+    assert_int_equal(getDefine_Int_nonfatal("agent", "huge_value", 0, 1073741824, &value), -1);
+    assert_int_equal(getDefine_Int_nonfatal("agent", "good_value", 10, 20, &value), -1);
+    assert_int_equal(value, 99);
+}
+
+#ifdef TEST_SERVER
+/* wazuh.thread_stack_size, through the real reader: pthreads_op.c's call resolves to the
+ * getDefine_Int_default() compiled above, which reads ./local_internal_options.conf. */
+static void write_local_defines(const char *content)
+{
+    FILE *fp = fopen("./local_internal_options.conf", "w");
+    assert_non_null(fp);
+    fputs(content, fp);
+    fclose(fp);
+}
+
+static int setup_thread_stack_size_absent(void **state)
+{
+    (void)state;
+    write_local_defines("agent.good_value=7\n");
+    return 0;
+}
+
+static int setup_thread_stack_size_valid(void **state)
+{
+    (void)state;
+    write_local_defines("wazuh.thread_stack_size=4096\n");
+    return 0;
+}
+
+static int setup_thread_stack_size_out_of_range(void **state)
+{
+    (void)state;
+    write_local_defines("wazuh.thread_stack_size=100\n");
+    return 0;
+}
+
+/* Absent on a manager: the 8192 KiB default, in bytes. */
+void w_thread_stack_size_absent_is_default(void **state)
+{
+    (void)state;
+
+    assert_int_equal(w_thread_stack_size(), 8192 * 1024);
+}
+
+void w_thread_stack_size_present_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(w_thread_stack_size(), 4096 * 1024);
+}
+
+/* What every manager daemon's -t runs: a value its first thread would refuse is refused here. */
+void w_validate_shared_internal_options_refuses_out_of_range_stack_size(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__merror_exit, formatted_msg, "(2302): Invalid definition for wazuh.thread_stack_size: '100'.");
+
+    expect_assert_failure(w_validate_shared_internal_options());
+}
+
+void w_validate_shared_internal_options_accepts_valid_stack_size(void **state)
+{
+    (void)state;
+
+    w_validate_shared_internal_options();
+}
+
+/* A running daemon keeps the stack size it validated at start: an out-of-range value written to the
+ * file afterwards neither changes its threads' stack size nor makes it exit when it starts a thread. */
+void w_thread_stack_size_in_use_ignores_later_edits(void **state)
+{
+    (void)state;
+
+    w_validate_shared_internal_options();
+    assert_int_equal(w_thread_stack_size_in_use(), 4096 * 1024);
+
+    write_local_defines("wazuh.thread_stack_size=100\n");
+
+    assert_int_equal(w_thread_stack_size_in_use(), 4096 * 1024);
+}
+#endif
 
 int main(void) {
 
@@ -1570,6 +1743,38 @@ int main(void) {
                                         teardown_local_defines),
         cmocka_unit_test_setup_teardown(getDefine_Int_default_inner_minus_exits, setup_local_defines,
                                         teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_wrapping_value_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_wrapping_to_zero_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_past_long_long_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_below_int_min_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_int_max_is_read, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_default_plus_sign_exits, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_nonfatal_present_value_is_read, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_nonfatal_absent_key_is_reported, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_nonfatal_invalid_value_is_reported, setup_local_defines,
+                                        teardown_local_defines),
+#ifdef TEST_SERVER
+        // Test w_thread_stack_size and w_validate_shared_internal_options
+        cmocka_unit_test_setup_teardown(w_thread_stack_size_absent_is_default, setup_thread_stack_size_absent,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(w_thread_stack_size_present_is_read, setup_thread_stack_size_valid,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(w_validate_shared_internal_options_refuses_out_of_range_stack_size,
+                                        setup_thread_stack_size_out_of_range, teardown_local_defines),
+        cmocka_unit_test_setup_teardown(w_validate_shared_internal_options_accepts_valid_stack_size,
+                                        setup_thread_stack_size_valid, teardown_local_defines),
+        // Keep last: it fills the process-wide value w_thread_stack_size_in_use() reports.
+        cmocka_unit_test_setup_teardown(w_thread_stack_size_in_use_ignores_later_edits,
+                                        setup_thread_stack_size_valid, teardown_local_defines),
+#endif
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

@@ -71,9 +71,9 @@ EXPORTED FIMDBErrorCode fim_db_init(
 EXPORTED FIMDBErrorCode fim_db_get_path(const char* file_path, callback_context_t data, bool to_delete);
 
 /**
- * @brief Find entries based on pattern search.
+ * @brief Find entries whose path starts with a literal prefix.
  *
- * @param pattern Pattern to be searched.
+ * @param pattern Literal path prefix ending in '/' or '\\', followed by '%'. Matched byte for byte; any other value matches nothing.
  * @param data Pointer to the data structure where the callback context will be stored.
  *
  * @retval FIMDB_OK on success.
@@ -191,8 +191,10 @@ EXPORTED FIMDBErrorCode fim_db_transaction_deleted_rows(TXN_HANDLE txn_handler,
 /**
  * @brief Function to close a transaction without running the deleted rows operation.
  *
- * For a scan cut short by the shutdown: the rows it never reached are not missing, so they must
- * not be reported as deleted, but the transaction still has to be closed to release its context.
+ * For a scan cut short by the shutdown, or one of the two registry transactions when the other
+ * could not be opened: the rows it never reached are not missing, so they must not be reported as
+ * deleted nor removed from the database, but the transaction still has to be closed to release
+ * its context.
  *
  * @param txn_handler Handler to an active transaction.
  *

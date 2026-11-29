@@ -196,6 +196,8 @@ namespace remoted::http
         result.maxInFlightBytes = config.max_inflight_bytes > 0 ? static_cast<std::size_t>(config.max_inflight_bytes)
                                                                 : DEFAULT_MAX_INFLIGHT_BYTES;
 
+        result.responseContentEncodingEnabled = config.http_response_content_encoding_enabled;
+
         result.maxParallelConnections = config.max_parallel_connections > 0
                                             ? static_cast<std::size_t>(config.max_parallel_connections)
                                             : DEFAULT_MAX_PARALLEL_CONNECTIONS;
@@ -217,6 +219,8 @@ namespace remoted::http
         result.caCertificatePath = config.ca_certificate_path[0] != '\0' ? std::string {config.ca_certificate_path}
                                                                          : DEFAULT_CA_CERTIFICATE_PATH;
         result.ciphers = config.ciphers[0] != '\0' ? std::string {config.ciphers} : DEFAULT_CIPHERS;
+        // No module default: an unset value leaves the groups to OpenSSL (its defaults, or its configuration file).
+        result.groups = std::string {config.groups};
         result.verificationMode = resolveVerificationMode(config.verification_mode);
         result.dualStackMode = resolveDualStackMode(config.dual_stack);
 

@@ -13,8 +13,11 @@
 #include "wdb.h"
 
 int* __wrap_wdb_disconnect_agents(int keepalive, const char* sync_status, __attribute__((unused)) int* sock);
+/* Optional: runs inside the wrapped call, after the id was checked and before the answer is handed
+ * back -- where a test stands in for whatever else happens while a caller waits for wazuh-db. */
+extern void (*wdb_get_agent_info_hook)(int id);
+
 cJSON* __wrap_wdb_get_agent_info(int id, __attribute__((unused)) int* sock);
-int* __wrap_wdb_get_agents_by_connection_status(const char* status, __attribute__((unused)) int* sock);
 rb_tree* __wrap_wdb_get_all_agents_rbtree(int* sock);
 int __wrap_wdb_update_agent_keepalive(int id,
                                       const char* connection_status,
@@ -46,6 +49,8 @@ int __wrap_wdb_set_agent_groups(int id,
 char* __wrap_wdb_get_agent_group(int id, int* wdb_sock);
 
 cJSON* __wrap_wdb_get_distinct_agent_groups(__attribute__((unused)) int* sock);
+
+time_t __wrap_get_agent_date_added(int agent_id);
 
 int __wrap_wdb_insert_agent(int id,
                             const char* name,

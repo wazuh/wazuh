@@ -32,6 +32,7 @@ constexpr std::string_view INDEXER_HOST = "analysisd.indexer_hosts";
 constexpr std::string_view INDEXER_SSL_CA_BUNDLE = "analysisd.indexer_ssl_certificate_authorities";
 constexpr std::string_view INDEXER_SSL_CERTIFICATE = "analysisd.indexer_ssl_certificate";
 constexpr std::string_view INDEXER_SSL_KEY = "analysisd.indexer_ssl_key";
+constexpr std::string_view INDEXER_SSL_VERIFY_CERTIFICATES = "analysisd.indexer_ssl_verify_certificates";
 constexpr std::string_view INDEXER_QUEUE_MAX_BYTES = "analysisd.indexer_queue_max_bytes";
 constexpr std::string_view INDEXER_BULK_MAX_BYTES = "analysisd.indexer_bulk_max_bytes";
 constexpr std::string_view INDEXER_FLUSH_INTERVAL = "analysisd.indexer_flush_interval";
@@ -79,6 +80,10 @@ constexpr std::string_view SERVER_API_TIMEOUT = "analysisd.server_api_timeout";
 constexpr std::string_view SERVER_API_PAYLOAD_MAX_BYTES = "analysisd.server_api_payload_max_bytes";
 
 constexpr std::string_view SERVER_ENRICHED_EVENTS_SOCKET = "analysisd.server_enriched_events_socket";
+constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES = "analysisd.server_enriched_events_max_body_bytes";
+constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_CONNECTIONS = "analysisd.server_enriched_events_max_connections";
+constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_INFLIGHT_BYTES =
+    "analysisd.server_enriched_events_max_inflight_bytes";
 
 constexpr std::string_view SERVER_ENABLE_EVENT_PROCESSING = "analysisd.server_enable_event_processing";
 
@@ -101,7 +106,6 @@ constexpr std::string_view STREAMLOG_MAX_ACCUMULATED_SIZE = "analysisd.streamlog
 constexpr std::string_view DUMPER_ENABLED = "analysisd.dumper_enabled";
 
 constexpr std::string_view PID_FILE_PATH = "analysisd.pid_path";
-constexpr std::string_view DROP_PRIVILEGES = "analysisd.drop_privileges";
 
 constexpr std::string_view API_RESOURCE_PAYLOAD_MAX_BYTES = "analysisd.api_resource_payload_max_bytes";
 constexpr std::string_view API_RESOURCE_KVDB_PAYLOAD_MAX_BYTES = "analysisd.api_resource_kvdb_payload_max_bytes";

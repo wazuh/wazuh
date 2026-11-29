@@ -12,6 +12,8 @@
 #include <rapidjson/document.h>
 
 #include <optional>
+#include <string_view>
+#include <vector>
 
 #include "manager_config/manager_config.hpp"
 
@@ -29,9 +31,20 @@ namespace manager_config::detail
      *  - remote.legacy.port (when enabled), remote.https.port, auth.port (when authd enabled) and
      *    cluster.port are pairwise distinct;
      *  - when options.checkFiles: every non-empty certificate/key/CA path exists (relative to options.home).
-     * All failures are fatal and reported with the JSON pointer of the offending option.
+     * All failures are fatal and reported with the JSON pointer of the offending option; every broken rule
+     * is returned, in the order above (empty when the document passes). The rules only read values of the
+     * type the schema expects, so they also run on a document the schema rejected.
      */
-    std::optional<Error>
+    std::vector<Error>
     checkSemantics(const rapidjson::Document& effective, const rapidjson::Document& raw, const LoadOptions& options);
+
+    /**
+     * The file-check rule for an indexer verified against the system CA bundle: with certificate verification
+     * on (indexer.ssl.verify_certificates), an https host and an empty indexer.ssl.certificate_authorities, the
+     * configuration is refused when @p systemBundle (the path Utils::systemCaBundle() found) is empty. The
+     * indexer client resolves the bundle with the same function, so a configuration this accepts is one the
+     * client finds a certificate authority for.
+     */
+    std::optional<Error> checkIndexerSystemCa(const rapidjson::Document& effective, std::string_view systemBundle);
 
 } // namespace manager_config::detail

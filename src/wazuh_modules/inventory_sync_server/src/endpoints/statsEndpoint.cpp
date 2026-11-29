@@ -49,7 +49,10 @@ namespace
 
     wazuh::uds_http::HttpResponse badRequest(const char* reason)
     {
-        return wazuh::uds_http::HttpResponse::json(400, std::string {R"({"error":")"} + reason + R"(","code":400})");
+        // Built as JSON, not concatenated, so a reason holding quotes still yields a valid body. Ordered to
+        // keep the documented {"error":...,"code":...} shape.
+        return wazuh::uds_http::HttpResponse::json(400,
+                                                   nlohmann::ordered_json {{"error", reason}, {"code", 400}}.dump());
     }
 
     /// One body for both 503 causes on purpose: "the module is stopping" and "the indexer is
@@ -94,11 +97,15 @@ namespace
 namespace invsync::endpoints::stats
 {
 
-    wazuh::uds_http::RouteHandler makeHandler(std::weak_ptr<invsync::indexer::IIndexerConnectorAsync> connector,
-                                              invsync::common::ClusterIdentity cluster)
+    wazuh::uds_http::RouteHandler makeHandler(std::weak_ptr<indexer_client::IClient> client,
+                                              std::weak_ptr<indexer_client::IWriter> writer,
+                                              invsync::common::ClusterIdentity cluster,
+                                              std::weak_ptr<invsync::indexer::AgentDeleteSweeper> sweeper)
     {
-        return [connector = std::move(connector),
-                cluster = std::move(cluster)](std::shared_ptr<const wazuh::uds_http::HttpRequest> request,
+        return [client = std::move(client),
+                writer = std::move(writer),
+                cluster = std::move(cluster),
+                sweeper = std::move(sweeper)](std::shared_ptr<const wazuh::uds_http::HttpRequest> request,
                                               std::shared_ptr<wazuh::uds_http::IHttpResponder> responder)
         {
             // Throttled and function-local: how often these fire is driven by how often agents report,
@@ -108,6 +115,7 @@ namespace invsync::endpoints::stats
             static wazuh::uds_http::LogThrottle goneThrottle;
             static wazuh::uds_http::LogThrottle unavailableThrottle;
             static wazuh::uds_http::LogThrottle metadataThrottle;
+            static wazuh::uds_http::LogThrottle refusedThrottle;
 
             if (!request)
             {
@@ -166,33 +174,34 @@ namespace invsync::endpoints::stats
              * never going to work. Parsing a document we are about to drop is the cheaper mistake --
              * the 503 is the rare path.
              */
-            const auto indexer = connector.lock();
-            if (!indexer)
+            const auto indexerClient = client.lock();
+            const auto agentState = writer.lock();
+            if (!indexerClient || !agentState)
             {
-                // The facade cleared the connector: stop() is running. Distinct from an outage.
+                // The facade released the client or the writer: stop() is running. Distinct from an outage.
                 if (const auto decision = goneThrottle.record())
                 {
                     LOGFN_DEBUG1(logFn(),
-                                 "Rejected %llu stats document(s) with 503 in the last %d s: the module is shutting "
-                                 "down and the indexer connector is already gone.",
+                                 "Rejected %llu stats document(s) with 503 %s: the module is shutting "
+                                 "down and the indexer client is already gone.",
                                  static_cast<unsigned long long>(decision.total),
-                                 wazuh::uds_http::LogThrottle::kDefaultWindowSeconds);
+                                 decision.period().c_str());
                 }
                 responder->send(serviceUnavailable());
                 return;
             }
 
-            if (!indexer->isAvailable())
+            if (!indexerClient->health().anyUsable())
             {
                 // WARN rather than debug: no healthy indexer host is an operator-actionable condition,
                 // and it is the reason agents are being turned away.
                 if (const auto decision = unavailableThrottle.record())
                 {
                     LOGFN_WARN(logFn(),
-                               "Rejected %llu stats document(s) with 503 in the last %d s: no configured indexer host "
+                               "Rejected %llu stats document(s) with 503 %s: no configured indexer host "
                                "is currently healthy. Check the <indexer> hosts and that the indexer is running.",
                                static_cast<unsigned long long>(decision.total),
-                               wazuh::uds_http::LogThrottle::kDefaultWindowSeconds);
+                               decision.period().c_str());
                 }
                 responder->send(serviceUnavailable());
                 return;
@@ -233,36 +242,55 @@ namespace invsync::endpoints::stats
                 if (const auto decision = metadataThrottle.record())
                 {
                     LOGFN_DEBUG1(logFn(),
-                                 "Accepted %llu agent stats report(s) in the last %d s with reported groups or "
+                                 "Accepted %llu agent stats report(s) %s with reported groups or "
                                  "host fields left empty because they failed validation (last from agent '%s').",
                                  static_cast<unsigned long long>(decision.total),
-                                 wazuh::uds_http::LogThrottle::kDefaultWindowSeconds,
+                                 decision.period().c_str(),
                                  agentIdIt->second.c_str());
                 }
             }
 
-            try
+            // The document id IS the agent id, so each report replaces the previous one; the tag is the agent
+            // too, so a whole-agent deletion's cancel(agent) drops this write if it is still pending.
+            indexer_client::Op op;
+            op.kind = indexer_client::Op::Kind::Index;
+            op.index = std::string {indexName()};
+            op.id = agentIdIt->second;
+            op.body = std::move(serializedDocument);
+            op.tag = agentIdIt->second;
+
+            if (const auto posted = agentState->post(std::move(op)); !posted.accepted)
             {
-                indexer->index(agentIdIt->second, indexName(), serializedDocument);
-            }
-            catch (const std::exception& e)
-            {
-                // The body was fine; the write to storage was not. A 400 here would tell the agent
-                // to fix a payload that was never wrong; 503 correctly tells it to retry.
-                LOGFN_DEBUG1(logFn(),
-                             "Could not index agent stats document for agent '%s': %s.",
-                             agentIdIt->second.c_str(),
-                             e.what());
+                // The body was fine; the client did not admit the write (bucket full, no usable node, closing).
+                // A 400 would tell the agent to fix a payload that was never wrong; 503 tells it to retry. Before
+                // the indexer client this was a silent 200 (the async queue dropped the write later).
+                if (const auto decision = refusedThrottle.record())
+                {
+                    LOGFN_WARN(logFn(),
+                               "Rejected %llu stats document(s) with 503 %s: the indexer client did not "
+                               "admit the write (last cause: %s).",
+                               static_cast<unsigned long long>(decision.total),
+                               decision.period().c_str(),
+                               indexer_client::toString(posted.cause));
+                }
                 responder->send(serviceUnavailable());
                 return;
+            }
+
+            // The id may belong to an agent deleted moments ago and enrolled again (an explicit id is reusable as
+            // soon as the deletion answered). This write is the new agent's -- the old key is revoked -- so the
+            // deletion's pending sweep must not delete the document it is about to replace.
+            if (const auto pendingSweep = sweeper.lock())
+            {
+                pendingSweep->forget(agentIdIt->second);
             }
 
             if (const auto decision = indexedThrottle.record())
             {
                 LOGFN_DEBUG1(logFn(),
-                             "Queued %llu agent stats document(s) for indexing in the last %d s.",
+                             "Queued %llu agent stats document(s) for indexing %s.",
                              static_cast<unsigned long long>(decision.total),
-                             wazuh::uds_http::LogThrottle::kDefaultWindowSeconds);
+                             decision.period().c_str());
             }
 
             // The protocol's acknowledgment: an empty object. The agent has nothing to read back.

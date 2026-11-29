@@ -26,6 +26,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 using wazuh::uds_http::HttpRequest;
@@ -35,6 +36,7 @@ using wazuh::uds_http::makeUdsHttpServer;
 using wazuh::uds_http::Method;
 using wazuh::uds_http::UdsHttpServerConfig;
 using wazuh::uds_http::test::peerRequest;
+using wazuh::uds_http::test::sendHeadThenBody;
 using wazuh::uds_http::test::sendRaw;
 using wazuh::uds_http::test::uniqueSocketPath;
 
@@ -135,6 +137,36 @@ TEST(UdsHttpServerTest, WrongMethodAnswers405WithAllowHeader)
     const auto response = sendRaw(path, peerRequest("PUT", "/inventory/sync", "x"));
     EXPECT_EQ(405, response.status);
     EXPECT_EQ("POST", response.header("Allow"));
+}
+
+// A verb that has no Method value must not run the GET handler of the path: 405 with Allow where the
+// path exists, 404 where it does not.
+TEST(UdsHttpServerTest, VerbsWithoutAMethodValueNeverReachAGetHandler)
+{
+    const auto path = uniqueSocketPath("verbs");
+    auto server = makeUdsHttpServer();
+    std::atomic<int> calls {0};
+    server->addRoute(Method::Get,
+                     "/status",
+                     [&calls](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> responder)
+                     {
+                         ++calls;
+                         responder->send(HttpResponse::json(200, "{}"));
+                     });
+    server->start(configFor(path));
+
+    for (const auto* verb : {"HEAD", "OPTIONS", "TRACE", "PROPFIND"})
+    {
+        const auto response = sendRaw(path, peerRequest(verb, "/status", ""));
+        EXPECT_EQ(405, response.status) << verb;
+        EXPECT_EQ("GET", response.header("Allow")) << verb;
+    }
+    EXPECT_EQ(404, sendRaw(path, peerRequest("OPTIONS", "/nope", "")).status);
+    EXPECT_EQ(0, calls.load());
+
+    // Control: the registered verb still reaches it
+    EXPECT_EQ(200, sendRaw(path, peerRequest("GET", "/status", "")).status);
+    EXPECT_EQ(1, calls.load());
 }
 
 TEST(UdsHttpServerTest, RoutingIgnoresTheQueryString)
@@ -349,6 +381,39 @@ TEST(UdsHttpServerTest, MalformedHttpAnswers400)
     server->start(configFor(path));
 
     const auto response = sendRaw(path, "GARBAGE NOT HTTP\r\n\r\n");
+    EXPECT_EQ(400, response.status);
+}
+
+TEST(UdsHttpServerTest, ChunkedWithContentLengthAnswers400)
+{
+    const auto path = uniqueSocketPath("te-cl");
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/inventory/sync", echoHandler());
+    server->start(configFor(path));
+
+    const std::string request {"POST /inventory/sync HTTP/1.1\r\n"
+                               "Host: localhost\r\n"
+                               "Transfer-Encoding: chunked\r\n"
+                               "Content-Length: 5\r\n"
+                               "\r\n"
+                               "hello"};
+    const auto response = sendRaw(path, request);
+    EXPECT_EQ(400, response.status);
+}
+
+TEST(UdsHttpServerTest, NonChunkedTransferEncodingAnswers400)
+{
+    const auto path = uniqueSocketPath("te-gzip");
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/inventory/sync", echoHandler());
+    server->start(configFor(path));
+
+    const std::string request {"POST /inventory/sync HTTP/1.1\r\n"
+                               "Host: localhost\r\n"
+                               "Transfer-Encoding: gzip\r\n"
+                               "\r\n"
+                               "hello"};
+    const auto response = sendRaw(path, request);
     EXPECT_EQ(400, response.status);
 }
 
@@ -1128,4 +1193,292 @@ TEST(UdsHttpServerTest, ASecondRequestIsShedWith503WhileTheBudgetIsHeldByADeferr
     }
 
     EXPECT_EQ(202, first.get().status);
+}
+
+/**
+ * @brief Two valid requests pipelined on one connection: the first is answered at once and the
+ *        connection closes; the second is never dispatched.
+ *
+ * The phase timeouts are set to production-like values on purpose: the failure this pins was a
+ * connection held, unanswered, until one of them fired.
+ */
+TEST(UdsHttpServerTest, PipelinedRequestsGetTheFirstAnsweredAndTheConnectionClosed)
+{
+    const auto path = uniqueSocketPath("pipeline");
+    std::atomic<int> calls {0};
+    std::mutex targetsMutex;
+    std::vector<std::string> targets;
+
+    auto server = makeUdsHttpServer();
+    const auto record = [&](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
+    {
+        ++calls;
+        {
+            std::lock_guard<std::mutex> lock(targetsMutex);
+            targets.push_back(request->target);
+        }
+        responder->send(HttpResponse::json(200, R"({"ok":true})"));
+    };
+    const wazuh::uds_http::RouteOptions control {wazuh::uds_http::RouteClass::Control};
+    server->addRoute(Method::Get, "/first", record, control);
+    server->addRoute(Method::Get, "/second", record, control);
+    server->addRoute(Method::Post, "/inventory/sync", record);
+
+    auto config = configFor(path);
+    config.headerTimeoutSec = 30;
+    config.bodyTimeoutSec = 30;
+    config.responseTimeoutSec = 30;
+    server->start(config);
+
+    // Bodyless, no Connection header -- what a hand-rolled client sends.
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto response =
+            sendRaw(path, "GET /first HTTP/1.1\r\nHost: h\r\n\r\nGET /second HTTP/1.1\r\nHost: h\r\n\r\n");
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        ASSERT_TRUE(response.connected);
+        EXPECT_EQ(200, response.status);
+        EXPECT_EQ("close", response.header("Connection"));
+        EXPECT_LT(elapsed, std::chrono::seconds {2}) << "the connection must not wait out a phase timeout";
+        EXPECT_EQ(std::string::npos, response.raw.find("HTTP/1.1", 1)) << "exactly one response";
+    }
+
+    // With bodies and Connection: close, as the in-tree peers write them.
+    {
+        const auto start = std::chrono::steady_clock::now();
+        const auto response = sendRaw(
+            path, peerRequest("POST", "/inventory/sync", "one") + peerRequest("POST", "/inventory/sync?second", "two"));
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+
+        EXPECT_EQ(200, response.status);
+        EXPECT_LT(elapsed, std::chrono::seconds {2});
+    }
+
+    EXPECT_EQ(2, calls.load()) << "one dispatch per connection; the pipelined requests never run";
+    std::lock_guard<std::mutex> lock(targetsMutex);
+    EXPECT_EQ((std::vector<std::string> {"/first", "/inventory/sync"}), targets);
+}
+
+namespace
+{
+    /// Echoes the request body back, inline.
+    wazuh::uds_http::RouteHandler bodyEchoHandler()
+    {
+        return [](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
+        {
+            responder->send(HttpResponse::json(200, request->body));
+        };
+    }
+
+    /// A request head that carries an expectation and declares @p length body bytes.
+    std::string headExpecting(const std::string& path, std::size_t length, const std::string& expectation)
+    {
+        return "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n" +
+               "Content-Length: " + std::to_string(length) + "\r\nExpect: " + expectation +
+               "\r\nConnection: close\r\n\r\n";
+    }
+
+    constexpr auto INTERIM_CONTINUE = "HTTP/1.1 100 Continue\r\n\r\n";
+
+    /// The final response of a stream that may start with one interim 100.
+    std::string finalStatusLine(const std::string& raw)
+    {
+        auto start = raw.rfind(INTERIM_CONTINUE, 0) == 0 ? std::string(INTERIM_CONTINUE).size() : 0;
+        return raw.substr(start, raw.find("\r\n", start) - start);
+    }
+} // namespace
+
+// A handler that needs exactly one occurrence of a header can tell a repeated one apart.
+TEST(UdsHttpServerTest, HandlerSeesDuplicateHeaderNames)
+{
+    const auto path = uniqueSocketPath("dup");
+    std::unordered_set<std::string> seen;
+    std::string lastValue;
+
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post,
+                     "/events",
+                     [&](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
+                     {
+                         seen = request->duplicateHeaders;
+                         lastValue = request->headers.at("x-wazuh-agent-id");
+                         responder->send(HttpResponse::json(200, "{}"));
+                     });
+    server->start(configFor(path));
+
+    const auto response = sendRaw(path,
+                                  "POST /events HTTP/1.1\r\nHost: localhost\r\nX-Wazuh-Agent-Id: 001\r\n"
+                                  "X-Wazuh-Agent-Id: 002\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+
+    ASSERT_EQ(200, response.status);
+    EXPECT_EQ(std::unordered_set<std::string> {"x-wazuh-agent-id"}, seen);
+    EXPECT_EQ("002", lastValue);
+}
+
+// Off by default: the wire stays exactly as it was for every existing consumer.
+TEST(UdsHttpServerTest, ExpectContinueOffSendsNoInterimResponse)
+{
+    const auto path = uniqueSocketPath("exoff");
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(configFor(path));
+
+    const std::string body {R"({"a":1})"};
+    const auto result = sendHeadThenBody(
+        path, headExpecting("/events", body.size(), "100-continue"), body, std::chrono::milliseconds {300});
+
+    ASSERT_TRUE(result.connected);
+    EXPECT_TRUE(result.beforeBody.empty()) << result.beforeBody;
+    EXPECT_EQ(0U, result.raw.rfind("HTTP/1.1 200 ", 0)) << result.raw;
+}
+
+TEST(UdsHttpServerTest, ExpectContinueOnSendsInterimThenFinal)
+{
+    const auto path = uniqueSocketPath("exon");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(config);
+
+    const std::string body {R"({"echo":"me"})"};
+    const auto result = sendHeadThenBody(
+        path, headExpecting("/events", body.size(), "100-continue"), body, std::chrono::milliseconds {300});
+
+    ASSERT_TRUE(result.connected);
+    EXPECT_EQ(INTERIM_CONTINUE, result.beforeBody) << "the interim answer arrives before the body is sent";
+    EXPECT_EQ("HTTP/1.1 200 OK", finalStatusLine(result.raw)) << result.raw;
+    EXPECT_NE(std::string::npos, result.raw.find("\r\n\r\n" + body)) << "the final response carries the echoed body";
+}
+
+// Refused at the head: the peer learns it before sending a body it would only have to discard.
+TEST(UdsHttpServerTest, ExpectContinueOnOversizeAnswers413WithoutInterim)
+{
+    const auto path = uniqueSocketPath("ex413");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    config.maxBodySize = 16;
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(config);
+
+    const auto result =
+        sendHeadThenBody(path, headExpecting("/events", 1024, "100-continue"), "", std::chrono::milliseconds {300});
+
+    ASSERT_TRUE(result.connected);
+    EXPECT_EQ(0U, result.beforeBody.rfind("HTTP/1.1 413 ", 0)) << result.beforeBody;
+    EXPECT_EQ(std::string::npos, result.raw.find("100 Continue"));
+}
+
+TEST(UdsHttpServerTest, ExpectContinueCustomTooLargeComesWithout100)
+{
+    const auto path = uniqueSocketPath("ex413c");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    auto server = makeUdsHttpServer();
+    wazuh::uds_http::RouteOptions options {wazuh::uds_http::RouteClass::Data};
+    options.maxBodyBytes = 16;
+    options.payloadTooLargeBody = "Too big.";
+    server->addRoute(Method::Post, "/events", bodyEchoHandler(), options);
+    server->start(config);
+
+    const auto result =
+        sendHeadThenBody(path, headExpecting("/events", 1024, "100-continue"), "", std::chrono::milliseconds {300});
+
+    ASSERT_TRUE(result.connected);
+    EXPECT_EQ(0U, result.beforeBody.rfind("HTTP/1.1 413 ", 0)) << result.beforeBody;
+    EXPECT_EQ(std::string::npos, result.raw.find("100 Continue"));
+    EXPECT_EQ(std::string::npos, result.raw.find("HTTP/1.1 ", 1)) << "exactly one status line:\n" << result.raw;
+    EXPECT_NE(std::string::npos, result.raw.find("\r\n\r\nToo big.")) << result.raw;
+}
+
+TEST(UdsHttpServerTest, ExpectContinueOnBudgetExhaustedAnswers503WithoutInterim)
+{
+    const auto path = uniqueSocketPath("ex503");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    config.maxBodySize = 64 * 1024;
+    config.maxInFlightBytes = config.maxBodySize + (16U * 1024U); // room for exactly one request
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(config);
+
+    // The first request is admitted and holds its reservation while its body never comes.
+    asio::io_context ioc;
+    asio::local::stream_protocol::socket holder {ioc};
+    holder.connect(asio::local::stream_protocol::endpoint {path});
+    asio::write(holder, asio::buffer(headExpecting("/events", 48 * 1024, "100-continue")));
+    std::this_thread::sleep_for(std::chrono::milliseconds {200});
+
+    const auto result = sendHeadThenBody(
+        path, headExpecting("/events", 48 * 1024, "100-continue"), "", std::chrono::milliseconds {300});
+
+    ASSERT_TRUE(result.connected);
+    EXPECT_EQ(0U, result.beforeBody.rfind("HTTP/1.1 503 ", 0)) << result.beforeBody;
+    EXPECT_EQ(std::string::npos, result.raw.find("100 Continue"));
+
+    std::error_code ignore;
+    holder.close(ignore);
+}
+
+// The body is already complete when the head is admitted: no interim answer is owed.
+TEST(UdsHttpServerTest, ExpectContinueOnBodyAlreadySentSkipsInterim)
+{
+    const auto path = uniqueSocketPath("exall");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(config);
+
+    const std::string body {R"({"b":2})"};
+    const auto response = sendRaw(path, headExpecting("/events", body.size(), "100-continue") + body);
+
+    ASSERT_TRUE(response.connected);
+    EXPECT_EQ(200, response.status) << response.raw;
+    EXPECT_EQ(body, response.body);
+}
+
+// The body follows the head at once and the handler answers inline, so the final response can
+// become ready while the interim write is still in flight. Every stream must still be one optional
+// interim answer followed by exactly one final response.
+TEST(UdsHttpServerTest, ExpectContinueOnNeverOverlapsWrites)
+{
+    const auto path = uniqueSocketPath("exrace");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    config.ioThreads = 4;
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(config);
+
+    const std::string body(2048, 'z');
+    for (int i = 0; i < 200; ++i)
+    {
+        const auto result = sendHeadThenBody(
+            path, headExpecting("/events", body.size(), "100-continue"), body, std::chrono::milliseconds {0});
+        ASSERT_TRUE(result.connected);
+        ASSERT_EQ("HTTP/1.1 200 OK", finalStatusLine(result.raw)) << "iteration " << i << ": " << result.raw;
+        ASSERT_EQ(result.raw.find("HTTP/1.1 200 "), result.raw.rfind("HTTP/1.1 200 ")) << "one final response only";
+        ASSERT_EQ(body.size(), result.raw.size() - result.raw.find("\r\n\r\n", result.raw.find("HTTP/1.1 200 ")) - 4);
+    }
+}
+
+TEST(UdsHttpServerTest, ExpectContinueIgnoresOtherExpectations)
+{
+    const auto path = uniqueSocketPath("exother");
+    auto config = configFor(path);
+    config.expectContinue = true;
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post, "/events", bodyEchoHandler());
+    server->start(config);
+
+    const std::string body {"{}"};
+    const auto result = sendHeadThenBody(
+        path, headExpecting("/events", body.size(), "something-else"), body, std::chrono::milliseconds {300});
+
+    ASSERT_TRUE(result.connected);
+    EXPECT_TRUE(result.beforeBody.empty()) << result.beforeBody;
+    EXPECT_EQ(0U, result.raw.rfind("HTTP/1.1 200 ", 0)) << result.raw;
 }

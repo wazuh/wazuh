@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include <base/jsonPathWriter.hpp>
 #include <fmt/format.h>
 
 #include "hlp.hpp"
@@ -31,6 +32,7 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
     return [=](std::string_view input, bool enableTrace) -> std::variant<Mapper, base::Error>
     {
         json::Json doc {};
+        json::PathWriter writer(doc);
         size_t start = 0;
         // Set when a key would be written to a path deeper than json::Json::MAX_DEPTH
         bool tooDeep = false;
@@ -115,7 +117,7 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
                 return;
             }
 
-            if (!updateDoc(doc, fmt::format("/{}", rawKey), rawValue, hasEscape, std::string(1, esc), quoted))
+            if (!updateDoc(writer, fmt::format("/{}", rawKey), rawValue, hasEscape, std::string(1, esc), quoted))
             {
                 tooDeep = true;
             }
@@ -150,7 +152,7 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
             if (enableTrace)
             {
                 return base::Error {
-                    fmt::format("parse_key_value: key {} ({})", json::Json::DEPTH_ERROR_MSG, json::Json::MAX_DEPTH)};
+                    fmt::format("parse_kv: key {} ({})", json::Json::DEPTH_ERROR_MSG, json::Json::MAX_DEPTH)};
             }
             return base::Error {};
         }
@@ -159,7 +161,7 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
         {
             if (enableTrace)
             {
-                return base::Error {fmt::format("parse_key_value: key '{}' has an invalid JSON Pointer escape ('~' "
+                return base::Error {fmt::format("parse_kv: key '{}' has an invalid JSON Pointer escape ('~' "
                                                 "must be followed by '0' or '1')",
                                                 *invalidKey)};
             }

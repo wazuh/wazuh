@@ -46,6 +46,8 @@
 
 #define AUTH_IDLE_CONN_TIMEOUT 30   /* Seconds a connection may stay idle before completing its enrolment request */
 #define AUTH_EPOLL_WAIT_MS     1000 /* epoll_wait tick used to sweep idle connections */
+#define AUTH_CLIENT_REJECT_LOG_WINDOW 90 /* Seconds between two logged client-caused rejections of one reason (as remoted) */
+#define AUTH_CLIENT_REJECT_LOG_REASONS 32 /* Distinct reasons throttled apart; any more share one slot */
 
 #define full(i, j) ((i + 1) % AUTH_POOL == j)
 #define empty(i, j) (i == j)
@@ -133,6 +135,51 @@ w_err_t w_auth_validate_groups(const char *groups, char *response);
 void w_auth_validate_groups_cleanup(void);
 
 /**
+ * @brief Log an enrollment refused because of what the client sent (bad name, group, version, IP,
+ *        password or a malformed request).
+ *
+ * The client's mistake is not a manager error, so it is logged at WARNING (INFO when @p info is
+ * true), and throttled per reason -- the reason being @p format, so one call site is one reason:
+ * one line per AUTH_CLIENT_REJECT_LOG_WINDOW seconds for each, so a frequent reason never hides
+ * another. That line names how many of its kind were suppressed and over what period; each
+ * suppressed rejection is still logged at debug level.
+ *
+ * @param info true to log at INFO instead of WARNING.
+ * @param format printf-style message.
+ */
+void w_auth_log_client_rejection(bool info, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
+/**
+ * @brief The throttle behind w_auth_log_client_rejection(), with the clock passed in (for testing).
+ *
+ * @param reason What identifies the reason (w_auth_log_client_rejection() passes its format).
+ * @param info true to log at INFO instead of WARNING.
+ * @param message The formatted message.
+ * @param now The current time.
+ */
+void w_auth_client_rejection_log(const char *reason, bool info, const char *message, time_t now);
+
+/**
+ * @brief Forget the client-rejection throttle state, so the next rejection is logged (for testing).
+ */
+void w_auth_client_rejection_log_reset(void);
+
+/**
+ * @brief The form an address to register is recorded in, and answered with, by every enrollment path.
+ *
+ * The plain address (IPv6 expanded, "::ffff:" unmapped) when it carries no mask or a full-length one
+ * (/32, /128, /255.255.255.255), else the network with its mask as a prefix length ("10.22.0.0/16"
+ * for "10.22.0.0/255.255.0.0"). The duplicate-IP check matches this form, so a host written with a
+ * full-length mask is the same address as the bare one.
+ *
+ * @param ip Address as received. Not "any": callers handle that sentinel themselves.
+ * @param out Buffer for the registered form.
+ * @param size Size of @p out (IPSIZE + 1 holds every valid value).
+ * @return 0 on success; -1 for an invalid address, a leading '!' or a non-contiguous dotted mask.
+ */
+int w_auth_registered_ip(const char *ip, char *out, size_t size);
+
+/**
  * @brief Parse a raw buffer from agent request into enrollment data.
  * @param buf Raw buffer to be parsed
  * @param response 2048 length buffer where the error response will be copied
@@ -150,35 +197,156 @@ w_err_t w_auth_parse_data(const char* buf,
                           char **groups,
                           char **key_hash);
 
+/** How many times one enrollment reads a holder's row again because the holder changed while it was being
+ * read. The first read of each holder is not counted. */
+#define AUTH_HOLDER_RETRIES 3
+
+/** Which of the two agents an enrollment can collide with. */
+enum { W_AUTH_HOLDER_IP = 0, W_AUTH_HOLDER_NAME = 1 };
+
+/** What the force rules need from the wazuh-db row of the agent that holds a name or an IP. */
+typedef struct {
+    char id[OS_SIZE_32];                ///< Agent the row belongs to; "" = empty slot
+    bool readable;                      ///< false = the row was asked for and did not arrive complete
+    char connection_status[OS_SIZE_32];
+    long disconnection_time;
+    long date_add;
+} w_auth_holder_info_t;
+
 /**
- * @brief Validates if new enrollment is possible with provided data.
+ * The rows one enrollment has read so far, and the one it still needs.
+ *
+ * It lives for the whole request and is zero-initialised by the caller. The rows are read with mutex_keys
+ * released, so on every pass under the lock the holders are looked up again and matched against these
+ * rows; a row only counts for the agent it was read for.
+ */
+typedef struct {
+    w_auth_holder_info_t row[2];        ///< By role: the row of the IP holder and of the name holder
+    char wanted[OS_SIZE_32];            ///< Id whose row has to be read next; "" = none
+    int wanted_role;                    ///< Role that row is for
+    unsigned long long epoch;           ///< Id-reuse epoch seen when the row was asked for
+    bool read_once[2];                  ///< By role: a row has already been read for it
+    int retries;                        ///< Re-reads spent by the whole request; never reset
+    const char *peer_ip;                ///< Address the request comes from; NULL when it has no network peer (API, CLI) or use_source_ip is off
+} w_auth_holders_t;
+
+/**
+ * @brief Address a network enrollment comes from, as the replacement rule compares it.
+ *
+ * @param source Address of the peer, as text; NULL for a request with no network peer.
+ * @param buffer Receives the address in the form addresses are registered in (an IPv6 one is expanded).
+ * @param size Size of @p buffer.
+ * @return @p buffer, @p source when it is not a valid address, or NULL when @p source is NULL or
+ *         use_source_ip is off: the source then may be a balancer's and identifies nobody.
+ */
+const char *w_auth_peer_ip(const char *source, char *buffer, size_t size);
+
+/** Outcome of judging the agents an enrollment collides with. */
+typedef enum {
+    W_AUTH_ADMIT,                       ///< No holder, or every holder may be replaced
+    W_AUTH_REFUSE_IP,                   ///< The IP holder may not be replaced
+    W_AUTH_REFUSE_NAME,                 ///< The name holder may not be replaced
+    W_AUTH_NEED_ROW                     ///< A holder's row has to be read first: see w_auth_holders_read()
+} w_auth_judge_t;
+
+/**
+ * @brief Finds the agents that hold `ip` and `name`, matches them against the rows already read and
+ * applies the force rules. Removes nothing. MUST be called with mutex_keys held.
+ *
+ * The IP holder is judged first, and the name holder is neither judged nor read while the IP holder is
+ * unresolved or refused. On W_AUTH_NEED_ROW no verdict has been given and nothing was written to the
+ * results: the caller checks w_auth_holders_exhausted() while it still holds the lock and, if it is not,
+ * releases the lock, calls w_auth_holders_read() and starts over.
+ *
+ * @param ip Address to look up, in the form it is registered; NULL or "any" skips the IP check
+ * @param name Agent name to look up
+ * @param key_hash Hash of the key on the enrolling agent, or NULL
+ * @param force_options Force configuration that applies to this request
+ * @param holders Rows read so far for this request
+ * @param ip_holder [out] The IP holder to remove once the request is admitted, or NULL
+ * @param name_holder [out] The name holder to remove, or NULL (also NULL when it is the IP holder)
+ * @param ip_result [out] Message of the IP verdict. Must be freed by the caller
+ * @param name_result [out] Message of the name verdict. Must be freed by the caller
+ * @param warn [out] Whether a refusal reflects a live identity conflict. May be NULL
+ */
+w_auth_judge_t w_auth_judge_holders(const char *ip,
+                                    const char *name,
+                                    const char *key_hash,
+                                    authd_force_options_t *force_options,
+                                    w_auth_holders_t *holders,
+                                    keyentry **ip_holder,
+                                    keyentry **name_holder,
+                                    char **ip_result,
+                                    char **name_result,
+                                    bool *warn);
+
+/**
+ * @brief Whether the row w_auth_judge_holders() asked for may not be read any more: its role already had
+ * its first read and the request spent its AUTH_HOLDER_RETRIES. Memory only; meant to be asked while
+ * mutex_keys is still held, so the refusal leaves through the caller's ordinary locked exit.
+ */
+bool w_auth_holders_exhausted(const w_auth_holders_t *holders);
+
+/**
+ * @brief Reads from wazuh-db the row w_auth_judge_holders() asked for. It can block for as long as
+ * wazuh-db takes to answer, so it MUST NOT be called with mutex_keys held. It does not touch the keystore.
+ */
+void w_auth_holders_read(w_auth_holders_t *holders);
+
+/**
+ * @brief Records that an agent was added with an id chosen by the caller. MUST be called with mutex_keys
+ * held. Such an id may have belonged to another agent before, so every row read before this point stops
+ * counting for the agent that now holds the id.
+ */
+void w_auth_id_reuse_note(void);
+
+/**
+ * @brief Validates if new enrollment is possible with provided data. MUST be called with mutex_keys held.
  * With force configuration disabled, if enrollment data is already registered, validation will fail.
- * With force configuration enabled, duplicated entry will be removed.
+ * With force configuration enabled, duplicated entries will be removed -- but only once every check has
+ * passed: a refused enrollment never removes an agent.
  * @param response 2048 length buffer where the error response will be copied
  * @param ip New enrollment ip direction
  * @param agentname New enrollment agent name
  * @param groups New enrollment groups
  * @param hash_key Hash of the key on the agent
+ * @param holders Rows read so far for this request
+ * @return OS_SUCCESS when the request is admitted (the replaced agents have been removed), OS_INVALID when
+ * it is refused, and OS_NOTFOUND when a holder's row has to be read first: nothing was removed and
+ * `response` is untouched; the caller releases the lock, calls w_auth_holders_read() and validates again.
  * */
 w_err_t w_auth_validate_data(char *response,
                              const char *ip,
                              const char *agentname,
                              const char *groups,
-                             const char *hash_key);
+                             const char *hash_key,
+                             w_auth_holders_t *holders);
 
 /**
- * @brief Validates if the old agent can be replaced and removes it.
- * @param key Key structure of the agent to be removed
+ * @brief Decides whether the old agent can be replaced. Removes nothing: the caller removes it with
+ * w_auth_remove_replaced_agent() once the whole request is known to succeed. Reads nothing either: the
+ * agent's row comes from the caller, who read it with mutex_keys released.
+ * @param key Key structure of the agent to be replaced
  * @param hash_key Hash of the key on the agent
  * @param force_options Force configuration structure to define how the agent replacement must be handled.
+ * @param info The agent's row, or NULL when there is none. Not looked at when force is disabled.
  * @param str_result A message related to the result of the agent replacement. Must be freed by the caller.
  * @param warn Set to true when the rejection reflects a live identity conflict (the existing agent is still connected and does not self-heal); false for transient or expected rejections. May be NULL.
+ * @return OS_SUCCESS if the agent may be replaced, OS_INVALID otherwise.
  * */
-w_err_t w_auth_replace_agent(keyentry *key,
-                             const char *key_hash,
-                             authd_force_options_t *force_options,
-                             char** str_result,
-                             bool *warn);
+w_err_t w_auth_check_replace_agent(keyentry *key,
+                                   const char *key_hash,
+                                   authd_force_options_t *force_options,
+                                   const w_auth_holder_info_t *info,
+                                   char** str_result,
+                                   bool *warn);
+
+/**
+ * @brief Removes an agent that w_auth_check_replace_agent() admitted for replacement: queues its
+ * deletion and drops it from the keystore. Must be called under mutex_keys; `key` is freed.
+ * @param key Key structure of the agent to be removed
+ * */
+void w_auth_remove_replaced_agent(keyentry *key);
 
 /**
  * @brief Adds new agent with provided enrollment data.
@@ -245,6 +413,13 @@ cJSON* local_add_clustered(const char *name,
 #define AUTHD_PASS_BYTES     32
 #define AUTHD_PASS_HEX_CHARS 64
 
+/* The shortest password accepted from a hand-written authd.pass, in bytes after trimming CR/LF (strlen, so a
+ * non-ASCII character counts as more than one). It removes the trivially short passwords; it is a length, not
+ * a strength, so choosing a strong one stays the operator's responsibility (the generated one is
+ * AUTHD_PASS_HEX_CHARS hex chars). remoted's PasswordKeySource (kMinPasswordBytes) applies the same rule to the
+ * same file. */
+#define AUTHD_PASS_MIN_BYTES 16
+
 /**
  * @brief Generates a shared enrollment password: AUTHD_PASS_BYTES bytes straight from the
  *        CSPRNG, hex-encoded to AUTHD_PASS_HEX_CHARS lowercase characters. No digest step:
@@ -264,6 +439,11 @@ char *w_authd_load_password(const char *path, bool *generated);
 /* Read the shared password from @p path (cluster worker): never generates, persists,
  * nor exits. Returns NULL when missing/empty/short/unreadable. */
 char *w_authd_read_password(const char *path);
+
+/* Judge an existing password file at @p path the way w_authd_load_password() would, for `-t`: logs the
+ * same error and returns -1 for a file the start would refuse; 0 when it is valid or absent (a start
+ * generates a missing one). Never generates, persists, nor exits. */
+int w_authd_check_password_file(const char *path);
 
 extern char shost[512];
 extern keystore keys;

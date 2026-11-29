@@ -119,7 +119,10 @@ namespace
                 std::strncpy(config.version, "5.1.0", sizeof(config.version) - 1);
                 std::strncpy(config.config_checksum, "abc", sizeof(config.config_checksum) - 1);
                 config.verify_mode = HC_VERIFY_NONE;
-                return ModuleConfig::fromC(config);
+                auto typed = ModuleConfig::fromC(config);
+                // Disable the unknown_agent retries so the latch is hit directly.
+                typed.unknownAgentRetryBound = std::chrono::milliseconds {0};
+                return typed;
             }
 
             ConfigKeyProvider m_keyProvider {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"};
@@ -1481,9 +1484,9 @@ TEST_F(ControlStreamTest, CertVerificationFailureStillPausesProducersAfterThresh
     // fields a real chain/CA-trust rejection carries (isCertificateVerificationFailure()'s
     // own predicate is unit-tested directly in outcomeClassifier_test.cpp). The new,
     // independent WARNING this also drives (updateProducerPause(), logged straight through
-    // LOGFN_WARN -- not through the mock sink, so its text can't be asserted from this
-    // binary) must coexist with the pre-existing threshold/latch bookkeeping below without
-    // disturbing it: this is what this test actually asserts.
+    // LOGFN_WARN -- not through the mock sink, so this test doesn't assert its text) must
+    // coexist with the pre-existing threshold/latch bookkeeping below without disturbing it:
+    // this is what this test actually asserts.
     const std::string curlError = "(60) SSL certificate problem: unable to get local issuer certificate";
     HttpResponse certFailure = response(TransportStatus::TlsFail, 0, {}, {}, curlError);
     certFailure.tlsFailure.depth0VerificationFailed = true;

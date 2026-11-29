@@ -4,11 +4,13 @@
 #include <sca_policy_check.hpp>
 #include <sca_utils.hpp>
 
+#include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <json.hpp>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "logging_helper.hpp"
@@ -115,8 +117,6 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
                 policyId = policyNode["id"].get<std::string>();
             }
 
-            policiesAndChecks["policies"].push_back(policyNode);
-
             LoggingHelper::getInstance().log(LOG_DEBUG, "Policy parsed.");
         }
         catch (const std::exception& e)
@@ -130,6 +130,42 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
         return nullptr;
     }
 
+    // Policies and checks are keyed by id alone; the first policy file loaded keeps a repeated id.
+    if (const auto loadedPolicies = policiesAndChecks.find("policies");
+            !policyId.empty() && loadedPolicies != policiesAndChecks.end() && loadedPolicies->is_array())
+    {
+        for (const auto& loadedPolicy : *loadedPolicies)
+        {
+            if (loadedPolicy.contains("id") && loadedPolicy["id"].is_string() && loadedPolicy["id"] == policyId)
+            {
+                LoggingHelper::getInstance().log(LOG_WARNING,
+                                                 "Duplicate policy id '" + policyId +
+                                                 "': already used by another policy file. Skipping policy file '" +
+                                                 m_filename.string() + "'.");
+                m_skippedAsDuplicate = true;
+                return nullptr;
+            }
+        }
+    }
+
+    // Check id -> id of the policy that defines it, for the checks of the policies loaded before this one
+    std::unordered_map<std::string, std::string> loadedCheckIds;
+
+    if (const auto loadedChecks = policiesAndChecks.find("checks");
+            loadedChecks != policiesAndChecks.end() && loadedChecks->is_array())
+    {
+        for (const auto& loadedCheck : *loadedChecks)
+        {
+            if (loadedCheck.contains("id") && loadedCheck["id"].is_string())
+            {
+                const auto loadedPolicyId = loadedCheck.contains("policy_id") && loadedCheck["policy_id"].is_string()
+                                            ? loadedCheck["policy_id"].get<std::string>()
+                                            : std::string {};
+                loadedCheckIds.emplace(loadedCheck["id"].get<std::string>(), loadedPolicyId);
+            }
+        }
+    }
+
     if (m_jsonDocument.contains("requirements") && m_jsonDocument["requirements"].is_object())
     {
         try
@@ -140,6 +176,13 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
             {
                 requirements.condition = requirementsNode["condition"].get<std::string>();
                 ValidateConditionString(requirements.condition);
+            }
+            else if (requirementsNode.contains("rules") && requirementsNode["rules"].is_array() &&
+                     !requirementsNode["rules"].empty())
+            {
+                // Requirements rules cannot be evaluated without a condition, so the policy is rejected here
+                // instead of failing when the scan reaches it.
+                throw std::invalid_argument("Missing or invalid condition");
             }
 
             nlohmann::json requirementsOutput;
@@ -191,7 +234,9 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
         }
         catch (const std::exception& e)
         {
-            LoggingHelper::getInstance().log(LOG_ERROR, std::string("Failed to parse requirements. Error: ") + e.what());
+            LoggingHelper::getInstance().log(LOG_ERROR,
+                                             "Failed to parse the requirements of policy file '" + m_filename.string() +
+                                             "'. Error: " + e.what());
             return nullptr;
         }
     }
@@ -200,25 +245,46 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
     {
         for (const auto& checkNode : m_jsonDocument["checks"])
         {
+            std::string checkLabel = "without a valid id";
+
             try
             {
                 Check check;
+                std::string checkId;
 
-                if (checkNode.contains("id"))
+                // The scan reports every result under the check id and evaluates the check with its condition, so a
+                // check missing either one is skipped here rather than reaching the scan. A numeric id must be an
+                // integer: a fractional one would be truncated onto another check's id.
+                const auto idNode = checkNode.find("id");
+
+                if (idNode != checkNode.end() && idNode->is_string())
                 {
-                    if (checkNode["id"].is_string())
-                    {
-                        check.id = checkNode["id"].get<std::string>();
-                    }
-                    else if (checkNode["id"].is_number())
-                    {
-                        check.id = std::to_string(checkNode["id"].get<int>());
-                    }
-                    else
-                    {
-                        // Log what type we actually got to help debug
-                        LoggingHelper::getInstance().log(LOG_WARNING, "Check ID is not a string or number, unexpected type found");
-                    }
+                    checkId = idNode->get<std::string>();
+                }
+                else if (idNode != checkNode.end() && idNode->is_number_unsigned())
+                {
+                    checkId = std::to_string(idNode->get<std::uint64_t>());
+                }
+                else if (idNode != checkNode.end() && idNode->is_number_integer())
+                {
+                    checkId = std::to_string(idNode->get<std::int64_t>());
+                }
+                else
+                {
+                    throw std::invalid_argument("Missing or invalid id");
+                }
+
+                check.id = checkId;
+                checkLabel = "'" + checkId + "'";
+
+                // A repeated check id would share the first check's state, so it is skipped.
+                if (const auto loadedCheck = loadedCheckIds.find(checkId); loadedCheck != loadedCheckIds.end())
+                {
+                    LoggingHelper::getInstance().log(LOG_WARNING,
+                                                     "Duplicate check id '" + checkId + "': already used by policy '" +
+                                                     loadedCheck->second + "'. Skipping it in policy '" + policyId +
+                                                     "' (policy file '" + m_filename.string() + "').");
+                    continue;
                 }
 
                 if (checkNode.contains("condition") && checkNode["condition"].is_string())
@@ -226,16 +292,17 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
                     check.condition = checkNode["condition"].get<std::string>();
                     ValidateConditionString(check.condition);
                 }
+                else
+                {
+                    throw std::invalid_argument("Missing or invalid condition");
+                }
 
                 // Create a copy of the check node for output with valid rules only
                 nlohmann::json checkWithValidRules = checkNode;
                 checkWithValidRules["rules"] = nlohmann::json::array();
 
                 // Ensure the output JSON always has a string ID
-                if (check.id.has_value())
-                {
-                    checkWithValidRules["id"] = check.id.value();
-                }
+                checkWithValidRules["id"] = checkId;
 
                 if (checkNode.contains("rules") && checkNode["rules"].is_array())
                 {
@@ -258,17 +325,20 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
                     }
                 }
 
-                LoggingHelper::getInstance().log(LOG_DEBUG, "Check " + check.id.value_or("Invalid id") + " parsed.");
+                LoggingHelper::getInstance().log(LOG_DEBUG, "Check " + checkId + " parsed.");
 
-                ValidateComplianceKeys(checkWithValidRules, check.id.value_or("unknown"));
+                ValidateComplianceKeys(checkWithValidRules, checkId);
 
                 checks.push_back(std::move(check));
+                loadedCheckIds.emplace(checkId, policyId);
                 checkWithValidRules["policy_id"] = policyId;
                 policiesAndChecks["checks"].push_back(checkWithValidRules);
             }
             catch (const std::exception& e)
             {
-                LoggingHelper::getInstance().log(LOG_ERROR, std::string("Failed to parse a check. Skipping it. Error: ") + e.what());
+                LoggingHelper::getInstance().log(LOG_ERROR,
+                                                 "Failed to parse check " + checkLabel + " of policy file '" +
+                                                 m_filename.string() + "'. Skipping it. Error: " + e.what());
                 continue;
             }
         }
@@ -278,6 +348,9 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
         LoggingHelper::getInstance().log(LOG_ERROR, "Policy file does not contain checks");
         return nullptr;
     }
+
+    // Recorded only for a policy that is returned: a rejected one is not scanned, so it must not be stored either.
+    policiesAndChecks["policies"].push_back(m_jsonDocument["policy"]);
 
     return std::make_unique<SCAPolicy>(policyId, std::move(requirements), std::move(checks));
 }

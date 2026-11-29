@@ -1111,97 +1111,6 @@ void test_wdb_global_sync_agent_info_get_size_limit(void **state)
     __real_cJSON_Delete(root);
 }
 
-/* Tests wdb_global_get_groups_integrity */
-
-void test_wdb_global_get_groups_integrity_statement_fail(void **state)
-{
-    cJSON* j_result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-
-    expect_value(__wrap_wdb_init_stmt_in_cache, statement_index, WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND);
-    will_return(__wrap_wdb_init_stmt_in_cache, NULL);
-
-    j_result = wdb_global_get_groups_integrity(data->wdb, NULL);
-
-    assert_null(j_result);
-}
-
-void test_wdb_global_get_groups_integrity_syncreq(void **state)
-{
-    cJSON* j_result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-
-    expect_value(__wrap_wdb_init_stmt_in_cache, statement_index, WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND);
-    will_return(__wrap_wdb_init_stmt_in_cache, (sqlite3_stmt*)1);
-    will_return(__wrap_wdb_step, SQLITE_ROW);
-
-    will_return(__wrap_cJSON_CreateArray, __real_cJSON_CreateArray());
-    j_result = wdb_global_get_groups_integrity(data->wdb, NULL);
-
-    char *result = cJSON_PrintUnformatted(j_result);
-    assert_string_equal(result, "[\"syncreq\"]");
-    os_free(result);
-    __real_cJSON_Delete(j_result);
-}
-
-void test_wdb_global_get_groups_integrity_hash_mismatch(void **state)
-{
-    cJSON* j_result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    os_sha1 digest = "";
-
-    expect_value(__wrap_wdb_init_stmt_in_cache, statement_index, WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND);
-    will_return(__wrap_wdb_init_stmt_in_cache, (sqlite3_stmt*)1);
-    will_return(__wrap_wdb_step, SQLITE_DONE);
-    expect_string(__wrap_wdb_get_global_group_hash, hexdigest, digest);
-    will_return(__wrap_wdb_get_global_group_hash, OS_INVALID);
-
-    will_return(__wrap_cJSON_CreateArray, __real_cJSON_CreateArray());
-    j_result = wdb_global_get_groups_integrity(data->wdb, digest);
-
-    char *result = cJSON_PrintUnformatted(j_result);
-    assert_string_equal(result, "[\"hash_mismatch\"]");
-    os_free(result);
-    __real_cJSON_Delete(j_result);
-}
-
-void test_wdb_global_get_groups_integrity_synced(void **state)
-{
-    cJSON* j_result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    os_sha1 digest = "";
-
-    expect_value(__wrap_wdb_init_stmt_in_cache, statement_index, WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND);
-    will_return(__wrap_wdb_init_stmt_in_cache, (sqlite3_stmt*)1);
-    will_return(__wrap_wdb_step, SQLITE_DONE);
-    expect_string(__wrap_wdb_get_global_group_hash, hexdigest, digest);
-    will_return(__wrap_wdb_get_global_group_hash, OS_SUCCESS);
-
-    will_return(__wrap_cJSON_CreateArray, __real_cJSON_CreateArray());
-    j_result = wdb_global_get_groups_integrity(data->wdb, digest);
-
-    char *result = cJSON_PrintUnformatted(j_result);
-    assert_string_equal(result, "[\"synced\"]");
-    os_free(result);
-    __real_cJSON_Delete(j_result);
-}
-
-void test_wdb_global_get_groups_integrity_error(void **state)
-{
-    cJSON* j_result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-
-    expect_value(__wrap_wdb_init_stmt_in_cache, statement_index, WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND);
-    will_return(__wrap_wdb_init_stmt_in_cache, (sqlite3_stmt*)1);
-    will_return(__wrap_wdb_step, SQLITE_ERROR);
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__mdebug1, formatted_msg, "DB(global) SQLite: ERROR MESSAGE");
-
-    j_result = wdb_global_get_groups_integrity(data->wdb, NULL);
-
-    assert_null(j_result);
-}
-
 /* Tests wdb_global_get_agent_max_group_priority */
 
 void test_wdb_global_get_agent_max_group_priority_statement_fail(void **state)
@@ -4315,169 +4224,6 @@ void test_wdb_global_select_groups_success(void **state)
     assert_ptr_equal(result, (cJSON*) 1);
 }
 
-/* Tests wdb_global_find_agent */
-
-void test_wdb_global_find_agent_transaction_fail(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Cannot begin transaction");
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_null(result);
-}
-
-void test_wdb_global_find_agent_cache_fail(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Cannot cache statement");
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_null(result);
-}
-
-void test_wdb_global_find_agent_bind1_fail(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 1);
-    expect_string(__wrap_sqlite3_bind_text, buffer, name);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_ERROR);
-
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__merror, formatted_msg, "DB(global) sqlite3_bind_text(): ERROR MESSAGE");
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_null(result);
-}
-
-void test_wdb_global_find_agent_bind2_fail(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 1);
-    expect_string(__wrap_sqlite3_bind_text, buffer, name);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_ERROR);
-
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__merror, formatted_msg, "DB(global) sqlite3_bind_text(): ERROR MESSAGE");
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_null(result);
-}
-
-void test_wdb_global_find_agent_bind3_fail(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 1);
-    expect_string(__wrap_sqlite3_bind_text, buffer, name);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 3);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_ERROR);
-
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__merror, formatted_msg, "DB(global) sqlite3_bind_text(): ERROR MESSAGE");
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_null(result);
-}
-
-void test_wdb_global_find_agent_exec_fail(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 1);
-    expect_string(__wrap_sqlite3_bind_text, buffer, name);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 3);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-
-    will_return(__wrap_wdb_exec_stmt, NULL);
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__mdebug1, formatted_msg, "wdb_exec_stmt(): ERROR MESSAGE");
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_null(result);
-}
-
-void test_wdb_global_find_agent_success(void **state)
-{
-    cJSON *result = NULL;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char *name = "test_name";
-    char *ip = "0.0.0.0";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 1);
-    expect_string(__wrap_sqlite3_bind_text, buffer, name);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 3);
-    expect_string(__wrap_sqlite3_bind_text, buffer, ip);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    will_return(__wrap_wdb_exec_stmt, (cJSON*) 1);
-
-    result = wdb_global_find_agent(data->wdb, name, ip);
-
-    assert_ptr_equal(result, (cJSON*) 1);
-}
-
 /* Tests wdb_global_find_group */
 
 void test_wdb_global_find_group_transaction_fail(void **state)
@@ -6045,122 +5791,6 @@ void test_wdb_global_get_all_agents_err(void **state)
     assert_null(result);
 }
 
-/* Tests wdb_global_reset_agents_connection */
-
-void test_wdb_global_reset_agents_connection_transaction_fail(void **state)
-{
-    test_struct_t *data  = (test_struct_t *)*state;
-    const char *sync_status = "synced";
-
-    will_return(__wrap_wdb_begin2, -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Cannot begin transaction");
-
-    int result = wdb_global_reset_agents_connection(data->wdb, sync_status);
-
-    assert_int_equal(result, OS_INVALID);
-}
-
-void test_wdb_global_reset_agents_connection_cache_fail(void **state)
-{
-    test_struct_t *data  = (test_struct_t *)*state;
-    const char *sync_status = "synced";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Cannot cache statement");
-
-    int result = wdb_global_reset_agents_connection(data->wdb, sync_status);
-
-    assert_int_equal(result, OS_INVALID);
-}
-
-void test_wdb_global_reset_agents_connection_bind1_fail(void **state)
-{
-    test_struct_t *data  = (test_struct_t *)*state;
-    const char *sync_status = "synced";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-
-    expect_value(__wrap_sqlite3_bind_int, index, 1);
-    expect_value(__wrap_sqlite3_bind_int, value, RESET_BY_MANAGER);
-    will_return(__wrap_sqlite3_bind_int, SQLITE_ERROR);
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__merror, formatted_msg, "DB(global) sqlite3_bind_text(): ERROR MESSAGE");
-
-    int result = wdb_global_reset_agents_connection(data->wdb, sync_status);
-
-    assert_int_equal(result, OS_INVALID);
-}
-
-void test_wdb_global_reset_agents_connection_bind2_fail(void **state)
-{
-    test_struct_t *data  = (test_struct_t *)*state;
-    const char *sync_status = "synced";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-
-    expect_value(__wrap_sqlite3_bind_int, index, 1);
-    expect_value(__wrap_sqlite3_bind_int, value, RESET_BY_MANAGER);
-    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_value(__wrap_sqlite3_bind_text, buffer, sync_status);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_ERROR);
-    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
-    expect_string(__wrap__merror, formatted_msg, "DB(global) sqlite3_bind_text(): ERROR MESSAGE");
-
-    int result = wdb_global_reset_agents_connection(data->wdb, sync_status);
-
-    assert_int_equal(result, OS_INVALID);
-}
-
-void test_wdb_global_reset_agents_step_fail(void **state)
-{
-    test_struct_t *data  = (test_struct_t *)*state;
-    const char *sync_status = "synced";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-
-    expect_value(__wrap_sqlite3_bind_int, index, 1);
-    expect_value(__wrap_sqlite3_bind_int, value, RESET_BY_MANAGER);
-    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
-
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_value(__wrap_sqlite3_bind_text, buffer, sync_status);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-
-    will_return(__wrap_wdb_exec_stmt_silent, OS_INVALID);
-
-    int result = wdb_global_reset_agents_connection(data->wdb, sync_status);
-
-    assert_int_equal(result, OS_INVALID);
-}
-
-void test_wdb_global_reset_agents_connection_success(void **state)
-{
-    test_struct_t *data  = (test_struct_t *)*state;
-    const char *sync_status = "synced";
-
-    will_return(__wrap_wdb_begin2, 1);
-    will_return(__wrap_wdb_stmt_cache, 1);
-    expect_value(__wrap_sqlite3_bind_int, index, 1);
-    expect_value(__wrap_sqlite3_bind_int, value, RESET_BY_MANAGER);
-    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
-    expect_value(__wrap_sqlite3_bind_text, pos, 2);
-    expect_value(__wrap_sqlite3_bind_text, buffer, sync_status);
-    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
-    will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
-
-    int result = wdb_global_reset_agents_connection(data->wdb, sync_status);
-
-    assert_int_equal(result, OS_SUCCESS);
-}
-
 /* Tests wdb_global_get_agents_by_connection_status */
 
 void test_wdb_global_get_agents_by_connection_status_transaction_fail(void **state)
@@ -6729,6 +6359,10 @@ void test_wdb_global_restore_backup_success(void **state) {
     os_calloc(1,sizeof(wdb_t),wdb);
     os_strdup("global",wdb->id);
     os_calloc(1,sizeof(sqlite3 *),wdb->db);
+    os_sha1 hash = "0123456789abcdef0123456789abcdef01234567";
+
+    // A hash cached from the database being replaced must not survive the restore
+    wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_WRITE, hash);
 
     expect_string(__wrap_w_uncompress_gzfile, gzfilesrc, "backup/db/global.db-backup-TIMESTAMP.gz");
     expect_string(__wrap_w_uncompress_gzfile, gzfiledst, "queue/db/global.db.back");
@@ -6745,6 +6379,7 @@ void test_wdb_global_restore_backup_success(void **state) {
 
     assert_string_equal(data->output, "ok");
     assert_int_equal(result, OS_SUCCESS);
+    assert_int_equal(wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_READ, hash), OS_INVALID);
     os_free(wdb->id);
     os_free(wdb);
 }
@@ -8626,6 +8261,152 @@ void test_wdb_global_assign_agent_group_agent_not_exists_success(void **state) {
     __real_cJSON_Delete(j_groups);
     __real_cJSON_Delete(find_group_resp);
 }
+/**
+ * @brief Configure the wrappers for a wdb_global_assign_agent_group_ex() call that creates a missing agent.
+ * @param register_ip Registration IP expected in the new row. NULL expects the 0.0.0.0 placeholder in both
+ *                    addresses; otherwise the last-connection IP is expected to be NULL.
+ */
+static void create_wdb_global_assign_agent_group_creates_agent_call(int agent_id, int group_id, char* group_name,
+                                                                    const char* agent_name, const char* register_ip,
+                                                                    cJSON* find_group_resp) {
+    int priority = 0;
+
+    // wdb_global_find_group
+    will_return(__wrap_wdb_begin2, 1);
+    will_return(__wrap_wdb_stmt_cache, 1);
+    expect_value(__wrap_sqlite3_bind_text, pos, 1);
+    expect_string(__wrap_sqlite3_bind_text, buffer, group_name);
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    will_return(__wrap_wdb_exec_stmt, find_group_resp);
+    expect_function_call(__wrap_cJSON_Delete);
+
+    // wdb_global_insert_agent_belong: the agent does not exist yet
+    will_return(__wrap_wdb_begin2, 1);
+    will_return(__wrap_wdb_stmt_cache, 1);
+    expect_value(__wrap_sqlite3_bind_int, index, 1);
+    expect_value(__wrap_sqlite3_bind_int, value, group_id);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_int, index, 2);
+    expect_value(__wrap_sqlite3_bind_int, value, agent_id);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_int, index, 3);
+    expect_value(__wrap_sqlite3_bind_int, value, priority);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    will_return(__wrap_wdb_exec_stmt_silent, OS_INVALID);
+
+    // wdb_global_agent_exists
+    will_return(__wrap_wdb_begin2, 1);
+    will_return(__wrap_wdb_stmt_cache, 1);
+    expect_value(__wrap_sqlite3_bind_int, index, 1);
+    expect_value(__wrap_sqlite3_bind_int, value, agent_id);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    will_return(__wrap_wdb_step, SQLITE_DONE);
+
+    will_return(__wrap_time, 0);
+
+    // wdb_global_insert_agent
+    will_return(__wrap_wdb_begin2, 1);
+    will_return(__wrap_wdb_stmt_cache, 1);
+    expect_value(__wrap_sqlite3_bind_int, index, 1); // id
+    expect_value(__wrap_sqlite3_bind_int, value, agent_id);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_text, pos, 2); // name
+    expect_string(__wrap_sqlite3_bind_text, buffer, agent_name);
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_text, pos, 3); // ip: NULL (no buffer checked) when the registration IP is known
+    if (!register_ip) {
+        expect_string(__wrap_sqlite3_bind_text, buffer, "0.0.0.0");
+    }
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_text, pos, 4); // register_ip
+    expect_string(__wrap_sqlite3_bind_text, buffer, register_ip ? register_ip : "0.0.0.0");
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_text, pos, 5); // key
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_text, pos, 6); // reenroll_secret
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_int, index, 7); // date_add
+    expect_value(__wrap_sqlite3_bind_int, value, 0);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_text, pos, 8); // group
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
+
+    // wdb_global_insert_agent_belong: retried once the agent exists
+    will_return(__wrap_wdb_begin2, 1);
+    will_return(__wrap_wdb_stmt_cache, 1);
+    expect_value(__wrap_sqlite3_bind_int, index, 1);
+    expect_value(__wrap_sqlite3_bind_int, value, group_id);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_int, index, 2);
+    expect_value(__wrap_sqlite3_bind_int, value, agent_id);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    expect_value(__wrap_sqlite3_bind_int, index, 3);
+    expect_value(__wrap_sqlite3_bind_int, value, priority);
+    will_return(__wrap_sqlite3_bind_int, SQLITE_OK);
+    will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
+}
+
+/* An agent the master forwards with its registration IP is created with that IP, not the placeholder: the
+ * client.keys sync that follows only inserts missing agents and would never correct it. */
+void test_wdb_global_assign_agent_group_ex_agent_not_exists_writes_register_ip(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char group_name[] = "test_group";
+    cJSON *j_groups = __real_cJSON_CreateArray();
+    cJSON_AddItemToArray(j_groups, cJSON_CreateString(group_name));
+    cJSON *find_group_resp = cJSON_Parse("[{\"id\":1}]");
+
+    create_wdb_global_assign_agent_group_creates_agent_call(1, 1, group_name, "agent-01", "10.0.0.5", find_group_resp);
+
+    wdbc_result result = wdb_global_assign_agent_group_ex(data->wdb, 1, j_groups, 0, "agent-01", "10.0.0.5");
+
+    assert_int_equal(result, WDBC_OK);
+    __real_cJSON_Delete(j_groups);
+    __real_cJSON_Delete(find_group_resp);
+}
+
+/* The agent-groups sync payload carries the registration IP the master holds; set-agent-groups passes it on. */
+void test_wdb_global_set_agent_groups_override_creates_agent_with_register_ip(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    int agent_id = 1;
+    int group_id = 1;
+    char group_name[] = "GROUP";
+    char hash[] = "19dcd0dd3a4354caf10d7df393630c70"; //"GROUP" hash
+    char sync_status[] = "synced";
+    cJSON* j_find_group_resp = cJSON_Parse("[{\"id\":1}]");
+    cJSON* j_groups_number = cJSON_Parse("[{\"groups_number\":0}]");
+    cJSON* j_agents_group_info =
+        cJSON_Parse("[{\"id\":1,\"name\":\"agent001\",\"register_ip\":\"any\",\"groups\":[\"GROUP\"]}]");
+
+    /* wdb_global_delete_agent_belong */
+    create_wdb_global_delete_agent_belong_success_call(agent_id);
+
+    /* wdb_global_validate_groups */
+    create_wdb_global_validate_groups_success_call(agent_id, j_groups_number);
+
+    /* wdb_global_assign_agent_group_ex */
+    create_wdb_global_assign_agent_group_creates_agent_call(agent_id, group_id, group_name, "agent001", "any",
+                                                           j_find_group_resp);
+
+    /* wdb_global_calculate_agent_group_csv */
+    create_wdb_global_calculate_agent_group_csv_success_call(agent_id);
+
+    will_return(__wrap_wdb_step, SQLITE_ROW);
+    expect_value(__wrap_sqlite3_column_text, iCol, 0);
+    will_return(__wrap_sqlite3_column_text, group_name);
+    will_return(__wrap_wdb_step, SQLITE_DONE);
+
+    /* wdb_global_set_agent_group_context */
+    create_wdb_global_set_agent_group_context_success_call(agent_id, group_name, hash, sync_status);
+
+    wdbc_result result = wdb_global_set_agent_groups(data->wdb, WDB_GROUP_OVERRIDE, sync_status, j_agents_group_info);
+
+    assert_int_equal(result, WDBC_OK);
+    __real_cJSON_Delete(j_agents_group_info);
+    __real_cJSON_Delete(j_find_group_resp);
+    __real_cJSON_Delete(j_groups_number);
+}
+
 void test_wdb_global_assign_agent_group_agent_not_exists_insert_fail(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
     int agent_id = 1;
@@ -8768,12 +8549,6 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_global_sync_agent_info_get_sync_fail, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_sync_agent_info_get_full, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_sync_agent_info_get_size_limit, test_setup, test_teardown),
-        /* Tests wdb_global_get_groups_integrity */
-        cmocka_unit_test_setup_teardown(test_wdb_global_get_groups_integrity_statement_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_get_groups_integrity_syncreq, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_get_groups_integrity_hash_mismatch, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_get_groups_integrity_synced, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_get_groups_integrity_error, test_setup, test_teardown),
         /* Tests wdb_global_get_agent_max_group_priority */
         cmocka_unit_test_setup_teardown(test_wdb_global_get_agent_max_group_priority_statement_fail, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_get_agent_max_group_priority_bind_fail, test_setup, test_teardown),
@@ -8936,14 +8711,6 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_global_select_groups_exec_fail, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_select_groups_socket_full, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_select_groups_success, test_setup, test_teardown),
-        /* Tests wdb_global_find_agent */
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_transaction_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_cache_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_bind1_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_bind2_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_bind3_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_exec_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_find_agent_success, test_setup, test_teardown),
         /* Tests wdb_global_find_group */
         cmocka_unit_test_setup_teardown(test_wdb_global_find_group_transaction_fail, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_find_group_cache_fail, test_setup, test_teardown),
@@ -9032,15 +8799,6 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_global_get_all_agents_ok, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_get_all_agents_due, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_get_all_agents_err, test_setup, test_teardown),
-        /* Tests wdb_global_reset_agents_connection */
-        cmocka_unit_test_setup_teardown(test_wdb_global_reset_agents_connection_transaction_fail,
-                                        test_setup,
-                                        test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_reset_agents_connection_cache_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_reset_agents_connection_bind1_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_reset_agents_connection_bind2_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_reset_agents_step_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_global_reset_agents_connection_success, test_setup, test_teardown),
         /* Tests wdb_global_get_agents_by_connection_status */
         cmocka_unit_test_setup_teardown(test_wdb_global_get_agents_by_connection_status_transaction_fail,
                                         test_setup,
@@ -9107,6 +8865,8 @@ int main()
                                         test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_assign_agent_group_agent_not_exists_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_assign_agent_group_agent_not_exists_insert_fail, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_assign_agent_group_ex_agent_not_exists_writes_register_ip, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_set_agent_groups_override_creates_agent_with_register_ip, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_assign_agent_group_find_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_assign_agent_group_find_error_worker, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_assign_agent_group_invalid_json, test_setup, test_teardown),

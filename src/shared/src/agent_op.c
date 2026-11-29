@@ -16,13 +16,12 @@
 #include "authd-config.h"
 #include "auth.h"
 #include "wazuhdb_queries_op.h"
-#include "sysInfo.h"
-#include "sym_load.h"
 
 #ifdef WAZUH_UNIT_TESTING
 #define static
 #ifdef WIN32
 #include "../../unit_tests/wrappers/windows/libc/stdio_wrappers.h"
+#include "../../unit_tests/wrappers/windows/winsock_wrappers.h"
 #endif
 #endif
 
@@ -111,6 +110,54 @@ char *os_read_agent_name()
     return (NULL);
 }
 
+/* Get the <config-profile> of the agent from its parsed configuration file.
+ * Only <agent> is read, as Read_Agent() does; the legacy <client> block ignores it.
+ * If it is set more than once, in one <agent> block or in several, the last value wins, as
+ * when the agent configuration is read. The nodes are walked as ReadConfig() does.
+ * Returns "-" if it is not set, the value the agent info file holds in that case.
+ */
+static char *w_get_agent_profile_from_config(OS_XML *xml)
+{
+    XML_NODE roots = OS_GetElementsbyNode(xml, NULL);
+    char *profile = NULL;
+
+    for (size_t i = 0; roots && roots[i]; i++) {
+        if (!roots[i]->element || strcmp(roots[i]->element, WAZUHCONFIG) != 0) {
+            continue;
+        }
+
+        XML_NODE sections = OS_GetElementsbyNode(xml, roots[i]);
+
+        for (size_t j = 0; sections && sections[j]; j++) {
+            if (!sections[j]->element || strcmp(sections[j]->element, "agent") != 0) {
+                continue;
+            }
+
+            XML_NODE options = OS_GetElementsbyNode(xml, sections[j]);
+
+            for (size_t k = 0; options && options[k]; k++) {
+                if (options[k]->element && options[k]->content &&
+                    strcmp(options[k]->element, "config-profile") == 0) {
+                    os_free(profile);
+                    os_strdup(options[k]->content, profile);
+                }
+            }
+
+            OS_ClearNode(options);
+        }
+
+        OS_ClearNode(sections);
+    }
+
+    OS_ClearNode(roots);
+
+    if (!profile) {
+        os_strdup("-", profile);
+    }
+
+    return profile;
+}
+
 /*  Read the agent profile name for the current agent
  *  Returns NULL on error
  *
@@ -120,40 +167,28 @@ char *os_read_agent_name()
  *  The profile name is set in the agent's etc/ossec.conf file
  *  It is matched with the ossec manager's agent.conf file to read
  *  configuration only applicable to this profile name.
+ *  It is read from ossec.conf itself rather than from the agent info file, which only
+ *  gets the profile of a new configuration once the agent has loaded its keys.
  */
 char *os_read_agent_profile()
 {
-    char buf[1024 + 1];
-    FILE *fp;
+    OS_XML xml;
+    char *profile;
 
     mdebug2("Calling os_read_agent_profile().");
-    fp = wfopen(AGENT_INFO_FILE, "r");
 
-    if (!fp) {
-        merror(FOPEN_ERROR, AGENT_INFO_FILE, errno, strerror(errno));
+    if (OS_ReadXML(WAZUHCONF, &xml) < 0) {
+        merror(XML_ERROR, WAZUHCONF, xml.err, xml.err_line);
+        OS_ClearXML(&xml);
         return (NULL);
     }
 
-    buf[1024] = '\0';
+    profile = w_get_agent_profile_from_config(&xml);
+    OS_ClearXML(&xml);
 
-    /* Get profile */
-    if (fgets(buf, 1024, fp) && fgets(buf, 1024, fp) &&
-            fgets(buf, 1024, fp) && fgets(buf, 1024, fp)) {
-        char *ret = NULL;
+    mdebug2("os_read_agent_profile() = [%s]", profile);
 
-        /* Trim the /n and/or /r at the end of the string */
-        os_trimcrlf(buf);
-
-        os_strdup(buf, ret);
-        mdebug2("os_read_agent_profile() = [%s]", ret);
-
-        fclose(fp);
-
-        return (ret);
-    }
-
-    fclose(fp);
-    return (NULL);
+    return (profile);
 }
 
 /* Write the agent info to the queue, for the other processes to read
@@ -170,6 +205,7 @@ int os_write_agent_info(const char *agent_name, __attribute__((unused)) const ch
         return (0);
     }
 
+    /* Nothing reads the profile line: os_read_agent_profile() takes it from ossec.conf */
     fprintf(
         fp,
         "%s\n-\n%s\n%s\n",
@@ -252,10 +288,11 @@ int w_validate_group_name(const char *group, char *response) {
 
             /* Validate the individual group length */
             if (strlen(individual_group) > MAX_GROUP_NAME) {
-                free(multi_group_cpy);
                 if (response) {
                     snprintf(response, 2048, "ERROR: Invalid group name: %.255s... group is too large", individual_group);
                 }
+                /* individual_group points into multi_group_cpy, free it only after formatting */
+                free(multi_group_cpy);
                 return -7;
             }
 
@@ -607,6 +644,15 @@ int w_send_clustered_message(const char* command, const char* payload, char* res
                         break;
                     }
                     result = -1;
+                } else if (response_length >= OS_MAXSTR) {
+                    /* The callers' buffers hold OS_MAXSTR bytes and they read the answer as a string:
+                     * one that fills the buffer leaves no room for its terminator. */
+                    merror("Received message >= %i", OS_MAXSTR);
+                    response[0] = '\0';
+                    result = -1;
+                } else {
+                    /* OS_RecvSecureClusterTCP() does not terminate what it reads */
+                    response[response_length] = '\0';
                 }
             }
             else {
@@ -657,6 +703,12 @@ int w_request_agent_add_clustered(char *err_response,
     char new_secret[AGENT_REENROLL_SECRET_HEX_CHARS + 1] = { '\0' };
 
     cJSON* message = w_create_agent_add_payload(name, ip, groups, key_hash, *key, agent_id, force_options, token_id, reenroll_kid, reenroll_bearer, source);
+
+    // A caller that takes no re-enrollment secret back is a worker's port-1515 listener, whose protocol
+    // cannot deliver one: mark the request so that the master issues (and stores) none.
+    if (!reenroll_secret) {
+        cJSON_AddTrueToObject(cJSON_GetObjectItem(message, "arguments"), "legacy");
+    }
 
     cJSON* payload = w_create_sendsync_payload("authd", message);
     char* output = cJSON_PrintUnformatted(payload);
@@ -831,85 +883,120 @@ cJSON* w_force_options_to_json(authd_force_options_t *force_options){
     return j_force_options;
 }
 
-/* Get primary IP address using sysinfo */
-#if defined (__linux__) || defined (__MACH__) || defined (sun) || defined(FreeBSD) || defined(OpenBSD)
-static void *sysinfo_module_handle = NULL;
-sysinfo_networks_func sysinfo_network_ptr = NULL;
-sysinfo_free_result_func sysinfo_free_result_ptr = NULL;
+/* Destinations of the route lookups (1.1.1.1 and 2606:4700::1111). connect() on a UDP socket sends nothing. */
+#define PRIMARY_IP_PROBE_V4 0x01010101U
+#define PRIMARY_IP_PROBE_PORT 53
+static const uint8_t PRIMARY_IP_PROBE_V6[16] = { 0x26, 0x06, 0x47, 0x00, [14] = 0x11, [15] = 0x11 };
 
-char* getPrimaryIP(void) {
-    char * agent_ip = NULL;
-    cJSON *object;
+#ifdef __linux__
+/* Source address preferences (RFC 5014); not every libc exports them. */
+#ifndef IPV6_ADDR_PREFERENCES
+#define IPV6_ADDR_PREFERENCES 72
+#endif
+#ifndef IPV6_PREFER_SRC_PUBLIC
+#define IPV6_PREFER_SRC_PUBLIC 0x0002
+#endif
+#endif
 
-    if (!sysinfo_module_handle) {
-        if (sysinfo_module_handle = so_get_module_handle("sysinfo"), sysinfo_module_handle) {
-            sysinfo_free_result_ptr = so_get_function_sym(sysinfo_module_handle, "sysinfo_free_result");
-            sysinfo_network_ptr = so_get_function_sym(sysinfo_module_handle, "sysinfo_networks");
-        }
+/**
+ * @brief Get the source address the host would use to reach the probe destination of a family
+ *
+ * On Linux, the IPv6 lookup asks for a public source address instead of a temporary one.
+ *
+ * @param family AF_INET or AF_INET6.
+ * @return Allocated string with the address (IPv6 expanded), or NULL if there is no route or the
+ *         source is unspecified or IPv6 link-local.
+ */
+static char * get_route_source_ip(int family) {
+    struct sockaddr_storage dst;
+    struct sockaddr_storage src;
+    socklen_t dst_len;
+    socklen_t src_len = sizeof(src);
+    char address[IPSIZE + 1] = { '\0' };
+    char * retval = NULL;
+    int found = OS_INVALID;
+
+    memset(&dst, 0, sizeof(dst));
+    memset(&src, 0, sizeof(src));
+
+    if (AF_INET6 == family) {
+        struct sockaddr_in6 * dst6 = (struct sockaddr_in6 *)&dst;
+        dst6->sin6_family = AF_INET6;
+        dst6->sin6_port = htons(PRIMARY_IP_PROBE_PORT);
+        memcpy(&dst6->sin6_addr, PRIMARY_IP_PROBE_V6, sizeof(PRIMARY_IP_PROBE_V6));
+        dst_len = sizeof(struct sockaddr_in6);
+    } else {
+        struct sockaddr_in * dst4 = (struct sockaddr_in *)&dst;
+        dst4->sin_family = AF_INET;
+        dst4->sin_port = htons(PRIMARY_IP_PROBE_PORT);
+        dst4->sin_addr.s_addr = htonl(PRIMARY_IP_PROBE_V4);
+        dst_len = sizeof(struct sockaddr_in);
     }
 
-    if (sysinfo_network_ptr && sysinfo_free_result_ptr) {
-        const int error_code = sysinfo_network_ptr(&object);
-        if (error_code == 0) {
-            if (object) {
-                const cJSON *iface = cJSON_GetObjectItem(object, "iface");
-                if (iface) {
-                    const int size_ids = cJSON_GetArraySize(iface);
-                    for (int i = 0; i < size_ids; i++) {
-                        const cJSON *element = cJSON_GetArrayItem(iface, i);
-                        if (!element) {
-                            continue;
-                        }
-                        cJSON *gateway = cJSON_GetObjectItem(element, "gateway");
-                        if (gateway && cJSON_GetStringValue(gateway) && 0 != strcmp(gateway->valuestring, " ")) {
-                            const char *primaryIpType = NULL;
-                            const char *secondaryIpType = NULL;
+    int type = SOCK_DGRAM;
+#ifdef SOCK_CLOEXEC
+    type |= SOCK_CLOEXEC;
+#endif
+    int sock = socket(family, type, 0);
 
-                            if (strchr(gateway->valuestring, ':') != NULL) {
-                                primaryIpType = "IPv6";
-                                secondaryIpType = "IPv4";
-                            } else {
-                                primaryIpType = "IPv4";
-                                secondaryIpType = "IPv6";
-                            }
+    if (sock < 0) {
+        return NULL;
+    }
 
-                            const cJSON *ip = cJSON_GetObjectItem(element, primaryIpType);
-                            if (NULL == ip) {
-                                ip = cJSON_GetObjectItem(element, secondaryIpType);
-                                if (NULL == ip) {
-                                    continue;
-                                }
-                            }
-                            const int size_proto_interfaces = cJSON_GetArraySize(ip);
-                            for (int j = 0; j < size_proto_interfaces; ++j) {
-                                const cJSON *element_ip = cJSON_GetArrayItem(ip, j);
-                                if (!element_ip) {
-                                    continue;
-                                }
-                                cJSON *address = cJSON_GetObjectItem(element_ip, "address");
-                                if (address && cJSON_GetStringValue(address)) {
-                                    os_strdup(address->valuestring, agent_ip);
-                                    break;
-                                }
-                            }
-                            if (agent_ip) {
-                                break;
-                            }
-                        }
-                    }
-                }
-                sysinfo_free_result_ptr(&object);
+#if !defined(WIN32) && !defined(SOCK_CLOEXEC)
+    fcntl(sock, F_SETFD, FD_CLOEXEC);
+#endif
+
+#ifdef __linux__
+    if (AF_INET6 == family) {
+        // Prefer the stable address over a temporary one, which rotates. Best effort.
+        const int prefs = IPV6_PREFER_SRC_PUBLIC;
+        (void)setsockopt(sock, IPPROTO_IPV6, IPV6_ADDR_PREFERENCES, &prefs, sizeof(prefs));
+    }
+#endif
+
+    if (connect(sock, (struct sockaddr *)&dst, dst_len) == 0 &&
+        getsockname(sock, (struct sockaddr *)&src, &src_len) == 0 &&
+        src.ss_family == family) {
+        if (AF_INET6 == family) {
+            const struct in6_addr * addr6 = &((struct sockaddr_in6 *)&src)->sin6_addr;
+
+            if (!IN6_IS_ADDR_UNSPECIFIED(addr6) && !IN6_IS_ADDR_LINKLOCAL(addr6)) {
+                found = get_ipv6_string(*addr6, address, IPSIZE);
             }
         } else {
-            mdebug1("Unable to get system network information. Error code: %d.", error_code);
+            const struct in_addr * addr4 = &((struct sockaddr_in *)&src)->sin_addr;
+
+            if (addr4->s_addr != INADDR_ANY) {
+                found = get_ipv4_string(*addr4, address, IPSIZE);
+            }
         }
     }
 
-    if (agent_ip && (strchr(agent_ip, ':') != NULL)) {
-        os_realloc(agent_ip, IPSIZE + 1, agent_ip);
-        OS_ExpandIPv6(agent_ip, IPSIZE);
+#ifdef WIN32
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+
+    if (OS_SUCCESS == found) {
+        os_strdup(address, retval);
     }
 
-    return agent_ip;
+    return retval;
 }
-#endif
+
+/* Get the primary IP address of the host */
+char * getPrimaryIP(void) {
+    const int families[] = { AF_INET, AF_INET6 };
+
+    for (size_t i = 0; i < sizeof(families) / sizeof(families[0]); i++) {
+        char * ip = get_route_source_ip(families[i]);
+
+        if (ip) {
+            return ip;
+        }
+    }
+
+    return NULL;
+}

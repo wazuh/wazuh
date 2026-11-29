@@ -150,6 +150,181 @@ TEST_F(JsonStatic, FormatJsonPath)
     ASSERT_EQ(pointerPath, "/field.with/dot");
 }
 
+namespace
+{
+// Verbatim copy of json::Json::formatJsonPath at 0dfa50613c, used as an oracle; do not modify
+std::string legacyFormatJsonPath(std::string_view dotPath, bool skipDot)
+{
+    // TODO: Handle array indices and pointer path operators.
+    std::string ptrPath {dotPath};
+
+    // Some helpers may indicate that the field is root element
+    // In this case the path will be defined as "."
+    if (!skipDot && "." == ptrPath)
+    {
+        ptrPath = "";
+    }
+    else
+    {
+        // Replace ~ with ~0
+        for (auto pos = ptrPath.find('~'); pos != std::string::npos; pos = ptrPath.find('~', pos + 2))
+        {
+            ptrPath.replace(pos, 1, "~0");
+        }
+
+        // Replace / with ~1
+        for (auto pos = ptrPath.find('/'); pos != std::string::npos; pos = ptrPath.find('/', pos + 2))
+        {
+            ptrPath.replace(pos, 1, "~1");
+        }
+
+        // Replace . with /
+        if (!skipDot)
+        {
+            std::string result;
+            result.reserve(ptrPath.size()); // To avoid unnecessary relocations
+            bool prevCharWasSlash = false;
+
+            for (char c : ptrPath)
+            {
+                if (c == '.' && !prevCharWasSlash)
+                {
+                    result += '/';
+                }
+                else if (c != '\\' || ((c == '.' || c == '\\') && prevCharWasSlash))
+                {
+                    result += c;
+                }
+                prevCharWasSlash = (c == '\\');
+            }
+            ptrPath = std::move(result);
+        }
+
+        // Add / at the beginning
+        if (ptrPath.empty())
+        {
+            ptrPath = "/";
+        }
+        else if (ptrPath.front() != '/')
+        {
+            ptrPath.insert(0, "/");
+        }
+    }
+
+    return ptrPath;
+}
+
+std::string toHex(std::string_view input)
+{
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    for (unsigned char c : input)
+    {
+        out += digits[c >> 4];
+        out += digits[c & 0x0F];
+    }
+    return out;
+}
+} // namespace
+
+TEST_F(JsonStatic, FormatJsonPathMatchesLegacyExhaustive)
+{
+    static constexpr char alphabet[] = {'a', '.', '\\', '/', '~'};
+    constexpr std::size_t alphabetSize = sizeof(alphabet);
+    constexpr std::size_t maxLen = 7;
+
+    std::size_t cases = 0;
+    std::size_t diffs = 0;
+    std::size_t reported = 0;
+
+    for (std::size_t len = 0; len <= maxLen; ++len)
+    {
+        std::size_t total = 1;
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            total *= alphabetSize;
+        }
+
+        for (std::size_t n = 0; n < total; ++n)
+        {
+            std::string input(len, 'a');
+            std::size_t rest = n;
+            for (std::size_t i = 0; i < len; ++i)
+            {
+                input[i] = alphabet[rest % alphabetSize];
+                rest /= alphabetSize;
+            }
+
+            for (bool skipDot : {false, true})
+            {
+                ++cases;
+                const auto expected = legacyFormatJsonPath(input, skipDot);
+                const auto obtained = Json::formatJsonPath(input, skipDot);
+                if (expected != obtained)
+                {
+                    ++diffs;
+                    if (reported < 5)
+                    {
+                        ++reported;
+                        ADD_FAILURE() << "input(hex)=" << toHex(input) << " skipDot=" << skipDot << " expected=["
+                                      << expected << "] obtained=[" << obtained << "]";
+                    }
+                }
+            }
+        }
+    }
+
+    ASSERT_EQ(cases, 195312u);
+    EXPECT_EQ(diffs, 0u);
+}
+
+TEST_F(JsonStatic, FormatJsonPathEscapesSpecials)
+{
+    EXPECT_EQ(Json::formatJsonPath("a/b~c", true), "/a~1b~0c");
+    EXPECT_EQ(Json::formatJsonPath("~1", true), "/~01");
+    EXPECT_EQ(Json::formatJsonPath("", false), "/");
+    EXPECT_EQ(Json::formatJsonPath("", true), "/");
+    EXPECT_EQ(Json::formatJsonPath(".", true), "/.");
+    EXPECT_EQ(Json::formatJsonPath("a/b.c~d", false), "/a~1b/c~0d");
+
+    const std::string input("a\0/b\xff", 5);
+    const std::string expected("/a\0~1b\xff", 7);
+    EXPECT_EQ(Json::formatJsonPath(input, true), expected);
+}
+
+TEST_F(JsonStatic, FormatJsonPathLargeInputsMatchLegacy)
+{
+    constexpr std::size_t n = 65536;
+
+    auto repeatTo = [](std::string_view unit, std::size_t size)
+    {
+        std::string out;
+        out.reserve(size + unit.size());
+        while (out.size() < size)
+        {
+            out += unit;
+        }
+        out.resize(size);
+        return out;
+    };
+
+    const std::string slashes(n, '/');
+    const std::string tildes(n, '~');
+    const std::vector<std::string> inputs {slashes, tildes, repeatTo("~/", n), repeatTo("a./~", n)};
+
+    for (const auto& input : inputs)
+    {
+        for (bool skipDot : {false, true})
+        {
+            EXPECT_EQ(Json::formatJsonPath(input, skipDot), legacyFormatJsonPath(input, skipDot))
+                << "skipDot=" << skipDot << " prefix(hex)=" << toHex(std::string_view {input}.substr(0, 8));
+        }
+    }
+
+    EXPECT_EQ(Json::formatJsonPath(slashes, true).size(), 1 + 2 * n);
+    EXPECT_EQ(Json::formatJsonPath(tildes, true).size(), 1 + 2 * n);
+}
+
 TEST_F(JsonBuildtime, Size)
 {
     // Empty object
@@ -249,6 +424,21 @@ TEST_F(JsonRuntime, AssignmentCopyMove)
 {
     Json doc;
     ASSERT_NO_THROW(Json doc2 = std::move(doc););
+}
+
+TEST_F(JsonRuntime, ExistsReportsTheInvalidPointer)
+{
+    const Json doc {R"({"key":"value"})"};
+
+    try
+    {
+        doc.exists("key");
+        FAIL() << "An invalid pointer did not throw";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(), "Invalid pointer path 'key'");
+    }
 }
 
 TEST_F(JsonRuntime, Exists)
@@ -770,7 +960,7 @@ TEST(JsonSanitizeKey, StrReparsesWithReplacedKey)
 {
     logging::testInit();
 
-    // The key bytes 6B FF go in through a raw JSON Pointer token ("/k" + FF): rapidjson::Pointer does not
+    // The key bytes 6B FF go in through a raw JSON Pointer token ("/k" + FF): json::Pointer does not
     // validate UTF-8 in plain (non URI-fragment) pointers, so the member name is stored unvalidated.
     const std::string rawPointer = std::string {"/k"} + bytes({0xFF});
     ASSERT_EQ(rawPointer.size(), 3u);
@@ -2603,6 +2793,54 @@ TEST_F(JsonSettersTest, Erase)
     ASSERT_THROW(jObj.erase("object/key"), std::runtime_error);
 }
 
+TEST_F(JsonSettersTest, EraseTakesTheWholeLastTokenAsTheMemberName)
+{
+    using namespace std::string_view_literals;
+
+    // Compared as text: Json equality matches each member by name and does not see a duplicated one
+    Json jObj {R"({"a":1,"a\u0000b":2,"c\u0000d":4,"nested":{"a":1,"a\u0000b":2},"arr":[0,1,2],"objs":[{"k":1,"j":2}],)"
+               R"("zero":{"0":1},"":3})"};
+    auto state = jObj.str();
+    const auto erased = [&jObj, &state](std::string_view path, const char* after)
+    {
+        EXPECT_TRUE(jObj.erase(path)) << path;
+        EXPECT_EQ(jObj.str(), Json {after}.str()) << path;
+        state = jObj.str();
+    };
+    // A failed erase returns false and leaves the document as it was
+    const auto kept = [&jObj, &state](std::string_view path)
+    {
+        EXPECT_FALSE(jObj.erase(path)) << path;
+        EXPECT_EQ(jObj.str(), state) << path;
+    };
+
+    erased(
+        "/a\0b"sv,
+        R"({"a":1,"c\u0000d":4,"nested":{"a":1,"a\u0000b":2},"arr":[0,1,2],"objs":[{"k":1,"j":2}],"zero":{"0":1},"":3})");
+    // The member named by the part before the NUL is not a match
+    kept("/a\0b"sv);
+    erased("/nested/a\0b"sv,
+           R"({"a":1,"c\u0000d":4,"nested":{"a":1},"arr":[0,1,2],"objs":[{"k":1,"j":2}],"zero":{"0":1},"":3})");
+    // A URI fragment decodes %00 to a NUL inside the name
+    erased("#/c%00d", R"({"a":1,"nested":{"a":1},"arr":[0,1,2],"objs":[{"k":1,"j":2}],"zero":{"0":1},"":3})");
+    // The root fragment has no token to erase
+    kept("#");
+
+    // Tokens without a NUL and array indexes behave as before
+    erased("/arr/1", R"({"a":1,"nested":{"a":1},"arr":[0,2],"objs":[{"k":1,"j":2}],"zero":{"0":1},"":3})");
+    kept("/arr/2");
+    kept("/arr/-");
+    kept("/arr/x");
+    kept("/a/b");
+    kept("/missing/a");
+    erased("/zero/0", R"({"a":1,"nested":{"a":1},"arr":[0,2],"objs":[{"k":1,"j":2}],"zero":{},"":3})");
+    erased("/nested/a", R"({"a":1,"nested":{},"arr":[0,2],"objs":[{"k":1,"j":2}],"zero":{},"":3})");
+    erased("/objs/0/k", R"({"a":1,"nested":{},"arr":[0,2],"objs":[{"j":2}],"zero":{},"":3})");
+    erased("/", R"({"a":1,"nested":{},"arr":[0,2],"objs":[{"j":2}],"zero":{}})");
+    erased("/arr/0", R"({"a":1,"nested":{},"arr":[2],"objs":[{"j":2}],"zero":{}})");
+    erased("/arr/0", R"({"a":1,"nested":{},"arr":[],"objs":[{"j":2}],"zero":{}})");
+}
+
 TEST_F(JsonSettersTest, MergeObjRootRecursive)
 {
     Json jObjSrc {R"({
@@ -3014,6 +3252,38 @@ TEST_F(JsonSettersTest, MergeRefFailCases)
 
     // Merging into a non-object non-array
     ASSERT_THROW(jObjDst.merge(json::NOT_RECURSIVE, "/to_merge_obj", "/key1"), std::runtime_error);
+}
+
+TEST_F(JsonSettersTest, MergeRefErrorsNameTheSourcePointer)
+{
+    const std::string original = R"({"dst":{"a":1}})";
+    const auto expectError = [&original](std::string_view source, const std::string& message)
+    {
+        Json jObj {original.c_str()};
+        try
+        {
+            jObj.merge(json::NOT_RECURSIVE, source, "/dst");
+            ADD_FAILURE() << "No error for source " << source;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_EQ(std::string(e.what()), message);
+        }
+        EXPECT_EQ(jObj.str(), original) << source;
+    };
+
+    expectError("/missing", "Path '/missing' not found");
+    expectError("missing", "Invalid pointer path 'missing'");
+}
+
+TEST_F(JsonSettersTest, MergeRefErasesTheWholeSourceName)
+{
+    using namespace std::string_view_literals;
+
+    // The source is erased by its whole name, not by the part before the NUL
+    Json jObj {R"({"src":{"a":1},"src\u0000x":{"b":2},"dst":{"c":3}})"};
+    jObj.merge(json::NOT_RECURSIVE, "/src\0x"sv, "/dst");
+    EXPECT_EQ(jObj.str(), R"({"src":{"a":1},"dst":{"c":3,"b":2}})");
 }
 
 // json getJson test
@@ -4207,7 +4477,7 @@ TEST_F(JsonBase, ParseBoundedRequiresNullDocument)
     // builds nothing is checked and EXPECT_DEBUG_DEATH only runs the statement.
     EXPECT_DEBUG_DEATH(
         {
-            rapidjson::Document doc;
+            json::Document doc;
             doc.SetObject();
             rapidjson::StringStream stream("[1]");
             static_cast<void>(Json::parseBounded(doc, stream));

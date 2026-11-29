@@ -62,7 +62,9 @@ namespace
                 [this](const std::string& type) { m_notifiedManager.push_back(type); },
                 nullptr,
                 1024,
-                10);
+                10,
+                std::chrono::seconds {3600},
+                std::chrono::seconds {300});
         }
 
         static nlohmann::json agentTaskBody(const std::string& agentId = "001",
@@ -72,6 +74,21 @@ namespace
                                    {"task_type", type},
                                    {"create_time", static_cast<Timestamp>(std::time(nullptr))},
                                    {"payload", nlohmann::json::object()}};
+        }
+
+        static nlohmann::json wpkTaskBody(const Timestamp createTime,
+                                          const std::string& wpkFile = "a.wpk",
+                                          const std::string& agentId = "001")
+        {
+            auto body = agentTaskBody(agentId, "remote_upgrade");
+            body["create_time"] = createTime;
+            body["payload"] = nlohmann::json {{"wpk_file", wpkFile}};
+            return body;
+        }
+
+        static nlohmann::json wpkQuery(const std::string& agentId, const std::string& wpkFile)
+        {
+            return nlohmann::json {{"agent_id", agentId}, {"wpk_file", wpkFile}};
         }
 
         std::unique_ptr<storage::SqliteTaskStore> m_store;
@@ -118,6 +135,25 @@ TEST_F(ApiTest, RejectsATimestampOutsideItsWindow)
     auto ancient = agentTaskBody();
     ancient["create_time"] = now - 40000000;
     EXPECT_EQ(m_api->createAgentTask(ancient).body["message"], "Timestamp is too old (>1 year)");
+}
+
+TEST_F(ApiTest, ACreateTimeThatIsNotAnInt64IntegerIsATypeErrorNotAWindowOne)
+{
+    const auto now {static_cast<Timestamp>(std::time(nullptr))};
+    for (const auto& value : {nlohmann::json(18446744073709551615ULL),
+                              nlohmann::json(static_cast<double>(now) + 0.5),
+                              nlohmann::json(1e300),
+                              nlohmann::json(std::to_string(now)),
+                              nlohmann::json(nullptr)})
+    {
+        auto body = agentTaskBody();
+        body["create_time"] = value;
+
+        const auto response {m_api->createAgentTask(body)};
+        EXPECT_EQ(response.status, 400) << value.dump();
+        EXPECT_EQ(response.body["error"], "parsing_error") << value.dump();
+        EXPECT_EQ(response.body["message"], "create_time must be an integer within range") << value.dump();
+    }
 }
 
 TEST_F(ApiTest, RejectsAnOversizedPayload)
@@ -168,6 +204,207 @@ TEST_F(ApiTest, TakingPendingTasksReturnsThemOnceAndHandsBackParsedPayloads)
 
     const auto second {m_api->takePendingAgentTasks(nlohmann::json {{"agent_id", "001"}})};
     EXPECT_TRUE(second.body["tasks"].empty()) << "marking on read is the preserved behaviour";
+}
+
+TEST_F(ApiTest, WpkAuthorizationNamesTheOwnersPendingTask)
+{
+    const auto created {m_api->createAgentTask(wpkTaskBody(static_cast<Timestamp>(std::time(nullptr))))};
+    ASSERT_EQ(created.status, 200);
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body["task_id"], created.body["task_id"]);
+}
+
+TEST_F(ApiTest, WpkAuthorizationAcceptsADeliveredTaskWithinTheTtl)
+{
+    const auto created {m_api->createAgentTask(wpkTaskBody(static_cast<Timestamp>(std::time(nullptr))))};
+    ASSERT_EQ(m_api->takePendingAgentTasks(nlohmann::json {{"agent_id", "001"}}).body["tasks"].size(), 1U);
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body["task_id"], created.body["task_id"]);
+}
+
+TEST_F(ApiTest, WpkAuthorizationAcceptsALongPendingTaskDeliveredRecently)
+{
+    // m_api runs with the default 3600 s TTL. Created outside it, delivered inside it.
+    const auto created {m_api->createAgentTask(wpkTaskBody(static_cast<Timestamp>(std::time(nullptr)) - 3600 - 100))};
+    ASSERT_EQ(created.status, 200);
+    ASSERT_EQ(m_api->takePendingAgentTasks(nlohmann::json {{"agent_id", "001"}}).body["tasks"].size(), 1U);
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body["task_id"], created.body["task_id"]);
+}
+
+TEST_F(ApiTest, WpkAuthorizationPrefersTheNewestMatchingTask)
+{
+    const auto now {static_cast<Timestamp>(std::time(nullptr))};
+    const auto older {m_api->createAgentTask(wpkTaskBody(now - 200))};
+    const auto newer {m_api->createAgentTask(wpkTaskBody(now - 100))};
+    ASSERT_NE(older.body["task_id"], newer.body["task_id"]);
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body["task_id"], newer.body["task_id"]);
+}
+
+TEST_F(ApiTest, WpkAuthorizationRefusesAnotherAgentsTask)
+{
+    m_api->createAgentTask(wpkTaskBody(static_cast<Timestamp>(std::time(nullptr))));
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("002", "a.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    ASSERT_TRUE(response.body.contains("task_id"));
+    EXPECT_TRUE(response.body["task_id"].is_null());
+}
+
+TEST_F(ApiTest, WpkAuthorizationRefusesAnyOtherName)
+{
+    m_api->createAgentTask(wpkTaskBody(static_cast<Timestamp>(std::time(nullptr))));
+    ASSERT_TRUE(m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk")).body["task_id"].is_string());
+
+    // Prefixes in both directions, case, surrounding whitespace and a path spelling.
+    for (const auto* name : {"a", "a.wpkx", "A.WPK", " a.wpk", "a.wpk ", "./a.wpk"})
+    {
+        const auto response {m_api->authorizeWpkDownload(wpkQuery("001", name))};
+        EXPECT_EQ(response.status, 200) << name;
+        EXPECT_TRUE(response.body["task_id"].is_null()) << name;
+    }
+}
+
+TEST_F(ApiTest, WpkAuthorizationClosesADeliveredTaskAtTheTtlAndAnUndeliveredOneLater)
+{
+    const auto now {static_cast<Timestamp>(std::time(nullptr))};
+    m_api->createAgentTask(wpkTaskBody(now, "delivered.wpk"));
+    ASSERT_EQ(m_api->takePendingAgentTasks(nlohmann::json {{"agent_id", "001"}}).body["tasks"].size(), 1U);
+    // A distinct create_time: it is part of the id, the payload is not.
+    m_api->createAgentTask(wpkTaskBody(now - 1, "pending.wpk"));
+
+    ASSERT_TRUE(m_api->authorizeWpkDownload(wpkQuery("001", "delivered.wpk")).body["task_id"].is_string());
+    ASSERT_TRUE(m_api->authorizeWpkDownload(wpkQuery("001", "pending.wpk")).body["task_id"].is_string());
+
+    // Read at query time: DELIVERY_TIME comes from the wall clock, so a fixed value could land on
+    // the cutoff when the second ticks between the delivery and the query.
+    const std::chrono::seconds ttl {600};
+    const std::chrono::seconds cleanup {300};
+    const auto handlerAt = [&](const Timestamp offset)
+    {
+        return ApiHandlers {*m_store,
+                            *m_registry,
+                            m_cache,
+                            [](const std::string&) {},
+                            nullptr,
+                            1024,
+                            10,
+                            ttl,
+                            cleanup,
+                            [offset] { return static_cast<Timestamp>(std::time(nullptr)) + offset; }};
+    };
+
+    // Past the TTL the delivered task closes, while the one this node never delivered stays open:
+    // another node may have handed it out at the last moment.
+    auto pastTtl {handlerAt(ttl.count() + 1)};
+    EXPECT_TRUE(pastTtl.authorizeWpkDownload(wpkQuery("001", "delivered.wpk")).body["task_id"].is_null());
+    EXPECT_TRUE(pastTtl.authorizeWpkDownload(wpkQuery("001", "pending.wpk")).body["task_id"].is_string());
+
+    auto pastWindow {handlerAt(2 * ttl.count() + cleanup.count() + 1)};
+    for (const auto* name : {"delivered.wpk", "pending.wpk"})
+    {
+        const auto response {pastWindow.authorizeWpkDownload(wpkQuery("001", name))};
+        EXPECT_EQ(response.status, 200) << name;
+        EXPECT_TRUE(response.body["task_id"].is_null()) << name;
+    }
+}
+
+TEST_F(ApiTest, WpkAuthorizationKeepsAnExpiredTaskOpenUntilTheUndeliveredWindowCloses)
+{
+    // m_api runs with a 3600 s TTL and a 300 s cleanup interval: the window is 7500 s.
+    const auto now {static_cast<Timestamp>(std::time(nullptr))};
+    // Near the end of the window, past ttl + cleanup and past 2 * ttl, so either term missing shows.
+    m_api->createAgentTask(wpkTaskBody(now - 7500 + 100, "inside.wpk"));
+    m_api->createAgentTask(wpkTaskBody(now - 7500 - 100, "outside.wpk"));
+    ASSERT_EQ(m_store->expireAgentTasks(now - 3600), 2);
+
+    EXPECT_TRUE(m_api->authorizeWpkDownload(wpkQuery("001", "inside.wpk")).body["task_id"].is_string());
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("001", "outside.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    EXPECT_TRUE(response.body["task_id"].is_null());
+}
+
+TEST_F(ApiTest, WpkAuthorizationSkipsRowsWithoutAUsableWpkFile)
+{
+    const auto now {static_cast<Timestamp>(std::time(nullptr))};
+
+    AgentTask valid;
+    valid.taskId = "valid";
+    valid.agentId = "001";
+    valid.taskType = "remote_upgrade";
+    valid.payload = R"({"wpk_file":"a.wpk"})";
+    valid.createTime = now - 100;
+    ASSERT_TRUE(m_store->createAgentTask(valid));
+
+    // Every unusable row is newer than the valid one, so the lookup must walk past all of them.
+    Timestamp createTime {now - 10};
+    for (const auto* payload :
+         {"not json", "[]", R"("x")", "1", "null", "{}", R"({"wpk_file":""})", R"({"wpk_file":1})"})
+    {
+        AgentTask task = valid;
+        task.taskId = std::string {"unusable "} + payload;
+        task.payload = payload;
+        task.createTime = createTime--;
+        ASSERT_TRUE(m_store->createAgentTask(task)) << payload;
+    }
+
+    ApiResponse response;
+    EXPECT_NO_THROW(response = m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk")));
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body["task_id"], "valid");
+}
+
+TEST_F(ApiTest, WpkAuthorizationRejectsAMalformedBody)
+{
+    // A body that is not an object reaches the handler as {} through the route adapter; an array
+    // is passed here too because the handler must not depend on that.
+    for (const auto& body : {nlohmann::json::object(),
+                             nlohmann::json::array(),
+                             nlohmann::json {{"wpk_file", "a.wpk"}},
+                             nlohmann::json {{"agent_id", "001"}},
+                             wpkQuery("", "a.wpk"),
+                             wpkQuery("001", ""),
+                             nlohmann::json {{"agent_id", 1}, {"wpk_file", "a.wpk"}},
+                             nlohmann::json {{"agent_id", "001"}, {"wpk_file", 1}},
+                             nlohmann::json {{"agent_id", "001"}, {"wpk_file", nullptr}}})
+    {
+        const auto response {m_api->authorizeWpkDownload(body)};
+        EXPECT_EQ(response.status, 400) << body.dump();
+        EXPECT_EQ(response.body["error"], "parsing_error") << body.dump();
+    }
+}
+
+TEST_F(ApiTest, WpkAuthorizationLeavesTheRowAndTheNegativeCacheUntouched)
+{
+    const auto created {m_api->createAgentTask(wpkTaskBody(static_cast<Timestamp>(std::time(nullptr))))};
+
+    // (a) Neither a hit nor a miss marks the row delivered or records the agent as empty.
+    ASSERT_EQ(m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk")).body["task_id"], created.body["task_id"]);
+    ASSERT_TRUE(m_api->authorizeWpkDownload(wpkQuery("001", "other.wpk")).body["task_id"].is_null());
+
+    const auto pending {m_api->takePendingAgentTasks(nlohmann::json {{"agent_id", "001"}})};
+    ASSERT_EQ(pending.body["tasks"].size(), 1U);
+    EXPECT_EQ(pending.body["tasks"][0]["task_id"], created.body["task_id"]);
+
+    // (b) Delivered, and the next poll records the agent as empty: the lookup still finds the row
+    // and leaves that entry in place.
+    EXPECT_TRUE(m_api->takePendingAgentTasks(nlohmann::json {{"agent_id", "001"}}).body["tasks"].empty());
+    ASSERT_TRUE(m_cache.knownEmpty("001"));
+
+    const auto response {m_api->authorizeWpkDownload(wpkQuery("001", "a.wpk"))};
+    EXPECT_EQ(response.status, 200);
+    EXPECT_EQ(response.body["task_id"], created.body["task_id"]);
+    EXPECT_TRUE(m_cache.knownEmpty("001"));
 }
 
 TEST_F(ApiTest, TheNegativeCacheAnswersIdlePollsWithoutTouchingTheStore)
@@ -298,6 +535,58 @@ TEST_F(ApiTest, AnUnknownTypeMayCarryItsOwnPolicy)
     EXPECT_EQ(m_api->createManagerTask(second).body["result"], "queue_full");
 }
 
+TEST_F(ApiTest, AnUnknownTypeWithNoBoundOfItsOwnGetsTheDefaultBound)
+{
+    // A misspelt producer literal sends no max_pending. Its rows are never claimed and only the
+    // next start retires them, so without a default bound they would pile up until then.
+    for (int i = 0; i < UNKNOWN_TYPE_MAX_PENDING; ++i)
+    {
+        const auto response {m_api->createManagerTask(managerTaskBody("t" + std::to_string(i), "007", "misspelt"))};
+        ASSERT_EQ(response.body["result"], "created") << "row " << i;
+    }
+
+    const auto refused {m_api->createManagerTask(managerTaskBody("over", "007", "misspelt"))};
+    EXPECT_EQ(refused.status, 503);
+    EXPECT_EQ(refused.body["result"], "queue_full");
+    EXPECT_EQ(m_store->countManagerTasks("misspelt", TaskStatus::Pending), UNKNOWN_TYPE_MAX_PENDING);
+
+    // The bound is per type: another unknown type, and a registered one, are unaffected.
+    EXPECT_EQ(m_api->createManagerTask(managerTaskBody("other", "007", "also_misspelt")).body["result"], "created");
+    EXPECT_EQ(m_api->createManagerTask(managerTaskBody("plain", "007", "plain_type")).body["result"], "created");
+}
+
+TEST_F(ApiTest, ARequestCannotLiftTheBoundOfAnUnknownType)
+{
+    // Zero would mean unbounded and a negative bound means nothing; both get the default instead.
+    for (const int asked : {0, -1})
+    {
+        const std::string type {"unbounded_" + std::to_string(asked + 1)};
+        for (int i = 0; i <= UNKNOWN_TYPE_MAX_PENDING; ++i)
+        {
+            auto body = managerTaskBody(type + "_" + std::to_string(i), "007", type);
+            body["max_pending"] = asked;
+            const auto response {m_api->createManagerTask(body)};
+            ASSERT_EQ(response.body["result"], i < UNKNOWN_TYPE_MAX_PENDING ? "created" : "queue_full")
+                << "max_pending " << asked << ", row " << i;
+        }
+    }
+}
+
+TEST_F(ApiTest, AnUnknownTypeMayAskForMoreThanTheDefaultBound)
+{
+    // The fixture escape hatch still works upwards: a positive bound is honoured as asked.
+    for (int i = 0; i <= UNKNOWN_TYPE_MAX_PENDING; ++i)
+    {
+        auto body = managerTaskBody("t" + std::to_string(i), "007", "synthetic_type");
+        body["max_pending"] = UNKNOWN_TYPE_MAX_PENDING + 1;
+        ASSERT_EQ(m_api->createManagerTask(body).body["result"], "created") << "row " << i;
+    }
+
+    auto over = managerTaskBody("over", "007", "synthetic_type");
+    over["max_pending"] = UNKNOWN_TYPE_MAX_PENDING + 1;
+    EXPECT_EQ(m_api->createManagerTask(over).body["result"], "queue_full");
+}
+
 TEST_F(ApiTest, ARepeatedIdCollidesRatherThanFailing)
 {
     // A non-coalescing type on purpose: with coalescing on, the second request would be absorbed
@@ -363,6 +652,54 @@ TEST_F(ApiTest, ListingIsNarrowAndPagesOnTaskId)
     // regression here should read as a failed test rather than as a crashed one.
     ASSERT_EQ(next.body["tasks"].size(), 2U);
     EXPECT_EQ(next.body["tasks"][0]["task_id"], "task-2");
+}
+
+TEST_F(ApiTest, ListingRefusesALimitThatIsNotAnIntInsteadOfWrappingIt)
+{
+    for (int i = 0; i < 3; ++i)
+    {
+        m_api->createManagerTask(managerTaskBody("task-" + std::to_string(i), "00" + std::to_string(i), "plain_type"));
+    }
+
+    // 2^32 + 1 used to narrow to 1; 2^31 to INT_MIN (the default page); 1.5 and "5" to the default.
+    for (const auto& value : {nlohmann::json(4294967297ULL),
+                              nlohmann::json(2147483648LL),
+                              nlohmann::json(-2147483649LL),
+                              nlohmann::json(1.5),
+                              nlohmann::json("5"),
+                              nlohmann::json(nullptr)})
+    {
+        const auto response {m_api->listManagerTasks(nlohmann::json {{"task_type", "plain_type"}, {"limit", value}})};
+        EXPECT_EQ(response.status, 400) << value.dump();
+        EXPECT_EQ(response.body["error"], "parsing_error") << value.dump();
+        EXPECT_EQ(response.body["message"], "limit must be an integer within range") << value.dump();
+    }
+
+    // The documented in-range rules are unchanged: <= 0 is the default page.
+    EXPECT_EQ(m_api->listManagerTasks(nlohmann::json {{"task_type", "plain_type"}, {"limit", 0}}).body["tasks"].size(),
+              3U);
+    EXPECT_EQ(m_api->listManagerTasks(nlohmann::json {{"task_type", "plain_type"}, {"limit", -1}}).body["tasks"].size(),
+              3U);
+}
+
+TEST_F(ApiTest, ManagerTaskNumericFieldsAreRefusedRatherThanNarrowed)
+{
+    for (const auto* key : {"create_time", "next_attempt_at", "scheduled_run_at"})
+    {
+        auto body = managerTaskBody(std::string {"t-"} + key, "007", "plain_type");
+        body[key] = 18446744073709551615ULL;
+
+        const auto response {m_api->createManagerTask(body)};
+        EXPECT_EQ(response.status, 400) << key;
+        EXPECT_EQ(response.body["message"], std::string {key} + " must be an integer within range") << key;
+    }
+
+    auto body = managerTaskBody("t-max", "007", "synthetic_type");
+    body["max_pending"] = 4294967297ULL;
+    const auto response {m_api->createManagerTask(body)};
+    EXPECT_EQ(response.status, 400);
+    EXPECT_EQ(response.body["message"], "max_pending must be an integer within range");
+    EXPECT_TRUE(m_notifiedManager.empty()) << "nothing refused may be created";
 }
 
 TEST_F(ApiTest, ListingRejectsAnUnknownStatus)

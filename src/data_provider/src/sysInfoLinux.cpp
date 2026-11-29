@@ -12,6 +12,7 @@
 #include <iostream>
 #include <regex>
 #include <sys/utsname.h>
+#include <unordered_set>
 #include "packages/modernPackageDataRetriever.hpp"
 #include "sharedDefs.h"
 #include "stringHelper.h"
@@ -22,9 +23,11 @@
 #include "hardware/cpuInfoLinux.h"
 #include "sysInfo.hpp"
 #include "procpsWrapperLinux.hpp"
+#include "processes/processArgs.h"
 #include "networkUnixHelper.h"
 #include "networkHelper.h"
 #include "network/networkLinuxWrapper.h"
+#include "network/networkLinuxAddressResolver.h"
 #include "network/networkFamilyDataAFactory.h"
 #include "ports/portLinuxWrapper.h"
 #include "ports/portImpl.h"
@@ -79,6 +82,20 @@ static bool getSystemInfo(const std::string& fileName, const std::string& separa
     return ret;
 }
 
+// process->cmd (/proc/<pid>/comm) is capped at TASK_COMM_LEN (15 chars); use the
+// untruncated argv[0] basename instead, falling back to comm for kernel threads,
+// which have no cmdline.
+static std::string getProcessName(const proc_t* process, const std::string& commandLine)
+{
+    const std::string baseName {commandLine.empty() ? std::string {} : std::filesystem::path(commandLine).filename().string()};
+    return baseName.empty() ? process->cmd : baseName;
+}
+
+static std::string getProcessCommandLine(const proc_t* process)
+{
+    return process->cmdline && process->cmdline[0] ? process->cmdline[0] : std::string {};
+}
+
 static nlohmann::json getProcessInfo(const proc_t* process)
 {
     nlohmann::json jsProcessInfo{};
@@ -88,41 +105,16 @@ static nlohmann::json getProcessInfo(const proc_t* process)
     jsProcessInfo["parent_pid"] = process->ppid;
     jsProcessInfo["utime"]      = process->utime;
     jsProcessInfo["stime"]      = process->stime;
-    std::string commandLine;
-    std::string commandLineArgs;
-    unsigned int commandLineCount = 0;
+    // getProcessCommandLine() stays argv[0]: the process name and the SCA process rules are
+    // matched against the executable alone. The inventory gets the full command line.
+    const std::string executable {getProcessCommandLine(process)};
+    const auto args {ProcessArgs::fromArgv(process->cmdline)};
 
-    if (process->cmdline && process->cmdline[0])
-    {
-        commandLine = process->cmdline[0];
-
-        for (int idx = 1; process->cmdline[idx]; ++idx)
-        {
-            const auto cmdlineArgSize { sizeof(process->cmdline[idx]) };
-
-            if (strnlen(process->cmdline[idx], cmdlineArgSize) != 0)
-            {
-                commandLineArgs += process->cmdline[idx];
-
-                if (process->cmdline[idx + 1])
-                {
-                    commandLineArgs += " ";
-                }
-
-                commandLineCount++;
-            }
-        }
-    }
-
-    // process->cmd (/proc/<pid>/comm) is capped at TASK_COMM_LEN (15 chars); use the
-    // untruncated argv[0] basename instead, falling back to comm for kernel threads,
-    // which have no cmdline.
     // cmdline and comm are arbitrary bytes; the inventory JSON must be valid UTF-8.
-    const std::string baseName {commandLine.empty() ? std::string {} : std::filesystem::path(commandLine).filename().string()};
-    jsProcessInfo["name"]         = Utils::sanitizeUtf8(baseName.empty() ? process->cmd : baseName);
-    jsProcessInfo["command_line"] = Utils::sanitizeUtf8(commandLine);
-    jsProcessInfo["args"]         = Utils::sanitizeUtf8(commandLineArgs);
-    jsProcessInfo["args_count"]   = commandLineCount;
+    jsProcessInfo["name"]         = Utils::sanitizeUtf8(getProcessName(process, executable));
+    jsProcessInfo["command_line"] = Utils::sanitizeUtf8(ProcessArgs::commandLine(executable, args));
+    jsProcessInfo["args"]         = ProcessArgs::encode(args);
+    jsProcessInfo["args_count"]   = args.size();
     jsProcessInfo["start"]        = Utils::rawTimestampToISO8601(static_cast<uint32_t>(Utils::timeTick2unixTime(process->start_time)));
     return jsProcessInfo;
 }
@@ -381,13 +373,29 @@ nlohmann::json SysInfo::getNetworks() const
     std::map<std::string, std::vector<ifaddrs*>> networkInterfaces;
     Utils::NetworkUnixHelper::getNetworks(interfacesAddress, networkInterfaces);
 
-    for (const auto& interface : networkInterfaces)
+    IPv4AddressLinks addressLinks;
+    const auto addressFlags { std::make_shared<IPv4AddressFlags>() };
+
+    try
+    {
+        addressLinks = NetworkLinuxAddressResolver::resolveLinks(NetworkLinuxAddressResolver::dumpIPv4Addresses(), interfacesAddress.get(), addressFlags.get());
+    }
+    catch (...)
+    {
+        // Without the dump, IPv4 entries keep being grouped by their label.
+    }
+
+    // One read of the IPv4 route table, shared by every entry.
+    const auto gatewaysV4 { std::make_shared<const IPv4Gateways>(NetworkLinuxInterface::loadGatewaysV4()) };
+    const auto gatewaysV6 { std::make_shared<const IPv6Gateways>(NetworkLinuxInterface::loadGatewaysV6(NetworkLinuxAddressResolver::dumpIPv6DefaultGateways)) };
+
+    for (const auto& interface : NetworkLinuxAddressResolver::groupByLink(interfacesAddress.get(), networkInterfaces, addressLinks))
     {
         nlohmann::json ifaddr {};
 
         for (auto addr : interface.second)
         {
-            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr)) };
+            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr, interface.first, addressFlags, gatewaysV4, gatewaysV6)) };
 
             if (networkInterfacePtr)
             {
@@ -395,14 +403,18 @@ nlohmann::json SysInfo::getNetworks() const
             }
         }
 
-        networks["iface"].push_back(ifaddr);
+        // Only the link entry carries the interface data; a group without it cannot be reported.
+        if (ifaddr.contains("interface_name"))
+        {
+            networks["iface"].push_back(ifaddr);
+        }
     }
 
     return networks;
 }
 
 
-ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_t>& inodes)
+ProcessInfo portProcessInfo(const std::string& procPath, const std::unordered_set<int64_t>& inodes)
 {
     ProcessInfo ret;
     auto getProcessName = [](const std::string & filePath) -> std::string
@@ -506,10 +518,7 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_
                                 {
                                     int64_t inode {findInode(fdFilePath)};
 
-                                    if (std::any_of(inodes.cbegin(), inodes.cend(), [&](const auto it)
-                                {
-                                    return it == inode;
-                                }))
+                                    if (inodes.count(inode) != 0)
                                     {
                                         std::string statPath = (procFile / "stat").string();
                                         std::string processName = getProcessName(statPath);
@@ -548,7 +557,7 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_
 nlohmann::json SysInfo::getPorts() const
 {
     nlohmann::json ports;
-    std::deque<int64_t> inodes;
+    std::unordered_set<int64_t> inodes;
 
     for (const auto& portType : PORTS_TYPE)
     {
@@ -570,7 +579,7 @@ nlohmann::json SysInfo::getPorts() const
                     row = Utils::trimRepeated(row, ' ');
                     const LinuxPortWrapper wrapper(portType.first, row);
                     PortImpl(wrapper).buildPortData(port);
-                    inodes.push_back(port.at("file_inode"));
+                    inodes.insert(port.at("file_inode").get<int64_t>());
                     ports.push_back(std::move(port));
                 }
 
@@ -623,6 +632,17 @@ void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)> callback) co
     });
 }
 
+void SysInfo::processNames(std::function<void(const ProcessNames&)> callback)
+{
+    // Only stat (for comm) and cmdline are needed, so skip the environment, memory
+    // and user/group lookups that the full inventory scan pays for.
+    ProcpsWrapper::scanProcesses(PROC_FILLSTAT | PROC_FILLARG, [&callback](const proc_t* process)
+    {
+        const auto commandLine {getProcessCommandLine(process)};
+        callback({getProcessName(process, commandLine), commandLine, process->cmd});
+    });
+}
+
 void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
 {
     FactoryPackagesCreator::getPackages(callback);
@@ -653,6 +673,15 @@ nlohmann::json SysInfo::getGroups() const
 
     auto collectedGroups = groupsProvider.collect({});
 
+    // Resolve the members of every group in one pass over the group and passwd databases.
+    // Asking per group cost a group lookup and a whole passwd enumeration for each group, and
+    // on a host whose accounts come from a network directory each of those went to it.
+    // An empty set means "every group" and always yields an object keyed by gid.
+    const auto usersByGid = collectedGroups.empty()
+                            ? nlohmann::json::object()
+                            : userGroupsProvider.getUserNamesByGid({});
+    const auto noMembers = nlohmann::json::array();
+
     for (auto& group : collectedGroups)
     {
         nlohmann::json groupItem {};
@@ -664,8 +693,9 @@ nlohmann::json SysInfo::getGroups() const
         groupItem["group_uuid"] = UNKNOWN_VALUE;
         groupItem["group_is_hidden"] = 0;
 
-        std::set<gid_t> gids {static_cast<gid_t>(group["gid"].get<int>())};
-        auto collectedUsersGroups = userGroupsProvider.getUserNamesByGid(gids);
+        // Keyed exactly as getUserNamesByGid() built it, from gid_t.
+        const auto entry = usersByGid.find(std::to_string(static_cast<gid_t>(group["gid"].get<int>())));
+        const auto& collectedUsersGroups = entry != usersByGid.end() ? *entry : noMembers;
 
         if (collectedUsersGroups.empty())
         {
@@ -673,7 +703,7 @@ nlohmann::json SysInfo::getGroups() const
         }
         else
         {
-            groupItem["group_users"] = Utils::join(collectedUsersGroups.get<std::vector<std::string>>(), secondaryArraySeparator);
+            groupItem["group_users"] = Utils::join(collectedUsersGroups.get<std::vector<std::string>>(), arraySeparator);
         }
 
         result.push_back(std::move(groupItem));
@@ -782,7 +812,7 @@ nlohmann::json SysInfo::getUsers() const
         else
         {
             const auto groupNames = collectedUsersGroups.get<std::vector<std::string>>();
-            userItem["user_groups"] = Utils::join(groupNames, secondaryArraySeparator);
+            userItem["user_groups"] = Utils::join(groupNames, arraySeparator);
             userGroupNames.insert(groupNames.begin(), groupNames.end());
         }
 
@@ -840,7 +870,7 @@ nlohmann::json SysInfo::getUsers() const
                 {
                     userItem["host_ip"] = userItem["host_ip"].get<std::string>() == UNKNOWN_VALUE
                                           ? hostStr
-                                          : (userItem["host_ip"].get<std::string>() + primaryArraySeparator + hostStr);
+                                          : (userItem["host_ip"].get<std::string>() + arraySeparator + hostStr);
                 }
             }
         }

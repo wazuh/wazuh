@@ -66,8 +66,6 @@ _Static_assert(REMOTED_HTTPS_RATE_LIMIT_UNSET == REMOTED_MODULE_RATE_LIMIT_UNSET
 #define STATIC static
 #endif
 
-static _Atomic time_t s_last_events_drop_warn = 0;
-static _Atomic size_t s_pending_events_drop = 0;
 static _Atomic time_t s_last_invalid_id_warn = 0;
 static _Atomic time_t s_last_identity_header_warn = 0;
 
@@ -82,24 +80,93 @@ static bool throttled_warning_allowed(_Atomic time_t *slot) {
            atomic_compare_exchange_strong_explicit(slot, &last, now, memory_order_relaxed, memory_order_relaxed);
 }
 
+/* Dropped events, counted per cause and reported in at most one warning per 90-second window. */
+typedef struct {
+    _Atomic time_t last;    /* when the last warning was emitted; 0: none yet */
+    _Atomic size_t pending; /* drops not yet reported in a warning */
+    _Atomic time_t since;   /* when the first of the pending drops happened; 0: none pending */
+} rem_events_drop_log_t;
+
+static rem_events_drop_log_t s_events_queue_drop_log = {.last = 0, .pending = 0, .since = 0};
+static rem_events_drop_log_t s_engine_drop_log = {.last = 0, .pending = 0, .since = 0};
+
 /**
- * @brief Increment the pending-drop counter and emit a rate-limited warning.
+ * @brief Take the period the pending drops of a cause span, in seconds, and start a new one.
  *
- * At most one warning per 90-second window is printed. The CAS on
- * s_last_events_drop_warn ensures exactly one thread wins the print slot when
- * multiple handler threads discard events simultaneously.
+ * The count and the start of the period are two atomics, taken one after the other: a drop landing
+ * between the two can leave a count with no start, or a start slightly older than its count. The
+ * period is then the shortest one a line can state, 1 second, or a few seconds long; it never
+ * reaches back over drops a previous line reported.
+ *
+ * @param drops The cause's counters.
+ * @param now Current time.
+ * @return Seconds since the first pending drop, at least 1.
  */
-static void maybe_log_events_queue_drop(void) {
-    atomic_fetch_add_explicit(&s_pending_events_drop, 1, memory_order_relaxed);
+static long rem_events_dropped_span(rem_events_drop_log_t *drops, time_t now) {
+    time_t since = atomic_exchange_explicit(&drops->since, 0, memory_order_relaxed);
+    return (since > 0 && now > since) ? (long)(now - since) : 1;
+}
+
+/**
+ * @brief Count one dropped event and emit a rate-limited warning.
+ *
+ * At most one warning per 90-second window is printed per cause. The CAS on
+ * the cause's last field ensures exactly one thread wins the print slot when
+ * multiple threads drop events simultaneously.
+ *
+ * @param drops The cause's counters.
+ * @param what Start of the warning, before the count ("Events queue discarded").
+ * @param why End of the warning, after the period, without the full stop ("" or ": <reason>").
+ */
+static void rem_log_events_dropped(rem_events_drop_log_t *drops, const char *what, const char *why) {
+    atomic_fetch_add_explicit(&drops->pending, 1, memory_order_relaxed);
 
     time_t now  = time(NULL);
-    time_t last = atomic_load_explicit(&s_last_events_drop_warn, memory_order_relaxed);
+    time_t none = 0;
+    atomic_compare_exchange_strong_explicit(&drops->since, &none, now, memory_order_relaxed, memory_order_relaxed);
+
+    time_t last = atomic_load_explicit(&drops->last, memory_order_relaxed);
     if (now - last >= 90 &&
-        atomic_compare_exchange_strong_explicit(&s_last_events_drop_warn, &last, now,
+        atomic_compare_exchange_strong_explicit(&drops->last, &last, now,
                                                 memory_order_relaxed, memory_order_relaxed)) {
-        size_t count = atomic_exchange_explicit(&s_pending_events_drop, 0, memory_order_relaxed);
-        mwarn("Events queue discarded %zu event(s) in the last 90 seconds.", count);
+        size_t count = atomic_exchange_explicit(&drops->pending, 0, memory_order_relaxed);
+        /* The first warning covers everything since the start; a later one names the period its
+         * own drops span, which starts at the first of them, not at the previous line: the drops
+         * in between may have been reported already by rem_flush_events_dropped(). */
+        if (last == 0) {
+            atomic_store_explicit(&drops->since, 0, memory_order_relaxed);
+            mwarn("%s %zu event(s) so far%s.", what, count, why);
+        } else {
+            mwarn("%s %zu event(s) in the last %ld s%s.", what, count, rem_events_dropped_span(drops, now), why);
+        }
     }
+}
+
+/**
+ * @brief Report the drops a cause still holds unreported, without waiting for another drop.
+ *
+ * Called when the cause is over (the engine accepted a batch again): the warning above is only
+ * emitted by a later drop, so without this the last drops of an outage would never reach the log.
+ * The period it prints starts at the first drop it counts, not at the previous warning, and it leaves
+ * the 90-second window alone: a report of what is over must not delay the warning of a new outage.
+ * One relaxed atomic load while there is nothing to report.
+ */
+static void rem_flush_events_dropped(rem_events_drop_log_t *drops, const char *what, const char *why) {
+    /* Runs after every delivered batch: only read the counter while there is nothing to report. */
+    if (atomic_load_explicit(&drops->pending, memory_order_relaxed) == 0) {
+        return;
+    }
+
+    size_t count = atomic_exchange_explicit(&drops->pending, 0, memory_order_relaxed);
+    if (count > 0) {
+        time_t now = time(NULL);
+        mwarn("%s %zu event(s) in the last %ld s%s.", what, count, rem_events_dropped_span(drops, now), why);
+    }
+}
+
+/* An event the events queue refused on the way in. */
+static void maybe_log_events_queue_drop(void) {
+    rem_log_events_dropped(&s_events_queue_drop_log, "Events queue discarded", "");
 }
 
 /* Global variables */
@@ -115,6 +182,107 @@ wnotify_t * notify = NULL;
 size_t global_counter;
 
 _Atomic (time_t) current_ts;
+
+/* Rejections of legacy frames that have not authenticated (decrypted with a registered key). Any
+ * peer can produce them at line rate, so each reason has its own throttle: the first occurrence is
+ * a WARNING at once, the others in the next REM_REJECT_LOG_WINDOW seconds go to debug level and are
+ * counted into the following WARNING. One throttle per reason, so a noisy cause cannot hide another.
+ * The lines name the source address only: before the frame decrypts, the agent ID it carries is a
+ * claim anyone can make. current_ts (refreshed every second) is the clock, so no time() call is
+ * added to the receive path. REM_REJECT_KEY_IN_USE and REM_REJECT_STALE are the reasons raised after a
+ * frame authenticated (two hosts sharing one key keep producing the first at their send rate, a replay
+ * the second at the attacker's), so their lines may name the agent. */
+typedef enum {
+    REM_REJECT_FORMAT,  /* "!<id>!" header not terminated */
+    REM_REJECT_ID,      /* the claimed ID is not registered for the source address */
+    REM_REJECT_SOURCE,  /* no ID in the frame, and the source address is no agent's */
+    REM_REJECT_EMPTY,   /* nothing after the header */
+    REM_REJECT_DECRYPT, /* did not decrypt with the key it claims */
+    REM_REJECT_SIZE,    /* TCP length prefix above the maximum message size */
+    REM_REJECT_KEY_IN_USE, /* authenticated, but the agent already has a live session elsewhere */
+    REM_REJECT_STALE,   /* authenticated, not ahead of the stored counters, on a connection that is not the session's */
+    REM_REJECT_REASONS
+} rem_reject_reason_t;
+
+#define REM_REJECT_LOG_WINDOW 90
+#define REM_REJECT_LOG_NEVER ((time_t)-1)
+
+typedef struct {
+    _Atomic time_t last;    /* when the last WARNING was emitted; REM_REJECT_LOG_NEVER: none yet */
+    _Atomic size_t pending; /* occurrences not yet reported in a WARNING */
+} rem_reject_log_t;
+
+static rem_reject_log_t rem_reject_log[REM_REJECT_REASONS] = {
+    [0 ... REM_REJECT_REASONS - 1] = {.last = REM_REJECT_LOG_NEVER, .pending = 0}};
+
+#ifdef WAZUH_UNIT_TESTING
+/* Forget every reason's history, so each test starts from a quiet log. */
+void rem_reject_log_reset(void) {
+    for (int i = 0; i < REM_REJECT_REASONS; i++) {
+        atomic_store_explicit(&rem_reject_log[i].last, REM_REJECT_LOG_NEVER, memory_order_relaxed);
+        atomic_store_explicit(&rem_reject_log[i].pending, 0, memory_order_relaxed);
+    }
+}
+#endif
+
+STATIC void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
+STATIC void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) {
+    char message[OS_SIZE_1024];
+    rem_reject_log_t *slot = &rem_reject_log[reason];
+    va_list args;
+
+    va_start(args, format);
+    vsnprintf(message, sizeof(message), format, args);
+    va_end(args);
+
+    atomic_fetch_add_explicit(&slot->pending, 1, memory_order_relaxed);
+
+    time_t now = current_ts;
+    time_t last = atomic_load_explicit(&slot->last, memory_order_relaxed);
+
+    /* A clock stepped backwards opens the window instead of holding it shut. Exactly one thread
+     * wins the CAS; the others stay counted and are folded into a WARNING. */
+    if ((last != REM_REJECT_LOG_NEVER && now >= last && now - last < REM_REJECT_LOG_WINDOW) ||
+        !atomic_compare_exchange_strong_explicit(&slot->last, &last, now, memory_order_relaxed, memory_order_relaxed)) {
+        mdebug1("%s", message);
+        return;
+    }
+
+    size_t count = atomic_exchange_explicit(&slot->pending, 0, memory_order_relaxed);
+
+    /* The count goes before the sentence's own full stop, not after it ("socket 39. (and ...") */
+    if (count > 1) {
+        size_t len = strlen(message);
+        if (len > 0 && message[len - 1] == '.') {
+            message[len - 1] = '\0';
+        }
+    }
+
+    if (count <= 1) {
+        mwarn("%s", message);
+    } else if (last == REM_REJECT_LOG_NEVER || now < last) {
+        mwarn("%s (and %zu more like it so far)", message, count - 1);
+    } else {
+        mwarn("%s (and %zu more like it in the last %ld s)", message, count - 1, (long)(now - last));
+    }
+}
+
+/* The textual address of a legacy peer, for the rejection lines above; "unknown" for a family the
+ * receive path does not serve. */
+STATIC void rem_peer_address(const struct sockaddr_storage *addr, char *out, size_t size) {
+    switch (addr->ss_family) {
+    case AF_INET:
+        get_ipv4_string(((const struct sockaddr_in *)addr)->sin_addr, out, size);
+        break;
+    case AF_INET6:
+        get_ipv6_string(((const struct sockaddr_in6 *)addr)->sin6_addr, out, size);
+        break;
+    default:
+        snprintf(out, size, "unknown");
+        break;
+    }
+}
 
 extern remoted_state_t remoted_state;
 STATIC void handle_outgoing_data_to_tcp_socket(int sock_client);
@@ -161,6 +329,9 @@ STATIC bool discard_legacy_agent_message(const char* msg, const char* agent_id);
 
 // Message handler thread
 static void * rem_handler_main(void * args);
+
+// The frame the calling worker is handling, for rem_handled_frame_outlived_its_connection()
+static __thread const message_t * handled_message = NULL;
 
 // Key reloader thread
 void * rem_keyupdate_main(__attribute__((unused)) void * args);
@@ -327,6 +498,8 @@ STATIC void remoted_module_https_config(remoted_module_config_t *rm_config) {
     rm_config->http_stream_chunk_size = getDefine_Int_default("remoted", "http_stream_chunk_size", 4096, 1048576, 65536);
     rm_config->http_content_encoding_enabled =
         getDefine_Int_default("remoted", "http_content_encoding_enabled", 0, 1, 1);
+    rm_config->http_response_content_encoding_enabled =
+        getDefine_Int_default("remoted", "http_response_content_encoding_enabled", 0, 1, 1);
 
     // Memory-management (backpressure) tunables. These bound in-memory resource usage rather
     // than tune the transport itself; the C++ side still clamps max_inflight_bytes up to at
@@ -406,6 +579,41 @@ STATIC void remoted_module_https_config(remoted_module_config_t *rm_config) {
               rm_config->auth_max_body_size);
         rm_config->auth_max_decoded_body_size = rm_config->auth_max_body_size;
     }
+
+    // The engine refuses a /stateless batch over its ingest cap from the declared length, and remoted
+    // forwards the body exactly as decoded. A decoded cap above the engine's turns a batch the agent could
+    // split (413) into a refused write here and a 503 it retries unchanged. The key is the engine's, which
+    // refuses to start on a bad value: remoted only compares against it, so a value it cannot use skips the
+    // check with a warning instead of stopping remoted, and is never replaced by the engine's default.
+    int engine_max_body_read = 67108864; // The engine's default, used when its key is absent.
+    if (getDefine_Int_nonfatal(
+            "analysisd", "server_enriched_events_max_body_bytes", 33554432, 1073741824, &engine_max_body_read) < 0) {
+        mwarn("'analysisd.server_enriched_events_max_body_bytes' is not an integer between 33554432 and 1073741824; "
+              "remoted's body caps are not checked against the engine's ingest cap.");
+    } else {
+        const long long engine_max_body = engine_max_body_read;
+        if (rm_config->auth_max_decoded_body_size > engine_max_body) {
+            // Never below the wire cap: a body accepted on the wire must still be accepted once decoded.
+            const long long capped =
+                engine_max_body > rm_config->auth_max_body_size ? engine_max_body : rm_config->auth_max_body_size;
+            mwarn("'remoted.auth_max_decoded_body_size' (%lld) is above "
+                  "'analysisd.server_enriched_events_max_body_bytes' (%lld), the largest batch the engine accepts; "
+                  "using %lld.",
+                  rm_config->auth_max_decoded_body_size,
+                  engine_max_body,
+                  capped);
+            rm_config->auth_max_decoded_body_size = capped;
+        }
+        // Not lowered: the wire cap applies to every authenticated route, not only to the batches the
+        // engine receives.
+        if (rm_config->auth_max_body_size > engine_max_body) {
+            mwarn("'remoted.auth_max_body_size' (%lld) is above 'analysisd.server_enriched_events_max_body_bytes' "
+                  "(%lld): the engine refuses an uncompressed batch larger than that. Lower the first or raise the "
+                  "second.",
+                  rm_config->auth_max_body_size,
+                  engine_max_body);
+        }
+    }
 }
 
 /**
@@ -470,6 +678,25 @@ STATIC void remoted_enrollment_config(remoted_module_config_t *rm_config) {
  *        constants that are deliberately not internal options. Extracted out of
  *        HandleSecure() so it's unit-testable without starting the module.
  */
+/**
+ * @brief Warn when remote.https.max_body_size is not above remoted.auth_max_body_size.
+ *
+ * The transport cap must stay above the authenticated-body cap: a request over the latter gets a 413, on
+ * which an agent splits its batch, while one over the former is cut off with no answer at all, which the
+ * agent cannot tell from a network failure, so it resends the same batch forever. Not fatal: both values
+ * are legal on their own. 0 is the module's default transport cap (10 MiB).
+ */
+STATIC void w_remoted_check_body_caps(const remoted_module_config_t *rm_config) {
+    if (rm_config->http_max_body_size > 0 && (long long)rm_config->http_max_body_size <= rm_config->auth_max_body_size) {
+        mwarn("'remote.https.max_body_size' (%ld bytes) is not above 'remoted.auth_max_body_size' (%lld bytes): "
+              "an agent request between the two is closed with no answer instead of being refused with 413, and the "
+              "agent keeps resending it. Set 'remote.https.max_body_size' above %lld bytes.",
+              rm_config->http_max_body_size,
+              rm_config->auth_max_body_size,
+              rm_config->auth_max_body_size);
+    }
+}
+
 STATIC void w_remoted_build_module_config(const remoted *logr, remoted_module_config_t *rm_config) {
     memset(rm_config, 0, sizeof(*rm_config));
 
@@ -523,6 +750,13 @@ STATIC void w_remoted_build_module_config(const remoted *logr, remoted_module_co
     if (logr->https.ciphers) {
         snprintf(rm_config->ciphers, sizeof(rm_config->ciphers), "%s", logr->https.ciphers);
     }
+
+    if (logr->https.groups) {
+        snprintf(rm_config->groups, sizeof(rm_config->groups), "%s", logr->https.groups);
+    }
+
+    /* Built for '-t' and for the start alike, so both report it */
+    w_remoted_check_body_caps(rm_config);
 }
 
 STATIC char* build_limits_json(const module_limits_t *limits) {
@@ -580,9 +814,9 @@ STATIC void remoted_module_control_config(remoted_module_config_t *rm_config) {
     snprintf(rm_config->manager_version, sizeof(rm_config->manager_version), "%s", __wazuh_version);
     rm_config->allow_higher_versions = logr.allow_higher_versions;
 
-    rm_config->groups_refresh_interval_sec = getDefine_Int_default("remoted", "control_groups_refresh_interval", 1, 3600, 60);
+    rm_config->groups_refresh_interval_sec = getDefine_Int_default("remoted", "control_groups_refresh_interval", 1, 3600, 1);
     rm_config->wdb_request_connections = getDefine_Int_default("remoted", "control_wdb_request_connections", 1, 64, 4);
-    rm_config->wdb_roundtrip_deadline_ms = getDefine_Int_default("remoted", "control_wdb_roundtrip_deadline", 100, 30000, 2000);
+    rm_config->wdb_roundtrip_deadline_ms = getDefine_Int_default("remoted", "control_wdb_roundtrip_deadline", 100, 30000, 5000);
     rm_config->wdb_request_deadline_ms = getDefine_Int_default("remoted", "control_wdb_request_deadline", 100, 30000, 5000);
     rm_config->wdb_max_queue_size = getDefine_Int_default("remoted", "control_wdb_max_queue_size", 100, 1000000, 10000);
     rm_config->tm_concurrency = getDefine_Int_default("remoted", "control_tm_concurrency", 1, 64, 4);
@@ -698,8 +932,17 @@ void w_remoted_preflight_tls_files(void) {
 
 void w_remoted_validate_module_config(void) {
     remoted_module_config_t rm_config;
+    char tls_error[OS_SIZE_1024] = {0};
+
     w_remoted_build_module_config(&logr, &rm_config);
     remoted_module_control_config(&rm_config);
+
+    /* The files themselves, loaded with the listener's own code: the validation that runs before
+     * this only checks that they exist, so a private key given as remote.https.ca, or a text file
+     * as the certificate, would otherwise pass and stop the next start. */
+    if (remoted_module_validate_tls(&rm_config, tls_error, sizeof(tls_error)) != 0) {
+        merror_exit(REMOTED_TLS_FILES_INVALID, tls_error);
+    }
 }
 
 /* Handle secure connections */
@@ -730,10 +973,24 @@ void HandleSecure()
     // Create com request thread
     w_create_thread(remcom_main, NULL);
 
-    // Reset all the agents' connection status in Wazuh DB
-    // The master will disconnect and alert the agents on its own DB. Thus, synchronization is not required.
-    if (OS_SUCCESS != wdb_reset_agents_connection("synced", NULL))
-        mwarn("Unable to reset the agents' connection status. Possible incorrect statuses until the agents get connected to the manager.");
+    // Disconnect the agents that have been silent past <agents_disconnection_time>, as the disconnection
+    // sweep would, so a manager that was down for longer does not report them active until the sweep's
+    // next run. Only those: on a master, global.db holds every agent of the cluster, and one served by a
+    // worker that stayed up keeps its keepalive current through the worker's agent-info sync. Resetting
+    // every agent here, as this did, reported the whole fleet disconnected after a master restart -- and
+    // indexed it so in the first metrics snapshot -- until each agent's next keepalive reached the master.
+    // An agent this node served comes back with its next notify; one that does not is the sweep's, like
+    // any other agent that goes silent. The local database only: each node runs this for itself, so no
+    // synchronization is required.
+    {
+        int *disconnected = wdb_disconnect_agents((int)(time(NULL) - logr.global.agents_disconnection_time),
+                                                  "synced", NULL);
+        if (disconnected == NULL) {
+            mwarn("Unable to disconnect the agents silent for longer than the disconnection time. Their status "
+                  "may stay 'active' until the next disconnection sweep.");
+        }
+        os_free(disconnected);
+    }
 
     // Launch the remoted C++ module in its own thread, seeded with a config struct.
     {
@@ -1052,10 +1309,15 @@ STATIC void handle_incoming_data_from_tcp_socket(int sock_client)
     int recv_b = nb_recv(&netbuffer_recv, sock_client);
 
     switch (recv_b) {
-    case -2:
-        mwarn("Too big message size from socket [%d].", sock_client);
+    case -2: {
+        /* The length prefix comes before any authentication: a throttled line naming the peer. */
+        char srcip[IPSIZE + 1] = {0};
+
+        rem_peer_address(&netbuffer_recv.buffers[sock_client].peer_info, srcip, sizeof(srcip));
+        rem_log_rejected_frame(REM_REJECT_SIZE, "Too big message size from '%s', socket %d.", srcip, sock_client);
         _close_sock(&keys, sock_client);
         return;
+    }
 
     case -1:
         switch (errno) {
@@ -1121,7 +1383,9 @@ void * rem_handler_main(void * args) {
 
     while (1) {
         message = rem_msgpop();
+        handled_message = message;
         HandleSecureMessage(message, control_msg_queue, events_queue);
+        handled_message = NULL;
         rem_msgfree(message);
     }
 
@@ -1188,13 +1452,85 @@ STATIC void * close_fp_main(void * args) {
     return NULL;
 }
 
+/**
+ * @brief Decide what a frame arriving on a connection other than the agent's current one does to that session.
+ *
+ * Call it only once the frame has decrypted with the agent's key, holding the key lock for reading and not
+ * the entry mutex (taken and released here). A frame that never authenticated proves nothing about who sent
+ * it, so it must never get this far: it would let anyone who knows an agent ID close that agent's session.
+ *
+ * - The frame is stale (its counters are not ahead of the agent's stored ones, see KS_STALE): it is
+ *   refused without touching the session, whatever the overtake window. A captured frame replayed on a new
+ *   connection proves only that someone once saw it, so it must never displace the agent.
+ * - The current session is itself unproven (session_stale: a stale frame opened it while the agent had
+ *   none, and no frame ahead of the counters has arrived on it): a frame ahead of the counters takes over
+ *   at once, whatever the overtake window. Such a session is either a replay or an agent whose counter was
+ *   reset, and it must not keep out the holder of the newer counters.
+ * - The current connection has been quiet longer than connection_overtake_time: the new one takes over.
+ *   The old socket is returned in sock_idle for the caller to close once it releases the key lock.
+ * - Otherwise the frame is refused. The warning is held back until the conflict outlives the overtake
+ *   window: an agent that reconnects before its old session is closed self-heals, a shared key does not.
+ *
+ * @param agentid Index of the agent in the keystore.
+ * @param message Frame being handled.
+ * @param srcip Source address of the frame.
+ * @param stale Whether ReadSecMSG() reported the frame as stale (KS_STALE).
+ * @param sock_idle Output: the agent's previous socket when it is taken over, unchanged otherwise.
+ * @return true to go on handling the frame, false to refuse it.
+ */
+static bool rem_resolve_session_conflict(int agentid, const message_t *message, const char *srcip, bool stale, int *sock_idle) {
+    keyentry *entry = keys.keyentries[agentid];
+    bool accept = true;
+
+    w_mutex_lock(&entry->mutex);
+
+    if ((entry->sock >= 0) && (entry->sock != message->sock)) {
+        if (stale) {
+            rem_log_rejected_frame(REM_REJECT_STALE,
+                                   "Frame for agent ID '%s' from '%s' is not newer than the last one accepted from "
+                                   "that agent: it cannot take over the agent's current connection.",
+                                   entry->id, srcip);
+            accept = false;
+        } else if (entry->session_stale ||
+                   ((logr.connection_overtake_time > 0) && (current_ts - entry->rcvd) > logr.connection_overtake_time)) {
+            *sock_idle = entry->sock;
+
+            mdebug2("%s socket [%d] from agent ID '%s' will be closed.", entry->session_stale ? "Unproven" : "Idle",
+                    *sock_idle, entry->id);
+
+            entry->rcvd = current_ts;
+            entry->conflict_ts = 0;
+            entry->session_stale = false;
+        } else {
+            if (entry->conflict_ts == 0) {
+                entry->conflict_ts = current_ts;
+            }
+
+            if ((logr.connection_overtake_time <= 0) || (current_ts - entry->conflict_ts) > logr.connection_overtake_time) {
+                rem_log_rejected_frame(REM_REJECT_KEY_IN_USE, "Agent key already in use: agent ID '%s' (source IP: %s)",
+                                       entry->id, srcip);
+            } else {
+                mdebug2("Agent ID '%s' reconnected from '%s' before its previous session was closed.", entry->id, srcip);
+            }
+
+            accept = false;
+        }
+    } else if (!stale) {
+        /* A frame ahead of the counters on the agent's own connection proves the session. */
+        entry->session_stale = false;
+    }
+
+    w_mutex_unlock(&entry->mutex);
+
+    return accept;
+}
+
 STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * control_msg_queue, w_rr_queue_t * batch_queue) {
     int agentid;
     const int protocol = (message->sock == USING_UDP_NO_CLIENT_SOCKET) ? REMOTED_NET_PROTOCOL_UDP : REMOTED_NET_PROTOCOL_TCP;
     char cleartext_msg[OS_MAXSTR + 1];
     char srcmsg[OS_FLSIZE + 1];
     char srcip[IPSIZE + 1] = {0};
-    char agname[KEYSIZE + 1] = {0};
     char *agentid_str = NULL;
     char buffer[OS_MAXSTR + 1] = "";
     char *tmp_msg;
@@ -1243,7 +1579,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
         }
 
         if (*tmp_msg != '!') {
-            merror(ENCFORMAT_ERROR, "(unknown)", srcip);
+            rem_log_rejected_frame(REM_REJECT_FORMAT, "Incorrectly formatted message from '%s'.", srcip);
 
             if (message->sock >= 0) {
                 _close_sock(&keys, message->sock);
@@ -1261,57 +1597,23 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
         agentid = OS_IsAllowedDynamicID(&keys, buffer + 1, srcip);
 
         if (agentid == -1) {
-            int id = OS_IsAllowedID(&keys, buffer + 1);
-
-            if (id < 0) {
-                snprintf(agname, sizeof(agname), "unknown");
-            } else {
-                snprintf(agname, sizeof(agname), "%s", keys.keyentries[id]->name);
-            }
-
             key_unlock();
 
-            mwarn(ENC_IP_ERROR, buffer + 1, srcip, agname);
+            /* The ID is only what the frame claims: no agent is named until a frame decrypts. */
+            rem_log_rejected_frame(REM_REJECT_ID,
+                                   "Message from '%s' claims agent ID '%.16s', which is not registered for that "
+                                   "source address.",
+                                   srcip,
+                                   buffer + 1);
+
+            /* Like every other rejection before the frame decrypts: nothing a peer sends after an
+             * unknown ID can authenticate, so do not hold its connection until the unauthenticated timeout. */
+            if (message->sock >= 0) {
+                _close_sock(&keys, message->sock);
+            }
 
             rem_inc_recv_unknown();
             return;
-        } else {
-            w_mutex_lock(&keys.keyentries[agentid]->mutex);
-
-            if ((keys.keyentries[agentid]->sock >= 0) && (keys.keyentries[agentid]->sock != message->sock)) {
-                if ((logr.connection_overtake_time > 0) && (current_ts - keys.keyentries[agentid]->rcvd) > logr.connection_overtake_time) {
-                    sock_idle = keys.keyentries[agentid]->sock;
-
-                    mdebug2("Idle socket [%d] from agent ID '%s' will be closed.", sock_idle, keys.keyentries[agentid]->id);
-
-                    keys.keyentries[agentid]->rcvd = current_ts;
-                    keys.keyentries[agentid]->conflict_ts = 0;
-                } else {
-                    // Warn only if the conflict outlives the overtake window: a reconnect self-heals,
-                    // a shared key does not.
-                    if (keys.keyentries[agentid]->conflict_ts == 0) {
-                        keys.keyentries[agentid]->conflict_ts = current_ts;
-                    }
-
-                    if ((logr.connection_overtake_time <= 0) || (current_ts - keys.keyentries[agentid]->conflict_ts) > logr.connection_overtake_time) {
-                        mwarn("Agent key already in use: agent ID '%s' (source IP: %s)", keys.keyentries[agentid]->id, srcip);
-                    } else {
-                        mdebug2("Agent ID '%s' reconnected from '%s' before its previous session was closed.", keys.keyentries[agentid]->id, srcip);
-                    }
-
-                    w_mutex_unlock(&keys.keyentries[agentid]->mutex);
-                    key_unlock();
-
-                    if (message->sock >= 0) {
-                        _close_sock(&keys, message->sock);
-                    }
-
-                    rem_inc_recv_unknown();
-                    return;
-                }
-            }
-
-            w_mutex_unlock(&keys.keyentries[agentid]->mutex);
         }
     } else if (strncmp(buffer, "#ping", 5) == 0) {
             const char *msg = "#pong";
@@ -1349,61 +1651,26 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
         if (agentid < 0) {
             key_unlock();
 
-            mwarn(DENYIP_WARN " Source agent ID is unknown.", srcip);
+            rem_log_rejected_frame(REM_REJECT_SOURCE, DENYIP_WARN " Source agent ID is unknown.", srcip);
+
+            if (message->sock >= 0) {
+                _close_sock(&keys, message->sock);
+            }
 
             rem_inc_recv_unknown();
             return;
-        } else {
-            w_mutex_lock(&keys.keyentries[agentid]->mutex);
-
-            if ((keys.keyentries[agentid]->sock >= 0) && (keys.keyentries[agentid]->sock != message->sock)) {
-                if ((logr.connection_overtake_time > 0) && (current_ts - keys.keyentries[agentid]->rcvd) > logr.connection_overtake_time) {
-                    sock_idle = keys.keyentries[agentid]->sock;
-
-                    mdebug2("Idle socket [%d] from agent ID '%s' will be closed.", sock_idle, keys.keyentries[agentid]->id);
-
-                    keys.keyentries[agentid]->rcvd = current_ts;
-                    keys.keyentries[agentid]->conflict_ts = 0;
-                } else {
-                    // Warn only if the conflict outlives the overtake window: a reconnect self-heals,
-                    // a shared key does not.
-                    if (keys.keyentries[agentid]->conflict_ts == 0) {
-                        keys.keyentries[agentid]->conflict_ts = current_ts;
-                    }
-
-                    if ((logr.connection_overtake_time <= 0) || (current_ts - keys.keyentries[agentid]->conflict_ts) > logr.connection_overtake_time) {
-                        mwarn("Agent key already in use: agent ID '%s' (source IP: %s)", keys.keyentries[agentid]->id, srcip);
-                    } else {
-                        mdebug2("Agent ID '%s' reconnected from '%s' before its previous session was closed.", keys.keyentries[agentid]->id, srcip);
-                    }
-
-                    w_mutex_unlock(&keys.keyentries[agentid]->mutex);
-                    key_unlock();
-
-                    if (message->sock >= 0) {
-                        _close_sock(&keys, message->sock);
-                    }
-
-                    rem_inc_recv_unknown();
-                    return;
-                }
-            }
-
-            w_mutex_unlock(&keys.keyentries[agentid]->mutex);
         }
 
         tmp_msg = buffer;
     }
 
+    /* Until the frame decrypts, the agent it names is only a claim: nothing below may touch that agent's
+     * session (its current socket, rcvd or conflict_ts) before ReadSecMSG succeeds. */
     if (recv_b <= 0) {
-        mwarn("Received message is empty from '%s'", srcip);
+        rem_log_rejected_frame(REM_REJECT_EMPTY, "Received message is empty from '%s'", srcip);
         key_unlock();
         if (message->sock >= 0) {
             _close_sock(&keys, message->sock);
-        }
-
-        if (sock_idle >= 0) {
-            _close_sock(&keys, sock_idle);
         }
 
         rem_inc_recv_unknown();
@@ -1411,17 +1678,28 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
     }
 
     /* Decrypt the message */
-    if (r = ReadSecMSG(&keys, tmp_msg, cleartext_msg, agentid, recv_b - 1, &msg_length, srcip, &tmp_msg), r != KS_VALID) {
+    if (r = ReadSecMSG(&keys, tmp_msg, cleartext_msg, agentid, recv_b - 1, &msg_length, srcip, &tmp_msg),
+        r != KS_VALID && r != KS_STALE) {
         /* If duplicated, a warning was already generated */
         key_unlock();
 
         if (message->sock >= 0) {
-            mwarn("Decrypt the message fail from '%s', socket %d", srcip, message->sock);
+            rem_log_rejected_frame(REM_REJECT_DECRYPT, "Decrypt the message fail from '%s', socket %d", srcip, message->sock);
             _close_sock(&keys, message->sock);
+        } else {
+            rem_log_rejected_frame(REM_REJECT_DECRYPT, "Decrypt the message fail from '%s'", srcip);
         }
 
-        if (sock_idle >= 0) {
-            _close_sock(&keys, sock_idle);
+        rem_inc_recv_unknown();
+        return;
+    }
+
+    /* Authenticated: only now may this connection take over the agent's session, or be refused as a conflict. */
+    if (!rem_resolve_session_conflict(agentid, message, srcip, r == KS_STALE, &sock_idle)) {
+        key_unlock();
+
+        if (message->sock >= 0) {
+            _close_sock(&keys, message->sock);
         }
 
         rem_inc_recv_unknown();
@@ -1473,6 +1751,13 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
 
             if (protocol == REMOTED_NET_PROTOCOL_TCP) {
                 if (sock_idle >= 0 || message->counter > rem_getCounter(message->sock)) {
+                    /* A stale frame may open a session while the agent has none (an agent whose counter was
+                     * reset must still connect), but a replay looks the same: the session stays unproven, and
+                     * the first frame ahead of the counters from another connection takes it over at once. */
+                    if (r == KS_STALE && keys.keyentries[agentid]->sock != message->sock) {
+                        keys.keyentries[agentid]->session_stale = true;
+                    }
+
                     keys.keyentries[agentid]->sock = message->sock;
                 }
 
@@ -1704,11 +1989,50 @@ STATIC void send_control_ack(const char * agent_id) {
     }
 }
 
+bool rem_handled_frame_outlived_its_connection(int sock) {
+    return handled_message && handled_message->sock == sock && handled_message->counter <= rem_getCounter(sock);
+}
+
 // Close and remove socket from keystore
 int _close_sock(keystore * keys, int sock) {
     int retval = 0;
 
-    rem_setCounter(sock, global_counter);
+    // One read can queue hundreds of frames of a connection, and the first one that is refused closes
+    // it: by the time the others are refused the descriptor is closed, and its number may belong to an
+    // agent that connected since. Nothing of theirs is closed for it, and its counter is left alone.
+    // The check of rem_handled_frame_outlived_its_connection(), with the fence read once.
+    const size_t fence = handled_message && handled_message->sock == sock ? rem_getCounter(sock) : 0;
+
+    if (handled_message && handled_message->sock == sock && handled_message->counter <= fence) {
+        // Once per closed connection and worker thread, not once per frame it left queued: each frame has
+        // a counter of its own, the fence the close left on the descriptor is what they share.
+        static __thread int logged_sock = -1;
+        static __thread size_t logged_fence = 0;
+
+        if (logged_sock != sock || logged_fence != fence) {
+            logged_sock = sock;
+            logged_fence = fence;
+            mdebug2("TCP peer [%d] was already disconnected.", sock);
+        }
+        return retval;
+    }
+
+    // A worker never closes a descriptor: the listener thread reads them and holds their pending events,
+    // and would go on to use a number that was freed, or handed to something else, in between. The worker
+    // shuts the connection down, which wakes that thread up, and it closes here on its next event. This
+    // covers the frame's own connection and any other one the frame made the worker drop. The key is
+    // detached from the socket at once, as a close would: the next frame of an agent whose previous
+    // connection was just taken over must not find it still holding the key.
+    if (handled_message) {
+        key_lock_read();
+        retval = OS_DeleteSocket(keys, sock);
+        key_unlock();
+
+        if (nb_shutdown_socket(&netbuffer_recv, sock)) {
+            mdebug1("TCP peer [%d] is being disconnected.", sock);
+        }
+        return retval;
+    }
 
     key_lock_read();
     retval = OS_DeleteSocket(keys, sock);
@@ -1965,10 +2289,11 @@ static uint64_t mono_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ull + ts.tv_nsec / 1000000ull;
 }
 
-// Drop-only consumer: free each queued item without building a bulk
+// Drop-only consumer: free each queued item without building a bulk. The warning is throttled like
+// the events queue's own: while the engine is down every queued event comes through here.
 static void drop_consumer(void *data, void *user) {
     (void)user;
-    mwarn("Dropped event: unable to connect with analysisd");
+    rem_log_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
     rem_inc_recv_events_failed();
     dispose_evt_item((evt_item_t *)data);
 }
@@ -2065,6 +2390,37 @@ STATIC int flush_batch(uhttp_client_t *cli, dispatch_ctx_t *ctx, uhttp_result_t 
     return uhttp_post(cli, ctx->bulk.buf, ctx->bulk.len, res);
 }
 
+/**
+ * @brief Tell whether flush_batch() actually sent the batch.
+ *
+ * Evaluated after flush_batch(): true only if the batch reached uhttp_post(), i.e. it was neither
+ * empty nor dropped (flush_batch() drops it when the identity header cannot be set).
+ */
+STATIC bool batch_was_sent(const dispatch_ctx_t *ctx) {
+    return ctx && ctx->bulk.len > 0 && !ctx->drop;
+}
+
+/**
+ * @brief Note that the engine answered a POST that did not fail.
+ *
+ * Evaluated after flush_batch() returned 0. The engine answered only if the batch was actually sent:
+ * then the engine is back online and the drops the throttled warning still owes are reported.
+ *
+ * @param ctx The batch just flushed.
+ * @param engine_offline The dispatcher's outage flag, cleared when the batch was sent.
+ */
+STATIC void note_engine_answer(const dispatch_ctx_t *ctx, bool *engine_offline) {
+    // The engine answered: report the drops the throttled warning still owes. A client
+    // handle alone proves nothing, it is created without connecting, and neither does a
+    // batch that was not sent (empty or discarded).
+    if (!batch_was_sent(ctx)) {
+        return;
+    }
+
+    *engine_offline = false;
+    rem_flush_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+}
+
 // Thread that dispatches each ring turn as a single POST
 void *dispach_events_thread(void *arg) {
     w_rr_queue_t *q = (w_rr_queue_t*)arg;
@@ -2076,12 +2432,13 @@ void *dispach_events_thread(void *arg) {
         .user_agent         = "wazuh-manager-remoted/1.0",
         .timeout_ms         = 5000,
         .connect_timeout_ms = 2000,
-        .keepalive          = true
+        .keepalive          = false                         // the ingest server closes after each response
     };
 
     uhttp_client_t *cli = NULL;
     int    fail_streak = 0;
     uint64_t reopen_at = 0; // circuit breaker reopen time (ms monotonic)
+    bool engine_offline = false; // a POST failed and none has succeeded since
 
     for (;;) {
         uint64_t now = mono_ms();
@@ -2138,9 +2495,17 @@ void *dispach_events_thread(void *arg) {
             int rc = flush_batch(cli, &ctx, &res);
             if (rc != 0) {
                 // POST failed: discard this batch (already in ctx.bulk) and go offline
-                mwarn("analysisd offline? POST failed (rc=%d, http=%ld, curl=%d). "
-                      "Dropping events until recovery.",
-                      rc, res.http_status, res.curl_code);
+                // Warn once per outage: every retry fails the same way until the engine is back,
+                // and the dropped events are reported by the throttled warning.
+                if (!engine_offline) {
+                    mwarn("analysisd offline? POST failed (rc=%d, http=%ld, curl=%d). "
+                          "Dropping events until recovery.",
+                          rc, res.http_status, res.curl_code);
+                    engine_offline = true;
+                } else {
+                    mdebug1("analysisd still offline: POST failed (rc=%d, http=%ld, curl=%d).",
+                            rc, res.http_status, res.curl_code);
+                }
 
                 uhttp_client_free(cli);
                 cli = NULL;
@@ -2151,6 +2516,8 @@ void *dispach_events_thread(void *arg) {
                 reopen_at = mono_ms() + backoff;
 
                 // From now on (until reopened), the loop will drain with drop_consumer.
+            } else {
+                note_engine_answer(&ctx, &engine_offline);
             }
         }
 

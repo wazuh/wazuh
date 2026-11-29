@@ -65,6 +65,7 @@ namespace
                          const std::string& data, uint64_t version, bool isDataContext), (override));
             MOCK_METHOD(SyncModuleResult, synchronizeModule, (Mode mode, Option option), (override));
             MOCK_METHOD(IntegrityCheckResult, requiresFullSync, (const std::string& index, const std::string& checksum), (override));
+            MOCK_METHOD(void, clearIntegrityProgress, (const std::string& index), (override));
             MOCK_METHOD(SyncModuleResult, synchronizeMetadataOrGroups,
                         (Mode mode, const std::vector<std::string>& indices, uint64_t globalVersion), (override));
             MOCK_METHOD(SyncModuleResult, notifyDataClean, (const std::vector<std::string>& indices, Option option, bool trackConsecutiveFailures), (override));
@@ -215,6 +216,31 @@ class SyscollectorIdentityTest : public ::testing::Test
                     logs.push_back(msg);
                 }
             };
+        }
+
+        /// @brief Recovers the users table with the plain protocol returning @p plainResult and the VD
+        /// protocol @p vdResult, and returns the INFO lines the recovery logged about its outcome.
+        static std::vector<std::string> recoveryOutcomeLogs(MockAgentSyncProtocol* plainProtocol,
+                                                            MockAgentSyncProtocol* vdProtocol,
+                                                            const SyncModuleResult& plainResult,
+                                                            const SyncModuleResult& vdResult)
+        {
+            EXPECT_CALL(*plainProtocol, notifyDataClean(_, _, _)).WillRepeatedly(Return(okResult()));
+            EXPECT_CALL(*plainProtocol, synchronizeModule(_, _)).WillRepeatedly(Return(plainResult));
+            EXPECT_CALL(*vdProtocol, synchronizeModule(_, _)).WillRepeatedly(Return(vdResult));
+
+            std::vector<std::string> infos;
+            Syscollector::instance().m_logFunction = [&infos](const modules_log_level_t level, const std::string & msg)
+            {
+                if (level == LOG_INFO && msg.rfind("Recovery of index", 0) == 0)
+                {
+                    infos.push_back(msg);
+                }
+            };
+
+            EXPECT_TRUE(Syscollector::instance().resyncTableToManager(
+                            USERS_TABLE, SYSCOLLECTOR_SYNC_INDEX_USERS, /* syncNow */ true, "retry note"));
+            return infos;
         }
 
         /// @brief Writes any metadata row, for the markers other than synced_agent_id.
@@ -845,6 +871,69 @@ TEST_F(SyscollectorIdentityTest, PlainRecoveryLeavesTheVDContextAlone)
                     USERS_TABLE, SYSCOLLECTOR_SYNC_INDEX_USERS, /* syncNow */ true, "retry note"));
 }
 
+// The queue ran dry within the cycle: the recovery is complete.
+TEST_F(SyscollectorIdentityTest, RecoveryLogsCompletedWhenTheQueueRunsDry)
+{
+    initModule(true, true);
+    INJECT_MOCK_PROTOCOLS();
+
+    const auto infos = recoveryOutcomeLogs(plainProtocol, vdProtocol, okResult(), okResult());
+
+    const std::string expected = std::string("Recovery of index ") + SYSCOLLECTOR_SYNC_INDEX_USERS + " completed.";
+    EXPECT_EQ(infos, std::vector<std::string> {expected});
+}
+
+// The cycle stopped at its block limit: the rest is still queued, and the log says so.
+TEST_F(SyscollectorIdentityTest, RecoveryLogsStillQueuedWhenTheCycleReachedItsBlockLimit)
+{
+    initModule(true, true);
+    INJECT_MOCK_PROTOCOLS();
+
+    SyncModuleResult capped = okResult();
+    capped.reachedBlockLimit = true;
+
+    const auto infos = recoveryOutcomeLogs(plainProtocol, vdProtocol, capped, okResult());
+
+    const std::string expected = std::string("Recovery of index ") + SYSCOLLECTOR_SYNC_INDEX_USERS +
+                                 " completed; some entries are still queued and will be sent in the next synchronization.";
+    EXPECT_EQ(infos, std::vector<std::string> {expected});
+}
+
+// Both protocols drain in the same cycle and share the module's limit, so either one stopping at
+// it can leave rows of the recovered index behind.
+TEST_F(SyscollectorIdentityTest, RecoveryLogsStillQueuedWhenTheVDProtocolReachedItsBlockLimit)
+{
+    initModule(true, true);
+    INJECT_MOCK_PROTOCOLS();
+
+    SyncModuleResult capped = okResult();
+    capped.reachedBlockLimit = true;
+
+    const auto infos = recoveryOutcomeLogs(plainProtocol, vdProtocol, okResult(), capped);
+
+    ASSERT_EQ(infos.size(), 1U);
+    EXPECT_NE(infos[0].find("some entries are still queued"), std::string::npos);
+}
+
+// A stop between two blocks reports success, because blocks were already sent, while rows are
+// still queued: the recovery is interrupted, not completed.
+TEST_F(SyscollectorIdentityTest, RecoveryLogsInterruptedWhenTheCycleWasStoppedBetweenBlocks)
+{
+    initModule(true, true);
+    INJECT_MOCK_PROTOCOLS();
+
+    SyncModuleResult stoppedBetweenBlocks = okResult();
+    stoppedBetweenBlocks.sentAnything = true;
+    stoppedBetweenBlocks.stopped = true;
+
+    const auto infos = recoveryOutcomeLogs(plainProtocol, vdProtocol, stoppedBetweenBlocks, okResult());
+
+    const std::string expected = std::string("Recovery of index ") + SYSCOLLECTOR_SYNC_INDEX_USERS +
+                                 " interrupted: module is stopping. The queued entries will be sent by a later "
+                                 "synchronization.";
+    EXPECT_EQ(infos, std::vector<std::string> {expected});
+}
+
 // A deferred recovery is the identity path: checkAgentIdentity() queues every VD table and clears
 // the first-sync marker, so what finally goes out is a VDFirst carrying the whole inventory. There
 // is no context to add there, and building it per table would only wipe what the previous table
@@ -862,6 +951,52 @@ TEST_F(SyscollectorIdentityTest, DeferredVDRecoveryDoesNotAttachContext)
 
     EXPECT_TRUE(Syscollector::instance().resyncTableToManager(
                     PACKAGES_TABLE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES, /* syncNow */ false, "retry note"));
+}
+
+// A VD index is checked on the plain protocol but cleaned on the VD one, so the mismatches the
+// check stored have to be removed where they are.
+TEST_F(SyscollectorIdentityTest, VDRecoveryClearsTheMismatchesStoredByThePlainProtocol)
+{
+    initModule(true, true, /* os */ true);
+    ASSERT_TRUE(Syscollector::instance().updateMetadataValue("vd_first_sync_completed", 1));
+    INJECT_MOCK_PROTOCOLS();
+
+    EXPECT_CALL(*vdProtocol, notifyDataClean(_, _, _)).WillRepeatedly(Return(okResult()));
+    EXPECT_CALL(*plainProtocol, clearIntegrityProgress(std::string(SYSCOLLECTOR_SYNC_INDEX_PACKAGES))).Times(1);
+    EXPECT_CALL(*vdProtocol, clearIntegrityProgress(_)).Times(0);
+
+    EXPECT_TRUE(Syscollector::instance().resyncTableToManager(
+                    PACKAGES_TABLE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES, /* syncNow */ false, "retry note"));
+}
+
+// A plain index is checked and cleaned on the same protocol, whose clean removes them itself.
+TEST_F(SyscollectorIdentityTest, PlainRecoveryLeavesTheStoredMismatchesToItsClean)
+{
+    initModule(true, true, /* os */ true);
+    ASSERT_TRUE(Syscollector::instance().updateMetadataValue("vd_first_sync_completed", 1));
+    INJECT_MOCK_PROTOCOLS();
+
+    EXPECT_CALL(*plainProtocol, notifyDataClean(_, _, _)).WillRepeatedly(Return(okResult()));
+    EXPECT_CALL(*plainProtocol, synchronizeModule(_, _)).WillRepeatedly(Return(okResult()));
+    EXPECT_CALL(*plainProtocol, clearIntegrityProgress(_)).Times(0);
+    EXPECT_CALL(*vdProtocol, clearIntegrityProgress(_)).Times(0);
+
+    EXPECT_TRUE(Syscollector::instance().resyncTableToManager(
+                    USERS_TABLE, SYSCOLLECTOR_SYNC_INDEX_USERS, /* syncNow */ true, "retry note"));
+}
+
+// A clean that did not happen leaves the index as it was, so its mismatches still count.
+TEST_F(SyscollectorIdentityTest, FailedVDCleanKeepsTheStoredMismatches)
+{
+    initModule(true, true, /* os */ true);
+    ASSERT_TRUE(Syscollector::instance().updateMetadataValue("vd_first_sync_completed", 1));
+    INJECT_MOCK_PROTOCOLS();
+
+    EXPECT_CALL(*vdProtocol, notifyDataClean(_, _, _)).WillRepeatedly(Return(SyncModuleResult {}));
+    EXPECT_CALL(*plainProtocol, clearIntegrityProgress(_)).Times(0);
+
+    EXPECT_FALSE(Syscollector::instance().resyncTableToManager(
+                     PACKAGES_TABLE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES, /* syncNow */ false, "retry note"));
 }
 
 // The sync thread polls this to resync right after a re-enrollment instead of waiting out a sync

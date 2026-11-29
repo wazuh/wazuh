@@ -2,7 +2,7 @@
 
 In previous Wazuh versions (4.x), forwarding alerts to remote log servers via Syslog was managed directly in the Wazuh manager's `ossec.conf` file using `<syslog_output>` configuration blocks handled by the internal `csyslogd` daemon.
 
-Starting with Wazuh 5.0, these legacy backend Syslog forwarding capabilities have been removed from the manager: there is no `csyslogd` daemon, and `<syslog_output>` is not a section of the manager's `wazuh-manager.conf`. Leaving the block in place is a startup error (`(1244): Invalid configuration at '/syslog_output': unknown option ...`, or `duplicate element <syslog_output>` when there are several), so remove it. Alert forwarding logic must now be configured directly through the Wazuh dashboard using the **Notifications** and **Alerting** dashboard plugins via webhooks.
+Starting with Wazuh 5.0, these legacy backend Syslog forwarding capabilities have been removed from the manager: there is no `csyslogd` daemon, and `<syslog_output>` is not a section of the manager's `wazuh-manager.conf`. Leaving the block in place is a startup error (`(1244): Invalid configuration at '/syslog_output': unknown option ...`, however many blocks there are), so remove it. Alert forwarding logic must now be configured directly through the Wazuh dashboard using the **Notifications** and **Alerting** dashboard plugins via webhooks.
 
 > **Note:** There is no automatic upgrade tooling to migrate your existing Wazuh 4.x `<syslog_output>` configurations. You must manually recreate your data filtering and forwarding logic in the Wazuh dashboard. Use the mapping table below to identify which Wazuh 5.x feature corresponds to each element in your `ossec.conf`.
 
@@ -28,7 +28,7 @@ The following table maps each `ossec.conf` element from Wazuh 4.x to the corresp
 
 > **Option scope note:** `protocol` is not a valid `<syslog_output>` option in Wazuh 4.x `ossec.conf` (the options are `server`, `port`, `level`, `group`, `rule_id`, `location`, `use_fqdn`, and `format`).
 
-> **Rule identity:** the 4.x numeric `rule_id` does not carry over. A 5.x finding's `wazuh.rule.id` is the detection rule's UUID, so match the rule that replaces yours by its `wazuh.rule.title` (see [Map rule identification](rules-4x-to-5x.md#step-2-map-rule-identification)).
+> **Rule identity:** the 4.x numeric `rule_id` does not carry over. A 5.x finding's `wazuh.rule.id` is the detection rule's UUID, so find the rule that replaces yours by its `wazuh.rule.title` (see [Map rule identification](rules-4x-to-5x.md#step-2-map-rule-identification)) and match it by that UUID. Do not match a title exactly: many titles carry event data and differ in every finding.
 
 > **Wazuh 4.x protocol note:** In Wazuh 4.x, `syslog_output` forwarding sent each alert as a Syslog datagram over UDP (the only transport), to port `514` unless `<port>` said otherwise. In Wazuh 5.x, Notifications uses HTTP/HTTPS POST webhooks for outbound routing. Target endpoints must support HTTP webhook ingestion, or you must deploy a webhook-to-syslog translation layer on the receiving side.
 
@@ -74,6 +74,9 @@ Instead of defining raw server endpoints inside XML blocks, destinations are now
   Use the HTTP/HTTPS listening port of your webhook endpoint here (for example, `10515`), not the legacy Syslog transport port `514`. If your destination only accepts Syslog (UDP/TCP 514), place a webhook-to-syslog bridge in front of it and configure this URL to point to the bridge HTTP endpoint.
 8. (Optional) Click **Send test message** to verify network connectivity.
 9. Click **Create** to save the channel.
+
+> [!NOTE]
+> The Notifications plugin on the Wazuh Indexer refuses webhook URLs whose host is on a private network by default. **Send test message** and later deliveries then fail with `Host of url is denied, based on plugin setting [notification.core.http.host_deny_list]`. If your receiver has a private address, allow it in the indexer's Notifications plugin settings (the host deny list, in the indexer's configuration) and restart the indexer node; this is an indexer-side setting, not a manager option.
 
 ![Notification Channel](../../images/remote-syslog-output/create-notification-channel.png)
 

@@ -132,13 +132,14 @@ Here you can find all the automation tools maintained by the Wazuh team.
 <!-- third-party:begin -->
 | Software                                                                | Version    | Author                          | License                                                                      |
 | ----------------------------------------------------------------------- | ---------- | ------------------------------- | ---------------------------------------------------------------------------- |
-| [abseil-cpp](https://github.com/abseil/abseil-cpp)                      | 20240116.3 | Google Inc.                     | Apache 2.0 License                                                           |
+| [abseil-cpp](https://github.com/abseil/abseil-cpp)                      | 20250127.2 | Google Inc.                     | Apache 2.0 License                                                           |
 | [asio](https://github.com/chriskohlhoff/asio)                           | 1.38.2     | Christopher M. Kohlhoff         | Boost Software License 1.0                                                   |
+| [Brotli](https://github.com/google/brotli)                              | 1.2.1      | The Brotli Authors              | MIT License                                                                  |
 | [bzip2](https://github.com/libarchive/bzip2)                            | 1.0.8      | Julian Seward                   | BSD License                                                                  |
 | [cJSON](https://github.com/DaveGamble/cJSON)                            | 1.7.18     | Dave Gamble                     | MIT License                                                                  |
 | [concurrentqueue](https://github.com/cameron314/concurrentqueue)        | 1.0.4      | Cameron Desrochers              | BSD 2-Clause or Boost Software License 1.0                                   |
-| [cpp-httplib](https://github.com/yhirose/cpp-httplib)                   | 0.25.0     | yhirose                         | MIT License                                                                  |
-| [cPython](https://github.com/python/cpython)                            | 3.12.14    | Guido van Rossum                | Python Software Foundation License version 2                                 |
+| [cpp-httplib](https://github.com/yhirose/cpp-httplib)                   | 0.51.0     | yhirose                         | MIT License                                                                  |
+| [cPython](https://github.com/python/cpython)                            | 3.12.16    | Guido van Rossum                | Python Software Foundation License version 2                                 |
 | [cURL](https://github.com/curl/curl)                                    | 8.20.0     | Daniel Stenberg                 | curl License                                                                 |
 | [dbus](https://gitlab.freedesktop.org/dbus/dbus)                        | 1.14.10    | freedesktop.org                 | GNU Public License version 2                                                 |
 | [expected-lite](https://github.com/martinmoene/expected-lite)           | 0.10.0     | Martin Moene                    | Boost Software License 1.0                                                   |
@@ -214,4 +215,4 @@ Copyright (C) Wazuh Inc.
 
 Based on the OSSEC project started by Daniel Cid.
 
-The Wazuh engine (`src/engine/`, installed as `wazuh-manager-analysisd`) is licensed under the GNU Affero General Public License v3.0 or later. See [src/engine/COPYING-engine](src/engine/COPYING-engine) and [src/engine/LICENSE-engine](src/engine/LICENSE-engine). The shared libraries it links together with the rest of the manager and the agent (`src/shared_modules/utils`, `manager_config`, `keystore`, `indexer_connector`, `common` and the `http-request` submodule) are dual-licensed under GPLv2 or AGPLv3 (`GPL-2.0-only OR AGPL-3.0-or-later`). Everything else is licensed under GPLv2; see [LICENSE](LICENSE).
+The Wazuh engine (`src/engine/`, installed as `wazuh-manager-analysisd`) is licensed under the GNU Affero General Public License v3.0 or later. See [src/engine/COPYING-engine](src/engine/COPYING-engine) and [src/engine/LICENSE-engine](src/engine/LICENSE-engine). The shared libraries it links together with the rest of the manager and the agent (`src/shared_modules/utils`, `manager_config`, `keystore`, `common`, `indexer_client`, `content_manager` and the `http-request` submodule) are dual-licensed under GPLv2 or AGPLv3 (`GPL-2.0-only OR AGPL-3.0-or-later`). Everything else is licensed under GPLv2; see [LICENSE](LICENSE).

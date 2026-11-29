@@ -49,11 +49,7 @@ int main(int argc, char ** argv)
 
     OS_SetName(ARGV0);
 
-    // Define current working directory
     char * home_path = w_homedir(argv[0]);
-    if (chdir(home_path) == -1) {
-        merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
-    }
 
     // Keep SQLite's temporary files (sorts, VACUUM) under the installation directory's tmp/ instead of the
     // host's /var/tmp or /tmp. SQLite reads the variable once, on its first initialization, so this must run
@@ -102,6 +98,22 @@ int main(int argc, char ** argv)
         }
     }
 
+    /* A relative -c names a file under the directory the command runs from, like any other command's
+     * path argument: resolve it before the chdir() below moves the working directory to the
+     * installation home, where the same relative path would name another file. */
+    char cfg_path[PATH_MAX];
+    if (!isabspath(cfg)) {
+        if (!abspath(cfg, cfg_path, sizeof(cfg_path))) {
+            merror_exit("Cannot resolve the configuration file path '%s': %s (%d)", cfg, strerror(errno), errno);
+        }
+        cfg = cfg_path;
+    }
+
+    // Define current working directory
+    if (chdir(home_path) == -1) {
+        merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
+    }
+
     // Read internal options
 
     wconfig.worker_pool_size = getDefine_Int_default("wazuh_db", "worker_pool_size", 1, 32, 8);
@@ -115,6 +127,9 @@ int main(int argc, char ** argv)
     wconfig.free_pages_percentage = getDefine_Int_default("wazuh_db", "free_pages_percentage", 0, 99, 0);
     wconfig.max_fragmentation = getDefine_Int_default("wazuh_db", "max_fragmentation", 0, 100, 90);
     wconfig.check_fragmentation_interval = getDefine_Int_default("wazuh_db", "check_fragmentation_interval", 1, 30758400, 7200);
+
+    // The options libwazuh reads when it starts a thread, judged here so that -t refuses them
+    w_validate_shared_internal_options();
 
     wconfig.is_worker_node = w_is_worker() == 1;
 
@@ -323,15 +338,17 @@ void * run_dealer(__attribute__((unused)) void * args) {
             continue;
         }
         if (wnotify_add(notify_queue, peer, WO_READ) < 0) {
+            /* Drop only this peer: leaving the loop would close and unlink wdb.sock while the
+             * daemon keeps running, and every later client would fail to connect. */
             merror("at run_dealer(): wnotify_add(%d): %s (%d)",
                     peer, strerror(errno), errno);
-            goto error;
+            close(peer);
+            continue;
         }
 
         mdebug1("New client connected (%d).", peer);
     }
 
-error:
     close(sock);
     unlink(WDB_LOCAL_SOCK);
     return NULL;
@@ -500,7 +517,9 @@ void wdb_help() {
     print_out("    -f          Run in foreground.");
     print_out("    -c <config> Configuration file to use (default: %s)", WAZUHCONF);
 
-    exit(EXIT_SUCCESS);
+    // Exit non-zero, like remoted and modulesd: this also runs for an unknown option, which must
+    // not read as success to a script.
+    exit(EXIT_FAILURE);
 }
 
 void handler(int signum) {

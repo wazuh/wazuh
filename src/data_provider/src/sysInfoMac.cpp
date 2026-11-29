@@ -528,7 +528,7 @@ nlohmann::json SysInfo::getGroups() const
         }
         else
         {
-            groupItem["group_users"] = Utils::join(collectedUsersGroups.get<std::vector<std::string>>(), secondaryArraySeparator);
+            groupItem["group_users"] = Utils::join(collectedUsersGroups.get<std::vector<std::string>>(), arraySeparator);
         }
 
         result.push_back(std::move(groupItem));
@@ -574,9 +574,6 @@ nlohmann::json SysInfo::getUsers() const
         std::set<uid_t> uid {static_cast<uid_t>(user["uid"].get<int>())};
         auto collectedUsersGroups = userGroupsProvider.getGroupNamesByUid(uid);
 
-        // The sudoers lookup needs the group names one by one, not concatenated.
-        std::set<std::string> userGroupNames;
-
         if (collectedUsersGroups.empty())
         {
             userItem["user_groups"] = UNKNOWN_VALUE;
@@ -584,8 +581,7 @@ nlohmann::json SysInfo::getUsers() const
         else
         {
             const auto groupNames = collectedUsersGroups.get<std::vector<std::string>>();
-            userItem["user_groups"] = Utils::join(groupNames, secondaryArraySeparator);
-            userGroupNames.insert(groupNames.begin(), groupNames.end());
+            userItem["user_groups"] = Utils::join(groupNames, arraySeparator);
         }
 
         // Macos
@@ -637,7 +633,7 @@ nlohmann::json SysInfo::getUsers() const
                 {
                     userItem["host_ip"] = userItem["host_ip"].get<std::string>() == UNKNOWN_VALUE
                                           ? hostStr
-                                          : (userItem["host_ip"].get<std::string>() + primaryArraySeparator + hostStr);
+                                          : (userItem["host_ip"].get<std::string>() + arraySeparator + hostStr);
                 }
             }
         }
@@ -681,7 +677,11 @@ nlohmann::json SysInfo::getUsers() const
 
         userItem["user_roles"] = UNKNOWN_VALUE;
 
-        if (SudoersProvider::isUserSudoer(collectedSudoers, username, userGroupNames, sudoersUserAliases))
+        // sudo matches a %group rule against the effective groups, nested ones included, while the
+        // groups reported for the account leave out the local groups it reaches only through nesting.
+        const auto sudoGroupNames = userGroupsProvider.getEffectiveGroupNamesByUid(*uid.begin());
+
+        if (SudoersProvider::isUserSudoer(collectedSudoers, username, sudoGroupNames, sudoersUserAliases))
         {
             //TODO: user_roles_sudo_sudo_rule_details has more detailed information.
             userItem["user_roles"] = "sudo";

@@ -55,8 +55,8 @@ typedef struct w_enroll_request_t {
  * re-enrollment secret if it holds one, otherwise the configured
  * authorization_pass_path. The narrow, per-agent credential beats the
  * fleet-wide one; the enrollment token's own credential is not read here at
- * all, because that path (token_bootstrap.c) only ever runs when no
- * client.keys and no secret exist yet.
+ * all: token_bootstrap.c sets its credential itself, reading authd.pass with
+ * w_enrollment_load_password() for a credential-less token.
  *
  * @param out Filled on success; the caller owns it via w_enroll_request_destroy().
  * @return 0 on success; -1 on a local validation failure (e.g. an invalid
@@ -66,6 +66,14 @@ int w_enrollment_build_request(w_enroll_request_t *out);
 
 /** @brief Frees the heap fields of a w_enroll_request_t. NULL-safe. */
 void w_enroll_request_destroy(w_enroll_request_t *request);
+
+/**
+ * @brief Loads the enrollment password from `path`, re-read on every call
+ *        (#38465 D6: no caching, so rotating the file needs no restart).
+ * @return A newly allocated password, or NULL when the file is missing/empty
+ *         (mTLS/open mode -- not an error).
+ */
+char *w_enrollment_load_password(const char *path);
 
 /**
  * @brief What a refused /enroll response says about why, whichever error envelope carried it.
@@ -92,6 +100,66 @@ typedef struct w_enroll_error_t {
  * @param out Filled in; zeroed first.
  */
 void w_enrollment_parse_error(const hc_enroll_result_t *result, w_enroll_error_t *out);
+
+/**
+ * @brief Tells whether a refused /enroll is the manager refusing the enrollment token itself:
+ *        expired, revoked, out of uses, or unknown to the master (authd's 9022; a worker's
+ *        `token_unknown` is not one). Re-presenting that token cannot succeed.
+ *
+ * @param http_code The /enroll HTTP status.
+ * @param error The reason w_enrollment_parse_error() read from the same response.
+ * @param reason Filled with what the manager named: the 401 class (`token_expired`) or the 403
+ *        code (`code 9024`). Untouched when this returns NULL. May be NULL when only the
+ *        verdict is wanted.
+ * @param reason_size Size of @p reason.
+ * @return What happened to the token in plain words ("has expired"), or NULL when the refusal is
+ *         not about the token.
+ */
+const char *w_enrollment_token_refusal(long http_code, const w_enroll_error_t *error, char *reason,
+                                       size_t reason_size);
+
+/** @brief Whether @p enroll_kid is an enrollment token id, as opposed to a re-enrollment bearer's or none. */
+bool w_enrollment_is_token_kid(const char *enroll_kid);
+
+/**
+ * @brief The enrollment token id a request signed with, or "(id unknown)" when its kid is not a
+ *        token id (a re-enrollment bearer's, or none).
+ */
+const char *w_enrollment_token_id_or_unknown(const char *enroll_kid);
+
+/**
+ * @brief Whether a request that got no HTTP status failed because the manager refused the TLS
+ *        handshake over the agent's client certificate, and which alert it sent.
+ *
+ * @param transport_error The request's transport error text.
+ * @param reason Receives the alert as OpenSSL names it, e.g. "tlsv13 alert certificate required".
+ * @param size Size of @p reason.
+ */
+bool w_enrollment_tls_rejection(const char *transport_error, char *reason, size_t size);
+
+/**
+ * @brief The /enroll budget in milliseconds, from `agent.https_enroll_timeout`. Read from the
+ *        internal options relative to the working directory, so every caller that has changed
+ *        into the installation directory honours an override and any other gets the default.
+ */
+uint32_t w_enrollment_timeout_ms(void);
+
+/**
+ * @brief Records, against @p enroll_kid, an attempt whose outcome the agent cannot know: the
+ *        request was sent and nothing came back, authd answered 503 with code -2, or a proxy
+ *        answered 504. A TLS rejection is never one. A 200 the agent cannot use is
+ *        recorded by process_response itself.
+ *
+ * Refusals of that same credential are then explained by it instead of generically. It ends on a
+ * stored key, on an ambiguous attempt for another credential, and on a 4xx verdict from authd
+ * (not 407, 408 or 429).
+ *
+ * @return true when the attempt is ambiguous.
+ */
+bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const char *enroll_kid);
+
+/** @brief Forgets that record. A verdict does it on its own. */
+void w_enrollment_clear_outcome_unknown(void);
 
 /**
  * @brief Parses one /enroll HTTP outcome and, on success, writes client.keys

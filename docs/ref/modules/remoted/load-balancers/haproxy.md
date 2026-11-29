@@ -55,8 +55,10 @@ Lines marked `[!]` are the ones that break things if changed — section 3 expla
 global
     log stdout format raw local0
 
-    # No 'user'/'group' when running from the official container image: it already drops
-    # privileges, and doing it twice makes HAProxy fail to start.
+    # No 'user'/'group' when running from the official container image: it already runs as
+    # the unprivileged 'haproxy' user, so the lines achieve nothing (HAProxy 3.2 starts anyway
+    # and only warns 'Failed to drop supplementary groups'). Keep them on a host install
+    # started as root.
 
 defaults
     log     global
@@ -64,8 +66,9 @@ defaults
 
     timeout connect 5s
 
-    # [!] Idle timeout on the connection FROM THE AGENT. Agents keep connections open
-    # between events, so this one will fire; the agent reconnects and resends.
+    # [!] Idle timeout on the connection FROM THE AGENT. A 5.x agent opens a new
+    # connection per request and closes it after the answer, so this rarely fires;
+    # when it does, the agent reconnects and resends.
     timeout client  60s
 
     # [!] How long to wait for the manager's answer. remoted gives itself 30 s per
@@ -90,10 +93,25 @@ frontend passthrough_in
 backend remoted_nodes_tcp
     mode tcp
 
-    # 'balance source' would pin each agent address to one manager; the default is
-    # round-robin over whole connections.
-    server node1 10.0.0.11:1517 check
-    server node2 10.0.0.12:1517 check
+    # The default is round-robin over connections. A 5.x agent opens one connection per
+    # request, so its requests alternate between managers just as under termination.
+    # 'balance source' pins each agent address to one manager instead (optional).
+    #
+    # Health check: an HTTPS probe, not a bare TCP connect. A plain 'check' only proves the kernel accepts
+    # connections, which a frozen (SIGSTOP, deadlocked) remoted still does: its share of the agents would time
+    # out. 'check-ssl' makes the probe speak TLS to the backend and 'option httpchk' asks the unauthenticated
+    # health route. Agent traffic stays layer 4; only the probe is HTTP. 'verify none' is limited to the
+    # probe, which carries no secret.
+    #
+    # [!] With <remote><https><verification_mode> 'certificate' or 'full', remoted requires a client
+    # certificate on EVERY TLS connection, the probe's included. These lines send none, so every
+    # server is marked DOWN and agents get TLS errors. Append 'crt <client pem>' to each server
+    # line -- see 3.6.
+    option httpchk
+    http-check send meth GET uri /wazuh-manager/
+    http-check expect status 200
+    server node1 10.0.0.11:1517 check check-ssl verify none
+    server node2 10.0.0.12:1517 check check-ssl verify none
 
     # [!] DO NOT add 'send-proxy' or 'send-proxy-v2' to those server lines -- see 3.3.
 
@@ -110,8 +128,9 @@ frontend termination_in
     # [!] 'crt' takes ONE file with the certificate AND its key concatenated -- see 3.1.
     # The SAN of that certificate must contain the name agents connect to.
     #
-    # Add 'alpn h2,http/1.1' to also offer HTTP/2 to agents; the bearer token survives the
-    # conversion to HTTP/1.1 towards the manager (it lives in a header).
+    # HAProxy 3.x already offers HTTP/2 here without 'alpn' (observed with 3.4: requests logged as
+    # HTTP/2.0); the bearer token survives the conversion to HTTP/1.1 towards the manager (it lives
+    # in a header). Add 'alpn http/1.1' to keep agents on HTTP/1.1, or 'alpn h2,http/1.1' to be explicit.
     bind :8443 ssl crt /etc/haproxy/certs/load_balancer.pem ssl-min-ver TLSv1.2
 
     default_backend remoted_nodes_http
@@ -129,6 +148,11 @@ backend remoted_nodes_http
     http-request set-header X-Real-IP %[src]
     option forwardfor
 
+    # [!] Never send a request over a pooled idle connection: remoted closes one after
+    # 10 s idle (remoted.http_read_timeout), and HAProxy's pool does not close idle
+    # connections at a fixed age below that. See 3.7.
+    http-reuse never
+
     # [!] Retries. The default 'retry-on conn-failure' only retries what was never
     # delivered, which cannot duplicate anything. See 3.5 before widening it.
     retries 3
@@ -137,7 +161,8 @@ backend remoted_nodes_http
     # [!] ONE physical line per server -- HAProxy has no line continuation, see 3.2.
     #   ssl                  speak TLS (remoted has no plaintext port)
     #   ssl-min-ver TLSv1.3  remoted requires TLS 1.3 as a minimum
-    #   verify required      validate the manager's certificate (HAProxy does NOT by default)
+    #   verify required      validate the manager's certificate (HAProxy's default, but say it
+    #                        explicitly -- see 3.4)
     #   verifyhost           which name that certificate is checked against
     #   sni                  send that name during the handshake
     #   crt                  the client certificate HAProxy presents if remoted requires mTLS
@@ -168,6 +193,16 @@ chmod 640 load_balancer.pem     # it contains a private key
 The same applies to the client certificate HAProxy presents to the managers
 (`crt /etc/haproxy/certs/proxy_client.pem`).
 
+If the file named by `crt` holds only the certificate, HAProxy looks for the key in a file beside it
+named after the whole file name plus `.key` — `crt /etc/haproxy/certs/load_balancer.crt` reads
+`/etc/haproxy/certs/load_balancer.crt.key` — and refuses to start when neither has it:
+
+```
+No Private Key found in '/etc/haproxy/certs/load_balancer.crt.key'.
+```
+
+A single concatenated file avoids depending on that naming rule.
+
 ### 3.2. There is no line continuation
 
 A trailing `\` is **not** "continues below" — HAProxy parses it as an unknown keyword and refuses to
@@ -191,11 +226,19 @@ byte. remoted does not parse it, so those bytes land where the TLS handshake sho
 agent's connection fails — with no HTTP status code, only TLS errors. `send-proxy-v2` (the binary
 variant, and what an AWS NLB target group would enable) fails the same way.
 
-### 3.4. Backend TLS is not verified by default
+### 3.4. Backend TLS verification needs a CA file
 
-HAProxy connects to a TLS backend **without validating its certificate** unless you say
-`verify required`. Always include it, together with `ca-file` and `verifyhost`; otherwise anything
-that can impersonate the manager's address is accepted.
+HAProxy verifies a TLS backend's certificate by default (`ssl-server-verify required`), so an `ssl`
+server line with neither `verify` nor `ca-file` does not connect unverified — HAProxy 3.2 refuses to
+start:
+
+```
+verify is enabled by default but no CA file specified.
+```
+
+Do not silence that with `verify none` on the line or `ssl-server-verify none` in `global`: anything
+that can impersonate the manager's address would then be accepted. Write `verify required`
+explicitly, together with `ca-file` (the CA that signed the managers' certificates) and `verifyhost`.
 
 `verifyhost` is HAProxy's equivalent of NGINX's `proxy_ssl_name`: the name checked against the
 manager certificate's SAN.
@@ -226,8 +269,46 @@ flowchart LR
     H -.->|"no answer → out of rotation"| N2["manager 2"]
 ```
 
+Under passthrough, a plain `check` (TCP connect) is **not** enough: a frozen remoted keeps its listener socket, so the
+connect succeeds and the balancer keeps sending it agent connections that time out. Use the `check-ssl` HTTPS probe shown
+in the passthrough backend of [§2](#2-complete-configuration).
+
+**When remoted requires client certificates, the passthrough probe must present one.** With
+[`<remote><https><verification_mode>`](../configuration.md#httpsverification_mode) `certificate` or `full`
+(or a `<ca>` set without a mode, which infers `certificate`), remoted demands a client certificate in every
+TLS handshake — it cannot tell HAProxy's probe from an agent. `check check-ssl verify none` alone sends
+none: the handshake fails, HAProxy logs an SSL error for the check, **every server is marked DOWN**, and
+the agents, whose connections now have nowhere to go, fail with TLS errors. Add `crt` to the
+passthrough server lines:
+
+```haproxy
+    server node1 10.0.0.11:1517 check check-ssl verify none crt /etc/haproxy/certs/probe_client.pem
+    server node2 10.0.0.12:1517 check check-ssl verify none crt /etc/haproxy/certs/probe_client.pem
+```
+
+- The certificate must be issued by a CA remoted trusts for client certificates: one in
+  [`<remote><https><ca>`](../configuration.md#httpsca), or in `/etc/wazuh-manager/certs/root-ca.pem`
+  when a mode is set without a `<ca>`. The file must hold the certificate and its key (see
+  [3.1](#31-certificate-and-key-go-in-one-file)).
+- Under passthrough, `crt` serves only the probe: without `ssl` on the line, agent connections are
+  still relayed untouched and remoted still verifies each **agent's** certificate.
+- Under `full`, the probe connects from the balancer's own address, so that certificate must also
+  carry that address as an `IP:` SAN, or remoted answers the probe `403` and the server stays DOWN.
+
 The limitation is remoted's, not HAProxy's: the health probe reports that the process is alive, not that the
 pipeline works. A manager whose analysis engine is down still answers `200` and stays in rotation.
+
+### 3.7. Backend connection reuse: `http-reuse never`
+
+remoted closes a backend connection left idle for 10 s (`remoted.http_read_timeout`). A request HAProxy sends
+over a pooled connection remoted is closing at that moment can fail with `502` (a race, not reproduced in testing: the
+proxy usually notices the close). HAProxy purges its pool of idle
+backend connections gradually (`pool-purge-delay`, 5 s by default, closes half of them at each pass), not at a
+fixed idle age, so a pooled connection can outlive remoted's 10 s. Set `http-reuse never` in the termination
+backend: every request opens its own
+TLS connection to remoted. It costs nothing with 5.x agents: under the default `http-reuse safe` only a client's
+second request on the same connection may reuse a pooled one, and a 5.x agent sends one request per connection.
+It does not apply to passthrough (`mode tcp`), where HAProxy keeps no pool.
 
 ## 4. Coming from NGINX
 
@@ -248,7 +329,7 @@ pipeline works. A manager whose analysis engine is down still answers `200` and 
 | Active health checks | NGINX Plus only | `check` + `option httpchk` |
 | Real client IP header | `proxy_set_header X-Forwarded-For` | `option forwardfor` |
 | PROXY protocol (⚠️ never enable) | `proxy_protocol on` | `send-proxy` / `send-proxy-v2` |
-| Offer HTTP/2 | `http2 on` | `alpn h2,http/1.1` on `bind` |
+| Offer HTTP/2 | `http2 on` (off by default) | on by default in HAProxy 3.x; `alpn h2,http/1.1` on `bind` makes it explicit |
 | Validate the configuration | `nginx -t` | `haproxy -c -f <file>` |
 
 Two differences worth knowing when choosing: HAProxy will not rewrite the request target by
@@ -296,5 +377,5 @@ What each status code tells you:
 
 The load-balancer lab in the source tree runs one working configuration,
 `src/remoted/remoted_module/tools/load_balancer/base/haproxy/haproxy.cfg` (passthrough on 1517,
-termination on 1518, termination with a leaf from another CA on 1519, legacy 1514/1515, statistics
+termination on 1518, termination with a leaf from another CA on 1519, legacy 1514 and 1515 to every node, statistics
 on 8404).

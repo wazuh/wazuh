@@ -141,7 +141,8 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
     : m_config(config)
     , m_backoff(config.backoffBaseMs, config.backoffCapMs, random)
     , m_sender(performer, signer, clock, m_backoff, config.httpsCompressionEnabled, &compressionGate, &authGate,
-               config.serverEndpoint)
+               config.serverEndpoint,
+               config.unknownAgentRetryBound)
     , m_clock(clock)
     , m_sink(sink)
     , m_fetcher(config, performer, signer, clock, random, spoolFactory, authGate, compressionGate)
@@ -230,7 +231,7 @@ void ControlStream::sendShutdown(Waiter& waiter)
     // NOT the normal 4x retry/backoff, so an unreachable manager cannot stall
     // shutdown for minutes. The manager marks the agent disconnected on the next
     // keepalive timeout regardless.
-    const auto result = m_sender.send(controlSpec(body, m_config.drainTimeoutMs), waiter, 1);
+    const auto result = m_sender.send(controlSpec(body, m_config.drainTimeoutMs), waiter, 1, RetrySender::Mode::Drain);
 
     if (result.outcome != OutcomeClass::Ok)
     {
@@ -694,13 +695,8 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
             // reader still having the one-time startup INFO line in view to know which manager
             // is being rejected.
             const std::string url = m_config.baseUrl() + prefixedTarget(m_config.serverEndpoint, "/control");
-            const std::string suffix = decision.suppressed > 0
-                                       ? " (" + std::to_string(decision.suppressed) +
-                                       " more suppressed in the last " +
-                                       std::to_string(LogRateLimiter::kDefaultWindowSeconds) + "s)"
-                                       : std::string();
             LOGFN_WARN(m_logFn, "Could not verify the manager's certificate at '%s': %s%s",
-                       url.c_str(), m_lastCurlError.c_str(), suffix.c_str());
+                       url.c_str(), m_lastCurlError.c_str(), m_certVerificationLimiter.suppressedNote(decision).c_str());
         }
     }
 

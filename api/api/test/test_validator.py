@@ -109,6 +109,9 @@ def test_validation_check_exp_ok(exp, regex_name):
         # query parameters
         ("sort param@", _sort_param),
         ("search param;", _search_param),
+        ("search\r\nX:1", _search_param),
+        ("search\n", _search_param),
+        ("search\x00x", _search_param),
         # hashes
         ("$$d909c290d0fb1ca068ffaddf22cbd0", _hashes),
         ("449e3b6ffd9b484c5c645321edd4d61$", _wazuh_key),
@@ -155,6 +158,10 @@ def test_is_safe_path():
     assert not is_safe_path("/api/configuration/api.yaml", basedir="non-existent", relative=False)
     assert not is_safe_path("/..")
     assert not is_safe_path("\\..")
+    # A NUL byte is refused, never raised from os.path.realpath() (a 500 instead of a 400).
+    assert not is_safe_path("\0")
+    assert not is_safe_path("a\0.wpk", relative=False)
+    assert not is_safe_path("/var/a\0.wpk", relative=False)
 
 
 @pytest.mark.parametrize("value", [None, 123, ["1"], {"id": "1"}])
@@ -167,6 +174,11 @@ def test_format_agent_id_rejects_non_string(value):
     "value, format",
     [
         ("test.33alphanumeric:", "alphanumeric"),
+        ("192.168.1.10", "ip_filter"),
+        ("192.168.1.0/24", "ip_filter"),
+        ("fd00:abcd::1", "ip_filter"),
+        ("fd00:abcd::/64", "ip_filter"),
+        ("any", "ip_filter"),
         ("cGVwZQ==", "base64"),
         ("AB0264EA00FD9BCDCF1A5B88BC1BDEA4", "hash"),
         ("file_test-33.xml", "names"),
@@ -202,6 +214,8 @@ def test_validation_json_ok(value, format):
     "value, format",
     [
         ("~test.33alphanumeric:", "alphanumeric"),
+        ("10.0.0.0/24;", "ip_filter"),
+        ("10.0.0.*", "ip_filter"),
         ("cGVwZQ===", "base64"),
         ("AB0264EA00FD9BCDCF1A5B88BC1BDEA4.", "hash"),
         ("../../file_test-33.xml", "names"),
@@ -212,6 +226,13 @@ def test_validation_json_ok(value, format):
         ("2147483648", "agent_id"),
         ("4294967296", "agent_id"),
         ("!/var/wazuh/test", "path"),
+        # NUL bytes: wpk_repo and upgrade_custom's file_path
+        ("\0", "path"),
+        ("a\0b", "path"),
+        ("packages.wazuh.com\0", "path"),
+        ("\0", "wpk_path"),
+        ("a\0.wpk", "wpk_path"),
+        ("/var/a\0.wpk", "wpk_path"),
         ("test,.&", "search"),
         ("+field&", "sort"),
         ("-field;+field.subfield", "sort"),

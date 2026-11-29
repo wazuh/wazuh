@@ -2,7 +2,6 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-import binascii
 import ipaddress
 import json
 import hashlib
@@ -11,10 +10,11 @@ import logging
 import base64
 import jwt
 import asyncio
+import anyio
 
 from typing import Optional
 
-from starlette.requests import Request
+from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.middleware.cors import CORSMiddleware
@@ -61,7 +61,7 @@ AUTH_CONTEXT_NOT_LOGGED = '<authorization context not logged; see hash_auth_cont
 
 # API secure headers
 server = Server().set("Wazuh")
-csp = ContentSecurityPolicy().set('none')
+csp = ContentSecurityPolicy().default_src("'none'").frame_ancestors("'none'")
 xfo = XFrameOptions().deny()
 secure_headers = Secure(server=server, csp=csp, xfo=xfo)
 
@@ -76,9 +76,109 @@ general_request_lock = asyncio.Lock()
 
 # Rolling-window length used by the general_request_stats buckets below
 RATE_LIMIT_WINDOW_SECONDS = 60
+# Error code of the authenticated request limit, and the scope `extensions` key recording which limit refused a request
+AUTHENTICATED_RATE_LIMIT_CODE = 6001
+RATE_LIMIT_CODE_KEY = 'wazuh_rate_limit_code'
 
 # Prefix length an IPv6 client is grouped by in the pre-authentication limiters
 CLIENT_IPV6_PREFIX = 64
+
+# Longest user name the login lockout keys on, the API's own limit for a user name
+LOGIN_USERNAME_MAX_LENGTH = 64
+
+# How many times `max_login_attempts` a client may fail across all user names before it is blocked
+# for all of them
+LOGIN_CLIENT_ATTEMPTS_FACTOR = 10
+# ASGI scope key of the marker `CheckBlockedIP` sets on a counted login, so its attempt is released at most once.
+LOGIN_ATTEMPT_SCOPE_KEY = 'wazuh.login_attempt'
+
+# A client over its rate limit gets a 429 per request, and a blocked one a 403 per login; the WARNING naming it is
+# written at most once per this many seconds for each key (see `warn_rate_limited` and `check_blocked_ip`), with the
+# count of the refusals in between.
+RATE_LIMIT_WARNING_INTERVAL_SECONDS = 60
+# Most keys that interval is tracked for at once.
+RATE_LIMIT_WARNING_MAX_KEYS = 10000
+rate_limit_warnings: dict = {}
+
+
+def warn_throttled(key: tuple, message: str):
+    """Log `message` as a WARNING at most once per interval for `key`.
+
+    The calls that are not logged are counted and reported on the next warning for the same key.
+
+    Parameters
+    ----------
+    key : tuple
+        What the warning is throttled by.
+    message : str
+        Warning to log.
+    """
+    now = time.time()
+    entry = rate_limit_warnings.get(key)
+    if entry is not None and now - entry['since'] < RATE_LIMIT_WARNING_INTERVAL_SECONDS:
+        entry['suppressed'] += 1
+        return
+
+    suppressed = entry['suppressed'] if entry is not None else 0
+    if entry is None and len(rate_limit_warnings) >= RATE_LIMIT_WARNING_MAX_KEYS:
+        for expired in [k for k, v in rate_limit_warnings.items()
+                        if now - v['since'] >= RATE_LIMIT_WARNING_INTERVAL_SECONDS]:
+            del rate_limit_warnings[expired]
+        if len(rate_limit_warnings) >= RATE_LIMIT_WARNING_MAX_KEYS:
+            rate_limit_warnings.clear()
+    rate_limit_warnings[key] = {'since': now, 'suppressed': 0}
+
+    if suppressed:
+        message += f' {suppressed} more request(s) refused since the previous warning.'
+    logger.warning(message)
+
+
+def rate_limited(request: Request, code: int) -> MaxRequestsException:
+    """Build the 429 for `request` and record which limit refused it, for `access_log`.
+
+    The record goes into the scope's `extensions`, the dict `WazuhAccessLoggerMiddleware` creates before dispatching,
+    which every copy of the scope shares.
+
+    Parameters
+    ----------
+    request : Request
+        Request refused.
+    code : int
+        Wazuh error code of the limit hit (6001 authenticated, 6005 unauthenticated).
+
+    Returns
+    -------
+    MaxRequestsException
+        Exception to raise.
+    """
+    extensions = request.scope.get('extensions')
+    if isinstance(extensions, dict):
+        extensions[RATE_LIMIT_CODE_KEY] = code
+    return MaxRequestsException(code=code)
+
+
+def warn_rate_limited(host: str, user: str, authenticated: bool = True):
+    """Log that a client was refused for exceeding the request rate, at most once per interval.
+
+    An authenticated caller is tracked per client and user. An unauthenticated one is tracked per client only (see
+    `get_client_key`): the user it claims is whatever it sent, so keying on it would let a caller rotating names get a
+    WARNING per request.
+
+    Parameters
+    ----------
+    host : str
+        Client address.
+    user : str
+        User the request was made as, or claimed.
+    authenticated : bool
+        Whether the API authenticated the caller.
+    """
+    if authenticated:
+        warn_throttled(('rate', host, user),
+                       f'Maximum number of requests per minute reached. IP: {host}. User: {user}.')
+    else:
+        warn_throttled(('rate', get_client_key(host)),
+                       f'Maximum number of unauthenticated requests per minute reached. IP: {host}.')
 
 
 def get_client_key(host: str) -> str:
@@ -253,7 +353,7 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
     if body_read and (log_body or path == RUN_AS_LOGIN_ENDPOINT):
         try:
             body = await request.json()
-        except RecursionError:
+        except (ClientDisconnect, ValueError, RecursionError):
             body = {}
 
     # Neither the query nor the body is masked here. `custom_logging` redacts both, recursively
@@ -266,7 +366,12 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
         try:
             auth_type, user_passw = AbstractSecurityHandler.get_auth_header_value(request)
             if auth_type == 'basic':
-                user, _ = base64.b64decode(user_passw).decode("latin1").split(":", 1)
+                # A credential with no colon -- including a value that decodes to nothing, as
+                # non-alphabet characters are discarded -- names no user. connexion refuses it with a
+                # 401; it must not be turned into a 500 here, after the response was produced.
+                user, separator, _ = base64.b64decode(user_passw).decode("latin1").partition(":")
+                if not separator:
+                    user = UNKNOWN_USER_STRING
             elif auth_type == 'bearer':
                 s = jwt.decode(user_passw, generate_keypair()[1],
                             algorithms=[JWT_ALGORITHM],
@@ -275,10 +380,11 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
                 user = s['sub']
                 if HASH_AUTH_CONTEXT_KEY in s:
                     hash_auth_context = s[HASH_AUTH_CONTEXT_KEY]
-        # `WazuhInternalError` covers a keypair that could not be read (6003). This runs after the
-        # response has already been produced, so a transient failure here must degrade the logged
-        # username, never turn a served response into a 500.
-        except (KeyError, IndexError, binascii.Error, jwt.exceptions.PyJWTError, OAuthProblem,
+        # `WazuhInternalError` covers a keypair that could not be read (6003), and `RecursionError` a
+        # token header nested too deep for the JSON decoder, which PyJWT does not wrap in a PyJWTError.
+        # This runs after the response has already been produced, so a transient failure here must
+        # degrade the logged username, never turn a served response into a 500.
+        except (KeyError, IndexError, ValueError, RecursionError, jwt.exceptions.PyJWTError, OAuthProblem,
                 WazuhInternalError):
             user = UNKNOWN_USER_STRING
 
@@ -313,19 +419,62 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
 
     custom_logging(user, host, method, path, query, body, time_diff, response.status_code,
                    hash_auth_context=hash_auth_context, headers=headers)
-    if response.status_code == 403 and \
-        path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} and \
-            method in {'GET', 'POST'}:
-        logger.warning(f'IP blocked due to exceeded number of logins attempts: {host}')
+    # A blocked client (6000) is logged where the block is enforced, `check_blocked_ip`: a 403 here can
+    # equally be an RBAC or run_as refusal.
     if response.status_code == 429:
-        logger.warning(f'Maximum number of requests per minute reached. IP: {host}. User: {user}.')
+        # A request refused by the authenticated limit before authentication ran (its bucket was already
+        # exhausted) has no identity in the context, but it is an authenticated caller's: go by the limit hit.
+        extensions = request.scope.get('extensions') if hasattr(request, 'scope') else None
+        rate_limit_code = extensions.get(RATE_LIMIT_CODE_KEY) if isinstance(extensions, dict) else None
+        authenticated = log_body if rate_limit_code is None else rate_limit_code == AUTHENTICATED_RATE_LIMIT_CODE
+        warn_rate_limited(host, user, authenticated=authenticated)
 
 
-async def check_blocked_ip(request: Request):
-    """Blocks/unblocks the IPs that are requesting an API token, counting the attempt.
+def get_login_attempt_key(request: Request) -> tuple:
+    """Return the key the login lockout counts `request` under: its client key and the user it names.
 
-    Attempts are counted per client key (see `get_client_key`), so an IPv6 client is limited by
-    its /64 rather than by each address it can rotate through.
+    Every client on the manager host, the dashboard included, logs in from the same address, so
+    keying on the address alone let failures for any user lock out all of them. The user is the one
+    in the Basic credentials, as sent, since no attempt has been authenticated yet; it is truncated so
+    that a caller varying it cannot grow an entry, and a request without readable Basic credentials
+    is counted under an empty name.
+
+    Parameters
+    ----------
+    request : Request
+        HTTP request.
+
+    Returns
+    -------
+    tuple
+        Client key (see `get_client_key`) and user name.
+    """
+    user = ''
+    try:
+        auth_type, credentials = AbstractSecurityHandler.get_auth_header_value(request)
+        if auth_type == 'basic':
+            user = base64.b64decode(credentials).decode('latin1').split(':', 1)[0]
+    except (KeyError, IndexError, ValueError, OAuthProblem):
+        pass
+    return get_client_key(request.client.host), user[:LOGIN_USERNAME_MAX_LENGTH]
+
+
+def _login_attempt_limits(request: Request, max_login_attempts: int) -> dict:
+    """Map each lockout key `request` is counted under to its limit: the client and user (see
+    `get_login_attempt_key`), and the client across all users (user `None`)."""
+    client, user = get_login_attempt_key(request)
+    return {(client, user): max_login_attempts,
+            (client, None): max_login_attempts * LOGIN_CLIENT_ATTEMPTS_FACTOR}
+
+
+async def check_blocked_ip(request: Request) -> dict:
+    """Blocks/unblocks the clients that are requesting an API token, counting the attempt.
+
+    Attempts are counted per client key and user (see `get_login_attempt_key`), so an IPv6 client
+    is limited by its /64 rather than by each address it can rotate through, and failures for one
+    user do not block another one logging in from the same address. They are also counted per
+    client key across all users, under a limit `LOGIN_CLIENT_ATTEMPTS_FACTOR` times higher, which
+    bounds what a client trying many user names can guess and keep in memory.
 
     The attempt is counted in the same locked section that checks the block, before the
     request is dispatched to authentication, so concurrent requests observe each other's
@@ -335,25 +484,30 @@ async def check_blocked_ip(request: Request):
     ----------
     request : Request
         HTTP request.
-    block_time : int
-        Block time used to decide if the IP is going to be unlocked.
 
+    Returns
+    -------
+    dict
+        The window each key's attempt was counted in (its entry's timestamp), for `settle_login_attempt`.
     """
     global ip_block, ip_stats
     access_conf = configuration.api_conf['access']
     block_time = access_conf['block_time']
-    max_login_attempts = access_conf['max_login_attempts']
-    host = get_client_key(request.client.host)
+    limits = _login_attempt_limits(request, access_conf['max_login_attempts'])
 
     async with ip_lock:
-        try:
-            if get_utc_now().timestamp() - block_time >= ip_stats[host]['timestamp']:
-                del ip_stats[host]
-                ip_block.remove(host)
-        except (KeyError, ValueError):
-            pass
+        now = get_utc_now().timestamp()
+        for key in limits:
+            if key in ip_stats and now - block_time >= ip_stats[key]['timestamp']:
+                del ip_stats[key]
+                ip_block.discard(key)
 
-        if host in ip_block:
+        if any(key in ip_block for key in limits):
+            host = request.client.host if request.client else ''
+            # Once per interval per client: the user is the one claimed, so it cannot key the throttle.
+            warn_throttled(('blocked', get_login_attempt_key(request)[0]),
+                           f'IP blocked due to exceeded number of logins attempts: {host}. '
+                           f'User: {get_login_attempt_key(request)[1]!r}.')
             raise BlockedIPException(
                 status=403,
                 title="Permission Denied",
@@ -361,22 +515,38 @@ async def check_blocked_ip(request: Request):
                        "to a high number of login attempts"
             )
 
-        # The timestamp is only set when the entry is created so `block_time` counts from the first attempt.
-        if host not in ip_stats:
-            ip_stats[host] = {'attempts': 1, 'timestamp': get_utc_now().timestamp()}
-        else:
-            ip_stats[host]['attempts'] += 1
+        for key, limit in limits.items():
+            # The timestamp is only set when the entry is created so `block_time` counts from the first attempt.
+            if key not in ip_stats:
+                ip_stats[key] = {'attempts': 1, 'timestamp': now}
+            else:
+                ip_stats[key]['attempts'] += 1
 
-        if ip_stats[host]['attempts'] >= max_login_attempts:
-            ip_block.add(host)
+            if ip_stats[key]['attempts'] >= limit:
+                ip_block.add(key)
+
+        return {key: ip_stats[key]['timestamp'] for key in limits}
+
+
+def _login_attempt_marker(request: Request) -> Optional[dict]:
+    """The marker `CheckBlockedIP` leaves in the ASGI scope of a login it counted, or None.
+
+    It is a dict, so the shallow scope copies connexion makes downstream still share it with the
+    controller's request."""
+    scope = getattr(request, 'scope', None)
+    return scope.get(LOGIN_ATTEMPT_SCOPE_KEY) if isinstance(scope, dict) else None
 
 
 async def settle_login_attempt(request: Request):
-    """Release the attempt reserved by `check_blocked_ip` for a successful login.
+    """Release the attempt reserved by `check_blocked_ip` for a login that was not a credential failure.
 
-    Only failed login attempts should count towards `max_login_attempts`, so a
-    successful authentication releases the attempt that was counted at the gate
-    before credential validation ran.
+    Only failed credential checks count towards `max_login_attempts`: a successful authentication
+    (the login controllers) and a login refused before or after its credentials were judged
+    (`CheckBlockedIP`: 6006 login queue full, 6001 rate limit, any other non-401 error, a cancelled
+    request) release
+    the attempt that was counted at the gate. An attempt is released at most once per request, and
+    only from the window it was counted in: if that entry expired while the request was in flight,
+    the entry now under the key holds other requests' attempts and is left alone.
 
     Parameters
     ----------
@@ -384,30 +554,39 @@ async def settle_login_attempt(request: Request):
         HTTP request.
     """
     global ip_block, ip_stats
-    max_login_attempts = configuration.api_conf['access']['max_login_attempts']
-    host = get_client_key(request.client.host)
+    marker = _login_attempt_marker(request)
+    limits = _login_attempt_limits(request, configuration.api_conf['access']['max_login_attempts'])
 
     async with ip_lock:
-        if host not in ip_stats:
-            return
+        # Marked only once the lock is held, and nothing below awaits: a release interrupted while it
+        # waited for the lock has released nothing, so it must not look settled.
+        if marker is not None:
+            if marker['settled']:
+                return
+            marker['settled'] = True
+        windows = marker.get('windows') if marker is not None else None
+        for key, limit in limits.items():
+            if key not in ip_stats:
+                continue
+            if isinstance(windows, dict) and windows.get(key) != ip_stats[key]['timestamp']:
+                continue
 
-        attempts = ip_stats[host]['attempts'] - 1
-        # An entry with no outstanding attempts is dropped so the next window starts at the next attempt.
-        if attempts > 0:
-            ip_stats[host]['attempts'] = attempts
-        else:
-            del ip_stats[host]
-        if attempts < max_login_attempts:
-            ip_block.discard(host)
+            attempts = ip_stats[key]['attempts'] - 1
+            # An entry with no outstanding attempts is dropped so the next window starts at the next attempt.
+            if attempts > 0:
+                ip_stats[key]['attempts'] = attempts
+            else:
+                del ip_stats[key]
+            if attempts < limit:
+                ip_block.discard(key)
 
 
 async def charge_unauthenticated_request(request: Request, max_requests: int, error_code: int) -> int:
     """Charge and check the unauthenticated bucket of the client's key (see `get_client_key`).
 
-    Only ever called from `CheckRateLimitsMiddleware`'s `except Unauthorized` branch — reaching
-    this function is itself proof this specific request just failed authentication. A request
-    that goes on to authenticate successfully never calls this at all (see
-    `charge_authenticated_request` instead), so unauthenticated/failed-auth noise sharing an
+    Called through `charge_request` once a request has failed authentication, or reached a
+    `security: []` operation. A request that authenticates successfully never calls this at all
+    (see `charge_authenticated_request` instead), so unauthenticated/failed-auth noise sharing an
     address can never deny an authenticated caller: there is no pre-auth reservation for a
     successful request to get caught behind.
 
@@ -448,11 +627,8 @@ async def charge_unauthenticated_request(request: Request, max_requests: int, er
 async def charge_authenticated_request(request: Request, max_requests: int, error_code: int) -> int:
     """Charge and check `request.client.host`'s authenticated bucket.
 
-    Only ever called from `CheckAuthenticatedRateLimitMiddleware` once it has confirmed the
-    request actually carries an authenticated identity (`connexion_context['user']`) — a request
-    that reached that middleware without one, including one that never went through
-    `SecurityMiddleware` at all, is charged into the unauthenticated bucket instead, so reaching
-    this function specifically is genuine proof of a successful authentication.
+    Called through `charge_request` only for a request that authenticated successfully, so
+    reaching this function is genuine proof of a successful authentication.
 
     Parameters
     ----------
@@ -525,6 +701,68 @@ async def is_authenticated_bucket_exhausted(request: Request, max_requests: int)
         return bucket['count'] >= max_requests
 
 
+def matched_operation(request: Request) -> Optional[str]:
+    """Return the operation connexion's router matched `request` to, or None if no operation declares its path
+    and method.
+
+    Parameters
+    ----------
+    request : Request
+        HTTP request.
+
+    Returns
+    -------
+    Optional[str]
+        `operation_id` of the matched operation.
+    """
+    return ((request.scope.get('extensions') or {}).get('connexion_routing') or {}).get('operation_id')
+
+
+async def refuse_before_authentication(request: Request) -> int:
+    """Return the error code `CheckRateLimitsMiddleware` refuses `request` with before authentication runs.
+
+    That middleware is registered only while `max_unauthenticated_request_per_minute` is set, so nothing is refused
+    otherwise.
+
+    Parameters
+    ----------
+    request : Request
+        HTTP request.
+
+    Returns
+    -------
+    int
+        `AUTHENTICATED_RATE_LIMIT_CODE` while the client's authenticated bucket is exhausted, else 0.
+    """
+    access = configuration.api_conf['access']
+    if access['max_unauthenticated_request_per_minute'] and \
+            await is_authenticated_bucket_exhausted(request, access['max_request_per_minute']):
+        return AUTHENTICATED_RATE_LIMIT_CODE
+    return 0
+
+
+async def charge_request(request: Request, authenticated: bool) -> int:
+    """Charge `request` to the bucket its authentication outcome selects.
+
+    Parameters
+    ----------
+    request : Request
+        HTTP request.
+    authenticated : bool
+        Whether the request carries an identity the API accepted.
+
+    Returns
+    -------
+    int
+        0 if the request is allowed, else the error code to refuse it with.
+    """
+    access = configuration.api_conf['access']
+    if authenticated:
+        return await charge_authenticated_request(request, access['max_request_per_minute'],
+                                                  AUTHENTICATED_RATE_LIMIT_CODE)
+    return await charge_unauthenticated_request(request, access['max_unauthenticated_request_per_minute'], 6005)
+
+
 async def cleanup_general_request_stats(now: float = None) -> None:
     """Prune host entries from general_request_stats whose buckets have all expired.
 
@@ -594,43 +832,35 @@ class CheckRateLimitsMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Reject a request already over its authenticated ceiling before auth runs; otherwise
         charge the unauthenticated bucket only for a request that just failed authentication."""
-        max_requests = configuration.api_conf['access']['max_request_per_minute']
-        if await is_authenticated_bucket_exhausted(request, max_requests):
-            raise MaxRequestsException(code=6001)
+        if error_code := await refuse_before_authentication(request):
+            raise rate_limited(request, error_code)
 
         try:
             return await call_next(request)
         except Unauthorized:
-            max_unauthenticated = configuration.api_conf['access']['max_unauthenticated_request_per_minute']
-            error_code = await charge_unauthenticated_request(request, max_unauthenticated, 6005)
-            if error_code:
-                raise MaxRequestsException(code=error_code)
+            if error_code := await charge_request(request, authenticated=False):
+                raise rate_limited(request, error_code)
             raise
 
 
 class CheckAuthenticatedRateLimitMiddleware(BaseHTTPMiddleware):
     """Rate Limits Middleware (post-security). Registered at BEFORE_VALIDATION, i.e. immediately
     after connexion's SecurityMiddleware. Charges the authenticated bucket only when the request
-    actually carries an authenticated identity; anything else that reaches here - a `security: []`
-    operation, or a request whose path/method matched no operation at all and so never went
-    through SecurityMiddleware in the first place - is charged into the smaller unauthenticated
-    bucket instead, mirroring a genuine auth failure.
+    actually carries an authenticated identity; a `security: []` operation is charged into the
+    smaller unauthenticated bucket instead, mirroring a genuine auth failure. A request whose
+    path matched no operation never went through SecurityMiddleware and is left uncharged:
+    `http_error_handler` charges it once it has checked the token.
     """
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """Charge the bucket matching the request's actual auth outcome and enforce its ceiling."""
-        context = (request.scope.get('extensions') or {}).get('connexion_context') or {}
-        if not context.get('user'):
-            max_unauthenticated = configuration.api_conf['access']['max_unauthenticated_request_per_minute']
-            error_code = await charge_unauthenticated_request(request, max_unauthenticated, 6005)
-        else:
-            max_requests = configuration.api_conf['access']['max_request_per_minute']
-            error_code = await charge_authenticated_request(request, max_requests, 6001)
-
-        if error_code:
-            raise MaxRequestsException(code=error_code)
-        else:
+        if matched_operation(request) is None:
             return await call_next(request)
+
+        context = (request.scope.get('extensions') or {}).get('connexion_context') or {}
+        if error_code := await charge_request(request, authenticated=bool(context.get('user'))):
+            raise rate_limited(request, error_code)
+        return await call_next(request)
 
 
 class CheckAuthContextSizeMiddleware(BaseHTTPMiddleware):
@@ -677,14 +907,38 @@ class CheckAuthContextSizeMiddleware(BaseHTTPMiddleware):
 
 
 class CheckBlockedIP(BaseHTTPMiddleware):
-    """Rate Limits Middleware."""
+    """Login lockout middleware: counts every login attempt at the gate, and releases it again
+    unless the request ended in a credential failure (`Unauthorized`, a 401)."""
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        """"Update and check if the client IP is locked."""
-        if request.url.path in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} \
-           and request.method in {'GET', 'POST'}:
-            await check_blocked_ip(request)
-        return await call_next(request)
+        """"Update and check if the client IP is locked.
+
+        A login refused for any other reason (the login queue being full, 6006; the authenticated
+        rate limit, 6001; an error after the credentials were accepted) did not fail its
+        credentials, so its attempt is released: otherwise concurrent logins with the right
+        password lock their own user out. The 6005 rate limit is only raised above this layer for
+        a request that already failed authentication, which stays counted.
+        """
+        if request.url.path not in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} \
+           or request.method not in {'GET', 'POST'}:
+            return await call_next(request)
+
+        windows = await check_blocked_ip(request)
+        request.scope[LOGIN_ATTEMPT_SCOPE_KEY] = {'settled': False, 'windows': windows}
+        try:
+            return await call_next(request)
+        except Unauthorized:
+            raise
+        except Exception:
+            await settle_login_attempt(request)
+            raise
+        except asyncio.CancelledError:
+            # A cancelled login (the client went away, the request timed out) did not fail its
+            # credentials either. The release waits for `ip_lock`, and a cancel scope delivers the
+            # cancellation again at every await, so it runs shielded.
+            with anyio.CancelScope(shield=True):
+                await settle_login_attempt(request)
+            raise
 
 
 class WazuhAccessLoggerMiddleware(BaseHTTPMiddleware):
@@ -737,7 +991,14 @@ class WazuhAccessLoggerMiddleware(BaseHTTPMiddleware):
         content_length = get_declared_content_length(request)
         if content_length is not None and 0 < content_length <= max_cached_body:
             # Related to https://github.com/wazuh/wazuh/issues/24060.
-            await request.body()
+            try:
+                await request.body()
+            except ClientDisconnect:
+                # Keep the request flowing through authentication and rate limiting even when the
+                # peer disappears before sending its declared body. BaseHTTPMiddleware replays this
+                # cached empty body downstream, so neither the endpoint nor access_log reads the
+                # disconnected receive channel again.
+                request._body = b''
 
         response = await call_next(request)
 
@@ -786,6 +1047,10 @@ class CheckExpectHeaderMiddleware(BaseHTTPMiddleware):
         the body it announces that is too large, and 413 is the status every other size ceiling in
         this API answers with.
 
+        A request that matched no operation is not judged: it skipped the security handler and nothing
+        reads its body, so refusing it here would answer an unauthenticated caller 417 or 413 where a
+        declared route answers 401.
+
         Parameters
         ----------
             request : Request
@@ -805,7 +1070,7 @@ class CheckExpectHeaderMiddleware(BaseHTTPMiddleware):
             If the request declares a body above `max_upload_size`.
         """
 
-        if 'Expect' not in request.headers:
+        if 'Expect' not in request.headers or matched_operation(request) is None:
             response = await call_next(request)
             return response
         else:
@@ -818,9 +1083,11 @@ class CheckExpectHeaderMiddleware(BaseHTTPMiddleware):
                 content_length = int(request.headers["Content-Length"])
                 max_upload_size = configuration.api_conf["max_upload_size"]
                 if max_upload_size and content_length > max_upload_size:
+                    # The path is percent-decoded and comes from a client that may not be authenticated
+                    # (an unmatched route skips SecurityMiddleware): escape it, as the access log does.
                     logger.warning(
                         "Rejected a request to %s: Maximum content size limit (%s) exceeded (%s bytes declared)",
-                        request.scope.get('path', ''), max_upload_size, content_length)
+                        escape_control_chars(request.scope.get('path', '')), max_upload_size, content_length)
                     raise PayloadTooLargeException(
                         title="Request Entity Too Large",
                         detail=f"Maximum content size limit ({max_upload_size}) exceeded "
@@ -828,6 +1095,23 @@ class CheckExpectHeaderMiddleware(BaseHTTPMiddleware):
 
         response = await call_next(request)
         return response
+
+
+class StripTrailingSlashMiddleware:
+    """Route `/path/` as `/path`.
+
+    starlette's router answers a declared path written with a trailing slash with a 307 before
+    security runs, so it would tell an unauthenticated caller which routes exist. connexion does
+    not expose the router's `redirect_slashes`.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] == 'http' and scope['path'] != '/' and scope['path'].endswith('/'):
+            scope = {**scope, 'path': scope['path'].rstrip('/') or '/'}
+        await self.app(scope, receive, send)
 
 
 # Methods a CORS preflight is answered for: every method spec.yaml declares. Without it CORSMiddleware
@@ -899,6 +1183,9 @@ def setup_middlewares(app: AsyncApp):
     app.add_middleware(CheckExpectHeaderMiddleware, MiddlewarePosition.BEFORE_VALIDATION)
     app.add_middleware(CheckBlockedIP, MiddlewarePosition.BEFORE_SECURITY)
     app.add_middleware(CheckAuthContextSizeMiddleware, MiddlewarePosition.BEFORE_SECURITY)
+    # Outermost, so that the access log and the error handlers see the same path as every layer
+    # below, which compare it with the login endpoints
+    app.add_middleware(StripTrailingSlashMiddleware, MiddlewarePosition.BEFORE_EXCEPTION)
     app.add_middleware(WazuhAccessLoggerMiddleware, MiddlewarePosition.BEFORE_EXCEPTION)
     app.add_middleware(SecureHeadersMiddleware, MiddlewarePosition.BEFORE_EXCEPTION)
 

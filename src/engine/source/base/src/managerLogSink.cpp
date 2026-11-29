@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <mutex>
@@ -81,6 +82,13 @@ void fillDefaults(base::logging::ManagerLogDeps& deps)
         deps.open = [](const char* path, int flags, mode_t mode)
         {
             return ::open(path, flags, mode);
+        };
+    }
+    if (!deps.fstat)
+    {
+        deps.fstat = [](int fd, struct stat* buf)
+        {
+            return ::fstat(fd, buf);
         };
     }
     if (!deps.fchown)
@@ -191,25 +199,90 @@ void appendJsonString(std::string& out, std::string_view str)
     out.push_back('"');
 }
 
+/// Append the message of a plain line with the rules of the C logger's write_plain_message, so a message takes one
+/// line whatever it holds: a control byte is escaped (\n, \r, \t, else \xNN) and a trailing line break is dropped.
+void appendPlainText(std::string& out, std::string_view text)
+{
+    static constexpr char HEX[] = "0123456789abcdef";
+
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
+    {
+        text.remove_suffix(1);
+    }
+
+    for (const char c : text)
+    {
+        const auto byte = static_cast<unsigned char>(c);
+        switch (c)
+        {
+            case '\n': out.append("\\n"); break;
+            case '\r': out.append("\\r"); break;
+            case '\t': out.append("\\t"); break;
+            default:
+                if (byte < 0x20 || byte == 0x7f)
+                {
+                    out.append("\\x");
+                    out.push_back(HEX[byte >> 4]);
+                    out.push_back(HEX[byte & 0x0F]);
+                }
+                else
+                {
+                    out.push_back(c);
+                }
+                break;
+        }
+    }
+}
+
+/// Keep @p fd only when it is a lone regular file (the C logger's w_openat_nofollow_vetted rule): O_NOFOLLOW rules
+/// out a link at the last component and O_NONBLOCK a FIFO without a reader, but not a FIFO with one, a device or a
+/// hard link to another file.
+/// @return @p fd, or -1 after closing it.
+int vetLogFile(const base::logging::ManagerLogDeps& deps, int fd)
+{
+    if (fd < 0)
+    {
+        return fd;
+    }
+    struct stat st {};
+    if (deps.fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1)
+    {
+        (void)deps.close(fd);
+        // The engine runs with stderr on /dev/null, so warn once so a refused log is not a silent blackout.
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set())
+        {
+            (void)std::fprintf(stderr,
+                               "wazuh-engine: not writing a log file: it must be a lone regular file, "
+                               "not a symlink, FIFO, device or hard-linked file\n");
+        }
+        return -1;
+    }
+    return fd;
+}
+
 /// Open a log file for appending, creating it (0660, group of the manager when root) if it does not exist.
+/// logs/ is writable by the service account, which can plant a link, hard link or FIFO at the log's name, and the
+/// engine logs as root until it drops privileges: the name is never followed as a link and only a lone regular file is
+/// written. O_NONBLOCK makes no difference to a regular file's writes.
 /// @return The descriptor, or -1 (the line is dropped for this destination).
 int openLogFile(const base::logging::ManagerLogOptions& options,
                 const base::logging::ManagerLogDeps& deps,
                 const std::string& path)
 {
-    constexpr int APPEND_FLAGS = O_WRONLY | O_APPEND | O_CLOEXEC;
+    constexpr int APPEND_FLAGS = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
 
     int fd = deps.open(path.c_str(), APPEND_FLAGS, 0);
     if (fd >= 0 || errno != ENOENT)
     {
-        return fd;
+        return vetLogFile(deps, fd);
     }
 
-    fd = deps.open(path.c_str(), APPEND_FLAGS | O_CREAT | O_EXCL, LOG_FILE_MODE);
+    fd = vetLogFile(deps, deps.open(path.c_str(), APPEND_FLAGS | O_CREAT | O_EXCL, LOG_FILE_MODE));
     if (fd < 0)
     {
         // Somebody else created it in between: append to theirs
-        return errno == EEXIST ? deps.open(path.c_str(), APPEND_FLAGS, 0) : -1;
+        return errno == EEXIST ? vetLogFile(deps, deps.open(path.c_str(), APPEND_FLAGS, 0)) : -1;
     }
 
     // Failures of fchmod/fchown keep the file: the line is still written.
@@ -280,7 +353,9 @@ std::string formatPlainLine(std::string_view now, std::string_view tag, std::str
 {
     std::string line;
     line.reserve(now.size() + tag.size() + level.size() + text.size() + 6);
-    line.append(now).append(" ").append(tag).append(": ").append(level).append(": ").append(text).append("\n");
+    line.append(now).append(" ").append(tag).append(": ").append(level).append(": ");
+    appendPlainText(line, text);
+    line.append("\n");
     return line;
 }
 
@@ -355,7 +430,9 @@ void write(
                 plain.append("[").append(std::to_string(pid)).append("] ");
                 plain.append(fileName).append(":").append(std::to_string(line));
                 plain.append(" at ").append(funcName).append("(): ");
-                plain.append(plainLevel(lvl)).append(": ").append(text).append("\n");
+                plain.append(plainLevel(lvl)).append(": ");
+                appendPlainText(plain, text);
+                plain.append("\n");
             }
             else
             {

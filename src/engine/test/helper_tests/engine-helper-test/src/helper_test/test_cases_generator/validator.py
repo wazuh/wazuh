@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-from helper_test.test_cases_generator.parser import Parser
+from helper_test.test_cases_generator.parser import Parser, HELPER_TYPES, HELPER_GROUPS
 from helper_test.definition_types.utils import *
 from pathlib import Path
+
+
+# Python type of an expected value for each output type name
+PYTHON_TYPE_OF_OUTPUT = {
+    "string": str,
+    "number": (int, float),
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
 
 
 class Validator:
@@ -80,9 +90,9 @@ class Validator:
         if not self.parser.has_helper_type():
             sys.exit(
                 f"Helper {self.parser.get_name()}: the helper_type property is required")
-        if self.parser.get_helper_type() not in ["map", "filter", "transformation"]:
+        if self.parser.get_helper_type() not in HELPER_TYPES:
             sys.exit(
-                f"Helper {self.parser.get_name()}: invalid value for helper_type. allowed values are ['map', 'filter'', 'transformation']")
+                f"Helper {self.parser.get_name()}: invalid value for helper_type. allowed values are {list(HELPER_TYPES)}")
 
     def verify_skip(self):
         """
@@ -159,7 +169,10 @@ class Validator:
                 for argument in test.get("arguments", []):
                     if argument in self.parser.get_name_id_arguments():
                         count += 1
-                if count < self.parser.get_minimum_arguments():
+                # Optional arguments may be left out of a test
+                required = sum(1 for argument in (self.parser.get_arguments() or {}).values()
+                               if not argument.get("optional", False))
+                if count < required:
                     sys.exit(
                         f"Helper {self.parser.get_name()}: There are arguments in 'test' that were not defined")
 
@@ -183,6 +196,29 @@ class Validator:
         """
         if self.parser.get_helper_type() == "map":
             output = self.parser.get_output()
+            if isinstance(output["type"], list):
+                # Several output types (e.g. string or array): the expected value must match one of them
+                unknown = [t for t in output["type"] if t not in PYTHON_TYPE_OF_OUTPUT]
+                if unknown:
+                    sys.exit(
+                        f"Helper {self.parser.get_name()}: output types {unknown} are not supported")
+                if output.get("subset") is not None:
+                    sys.exit(
+                        f"Helper {self.parser.get_name()}: a subset is not supported with several output types")
+                allowed = tuple(PYTHON_TYPE_OF_OUTPUT[t] for t in output["type"])
+                for test in self.parser.get_tests() or []:
+                    if "expected" not in test:
+                        continue
+                    expected = test["expected"]
+                    # bool is a subclass of int: accept it only when boolean is one of the output types
+                    if isinstance(expected, bool):
+                        valid = "boolean" in output["type"]
+                    else:
+                        valid = isinstance(expected, allowed)
+                    if not valid:
+                        sys.exit(
+                            f"Helper {self.parser.get_name()}: expected type '{type(expected)}' is not one of the output types {output['type']}")
+                return
             new_type_ = convert_string_to_type(output["type"])
             new_subset = convert_string_to_subset(output.get("subset"))
             if not isinstance(new_type_, list):
@@ -256,6 +292,36 @@ class Validator:
         if "description" not in metadata:
             sys.exit(
                 f"Helper {self.parser.get_name()}: It is mandatory to define the 'description' property in metadata")
+        if "keywords" in metadata:
+            sys.exit(
+                f"Helper {self.parser.get_name()}: 'metadata.keywords' is no longer supported, replace it with 'metadata.group' (one of {list(HELPER_GROUPS)})")
+        if "group" not in metadata:
+            sys.exit(
+                f"Helper {self.parser.get_name()}: It is mandatory to define the 'group' property in metadata")
+        group = metadata["group"]
+        if not isinstance(group, str) or group not in HELPER_GROUPS:
+            sys.exit(
+                f"Helper {self.parser.get_name()}: invalid value for metadata.group. allowed values are {list(HELPER_GROUPS)}")
+        if "fails_when" not in metadata:
+            sys.exit(
+                f"Helper {self.parser.get_name()}: It is mandatory to define the 'fails_when' property in metadata")
+        fails_when = metadata["fails_when"]
+        if not isinstance(fails_when, list):
+            sys.exit(
+                f"Helper {self.parser.get_name()}: 'metadata.fails_when' must be a list of strings (empty when the helper cannot fail once built)")
+        for condition in fails_when:
+            if not isinstance(condition, str) or not condition.strip():
+                sys.exit(
+                    f"Helper {self.parser.get_name()}: every entry of 'metadata.fails_when' must be a non-empty string, got '{condition}'")
+        deletes_arguments = metadata.get("deletes_arguments", [])
+        if not isinstance(deletes_arguments, list) or any(not isinstance(a, str) for a in deletes_arguments):
+            sys.exit(
+                f"Helper {self.parser.get_name()}: 'metadata.deletes_arguments' must be a list of argument names")
+        declared = self.parser.get_arguments() or {}
+        for argument in deletes_arguments:
+            if argument not in declared:
+                sys.exit(
+                    f"Helper {self.parser.get_name()}: 'metadata.deletes_arguments' names '{argument}', which is not a declared argument")
 
     def verify_restrictions(self) -> None:
         """
@@ -316,7 +382,7 @@ class Validator:
                 for test in tests:
                     if 'target_field' not in test:
                         sys.exit(
-                            f"Helper {self.parser.get_name()}: 'target_field' atributte is requeried into 'test' for filter and transformation helpers")
+                            f"Helper {self.parser.get_name()}: 'target_field' attribute is required in 'test' for check and transform helpers")
 
     def evaluator(self, file_path: Path):
         """

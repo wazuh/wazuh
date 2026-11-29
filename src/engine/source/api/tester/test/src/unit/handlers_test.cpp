@@ -32,14 +32,14 @@ namespace
     return ::router::test::Entry {post};
 }
 
-httplib::Response makeOkResponse()
+httpsrv::Response makeOkResponse()
 {
     eEngine::GenericStatus_Response protoRes;
     protoRes.set_status(eEngine::ReturnStatus::OK);
     return userResponse<eEngine::GenericStatus_Response>(protoRes);
 }
 
-httplib::Response makeRunPostSuccessResponse(const std::string& jsonBody = R"({})", bool validOutput = true)
+httpsrv::Response makeRunPostSuccessResponse(const std::string& jsonBody = R"({})", bool validOutput = true)
 {
     eEngine::tester::RunPost_Response protoRes;
     protoRes.set_status(eEngine::ReturnStatus::OK);
@@ -69,7 +69,7 @@ struct LogtestDeleteCase
 {
     std::string name;
     std::function<void(MockTesterAPI&, cm::store::MockICMstore&)> mocker;
-    std::function<httplib::Response()> expectedResponse;
+    std::function<httpsrv::Response()> expectedResponse;
 };
 
 struct LogtestPostCase
@@ -77,7 +77,7 @@ struct LogtestPostCase
     std::string name;
     std::function<eEngine::tester::PublicRunPost_Request()> makeReq;
     std::function<void(MockTesterAPI&)> mocker;
-    std::function<httplib::Response()> expectedResponse;
+    std::function<httpsrv::Response()> expectedResponse;
     std::function<std::shared_ptr<schemf::IValidator>()> makeSchema;
 };
 
@@ -165,10 +165,8 @@ INSTANTIATE_TEST_SUITE_P(
         HandlerT(
             []()
             {
-                httplib::Request req;
-                req.body = "not json proto request";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json proto request", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionPost(tester); },
             []()
@@ -184,10 +182,8 @@ INSTANTIATE_TEST_SUITE_P(
             {
                 json::Json jsonReq;
                 jsonReq.setObject();
-                httplib::Request req;
-                req.body = jsonReq.str();
-                req.set_header("Content-Type", "plain/text");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", jsonReq.str(), {{"Content-Type", "plain/text"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionPost(tester); },
             []() { return userErrorResponse<eEngine::GenericStatus_Response>("Missing /session"); },
@@ -199,10 +195,8 @@ INSTANTIATE_TEST_SUITE_P(
                 json::Json jsonReq;
                 jsonReq.setObject("/session");
                 jsonReq.setInt(10, "/route/lifetime");
-                httplib::Request req;
-                req.body = jsonReq.str();
-                req.set_header("Content-Type", "plain/text");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", jsonReq.str(), {{"Content-Type", "plain/text"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionPost(tester); },
             []()
@@ -219,10 +213,8 @@ INSTANTIATE_TEST_SUITE_P(
                 jsonReq.setObject("/session");
                 jsonReq.setString("not-valid", "/session/namespaceId");
                 jsonReq.setInt(10, "/session/lifetime");
-                httplib::Request req;
-                req.body = jsonReq.str();
-                req.set_header("Content-Type", "plain/text");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", jsonReq.str(), {{"Content-Type", "plain/text"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionPost(tester); },
             []()
@@ -287,10 +279,8 @@ INSTANTIATE_TEST_SUITE_P(
         HandlerT(
             []()
             {
-                httplib::Request req;
-                req.body = "not json proto request";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json proto request", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionDelete(tester); },
             []()
@@ -306,14 +296,11 @@ INSTANTIATE_TEST_SUITE_P(
             {
                 json::Json jsonReq;
                 jsonReq.setObject();
-                httplib::Request req;
-                req.body = jsonReq.str();
-                req.set_header("Content-Type", "plain/text");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", jsonReq.str(), {{"Content-Type", "plain/text"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionDelete(tester); },
-            []()
-            { return userErrorResponse<eEngine::GenericStatus_Response>("Invalid name name: Name cannot be empty"); },
+            []() { return userErrorResponse<eEngine::GenericStatus_Response>("Invalid name: Name cannot be empty"); },
             [](auto&) {}),
         /***********************************************************************
          * SessionReload
@@ -351,10 +338,8 @@ INSTANTIATE_TEST_SUITE_P(
         HandlerT(
             []()
             {
-                httplib::Request req;
-                req.body = "not json proto request";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json proto request", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionReload(tester); },
             []()
@@ -370,14 +355,11 @@ INSTANTIATE_TEST_SUITE_P(
             {
                 json::Json jsonReq;
                 jsonReq.setObject();
-                httplib::Request req;
-                req.body = jsonReq.str();
-                req.set_header("Content-Type", "plain/text");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", jsonReq.str(), {{"Content-Type", "plain/text"}});
             },
             [](const std::shared_ptr<::router::ITesterAPI>& tester) { return sessionReload(tester); },
-            []()
-            { return userErrorResponse<eEngine::GenericStatus_Response>("Invalid name name: Name cannot be empty"); },
+            []() { return userErrorResponse<eEngine::GenericStatus_Response>("Invalid name: Name cannot be empty"); },
             [](auto&) {})));
 
 // TODO: add separate tests for routeGet tableGet and runPost (need more than one mock)
@@ -399,7 +381,7 @@ TEST_P(LogtestPostTest, Handler)
     auto protoReq = testCase.makeReq();
     auto req = createRequest<eEngine::tester::PublicRunPost_Request>(protoReq);
 
-    httplib::Response res;
+    httpsrv::Response res;
     handler(req, res);
 
     auto expected = testCase.expectedResponse();
@@ -511,7 +493,7 @@ INSTANTIATE_TEST_SUITE_P(
             []()
             {
                 return userErrorResponse<eEngine::tester::RunPost_Response>(
-                    "queue is required and must be non-zero (1..255)");
+                    "queue is required and must be non-zero (1..127)");
             },
             []() { return makeSchemaValidator(true); },
         },
@@ -533,7 +515,23 @@ INSTANTIATE_TEST_SUITE_P(
             },
             [](auto& tester) { EXPECT_CALL(tester, ingestTest(testing::_, testing::_)).Times(0); },
             []()
-            { return userErrorResponse<eEngine::tester::RunPost_Response>("Invalid queue: 300 (must be 1..255)"); },
+            { return userErrorResponse<eEngine::tester::RunPost_Response>("Invalid queue: 300 (must be 1..127)"); },
+            []() { return makeSchemaValidator(true); },
+        },
+        LogtestPostCase {
+            "QueueAbove127",
+            []()
+            {
+                eEngine::tester::PublicRunPost_Request protoReq;
+                protoReq.set_queue(128);
+                protoReq.set_location("/var/log/test");
+                protoReq.set_event("some event");
+                protoReq.set_trace_level("NONE");
+                return protoReq;
+            },
+            [](auto& tester) { EXPECT_CALL(tester, ingestTest(testing::_, testing::_)).Times(0); },
+            []()
+            { return userErrorResponse<eEngine::tester::RunPost_Response>("Invalid queue: 128 (must be 1..127)"); },
             []() { return makeSchemaValidator(true); },
         },
         LogtestPostCase {
@@ -610,6 +608,55 @@ INSTANTIATE_TEST_SUITE_P(
             [](auto& tester) { EXPECT_CALL(tester, ingestTest(testing::_, testing::_)).Times(0); },
             []()
             { return userErrorResponse<eEngine::tester::RunPost_Response>("event is required and cannot be empty"); },
+            []() { return makeSchemaValidator(true); },
+        },
+        // An absent trace level means NONE: no asset lookup, the event still runs
+        LogtestPostCase {
+            "TraceLevelAbsentMeansNone",
+            []()
+            {
+                eEngine::tester::PublicRunPost_Request protoReq;
+                protoReq.set_queue(1);
+                protoReq.set_location("/var/log/test");
+                protoReq.set_event("some event");
+                protoReq.set_space("test-session");
+                return protoReq;
+            },
+            [](auto& tester)
+            {
+                EXPECT_CALL(tester, getAssets(testing::_)).Times(0);
+                EXPECT_CALL(tester, ingestTest(testing::_, testing::_))
+                    .WillOnce(
+                        [](auto&&, auto&&)
+                        {
+                            std::promise<base::RespOrError<::router::test::Output>> p;
+                            p.set_value(makeOutput(R"({"status":"ok"})"));
+                            return p.get_future();
+                        });
+            },
+            []() { return makeRunPostSuccessResponse(R"({"status":"ok"})"); },
+            []() { return makeSchemaValidator(true); },
+        },
+        // An unknown trace level is refused and echoed bounded
+        LogtestPostCase {
+            "TraceLevelInvalidIsBounded",
+            []()
+            {
+                eEngine::tester::PublicRunPost_Request protoReq;
+                protoReq.set_queue(1);
+                protoReq.set_location("/var/log/test");
+                protoReq.set_event("some event");
+                protoReq.set_trace_level(std::string(5000, 'V'));
+                protoReq.set_space("test-session");
+                return protoReq;
+            },
+            [](auto& tester) { EXPECT_CALL(tester, ingestTest(testing::_, testing::_)).Times(0); },
+            []()
+            {
+                const std::string shown = std::string(128, 'V') + "... (5000 bytes)";
+                const std::string message = "Invalid trace level: " + shown + ". Only support: NONE, ASSET_ONLY, ALL";
+                return userErrorResponse<eEngine::tester::RunPost_Response>(message);
+            },
             []() { return makeSchemaValidator(true); },
         }));
 
@@ -711,7 +758,7 @@ eEngine::tester::Result_Validation runOutputValidation(const std::string& output
     protoReq.set_trace_level("NONE");
     protoReq.set_space("test-session");
 
-    httplib::Response res;
+    httpsrv::Response res;
     publicRunPost(tester, base::eventParsers::parsePublicEvent, schema)(
         createRequest<eEngine::tester::PublicRunPost_Request>(protoReq), res);
 
@@ -1099,7 +1146,7 @@ eEngine::tester::Result_Validation runPrivateOutputValidation(const std::string&
     protoReq.set_event("1:/var/log/test:some event");
     protoReq.set_trace_level(eEngine::tester::TraceLevel::NONE);
 
-    httplib::Response res;
+    httpsrv::Response res;
     runPost(tester, base::eventParsers::parseLegacyEvent, schema)(
         createRequest<eEngine::tester::RunPost_Request>(protoReq), res);
 
@@ -1168,13 +1215,13 @@ TEST(RunPostTimeout, UsesConfiguredTestTimeout)
     protoReq.set_event("1:/var/log/test:some event");
     protoReq.set_trace_level(eEngine::tester::TraceLevel::NONE);
 
-    httplib::Response res;
+    httpsrv::Response res;
     const auto start = std::chrono::steady_clock::now();
     runPost(tester, base::eventParsers::parseLegacyEvent, makeSchemaMock({}))(
         createRequest<eEngine::tester::RunPost_Request>(protoReq), res);
     const auto elapsed = std::chrono::steady_clock::now() - start;
 
-    EXPECT_EQ(res.status, httplib::StatusCode::BadRequest_400);
+    EXPECT_EQ(res.status, 400);
     EXPECT_NE(res.body.find("Timeout waiting for ingestTest"), std::string::npos);
     // Far below the former hard-coded 5 s wait
     EXPECT_LT(elapsed, std::chrono::seconds(4));
@@ -1197,7 +1244,7 @@ TEST_P(LogtestDeleteTest, Handler)
     testCase.mocker(*tester, *store);
 
     auto handler = logtestDelete(tester, store);
-    httplib::Response res;
+    httpsrv::Response res;
     handler(req, res);
 
     auto expected = testCase.expectedResponse();
@@ -1214,6 +1261,8 @@ INSTANTIATE_TEST_SUITE_P(
             [](auto& tester, auto& store)
             {
                 EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(base::Error {"not found"}));
+                EXPECT_CALL(tester, extractTestEntry("test"))
+                    .WillOnce(::testing::Return(std::optional<::router::test::Entry> {}));
                 EXPECT_CALL(store, existsNamespace(::testing::_)).Times(0);
                 EXPECT_CALL(store, deleteNamespace(::testing::_)).Times(0);
                 EXPECT_CALL(tester, deleteTestEntry(::testing::_)).Times(0);
@@ -1221,14 +1270,16 @@ INSTANTIATE_TEST_SUITE_P(
             []() { return makeOkResponse(); },
         },
         LogtestDeleteCase {
-            "NamespaceExistsDeletesNamespaceAndSession",
+            "NamespaceExistsDeletesSessionThenNamespace",
             [](auto& tester, auto& store)
             {
-                const auto entry = makeEntry("test", "policy_validate_x");
+                const auto entry = makeEntry("test", "logtest_x");
+                ::testing::InSequence seq;
                 EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(entry));
+                EXPECT_CALL(tester, extractTestEntry("test"))
+                    .WillOnce(::testing::Return(std::optional<::router::test::Entry> {entry}));
                 EXPECT_CALL(store, existsNamespace(::testing::_)).WillOnce(::testing::Return(true));
                 EXPECT_CALL(store, deleteNamespace(::testing::_)).WillOnce(::testing::Return());
-                EXPECT_CALL(tester, deleteTestEntry("test")).WillOnce(::testing::Return(base::noError()));
             },
             []() { return makeOkResponse(); },
         },
@@ -1236,11 +1287,12 @@ INSTANTIATE_TEST_SUITE_P(
             "NamespaceMissingDeletesSessionOnly",
             [](auto& tester, auto& store)
             {
-                const auto entry = makeEntry("test", "policy_validate_x");
+                const auto entry = makeEntry("test", "logtest_x");
                 EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(entry));
+                EXPECT_CALL(tester, extractTestEntry("test"))
+                    .WillOnce(::testing::Return(std::optional<::router::test::Entry> {entry}));
                 EXPECT_CALL(store, existsNamespace(::testing::_)).WillOnce(::testing::Return(false));
                 EXPECT_CALL(store, deleteNamespace(::testing::_)).Times(0);
-                EXPECT_CALL(tester, deleteTestEntry("test")).WillOnce(::testing::Return(base::noError()));
             },
             []() { return makeOkResponse(); },
         },
@@ -1248,29 +1300,64 @@ INSTANTIATE_TEST_SUITE_P(
             "NamespaceDeleteFailsReturnsError",
             [](auto& tester, auto& store)
             {
-                const auto entry = makeEntry("test", "policy_validate_x");
+                const auto entry = makeEntry("test", "logtest_x");
                 EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(entry));
+                EXPECT_CALL(tester, extractTestEntry("test"))
+                    .WillOnce(::testing::Return(std::optional<::router::test::Entry> {entry}));
                 EXPECT_CALL(store, existsNamespace(::testing::_)).WillOnce(::testing::Return(true));
                 EXPECT_CALL(store, deleteNamespace(::testing::_))
                     .WillOnce(::testing::Throw(std::runtime_error {"boom"}));
-                EXPECT_CALL(tester, deleteTestEntry(::testing::_)).Times(0);
             },
             []()
             {
                 return userErrorResponse<eEngine::GenericStatus_Response>(
-                    "Cleanup: failed deleting namespace 'policy_validate_x': boom");
+                    "Cleanup: failed deleting namespace 'logtest_x': boom");
+            },
+        },
+        LogtestDeleteCase {
+            "ForeignNamespaceIsRefused",
+            [](auto& tester, auto& store)
+            {
+                const auto entry = makeEntry("test", "cmsync_standard_abcdef");
+                EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(entry));
+                EXPECT_CALL(store, existsNamespace(::testing::_)).Times(0);
+                EXPECT_CALL(store, deleteNamespace(::testing::_)).Times(0);
+                EXPECT_CALL(tester, deleteTestEntry(::testing::_)).Times(0);
+                EXPECT_CALL(tester, extractTestEntry(::testing::_)).Times(0);
+            },
+            []()
+            {
+                return userErrorResponse<eEngine::GenericStatus_Response>(
+                    "Refusing to delete space 'test': its namespace 'cmsync_standard_abcdef' was not created by the "
+                    "tester");
+            },
+        },
+        LogtestDeleteCase {
+            "BarePrefixNamespaceIsRefused",
+            [](auto& tester, auto& store)
+            {
+                const auto entry = makeEntry("test", "logtest_");
+                EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(entry));
+                EXPECT_CALL(store, deleteNamespace(::testing::_)).Times(0);
+                EXPECT_CALL(tester, deleteTestEntry(::testing::_)).Times(0);
+                EXPECT_CALL(tester, extractTestEntry(::testing::_)).Times(0);
+            },
+            []()
+            {
+                return userErrorResponse<eEngine::GenericStatus_Response>(
+                    "Refusing to delete space 'test': its namespace 'logtest_' was not created by the tester");
             },
         },
         LogtestDeleteCase {
             "SessionDeleteFailsReturnsError",
             [](auto& tester, auto& store)
             {
-                const auto entry = makeEntry("test", "policy_validate_x");
+                const auto entry = makeEntry("test", "logtest_x");
                 EXPECT_CALL(tester, getTestEntry("test")).WillOnce(::testing::Return(entry));
-                EXPECT_CALL(store, existsNamespace(::testing::_)).WillOnce(::testing::Return(true));
-                EXPECT_CALL(store, deleteNamespace(::testing::_)).WillOnce(::testing::Return());
-                EXPECT_CALL(tester, deleteTestEntry("test"))
+                EXPECT_CALL(tester, extractTestEntry("test"))
                     .WillOnce(::testing::Return(base::Error {"session locked"}));
+                EXPECT_CALL(store, existsNamespace(::testing::_)).Times(0);
+                EXPECT_CALL(store, deleteNamespace(::testing::_)).Times(0);
             },
             []()
             {
@@ -1290,7 +1377,7 @@ TEST(LogtestDeleteMissingSpace, MissingSpaceReturnsError)
     auto req = createRequest<eEngine::tester::LogtestDelete_Request>(protoReq);
 
     auto handler = logtestDelete(tester, store);
-    httplib::Response res;
+    httpsrv::Response res;
     handler(req, res);
 
     auto expected = userErrorResponse<eEngine::GenericStatus_Response>("space is required and cannot be empty");

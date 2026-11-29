@@ -6,6 +6,8 @@
 import datetime
 import os
 import re
+import sqlite3
+from collections import OrderedDict
 from collections.abc import KeysView
 from io import StringIO
 from shutil import copyfile
@@ -307,6 +309,30 @@ def test_process_array(array, q, filters, limit, search_text, sort_by, select, d
     assert result == {'items': expected_items, 'totalItems': expected_total_items}
 
 
+@pytest.mark.parametrize('array, expected_indexes', [
+    ([], []),
+    (['framework', 'API', 'API'], [0, 1]),
+    # Dictionaries are equal regardless of the order of their keys
+    ([{'a': 1, 'b': 2}, {'b': 2, 'a': 1}, {'a': 1}], [0, 2]),
+    # Nested values; list order matters
+    ([{'x': [1, {'y': 2}]}, {'x': [1, {'y': 2}]}, {'x': [{'y': 2}, 1]}], [0, 2]),
+    # A list and a tuple are not equal
+    ([[1, 2], (1, 2), [1, 2], (1, 2)], [0, 1]),
+    # Numbers that compare equal are repeated items
+    ([1, 1.0, True, '1', 0, False, None], [0, 3, 4, 6]),
+    ([{'id': 1}, {'id': 1.0}, {'id': '1'}], [0, 2]),
+    # Unhashable values that cannot be turned into a key are compared by equality
+    ([{'a': {1, 2}}, {'a': {2, 1}}, {'a': {3}}], [0, 2]),
+    ([OrderedDict(a=1, b=2), OrderedDict(b=2, a=1), {'a': 1, 'b': 2}], [0, 1]),
+])
+def test_get_distinct_items(array, expected_indexes):
+    """Test that get_distinct_items keeps the first occurrence of each item, in order, comparing items by equality."""
+    result = utils.get_distinct_items(array)
+
+    assert len(result) == len(expected_indexes)
+    assert all(item is array[index] for item, index in zip(result, expected_indexes))
+
+
 @patch('wazuh.core.utils.len', return_value=1)
 @patch('wazuh.core.utils.cut_array')
 @patch('wazuh.core.utils.select_array', return_value=ANY)
@@ -440,6 +466,18 @@ def test_tail():
 
     assert isinstance(result, list)
     assert len(result) == 20
+
+
+def test_tail_splits_on_line_feed_only():
+    """A line keeps the other characters `str.splitlines` breaks on."""
+    lines = ['cr \r vt \x0b ff \x0c fs \x1c gs \x1d rs \x1e end',
+             'nel \x85 ls \u2028 ps \u2029 end']
+
+    with NamedTemporaryFile('w', encoding='utf-8', newline='') as log:
+        log.write('\n'.join(lines) + '\n')
+        log.flush()
+
+        assert utils.tail(log.name) == lines
 
 
 @patch('wazuh.core.utils.os.kill')
@@ -987,29 +1025,30 @@ def test_failed_test_get_timeframe_in_seconds(time):
         utils.get_timeframe_in_seconds(time)
 
 
-@pytest.mark.parametrize('query_filter, expected_query_filter, expected_wef', [
-    ({'operator': 'LIKE', 'value': 'user\'s'}, {'operator': 'LIKE', 'value': 'user_s'}, set()),
+@pytest.mark.parametrize('query_filter, expected_query_filter', [
+    ({'operator': 'LIKE', 'value': 'user\'s'}, {'operator': 'LIKE', 'value': 'user\'s'}),
     ({'operator': '=', 'value': 'user\'s', 'field': 'description'},
-     {'operator': 'LIKE', 'value': 'user_s', 'field': 'description'}, {'description'}),
+     {'operator': '=', 'value': 'user\'s', 'field': 'description'}),
+    ({'operator': '!=', 'value': 'say "hi"', 'field': 'description'},
+     {'operator': '!=', 'value': 'say "hi"', 'field': 'description'}),
+    ({'operator': '=', 'value': '{"a": 1}', 'field': 'description'},
+     {'operator': '=', 'value': '{"a":1}', 'field': 'description'}),
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.common.MAXIMUM_DATABASE_LIMIT', new=10)
-def test_WazuhDBQuery_protected_clean_filter(mock_socket_conn, mock_conn_db, mock_glob, mock_exists,
-                                             query_filter, expected_query_filter, expected_wef):
-    """Test WazuhDBQuery._clean_filter function."""
+def test_WazuhDBQuery_protected_clean_filter(mock_socket_conn, mock_conn_db,
+                                             query_filter, expected_query_filter):
+    """Test WazuhDBQuery._clean_filter function: a quote never changes the operator nor the value."""
     query = utils.WazuhDBQuery(offset=0, limit=500, table='agent', sort=None,
                                search=None, select=None, filters=None,
                                fields={'1': None, '2': None},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query._clean_filter(query_filter)
-    assert query_filter == expected_query_filter, 'query_filter should have been updated, but it was not'
-    assert query.wildcard_equal_fields == expected_wef
+    assert query_filter == expected_query_filter
 
 
 @pytest.mark.parametrize('limit, error, expected_exception', [
@@ -1017,19 +1056,17 @@ def test_WazuhDBQuery_protected_clean_filter(mock_socket_conn, mock_conn_db, moc
     (0, True, 1406),
     (100, True, 1405),
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.common.MAXIMUM_DATABASE_LIMIT', new=10)
-def test_WazuhDBQuery_protected_add_limit_to_query(mock_socket_conn, mock_conn_db, mock_glob, mock_exists,
+def test_WazuhDBQuery_protected_add_limit_to_query(mock_socket_conn, mock_conn_db,
                                                    limit, error, expected_exception):
     """Test WazuhDBQuery._add_limit_to_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=limit, table='agent', sort=None,
                                search=None, select=None, filters=None,
                                fields={'1': None, '2': None},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     if error:
@@ -1041,18 +1078,16 @@ def test_WazuhDBQuery_protected_add_limit_to_query(mock_socket_conn, mock_conn_d
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_sort_query(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_protected_sort_query(mock_socket_conn, mock_conn_db):
     """Tests WazuhDBQuery._sort_query function works"""
 
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent',
                                sort={'order': 'asc'}, search=None, select=None,
                                filters=None, fields={'1': None, '2': None},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1), count=5,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5,
                                get_data=None)
 
     assert isinstance(query._sort_query('1'), str)
@@ -1067,11 +1102,9 @@ def test_WazuhDBQuery_protected_sort_query(mock_socket_conn, mock_conn_db, mock_
     ({'order': 'asc', 'fields': ['1', '2', '3', '4']}, None),
     ({'order': 'asc', 'fields': ['internal_key']}, 1403)
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_add_sort_to_query(mock_socket_conn, mock_conn_db, mock_glob, mock_exists,
+def test_WazuhDBQuery_protected_add_sort_to_query(mock_socket_conn, mock_conn_db,
                                                   sort, expected_exception):
     """Test WazuhDBQuery._add_sort_to_query function."""
     fields = {'1': 'one', '2': 'two', '3': 'three', '4': 'four'}
@@ -1080,7 +1113,7 @@ def test_WazuhDBQuery_protected_add_sort_to_query(mock_socket_conn, mock_conn_db
                                fields=fields,
                                extra_fields={'internal_key'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     if expected_exception:
@@ -1098,42 +1131,66 @@ def test_WazuhDBQuery_protected_add_sort_to_query(mock_socket_conn, mock_conn_db
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_add_search_to_query(mock_socket_conn, mock_conn_db, mock_glob,
-                                                    mock_exists):
+def test_WazuhDBQuery_protected_add_search_to_query(mock_socket_conn, mock_conn_db):
     """Test WazuhDBQuery._add_search_to_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search={"negation": True, "value": "1"}, select=None,
                                filters=None, fields={'1': 'one', '2': 'two'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query._add_search_to_query()
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_add_search_to_query_skips_extra_fields(mock_socket_conn, mock_conn_db, mock_glob,
-                                                                       mock_exists):
+def test_WazuhDBQuery_protected_add_search_to_query_skips_extra_fields(mock_socket_conn, mock_conn_db):
     """Test WazuhDBQuery._add_search_to_query function does not search on extra fields."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search={"negation": False, "value": "1"}, select=None,
                                filters=None, fields={'1': 'one', '2': 'two', 'secret': 'secret_col'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None, extra_fields={'secret'})
 
     query._add_search_to_query()
-    assert '(one LIKE :search AND one IS NOT NULL)' in query.query
-    assert '(two LIKE :search AND two IS NOT NULL)' in query.query
+    assert "(one LIKE :search ESCAPE '\\' AND one IS NOT NULL)" in query.query
+    assert "(two LIKE :search ESCAPE '\\' AND two IS NOT NULL)" in query.query
     assert 'secret_col' not in query.query
+
+
+@pytest.mark.parametrize('value, expected', [
+    ('plain', '%plain%'),
+    ('50%', '%50\\%%'),
+    ('a_b', '%a\\_b%'),
+    ('c:\\temp', '%c:\\\\temp%'),
+    ("it's", "%it's%"),
+])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_add_search_to_query_matches_literally(mock_socket_conn, mock_conn_db, value, expected):
+    """search escapes the LIKE wildcards and declares the escape character, so '%' and '_' match themselves."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
+                               search={"negation": False, "value": value}, select=None,
+                               filters=None, fields={'1': 'one'},
+                               default_sort_field=None, query=None,
+                               backend=utils.WazuhDBBackend(query_format='global'),
+                               count=5, get_data=None)
+
+    query._add_search_to_query()
+    assert query.request['search'] == expected
+    assert "one LIKE :search ESCAPE '\\'" in query.query
+
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE agent (one TEXT)')
+    conn.executemany('INSERT INTO agent VALUES (?)', [(value,), ('x' * len(value),), ('5005',), ('aXb',)])
+    clause = query.query[query.query.index(' (('):]
+    rows = conn.execute(f"SELECT one FROM agent WHERE 1 AND {clause}", query.request).fetchall()
+    assert [row[0] for row in rows] == [value]
 
 
 @pytest.mark.parametrize('selector_fields, error, expected_exception', [
@@ -1141,18 +1198,16 @@ def test_WazuhDBQuery_protected_add_search_to_query_skips_extra_fields(mock_sock
     (['1'], False, None),
     (['bad_field'], True, 1724)
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
-@patch('glob.glob', return_value=True)
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_parse_select_filter(mock_socket_conn, mock_glob, mock_conn_db, mock_exists,
+def test_WazuhDBQuery_protected_parse_select_filter(mock_socket_conn, mock_conn_db,
                                                     selector_fields, error, expected_exception):
     """Test WazuhDBQuery._parse_select_filter function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None, filters=None,
                                fields={'1': None, '2': None},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     if error:
@@ -1166,19 +1221,16 @@ def test_WazuhDBQuery_protected_parse_select_filter(mock_socket_conn, mock_glob,
         mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._parse_select_filter')
-def test_WazuhDBQuery_protected_add_select_to_query(mock_parse, mock_socket_conn, mock_conn_db, mock_glob,
-                                                    mock_exists):
+def test_WazuhDBQuery_protected_add_select_to_query(mock_parse, mock_socket_conn, mock_conn_db):
     """Test WazuhDBQuery._add_select_to_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent',
                                sort={'order': 'asc'}, search=None, select=None,
                                filters=None, fields={'1': None, '2': None},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query._add_select_to_query()
@@ -1266,16 +1318,15 @@ def test_WazuhDBQuery_protected_add_select_to_query(mock_parse, mock_socket_conn
       {'value': 'default', 'operator': '=', 'field': 'group$0', 'separator': 'OR', 'level': 3},
       {'value': 'default3', 'operator': '=', 'field': 'group$1', 'separator': '', 'level': 0}]),
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
-def test_WazuhDBQuery_protected_parse_query_regex(mock_backend_connect, mock_exists, q, expected_query_filters):
+def test_WazuhDBQuery_protected_parse_query_regex(mock_backend_connect, q, expected_query_filters):
     """Test WazuhDBQuery._parse_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None, filters=None,
                                fields={query_filter['field'].replace('$0', ''): None
                                        for query_filter in expected_query_filters},
                                default_sort_field=None, query=q,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
     query._parse_query()
     query_filters = query.query_filters
@@ -1295,11 +1346,9 @@ def test_WazuhDBQuery_protected_parse_query_regex(mock_backend_connect, mock_exi
     ('os.name=!ubuntu', True, 1409),
     ('internal_key=test', True, 1408)
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_parse_query(mock_socket_conn, mock_conn_db, mock_glob, mock_exists,
+def test_WazuhDBQuery_protected_parse_query(mock_socket_conn, mock_conn_db,
                                             q, error, expected_exception):
     """Test WazuhDBQuery._parse_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
@@ -1307,7 +1356,7 @@ def test_WazuhDBQuery_protected_parse_query(mock_socket_conn, mock_conn_db, mock
                                fields={'os.name': None, 'os.version': None, 'internal_key': None},
                                extra_fields={'internal_key'},
                                default_sort_field=None, query=q,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     if error:
@@ -1324,18 +1373,15 @@ def test_WazuhDBQuery_protected_parse_query(mock_socket_conn, mock_conn_db, mock
     {'os.name': 'ubuntu,windows'},
     {'name': 'value1,value2'}
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_parse_legacy_filters(mock_socket_conn, mock_conn_db, mock_glob,
-                                                     mock_exists, filter_):
+def test_WazuhDBQuery_protected_parse_legacy_filters(mock_socket_conn, mock_conn_db, filter_):
     """Test WazuhDBQuery._parse_legacy_filters function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None, filters=filter_,
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query._parse_legacy_filters()
@@ -1347,20 +1393,17 @@ def test_WazuhDBQuery_protected_parse_legacy_filters(mock_socket_conn, mock_conn
     ({'os.name': 'ubuntu,windows'}, 'os.name=ubuntu'),
     ({'name': 'value1,value2'}, 'os.version>12e')
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._parse_legacy_filters')
 @patch('wazuh.core.utils.WazuhDBQuery._parse_query')
-def test_WazuhDBQuery_parse_filters(mock_query, mock_filter, mock_socket_conn, mock_conn_db, mock_glob,
-                                    mock_exists, filter, q):
+def test_WazuhDBQuery_parse_filters(mock_query, mock_filter, mock_socket_conn, mock_conn_db, filter, q):
     """Test WazuhDBQuery._parse_filters function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search={"negation": True, "value": "1"}, select=None,
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=q,
-                               backend=utils.WazuhDBBackend(agent_id=0),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query._parse_legacy_filters()
@@ -1378,20 +1421,17 @@ def test_WazuhDBQuery_parse_filters(mock_query, mock_filter, mock_socket_conn, m
     ('os.name', None, {'value': None, 'operator': 'LIKE', 'field': 'status$0'}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'})
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._filter_status')
 @patch('wazuh.core.utils.WazuhDBQuery._filter_date')
-def test_WazuhDBQuery_protected_process_filter(mock_date, mock_status, mock_socket_conn, mock_conn_db,
-                                               mock_glob, mock_exists, field_name, field_filter, q_filter):
+def test_WazuhDBQuery_protected_process_filter(mock_date, mock_status, mock_socket_conn, mock_conn_db, field_name, field_filter, q_filter):
     """Tests WazuhDBQuery._process_filter."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None,
                                fields={'os.name': 'ubuntu', 'os.version': '18.04', 'status': 'active'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0), count=5,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5,
                                get_data=None, date_fields=['date1', 'date2'])
 
     query._process_filter(field_name, field_filter, q_filter)
@@ -1401,19 +1441,17 @@ def test_WazuhDBQuery_protected_process_filter(mock_date, mock_status, mock_sock
         mock_date.assert_any_call(q_filter, field_name)
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._process_filter')
 def test_WazuhDBQuery_protected_add_filters_to_query(mock_process, mock_socket_conn,
-                                                     mock_conn_db, mock_glob, mock_exists):
+                                                     mock_conn_db):
     """Test WazuhDBQuery._add_filters_to_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=['os.name'],
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query='os.name=ubuntu',
-                               backend=utils.WazuhDBBackend(agent_id=0), distinct=True,
+                               backend=utils.WazuhDBBackend(query_format='global'), distinct=True,
                                count=5, get_data=None, filters={'os.name': 'ubuntu'},
                                date_fields=['date1', 'date2'])
 
@@ -1472,15 +1510,22 @@ def test_WazuhDBQuery_protected_add_filters_to_query(mock_process, mock_socket_c
         'SELECT {0} FROM agent WHERE ((status = :status$0 COLLATE NOCASE) OR ((id != :id$0 COLLATE NOCASE) ' \
         'AND ((group = :group$0 COLLATE NOCASE) OR (group = :group$1 COLLATE NOCASE))))',
     ),
+    # A quote in the value keeps the operator: '!=' is still a negation and '=' still an exact match.
+    (
+        [
+            {'value': "o'brien", 'operator': '!=', 'field': 'status$0', 'separator': 'AND', 'level': 0},
+            {'value': 'say "hi"', 'operator': '=', 'field': 'id$0', 'separator': '', 'level': 0},
+        ],
+        'SELECT {0} FROM agent WHERE (status != :status$0 COLLATE NOCASE) AND (id = :id$0 COLLATE NOCASE)',
+    ),
 ])
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
-@patch('wazuh.core.utils.path.exists', return_value=True)
-def test_WazuhDBQuery_protected_add_filters_to_query_final_query(mock_conn_db, mock_file_exists,
+def test_WazuhDBQuery_protected_add_filters_to_query_final_query(mock_file_exists,
                                                                  filters, expected_query):
     """Test WazuhDBQuery._add_filters_to_query final query."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
                                fields={'id': 'id', 'status': 'status', 'group': 'group'},
-                               default_sort_field=None, query='', backend=utils.WazuhDBBackend(agent_id=0),
+                               default_sort_field=None, query='', backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query.query_filters = filters
@@ -1534,13 +1579,12 @@ def test_validate_query(q, valid):
     ({'status': 'active'}, '', "(status = :status$0 COLLATE NOCASE)"),
 ])
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
-@patch('wazuh.core.utils.path.exists', return_value=True)
-def test_WazuhDBQuery_protected_add_filters_to_query_groups_q(mock_conn_db, mock_file_exists,
+def test_WazuhDBQuery_protected_add_filters_to_query_groups_q(mock_file_exists,
                                                               filters, q, expected_where):
     """Test that the q filters are rendered as one balanced group ANDed with the legacy filters."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
                                fields={'id': 'id', 'status': 'status'}, filters=filters,
-                               default_sort_field=None, query=q, backend=utils.WazuhDBBackend(agent_id=0),
+                               default_sort_field=None, query=q, backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None)
 
     query._add_filters_to_query()
@@ -1550,17 +1594,15 @@ def test_WazuhDBQuery_protected_add_filters_to_query_groups_q(mock_conn_db, mock
     assert where.count('(') == where.count(')')
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_get_total_items(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_protected_get_total_items(mock_socket_conn, mock_conn_db):
     """Test WazuhDBQuery._get_total_items function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None,
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0), count=5,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5,
                                get_data=None, date_fields=['date1', 'date2'])
 
     query._add_select_to_query()
@@ -1569,17 +1611,14 @@ def test_WazuhDBQuery_protected_get_total_items(mock_socket_conn, mock_conn_db, 
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_get_total_items_mitre(mock_socket_conn, mock_conn_db, mock_glob,
-                                                      mock_exists):
+def test_WazuhDBQuery_protected_get_total_items_mitre(mock_socket_conn, mock_conn_db):
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None,
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0, query_format='mitre'), count=5,
+                               backend=utils.WazuhDBBackend(query_format='mitre'), count=5,
                                get_data=None, date_fields=['date1', 'date2'])
 
     query._add_select_to_query()
@@ -1588,17 +1627,15 @@ def test_WazuhDBQuery_protected_get_total_items_mitre(mock_socket_conn, mock_con
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_substitute_params(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_substitute_params(mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery._get_total_items function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select=None,
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0), count=5,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5,
                                get_data=None, date_fields=['date1', 'date2'])
     query.request = {'testing': 'testing'}
 
@@ -1608,13 +1645,11 @@ def test_WazuhDBQuery_substitute_params(mock_socket_conn, mock_conn_db, mock_glo
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_substitute_params_values(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_substitute_params_values(mock_socket_conn, mock_conn_db):
     """Strings are quoted, ints and floats are not, whether scalar or inside a list."""
-    backend = utils.WazuhDBBackend(agent_id=0)
+    backend = utils.WazuhDBBackend(query_format='global')
     assert backend._substitute_params("a = :a AND b = :b", {'a': 'hello', 'b': 5}) == "a = 'hello' AND b = 5"
     assert backend._substitute_params("id IN (:ids)", {'ids': ['001', '002', 'abc']}) == "id IN ('001','002','abc')"
     assert backend._substitute_params("name IN (:names)", {'names': ['007']}) == "name IN ('007')"
@@ -1625,54 +1660,45 @@ def test_WazuhDBQuery_substitute_params_values(mock_socket_conn, mock_conn_db, m
         backend._substitute_params("x = :x", {'x': object()})
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_substitute_params_prefix_collision(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_substitute_params_prefix_collision(mock_socket_conn, mock_conn_db):
     """A placeholder that is a prefix of another is not matched partially."""
-    backend = utils.WazuhDBBackend(agent_id=0)
+    backend = utils.WazuhDBBackend(query_format='global')
     result = backend._substitute_params("name LIKE :search OR id LIKE :search_id",
                                         {'search': '%foo%', 'search_id': 'foo'})
     assert result == "name LIKE '%foo%' OR id LIKE 'foo'"
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_substitute_params_single_pass(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_substitute_params_single_pass(mock_socket_conn, mock_conn_db):
     """A value equal to another placeholder name is not substituted a second time."""
-    backend = utils.WazuhDBBackend(agent_id=0)
+    backend = utils.WazuhDBBackend(query_format='global')
     # A key with '$' (as the query builder produces) whose value looks like the ':b' placeholder.
     result = backend._substitute_params("x = :a$0 AND y = :b", {'a$0': ':b', 'b': 'value_b'})
     # ':a$0' resolves to the literal ':b'; the replacement text is not scanned again for :b.
     assert result == "x = ':b' AND y = 'value_b'"
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_substitute_params_quote_escaping(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_substitute_params_quote_escaping(mock_socket_conn, mock_conn_db):
     """Single quotes in a value are escaped by doubling so a value cannot terminate its literal."""
-    backend = utils.WazuhDBBackend(agent_id=0)
+    backend = utils.WazuhDBBackend(query_format='global')
     assert backend._substitute_params("name = :n", {'n': "O'Brien"}) == "name = 'O''Brien'"
     assert backend._substitute_params("name = :n", {'n': "a'b'c"}) == "name = 'a''b''c'"
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_format_data_into_dictionary(mock_socket_conn, mock_conn_db, mock_glob,
-                                                            mock_exists):
+def test_WazuhDBQuery_protected_format_data_into_dictionary(mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery._format_data_into_dictionary."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'fields': set(['os.name'])},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0), count=5,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5,
                                get_data=None, min_select_fields=set(['os.version']))
 
     query._data = []
@@ -1682,17 +1708,15 @@ def test_WazuhDBQuery_protected_format_data_into_dictionary(mock_socket_conn, mo
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_filter_status(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_protected_filter_status(mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery._filter_status function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'fields': set(['os.name'])},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data=None,
                                min_select_fields=set(['os.version']))
 
@@ -1707,18 +1731,16 @@ def test_WazuhDBQuery_protected_filter_status(mock_socket_conn, mock_conn_db, mo
     ({'value': '2019-08-13', 'operator': '<', 'field': 'time'}, 'os.name', 10, False),
     ({'value': 'bad_value'}, 'os.name', 10, True)
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_filter_date(mock_socket_conn, mock_conn_db, mock_glob, mock_exists,
+def test_WazuhDBQuery_protected_filter_date(mock_socket_conn, mock_conn_db,
                                             date_filter, filter_db_name, time, error):
     """Test utils.WazuhDBQuery._filter_date function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'fields': set(['os.name'])},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0), count=5,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5,
                                get_data=None)
 
     query.request = {'time': None}
@@ -1855,18 +1877,16 @@ def test_WazuhDBQuery_oversized_run_unsupported(mock_socket_conn):
         query.oversized_run()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._default_query')
-def test_WazuhDBQuery_reset(mock_query, mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_reset(mock_query, mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery.reset function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'os.name'},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=0),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data='data')
 
     query.reset()
@@ -1875,17 +1895,15 @@ def test_WazuhDBQuery_reset(mock_query, mock_socket_conn, mock_conn_db, mock_glo
     mock_query.assert_called_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_default_query(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQuery_protected_default_query(mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery._default_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'fields': set(['os.name'])},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None, count=5,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                get_data='data')
 
     result = query._default_query()
@@ -1894,18 +1912,15 @@ def test_WazuhDBQuery_protected_default_query(mock_socket_conn, mock_conn_db, mo
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_default_count_query(mock_socket_conn, mock_conn_db, mock_glob,
-                                                    mock_exists):
+def test_WazuhDBQuery_protected_default_count_query(mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery._default_count_query function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'fields': set(['os.name'])},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data='data')
 
     result = query._default_count_query()
@@ -1918,18 +1933,16 @@ def test_WazuhDBQuery_protected_default_count_query(mock_socket_conn, mock_conn_
     'all',
     'other_filter'
 ])
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQuery_protected_pass_filter(mock_socket_conn, mock_conn_db, mock_glob, mock_exists,
+def test_WazuhDBQuery_protected_pass_filter(mock_socket_conn, mock_conn_db,
                                             value):
     """Test utils.WazuhDBQuery._pass_filter function."""
     query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None,
                                search=None, select={'fields': {'os.name'}},
                                fields={'os.name': 'ubuntu', 'os.version': '18.04'},
                                default_sort_field=None, query=None,
-                               backend=utils.WazuhDBBackend(agent_id=1),
+                               backend=utils.WazuhDBBackend(query_format='global'),
                                count=5, get_data='data')
 
     result = query._pass_filter('os.name', value)
@@ -1938,31 +1951,26 @@ def test_WazuhDBQuery_protected_pass_filter(mock_socket_conn, mock_conn_db, mock
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
-def test_WazuhDBQueryGroupBy__init__(mock_socket_conn, mock_conn_db, mock_glob, mock_exists):
+def test_WazuhDBQueryGroupBy__init__(mock_socket_conn, mock_conn_db):
     """Tests utils.WazuhDBQueryGroupBy.__init__ function works"""
     utils.WazuhDBQueryGroupBy(filter_fields=None, offset=0, limit=1, table='agent',
                               sort=None, search=None, select={'fields': ['name']},
                               filters=None, fields={'name': '`group`'},
                               default_sort_field=None, default_sort_order='ASC',
                               query=None, min_select_fields=None, count=True,
-                              backend=utils.WazuhDBBackend(agent_id=0), get_data=None,
+                              backend=utils.WazuhDBBackend(query_format='global'), get_data=None,
                               date_fields={'lastKeepAlive', 'dateAdd'},
                               extra_fields={'internal_key'})
 
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._get_total_items')
-def test_WazuhDBQueryGroupBy_protected_get_total_items(mock_total, mock_socket_conn, mock_conn_db,
-                                                       mock_glob, mock_exists):
+def test_WazuhDBQueryGroupBy_protected_get_total_items(mock_total, mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQueryGroupBy._get_total_items function."""
     query = utils.WazuhDBQueryGroupBy(filter_fields={'fields': ['name']}, offset=0,
                                       limit=1, table='agent', sort=None, search=None,
@@ -1971,7 +1979,7 @@ def test_WazuhDBQueryGroupBy_protected_get_total_items(mock_total, mock_socket_c
                                       default_sort_field=None, get_data=None,
                                       default_sort_order='ASC',
                                       min_select_fields=None, count=True,
-                                      backend=utils.WazuhDBBackend(agent_id=0),
+                                      backend=utils.WazuhDBBackend(query_format='global'),
                                       date_fields={'lastKeepAlive', 'dateAdd'},
                                       extra_fields={'internal_key'})
 
@@ -1979,14 +1987,12 @@ def test_WazuhDBQueryGroupBy_protected_get_total_items(mock_total, mock_socket_c
     mock_conn_db.assert_called_once_with()
 
 
-@patch('wazuh.core.utils.path.exists', return_value=True)
-@patch('glob.glob', return_value=True)
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 @patch('wazuh.core.utils.WazuhDBQuery._add_select_to_query')
 @patch('wazuh.core.utils.WazuhDBQuery._parse_select_filter')
 def test_WazuhDBQueryGroupBy_protected_add_select_to_query(mock_parse, mock_add, mock_socket_conn,
-                                                           mock_conn_db, mock_glob, mock_exists):
+                                                           mock_conn_db):
     """Test utils.WazuhDBQueryGroupBy._add_select_to_query function."""
     query = utils.WazuhDBQueryGroupBy(filter_fields={'fields': ['name']}, offset=0,
                                       limit=1, table='agent', sort=None, search=None,
@@ -1996,7 +2002,7 @@ def test_WazuhDBQueryGroupBy_protected_add_select_to_query(mock_parse, mock_add,
                                       default_sort_order='ASC',
                                       min_select_fields=None,
                                       count=True, get_data=None,
-                                      backend=utils.WazuhDBBackend(agent_id=0),
+                                      backend=utils.WazuhDBBackend(query_format='global'),
                                       date_fields={'lastKeepAlive', 'dateAdd'},
                                       extra_fields={'internal_key'})
 
@@ -2385,6 +2391,63 @@ def test_filter_array_by_query_malformed_clause_is_reported_whatever_the_array_h
         utils.filter_array_by_query(q, array)
 
 
+@pytest.mark.parametrize('q', [
+    'name=default*anything',
+    'name=default$',
+    'name=default#x',
+    'name=default&x',
+    'name=default|x',
+    'name=a;name=default*',
+])
+def test_filter_array_by_query_value_with_unsupported_character_is_invalid(q):
+    """A value is never truncated at the first character the grammar does not accept: the clause is
+    reported invalid instead of filtering by the prefix before that character."""
+    with pytest.raises(exception.WazuhError, match='.* 1407 .*'):
+        utils.filter_array_by_query(q, [{'name': 'default'}, {'name': 'a'}])
+
+
+@pytest.mark.parametrize('value, expected', [
+    ('plain', 'plain'),
+    ('50%', '50\\%'),
+    ('a_b', 'a\\_b'),
+    ('c:\\temp', 'c:\\\\temp'),
+    ('\\%_', '\\\\\\%\\_'),
+])
+def test_escape_like(value, expected):
+    """escape_like escapes the escape character itself and both LIKE wildcards."""
+    assert utils.escape_like(value) == expected
+
+
+@pytest.mark.parametrize('value, stored, matches', [
+    ('a%b', ['a%b', 'axxb'], ['a%b']),
+    ('a_b', ['a_b', 'axb'], ['a_b']),
+    ('a\\b', ['a\\b', 'ab'], ['a\\b']),
+    ('A_B', ['a_b'], ['a_b']),
+])
+def test_escape_like_matches_literally_in_sqlite(value, stored, matches):
+    """The escaped pattern, with the ESCAPE clause the queries render, matches the value literally."""
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE t (v TEXT)')
+    conn.executemany('INSERT INTO t VALUES (?)', [(v,) for v in stored])
+    rows = conn.execute("SELECT v FROM t WHERE v LIKE ? ESCAPE '\\' COLLATE NOCASE",
+                        (f'%{utils.escape_like(value)}%',)).fetchall()
+    assert [row[0] for row in rows] == matches
+
+
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+def test_WazuhDBQuery_protected_process_filter_like_escapes_wildcards(mock_conn_db):
+    """'~' renders a LIKE with an ESCAPE clause and an escaped value, so '%' and '_' are literal."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'name': 'name'}, default_sort_field=None, query=None,
+                               backend=utils.WazuhDBBackend(query_format='global'), count=5, get_data=None)
+    query.query = ''
+
+    query._process_filter('name', 'name$0', {'value': '50%_off', 'operator': 'LIKE', 'field': 'name$0'})
+
+    assert query.query == "name LIKE :name$0 ESCAPE '\\' COLLATE NOCASE"
+    assert query.request['name$0'] == '%50\\%\\_off%'
+
+
 def test_filter_array_by_query_parses_each_clause_once():
     """Each clause is matched once, however many elements the array holds."""
     real_compile = re.compile
@@ -2398,7 +2461,7 @@ def test_filter_array_by_query_parses_each_clause_once():
         result = utils.filter_array_by_query('name=a;id=1,name=b', [{'name': 'c', 'id': '1'} for _ in range(50)])
 
     assert result == []
-    assert sum(regex.match.call_count for regex in compiled) == 3
+    assert sum(regex.fullmatch.call_count for regex in compiled) == 3
 
 
 def test_to_relative_path():

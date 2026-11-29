@@ -43,8 +43,13 @@ static int g_fetch_call_count = 0;
 /* libcurl's error text for the next failed request; empty unless a test sets it. */
 static const char *g_fetch_transport_error = NULL;
 static const char *g_enroll_transport_error = NULL;
+static bool g_enroll_request_sent = false;
+/* What agent.https_enroll_timeout resolves to for the next bootstrap; 0 leaves the default. */
+static uint32_t g_enroll_timeout_override = 0;
 
-bool token_tls_rejection(const char *transport_error, char *reason, size_t size);
+uint32_t __wrap_w_enrollment_timeout_ms(void) {
+    return g_enroll_timeout_override > 0 ? g_enroll_timeout_override : HC_DEFAULT_ENROLL_TIMEOUT_MS;
+}
 
 bool __wrap_hc_fetch_cacerts(const hc_config_t *config, const hc_cacerts_request_t *request,
                              hc_cacerts_result_t *result) {
@@ -98,6 +103,7 @@ bool __wrap_hc_enroll(const hc_config_t *config, const hc_enroll_request_t *requ
         if (g_enroll_transport_error != NULL) {
             strncpy(result->transport_error, g_enroll_transport_error, sizeof(result->transport_error) - 1);
         }
+        result->request_sent = g_enroll_request_sent;
     }
 
     return (bool) mock();
@@ -352,6 +358,9 @@ int __wrap_fchmod(int fd, mode_t mode) {
  * (resolved by the linker's --wrap because this test binary is not itself the true entry point)
  * preserves the real move so the rest of the suite keeps exercising a real file on disk. */
 extern int __real_w_move_file_nofollow(const char *src, const char *dst);
+extern bool g_token_none_warned;
+extern bool g_token_refused_before;
+extern int g_token_pending_cause;
 static bool g_anchor_chown_recorded_before_move = false;
 
 /* Set by the rollback tests: the anchor's rename is the last step of the commit, and making it
@@ -529,6 +538,10 @@ static int setup_test(void **state) {
     agt = (agent *) calloc(1, sizeof(agent));
     os_strdup("test-agent", agt->enrollment.agent_name);
     memset(&keys, 0, sizeof(keys));
+    w_enrollment_clear_outcome_unknown();
+    g_token_none_warned = false;
+    g_token_refused_before = false;
+    g_token_pending_cause = 0;
 
     memset(&g_fetch_config, 0, sizeof(g_fetch_config));
     memset(&g_enroll_config, 0, sizeof(g_enroll_config));
@@ -537,6 +550,8 @@ static int setup_test(void **state) {
     g_enroll_call_count = 0;
     g_fetch_transport_error = NULL;
     g_enroll_transport_error = NULL;
+    g_enroll_request_sent = false;
+    g_enroll_timeout_override = 0;
     g_fail_anchor_move = false;
     g_busy_keys_rename = false;
     g_cleanse_watch = NULL;
@@ -727,18 +742,15 @@ static void test_anchor_already_present_skips_and_discards_the_token(void **stat
     assert_int_equal(g_keys_chown_gid, getgid());
 }
 
-static void test_already_enrolled_skips_and_discards_the_token(void **state) {
+static void test_already_enrolled_without_a_token_is_noop(void **state) {
     (void) state;
     write_file("etc/client.keys", "001 test-agent 10.0.0.5 aaaa\n");
-    write_token_file(true, true, NULL);
 
     assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), 0);
     assert_int_equal(g_fetch_call_count, 0);
     assert_int_equal(g_enroll_call_count, 0);
     assert_int_not_equal(IsFile("etc/certs/root-ca.pem"), 0);
-    /* Same reasoning as the anchor latch above: an agent that already holds a key will never
-     * spend this token, so it does not stay on disk. */
-    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
+    assert_string_equal(read_file("etc/client.keys"), "001 test-agent 10.0.0.5 aaaa\n");
 
     /* Regression guard: this latch must still repair client.keys's group every time it fires,
      * not just skip out -- a prior boot's enrollment call can replace client.keys (via
@@ -746,6 +758,113 @@ static void test_already_enrolled_skips_and_discards_the_token(void **state) {
      * leaving it root:root until a later boot passes through here again. */
     assert_int_equal(g_keys_chown_uid, 0);
     assert_int_equal(g_keys_chown_gid, getgid());
+}
+
+/* An agent enrolled before 5.0 and upgraded in place holds a key but no anchor. A token left by
+ * the package installs the anchor only, as --certs-only does: re-enrolling would give it a new id. */
+static void test_already_enrolled_with_a_token_installs_the_anchor_only(void **state) {
+    (void) state;
+    write_file("etc/client.keys", "001 test-agent 10.0.0.5 aaaa\n");
+    write_token_file(true, true, NULL);
+
+    will_return(__wrap_hc_fetch_cacerts, 200L);
+    will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
+    will_return(__wrap_hc_fetch_cacerts, 1);
+    will_return(__wrap_hc_spki_pinned_certificate, PINNED_CERT);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_string(__wrap__minfo, formatted_msg,
+                  "Token bootstrap: this agent is already enrolled; installing the manager's CA "
+                  "without re-enrolling.");
+    expect_string(__wrap__minfo, formatted_msg, "The manager's CA is now the agent's trust anchor.");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), 0);
+    assert_int_equal(g_fetch_call_count, 1);
+    assert_int_equal(g_spki_call_count, 1);
+    assert_int_equal(g_enroll_call_count, 0);
+
+    assert_string_equal(read_file("etc/certs/root-ca.pem"), PINNED_CERT);
+    assert_int_equal(IsFile("etc/certs/.anchor-committed"), 0);
+    /* The registration is untouched and the one-shot token is spent. */
+    assert_string_equal(read_file("etc/client.keys"), "001 test-agent 10.0.0.5 aaaa\n");
+    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
+
+    assert_int_equal(g_anchor_chown_uid, getuid());
+    assert_int_equal(g_anchor_chown_gid, getgid());
+    assert_int_equal(g_keys_chown_uid, 0);
+    assert_int_equal(g_keys_chown_gid, getgid());
+}
+
+/* An enrolled agent has no enrollment to protect, so a CA that fails the token's pin is refused
+ * without stopping the agent: it starts as before, with its key and no anchor, and the token,
+ * which can never succeed against this manager, is discarded. */
+static void test_already_enrolled_pin_mismatch_starts_without_an_anchor(void **state) {
+    (void) state;
+    write_file("etc/client.keys", "001 test-agent 10.0.0.5 aaaa\n");
+    write_token_file(true, true, NULL);
+
+    will_return(__wrap_hc_fetch_cacerts, 200L);
+    will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
+    will_return(__wrap_hc_fetch_cacerts, 1);
+    will_return(__wrap_hc_spki_pinned_certificate, NULL);
+
+    expect_any(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg,
+                  "pin_mismatch -- fetched CA does not match the enrollment "
+                  "token's pin, refusing to trust it.");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Token bootstrap: the manager's CA could not be installed; the agent keeps its "
+                  "registration and runs without a trust anchor.");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
+    assert_int_equal(g_enroll_call_count, 0);
+    assert_int_not_equal(IsFile("etc/certs/root-ca.pem"), 0);
+    assert_string_equal(read_file("etc/client.keys"), "001 test-agent 10.0.0.5 aaaa\n");
+    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* A manager that cannot be reached does not hold the agent's start either, but the token is kept
+ * so the next start tries again. */
+static void test_already_enrolled_unreachable_manager_keeps_the_token(void **state) {
+    (void) state;
+    write_file("etc/client.keys", "001 test-agent 10.0.0.5 aaaa\n");
+    write_token_file(true, true, NULL);
+
+    will_return(__wrap_hc_fetch_cacerts, 0L);
+    will_return(__wrap_hc_fetch_cacerts, NULL);
+    will_return(__wrap_hc_fetch_cacerts, 0);
+
+    expect_any(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg,
+                  "/cacerts adr_unreachable -- could not reach the manager to "
+                  "fetch the certificate authority.");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Token bootstrap: the manager's CA could not be installed; the agent keeps its "
+                  "registration and runs without a trust anchor.");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
+    assert_int_equal(g_enroll_call_count, 0);
+    assert_int_not_equal(IsFile("etc/certs/root-ca.pem"), 0);
+    assert_string_equal(read_file("etc/client.keys"), "001 test-agent 10.0.0.5 aaaa\n");
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* An empty token file (a store that hit a full disk, say) can never be read into a token, so an
+ * enrolled agent discards it and starts as before instead of exiting on every start. */
+static void test_already_enrolled_empty_token_is_discarded(void **state) {
+    (void) state;
+    write_file("etc/client.keys", "001 test-agent 10.0.0.5 aaaa\n");
+    write_file("etc/enrollment_token", "");
+
+    expect_any(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Could not read the enrollment token file 'etc/enrollment_token'.");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
+    assert_int_equal(g_fetch_call_count, 0);
+    assert_int_equal(g_enroll_call_count, 0);
+    assert_string_equal(read_file("etc/client.keys"), "001 test-agent 10.0.0.5 aaaa\n");
+    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
 }
 
 /* Regression test: a hard link is a regular file by every other measure -- O_NOFOLLOW does not
@@ -756,7 +875,6 @@ static void test_client_keys_hard_link_is_not_chowned(void **state) {
     (void) state;
     write_file("etc/other-file", "not-client-keys\n");
     assert_int_equal(link("etc/other-file", "etc/client.keys"), 0);
-    write_token_file(true, true, NULL);
 
     /* This repair runs on every boot for as long as no anchor exists, so its failure is logged
      * at debug level rather than merror() -- see w_token_bootstrap_chown_keys_file()'s own
@@ -776,7 +894,6 @@ static void test_client_keys_hard_link_is_not_chowned(void **state) {
 static void test_keys_chown_failure_is_logged(void **state) {
     (void) state;
     write_file("etc/client.keys", "001 test-agent 10.0.0.5 aaaa\n");
-    write_token_file(true, true, NULL);
     g_keys_fchown_should_fail = true;
 
     /* This repair runs on every boot for as long as no anchor exists, so its failure is logged
@@ -784,9 +901,9 @@ static void test_keys_chown_failure_is_logged(void **state) {
      * comment. */
     expect_any(__wrap__mdebug1, formatted_msg);
 
-    /* The failure is logged, but does not fail the bootstrap itself: the token is one-shot and
-     * this agent is already enrolled, so there is nothing left to retry here besides the chown
-     * -- and that keeps getting retried on every later boot regardless. */
+    /* The failure is logged, but does not fail the bootstrap itself: this agent is already
+     * enrolled, so there is nothing left to retry here besides the chown -- and that keeps
+     * getting retried on every later boot regardless. */
     assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), 0);
     assert_int_equal(g_fetch_call_count, 0);
     assert_int_equal(g_enroll_call_count, 0);
@@ -1132,7 +1249,8 @@ static void test_fatal_token_refusal_discards_the_dead_token(void **state) {
 /* The other 403: enrollment administratively disabled, which carries authd code 0 and is
  * W_ENROLL_ERR_DISABLED rather than fatal. An operator can re-enable it, so the one-shot token must
  * survive -- discarding it here would need a newly minted token to undo a condition that clears
- * itself. This is the case that makes the fix a check on the STATUS and not on the 403. */
+ * itself -- and the bootstrap retries, as the regular enrollment loop does. This is the case that
+ * makes the fix a check on the STATUS and not on the 403. */
 static void test_disabled_enrollment_keeps_the_token(void **state) {
     (void) state;
     write_token_file(true, true, NULL);
@@ -1150,7 +1268,7 @@ static void test_disabled_enrollment_keeps_the_token(void **state) {
     expect_string(__wrap__minfo, formatted_msg, "No authentication password provided");
     expect_any(__wrap__minfo, formatted_msg);
 
-    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_REFUSED);
     assert_int_equal(g_enroll_call_count, 1);
 
     assert_int_equal(IsFile("etc/enrollment_token"), 0);
@@ -1158,9 +1276,10 @@ static void test_disabled_enrollment_keeps_the_token(void **state) {
 
 /* The 403 the HTTPS server sends, before /enroll runs, when the client certificate's SAN does not
  * list the peer address (verification_mode=full; behind a stream proxy the peer is the proxy). It
- * must be logged with that reason, not as "disabled", and handled as before: not transient, and
- * the token is kept -- it was never judged, so a fixed certificate can still use it. */
-static void test_certificate_mismatch_403_keeps_the_token(void **state) {
+ * must be logged with that reason, not as "disabled". Repeating the request cannot change it, so it
+ * is final with the manager's reason, but the token is kept -- it was never judged, so a fixed
+ * certificate and a restart can still use it. */
+static void test_certificate_mismatch_403_is_permanent_and_keeps_the_token(void **state) {
     (void) state;
     write_token_file(true, true, NULL);
 
@@ -1182,6 +1301,9 @@ static void test_certificate_mismatch_403_keeps_the_token(void **state) {
 
     assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
     assert_int_equal(g_enroll_call_count, 1);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the enrollment (HTTP 403): Client certificate does not match "
+                        "the peer address; refusing to enroll unverified.");
 
     assert_int_equal(IsFile("etc/enrollment_token"), 0);
 }
@@ -1194,8 +1316,14 @@ static void expect_enroll_401(const char *auth_class) {
 
     snprintf(body, sizeof(body),
              "{\"error\":{\"code\":\"%s\",\"message\":\"Invalid client authentication\"}}", auth_class);
-    snprintf(line, sizeof(line), "Enrollment rejected by the manager: %s: Invalid client authentication. %s", auth_class,
-             final_class ? "This enrollment token can no longer be used; mint a new one." : "Retrying.");
+    if (final_class) {
+        /* The token write_token_file() mints has an id of sixteen 0x01 bytes. */
+        snprintf(line, sizeof(line), "Enrollment token AQEBAQEBAQEBAQEBAQEBAQ %s (%s). A new enrollment token is needed.",
+                 strcmp(auth_class, "token_expired") == 0 ? "has expired" : "was revoked", auth_class);
+    } else {
+        snprintf(line, sizeof(line), "Enrollment rejected by the manager: %s: Invalid client authentication. Retrying.",
+                 auth_class);
+    }
 
     will_return(__wrap_hc_fetch_cacerts, 200L);
     will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
@@ -1208,7 +1336,12 @@ static void expect_enroll_401(const char *auth_class) {
     expect_any(__wrap__mdebug1, formatted_msg);
     expect_enrolling_as_line();
     expect_string(__wrap__minfo, formatted_msg, "No authentication password provided");
-    expect_string(__wrap__minfo, formatted_msg, line);
+
+    if (final_class) {
+        expect_string(__wrap__merror, formatted_msg, line);
+    } else {
+        expect_string(__wrap__minfo, formatted_msg, line);
+    }
 }
 
 /* A worker whose copy of the token store has not caught up answers token_unknown: retried, and the
@@ -1234,14 +1367,245 @@ static void test_stale_token_is_pending(void **state) {
     assert_int_equal(IsFile("etc/enrollment_token"), 0);
 }
 
-/* The other 401 classes cannot clear on their own on a first start, so they still end it. */
-static void test_token_revoked_401_is_permanent_and_keeps_the_token(void **state) {
+/* remoted refuses an expired or revoked token itself, with a 401: that is final, so the dead token
+ * is discarded exactly as on authd's 403. */
+static void test_token_revoked_401_is_permanent_and_deletes_the_token(void **state) {
     (void) state;
     write_token_file(true, true, NULL);
     expect_enroll_401("token_revoked");
 
     assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+static void test_token_expired_401_is_permanent_and_deletes_the_token(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_401("token_expired");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
+    /* The line agentd exits with names the token and what happened to it, not a trust failure. */
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "enrollment token AQEBAQEBAQEBAQEBAQEBAQ has expired. Create a new enrollment "
+                        "token on the manager.");
+}
+
+/* A group named at install time that does not exist on the manager yet: authd refuses with 9014,
+ * which /enroll answers as a 400. The manager's reason is logged, the token is kept, and the
+ * bootstrap retries -- the agent enrolls once the group is created, without a restart. */
+static void test_missing_group_is_retried_and_keeps_the_token(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+
+    will_return(__wrap_hc_fetch_cacerts, 200L);
+    will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
+    will_return(__wrap_hc_fetch_cacerts, 1);
+    will_return(__wrap_hc_spki_pinned_certificate, PINNED_CERT);
+    will_return(__wrap_hc_enroll, 400L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9014,\"message\":\"Invalid Group(s) Name(s)\"}}");
+    will_return(__wrap_hc_enroll, 1);
+
+    expect_any(__wrap__mdebug1, formatted_msg);
+    expect_enrolling_as_line();
+    expect_string(__wrap__minfo, formatted_msg, "No authentication password provided");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: invalid request. Invalid Group(s) Name(s)");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_REFUSED);
+    assert_int_equal(g_enroll_call_count, 1);
     assert_int_equal(IsFile("etc/enrollment_token"), 0);
+    assert_int_not_equal(IsFile("etc/certs/root-ca.pem"), 0);
+    assert_int_not_equal(IsFile("etc/client.keys"), 0);
+}
+
+/* Mocks a verified /enroll that answers `code` with `body`; every log line is ignored, and a level
+ * the answer never logs at is not required. */
+static void expect_enroll_answer(long code, const char *body) {
+    will_return(__wrap_hc_fetch_cacerts, 200L);
+    will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
+    will_return(__wrap_hc_fetch_cacerts, 1);
+    will_return(__wrap_hc_spki_pinned_certificate, PINNED_CERT);
+    will_return(__wrap_hc_enroll, code);
+    will_return(__wrap_hc_enroll, body);
+    will_return(__wrap_hc_enroll, 1);
+
+    expect_any_count(__wrap__mdebug1, formatted_msg, WILL_RETURN_ONCE);
+    expect_any_count(__wrap__minfo, formatted_msg, WILL_RETURN_ONCE);
+    expect_any_count(__wrap__merror, formatted_msg, WILL_RETURN_ONCE);
+}
+
+/* Any 400 but the missing group is a malformed request: repeating it cannot succeed, so the
+ * bootstrap ends with the manager's reason. The token is kept for a fixed configuration. */
+static void test_other_400_is_permanent_with_the_manager_reason(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(400, "{\"error\":{\"code\":9003,\"message\":\"Invalid request body\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the enrollment (HTTP 400): Invalid request body; refusing to "
+                        "enroll unverified.");
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* A credential-bearing token's own key failing: a damaged token never succeeds, so retrying it for
+ * ever is wrong. */
+static void test_invalid_signature_401_is_permanent_and_keeps_the_token(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"invalid_signature\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the enrollment (HTTP 401): Invalid client authentication; "
+                        "refusing to enroll unverified.");
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* The manager could not judge the credential right now: its state changes, the token is fine. */
+static void test_enrollment_key_unavailable_is_retried_without_a_limit(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"enrollment_key_unavailable\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_REFUSED);
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* A 403 with nothing readable in it still names the status in the reason. */
+static void test_unreadable_403_is_permanent_with_the_status(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(403, "");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the enrollment (HTTP 403) without a reason the agent could "
+                        "read; refusing to enroll unverified.");
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* A 401 with no class, or one this agent does not know, is bounded like a pending token. */
+static void test_unclassified_401_is_pending(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(401, "<html>Unauthorized</html>");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PENDING);
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+static void test_unknown_401_class_is_pending_and_gives_up_naming_no_reason(void **state) {
+    (void) state;
+    time_t since = 1000;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"some_new_class\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PENDING);
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1075),
+                     W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the enrollment (HTTP 401) without a reason for 75 seconds.");
+}
+
+/* A stale_token that never clears ends pointing at the clock, not at the token. */
+static void test_stale_token_gives_up_naming_the_clock(void **state) {
+    (void) state;
+    time_t since = 1000;
+    write_token_file(true, false, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"stale_token\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PENDING);
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1075),
+                     W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the request's timestamp for 75 seconds (the clocks disagree).");
+}
+
+/* A credential-less token signs with authd.pass, so the manager's invalid_signature means a wrong
+ * password: retried for the pending window, not final at once. */
+static void test_invalid_signature_401_on_a_credential_less_token_is_pending_on_the_password(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"invalid_signature\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PENDING_PASSWORD);
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* A re-enrollment secret left by an earlier install stops w_enrollment_build_request() before it
+ * reads authd.pass; a credential-less token still presents authd.pass, never that secret. */
+static void test_credential_less_token_presents_authd_pass_despite_a_leftover_secret(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+    os_strdup("etc/authd.pass", agt->enrollment.authorization_pass_path);
+    write_file("etc/authd.pass", "fleet-secret\n");
+    write_file(AGENT_REENROLL_SECRET, "001 " REENROLL_SECRET "\n");
+    expect_enroll_answer(400, "{\"error\":{\"code\":9003,\"message\":\"Invalid request body\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(g_enroll_request.password, "fleet-secret");
+    assert_string_equal(g_enroll_request.enroll_kid, "");
+    assert_string_equal(g_enroll_request.enroll_key_hex, "");
+
+    unlink("etc/authd.pass");
+}
+
+/* A missing authd.pass is retried for the pending window, not for ever. */
+static void test_invalid_request_401_is_pending_on_the_password(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PENDING_PASSWORD);
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+    assert_int_not_equal(IsFile("etc/client.keys"), 0);
+}
+
+/* A credential-bearing token never presents authd.pass, so a missing credential cannot be the
+ * password: the refusal is final with the manager's reason. */
+static void test_invalid_request_401_on_a_credential_bearing_token_is_permanent(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    expect_enroll_answer(401, "{\"error\":{\"code\":\"invalid_request\",\"message\":\"Invalid client authentication\"}}");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager refused the enrollment (HTTP 401): Invalid client authentication; "
+                        "refusing to enroll unverified.");
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* A password that never gets accepted ends with a reason that names it. */
+static void test_bound_pending_password_gives_up_naming_the_password(void **state) {
+    (void) state;
+    time_t since = 0;
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING_PASSWORD, &since, 1000),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(since, 1000);
+
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING_PASSWORD, &since, 1075),
+                     W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager did not accept the agent's password (authd.pass is missing or wrong) "
+                        "within 75 seconds.");
+}
+
+/* A pending token that never becomes accepted ends with a reason of its own. */
+static void test_bound_pending_give_up_sets_the_failure(void **state) {
+    (void) state;
+    time_t since = 1000;
+
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1075),
+                     W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager did not accept the enrollment token within 75 seconds.");
 }
 
 static void test_bound_pending_passes_other_results_through(void **state) {
@@ -1285,14 +1649,14 @@ static void test_bound_pending_gives_up_after_the_window(void **state) {
                      W_TOKEN_BOOTSTRAP_PERMANENT);
 }
 
-/* A transient failure between two pending ones neither restarts nor extends the window. */
-static void test_bound_pending_window_survives_transient_results(void **state) {
+/* Both pending kinds share one window: answers that alternate between them still run out. */
+static void test_bound_pending_window_is_shared_by_both_pending_kinds(void **state) {
     (void) state;
     time_t since = 0;
 
     assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1000),
                      W_TOKEN_BOOTSTRAP_TRANSIENT);
-    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_TRANSIENT, &since, 1200),
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING_PASSWORD, &since, 1030),
                      W_TOKEN_BOOTSTRAP_TRANSIENT);
     assert_int_equal(since, 1000);
 
@@ -1300,6 +1664,87 @@ static void test_bound_pending_window_survives_transient_results(void **state) {
     assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since,
                                                      1000 + W_TOKEN_BOOTSTRAP_PENDING_WINDOW_S),
                      W_TOKEN_BOOTSTRAP_PERMANENT);
+}
+
+/* A manager refusal ends the pending episode: a long one must not use up a later window. */
+static void test_bound_pending_resets_on_a_manager_refusal(void **state) {
+    (void) state;
+    time_t since = 0;
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1000),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+
+    expect_any(__wrap__minfo, formatted_msg);
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_REFUSED, &since, 1030),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(since, 0);
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 4600),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(since, 4600);
+}
+
+/* A run of refusals logs at info once, then at debug, and a new run logs at info again. */
+static void test_bound_pending_logs_a_run_of_refusals_once(void **state) {
+    (void) state;
+    time_t since = 0;
+
+    expect_string(__wrap__minfo, formatted_msg,
+                  "Token bootstrap: the manager refused the enrollment; retrying with the same "
+                  "enrollment token.");
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_REFUSED, &since, 1000),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Token bootstrap: the manager still refuses the enrollment; retrying.");
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_REFUSED, &since, 1005),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_TRANSIENT, &since, 1010),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+
+    expect_string(__wrap__minfo, formatted_msg,
+                  "Token bootstrap: the manager refused the enrollment; retrying with the same "
+                  "enrollment token.");
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_REFUSED, &since, 1020),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+}
+
+/* A 5xx or a timeout between two pending answers does not restart the window. */
+static void test_bound_pending_window_survives_transient_results(void **state) {
+    (void) state;
+    time_t since = 0;
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1000),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_TRANSIENT, &since, 1020),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(since, 1000);
+
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since,
+                                                     1000 + W_TOKEN_BOOTSTRAP_PENDING_WINDOW_S),
+                     W_TOKEN_BOOTSTRAP_PERMANENT);
+}
+
+/* DONE or PERMANENT ends the episode: an earlier one must not exhaust a later window. */
+static void test_bound_pending_resets_on_a_final_result(void **state) {
+    (void) state;
+    time_t since = 0;
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1000),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_DONE, &since, 1200),
+                     W_TOKEN_BOOTSTRAP_DONE);
+    assert_int_equal(since, 0);
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PENDING, &since, 1300),
+                     W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_equal(since, 1300);
+
+    assert_int_equal(w_token_bootstrap_bound_pending(W_TOKEN_BOOTSTRAP_PERMANENT, &since, 1310),
+                     W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_int_equal(since, 0);
 }
 
 static void test_full_happy_path_via_pin(void **state) {
@@ -1497,15 +1942,8 @@ static void test_fresh_enrollment_keys_chown_failure_logs_merror(void **state) {
     assert_int_equal(g_keys_chown_gid, (gid_t) -1);
 }
 
-/* #39028's DoD: "a credential-less token enrolls when the simulator requires no credential,
- * and is not treated as an error." has_key=false must not short-circuit into an error path --
- * enrollment still runs, just with no enroll_kid/enroll_key_hex on the wire (and no fallback to
- * a configured password either, per token_bootstrap.c's own comment on that branch --
- * g_enroll_request.password stays empty exactly as it does on the keyed happy path). */
-static void test_credential_less_token_enrolls_without_error(void **state) {
-    (void) state;
-    write_token_file(true, false, NULL);
-
+/* Mocks the credential-less token's successful verified enrollment. */
+static void expect_credential_less_enrollment(const char *password_line) {
     will_return(__wrap_hc_fetch_cacerts, 200L);
     will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
     will_return(__wrap_hc_fetch_cacerts, 1);
@@ -1515,39 +1953,152 @@ static void test_credential_less_token_enrolls_without_error(void **state) {
     will_return(__wrap_hc_enroll, 1);
     expect_valid_ip("10.0.0.5");
 
-    /* Same benign TempFile() FSTAT_ERROR mdebug1 as the other happy-path tests, once for
-     * AGENT_ANCHOR_CA and once for KEYS_FILE. */
     expect_any(__wrap__mdebug1, formatted_msg);
     expect_any(__wrap__mdebug1, formatted_msg);
 
-    expect_string(__wrap__minfo, formatted_msg, "Enrolling as 'test-agent'. Groups: none.");
-    expect_string(__wrap__minfo, formatted_msg, "No authentication password provided");
+    expect_enrolling_as_line();
+    expect_string(__wrap__minfo, formatted_msg, password_line);
     expect_string(__wrap__minfo, formatted_msg, "Valid key received");
     expect_string(__wrap__minfo, formatted_msg,
                   "Token bootstrap: enrollment succeeded; the manager's CA is now the agent's "
                   "trust anchor.");
+}
 
-    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), 0);
+/* A credential-less token (--no-credential) enrolls through the token path like any other: verified
+ * against the pin-checked CA, with the anchor committed and the token removed only afterwards. It
+ * presents the configured authd.pass as its credential, and does not depend on <enrollment><enabled>:
+ * an agent with it disabled never reaches the regular loop, so a route that left the enrollment to
+ * that loop left the agent without keys. */
+static void test_credential_less_token_enrolls_with_authd_pass_when_enrollment_is_disabled(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+    agt->enrollment.enabled = false;
+    os_strdup("etc/authd.pass", agt->enrollment.authorization_pass_path);
+    write_file("etc/authd.pass", "fleet-secret\n");
+
+    expect_credential_less_enrollment("Using password specified on file: etc/authd.pass");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
     assert_int_equal(g_fetch_call_count, 1);
-    assert_int_equal(g_spki_call_count, 1);
     assert_int_equal(g_enroll_call_count, 1);
+    assert_int_equal(g_enroll_config.verify_mode, HC_VERIFY_FULL);
+    assert_string_equal(g_enroll_request.password, "fleet-secret");
+    assert_string_equal(g_enroll_request.enroll_kid, "");
+    assert_string_equal(g_enroll_request.enroll_key_hex, "");
 
-    assert_int_equal(IsFile("etc/certs/root-ca.pem"), 0);
-    /* The pinned certificate alone, not the bundle it arrived in: anything else in that body
-     * was chosen by whoever answered an unverified fetch, and installing it would hand them a
-     * trust anchor beside the genuine one. */
     assert_string_equal(read_file("etc/certs/root-ca.pem"), PINNED_CERT);
+    assert_int_equal(IsFile("etc/certs/.anchor-committed"), 0);
     assert_int_equal(IsFile("etc/client.keys"), 0);
     assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
 
+    unlink("etc/authd.pass");
+}
+
+/* Without an authd.pass the request carries no credential. */
+static void test_credential_less_token_without_authd_pass_presents_no_credential(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+
+    expect_credential_less_enrollment("No authentication password provided");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
+    assert_string_equal(g_enroll_request.password, "");
+    assert_string_equal(g_enroll_request.enroll_kid, "");
+    assert_int_equal(IsFile("etc/client.keys"), 0);
+}
+
+/* An explicit 'none' does not weaken it either: the enrollment is still verified against the anchor. */
+static void test_credential_less_token_with_explicit_none_still_verifies_full(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+    agt->ssl.verification_mode = AGENT_VERIFY_NONE;
+    agt->ssl.verification_mode_explicit = true;
+
+    expect_string(__wrap__mwarn, formatted_msg, AG_SSL_NONE_TOKEN_ENROLL_VERIFIED);
+    expect_credential_less_enrollment("No authentication password provided");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
     assert_int_equal(g_enroll_config.verify_mode, HC_VERIFY_FULL);
     assert_true(strlen(g_enroll_config.ca_path) > 0);
-    /* No key on the token: no kid, no derived key, and no fallback to a configured password
-     * either -- the request goes out with no credential at all (see the comment next to this
-     * branch in token_bootstrap.c). */
+}
+
+/* A credential-bearing token never presents authd.pass, whatever is configured. */
+static void test_credential_bearing_token_does_not_present_authd_pass(void **state) {
+    (void) state;
+    write_token_file(true, true, NULL);
+    os_strdup("etc/authd.pass", agt->enrollment.authorization_pass_path);
+    write_file("etc/authd.pass", "fleet-secret\n");
+
+    expect_credential_less_enrollment("Using password specified on file: etc/authd.pass");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
     assert_string_equal(g_enroll_request.password, "");
-    assert_int_equal((int) strlen(g_enroll_request.enroll_kid), 0);
-    assert_int_equal((int) strlen(g_enroll_request.enroll_key_hex), 0);
+    assert_int_equal((int) strlen(g_enroll_request.enroll_kid), 22);
+
+    unlink("etc/authd.pass");
+}
+
+/* The same with the CA embedded in the token: nothing is fetched, the CA becomes the anchor once the
+ * enrollment succeeded. */
+static void test_credential_less_embedded_ca_token_enrolls_and_installs_the_anchor(void **state) {
+    (void) state;
+    write_token_file(false, false, "FAKE-EMBEDDED-CA");
+
+    will_return(__wrap_hc_enroll, 200L);
+    will_return(__wrap_hc_enroll, VALID_ENROLL_BODY);
+    will_return(__wrap_hc_enroll, 1);
+    expect_valid_ip("10.0.0.5");
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_DONE);
+    assert_int_equal(g_fetch_call_count, 0);
+    assert_int_equal(g_enroll_call_count, 1);
+    assert_string_equal(read_file("etc/certs/root-ca.pem"), "FAKE-EMBEDDED-CA");
+    assert_int_equal(IsFile("etc/client.keys"), 0);
+    assert_int_not_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* The trust checks are those of every token: a CA that fails the pin is never installed, and an
+ * agent with nothing else to trust refuses to start, saying why. */
+static void test_credential_less_token_pin_mismatch_is_permanent(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+
+    will_return(__wrap_hc_fetch_cacerts, 200L);
+    will_return(__wrap_hc_fetch_cacerts, "FAKE-CA-BODY");
+    will_return(__wrap_hc_fetch_cacerts, 1);
+    will_return(__wrap_hc_spki_pinned_certificate, NULL);
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "pin_mismatch -- fetched CA does not match the enrollment "
+                  "token's pin, refusing to trust it.");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_PERMANENT);
+    assert_string_equal(w_agent_token_bootstrap_failure(),
+                        "the manager's certificate authority could not be established; refusing to "
+                        "enroll unverified.");
+    assert_int_equal(g_enroll_call_count, 0);
+    assert_int_not_equal(IsFile("etc/certs/root-ca.pem"), 0);
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
+}
+
+/* Unreachable: retried, never DONE, since the agent would otherwise enroll with no anchor. */
+static void test_credential_less_token_unreachable_manager_is_transient(void **state) {
+    (void) state;
+    write_token_file(true, false, NULL);
+
+    will_return(__wrap_hc_fetch_cacerts, 0L);
+    will_return(__wrap_hc_fetch_cacerts, NULL);
+    will_return(__wrap_hc_fetch_cacerts, 0);
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "/cacerts adr_unreachable -- could not reach the manager to "
+                  "fetch the certificate authority.");
+
+    assert_int_equal(w_agent_token_bootstrap(getuid(), getgid()), W_TOKEN_BOOTSTRAP_TRANSIENT);
+    assert_int_not_equal(IsFile("etc/certs/root-ca.pem"), 0);
+    assert_int_equal(IsFile("etc/enrollment_token"), 0);
 }
 
 /* The bound has to clear what authd is willing to mint, not what a pin-only token happens to
@@ -1917,6 +2468,8 @@ static void test_enroll_flat_403_reason_reaches_the_report(void **state) {
     assert_false(report.transient);
     assert_false(report.token_rejected);
     assert_false(report.pending);
+    assert_false(report.refused);
+    assert_false(report.credential_pending);
 
     os_free(token);
 }
@@ -1948,6 +2501,315 @@ static void test_enroll_transport_failure_stays_transient_and_is_reported(void *
     os_free(token);
 }
 
+/* The retry after a timed-out /enroll that the manager applied anyway: the duplicate is still
+ * permanent, as before, but the log names the probable cause instead of a bare "duplicate agent". */
+static void test_enroll_duplicate_after_a_timeout_names_the_cause_and_stays_permanent(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+    g_enroll_transport_error = "(28) Operation timed out";
+    g_enroll_request_sent = true;
+
+    will_return(__wrap_hc_enroll, 0L);
+    will_return(__wrap_hc_enroll, NULL);
+    will_return(__wrap_hc_enroll, 0);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_true(report.transient);
+
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment was refused as a duplicate after an earlier attempt in this start timed out "
+                  "or got no answer. The manager most likely registered this agent from that attempt. "
+                  "The agent keeps retrying with the same enrollment token; delete the agent on the "
+                  "manager so a retry can succeed.");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_int_equal(report.http_code, 409);
+    assert_false(report.transient);
+    assert_false(report.pending);
+
+    os_free(token);
+}
+
+/* No ambiguous predecessor: a duplicate is not tied to this agent's own request, so nothing about
+ * it is said beyond what the manager answered. */
+static void test_enroll_duplicate_without_a_timeout_stays_generic(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: duplicate agent. Duplicate name");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_false(report.transient);
+    assert_true(report.refused);
+
+    os_free(token);
+}
+
+/* Decides whether agentd publishes its PID files before the first attempt: only a bootstrap that
+ * will enroll can outlast wazuh-control's start deadline. */
+static void test_will_enroll_only_with_a_token_and_neither_anchor_nor_key(void **state) {
+    (void) state;
+
+    assert_false(w_agent_token_bootstrap_will_enroll());
+
+    write_file(AGENT_ENROLLMENT_TOKEN_FILE, "token");
+    assert_true(w_agent_token_bootstrap_will_enroll());
+
+    write_file(KEYS_FILE, "");
+    assert_true(w_agent_token_bootstrap_will_enroll());
+
+    write_file(KEYS_FILE, "007 old-agent any 11111111111111111111111111111111\n");
+    assert_false(w_agent_token_bootstrap_will_enroll());
+
+    unlink(KEYS_FILE);
+    write_file(AGENT_ANCHOR_CA, "OLD-CA");
+    assert_false(w_agent_token_bootstrap_will_enroll());
+
+    unlink(AGENT_ENROLLMENT_TOKEN_FILE);
+    assert_false(w_agent_token_bootstrap_will_enroll());
+}
+
+/* The manager was down (connection refused) and then answered with a genuine duplicate: the first
+ * attempt never reached it, so the duplicate has nothing to do with a lost answer. */
+static void test_enroll_duplicate_after_a_connection_failure_stays_generic(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+    g_enroll_transport_error = "(7) Failed to connect to 192.168.1.10 port 1515: Connection refused";
+
+    will_return(__wrap_hc_enroll, 0L);
+    will_return(__wrap_hc_enroll, NULL);
+    will_return(__wrap_hc_enroll, 0);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_true(report.transient);
+
+    g_enroll_transport_error = NULL;
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: duplicate agent. Duplicate name");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_false(report.transient);
+
+    os_free(token);
+}
+
+/* A TLS 1.3 client-certificate refusal arrives after the request went out, yet it is a verdict on
+ * the certificate and says nothing about whether the manager applied the enrollment. */
+static void test_enroll_tls_rejection_is_not_recorded_as_a_lost_answer(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+    g_enroll_transport_error = CERT_REQUIRED_ERROR;
+    g_enroll_request_sent = true;
+
+    will_return(__wrap_hc_enroll, 0L);
+    will_return(__wrap_hc_enroll, NULL);
+    will_return(__wrap_hc_enroll, 0);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_false(report.transient);
+
+    g_enroll_transport_error = NULL;
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: duplicate agent. Duplicate name");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+
+    os_free(token);
+}
+
+/* The bootstrap, and with it wazuh-agent-auth, takes the budget from the getter agentd's
+ * re-enrollment uses (its name, range and default are pinned in test_https_client_bridge). */
+static void test_enroll_passes_the_configured_timeout(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+    g_enroll_timeout_override = 45000;
+
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+    w_agent_token_enroll(&opts, &report);
+
+    assert_int_equal(g_enroll_config.enroll_timeout_ms, 45000);
+
+    os_free(token);
+}
+
+/* A load balancer's own error page carries nothing the agent can read. The status is then the
+ * only fact left that tells "the manager said no" from "something in front of it failed", and
+ * wazuh-agent-auth only prints the report, so it has to be there. */
+static void test_enroll_unreadable_5xx_body_reports_the_status(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+    const char *expected = "/enroll answered HTTP 502 with no message the agent could read; it may not "
+                           "have come from the manager itself (for example, a load balancer or proxy).";
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 502L);
+    will_return(__wrap_hc_enroll, "<html><head><title>502 Bad Gateway</title></head></html>");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg, "Enrollment failed with unexpected HTTP status 502.");
+
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_int_equal(report.http_code, 502);
+    assert_string_equal(report.manager_message, "");
+    assert_true(sizeof("/enroll answered HTTP 502 with no message the agent could read; it may not "
+                       "have come from the manager itself (for example, a load balancer or proxy).")
+                <= sizeof(report.detail));
+    assert_string_equal(report.detail, expected);
+    assert_true(report.transient);
+    assert_false(report.pending);
+
+    os_free(token);
+}
+
+/* The manager's router answers a route it does not serve with a bare {"error":"not_found"}, whose
+ * message is dropped on purpose. That 404 is a path that does not match the manager's prefix, so
+ * the detail names the path the request used rather than a load balancer. */
+static void test_enroll_404_not_found_reports_the_path(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 404L);
+    will_return(__wrap_hc_enroll, "{\"error\":\"not_found\"}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_int_equal(report.http_code, 404);
+    assert_string_equal(report.manager_message, "");
+    assert_string_equal(report.detail,
+                        "/enroll answered HTTP 404: nothing serves /enroll under the path '/wazuh-manager'. That path must "
+                        "match the prefix the manager serves.");
+    /* The longest path the text can carry still leaves room for the terminator. */
+    assert_true(sizeof("/enroll answered HTTP 404: nothing serves /enroll under the path '/'. That path must "
+                       "match the prefix the manager serves.") + 100
+                <= sizeof(report.detail));
+    assert_false(report.pending);
+
+    os_free(token);
+}
+
+/* When the manager did say something, that is the cause: the status line is not added. */
+static void test_enroll_5xx_with_a_manager_message_adds_no_detail(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 503L);
+    will_return(__wrap_hc_enroll,
+                "{\"error\":{\"code\":9010,\"message\":\"Enrollment service temporarily unavailable\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_string_equal(report.manager_message, "Enrollment service temporarily unavailable");
+    assert_string_equal(report.detail, "");
+    assert_true(report.transient);
+
+    os_free(token);
+}
+
+/* A refused token whose answer carries a code but no message: the code came from the manager, so
+ * the detail must not suggest the answer came from something in front of it. The refusal line is
+ * what tells the operator what to do. */
+static void test_token_refusal_without_a_message_adds_no_detail(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 403L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9024}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_true(report.token_rejected);
+    assert_non_null(strstr(report.token_refusal, "has no uses left"));
+    assert_string_equal(report.manager_message, "");
+    assert_string_equal(report.detail, "");
+
+    os_free(token);
+}
+
 /* The classifier itself: every certificate alert is named with its protocol prefix, an unrelated
  * alert or plain network error is not, and the reason never overruns its buffer. */
 static void test_tls_rejection_classifier(void **state) {
@@ -1955,22 +2817,22 @@ static void test_tls_rejection_classifier(void **state) {
     char reason[96];
     char tiny[8];
 
-    assert_true(token_tls_rejection(CERT_REQUIRED_ERROR, reason, sizeof(reason)));
+    assert_true(w_enrollment_tls_rejection(CERT_REQUIRED_ERROR, reason, sizeof(reason)));
     assert_string_equal(reason, "tlsv13 alert certificate required");
-    assert_true(token_tls_rejection("error:0A000412:SSL routines::sslv3 alert bad certificate", reason,
-                                    sizeof(reason)));
+    assert_true(w_enrollment_tls_rejection("error:0A000412:SSL routines::sslv3 alert bad certificate",
+                                           reason, sizeof(reason)));
     assert_string_equal(reason, "sslv3 alert bad certificate");
-    assert_true(token_tls_rejection("error:0A00042E:SSL routines::tlsv1 alert access denied, errno 0",
-                                    reason, sizeof(reason)));
+    assert_true(w_enrollment_tls_rejection("error:0A00042E:SSL routines::tlsv1 alert access denied, errno 0",
+                                           reason, sizeof(reason)));
     assert_string_equal(reason, "tlsv1 alert access denied");
 
-    assert_false(token_tls_rejection("error:0A000438:SSL routines::tlsv1 alert internal error", reason,
-                                     sizeof(reason)));
-    assert_false(token_tls_rejection("(7) Couldn't connect to server", reason, sizeof(reason)));
-    assert_false(token_tls_rejection("", reason, sizeof(reason)));
-    assert_false(token_tls_rejection(NULL, reason, sizeof(reason)));
+    assert_false(w_enrollment_tls_rejection("error:0A000438:SSL routines::tlsv1 alert internal error",
+                                            reason, sizeof(reason)));
+    assert_false(w_enrollment_tls_rejection("(7) Couldn't connect to server", reason, sizeof(reason)));
+    assert_false(w_enrollment_tls_rejection("", reason, sizeof(reason)));
+    assert_false(w_enrollment_tls_rejection(NULL, reason, sizeof(reason)));
 
-    assert_true(token_tls_rejection(CERT_REQUIRED_ERROR, tiny, sizeof(tiny)));
+    assert_true(w_enrollment_tls_rejection(CERT_REQUIRED_ERROR, tiny, sizeof(tiny)));
     assert_string_equal(tiny, "tlsv13 ");
 }
 
@@ -2631,7 +3493,11 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_no_token_file_is_noop, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_anchor_already_present_skips_and_discards_the_token, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_already_enrolled_skips_and_discards_the_token, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_already_enrolled_without_a_token_is_noop, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_already_enrolled_with_a_token_installs_the_anchor_only, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_already_enrolled_pin_mismatch_starts_without_an_anchor, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_already_enrolled_unreachable_manager_keeps_the_token, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_already_enrolled_empty_token_is_discarded, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_client_keys_hard_link_is_not_chowned, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_keys_chown_failure_is_logged, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_anchor_latch_keys_chown_failure_is_quiet, setup_test, teardown_test),
@@ -2648,15 +3514,35 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_pin_mismatch_logs_named_error_and_writes_nothing, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_fatal_token_refusal_discards_the_dead_token, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_disabled_enrollment_keeps_the_token, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_certificate_mismatch_403_keeps_the_token, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_certificate_mismatch_403_is_permanent_and_keeps_the_token, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_other_400_is_permanent_with_the_manager_reason, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_invalid_signature_401_is_permanent_and_keeps_the_token, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enrollment_key_unavailable_is_retried_without_a_limit, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_unreadable_403_is_permanent_with_the_status, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_unclassified_401_is_pending, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_unknown_401_class_is_pending_and_gives_up_naming_no_reason, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_stale_token_gives_up_naming_the_clock, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_invalid_signature_401_on_a_credential_less_token_is_pending_on_the_password, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_token_presents_authd_pass_despite_a_leftover_secret, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_invalid_request_401_is_pending_on_the_password, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_invalid_request_401_on_a_credential_bearing_token_is_permanent, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_token_unknown_is_pending_and_keeps_the_token, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_stale_token_is_pending, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_token_revoked_401_is_permanent_and_keeps_the_token, setup_test,
+        cmocka_unit_test_setup_teardown(test_token_revoked_401_is_permanent_and_deletes_the_token, setup_test,
                                         teardown_test),
-        cmocka_unit_test(test_bound_pending_passes_other_results_through),
-        cmocka_unit_test(test_bound_pending_retries_within_the_window),
-        cmocka_unit_test(test_bound_pending_gives_up_after_the_window),
-        cmocka_unit_test(test_bound_pending_window_survives_transient_results),
+        cmocka_unit_test_setup_teardown(test_token_expired_401_is_permanent_and_deletes_the_token, setup_test,
+                                        teardown_test),
+        cmocka_unit_test_setup_teardown(test_missing_group_is_retried_and_keeps_the_token, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_passes_other_results_through, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_retries_within_the_window, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_gives_up_after_the_window, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_give_up_sets_the_failure, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_window_survives_transient_results, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_resets_on_a_final_result, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_password_gives_up_naming_the_password, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_window_is_shared_by_both_pending_kinds, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_resets_on_a_manager_refusal, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_bound_pending_logs_a_run_of_refusals_once, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_full_happy_path_via_pin, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_explicit_none_warns_and_still_enrolls_verified, setup_test,
                                         teardown_test),
@@ -2672,7 +3558,13 @@ int main(void) {
                                         teardown_test),
 #endif
         cmocka_unit_test_setup_teardown(test_fresh_enrollment_keys_chown_failure_logs_merror, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_credential_less_token_enrolls_without_error, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_token_enrolls_with_authd_pass_when_enrollment_is_disabled, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_token_without_authd_pass_presents_no_credential, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_token_with_explicit_none_still_verifies_full, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_bearing_token_does_not_present_authd_pass, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_embedded_ca_token_enrolls_and_installs_the_anchor, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_token_pin_mismatch_is_permanent, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_credential_less_token_unreachable_manager_is_transient, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_full_happy_path_via_ca_pem, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_pin_path_presents_the_client_certificate, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_embedded_ca_path_presents_the_client_certificate, setup_test,
@@ -2695,6 +3587,26 @@ int main(void) {
                                         teardown_test),
         cmocka_unit_test_setup_teardown(test_enroll_flat_403_reason_reaches_the_report, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_enroll_transport_failure_stays_transient_and_is_reported,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_duplicate_after_a_timeout_names_the_cause_and_stays_permanent,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_duplicate_without_a_timeout_stays_generic,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_will_enroll_only_with_a_token_and_neither_anchor_nor_key,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_duplicate_after_a_connection_failure_stays_generic,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_tls_rejection_is_not_recorded_as_a_lost_answer,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_passes_the_configured_timeout,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_unreadable_5xx_body_reports_the_status,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_5xx_with_a_manager_message_adds_no_detail,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_token_refusal_without_a_message_adds_no_detail,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_404_not_found_reports_the_path,
                                         setup_test, teardown_test),
         cmocka_unit_test(test_tls_rejection_classifier),
         cmocka_unit_test_setup_teardown(test_certs_only_embedded_ca_ignores_a_broken_client_identity,

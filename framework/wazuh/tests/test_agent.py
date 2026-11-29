@@ -37,6 +37,7 @@ with patch('wazuh.core.common.wazuh_uid'):
             reload_agents, \
             check_uninstall_permission, ERROR_CODES_UPGRADE_SOCKET
         from wazuh.core.agent import Agent, WazuhDBQueryGroup
+        import wazuh.agent as wazuh_agent
         from wazuh import WazuhError, WazuhException, WazuhInternalError
         from wazuh.core.results import WazuhResult, AffectedItemsWazuhResult
         from wazuh.core.tests.test_agent import InitAgent
@@ -102,6 +103,12 @@ def test_agent_get_distinct_agents(socket_mock, send_mock, fields, expected_item
     distinct = get_distinct_agents(short_agent_list, fields=fields, sort={'fields': fields, 'order': 'desc'})
     assert isinstance(distinct, AffectedItemsWazuhResult), 'The returned object is not an "AffectedItemsWazuhResult".'
     assert distinct.affected_items == expected_items, f'"Affected_items" does not match. Should be "{expected_items}".'
+    # The total counts the rows (combinations), as every other collection does, not the agents grouped in them.
+    assert distinct.total_affected_items == len(expected_items)
+
+    # Paginated, the total is still every row, not the page.
+    page = get_distinct_agents(short_agent_list, fields=fields, sort={'fields': fields, 'order': 'desc'}, limit=1)
+    assert page.total_affected_items == len(expected_items) and len(page.affected_items) == 1
 
 
 @pytest.mark.parametrize('fields, order, expected_items', [
@@ -726,6 +733,45 @@ def test_agent_get_agent_groups_leading_zeros(socket_mock, send_mock, mock_get_g
     assert [item['name'] for item in group_result.affected_items] == ['007']
 
 
+@pytest.mark.parametrize('readable', [set(), {'006'}, {'008'}, {'001', '007', '008'}])
+@patch('wazuh.core.common.CLIENT_KEYS', new=os.path.join(test_agent_path, 'client.keys'))
+@patch('wazuh.core.common.SHARED_PATH', new=test_shared_path)
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_agent_get_agent_groups_counts_only_readable_agents(socket_mock, send_mock, readable):
+    """A group's count leaves out the agents the caller may not read."""
+    groups = ['group-1', 'group-2', 'group-empty']
+    expected = {group: 0 for group in groups}
+    for (group, agent_id) in test_data.cur.execute(
+            'SELECT `group`.name, belongs.id_agent FROM `group` JOIN belongs ON `group`.id = belongs.id_group'):
+        if group in expected and str(agent_id).zfill(3) in readable:
+            expected[group] += 1
+
+    with patch('wazuh.agent.permitted_agent_ids', return_value=readable):
+        result = get_agent_groups(groups)
+
+    counts = {item['name']: item['count'] for item in result.affected_items}
+    assert {'group-1', 'group-2'} <= counts.keys()
+    assert counts == {name: expected[name] for name in counts}
+
+
+@patch('wazuh.core.common.CLIENT_KEYS', new=os.path.join(test_agent_path, 'client.keys'))
+@patch('wazuh.core.common.SHARED_PATH', new=test_shared_path)
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_agent_get_agent_groups_counts_every_agent_when_all_readable(socket_mock, send_mock):
+    """A caller who may read every agent gets the stored counts, and no extra agent query is run."""
+    with patch('wazuh.agent.permitted_agent_ids', side_effect=lambda: wazuh_agent.get_agents_info()), \
+            patch('wazuh.agent.WazuhDBQueryAgents') as agent_query:
+        result = get_agent_groups(['group-1', 'group-2'])
+
+    agent_query.assert_not_called()
+    stored = dict(test_data.cur.execute('SELECT `group`.name, count(belongs.id_agent) FROM `group` LEFT JOIN belongs '
+                                        'ON `group`.id = belongs.id_group GROUP BY `group`.name').fetchall())
+    counts = {item['name']: item['count'] for item in result.affected_items}
+    assert counts == {'group-1': stored['group-1'], 'group-2': stored['group-2']} == {'group-1': 2, 'group-2': 2}
+
+
 @pytest.mark.parametrize('db_global, system_groups, error_code', [
     (test_global_bd_path, 'invalid_group', 1710)
 ])
@@ -761,11 +807,13 @@ def test_agent_get_group_files(group_list):
     group_list : List of str
         List of groups to get their files.
     """
-    result = get_group_files(group_list=group_list)
-    # Assert 'items' contains agent.conf and merged.mg and 'hash' is not empty
-    if result.total_failed_items != 0:
-        assert list(result.failed_items.keys())[0].code == 1710
+    if group_list == ['invalid-group']:
+        # A missing group is a missing resource (404), not a 200 with a failed item.
+        with pytest.raises(WazuhResourceNotFound, match='.* 1710 .*'):
+            get_group_files(group_list=group_list)
     else:
+        result = get_group_files(group_list=group_list)
+        # Assert 'items' contains agent.conf and merged.mg and 'hash' is not empty
         assert result.total_affected_items == 2
         assert set(item['filename'] for item in result.affected_items).difference(
             set(['agent.conf', 'merged.mg'])) == set()
@@ -775,7 +823,7 @@ def test_agent_get_group_files(group_list):
 
 @pytest.mark.parametrize('shared_path, group_list, group_exists, side_effect, expected_exception', [
     (test_shared_path, ['none'], False, None, WazuhResourceNotFound(1710)),
-    ('invalid-path', ['default'], True, None, WazuhError(1006)),
+    ('invalid-path', ['default'], True, None, WazuhResourceNotFound(1006)),
     (test_shared_path, ['default'], True, WazuhError(1405), WazuhError(1405)),
     (test_shared_path, ['default'], True, WazuhException(1400), WazuhInternalError(1727))
 ])
@@ -800,11 +848,11 @@ def test_agent_get_group_files_exceptions(mock_group_exists, mock_process_array,
     with patch('wazuh.core.common.SHARED_PATH', new=shared_path):
         mock_group_exists.return_value = group_exists
         mock_process_array.side_effect = side_effect
-        try:
-            result = get_group_files(group_list=group_list)
-            assert list(result.failed_items.keys())[0] == expected_exception
-        except (WazuhError, WazuhInternalError) as e:
-            assert e.code == expected_exception.code, 'The exception raised is not the one expected.'
+        with pytest.raises(type(expected_exception)) as exc_info:
+            get_group_files(group_list=group_list)
+        assert exc_info.value.code == expected_exception.code, 'The exception raised is not the one expected.'
+        # A missing group or directory is a 404 naming the group, never the absolute path.
+        assert 'invalid-path' not in str(exc_info.value)
 
 
 @pytest.mark.parametrize('group_id', [
@@ -1420,6 +1468,66 @@ def test_agent_get_outdated_agents(socket_mock, send_mock, mock_wazuh, mock_get_
     assert result.total_failed_items == 0
 
 
+@pytest.mark.parametrize('version_10, expected', [
+    # Stored without the leading 'v': the same version as the manager, so not outdated.
+    ('5.0.0', ['001', '002', '005']),
+    # Newer than the manager: not outdated either.
+    ('v5.1.0', ['001', '002', '005']),
+    ('4.14.0', ['001', '002', '005', '010']),
+    # A pre-release of the manager's version: the upgrade refuses it as up to date (1820), so it is not outdated.
+    ('v5.0.0-rc1', ['001', '002', '005']),
+    ('v5.0.0-alpha1', ['001', '002', '005']),
+    ('Wazuh v4.14.5', ['001', '002', '005', '010']),
+])
+@patch('wazuh.agent.Wazuh')
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_agent_get_outdated_agents_compares_versions(socket_mock, send_mock, mock_wazuh, version_10, expected):
+    """An agent is outdated only when its version is older than the manager's, whatever its stored form."""
+    # The cases are relative to a v5.0.0 manager, whatever the version of this branch.
+    mock_wazuh.return_value.to_dict.return_value = {'version': 'v5.0.0'}
+    test_data.cur.execute("UPDATE agent SET version = ? WHERE id = 10", (version_10,))
+    try:
+        result = get_outdated_agents(agent_list=short_agent_list)
+        assert sorted(item['id'] for item in result.affected_items) == expected
+        assert result.total_affected_items == len(expected)
+
+        # q still narrows the outdated set.
+        result = get_outdated_agents(agent_list=short_agent_list, q='id=002')
+        assert [item['id'] for item in result.affected_items] == ['002']
+    finally:
+        test_data.cur.execute("UPDATE agent SET version = 'v5.0.0' WHERE id = 10")
+
+
+@patch('wazuh.agent.Wazuh')
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_agent_get_outdated_agents_none(socket_mock, send_mock, mock_wazuh):
+    """Nothing is returned when no permitted agent is older than the manager."""
+    # Agent 010 runs v5.0.0, the same version as this manager.
+    mock_wazuh.return_value.to_dict.return_value = {'version': 'v5.0.0'}
+    result = get_outdated_agents(agent_list=['003', '004', '010'])
+    assert result.affected_items == []
+    assert result.total_affected_items == 0
+
+
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_agent_get_distinct_agents_merges_version_forms(socket_mock, send_mock):
+    """'5.0.0' and 'v5.0.0' are one version, so they are one group with the counts added up."""
+    test_data.cur.execute("UPDATE agent SET version = '5.0.0' WHERE id = 2")
+    try:
+        result = get_distinct_agents(agent_list=full_agent_list, fields=['version'])
+        versions = [item['version'] for item in result.affected_items]
+        assert versions.count('v5.0.0') == 1
+        assert next(item['count'] for item in result.affected_items if item['version'] == 'v5.0.0') == 2
+        # The total counts the rows answered, after the merge, not the agents in them.
+        assert result.total_affected_items == len(result.affected_items)
+        assert sum(item['count'] for item in result.affected_items) == len(full_agent_list)
+    finally:
+        test_data.cur.execute("UPDATE agent SET version = 'Wazuh v4.2.0' WHERE id = 2")
+
+
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
 def test_agent_get_outdated_agents_unbalanced_q(socket_mock, send_mock):
@@ -1546,7 +1654,7 @@ def test_agent_upgrade_agents(mock_socket, mock_wdb, mock_client_keys, agent_set
 
 @pytest.mark.parametrize('socket_error, error_code', [
     (7, 1817), (8, 1818), (9, 1819), (10, 1820), (11, 1821), (12, 1822), (13, 1823), (14, 1824), (15, 1825),
-    (16, 1826), (18, 1828)
+    (16, 1826), (18, 1828), (19, 1829), (20, 1830)
 ])
 @patch('wazuh.agent.get_agents_info', return_value=set(full_agent_list))
 @patch('wazuh.core.common.CLIENT_KEYS', new=os.path.join(test_agent_path, 'client.keys'))
@@ -1587,10 +1695,10 @@ def test_agent_upgrade_agents_reports_mixed_outcomes_per_agent(mock_socket, mock
 
 def test_agent_upgrade_error_codes_match_task_manager_per_agent_verdicts():
     """The per-agent list is exactly the Task Manager's per-agent and per-package-group verdicts (socket errors
-    7 to 16, and 18), each as 1810 + the socket error; request- and node-level errors stay out of it."""
+    7 to 16, and 18 to 20), each as 1810 + the socket error; request- and node-level errors stay out of it."""
     from wazuh.agent import ERROR_CODES_UPGRADE_SOCKET
 
-    assert sorted(ERROR_CODES_UPGRADE_SOCKET) == [1810 + error for error in (7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18)]
+    assert sorted(ERROR_CODES_UPGRADE_SOCKET) == [1810 + error for error in (7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20)]
 
 
 @pytest.mark.parametrize('socket_error', [17])
@@ -1703,6 +1811,10 @@ def test_agent_upload_group_file(mock_upload, group_list):
     assert isinstance(result, WazuhResult), 'The returned object is not an "WazuhResult" instance.'
     assert 'message' in result.dikt
     assert result.dikt['message'] == expected_msg
+    # The masked credentials the group reads serve are restored on write, whoever the caller is
+    mock_upload.assert_called_once_with(group_list[0], "sample",
+                                        sensitive_names=wazuh.rbac.decorators.SENSITIVE_FIELD_NAMES,
+                                        mask_text=wazuh.rbac.decorators.MASK_DEFAULT)
 
 
 @pytest.mark.parametrize('agent_list, group_list, index_error, last_agent', [

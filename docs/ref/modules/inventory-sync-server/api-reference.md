@@ -16,8 +16,8 @@ chunked transfer encoding is rejected.
 |---|---|---|---|
 | `GET` | `/` | `200` | Liveness probe, answers `{"status":"ok","module":"inventory_sync_server"}`. Exempt from the in-flight byte budget, so it keeps answering under memory pressure. |
 | `GET` | `/metrics` | `200` | The module's runtime statistics as JSON (see [`GET /metrics`](#get-metrics) below). Budget-exempt, like the probe. |
-| `POST` | `/stateful` | `200` | One whole synchronization session (FlatBuffers `Message{FullSession}`). `200` `{"status":"ok"}` means applied AND flushed to the indexer (and scanned, for VD sessions); `{"status":"ok","noop":true}` means everything was filtered. Other statuses: `400` invalid session, `403` identity mismatch, `409` `{"status":"checksum_mismatch"}` for a `ModuleCheck` session (the agent full-resyncs) OR `{"error":"version_mismatch","current_version":N}` for a VDFirst/VDSync session whose `feed_offset` doesn't match this node's current VD feed offset (the agent retries with `current_version`; see [vulnerability-scanner's architecture.md](../vulnerability-scanner/architecture.md#feed-update-rescan-scanvd--rescandisconnectedagents)), `413` the session declares more bytes than the total budget, `500` failed with nothing indexed (including a failed vulnerability scan), `503` not ready / no capacity / indexer contention — with a `Retry-After` header when the CVE feed is still downloading, when the scanner is enabled here but still starting up, or when a by-query ran out of its version-conflict allowance against a competing writer. |
-| `POST` | `/_internal/agents/delete` | `200` | Deletes every document of the agent named in the body (`{"agent_id":"7"}`), in two halves: `wazuh-states-*` by delete-by-query (this cluster's scope, deferred to the agent's worker shard so it orders after that agent's in-flight sessions), and the `wazuh-agent-config` / `wazuh-agent-stats` documents by document id, queued on the asynchronous connector that writes them so the deletion orders after a `/config` or `/stats` report that connector has accepted but not yet pushed. `200` `{"status":"ok"}` means the by-query half has run **and flushed**; the by-id half is queued. One documented window can still leave a state document behind — see [Whole-agent deletion semantics](#whole-agent-deletion-semantics). Manager-internal and UDS-local: the only caller is the Task Manager's dispatcher. `400` malformed body or no usable `agent_id`, `503` indexer unavailable, the pipeline queue is full, or the module is stopping; `503` `{"error":"indexer contention","code":503,"reason":"version_conflicts"}` with `Retry-After` when the by-query half ran out of its version-conflict allowance against a competing writer (counted in `sync.indexer.conflict.exhausted`; the caller retries after the delay). |
+| `POST` | `/stateful` | `200` | One whole synchronization session (FlatBuffers `Message{FullSession}`). `200` `{"status":"ok"}` means applied AND flushed to the indexer (and scanned, for VD sessions); `{"status":"ok","noop":true}` means everything was filtered. Other statuses: `400` invalid session, `403` identity mismatch, `409` `{"status":"checksum_mismatch"}` for a `ModuleCheck` session (the agent repeats the check and full-resyncs once the mismatch is confirmed) OR `{"error":"version_mismatch","current_version":N}` for a VDFirst/VDSync session whose `feed_offset` doesn't match this node's current VD feed offset (the agent retries with `current_version`; see [vulnerability-scanner's architecture.md](../vulnerability-scanner/architecture.md#feed-update-rescan-scanvd--rescandisconnectedagents)), `413` the session declares more bytes than the total budget, `500` failed: the indexer rejected items of the batch (other items of it may be stored) or a vulnerability scan failed, so the session is not confirmed and must be sent again, `503` not ready / no capacity / indexer contention — with a `Retry-After` header when the CVE feed is still downloading, when the scanner is enabled here but still starting up, or when a by-query ran out of its version-conflict allowance against a competing writer. A `ModuleCheck` session whose read the indexer answered `5xx` is also `503`, with the generic body and no `Retry-After` (never `409`). |
+| `POST` | `/_internal/agents/delete` | `200` | Deletes every document of the agent named in the body (`{"agent_id":"7"}`), in two halves: `wazuh-states-*` by delete-by-query (this cluster's scope, deferred to the agent's worker shard so it orders after that agent's in-flight sessions), and the `wazuh-agent-config` / `wazuh-agent-stats` documents by document id on the ordered `agent-state` bucket that writes them, both on the agent's worker shard. `200` `{"status":"ok"}` means both halves have run and resolved. Two documented windows can still leave a document behind — see [Whole-agent deletion semantics](#whole-agent-deletion-semantics). Manager-internal and UDS-local: the only caller is the Task Manager's dispatcher. `400` malformed body or no usable `agent_id`, `503` indexer unavailable, the pipeline queue is full, or the module is stopping; `503` `{"error":"indexer contention","code":503,"reason":"version_conflicts"}` with `Retry-After` when the by-query half ran out of its version-conflict allowance against a competing writer (counted in `sync.indexer.conflict.exhausted`; the caller retries after the delay). |
 | `POST` | `/_internal/vd/scan` | `200` | On-demand vulnerability rescan of the agent named in the body (`{"agent_id":"7"}`), executed on the VD scan lane. `200` `{"status":"ok"}` means the scan RAN. Manager-internal and UDS-local: the only caller is the Task Manager's dispatcher. `400` malformed body or no usable `agent_id`, `409` `scan_in_progress` when that agent already has a scan in flight, `404` `agent_not_found`, `500` the scan failed, `503` scan capacity exhausted, no healthy indexer host, the feed is still loading (with `Retry-After`), the scanner is not ready, this node runs no vulnerability scanner, or the module is stopping. See [On-demand vulnerability scans](#on-demand-vulnerability-scans). |
 | `POST` | `/stats` | `200` | Indexes the agent's statistics report into `wazuh-agent-stats` (see [`POST /stats`](#post-stats) below). Answers `{}`, which means accepted for indexing, not stored: see [what a `200` promises](#what-a-stats-or-config-200-promises). |
 | `POST` | `/config` | `200` | Indexes the agent's reported configuration into `wazuh-agent-config` (see [Indexing `/config`](#indexing-config) below). Answers `{}`, with the same acceptance semantics as `/stats`: see [what a `200` promises](#what-a-stats-or-config-200-promises). |
@@ -73,7 +73,10 @@ Two details worth knowing:
   here, nor in the index template: `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
   module or metric it does not declare under `statistics` is mapped by a dynamic template from the type
   of its first value. A metric whose type later changes makes the indexer reject the whole document,
-  and the previous one stays; the write is fire-and-forget, so that rejection is silent here.
+  and the previous one stays; the write is fire-and-forget, so the agent is still answered `200`,
+  and the indexer connector logs the rejection as one escaped, size-capped WARNING that names the
+  document without quoting it
+  (`Error indexing document (type mapper_parsing_exception - reason: '…') - index: 'wazuh-agent-stats', id: '…', document size: … bytes`).
 
 `400` when the body is not a JSON object, when `modules` is missing, is not an object, is empty, or
 holds a module whose body is not an object. The empty case is a rejection on purpose: indexing a
@@ -89,7 +92,7 @@ fail the indexer's own `index.mapping.depth.limit`, which is much lower.
 
 | Header | Required | Meaning |
 |---|---|---|
-| `X-Wazuh-Agent-Id` | Yes for `/stateful`, `/stats` and `/config` | The agent identity remoted authenticated. Missing or empty is answered `400` on all three. It must be a canonical agent id — decimal digits that fit a 32-bit unsigned value, zero-padded to at least three characters (`001`, `1000`), the only form remoted forwards — or the answer is `400`. On `/stateful` the session's claimed `Start.agentid` must be that same string: another spelling of the same number (`1`, `0001`) is `400`, another agent's id is `403`. All three routes use it verbatim as `wazuh.agent.id`; `/stats` and `/config` also use it as the document `_id`, and `/stateful` as the middle segment of `{cluster}_{agent}_{id}`. **Ignored by both `_internal` routes**, which read their target from the body — their caller sends no headers of its own. |
+| `X-Wazuh-Agent-Id` | Yes for `/stateful`, `/stats` and `/config` | The agent identity remoted authenticated. Missing or empty is answered `400` on all three. It must be a canonical agent id — decimal digits that fit a 32-bit unsigned value, zero-padded to at least three characters (`001`, `1000`), the only form remoted forwards — or the answer is `400`. The value is compared as received: trailing whitespace is not trimmed, so `001 ` is `400` too. On `/stateful` the session's claimed `Start.agentid` must be that same string: another spelling of the same number (`1`, `0001`) is `400`, another agent's id is `403`. All three routes use it verbatim as `wazuh.agent.id`; `/stats` and `/config` also use it as the document `_id`, and `/stateful` as the middle segment of `{cluster}_{agent}_{id}`. **Ignored by both `_internal` routes**, which read their target from the body — their caller sends no headers of its own. |
 | `Content-Type` | No | Recorded, not interpreted. |
 
 ## Enrichment (`/stats` and `/config`)
@@ -141,10 +144,10 @@ rather than being allowed to break the serialization of every request.
 
 Like `/stats`, the body is a `modules`-keyed object -- `{"modules": {"<module>": <config>, ...}}`,
 one entry per agent module (e.g. `fim`, `logcollector`). A module is unique per report by construction
-(object keys cannot repeat), and its `config` is never validated against a schema here -- it is copied
-through as an opaque JSON value into `configuration.content`; per-module field typing lives entirely in
-the `wazuh-agent-config` index mapping. An empty `modules` object is rejected, for the same reason
-`/stats` rejects an empty report.
+(object keys cannot repeat). Each module's `config` must be a JSON object (anything else is `400`), but
+its fields are never validated against a schema here -- it is copied through as is into
+`configuration.content`; per-module field typing lives entirely in the `wazuh-agent-config` index
+mapping. An empty `modules` object is rejected, for the same reason `/stats` rejects an empty report.
 
 The result is indexed under the agent id as `_id`, via a plain upsert -- each report replaces the
 previous one for that agent in full, there is no delete step:
@@ -175,19 +178,17 @@ serialized) is answered `400` rather than crashing the handler. `/stats` behaves
 
 ## What a `/stats` or `/config` `200` promises
 
-Accepted for indexing, not stored. Both routes refuse the request when the indexer is unavailable and
-then hand the document to the ASYNCHRONOUS connector, which queues it and answers `{}` without waiting
-for the write. Three consequences, none of which reaches the agent that got the `200`:
+Accepted for indexing, not stored. Both routes refuse the request when no indexer node is usable and
+then `post` the document to the module's `agent-state` bucket of `indexer_client`, which queues it and
+answers `{}` without waiting for the write. Consequences:
 
-- **The queue is in memory.** It does not survive a restart (a stopping queue discards whatever it
-  still holds), and it is bounded by `max_queue_bytes`: past that bound `push()` discards the report.
-  The operator sees both, through the log line the queue writes on its first overflow and the count
-  of discarded events it reports when it drains again. The caller does not.
-- **The availability gate is a cached verdict.** `isAvailable()` reads the monitor's last health
-  check, refreshed every `monitoring_interval_seconds` (10 s by default), so a `200` can rest on a
-  probe up to that old.
-- **A `503` still means what it says.** An indexer that has been unreachable for longer than one
-  monitoring interval is reported as such; only the window inside that interval is not.
+- **A refusal is a `503`.** When the bucket's quota is full (`max_queue_bytes`), or the module is
+  closing, the write is refused and the agent gets `503`, logged once per window with the cause.
+  Previously the asynchronous connector dropped such a report silently and still answered `200`.
+- **The queue is in memory.** An accepted report that is still queued when the module stops is dropped
+  (counted in the shutdown's DEBUG summary). The agent's next push replaces it.
+- **The availability gate is a cached verdict.** It reads the client's last node health, refreshed by
+  its probes, so a `200` can rest on a probe a few seconds old.
 
 This is the opposite of the `/stateful` contract, whose `200` means applied AND flushed (see
 [The `/stateful` session semantics](#the-stateful-session-semantics)). The asymmetry is deliberate:
@@ -207,33 +208,25 @@ accepted, with or without leading zeros: the id is normalized to its canonical s
 one every document carries. A value that is not digits or does not fit a 32-bit unsigned value is
 `400`.
 
-The deletion has **two halves, one per writer**, because a document can only be deleted in order by
-the connector that writes it:
+The deletion has **two halves, one per writer**, both run by the agent's own pipeline worker, so two
+deletions of one agent never overlap and both order behind that agent's in-flight sessions:
 
 | Half | Indices | Mechanism | Ordered against |
 |---|---|---|---|
-| By query | `wazuh-states-*` | one `deleteByQuery`, cluster-scoped, on the sync connector | that agent's in-flight `/stateful` sessions, by the shard FIFO |
-| By document id | `wazuh-agent-config`, `wazuh-agent-stats` | one `bulkDelete` each, queued on the **asynchronous** connector at admission | that agent's `/config` and `/stats` reports, by the queue's FIFO |
+| By query | `wazuh-states-*` | one delete-by-query, cluster-scoped, through the worker's connector | that agent's in-flight `/stateful` sessions, by the shard FIFO |
+| By document id | `wazuh-agent-config`, `wazuh-agent-stats` | the agent's pending reports are cancelled, then one group with both deletes is committed on the **ordered** `agent-state` bucket | a report already sent: the bucket never sends a delete before an earlier op of the same document resolves |
 
-The second half is why a report in flight can no longer outlive its agent. Those two documents are
-written by `POST /config` and `POST /stats` through the asynchronous connector, which accumulates and
-pushes in batches; queueing their deletes on that same queue means a report it had accepted but not
-yet pushed is applied *before* the delete that follows it. A by-id delete also resolves against the
-live version map, so unlike a search-based one it is unaffected by the index refresh interval. Those
-two indices are therefore no longer in the by-query scope at all.
+A by-id delete resolves against the live version map, so unlike a search-based one it is unaffected
+by the index refresh interval. Those two indices are therefore not in the by-query scope at all.
 
 **Answered at completion.** The dispatcher records its task row `completed` on the `200`, so a `200`
 meaning "queued" would record a purge that has not happened. What it guarantees: the by-query half ran
-and flushed with no per-shard failures or skipped documents, and the by-id half was **queued**.
+and flushed with no per-shard failures or skipped documents, and both by-id deletes resolved. A missing
+index counts as success on both halves, and deleting a document that is not there is a no-op, so
+repeating a deletion is harmless — that is the caller's retry contract, and this task type has no
+attempt budget, so it retries until it succeeds. Both halves share one deadline (the deletion budget).
 
-That second half stays fire-and-forget by construction — the asynchronous connector's FIFO queue is
-the only thing that can order those deletes behind a report it has already accepted, and it exposes
-nothing to wait on. An index that does not exist counts as success, and deleting a document that is
-not there is a no-op, so repeating a deletion is harmless — that is the caller's retry contract, and
-this task type has no attempt budget, so it retries until it succeeds.
-
-One window can still leave a document behind, and it does not turn the `200` into a failure.
-Repeating the deletion clears it:
+Two windows can still leave a document behind, and neither turns the `200` into a failure:
 
 - **The index refresh interval, for `wazuh-states-*`.** A delete-by-query is a SEARCH, so it only sees
   refreshed segments. State documents the agent's last session wrote inside that interval are
@@ -241,7 +234,18 @@ Repeating the deletion clears it:
   would close this, but `_refresh` requires the `indices:admin/refresh` privilege, which the manager's
   least-privilege indexer role does not grant — granting it and restoring the refresh is tracked as a
   follow-up. In practice authd's `authd.purge_delay` (default 120 s) means the refresh has long since
-  happened by the time the query runs. The by-id half is not exposed to this window.
+  happened by the time the query runs. The by-id half is not exposed to this window. Repeating the
+  deletion clears it.
+- **A late report, for `wazuh-agent-config` and `wazuh-agent-stats`.** Cancelling the agent's pending
+  reports also releases a report that timed out on one indexer node, which may still apply it after the
+  delete reached another. A sweep one window later (the indexer client's request timeout plus 5 s)
+  deletes such documents by id, without a refresh, and counts them in `sync.agent_delete.sweep.residual`
+  (see the module's [metrics](metrics.md)). It is best effort: a sweep that fails twice gives up and
+  counts the ids in `sync.agent_delete.sweep.dropped`. A `/stats` or `/config` write accepted for the
+  agent id before its sweep ran withdraws the id from it (`sync.agent_delete.sweep.forgotten`): the id was
+  enrolled again, and the documents are the new agent's. Only a write accepted by the node that ran the
+  deletion withdraws it: in a cluster, a re-enrolled agent that reports to another node can lose that document
+  to the sweep until its next report (see [Architecture](architecture.md#the-post-deletion-sweep)).
 
 ## On-demand vulnerability scans
 
@@ -266,7 +270,7 @@ Three statuses are worth calling out:
 
 | Status | Meaning | What the caller does |
 |---|---|---|
-| `409` `scan_in_progress` | That agent already has a scan in flight | Defers without consuming a retry attempt |
+| `409` `scan_in_progress` (body `{"error":"scan_in_progress","code":409,"retryable":true}`) | That agent already has a scan in flight | Defers without consuming a retry attempt |
 | `404` `agent_not_found` | The agent has no record to scan, most likely deleted between the request and its execution | Stops; retrying cannot produce one |
 | `503` `no vulnerability scanner on this node` | Vulnerability detection is disabled here, or its scanner failed to start | Retries, and dead-letters the task once `vd_scan`'s attempt budget runs out. Deliberately not a `200`: the task row would read `completed` for a scan that never ran |
 
@@ -284,9 +288,9 @@ The body is a FlatBuffers `Message{FullSession}` (see [Schemas](flatbuffers.md))
 
 | `Start.mode` | Accepted payload | What it does |
 |---|---|---|
-| `ModuleDelta` | `SyncData` (values ≥ 1, contexts optional) | Upserts/deletes state documents. Each value maps to one document: `_id` = `{cluster}_{agent}_{id}`, the document is overlaid with authoritative `wazuh.*` fields (agent id/name/version, groups, cluster) so a payload can never impersonate another agent (a non-object value the payload put on one of those paths, such as `"wazuh":"x"`, is replaced), and a positive `version` becomes a versioned upsert. Documents targeting an index outside the allowlist, documents whose `_id` would exceed the indexer's 512-byte limit, and upserts whose `data` is not a JSON object or nests deeper than 256 levels, are skipped with a warning, never failing the request; if everything was skipped the answer is a no-op `200`. |
+| `ModuleDelta` | `SyncData` (values ≥ 1, contexts optional) | Upserts/deletes state documents. Each value maps to one document: `_id` = `{cluster}_{agent}_{id}`, the document is overlaid with authoritative `wazuh.*` fields (agent id/name/version, groups, cluster) so a payload can never impersonate another agent (a non-object value the payload put on one of those paths, such as `"wazuh":"x"`, is replaced), and a positive `version` becomes a versioned upsert. Documents targeting an index outside the allowlist (or writing to the clean-only `wazuh-states-vulnerabilities`), documents missing their `id` (or an upsert missing its `data`), documents whose `_id` would exceed the indexer's 512-byte limit, and upserts whose `data` is not a JSON object, nests deeper than 256 levels or has a dotted member name that would expand into `wazuh.*` — a root name whose first segment is `wazuh` (`"wazuh.agent.id"`) or a dotted name inside `wazuh` (`"agent.id"`), which the indexer would store as a second value of the overlaid field, are skipped with a warning, never failing the request; if everything was skipped the answer is a no-op `200`. |
 | `ModuleDelta` | `Cleans` (items ≥ 1) | Deletes this agent's documents from each named index (deduplicated, allowlisted). A full resync is composed by the agent as two requests: a `Cleans` of the module's indices, then a `ModuleDelta` with the complete dataset. |
-| `ModuleCheck` | `ChecksumModule` | Integrity verification of one index: the server pages this agent's documents in deterministic order, aggregates their checksums (SHA-1), and compares with the declared value — `200` on match, `409` on mismatch. One attempt, no retry loop: a mismatch means the agent full-resyncs. |
+| `ModuleCheck` | `ChecksumModule` | Integrity verification of one index: the server pages this agent's documents in deterministic order, aggregates their checksums (SHA-1), and compares with the declared value — `200` on match, `409` on mismatch, `503` when the indexer could not answer the read (it asks for `allow_partial_search_results=false`, so a read the indexer cannot answer over every shard is refused, or reported with failed shards and refused by the indexer client, instead of returned partial; generic body, no `Retry-After`, never `409`). No retry loop in the session (only the indexer client's own, which repeats a refused read within its retry budget before the `503`): the agent repeats a check answered `409` and full-resyncs once the mismatch is confirmed on every attempt; a `503` ends the check without a verdict, once the agent's sender has spent its attempt budget retrying the same request (one refused check is answered `503` more than once). |
 | `MetadataDelta` / `GroupDelta` | *(none)* | Reconciles agent metadata (or group membership) across the agent's already-indexed documents with one update-by-query, guarded by `global_version` so a stale update can never overwrite a newer one. |
 | `MetadataCheck` / `GroupCheck` | *(none)* | Same update, conditioned to touch only documents that differ — a cheap "repair if needed". |
 
@@ -317,13 +321,13 @@ whole retry contract — there are no acknowledgments and no session state to re
 |---|---|---|
 | `200` | `{"status":"ok"}` | marks success. The data is FLUSHED to the indexer (and scanned, for VD sessions on a node that runs a vulnerability scanner), not merely queued. |
 | `200` | `{"status":"ok","noop":true}` | ditto — every document was filtered (e.g. unknown indices). |
-| `409` | `{"status":"checksum_mismatch"}` | triggers a full resync of the module (`ModuleCheck`). |
+| `409` | `{"status":"checksum_mismatch"}` | records one mismatch observation and repeats the check (`ModuleCheck`); a mismatch confirmed on every attempt triggers a full resync of the module. |
 | `409` | `{"error":"version_mismatch","current_version":N}` | a VDFirst/VDSync session whose `feed_offset` is stale; the agent rebuilds and retries with `current_version` (see [vulnerability-scanner's architecture.md](../vulnerability-scanner/architecture.md#feed-update-rescan-scanvd--rescandisconnectedagents)). |
 | `400` | `{"error":"<reason>","code":400}` | has a protocol bug; retrying the same request cannot succeed. |
 | `403` | `{"error":"identity mismatch","code":403}` | claimed an identity that does not match the authenticated one (or a foreign cluster). |
 | `413` | `{"error":...,"code":413}` | declared more bytes than the server's TOTAL in-flight budget; must split the session. |
-| `500` | `{"error":"vulnerability scan failed","code":500}` or `{"error":"Internal error","code":500}` | retries next cycle; NOTHING was indexed for this session. |
-| `503` | One deliberately GENERIC body for indexer-unavailable / admission-queue-full / too-many-pending-sessions-for-this-agent / shutting-down (which of them fired is an operator concern, not the agent's — the pipeline, per-agent and VD-capacity gates have their own counters in [`GET /metrics`](metrics.md), `sync.pipeline.shed.total`, `sync.agent_busy.total` and `vd.capacity.503.total`; the transport's byte-budget and connection-cap gates are visible only as the `server.*` levels there, plus the logs). Three cases are the exception, with reason-specific bodies: `"vulnerability feed not ready"` and `"indexer contention"` (`{"error":"indexer contention","code":503,"reason":"version_conflicts"}`: a metadata, groups or deletion by-query ran out of its version-conflict allowance against a competing writer of the same agent's documents — typically a duplicate of this very session, re-sent by the agent after remoted stopped waiting for the first copy, still being applied on this or another node; counted as `sync.indexer.conflict.exhausted`, and the documents already written are consistent) — the two `503`s that carry `Retry-After: <seconds>` — and `"scan capacity exhausted"`. | retries later; on `Retry-After` it re-sends the same session after the delay. |
+| `500` | `{"error":"vulnerability scan failed","code":500}` or `{"error":"Internal error","code":500}` | retries next cycle; the session is not confirmed. After a failed scan nothing was indexed; after a failed flush the indexer rejected items of the batch and other items of it may be stored. |
+| `503` | One deliberately GENERIC body for indexer-unavailable / admission-queue-full / too-many-pending-sessions-for-this-agent / shutting-down (which of them fired is an operator concern, not the agent's — the pipeline, per-agent and VD-capacity gates have their own counters in [`GET /metrics`](metrics.md), `sync.pipeline.shed.total`, `sync.agent_busy.total` and `vd.capacity.503.total`; the transport's byte-budget and connection-cap gates are visible only as the `server.*` levels there, plus the logs). Three cases are the exception, with reason-specific bodies: `"vulnerability feed not ready"` and `"indexer contention"` (`{"error":"indexer contention","code":503,"reason":"version_conflicts"}`: a metadata, groups or deletion by-query ran out of its version-conflict allowance against a competing writer of the same agent's documents — typically a duplicate of this very session, re-sent by the agent after remoted stopped waiting for the first copy, still being applied on this or another node; counted as `sync.indexer.conflict.exhausted`, and the documents already written are consistent) — the two `503`s that carry `Retry-After: <seconds>` — and `"scan capacity exhausted"`. The generic body is also what a `ModuleCheck` session gets when the indexer answered `5xx` to its read (no `Retry-After`; it increments `sync.requests.total.503` and no shed, conflict or flush-failure counter). | retries later; on `Retry-After` it re-sends the same session after the delay. Without it, the agent's HTTPS sender treats the `503` as backpressure and retries within its attempt budget with backoff; if the final `503` reaches the sync protocol it marks the manager as not ready and records a communication error. For a `ModuleCheck` the integrity check ends without a verdict: no resync (only a `409` spends the mismatch-confirmation budget), and the agent tries again at its next periodic check. |
 
 ## `GET /metrics`
 
@@ -373,7 +377,7 @@ These can be returned on any route, by the transport rather than by a handler:
 | `400` | Malformed HTTP, a missing/invalid agent id header, or a body that does not match the route's shape (for `/stats` and `/config`: a non-empty `modules`-keyed object whose every module value is an object — an empty `modules` is rejected on purpose, since indexing a report with nothing to store would replace the agent's last good document, and no nesting deeper than 256 levels; for the two `_internal` routes: an object carrying a usable `agent_id`). Of these, only malformed HTTP is answered by the transport; the shape checks are the handlers' |
 | `404` | Unknown path |
 | `405` | Known path, wrong verb. Carries an `Allow` header listing that path's verbs |
-| `411` | Chunked transfer encoding, which is not supported |
+| `411` / `400` (chunked) | Chunked transfer encoding is not supported. `Transfer-Encoding: chunked` without `Content-Length` is answered `411`; sent together with `Content-Length` it is answered `400`, because the HTTP parser refuses that pair while reading the headers. See the [transport's status codes](../utils/uds-http-server/README.md) |
 | `413` | A body declaring more bytes than the total in-flight budget (or over `max_body_size`, when one is explicitly configured), or, on the two `_internal` routes, more than `control_max_body_bytes` |
 | `414` | Request target over `max_url_size` |
 | `431` | A header name or value over its cap, or more than 32 header lines |
@@ -386,7 +390,7 @@ purpose, so a malformed document is never masked as a transient failure the agen
 
 ## Manual testing
 
-`src/wazuh_modules/inventory_sync_server/tools/send_sync.py` drives any route over the socket at the
+`src/wazuh_modules/inventory_sync_server/tools/send_sync.py` (a source-tree tool: it is **not shipped** in the installed manager) drives any route over the socket at the
 transport level (health check, oversized bodies, unknown routes and verbs) but does not build a
 route-specific payload — see [Test Tools](test-tools.md). The liveness probe with curl:
 
@@ -394,10 +398,12 @@ route-specific payload — see [Test Tools](test-tools.md). The liveness probe w
 curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock http://localhost/
 ```
 
-A `/config` report, simulating what remoted forwards for an authenticated agent:
+A `/config` report, simulating what remoted forwards for an authenticated agent. The report replaces
+that agent's `wazuh-agent-config` document, so use an id no real agent has (`900` here, as the test
+tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`:
 
 ```bash
 curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock http://localhost/config \
-  -X POST -H "Content-Type: application/json" -H "x-wazuh-agent-id: 001" \
+  -X POST -H "Content-Type: application/json" -H "x-wazuh-agent-id: 900" \
   -d '{"modules":{"fim":{"frequency":43200},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
 ```

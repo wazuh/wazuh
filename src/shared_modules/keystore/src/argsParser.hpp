@@ -46,7 +46,9 @@ public:
      * @param argv Arguments.
      */
     explicit CmdLineArgs(int argc, char* argv[])
-        : m_columnFamily {paramValueOf(argc, argv, "-f")}
+        // The unknown-option check runs first, so a mistyped flag is named instead of being
+        // reported as a missing -f or -k (or silently ignored next to them).
+        : m_columnFamily {(rejectUnknownSwitches(argc, argv), paramValueOf(argc, argv, "-f"))}
         , m_key {paramValueOf(argc, argv, "-k")}
         , m_value {paramValueOf(argc, argv, "-v", std::make_pair(false, ""))}
         , m_valuePath {paramValueOf(argc, argv, "-vp", std::make_pair(false, ""))}
@@ -127,23 +129,12 @@ public:
     }
 
 private:
-    static bool hasSwitch(int argc, char* argv[], const std::string& switchValue)
-    {
-        for (auto i = 1; i < argc; ++i)
-        {
-            if (std::string {argv[i]} == switchValue)
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    static std::string paramValueOf(int argc,
-                                    char* argv[],
-                                    const std::string& switchValue,
-                                    const std::pair<bool, std::string>& required = std::make_pair(true, ""))
+    /**
+     * @brief Throws on the first argument that is not a known option, skipping the value that
+     *        follows -f, -k, -v and -vp (a value may itself start with '-'). -h prints the usage and
+     *        exits wherever it appears as an option.
+     */
+    static void rejectUnknownSwitches(int argc, char* argv[])
     {
         for (auto i = 1; i < argc; ++i)
         {
@@ -155,7 +146,70 @@ private:
                 std::exit(0);
             }
 
-            if (currentValue == switchValue && i + 1 < argc)
+            if (takesValue(currentValue))
+            {
+                ++i;
+            }
+            else if (currentValue != "-g")
+            {
+                throw CmdLineArgsException {"Unknown option: " + currentValue};
+            }
+        }
+    }
+
+    /**
+     * @brief Whether a switch consumes the argument that follows it as its value.
+     */
+    static bool takesValue(const std::string& switchValue)
+    {
+        return switchValue == "-f" || switchValue == "-k" || switchValue == "-v" || switchValue == "-vp";
+    }
+
+    /**
+     * @brief Whether a value-less switch was given. The value of -f, -k, -v and -vp is skipped, so a
+     *        value spelled like a switch (`-v -g`) is never taken for one.
+     */
+    static bool hasSwitch(int argc, char* argv[], const std::string& switchValue)
+    {
+        for (auto i = 1; i < argc; ++i)
+        {
+            const std::string currentValue {argv[i]};
+
+            if (currentValue == switchValue)
+            {
+                return true;
+            }
+
+            if (takesValue(currentValue))
+            {
+                ++i;
+            }
+        }
+
+        return false;
+    }
+
+    static std::string paramValueOf(int argc,
+                                    char* argv[],
+                                    const std::string& switchValue,
+                                    const std::pair<bool, std::string>& required = std::make_pair(true, ""))
+    {
+        // -h is handled by rejectUnknownSwitches(), which runs first and skips values the same way: a
+        // value spelled "-h" (`-v -h`) is a value, not a request for the usage.
+        for (auto i = 1; i < argc; ++i)
+        {
+            const std::string currentValue {argv[i]};
+
+            if (currentValue != switchValue)
+            {
+                if (takesValue(currentValue))
+                {
+                    ++i;
+                }
+                continue;
+            }
+
+            if (i + 1 < argc)
             {
                 // Switch found
                 std::string returnValue = argv[i + 1];

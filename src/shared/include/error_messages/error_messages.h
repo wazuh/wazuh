@@ -304,6 +304,15 @@
                                    "to 'none', so the start is refused. Restore the anchor, reinstall " \
                                    "it with 'wazuh-agent-auth --certs-only', or set " \
                                    "<ssl><verification_mode> explicitly to say what was intended."
+#ifndef WIN32
+#define AG_NOT_ENROLLED            "(4128): This agent is not enrolled yet. Enroll it as root before " \
+                                   "starting it: echo '<TOKEN>' | %s/bin/wazuh-agent-auth"
+#else
+#define AG_NOT_ENROLLED            "(4128): This agent is not enrolled yet. Enroll it with Manage > " \
+                                   "Enroll in the agent GUI, or as an administrator with " \
+                                   "'wazuh-agent-auth.exe --token-file <path>' from the agent's " \
+                                   "installation folder, then start the agent."
+#endif
 
 /* Rules reading errors */
 #define RL_INV_ROOT     "(5101): Invalid root element: '%s'."
@@ -445,6 +454,8 @@
 #endif
 #define FIM_ERROR_TRANSACTION                       "(6719): Could not start DBSync transaction (%s)"
 #define FIM_ERROR_PATH_TOO_LONG                     "(6720): The path '%s%s' is too long. The maximum length is %d characters."
+#define FIM_DIFF_CMD_NOT_FOUND                      "(6721): Could not find the command to compute report_changes diffs."
+#define FIM_DIFF_CMD_START_ERROR                    "(6722): Could not start the command to compute report_changes diffs. Error code: %d (%s)"
 
 #define FIM_AUDITPOL_ATTEMPT_FAIL                   "(6955): Auditpol command failed, attempt number: %d"
 #define FIM_AUDITPOL_FINAL_FAIL                     "(6956): After %d attempts the Auditpol command could not be executed successfully."

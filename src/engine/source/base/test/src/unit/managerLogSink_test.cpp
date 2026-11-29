@@ -38,8 +38,8 @@ namespace
 {
 constexpr auto NOW = "2026/10/14 12:34:56";
 constexpr auto TAG = "wazuh-manager-analysisd";
-constexpr int APPEND_FLAGS = O_WRONLY | O_APPEND | O_CLOEXEC;
-constexpr int CREATE_FLAGS = O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_CLOEXEC;
+constexpr int APPEND_FLAGS = O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY;
+constexpr int CREATE_FLAGS = APPEND_FLAGS | O_CREAT | O_EXCL;
 
 /// Per-case working directory. A threadsafe death test child re-executes the binary and re-runs SetUp with the parent's
 /// environment: only there is the directory the parent exported in BASE_MANAGER_UTEST_CASE_DIR adopted (and never
@@ -261,6 +261,14 @@ ManagerLogDeps fakeDeps(const std::shared_ptr<FakeSys>& sys)
         }
         return sys->defaultOpen(call);
     };
+    // Every file of the fake file system is a lone regular file.
+    deps.fstat = [](int, struct stat* buf)
+    {
+        *buf = {};
+        buf->st_mode = S_IFREG | 0660;
+        buf->st_nlink = 1;
+        return 0;
+    };
     deps.fchown = [sys](int fd, uid_t uid, gid_t gid)
     {
         sys->fchowns.emplace_back(fd, uid, gid);
@@ -290,7 +298,7 @@ void callLibrary(const Fn& fn, int level, const char* tag, const char* format, .
 {
     va_list args;
     va_start(args, format);
-    fn(level, tag, "/src/shared_modules/indexer_connector/src/indexerConnector.cpp", 77, "publish", format, args);
+    fn(level, tag, "/src/shared_modules/indexer_client/src/runtime/logSummary.cpp", 77, "publish", format, args);
     va_end(args);
 }
 
@@ -424,6 +432,7 @@ TEST_F(ManagerLogSinkTest, JsonTwin)
                              "e\x1f"
                              "f\b\f\r\t/g\xc3\xa9h";
     const std::string escapedHead = "a\\\"b\\\\c\\nd\\u0001e\\u001ff\\b\\f\\r\\t/g\xc3\xa9h";
+    const std::string plainHead = "a\"b\\c\\nd\\x01e\\x1ff\\x08\\x0c\\r\\t/g\xc3\xa9h";
     std::string message = head;
     message.append(65534 - message.size(), 'x');
     message.append("\xc3\xa9"); // bytes 65534 and 65535
@@ -432,8 +441,8 @@ TEST_F(ManagerLogSinkTest, JsonTwin)
 
     base::logging::write(Level::Info, TAG, "/a/b/x.cpp", 1, "f", message);
 
-    // Plain: the whole message, not truncated
-    EXPECT_EQ(sys->contentOf(plainPath()), plainLine("INFO", message));
+    // Plain: the whole message, not truncated, with its control characters escaped
+    EXPECT_EQ(sys->contentOf(plainPath()), plainLine("INFO", plainHead + message.substr(head.size())));
 
     // JSON: first 65535 bytes of the message, escaped like cJSON_PrintUnformatted
     std::string expected = std::string("{\"timestamp\":\"") + NOW + "\",\"tag\":\"" + TAG
@@ -444,6 +453,22 @@ TEST_F(ManagerLogSinkTest, JsonTwin)
     const auto json = sys->contentOf(jsonPath());
     EXPECT_EQ(json.size(), expected.size());
     EXPECT_TRUE(json == expected) << "JSON line differs; first 200 bytes: " << json.substr(0, 200);
+}
+
+TEST_F(ManagerLogSinkTest, PlainMessageStaysOnOneLine)
+{
+    auto sys = initFake(true, false, false);
+    const std::string text = "first\r\nsecond\tthird\x1b[2K\x7f\n";
+    const std::string escaped = "first\\r\\nsecond\\tthird\\x1b[2K\\x7f";
+
+    base::logging::write(Level::Warn, TAG, "/a/b/x.cpp", 1, "f", text);
+    base::logging::setManagerDebugLevel(1);
+    sys->pid = 1234;
+    base::logging::write(Level::Warn, TAG, "/a/b/x.cpp", 2, "f", text);
+
+    EXPECT_EQ(sys->contentOf(plainPath()),
+              plainLine("WARNING", escaped) + NOW + " " + TAG + "[1234] x.cpp:2 at f(): WARNING: " + escaped + "\n");
+    EXPECT_EQ(base::logging::formatPlainLine(NOW, TAG, "WARNING", text), plainLine("WARNING", escaped));
 }
 
 TEST_F(ManagerLogSinkTest, JsonOnlyWritesNoPlain)
@@ -682,6 +707,54 @@ TEST_F(ManagerLogSinkTest, RenameBetweenWrites)
     EXPECT_EQ(readFile(plainPath()), plainLine("INFO", "second line"));
 }
 
+TEST_F(ManagerLogSinkTest, PlantedSymlinkNotFollowed)
+{
+    // Real system calls: what is under test is what the kernel does with a link at the log's name.
+    ManagerLogDeps deps;
+    deps.now = []()
+    {
+        return std::string(NOW);
+    };
+    deps.isRoot = []()
+    {
+        return false;
+    };
+    base::logging::initManager(options(true, false, false), deps);
+
+    // A dangling link (creation through it) and a link to an existing file (append through it).
+    const auto missing = m_dir / "missing-target";
+    fs::create_symlink(missing, plainPath());
+    base::logging::write(Level::Err, TAG, "/a/x.cpp", 1, "f", "through a dangling link");
+    EXPECT_FALSE(fs::exists(missing));
+
+    const auto existing = m_dir / "existing-target";
+    std::ofstream(existing) << "untouched\n";
+    fs::remove(plainPath());
+    fs::create_symlink(existing, plainPath());
+    base::logging::write(Level::Err, TAG, "/a/x.cpp", 2, "f", "through a link");
+    EXPECT_EQ(readFile(existing), "untouched\n");
+}
+
+TEST_F(ManagerLogSinkTest, HardLinkNotWritten)
+{
+    ManagerLogDeps deps;
+    deps.now = []()
+    {
+        return std::string(NOW);
+    };
+    deps.isRoot = []()
+    {
+        return false;
+    };
+    base::logging::initManager(options(true, false, false), deps);
+
+    const auto other = m_dir / "other-file";
+    std::ofstream(other) << "untouched\n";
+    fs::create_hard_link(other, plainPath());
+    base::logging::write(Level::Err, TAG, "/a/x.cpp", 1, "f", "into a hard link");
+    EXPECT_EQ(readFile(other), "untouched\n");
+}
+
 TEST_F(ManagerLogSinkTest, CriticalIsError)
 {
     auto sys = initFake(true, true, true);
@@ -702,7 +775,7 @@ TEST_F(ManagerLogSinkTest, LibraryLine)
 {
     auto sys = initFake(true, false, false);
     const auto libLog = logging::createStandaloneLogFunction();
-    const char* libTag = "wazuh-manager-analysisd(indexer-connector)";
+    const char* libTag = "wazuh-manager-analysisd:indexer-client";
 
     // Info (1) with a 5000-byte message: the library bridge caps it at 4095 bytes
     const std::string big(5000, 'z');
@@ -723,8 +796,7 @@ TEST_F(ManagerLogSinkTest, LibraryLine)
     callLibrary(libLog, 5, libTag, "library trace %d", 2);
     ASSERT_EQ(sys->writes.size(), writesBefore + 1);
     EXPECT_EQ(sys->writes.back().second,
-              std::string(NOW) + " " + libTag
-                  + "[4242] indexerConnector.cpp:77 at publish(): DEBUG: library debug 2\n");
+              std::string(NOW) + " " + libTag + "[4242] logSummary.cpp:77 at publish(): DEBUG: library debug 2\n");
 }
 
 TEST_F(ManagerLogSinkTest, CreateFile)

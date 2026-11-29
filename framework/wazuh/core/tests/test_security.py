@@ -2,10 +2,12 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import os
 from contextvars import ContextVar
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 from wazuh.tests.test_security import db_setup  # noqa
 
@@ -153,3 +155,94 @@ def test_rbac_db_factory_reset(remove_mock, db_integrity_mock, revoke_mock, db_s
     assert remove_mock.call_args[0][0].endswith("rbac.db")
     db_integrity_mock.assert_called_once()
     revoke_mock.assert_called_once()
+
+
+@pytest.mark.parametrize('policy, expected', [
+    ({'actions': ['agent:read'], 'resources': ['agent:id:*'], 'effect': 'allow'}, True),
+    ({'actions': ['agent:read', 'group:read'], 'resources': ['agent:id:001', 'group:id:default'],
+      'effect': 'deny'}, True),
+    ({'actions': ['agent:create'], 'resources': ['*:*:*'], 'effect': 'allow'}, True),
+    ({'actions': ['agent:read'], 'resources': ['agent:group:web&node:id:master'], 'effect': 'allow'}, True),
+    # Effects the decorators do not evaluate as such
+    ({'actions': ['agent:read'], 'resources': ['agent:id:*'], 'effect': 'maybe'}, False),
+    ({'actions': ['agent:read'], 'resources': ['agent:id:*'], 'effect': ''}, False),
+    # Actions and resource types missing from the catalog
+    ({'actions': ['agent:bogus'], 'resources': ['agent:id:*'], 'effect': 'allow'}, False),
+    ({'actions': ['agent:read'], 'resources': ['bogus:id:*'], 'effect': 'allow'}, False),
+    ({'actions': ['agent:read'], 'resources': ['agent:bogusfield:*'], 'effect': 'allow'}, False),
+    ({'actions': ['agent:read'], 'resources': ['agent:id:001&bogus:id:*'], 'effect': 'allow'}, False),
+    ({'actions': ['agent:read'], 'resources': ['agent:id'], 'effect': 'allow'}, False),
+    # Resources a token could not be built from (4500 for every holder of a linked role)
+    ({'actions': ['agent:read'], 'resources': ['agent:group:web&node:id:master&agent:id:001'], 'effect': 'allow'},
+     False),
+    ({'actions': ['agent:read'], 'resources': ['agent:id:\u0660\u0660\u0661'], 'effect': 'allow'}, False),
+    ({'actions': ['agent:read'], 'resources': ['agent:group:w\u00e9b'], 'effect': 'allow'}, False),
+    # Empty lists grant or deny nothing
+    ({'actions': [], 'resources': ['agent:id:*'], 'effect': 'allow'}, False),
+    ({'actions': ['agent:read'], 'resources': [], 'effect': 'allow'}, False),
+    ({'resources': ['agent:id:*'], 'effect': 'allow'}, False),
+    (None, False),
+])
+def test_is_valid_rbac_policy(policy, expected):
+    """Check that a policy is valid only with a known effect and catalog actions and resource types."""
+    from wazuh.core.security import is_valid_rbac_policy
+
+    assert is_valid_rbac_policy(policy) is expected
+
+
+@pytest.mark.parametrize('policy', [
+    {'actions': ['agent:read'], 'resources': ['agent:id:*'], 'effect': 'allow'},
+    {'actions': ['agent:read', 'group:read'], 'resources': ['agent:id:001', 'group:id:default'], 'effect': 'deny'},
+    {'actions': ['agent:create'], 'resources': ['*:*:*'], 'effect': 'allow'},
+    {'actions': ['agent:read'], 'resources': ['agent:group:web&node:id:master'], 'effect': 'allow'},
+    {'actions': ['agent:read'], 'resources': ['agent:group:web-1.a/b'], 'effect': 'allow'},
+])
+def test_a_stored_policy_builds_a_token(policy):
+    """Whatever a policy write accepts, the token preprocessor accepts too.
+
+    Otherwise a body stored through `PUT /security/policies` would make every holder of the linked roles
+    fail authorization with 4500 on its next request.
+    """
+    from wazuh.core.security import is_valid_rbac_policy
+    from wazuh.rbac.preprocessor import PreProcessor
+
+    assert is_valid_rbac_policy(policy)
+    PreProcessor().process_policy(policy)
+
+
+def test_default_policies_are_valid():
+    """The stricter write check still accepts every policy the installation seeds."""
+    from wazuh.core.security import is_valid_rbac_policy
+
+    with open(os.path.join(os.path.dirname(__file__), '..', '..', 'rbac', 'default', 'policies.yaml')) as f:
+        defaults = yaml.safe_load(f)['default_policies']
+
+    bodies = [body for group in defaults.values() for body in group['policies'].values()]
+    assert bodies
+    assert [body for body in bodies if not is_valid_rbac_policy(body)] == []
+
+
+@pytest.mark.parametrize('rule, expected', [
+    ({'FIND': {'user_name': 'admin'}}, True),
+    ({'MATCH$': {'definition': 'normal_rule'}}, True),
+    ({'OR': [{'MATCH': {'user': 'a'}}, {'FIND$': {'user': 'b'}}]}, True),
+    ({'NOT': {'MATCH': {'user': 'a'}}}, True),
+    ({'AND': [{'MATCH': {'user': 'a'}}, {'NOT': [{'FIND': {'group': 'b'}}]}]}, True),
+    # Keys the authorization context never evaluates
+    ({'bogus': 1}, False),
+    ({'MATCH': {'user': 'a'}, 'bogus': 1}, False),
+    ({'OR': [{'MATCH': {'user': 'a'}}, {'bogus': 1}]}, False),
+    # Empty rules and operators never match; an empty function matches every context
+    ({}, False),
+    ({'OR': []}, False),
+    ({'AND': {}}, False),
+    ({'MATCH': {}}, False),
+    ({'FIND': 'admin'}, False),
+    ([{'MATCH': {'user': 'a'}}], False),
+    (None, False),
+])
+def test_is_valid_security_rule(rule, expected):
+    """Check that a security rule is valid only with the operators the authorization context evaluates."""
+    from wazuh.core.security import is_valid_security_rule
+
+    assert is_valid_security_rule(rule) is expected

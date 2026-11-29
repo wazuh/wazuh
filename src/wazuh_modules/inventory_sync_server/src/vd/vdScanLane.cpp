@@ -10,6 +10,7 @@
 
 #include "vd/vdScanLane.hpp"
 
+#include "indexer/connectorFailure.hpp"
 #include "json.hpp"
 #include "loggerHelper.h"
 
@@ -34,6 +35,9 @@ namespace
 
     constexpr auto SHUTTING_DOWN_BODY {R"({"error":"Service unavailable","code":503})"};
     constexpr auto SCAN_FAILED_BODY {R"({"error":"vulnerability scan failed","code":500})"};
+    /* A scan that failed because the indexer is unreachable is retryable, so it answers 503 rather
+     * than the 500 an agent logs as a protocol error. */
+    constexpr auto SCAN_INDEXER_UNAVAILABLE_BODY {R"({"error":"Service unavailable","code":503})"};
     constexpr auto FEED_NOT_READY_BODY {R"({"error":"vulnerability feed not ready","code":503})"};
 
     /* On-demand scan outcomes. The caller is the Task Manager's dispatcher, which classifies by
@@ -241,20 +245,34 @@ namespace invsync::vd
         }
     }
 
-    void VdScanLane::respondConnectorFailure(Item& item, indexer::IIndexerConnectorSync& connector)
+    void VdScanLane::respondConnectorFailure(Item& item, indexer::ConnectorError::Cause cause)
     {
-        bool available {false};
+        // Decided by the cause alone, never by re-asking isAvailable() after the fact. The
+        // lane only stages and flushes documents, so the by-query contention answer (the one with a
+        // Retry-After) cannot come out of here; its status and body still follow the table.
+        const auto failure = indexer::failureResponse(cause, m_config.retryAfterSeconds);
+        respond(item, failure.status, failure.body);
+    }
+
+    void VdScanLane::settleAbandonedWrite(indexer::IIndexerConnectorSync& connector, const std::string& agentId)
+    {
+        auto result = indexer::AbandonedWrite::Settled;
         try
         {
-            available = connector.isAvailable();
+            result = connector.settleAbandoned();
         }
-        catch (...) // LCOV_EXCL_LINE -- isAvailable() does not throw in the real connector
+        catch (...) // LCOV_EXCL_LINE -- the adapter answers through its ticket; never let it escape.
         {
         }
-        respond(item,
-                available ? 500 : 503,
-                available ? R"({"error":"Internal error","code":500})"
-                          : R"({"error":"Service unavailable","code":503})");
+        if (result != indexer::AbandonedWrite::Settled)
+        {
+            LOGFN_WARN(logFn(),
+                       "The indexing of agent %s was abandoned with a write still unresolved (%s); the agent is "
+                       "released and a late write of that session may still be applied by the indexer.",
+                       agentId.c_str(),
+                       result == indexer::AbandonedWrite::Closing ? "the module is closing"
+                                                                  : "past the request timeout");
+        }
     }
 
     void VdScanLane::workerLoop(std::size_t index)
@@ -314,6 +332,22 @@ namespace invsync::vd
             {
                 respond(item, status, body);
                 m_registry->release(item.session.agentId, AgentInFlightRegistry::Lane::Scan);
+            };
+
+            // A failed scan is answered 500, EXCEPT when the cause is an unreachable indexer: that is
+            // transient and retryable, so it answers 503 like respondConnectorFailure() does for the
+            // non-scan failures. Without this a cluster outage reaches the agent as a protocol error
+            // it cannot act on, instead of "manager not ready".
+            const auto indexerUnavailable = [&]()
+            {
+                try
+                {
+                    return !connector.isAvailable();
+                }
+                catch (...) // LCOV_EXCL_LINE -- isAvailable() does not throw in the real connector
+                {
+                    return false;
+                }
             };
 
             if (m_stopping.load(std::memory_order_acquire))
@@ -406,10 +440,21 @@ namespace invsync::vd
                     case AgentScanOutcome::Failed:
                     default:
                         m_scansFailed->add();
-                        LOGFN_WARN(logFn(),
-                                   "The on-demand vulnerability scan for agent %s failed. The caller will retry.",
-                                   item.session.agentId.c_str());
-                        finish(500, SCAN_FAILED_BODY);
+                        if (indexerUnavailable())
+                        {
+                            LOGFN_WARN(logFn(),
+                                       "The on-demand vulnerability scan for agent %s failed and the indexer is "
+                                       "unreachable. Answering 503; the caller will retry.",
+                                       item.session.agentId.c_str());
+                            finish(503, SCAN_INDEXER_UNAVAILABLE_BODY);
+                        }
+                        else
+                        {
+                            LOGFN_WARN(logFn(),
+                                       "The on-demand vulnerability scan for agent %s failed. The caller will retry.",
+                                       item.session.agentId.c_str());
+                            finish(500, SCAN_FAILED_BODY);
+                        }
                         break;
                 }
 
@@ -470,12 +515,25 @@ namespace invsync::vd
             {
                 observeScanDuration();
                 m_scansFailed->add();
-                LOGFN_WARN(logFn(),
-                           "The vulnerability scan for agent %s failed: %s. Answering 500 with NOTHING indexed; the "
-                           "agent will retry scan and ingest together.",
-                           item.session.agentId.c_str(),
-                           e.what());
-                finish(500, SCAN_FAILED_BODY);
+                if (indexerUnavailable())
+                {
+                    LOGFN_WARN(logFn(),
+                               "The vulnerability scan for agent %s failed and the indexer is unreachable: %s. "
+                               "Answering 503 with NOTHING indexed; the agent will retry scan and ingest together.",
+                               item.session.agentId.c_str(),
+                               e.what());
+                    finish(503, SCAN_INDEXER_UNAVAILABLE_BODY);
+                }
+                else
+                {
+                    LOGFN_WARN(
+                        logFn(),
+                        "The vulnerability scan for agent %s failed: %s. Answering 500 with NOTHING indexed; the "
+                        "agent will retry scan and ingest together.",
+                        item.session.agentId.c_str(),
+                        e.what());
+                    finish(500, SCAN_FAILED_BODY);
+                }
                 continue;
             }
 
@@ -498,6 +556,8 @@ namespace invsync::vd
                 auto outcome = m_processor.stageBulk(item.session, connector);
                 if (outcome.staged)
                 {
+                    // One session: flush() throws the session's ConnectorError when any of its
+                    // operations failed.
                     connector.flush();
                     outcome.staged = false;
                 }
@@ -509,17 +569,26 @@ namespace invsync::vd
                            "Indexing the inventory of agent %s after its scan failed: %s. The agent will retry.",
                            item.session.agentId.c_str(),
                            e.what());
+                // Drop whatever part of the session a failed staging left staged instead of sending
+                // it (after a failed flush() there is nothing left and this is a no-op); the re-POST
+                // redoes the whole session.
                 try
                 {
-                    connector.flush(); // drain any partial staging; the re-POST overwrites it
+                    connector.discard();
                 }
-                catch (...)
+                catch (...) // LCOV_EXCL_LINE -- discard() drops local state only
                 {
                 }
-                respondConnectorFailure(item, connector);
+                const auto* typed = dynamic_cast<const indexer::ConnectorError*>(&e);
+                respondConnectorFailure(item, typed ? typed->cause() : indexer::ConnectorError::Cause::Other);
                 // Same contract as the feed-not-ready path above: the reset keeps finish(0, "")
                 // from counting a bogus sync.requests.total.other / duplicate lane-time sample.
                 item.responder.reset();
+                // Answered already; the agent stays held until a chunk the failure cancelled with its
+                // `_bulk` on the wire has resolved. Released now, a pipeline worker (another connector,
+                // whose barrier cannot see this one) could run the agent's delete-by-query first and the
+                // late `_bulk` bring the deleted documents back. Bounded by one request; cut by closing.
+                settleAbandonedWrite(connector, item.session.agentId);
                 finish(0, "");
             }
         }

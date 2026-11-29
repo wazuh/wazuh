@@ -31,13 +31,70 @@
 
 STATIC char *w_enrollment_extract_agent_name(void);
 STATIC int w_enrollment_resolve_ip(const char **ip_value);
-STATIC char *w_enrollment_load_password(const char *path);
 STATIC int w_enrollment_store_key_entry(const char *line);
 STATIC int w_enrollment_load_reenroll_credential(w_enroll_request_t *out);
 STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_class,
                                                             const char *manager_message);
 STATIC int w_enrollment_fallback_credential_exists(void);
-STATIC const char *w_enrollment_token_id_or_unknown(const char *enroll_kid);
+
+/* Kid of the last attempt whose outcome is unknown, empty when none. A mutex rather than a C11
+ * atomic, for the same mingw reason as g_https_client_lock (https_client_bridge.c). */
+static char w_enroll_unknown_kid[sizeof(((hc_enroll_request_t *)0)->enroll_kid)] = "";
+static pthread_mutex_t w_enroll_unknown_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void w_enrollment_unknown_set(const char *kid) {
+    w_mutex_lock(&w_enroll_unknown_lock);
+    snprintf(w_enroll_unknown_kid, sizeof(w_enroll_unknown_kid), "%s", kid != NULL ? kid : "");
+    w_mutex_unlock(&w_enroll_unknown_lock);
+}
+
+void w_enrollment_clear_outcome_unknown(void) {
+    w_enrollment_unknown_set(NULL);
+}
+
+static bool w_enrollment_unknown_matches(const char *kid) {
+    bool matches;
+
+    w_mutex_lock(&w_enroll_unknown_lock);
+    matches = kid != NULL && kid[0] != '\0' && strcmp(w_enroll_unknown_kid, kid) == 0;
+    w_mutex_unlock(&w_enroll_unknown_lock);
+
+    return matches;
+}
+
+bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const char *enroll_kid) {
+    char alert[96];
+    bool ambiguous = false;
+
+    assert(result != NULL);
+
+    if (result->http_code == 0) {
+        ambiguous = result->request_sent
+                    && !w_enrollment_tls_rejection(result->transport_error, alert, sizeof(alert));
+    } else if (result->http_code == 503) {
+        w_enroll_error_t error;
+
+        w_enrollment_parse_error(result, &error);
+        /* authd's code -2: the request reached authd but no answer came back in time. */
+        ambiguous = error.has_numeric_code && error.authd_code == -2;
+    } else if (result->http_code == 504) {
+        /* An intermediary that may have forwarded the request before giving up. Remoted itself
+         * never answers 504 on /enroll. */
+        ambiguous = true;
+    }
+
+    if (ambiguous) {
+        w_enrollment_unknown_set(enroll_kid);
+    }
+
+    return ambiguous;
+}
+
+/* A 200 the agent cannot use: the manager applied the enrollment and the result is lost. */
+static void w_enrollment_unusable_answer(const char *enroll_kid, bool *keep_unknown) {
+    w_enrollment_unknown_set(enroll_kid);
+    *keep_unknown = true;
+}
 
 int w_enrollment_build_request(w_enroll_request_t *out) {
     assert(out != NULL);
@@ -213,33 +270,97 @@ void w_enroll_request_destroy(w_enroll_request_t *request) {
     os_free(request->enroll_key_hex);
 }
 
-/**
- * @brief The enrollment token id to name in a 403, or "(id unknown)".
- *
+/*
  * Only a `kid` that IS a token id is printed. The parameter carries whichever credential the
  * request signed with, and the two keyed forms are disjoint by shape (jwtEnrollProfileV1.hpp): a
  * token id is 22 canonical base64url characters, a re-enrolling agent's is its canonical id, at
- * most ten digits. Against a real manager only the first can reach 9022/9023/9024 -- a
- * re-enrollment bearer's verdicts are 9026/9027/9028 and arrive as 401s -- but printing "Enrollment
- * token 001" for the other would name the wrong thing entirely, and an operator acting on it would
- * go looking for a token that does not exist.
+ * most ten digits. Against a real manager only the first can be refused as a token -- a
+ * re-enrollment bearer's verdicts are 9026/9027/9028 -- but printing "Enrollment token 001" for
+ * the other would name the wrong thing entirely, and an operator acting on it would go looking for
+ * a token that does not exist.
  */
-STATIC const char *w_enrollment_token_id_or_unknown(const char *enroll_kid) {
+bool w_enrollment_is_token_kid(const char *enroll_kid) {
     static const size_t token_kid_chars = 22;
     size_t i;
 
     if (enroll_kid == NULL || strlen(enroll_kid) != token_kid_chars) {
-        return "(id unknown)";
+        return false;
     }
 
     for (i = 0; i < token_kid_chars; i++) {
         const char c = enroll_kid[i];
         if (!isalnum((unsigned char)c) && c != '-' && c != '_') {
-            return "(id unknown)";
+            return false;
         }
     }
 
-    return enroll_kid;
+    return true;
+}
+
+const char *w_enrollment_token_id_or_unknown(const char *enroll_kid) {
+    return w_enrollment_is_token_kid(enroll_kid) ? enroll_kid : "(id unknown)";
+}
+
+/* The alert arrives as libcurl's error text (OpenSSL's reason string, the same on every platform
+ * the agent bundles OpenSSL on), with no HTTP status, so without this it reads as an unreachable
+ * manager. Only the certificate-related alerts count: they mean the manager was reached and
+ * refused this agent's identity, which retrying cannot change. Any other alert, or no alert at
+ * all, keeps its existing classification. */
+bool w_enrollment_tls_rejection(const char *transport_error, char *reason, size_t size) {
+    static const char *const alerts[] = {
+        "alert certificate required", "alert unknown ca", "alert bad certificate",
+        "alert certificate expired", "alert certificate revoked", "alert certificate unknown",
+        "alert unsupported certificate", "alert access denied",
+    };
+    const char *match = NULL;
+    const char *start;
+    size_t len;
+
+    if (transport_error == NULL || reason == NULL || size == 0) {
+        return false;
+    }
+
+    for (size_t i = 0; i < sizeof(alerts) / sizeof(alerts[0]) && match == NULL; i++) {
+        match = strstr(transport_error, alerts[i]);
+    }
+
+    if (match == NULL) {
+        return false;
+    }
+
+    /* Back to the protocol prefix ("tlsv13 ", "sslv3 "), which OpenSSL puts after the last ':'. */
+    start = match;
+    while (start > transport_error && start[-1] != ':') {
+        start--;
+    }
+
+    len = strcspn(start, ",");
+    if (len >= size) {
+        len = size - 1;
+    }
+
+    memcpy(reason, start, len);
+    reason[len] = '\0';
+
+    return true;
+}
+
+uint32_t w_enrollment_timeout_ms(void) {
+    static bool warned = false;
+    static pthread_mutex_t warned_lock = PTHREAD_MUTEX_INITIALIZER;
+    const uint32_t timeout_ms = (uint32_t)getDefine_Int_default("agent", "https_enroll_timeout", 1000, 600000,
+                                                                HC_DEFAULT_ENROLL_TIMEOUT_MS);
+
+    w_mutex_lock(&warned_lock);
+    if (timeout_ms < HC_MANAGER_REQUEST_TIMEOUT_MS && !warned) {
+        warned = true;
+        mwarn("agent.https_enroll_timeout (%u ms) is below the manager's default enrollment wait "
+              "(%u ms): the agent may abandon an enrollment the manager still applies.",
+              (unsigned)timeout_ms, HC_MANAGER_REQUEST_TIMEOUT_MS);
+    }
+    w_mutex_unlock(&warned_lock);
+
+    return timeout_ms;
 }
 
 void w_enrollment_parse_error(const hc_enroll_result_t *result, w_enroll_error_t *out) {
@@ -296,9 +417,54 @@ void w_enrollment_parse_error(const hc_enroll_result_t *result, w_enroll_error_t
     cJSON_Delete(response);
 }
 
-w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result, const char *enroll_kid) {
-    assert(result != NULL);
+const char *w_enrollment_token_refusal(long http_code, const w_enroll_error_t *error, char *reason,
+                                       size_t reason_size) {
+    assert(error != NULL);
 
+    const char *words = NULL;
+
+    /* A 401 is remoted's verdict from its replica of the token store, a 403 is authd's. A replica
+     * can miss a revocation but never report one the master does not have, and expiry is fixed
+     * when the token is minted -- though each node judges it by its own clock, so a node running
+     * ahead calls it expired that much early. Both are final whichever daemon answered.
+     * token_unknown is not: the replica may not have received the token yet. */
+    if (http_code == 401) {
+        if (strcmp(error->auth_class, "token_expired") == 0) {
+            words = "has expired";
+        } else if (strcmp(error->auth_class, "token_revoked") == 0) {
+            words = "was revoked";
+        }
+
+        if (words != NULL && reason != NULL) {
+            snprintf(reason, reason_size, "%s", error->auth_class);
+        }
+    } else if (http_code == 403 && error->has_numeric_code) {
+        switch (error->authd_code) {
+            case 9022:
+                words = "is unknown to the manager or was revoked";
+                break;
+            case 9023:
+                words = "has expired";
+                break;
+            case 9024:
+                words = "has no uses left";
+                break;
+            default:
+                break;
+        }
+
+        if (words != NULL && reason != NULL) {
+            snprintf(reason, reason_size, "code %d", error->authd_code);
+        }
+    }
+
+    return words;
+}
+
+/* @p keep_unknown is set when the refusal was explained by the earlier lost answer, or the answer
+ * was itself lost, either of which keeps that record alive for the next one. */
+STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *result, const char *enroll_kid,
+                                                    bool *keep_unknown) {
     if (result->http_code == 0) {
         /* Enrollment is the first thing an agent does, so a misconfigured CA or an
          * unreachable manager surfaces here before anything else. */
@@ -312,6 +478,7 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
         cJSON *response = cJSON_Parse(result->body);
         if (!response) {
             merror("Enrollment response is not valid JSON.");
+            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
             return W_ENROLL_ERR_SERVER;
         }
 
@@ -327,6 +494,7 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
                 !OS_IsValidID(id->valuestring) || !OS_IsValidName(name->valuestring) ||
                 !OS_IsValidIP(ip->valuestring, NULL) || !OS_IsValidName(key->valuestring)) {
             merror("Enrollment response has a missing or invalid field.");
+            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
             cJSON_Delete(response);
             return W_ENROLL_ERR_SERVER;
         }
@@ -338,6 +506,7 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
         if (reenroll_secret != NULL &&
                 (!cJSON_IsString(reenroll_secret) || !OS_IsValidReenrollSecret(reenroll_secret->valuestring))) {
             merror("Enrollment response carries a malformed re-enrollment secret.");
+            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
             cJSON_Delete(response);
             return W_ENROLL_ERR_SERVER;
         }
@@ -349,6 +518,7 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
         if (reenroll_secret != NULL &&
                 w_reenroll_secret_store(id->valuestring, reenroll_secret->valuestring) != 0) {
             /* w_reenroll_secret_store() logged the reason. */
+            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
             cJSON_Delete(response);
             return W_ENROLL_ERR_SERVER;
         }
@@ -359,6 +529,7 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
         cJSON_Delete(response);
 
         if (w_enrollment_store_key_entry(line) != 0) {
+            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
             return W_ENROLL_ERR_SERVER;
         }
 
@@ -372,6 +543,29 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
     const char *manager_message = error.message[0] != '\0' ? error.message : NULL;
     const char *auth_class = error.auth_class[0] != '\0' ? error.auth_class : NULL;
     const int authd_code = error.authd_code;
+    char token_reason[32];
+    const char *token_refusal = w_enrollment_token_refusal(result->http_code, &error, token_reason,
+                                                           sizeof(token_reason));
+    const bool token_kid = w_enrollment_is_token_kid(enroll_kid);
+    const bool reenroll_kid = enroll_kid != NULL && enroll_kid[0] != '\0' && !token_kid;
+
+    if (token_refusal != NULL) {
+        /* Named with the token id: the operator has to replace this token, and a fleet
+         * mid-rollout may be using several. The manager's message is left out: it only restates
+         * the class or code. */
+        merror("Enrollment token %s %s (%s). A new enrollment token is needed.",
+               w_enrollment_token_id_or_unknown(enroll_kid), token_refusal, token_reason);
+
+        if (result->http_code == 403 && authd_code == 9024 && token_kid &&
+                w_enrollment_unknown_matches(enroll_kid)) {
+            *keep_unknown = true;
+            merror("An earlier attempt with this token timed out or got no answer. It most likely "
+                   "registered this agent and used the token's last use. Delete the agent on the "
+                   "manager before enrolling again with a new enrollment token.");
+        }
+
+        return W_ENROLL_ERR_AUTH_FATAL;
+    }
 
     w_enroll_status_t status;
     switch (result->http_code) {
@@ -381,15 +575,21 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
             status = W_ENROLL_ERR_INVALID_REQUEST;
             break;
         case 401:
-            status = w_enrollment_classify_auth_failure(auth_class, manager_message);
+            if (reenroll_kid && auth_class != NULL && strcmp(auth_class, "invalid_signature") == 0 &&
+                    w_enrollment_unknown_matches(enroll_kid)) {
+                *keep_unknown = true;
+                merror("Re-enrollment was refused for this agent's own credential after an earlier "
+                       "attempt timed out or got no answer. The manager most likely applied that attempt "
+                       "and rotated the credential after the agent gave up, so the stored one is stale. "
+                       "The agent keeps retrying, and every retry will be refused until this agent is "
+                       "deleted on the manager and enrolled again with a new enrollment token.");
+                status = W_ENROLL_ERR_AUTH_RETRY;
+            } else {
+                status = w_enrollment_classify_auth_failure(auth_class, manager_message);
+            }
             break;
         case 403:
-            /* Three different 403s, told apart by the envelope and the code in it:
-             *
-             *   9022/9023/9024 -- authd's verdict on an enrollment token whose SIGNATURE remoted
-             *   already verified. Unknown/revoked, expired, or out of uses: an authoritative "no"
-             *   about this credential, so retrying with it is pointless and only the operator can
-             *   fix it (mint a new token).
+            /* Besides a refused token, handled above, two 403s told apart by the envelope:
              *
              *   nested, code 0 -- enrollment is administratively disabled on this manager. Kept as
              *   its own status, as before: an operator can re-enable it, so this one is worth
@@ -401,19 +601,7 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
              *   the operator to the wrong setting, so the manager's own reason is logged instead.
              *   Its own status, handled like "disabled": the fix is on the manager or in the
              *   certificate, not in this request, and an operator can make it. */
-            if (authd_code == 9022 || authd_code == 9023 || authd_code == 9024) {
-                /* Named with the token id (#39064: "surface 403 to operators with token ID"):
-                 * the whole point of this message is that an operator has to mint a replacement,
-                 * and without the id they cannot tell WHICH token to replace -- a fleet mid-rollout
-                 * may be using several. The kid is the token id for exactly these codes: only an
-                 * enrollment-token bearer can provoke 9022/9023/9024, a re-enrollment bearer's
-                 * verdicts are 9026/9027/9028 and arrive as 401s. */
-                merror("Enrollment token %s refused by the manager (code %d)%s%s. Retrying will "
-                       "not help: a new enrollment token is needed.",
-                       w_enrollment_token_id_or_unknown(enroll_kid), authd_code,
-                       manager_message ? ": " : "", manager_message ? manager_message : "");
-                status = W_ENROLL_ERR_AUTH_FATAL;
-            } else if (error.has_numeric_code && authd_code == 0) {
+            if (error.has_numeric_code && authd_code == 0) {
                 /* Administratively disabled, not a transport hiccup. The manager's message only
                  * restates it, so it is not appended. */
                 minfo("Enrollment is disabled on the manager.");
@@ -431,8 +619,24 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
             }
             break;
         case 409:
-            merror("Enrollment rejected by the manager: duplicate agent.%s%s",
-                   manager_message ? " " : "", manager_message ? manager_message : "");
+            if (reenroll_kid && authd_code == 9030 && w_enrollment_unknown_matches(enroll_kid)) {
+                *keep_unknown = true;
+                merror("A re-enrollment is already in progress on the manager after an earlier attempt of "
+                       "this agent timed out or got no answer. That attempt most likely rotated the "
+                       "credential. The agent keeps retrying; if the retries are then refused as an "
+                       "invalid signature, delete this agent on the manager and enroll it again with a "
+                       "new enrollment token.");
+            } else if (token_kid && (authd_code == 9007 || authd_code == 9008) &&
+                       w_enrollment_unknown_matches(enroll_kid)) {
+                *keep_unknown = true;
+                merror("Enrollment was refused as a duplicate after an earlier attempt in this start timed "
+                       "out or got no answer. The manager most likely registered this agent from that "
+                       "attempt. The agent keeps retrying with the same enrollment token; delete the agent "
+                       "on the manager so a retry can succeed.");
+            } else {
+                merror("Enrollment rejected by the manager: duplicate agent.%s%s",
+                       manager_message ? " " : "", manager_message ? manager_message : "");
+            }
             status = W_ENROLL_ERR_DUPLICATE;
             break;
         case 404:
@@ -464,6 +668,29 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
                    manager_message ? " " : "", manager_message ? manager_message : "");
             status = W_ENROLL_ERR_SERVER;
             break;
+    }
+
+    return status;
+}
+
+w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result, const char *enroll_kid) {
+    bool keep_unknown = false;
+    w_enroll_status_t status;
+
+    assert(result != NULL);
+
+    w_enrollment_note_outcome_unknown(result, enroll_kid);
+
+    status = w_enrollment_handle_answer(result, enroll_kid, &keep_unknown);
+
+    /* Only a stored key or a 4xx from authd settles the earlier attempt; 407, 408 and 429 come
+     * from intermediaries or the transport. */
+    const long code = result->http_code;
+    const bool verdict = (code == 200 && status == W_ENROLL_OK) ||
+                         (code >= 400 && code < 500 && code != 407 && code != 408 && code != 429);
+
+    if (verdict && !keep_unknown) {
+        w_enrollment_clear_outcome_unknown();
     }
 
     return status;
@@ -509,10 +736,9 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
          * trigger re-enrollment -- a new identity fixes none of them, and #39064 states the rule
          * as "preserves credentials and explicitly prevents re-enrollment".
          *
-         * It does NOT stop the loop, though, which is the other half of the same instruction:
-         * "surface 403 to operators with token ID; retry 401". Only a 403 is authd's
-         * authoritative refusal of a credential it verified. A 401 here can still be fixed
-         * without the agent doing anything -- the manager's own authd.pass corrected to match
+         * It does NOT stop the loop, though: only a refusal of the token itself does, and that
+         * never reaches this function. A 401 here can still be fixed without the agent doing
+         * anything -- the manager's own authd.pass corrected to match
          * this endpoint's, or a re-enrollment secret restored on the master -- and an agent that
          * stopped would not notice. The retry is bounded by the caller's backoff ramp. */
         merror("Enrollment rejected by the manager: the credential's signature was refused%s%s. "
@@ -521,21 +747,9 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
         return W_ENROLL_ERR_AUTH_RETRY;
     }
 
-    /* stale_token, token_unknown, token_expired, token_revoked, enrollment_key_unavailable,
-     * invalid_request, and anything this build has not heard of.
-     *
-     * token_expired and token_revoked look final, and against authd they are -- but they arrive
-     * here as a 401 only from remoted's own replica of the token store, which can lag the master
-     * (the same window that makes token_unknown retryable). authd's authoritative refusal of the
-     * same token comes back as the 403 handled above, and THAT is the one that stops the loop. */
-    if (strcmp(auth_class, "token_expired") == 0 || strcmp(auth_class, "token_revoked") == 0) {
-        /* Only the enrollment-token paths receive these two, and none of them retries them, so
-         * this line does not promise a retry. */
-        minfo("Enrollment rejected by the manager: %s%s%s. This enrollment token can no longer be "
-              "used; mint a new one.", auth_class, detail_sep, detail);
-        return W_ENROLL_ERR_AUTH_RETRY;
-    }
-
+    /* stale_token, token_unknown, enrollment_key_unavailable, invalid_request, and anything this
+     * build has not heard of. token_expired and token_revoked never get here: they refuse the
+     * token itself, and w_enrollment_process_response() stops on them first. */
     minfo("Enrollment rejected by the manager: %s%s%s. Retrying.", auth_class, detail_sep, detail);
     return W_ENROLL_ERR_AUTH_RETRY;
 }
@@ -565,8 +779,8 @@ w_enroll_action_t w_enrollment_apply_policy(w_enroll_status_t status) {
              * Stopping instead would cost an open-enrollment fleet any way to recover from a
              * rebuilt or restored manager without an operator visiting every endpoint, on a manager
              * that would have taken them all straight back. The refusal the DoD wanted stopped --
-             * one the manager has already judged authoritatively -- arrives as a 403, and that is
-             * W_ENROLL_ERR_AUTH_FATAL's job; it still stops. */
+             * the manager refusing the token itself -- is W_ENROLL_ERR_AUTH_FATAL's job; it still
+             * stops. */
             w_reenroll_secret_clear();
 
             if (w_enrollment_fallback_credential_exists()) {
@@ -688,13 +902,7 @@ STATIC int w_enrollment_resolve_ip(const char **ip_value) {
     return 0;
 }
 
-/**
- * @brief Loads the enrollment password from `path`, re-read on every call
- *        (#38465 D6: no caching, so rotating the file needs no restart).
- * @return A newly allocated password, or NULL when the file is missing/empty
- *         (mTLS/open mode -- not an error).
- */
-STATIC char *w_enrollment_load_password(const char *path) {
+char *w_enrollment_load_password(const char *path) {
     if (!path) {
         return NULL;
     }

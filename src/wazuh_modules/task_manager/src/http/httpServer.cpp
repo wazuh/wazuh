@@ -10,8 +10,10 @@
 
 #include "httpServer.hpp"
 
+#include "metrics/metricNames.hpp"
 #include "taskManagerLog.hpp"
 
+#include <uds_http_server/jsonNestingDepth.hpp>
 #include <uds_http_server/udsHttpServerFactory.hpp>
 #include <wazuh_metrics/jsonDump.hpp>
 
@@ -85,6 +87,17 @@ namespace task_manager::http
                                 return;
                             }
 
+                            // Before a DOM exists: the handlers serialise the payload they store, and
+                            // dump() recurses once per level, so a deep enough body would overflow this
+                            // thread's stack and take the whole of modulesd down.
+                            if (wazuh::uds_http::exceedsNestingDepth(request->body))
+                            {
+                                responder->send(HttpResponse::json(
+                                    400,
+                                    R"({"error":"invalid_json","message":"body nests deeper than the allowed limit"})"));
+                                return;
+                            }
+
                             auto body = nlohmann::json::parse(request->body, nullptr, false);
                             if (body.is_discarded())
                             {
@@ -118,10 +131,12 @@ namespace task_manager::http
 
         // Agent tasks. Data class: these carry producer-authored payloads and are the only routes
         // whose volume can be driven by something outside the manager, so they are the ones that
-        // should shed first under memory pressure.
+        // should shed first under memory pressure. The WPK authorization lookup rides with them:
+        // its caller treats a shed request as a retryable failure, never as a refusal.
         route(Method::Post, "/v1/tasks", RouteClass::Data, &ApiHandlers::createAgentTask);
         route(Method::Post, "/v1/tasks/bulk", RouteClass::Data, &ApiHandlers::createAgentTasksBulk);
         route(Method::Post, "/v1/tasks/pending", RouteClass::Data, &ApiHandlers::takePendingAgentTasks);
+        route(Method::Post, "/v1/tasks/wpk-authorization", RouteClass::Data, &ApiHandlers::authorizeWpkDownload);
 
         // Manager tasks. Control class: other daemons depend on these -- authd's deletion record
         // is created here -- so they must never be shed by agent-task pressure.
@@ -256,19 +271,19 @@ namespace task_manager::http
         // so reading them on demand costs nothing and keeps the library free of a metrics
         // dependency. The lambdas capture `this`, which outlives the metrics manager.
         metrics.registerPull(
-            "task_manager.http.live_sessions",
+            metrics::names::HTTP_LIVE_SESSIONS,
             [this] { return m_server ? m_server->diagnostics().liveSessions : 0; },
             "Open connections on the task manager socket",
             "connections");
 
         metrics.registerPull(
-            "task_manager.http.inflight_requests",
+            metrics::names::HTTP_INFLIGHT_REQUESTS,
             [this] { return m_server ? m_server->diagnostics().budgetInFlightCount : 0; },
             "Requests currently holding a budget reservation",
             "requests");
 
         metrics.registerPull(
-            "task_manager.http.inflight_bytes",
+            metrics::names::HTTP_INFLIGHT_BYTES,
             [this] { return m_server ? m_server->diagnostics().budgetInFlightBytes : 0; },
             "Bytes reserved from the in-flight budget",
             "bytes");

@@ -13,7 +13,7 @@ Starting with Wazuh 5.0, the manager installation path changed from `/var/ossec/
 
 Group assignment in Wazuh 5.0 is driven by the agent's enrollment:
 
-1. **Enrollment (the handshake that carries the group).** When an agent enrolls (registers) with the manager, it includes the group(s) configured in its `ossec.conf` under `<enrollment><groups>`. The manager's enrollment service (`wazuh-manager-authd`) validates the group and writes the assignment into `global.db`; an enrollment that declares no group is recorded in `default`. If a declared group has no folder under `/etc/wazuh-manager/shared/` on the manager, **enrollment is rejected and the agent cannot connect**; the agent keeps retrying with a backoff, so it enrolls on its own once the group exists.
+1. **Enrollment (the handshake that carries the group).** When an agent enrolls (registers) with the manager, it includes the group(s) configured in its `ossec.conf` under `<enrollment><groups>`. The manager's enrollment service (`wazuh-manager-authd`) validates the group and writes the assignment into `global.db`; an enrollment that declares no group is recorded in `default`. If a declared group has no folder under `/etc/wazuh-manager/shared/` on the manager, **enrollment is rejected and the agent cannot connect**; the agent keeps retrying with a backoff, so it enrolls on its own once the group exists. An agent installed with an enrollment token does the same on its first start: it keeps the token and retries with it.
 2. **Persistence.** The assignment persists in `global.db` and survives agent and manager restarts, so it does not need to be resent on every connection.
 3. **Reconnection.** On each keepalive, the manager looks up the agent's groups in `global.db` and sends the agent the merged shared configuration (`merged.mg`) of those groups when the agent's copy differs.
 
@@ -141,7 +141,7 @@ systemctl start wazuh-agent
 During enrollment the agent sends its configured group to the manager, which records the assignment in `global.db`. On the following keepalive the manager compiles and pushes the matching group's shared configuration.
 
 > [!WARNING]
-> If an agent declares a group that does not exist on the manager, **enrollment is rejected** and the agent cannot connect (`wazuh-manager-authd` logs `ERROR: Invalid group: <group>`). See [Workaround: agent fails to connect (missing group)](#workaround-agent-fails-to-connect-missing-group) to resolve it.
+> If an agent declares a group that does not exist on the manager, **enrollment is rejected** and the agent cannot connect (`wazuh-manager-authd` logs `WARNING: Invalid group: <group>`; a 5.0 agent enrolling over HTTPS on `1517` sees HTTP `400`, authd code `9014`). See [Workaround: agent fails to connect (missing group)](#workaround-agent-fails-to-connect-missing-group) to resolve it.
 
 To verify, view the group assignments from the Wazuh dashboard under **Agents management -> Summary**.
 
@@ -177,14 +177,23 @@ You have now migrated your agent groups from Wazuh 4.x to Wazuh 5.0.
 If an agent declares a group that does not exist on the manager, **enrollment is rejected** and the agent cannot connect. The manager's `/var/wazuh-manager/logs/wazuh-manager.log` shows:
 
 ```
-wazuh-manager-authd: ERROR: Invalid group: <group>
+wazuh-manager-authd: WARNING: Invalid group: <group>
 ```
+
+It is a client's mistake, so it is a `WARNING`, and it is throttled: the first rejection for a
+missing group is logged at once, the ones in the next 90 seconds only at debug level, and the next
+logged one ends with `(and <n> more like it in the last <s> s)`. With several agents declaring
+missing groups, look for that suffix, or enable debug logging to see every one.
 
 On a 5.0 agent, which enrolls over HTTPS on `1517`, `ossec.log` shows the rejection relayed by `wazuh-manager-remoted` (HTTP `400`, authd code `9014`), and the agent keeps retrying:
 
 ```
 wazuh-agentd: ERROR: Enrollment rejected by the manager: invalid request. Invalid Group(s) Name(s)
 ```
+
+An agent installed with an enrollment token, on its first start, follows each such line with
+`INFO: Token bootstrap: the manager refused the enrollment; retrying with the same enrollment token.`
+It keeps the token, does not exit, and enrolls with it once the group exists. This holds for the missing group (authd code `9014`) only: any other `400` is a malformed request, and the agent exits with `Enrollment-token bootstrap failed: <reason>`, keeping the token.
 
 A 4.x agent, which enrolls on `1515`, logs `ERROR: Invalid group: <group>. Unable to add agent (from manager)` instead.
 

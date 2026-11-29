@@ -8,7 +8,7 @@ this page adds is how they interact, which pairs must move together, and what me
 when they do not.
 
 Defaults and ranges are the ones the product ships; every *measured* figure quoted here comes from
-the #38284 campaign on the 4-core/8 GB reference pair (c5ad.xlarge, Amazon Linux 2023),
+a measurement campaign on a 4-core/8 GB reference pair (c5ad.xlarge, Amazon Linux 2023),
 cross-checked on a second architecture.
 
 **Where the options live.** Manager: `/etc/wazuh-manager/wazuh-manager-internal-options.conf`
@@ -39,6 +39,7 @@ Each hop has its own clock, and they are not nested inside one another:
 | Downstream answer | [`remoted.downstream_response_timeout`](configuration.md#remoteddownstream_response_timeout) / [`..._stateful_...`](configuration.md#remoteddownstream_stateful_response_timeout) | 5 s / 20 s | `503` (`/stateful`: with `Retry-After` [`..._stateful_retry_after`](configuration.md#remoteddownstream_stateful_retry_after), 20 s) |
 | Writing the response | [`remoted.http_write_timeout`](configuration.md#remotedhttp_write_timeout) | 10 s | connection closed. Rearmed per chunk on a streamed `POST /download`, which does **not** make a slow transfer safe: below ~1 Mbit/s it is what aborts WPK downloads (§5) |
 | The whole request, from the agent's side | `agent.https_request_timeout` / `agent.https_stateful_timeout` | 10 s / 90 s | attempt consumed, retry after backoff |
+| The whole `/enroll` request, from the agent's side | `agent.https_enroll_timeout` | 35 s | attempt consumed, retry after the enrollment ramp |
 
 Two properties of that table are where most tuning mistakes start:
 
@@ -75,6 +76,7 @@ Check these before changing anything. Each one has a measured failure mode.
 |---|---|---|
 | 1 | [`remoted.control_keepalive_throttle`](configuration.md#remotedcontrol_keepalive_throttle) < ½ · [`<global><agents_disconnection_time>`](../task_manager/configuration.md#agents_disconnection_time) | live, answering agents flap to `disconnected` for part of every cycle (measured: ~30 s of every 120 s at 2× the threshold). The staleness the disconnection sweep sees is the throttle **plus** the agent's `<client><notify_time>`, which the manager cannot know; remoted warns at startup from half upward |
 | 2 | `agent.https_request_timeout` > the downstream answer the manager is waiting for | the agent abandons a request the engine already ingested and retries it → duplicate events (measured ×6 against a slow engine). `/stateless` carries no batch identity, so the engine cannot recognize a repeat, and the amplification is **not** bounded by the attempt budget: once those are spent the batch is kept and re-sent on the next flush tick, so it repeats until the downstream answers inside the deadline. At defaults the comparison is 10 s against a 5 s response deadline, with 12 s of worst-case downstream chain behind it: raise `downstream_response_timeout` and you cross into the duplicating regime without touching the agent |
+| 2b | `agent.https_enroll_timeout` > [`remoted.http_request_timeout`](configuration.md#remotedhttp_request_timeout), which already bounds `connect + response` of [`remoted.authd_connect_timeout`](configuration.md#remotedauthd_connect_timeout) and [`remoted.authd_response_timeout`](configuration.md#remotedauthd_response_timeout), so no `authd_*` setting needs its own comparison | the agent abandons an enrollment `authd` goes on to apply. On a re-enrollment the master rotates the agent's key and re-enrollment secret, the agent never receives them and keeps the previous secret, and every later re-enrollment is refused as `invalid_signature`; on a first enrollment the retry is refused as a duplicate. At defaults the comparison is 35 s against 30 s. The ordering narrows the window but does not close it: if `authd` still applies the request after remoted answered `503` (`Enrollment outcome unknown`), the outcome is lost anyway, and the agent is recovered as described in [Recovering an agent whose enrollment answer was lost](../authd/enrollment-lifecycle.md#recovering-an-agent-whose-enrollment-answer-was-lost) |
 | 3 | `remoted.http_read_timeout` ≥ (largest body) / (slowest sustained uplink) | the manager closes the connection mid-upload, the agent sees a transport failure and burns an attempt, forever. Cuts track the knob to a tenth of a second (measured: 10.16 s at the shipped 10 s, 3.13 s at 3 s, none at 60 s) and raising `remoted.http_request_timeout` to 180 s does not move them, so raising `agent.https_stateful_timeout` for a slow link **buys nothing on its own** |
 | 4 | `agent.https_stateful_attempts × agent.https_stateful_timeout` + backoffs < 15 min | that ceiling is the agent's fixed session safety net (§4); past it, sessions overlap, duplicate and head-of-line block. Defaults sit at ≈8 min (5 × 90 s + ≤15 s of ladder) — do not raise both together |
 | 5 | proxy response timeout ≥ [`remoted.http_request_timeout`](configuration.md#remotedhttp_request_timeout) (30 s), proxy body limit ≥ `<remote><https><max_body_size>` (10 MiB) | the proxy cuts requests the manager would have completed, and — if it retries them on another manager — the same session is processed twice. See [load balancers §4.5](load-balancers/README.md#45-align-the-timeouts) |
@@ -102,7 +104,7 @@ These have no option. They are the ceilings the tunable values have to fit under
 **Slow or satellite links.** Work the upload budget first (invariant 3): the ceiling is
 `http_read_timeout × link rate`, and inventory bodies compress ~16:1 on the wire, so the effective
 payload allowance is much larger than the raw figure suggests. The two casualties, in order, are
-(a) WPK downloads, which are binary and do not compress, and where the manager gives up before the
+(a) WPK downloads, which are binary and which the manager never compresses, and where the manager gives up before the
 agent does: below roughly 0.8–1.1 Mbit/s it tears the stream down (isolated to
 [`remoted.http_write_timeout`](configuration.md#remotedhttp_write_timeout): 5/10 aborts at the
 shipped 10 s, 0/5 at 120 s on the same shaper), so a real 11,977,198 B WPK needs ~1.06 Mbit/s to
@@ -127,9 +129,19 @@ producer pause — `agent.https_producer_pause_threshold` does stop the agent's 
 exactly why the backlog lands one layer up — but `logcollector.queue_size` (1024 lines), which
 drops new lines on a full queue and warns at most once a minute per target with the count lost since
 the previous warning (`Target '<target>' message queue is full (<size>). <n> log line(s) lost since
-the last warning.`). Size it as
+the last warning.`). Once the queue accepts lines again, the lines lost since the last warning are
+reported the same way (`Target '<target>' message queue accepting lines again. <n> log line(s) lost
+since the last warning.`), under the same once-a-minute limit. Size it as
 `peak EPS × required outage window`: the default tolerates ≈100 s at 20 eps (measured: 33% of a
 3-minute outage's events lost).
+
+The same queue also overflows on a read burst, with no outage at all. Each input thread reads
+everything new in its files once per `logcollector.loop_timeout` (2 s) and queues it at once, so
+size it for `peak lines/s for the target × loop_timeout` as well (see
+[`logcollector.queue_size`](../logcollector/configuration.md#logcollectorqueue_size)). Measured on
+a macOS agent at about 1,000 lines/s for 7 minutes (about 420,000 lines): the default queue lost
+1,511 to 23,621 lines in 7 of 7 runs, `logcollector.queue_size=32768` lost 0 in 3 of 3 runs, and
+`logcollector.loop_timeout=1` lost 0 in 2 of 2 runs.
 
 **Overloaded `/stateful`.** A session that outlives `downstream_stateful_response_timeout` is
 still applied by the sync server after remoted answered `503`; that `503` carries
@@ -161,10 +173,20 @@ Answer these once per deployment; they decide which of the knobs above you will 
   response is what turns one session into two managers' work.
 - **Compression.** The agent compresses request bodies with zstd by default
   (`agent.https_compression_enabled`). If a manager or proxy in the path refuses it, the agent
-  takes a `415`, retries the request uncompressed once and disables compression for that stream —
-  self-healing, at the cost of one wasted attempt per stream and of the 16:1 wire saving that the
-  slow-link budget above assumes. Decide it once, on both sides
+  takes a `415`, retries the request uncompressed once and disables compression for **all of its
+  send paths until it restarts** (the gate is shared and one-way) — self-healing, at the cost of one
+  wasted attempt and of the 16:1 wire saving that the slow-link budget above assumes. Decide it once,
+  on both sides
   ([`remoted.http_content_encoding_enabled`](configuration.md#remotedhttp_content_encoding_enabled)).
+  Responses have their own switch
+  ([`remoted.http_response_content_encoding_enabled`](configuration.md#remotedhttp_response_content_encoding_enabled)):
+  a `config` download is compressed when the agent offers `zstd`, and each compressed download holds the compressor's memory (up to about 3.7 MiB) from
+  `remoted.max_inflight_bytes` for the whole transfer, so a mass configuration refresh spends budget
+  as well as bandwidth. A compressor is used only while an agent's byte share stays free (half of the
+  budget by default), and the download is served uncompressed otherwise. Requests admitted while
+  compressed downloads run share what those downloads leave, so size `remoted.max_inflight_bytes` for
+  both. Turning the option off to stop response compression also triggers the agent's `415` latch on
+  its next compressed request.
 - **Cluster shape.** Internal options are per node. An agent that alternates between nodes is
   throttled independently on each, so its worst-case wazuh-db write rate is one write per window
   **per node**. Set timing options identically on every node, or accept node-dependent behavior.
@@ -203,11 +225,7 @@ number that has to move.
 
 ## 9. Measured defaults record
 
-All shipped defaults were validated by measurement in the #38284 campaign; none needed changing.
-The two range fixes it produced (the batch-size ceiling, the startup warning for the throttle)
-shipped separately. The measurement tables behind each verdict are in wazuh/wazuh#38284, and the
-defects found on the way in wazuh/wazuh#38549. Final sign-off of the defaults against a stated
-product envelope (target fleet size, worst supported link) is tracked in #38284.
+All shipped defaults were validated by measurement in that campaign; none needed changing.
 
 ## See Also
 

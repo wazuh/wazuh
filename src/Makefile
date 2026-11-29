@@ -91,7 +91,7 @@ USE_AUDIT=no
 DISABLE_JEMALLOC?=no
 IMAGE_TRUST_CHECKS?=1
 CA_NAME?=Microsoft Identity Verification Root Certificate Authority 2020
-HTTP_REQUEST_BRANCH?=803cab4347fe8b7f5cdbfa69949c22bd1ae35c49
+HTTP_REQUEST_BRANCH?=2d0173d227ea964ca0a7a0aff117931a9bd98a88
 
 # The `# deps-recipe` blocks hold what reaches the external dependencies build and go into their pool keys
 # (packages/externals/deps.py); an option that changes how the dependencies compile goes inside one. The test,
@@ -120,6 +120,9 @@ CMAKE_OPTS+=-DTSANITIZE=ON
 endif
 ifneq (,$(filter ${EXTERNAL_SANITIZE},YES yes y Y 1))
 CMAKE_OPTS+=-DEXTERNAL_SANITIZE=ON
+endif
+ifneq (,$(filter ${ENGINE_TSAN},YES yes y Y 1))
+CMAKE_OPTS+=-DENGINE_ENABLE_TSAN=ON
 endif
 ifneq (,$(filter ${DISABLE_JEMALLOC},YES yes y Y 1))
 CMAKE_OPTS+=-DDISABLE_JEMALLOC=ON
@@ -280,9 +283,9 @@ help: failtarget
 	@echo "   make EXTERNAL_SRC_ONLY=yes   						Combined with 'deps', it downloads only the external source code to be compiled as part of Wazuh building."
 	@echo "   make USE_INOTIFY=yes         						Build with inotify support. Allowed values are auto, 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make USE_BIG_ENDIAN=yes      						Build with big endian support. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
-	@echo "   make USE_SELINUX=yes         						Build with SELinux policies. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
+	@echo "   make USE_SELINUX=yes         						Build with SELinux policies (agent only: forced to no for the manager). Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make USE_AUDIT=yes           						Build with audit service support. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
-	@echo "   make DISABLE_JEMALLOC=yes    						Not to build the JEMalloc library. Allowed values are 1, yes, YES, y, and Y, otherwise, the flag is ignored"
+	@echo "   make DISABLE_JEMALLOC=yes    						Not to link jemalloc into the daemons (it is still fetched, built and installed). Allowed values are 1, yes, YES, y, and Y, otherwise, the flag is ignored"
 	@echo "   make OPTIMIZE_CPYTHON=yes    						Enable this flag to optimize the python interpreter build, which is performed when used PYTHON_SOURCE. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make PYTHON_SOURCE=yes       						Used along the deps target. Downloads the sources needed to build the python interpreter. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make IMAGE_TRUST_CHECKS=1     					This flag controls the dll and exe files signature verification mechanism. Allowed values are 0 (disabled), 1 (warning only) and 2 (full enforce). The default value is 1."
@@ -291,7 +294,7 @@ help: failtarget
 	@echo
 	@echo "User options: "
 	@echo "   make WAZUH_GROUP=wazuh       Set wazuh group"
-	@echo "   make WAZUH_USER=wazuh        Set wazuh user"
+	@echo "   make WAZUH_USER=wazuh        Shown by 'make settings'; only WAZUH_GROUP is used (chown of the bundled Python)"
 	@echo
 	@echo "Examples: Client with debugging enabled"
 	@echo "   make TARGET=agent DEBUG=yes"
@@ -394,15 +397,6 @@ build-external:
 	mkdir -p build && cd build && cmake .. -DTARGET=${TARGET} ${CMAKE_OPTS} ${WAZUH_RELEASE_TYPE} ${WAZUH_TEST} ${CMAKE_ENGINE_OPTS}
 	cd build/external && $(MAKE) all
 # deps-recipe: end
-
-# CPython build
-ifneq (${TARGET},winagent)
-ifneq (${TARGET},agent)
-ifneq (,$(wildcard ${EXTERNAL_CPYTHON}))
-server: build_python
-endif
-endif
-endif
 
 TAR := tar -xf
 GUNZIP := gunzip
@@ -513,7 +507,7 @@ EXTERNAL_RES := cJSON openssl zlib sqlite libyaml curl libpcre2 nlohmann flatbuf
 # production (ext_audit/ext_procps are gated IS_LINUX AND IS_AGENT).
 ifneq (${TARGET},winagent)
 ifeq (${uname_S}, Linux)
-	EXTERNAL_RES += audit-userspace procps
+	EXTERNAL_RES += audit-userspace procps brotli
 endif
 endif
 
@@ -705,13 +699,17 @@ CA_BUNDLE := /etc/ssl/certs/ca-certificates.crt
 CACERT_OPT := $(shell test -f $(CA_BUNDLE) && echo "--cacert $(CA_BUNDLE)" || echo "")
 
 shared_modules/http-request.tar.gz:
-	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
-	@test -f $(patsubst %.tar.gz,%,$@)/CMakeLists.txt ||\
-	(mkdir -p $(patsubst %.tar.gz,%,$@) && $(FETCH_CURL) $@ $(CACERT_OPT) -L $(HTTP_REQUEST_URL) && $(GUNZIP) -f $@ &&\
-	$(TAR) $(patsubst %.gz,%,$@) --strip-components=1 -C $(patsubst %.tar.gz,%,$@) && rm $(patsubst %.gz,%,$@)) &&\
-	test -f $(patsubst %.tar.gz,%,$@)/CMakeLists.txt ||\
-	{ rm -f $@ $(patsubst %.gz,%,$@); printf "\033[31m[-] Error installing dependency http-request from %s\033[0m\n" "$(HTTP_REQUEST_URL)" >&2; exit 1; }
-	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $(patsubst %.tar.gz,%,$@))"
+	@dir=$(patsubst %.tar.gz,%,$@); name=$(notdir $(patsubst %.tar.gz,%,$@)); \
+	if test -f $$dir/CMakeLists.txt; then \
+	  printf "\033[32m[+] Dependency %s already present, download skipped\033[0m\n" "$$name"; \
+	else \
+	  echo "[-] Downloading dependency $$name ..."; \
+	  { mkdir -p $$dir && $(FETCH_CURL) $@ $(CACERT_OPT) -L $(HTTP_REQUEST_URL) && $(GUNZIP) -f $@ && \
+	    $(TAR) $(patsubst %.gz,%,$@) --strip-components=1 -C $$dir && rm $(patsubst %.gz,%,$@) && \
+	    test -f $$dir/CMakeLists.txt; } || \
+	  { rm -f $@ $(patsubst %.gz,%,$@); printf "\033[31m[-] Error installing dependency %s from %s\033[0m\n" "$$name" "$(HTTP_REQUEST_URL)" >&2; exit 1; }; \
+	  printf "\033[32m[+] Dependency %s downloaded successfully\033[0m\n" "$$name"; \
+	fi
 
 # Ref list for every ref-based download below. get_git_refs.sh reports THIS repository's branch and
 # tag, which each rule then walks against its own upstream until one resolves -- nothing here is
@@ -796,6 +794,10 @@ WPYTHON_DIR := ${INSTALLDIR}/framework/python
 OPTIMIZE_CPYTHON?=no
 WPYTHON_TAR=cpython.tar.gz
 WLIBPYTHON=libpython3.12.so.1.0
+# The only run-time search path of the interpreter, libpython and the extension modules. It must be a
+# make variable: a shell variable referenced as $${...} in the recipe is expanded by make to nothing, and
+# an empty rpath element makes the loader search the current directory.
+WPYTHON_RPATH := -Wl,-rpath,'\$$\$$ORIGIN/../../../lib'
 
 ifneq (,$(filter ${OPTIMIZE_CPYTHON},YES yes y Y 1))
 CPYTHON_FLAGS=--enable-optimizations
@@ -809,22 +811,21 @@ ifeq (,${INSTALLDIR})
 endif
 
 ifeq (,$(wildcard ${EXTERNAL_CPYTHON}/python))
-	export WPATH_LIB="'\$$\$$ORIGIN/../../../lib'" && \
-	export LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export LIBSQLITE3_CFLAGS="-I${ROUTE_PATH}/${EXTERNAL_SQLITE}" && \
-	export LIBSQLITE3_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export LIBSQLITE3_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export LIBFFI_CFLAGS="-I${ROUTE_PATH}/${EXTERNAL_LIBFFI}/include" && \
-	export LIBFFI_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export LIBFFI_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export ZLIB_CFLAGS="-I${ROUTE_PATH}/${EXTERNAL_ZLIB}" && \
-	export ZLIB_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export ZLIB_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export CUSTOM_OPENSSL_INCLUDES="-I${ROUTE_PATH}/${EXTERNAL_OPENSSL}/include" && \
 	export CUSTOM_OPENSSL_LIBS="-lwazuhext" && \
-	export CUSTOM_OPENSSL_LDFLAGS="-L${ROUTE_PATH}/build/lib -Wl,-rpath,'${WPATH_LIB}'" && \
+	export CUSTOM_OPENSSL_LDFLAGS="-L${ROUTE_PATH}/build/lib ${WPYTHON_RPATH}" && \
 	export LD_LIBRARY_PATH=${ROUTE_PATH}/build/lib && \
 	cd ${EXTERNAL_CPYTHON} && \
 	./configure --prefix="${WPYTHON_DIR}" --libdir="${WPYTHON_DIR}/lib" --enable-shared \
 		--with-openssl="${ROUTE_PATH}/${EXTERNAL_OPENSSL}" \
-		LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'\$$\$$ORIGIN/../../../lib',--disable-new-dtags" \
+		LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH},--disable-new-dtags" \
 		CPPFLAGS="-I${ROUTE_PATH}/${EXTERNAL_OPENSSL}" $(CPYTHON_FLAGS) && ${MAKE}
 endif
 

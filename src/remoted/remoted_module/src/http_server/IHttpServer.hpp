@@ -140,6 +140,13 @@ namespace remoted::http
         /// Bytes pulled per chunk. 0 (the default) means "use the server's configured
         /// streamChunkSize", so an endpoint does not have to know about the tunable at all.
         std::size_t chunkSize {0};
+        /// Whether the body benefits from compression; false for already-compressed content.
+        bool compressible {true};
+        /// Exact total body size in bytes, when known.
+        std::optional<std::uint64_t> sizeHint {};
+        /// Told whether the body goes out compressed, only when the client offered a coding the
+        /// server applies and the body is compressible.
+        std::function<void(bool compressed)> onCompression {};
     };
 
     /**
@@ -275,7 +282,8 @@ namespace remoted::http
         /// Not a configuration option: buildHttpServerConfig() leaves this default, tests point it
         /// at a temporary directory of their own.
         std::string caPublicationRecordPath {"var/run/remoted-ca-bundle/record.json"};
-        std::string ciphers;                                                    ///< TLS 1.3 ciphersuite override
+        std::string ciphers; ///< TLS 1.3 ciphersuite override
+        std::string groups;  ///< TLS key exchange groups; empty -> library default, or what OPENSSL_CONF sets
         ClientVerificationMode verificationMode {ClientVerificationMode::None}; ///< Client-certificate strictness.
         DualStackMode dualStackMode {DualStackMode::Unset}; ///< IPV6_V6ONLY override (IPv6 bind only).
         std::size_t ioThreads {2};                          ///< RESTinio/asio I/O threads (accept + read/write).
@@ -297,6 +305,12 @@ namespace remoted::http
         std::size_t streamChunkSize {64U * 1024U};
         /// Max in-flight (unprocessed) request payload bytes before new requests get 503. 0 disables the limit.
         std::size_t maxInFlightBytes {256U * 1024U * 1024U};
+        /// Whether a streamed response may be zstd-compressed for a client that offers it
+        /// (remoted.http_response_content_encoding_enabled).
+        bool responseContentEncodingEnabled {true};
+        /// The decoded bytes one agent may hold at once (remoted.max_inflight_bytes_per_agent as the
+        /// module resolves it). Response compressors leave at least this much of the budget free.
+        std::size_t agentByteShare {0};
         /// Max simultaneous TCP connections (bounds the read-phase peak: maxParallelConnections * maxBodySize).
         std::size_t maxParallelConnections {256};
         /// Max connections from one address still in the TLS handshake; one more is closed at once

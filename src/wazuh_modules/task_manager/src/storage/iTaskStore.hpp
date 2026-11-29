@@ -138,9 +138,6 @@ namespace task_manager::storage
     {
         /// @brief Free pages left in the database file after the step.
         std::int64_t freePages {0};
-        /// @brief False on a database created without incremental auto-vacuum (one made by an
-        ///        earlier build): its free pages are reused in place, but the file never shrinks.
-        bool supported {true};
     };
 
     /**
@@ -196,6 +193,17 @@ namespace task_manager::storage
 
         /// @return Rows removed.
         virtual std::int64_t deleteOldAgentTasks(Timestamp before) = 0;
+
+        /// @brief Read an agent's open tasks of one type without changing them: pending or expired
+        ///        rows created at or after `createdNotBefore`, and delivered rows delivered at or
+        ///        after `deliveredNotBefore`. Newest first.
+        ///
+        /// Read-only on purpose. It answers whether a task still authorizes something, so marking
+        /// rows here would hand the task to nobody while hiding it from the next poll.
+        virtual std::vector<AgentTask> openAgentTasks(const std::string& agentId,
+                                                      const std::string& taskType,
+                                                      Timestamp createdNotBefore,
+                                                      Timestamp deliveredNotBefore) = 0;
 
         // ---- manager tasks -------------------------------------------------------------------
 

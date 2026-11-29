@@ -1747,6 +1747,31 @@ static void test_fim_checker_not_scheduled_configuration_directory_error(void **
     fim_checker(path, &evt_data, NULL, NULL, NULL);
 }
 
+#ifdef TEST_WINAGENT
+static void test_fim_checker_recycle_bin(void **state) {
+    event_data_t scheduled_evt = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true };
+    event_data_t realtime_evt = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+
+    // Discarded before the configuration lookup, so no lock or log call is expected.
+    fim_checker("c:\\$recycle.bin\\s-1-5-21\\$r123456.txt", &scheduled_evt, NULL, NULL, NULL);
+    fim_checker("c:\\$recycle.bin\\s-1-5-21\\$r123456.txt", &realtime_evt, NULL, NULL, NULL);
+}
+
+static void test_fim_checker_recycle_bin_prefix_folder(void **state) {
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true };
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "(6319): No configuration found for (file):'c:\\$recycle.bin2\\test.file'");
+
+    fim_checker("c:\\$recycle.bin2\\test.file", &evt_data, NULL, NULL, NULL);
+}
+#endif
+
 #ifndef TEST_WINAGENT
 static void test_fim_checker_over_max_recursion_level(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
@@ -2889,6 +2914,7 @@ static void test_fim_checker_fim_directory(void **state) {
     expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
     will_return(wrap_FindNextFile, NULL);
     will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
 
     snprintf(skip_directory_message, OS_MAXSTR,
         "(6347): Directory '%s' is already on the max recursion_level (0), it will not be scanned.", expanded_path_test);
@@ -2958,6 +2984,7 @@ static void expect_win_empty_dir(const char *dir, wchar_t *wpat, size_t wpat_len
     expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
     will_return(wrap_FindNextFile, NULL);
     will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
 }
 
 static void test_fim_scan_db_full_double_scan(void **state) {
@@ -3473,6 +3500,7 @@ static void test_fim_directory(void **state) {
     expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
     will_return(wrap_FindNextFile, NULL);
     will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
 #else
     will_return(__wrap_opendir, 1);
     will_return(__wrap_readdir, fim_data->entry);
@@ -3513,6 +3541,7 @@ static void test_fim_directory_non_ascii_name(void **state) {
     expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
     will_return(wrap_FindNextFile, NULL);
     will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
 
     // 'A' is lowercased to 'a' (ASCII); the non-ASCII uppercase 'Ğ' (0xc4 0x9e) is
     // preserved byte for byte. A Unicode case fold (the removed LCMapStringW) would
@@ -3540,6 +3569,7 @@ static void test_fim_directory_ignore(void **state) {
     expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
     will_return(wrap_FindNextFile, NULL);
     will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
 #else
     will_return(__wrap_opendir, 1);
     will_return(__wrap_readdir, fim_data->entry);
@@ -3569,6 +3599,7 @@ static void test_fim_directory_opendir_error(void **state) {
     expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
     will_return(wrap_FindFirstFile, NULL);
     will_return(wrap_FindFirstFile, INVALID_HANDLE_VALUE);
+    will_return(wrap_FindFirstFile, ERROR_ACCESS_DENIED);
     will_return(__wrap_win_strerror, "Permission denied");
 #else
     will_return(__wrap_opendir, 0);
@@ -4893,6 +4924,10 @@ int main(void) {
         /* fim_checker */
         cmocka_unit_test(test_fim_checker_scheduled_configuration_directory_error),
         cmocka_unit_test(test_fim_checker_not_scheduled_configuration_directory_error),
+#ifdef TEST_WINAGENT
+        cmocka_unit_test(test_fim_checker_recycle_bin),
+        cmocka_unit_test(test_fim_checker_recycle_bin_prefix_folder),
+#endif
         cmocka_unit_test(test_fim_checker_over_max_recursion_level),
         cmocka_unit_test(test_fim_checker_deleted_file),
         cmocka_unit_test_setup_teardown(test_fim_checker_deleted_file_enoent, setup_fim_entry, teardown_fim_entry),

@@ -154,12 +154,26 @@ bool CMSync::syncSpace(Space& space)
         case CycleStatus::FailedTransport:
         case CycleStatus::FailedSink:
         case CycleStatus::FailedConfig:
-            LOG_WARNING("[{}] Failed to synchronize space '{}': {}", COMPONENT_NAME, space.name, outcome.detail);
+            // The engine stops this service before the router and the indexer connector, so a cycle still
+            // running fails against them; that is an abort, not a fault. A genuine failure that coincides with
+            // the stop is reported the same way: the engine is stopping and the space is FAILED either way.
+            if (m_shutdownRequested.load())
+            {
+                LOG_INFO("[{}] Synchronization aborted for space '{}' by the shutdown: {}",
+                         COMPONENT_NAME,
+                         space.name,
+                         outcome.detail);
+            }
+            else
+            {
+                LOG_WARNING("[{}] Failed to synchronize space '{}': {}", COMPONENT_NAME, space.name, outcome.detail);
+            }
             space.status = base::SyncStatus::FAILED;
             break;
     }
 
     space.deployment = space.sink->deployment();
+    reportPolicyPresence(space, previous, outcome.status);
     if (space.deployment.enabled.has_value())
     {
         space.policyKnown = true;
@@ -170,6 +184,50 @@ bool CMSync::syncSpace(Space& space)
         }
     }
     return changed;
+}
+
+void CMSync::reportPolicyPresence(Space& space, base::SyncStatus previous, content_manager::CycleStatus outcome) const
+{
+    // An absence is logged once: a warning when the engine still serves a route for the space (its
+    // content is kept, but nothing can refresh it), info for a space never deployed (a fresh install
+    // whose indexer is still loading its content). The sink logs every later cycle at DEBUG.
+    if (space.deployment.policyMissing)
+    {
+        if (!space.policyMissing)
+        {
+            if (space.deployment.available)
+            {
+                LOG_WARNING("[{}] Space '{}' does not exist in wazuh-indexer, the deployed content is kept until "
+                            "the space is published again",
+                            COMPONENT_NAME,
+                            space.name);
+            }
+            else
+            {
+                LOG_INFO("[{}] Space '{}' is not published in wazuh-indexer yet, skipping synchronization",
+                         COMPONENT_NAME,
+                         space.name);
+            }
+            space.policyMissing = true;
+        }
+        return;
+    }
+
+    if (space.policyMissing)
+    {
+        space.policyMissing = false;
+        LOG_INFO("[{}] Space '{}' is published in wazuh-indexer, resuming synchronization", COMPONENT_NAME, space.name);
+    }
+
+    // A space that failed and is now found current had nothing to apply: without this line the
+    // recovery from the earlier warning would not show at the default log level.
+    if (outcome == content_manager::CycleStatus::Unchanged && previous == base::SyncStatus::FAILED
+        && space.deployment.available)
+    {
+        LOG_INFO("[{}] Space '{}' is back in sync with wazuh-indexer, the deployed content is current",
+                 COMPONENT_NAME,
+                 space.name);
+    }
 }
 
 void CMSync::loadState()
@@ -268,6 +326,7 @@ void CMSync::requestShutdown()
     m_shutdownRequested.store(true);
     for (auto& space : m_spaces)
     {
+        space.sink->requestShutdown();
         space.topic->requestStop();
     }
     LOG_INFO("[{}] Shutdown requested", COMPONENT_NAME);

@@ -620,16 +620,44 @@ def require_role_update(role_ids) -> None:
     WazuhPermissionError(4000)
         If the caller lacks 'security:update' over at least one of the roles, listing the missing ones.
     """
+    require_role_action('security:update', role_ids)
+
+
+def require_role_action(action: str, role_ids) -> None:
+    """Refuse the request unless the caller holds `action` over every one of the given roles.
+
+    The general form of `require_role_update`, for an operation that changes what a role grants without
+    naming the role: it asks for what the matching role-scoped endpoint asks for. Deleting a policy or a
+    rule, for instance, unlinks it from every role it is on, which `remove_role_policy` and
+    `remove_role_rule` guard with 'security:delete' over the role.
+
+    Resolved with the same matcher `expose_resources` uses, so the RBAC mode and denies are respected.
+    All or nothing: unlike a decorated list, the result is never narrowed to the allowed roles.
+
+    Parameters
+    ----------
+    action : str
+        RBAC action required over each role, e.g. 'security:update'.
+    role_ids : iterable of int
+        IDs of the roles the operation changes.
+
+    Raises
+    ------
+    WazuhPermissionError(4000)
+        If the caller lacks `action` over at least one of the roles, listing the missing ones.
+    """
     required = {str(role_id) for role_id in role_ids}
     if not required:
         return
 
-    permissions = {'security:update': [f'role:id:{role_id}' for role_id in sorted(required)]}
+    permissions = {action: [f'role:id:{role_id}' for role_id in sorted(required)]}
     allowed = _match_permissions(req_permissions=permissions, rbac_mode=rbac.get()['rbac_mode'])['role:id']
     denied = required - allowed
 
     if denied:
-        raise WazuhPermissionError(4000, extra_message='Resource type: role:id',
+        # The ids of a raised exception are not rendered in the API response, so the message names them.
+        missing = ', '.join(f'role:id:{role_id}' for role_id in sorted(denied, key=int))
+        raise WazuhPermissionError(4000, extra_message=f'Resource type: role:id, resources: {missing}',
                                    ids={int(role_id) for role_id in denied}, title="Permission Denied")
 
 
@@ -655,6 +683,58 @@ def require_every_role_update() -> None:
             rbac.get().get('security:update', dict()).get('role:id:*') != 'allow':
         raise WazuhPermissionError(4000, extra_message='Resource type: role:id, resource: role:id:*',
                                    title="Permission Denied")
+
+
+def permitted_agent_ids(action: str = 'agent:read') -> set:
+    """IDs of the agents the caller holds `action` over, resolved as `@expose_resources` resolves an agent list.
+
+    For a function exposed under another action that still reports something about agents (a group's agent
+    count), so it can leave out the agents the caller could not read. `agent:id` and `agent:group` grants, denies
+    and the RBAC mode are applied exactly as for `agent:id:*`.
+
+    Parameters
+    ----------
+    action : str
+        Action over the agents.
+
+    Returns
+    -------
+    set
+        Agent IDs, zero-padded to three digits.
+    """
+    _, required, _ = _get_required_permissions(actions=[action], resources=['agent:id:{agent_list}'])
+    return set(_match_permissions(required, rbac.get()['rbac_mode'])['agent:id'])
+
+
+def permitted_security_ids(resource: str, ids, action: str = 'security:read') -> set:
+    """IDs, among the given ones, the caller holds `action` over, resolved as `@expose_resources` resolves them.
+
+    For a function that needs no action itself but reports security objects (the caller's own roles, with their
+    rules and policies), so it can leave out the ones the caller would be refused by id on the gated endpoint.
+    Grants, denies and the RBAC mode are applied exactly as for an explicit `{resource}:<id>` list.
+
+    Parameters
+    ----------
+    resource : str
+        Resource type: 'role:id', 'rule:id', 'policy:id' or 'user:id'.
+    ids : iterable of int
+        IDs to check.
+    action : str
+        Action over the resources.
+
+    Returns
+    -------
+    set
+        The permitted IDs, as integers.
+    """
+    required = {str(id_) for id_ in ids}
+    if not required:
+        return set()
+
+    permissions = {action: [f'{resource}:{id_}' for id_ in sorted(required)]}
+    allowed = _match_permissions(req_permissions=permissions, rbac_mode=rbac.get()['rbac_mode'])[resource]
+
+    return {int(id_) for id_ in required & allowed}
 
 
 def can_read_secrets() -> bool:
@@ -702,6 +782,9 @@ def _sensitive_paths_in(payload, dotted_path: str) -> bool:
         return any(leaf.group(3) is not None for block in blocks for leaf in leaf_pattern.finditer(block))
     if isinstance(payload, AffectedItemsWazuhResult):
         return any(_sensitive_paths_in(item, dotted_path) for item in payload.affected_items)
+    if isinstance(payload, AbstractWazuhResult):
+        # As `_mask_payload` does, only the configuration under 'data' counts, never the envelope.
+        return _sensitive_paths_in(payload.get('data'), dotted_path)
     if isinstance(payload, list):
         return any(_sensitive_paths_in(element, dotted_path) for element in payload)
     if not isinstance(payload, dict):
@@ -712,6 +795,41 @@ def _sensitive_paths_in(payload, dotted_path: str) -> bool:
     head, *tail = dotted_path.split('.', 1)
 
     return head in payload and bool(tail) and _sensitive_paths_in(payload[head], tail[0])
+
+
+def _sensitive_names_in(payload) -> list:
+    """The ``SENSITIVE_FIELD_NAMES`` that ``payload`` serves. Read-only twin of `_mask_names_in_object` (keys at any
+    depth, and tags inside embedded XML strings), kept next to `_sensitive_paths_in` for the same reason.
+
+    Returns
+    -------
+    list
+        Names found, in the order of ``SENSITIVE_FIELD_NAMES``.
+    """
+    found = set()
+
+    def visit(obj):
+        if isinstance(obj, str):
+            if '<' in obj:
+                found.update(name for name in SENSITIVE_FIELD_NAMES if _sensitive_paths_in(obj, name))
+        elif isinstance(obj, AffectedItemsWazuhResult):
+            for item in obj.affected_items:
+                visit(item)
+        elif isinstance(obj, AbstractWazuhResult):
+            visit(obj.get('data'))
+        elif isinstance(obj, dict):
+            for name, value in obj.items():
+                if name in SENSITIVE_FIELD_NAMES:
+                    found.add(name)
+                else:
+                    visit(value)
+        elif isinstance(obj, list):
+            for element in obj:
+                visit(element)
+
+    visit(payload)
+
+    return [name for name in SENSITIVE_FIELD_NAMES if name in found]
 
 
 def _bare_key_in(payload) -> bool:
@@ -740,6 +858,8 @@ def _audit_secret_read(payload):
 
         if _bare_key_in(payload) and "cluster.key" not in disclosed:
             disclosed.append("cluster.key")
+
+        disclosed.extend(name for name in _sensitive_names_in(payload) if name not in disclosed)
 
         if disclosed:
             _audit_logger().info(

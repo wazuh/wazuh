@@ -17,12 +17,26 @@
       "name": "asio",
       "dependency": "asio",
       "artefacts": [
-        "manager"
+        "manager",
+        "standalone"
       ],
       "readme_license": "Boost Software License 1.0",
       "dir": "asio",
       "files": [
         "asio/LICENSE_1_0.txt"
+      ]
+    },
+    {
+      "name": "Brotli",
+      "dependency": "brotli",
+      "artefacts": [
+        "manager",
+        "standalone"
+      ],
+      "readme_license": "MIT License",
+      "dir": "brotli",
+      "files": [
+        "brotli/LICENSE"
       ]
     },
     {
@@ -68,14 +82,9 @@
       "name": "cpp-httplib",
       "dependency": "cpp-httplib",
       "artefacts": [
-        "manager",
-        "standalone"
+        "readme-only"
       ],
-      "readme_license": "MIT License",
-      "dir": "cpp-httplib",
-      "files": [
-        "cpp-httplib/LICENSE"
-      ]
+      "readme_license": "MIT License"
     },
     {
       "name": "cPython",
@@ -340,7 +349,8 @@
       "name": "llhttp",
       "dependency": "llhttp",
       "artefacts": [
-        "manager"
+        "manager",
+        "standalone"
       ],
       "readme_license": "MIT License",
       "dir": "llhttp",
@@ -598,7 +608,8 @@
       "name": "zstd",
       "dependency": "zstd",
       "artefacts": [
-        "manager"
+        "manager",
+        "standalone"
       ],
       "readme_license": "3-Clause \"New\" BSD License",
       "dir": "zstd",
@@ -615,6 +626,10 @@
     {
       "dir": "benchmark",
       "reason": "build and test only (Google Benchmark)"
+    },
+    {
+      "dir": "cpp-httplib",
+      "reason": "test only (fake HTTP servers and clients in unit tests)"
     },
     {
       "dir": "cpython",
