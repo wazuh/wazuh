@@ -50,6 +50,7 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed AWS Inspector wodle not collecting findings after AWS retired the Classic API. ([#39017](https://github.com/wazuh/wazuh/pull/39017))
+- Fixed `wazuh-logcollector` following symbolic links and junctions on a monitored path, and opening FIFOs and other non-regular files, without validating them first, on every supported platform. ([#41969](https://github.com/wazuh/wazuh/pull/41969))
 - Fixed a root-level OS command injection in the rootcheck promiscuous-interface check. ([#41929](https://github.com/wazuh/wazuh/pull/41929))
 - Fixed the rootcheck hidden-port check being skipped on Linux hosts without `netstat`, such as a default RHEL 9 install. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
 - Fixed the rootcheck hidden-process check taking hours and filling the agent's memory limit on Linux hosts with many threads. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
