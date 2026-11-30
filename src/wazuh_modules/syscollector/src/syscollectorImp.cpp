@@ -4320,6 +4320,13 @@ void Syscollector::restoreRefreshPending(const std::vector<std::string>& contain
     m_refreshRequested = true;
 }
 
+void Syscollector::setFreshnessAdmission(std::set<std::string> admitted)
+{
+    std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
+    m_freshnessAdmission = std::move(admitted);
+}
+
+#if defined(__linux__)
 void Syscollector::noteContainerFileEvent(const std::string& containerId, const std::string& path, int pid,
                                           std::uint64_t timestampNs)
 {
@@ -4331,7 +4338,6 @@ void Syscollector::noteContainerFileEvent(const std::string& containerId, const 
     // Read now: the lock is opened at the start of the write, so its process
     // normally still runs. One that started after the event reuses the pid.
     auto startTime = m_processStartTime(pid);
-#if defined(__linux__)
     const auto ticksPerSecond = sysconf(_SC_CLK_TCK);
 
     if (startTime && ticksPerSecond > 0 &&
@@ -4339,10 +4345,6 @@ void Syscollector::noteContainerFileEvent(const std::string& containerId, const 
     {
         startTime.reset();
     }
-
-#else
-    (void)timestampNs;
-#endif
 
     std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
 
@@ -4364,12 +4366,6 @@ void Syscollector::noteContainerChanged(const std::string& containerId)
         m_freshnessWake = true;
         m_freshnessCv.notify_all();
     }
-}
-
-void Syscollector::setFreshnessAdmission(std::set<std::string> admitted)
-{
-    std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
-    m_freshnessAdmission = std::move(admitted);
 }
 
 void Syscollector::freshnessTick()
@@ -4425,7 +4421,6 @@ void Syscollector::freshnessLoop()
     }
 }
 
-#if defined(__linux__)
 void Syscollector::containerNotifyLoop()
 {
     wazuh::container_instances_client::NotifySocket notify;
