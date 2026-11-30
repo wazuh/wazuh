@@ -24,9 +24,17 @@ std::string IEExtensionsProvider::getValueFromHKey(HKEY hKey)
                             hKey, 0, valueName.data(), &valueNameSize, nullptr,
                             nullptr, nullptr, nullptr);
 
-    if (result == ERROR_SUCCESS && valueNameSize < valueName.size())
+    if (result == ERROR_SUCCESS)
     {
-        return browser_extensions::wideToUtf8(std::wstring_view(valueName.data(), valueNameSize)).value_or("");
+        if (valueNameSize < valueName.size())
+        {
+            if (const auto name = browser_extensions::wideToUtf8(std::wstring_view(valueName.data(), valueNameSize)))
+            {
+                return *name;
+            }
+        }
+        m_scanStatus.markIncomplete();
+        return "";
     }
     if (result != ERROR_SUCCESS && result != ERROR_NO_MORE_ITEMS)
     {
@@ -47,7 +55,11 @@ std::string IEExtensionsProvider::getDefaultValueFromHKey(HKEY hKey)
 
     if (result == ERROR_SUCCESS && valueType == REG_SZ)
     {
-        return browser_extensions::registryString(data.data(), dataSize, MAX_VALUE_DATA).value_or("");
+        if (const auto value = browser_extensions::registryString(data.data(), dataSize, MAX_VALUE_DATA))
+        {
+            return *value;
+        }
+        m_scanStatus.markIncomplete();
     }
     return "";
 }
@@ -57,6 +69,7 @@ HKEY IEExtensionsProvider::getHKeyFromKeyString(HKEY hive, const std::string& ke
     const auto wide = browser_extensions::utf8ToWide(key);
     if (!wide)
     {
+        m_scanStatus.markIncomplete();
         return nullptr;
     }
 
@@ -77,9 +90,17 @@ std::string IEExtensionsProvider::getSubKeyNameFromHKey(HKEY hKey)
                             hKey, 0, keyName.data(), &keyNameSize, nullptr,
                             nullptr, nullptr, &lastWriteTime);
 
-    if (result == ERROR_SUCCESS && keyNameSize < keyName.size())
+    if (result == ERROR_SUCCESS)
     {
-        return browser_extensions::wideToUtf8(std::wstring_view(keyName.data(), keyNameSize)).value_or("");
+        if (keyNameSize < keyName.size())
+        {
+            if (const auto name = browser_extensions::wideToUtf8(std::wstring_view(keyName.data(), keyNameSize)))
+            {
+                return *name;
+            }
+        }
+        m_scanStatus.markIncomplete();
+        return "";
     }
     if (result != ERROR_SUCCESS && result != ERROR_NO_MORE_ITEMS)
     {
@@ -159,9 +180,11 @@ std::vector<std::string> IEExtensionsProvider::listSubKeys(HKEY hive)
                 if (!name->empty())
                 {
                     subKeys.push_back(*name);
+                    continue;
                 }
             }
         }
+        m_scanStatus.markIncomplete();
     }
     return subKeys;
 }
@@ -261,6 +284,7 @@ std::string IEExtensionsProvider::GetFileVersion(const std::string& filePath)
     const auto wFilePath = browser_extensions::utf8ToWide(filePath);
     if (!wFilePath || wFilePath->empty())
     {
+        m_scanStatus.markIncomplete();
         return "No version info";
     }
 
@@ -338,6 +362,7 @@ bool IEExtensionsProvider::isValidPath(const std::string& path)
 
 nlohmann::json IEExtensionsProvider::collect()
 {
+    m_scanStatus = browser_extensions::InventoryScanStatus{};
     nlohmann::json jExtensions = nlohmann::json::array();
     std::vector<std::string> regPaths = getRegistryPaths();
 
@@ -362,5 +387,6 @@ nlohmann::json IEExtensionsProvider::collect()
         }
     }
 
+    m_scanStatus.requireComplete();
     return jExtensions;
 }

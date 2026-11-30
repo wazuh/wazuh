@@ -9,6 +9,7 @@
 
 #include "browser_windows_encoding.hpp"
 #include "browser_inventory_record.hpp"
+#include "browser_inventory_status.hpp"
 #include "gtest/gtest.h"
 
 using namespace browser_extensions;
@@ -84,4 +85,24 @@ TEST(BrowserEncodingTests, MalformedRecordDoesNotDiscardValidUtf8)
     EXPECT_EQ(records[0]["package_path"], original);
     EXPECT_EQ(records[1]["package_path"], u8"\u4E2D");
     EXPECT_NO_THROW(records.dump());
+}
+
+TEST(BrowserEncodingTests, IncompleteSnapshotRemainsBlockedAfterValidRecords)
+{
+    InventoryScanStatus status;
+    nlohmann::json records = nlohmann::json::array();
+    if (!appendValidInventoryRecord(records, []()
+    {
+        return nlohmann::json {{"package_path", std::string("\xD2\xE5", 2)}};
+    }))
+    {
+        status.markIncomplete();
+    }
+    EXPECT_TRUE(appendValidInventoryRecord(records, []()
+    {
+        return nlohmann::json {{"package_path", "valid"}};
+    }));
+    ASSERT_EQ(records.size(), 1u);
+    EXPECT_THROW(status.requireComplete(), std::runtime_error);
+    EXPECT_NO_THROW(InventoryScanStatus{}.requireComplete());
 }

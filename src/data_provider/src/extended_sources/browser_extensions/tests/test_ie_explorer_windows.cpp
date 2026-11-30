@@ -435,15 +435,13 @@ TEST(IEExplorerTests, NetworkExecutablePathIsNotOpened)
 }
 
 
-TEST(IEExplorerTests, MalformedNameDoesNotDiscardOtherExtensions)
+TEST(IEExplorerTests, MalformedIdentityPreventsSnapshotPublication)
 {
     auto wrapper = std::make_shared<MockIEExtensionsWrapper>();
     setupWrapper(wrapper, true);
     IEExtensionsProvider provider(wrapper);
-    const auto extensions = provider.collect();
 
-    ASSERT_EQ(extensions.size(), static_cast<size_t>(3));
-    EXPECT_EQ(extensions[0]["name"], "");
-    EXPECT_EQ(extensions[2]["name"], "Microsoft Url Search Hook");
-    EXPECT_NO_THROW(extensions.dump());
+    // All mocked registry and version calls still execute, but the incomplete
+    // snapshot must never reach downstream reconciliation.
+    EXPECT_THROW(provider.collect(), std::runtime_error);
 }

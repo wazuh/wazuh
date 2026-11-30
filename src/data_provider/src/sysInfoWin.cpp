@@ -52,6 +52,7 @@
 #include "firefox.hpp"
 #include "ie_explorer.hpp"
 #include "browser_inventory_record.hpp"
+#include "browser_inventory_status.hpp"
 
 
 constexpr auto CENTRAL_PROCESSOR_REGISTRY {"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"};
@@ -1315,6 +1316,7 @@ nlohmann::json SysInfo::getServices() const
 nlohmann::json SysInfo::getBrowserExtensions() const
 {
     nlohmann::json result = nlohmann::json::array();
+    browser_extensions::InventoryScanStatus status;
 
     try
     {
@@ -1324,7 +1326,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
         for (auto& ext : collectedChromeExtensions)
         {
-            browser_extensions::appendValidInventoryRecord(result, [&ext]()
+            if (!browser_extensions::appendValidInventoryRecord(result, [&ext]()
             {
                 nlohmann::json extensionItem{};
 
@@ -1371,12 +1373,15 @@ nlohmann::json SysInfo::getBrowserExtensions() const
                 extensionItem["file_hash_sha256"]          = ext.value("manifest_hash",      UNKNOWN_VALUE);
 
                 return extensionItem;
-            });
+            }))
+            {
+                status.markIncomplete();
+            }
         }
     }
     catch (const std::exception&)
     {
-        // Keep collecting the remaining browsers
+        status.markIncomplete();
     }
 
     try
@@ -1387,7 +1392,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
         for (auto& ext : collectedFirefoxExtensions)
         {
-            browser_extensions::appendValidInventoryRecord(result, [&ext]()
+            if (!browser_extensions::appendValidInventoryRecord(result, [&ext]()
             {
                 nlohmann::json extensionItem{};
 
@@ -1415,12 +1420,15 @@ nlohmann::json SysInfo::getBrowserExtensions() const
                 extensionItem["file_hash_sha256"]          = UNKNOWN_VALUE;
 
                 return extensionItem;
-            });
+            }))
+            {
+                status.markIncomplete();
+            }
         }
     }
     catch (const std::exception&)
     {
-        // Keep collecting the remaining browsers
+        status.markIncomplete();
     }
 
     try
@@ -1431,7 +1439,7 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
         for (auto& ext : collectedIEExtensions)
         {
-            browser_extensions::appendValidInventoryRecord(result, [&ext]()
+            if (!browser_extensions::appendValidInventoryRecord(result, [&ext]()
             {
                 nlohmann::json extensionItem{};
 
@@ -1459,13 +1467,19 @@ nlohmann::json SysInfo::getBrowserExtensions() const
                 extensionItem["file_hash_sha256"]          = UNKNOWN_VALUE;
 
                 return extensionItem;
-            });
+            }))
+            {
+                status.markIncomplete();
+            }
         }
     }
-    catch (const std::exception& e)
+    catch (const std::exception&)
     {
-        // Log error but don't fail completely
+        status.markIncomplete();
     }
 
+    // Continue mapping other browsers for diagnostics, but never reconcile a
+    // known partial snapshot: DBSync treats absent rows as deletions.
+    status.requireComplete();
     return result;
 }

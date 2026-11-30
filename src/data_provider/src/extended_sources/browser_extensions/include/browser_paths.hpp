@@ -17,6 +17,7 @@
 #include "browser_windows_encoding.hpp"
 #include <filesystem>
 #include <system_error>
+#include <stdexcept>
 #endif
 
 namespace browser_extensions
@@ -63,14 +64,25 @@ namespace browser_extensions
 
         std::error_code error;
         const std::filesystem::directory_iterator end;
-        for (std::filesystem::directory_iterator it(std::filesystem::path(*wide), error);
-                !error && it != end; it.increment(error))
+        std::filesystem::directory_iterator it(std::filesystem::path(*wide), error);
+        if (error == std::errc::no_such_file_or_directory)
         {
-            // An unrepresentable filename must not discard the other entries.
+            return entries;
+        }
+        for (; !error && it != end; it.increment(error))
+        {
             if (const auto name = wideToUtf8(it->path().filename().native()))
             {
                 entries.push_back(*name);
             }
+            else
+            {
+                throw std::runtime_error("Invalid Unicode browser directory name");
+            }
+        }
+        if (error)
+        {
+            throw std::runtime_error("Incomplete browser directory enumeration");
         }
         return entries;
 #else

@@ -14,6 +14,7 @@
 #include <windows.h>
 #include "json.hpp"
 #include "ie_extensions_wrapper.hpp"
+#include "browser_inventory_status.hpp"
 #include <map>
 
 /**
@@ -217,4 +218,5 @@ class IEExtensionsProvider
          * @brief Wrapper used for accessing the Windows Registry.
          */
         std::shared_ptr<IIEExtensionsWrapper> m_ieExtensionsWrapper;
+        browser_extensions::InventoryScanStatus m_scanStatus;
 };
