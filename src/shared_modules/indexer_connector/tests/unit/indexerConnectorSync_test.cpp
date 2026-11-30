@@ -8494,3 +8494,36 @@ TEST(IndexerConnectorSyncBulkResponseTest, ValidateBulkResponseLogsTheIndexerRea
     EXPECT_FALSE(logs.contains("failed to parse\n2026")) << "the reason must not break the line";
     EXPECT_FALSE(logs.contains(std::string(600, 'x'))) << "the reason must be cut";
 }
+
+// A search answer is document content: at the most verbose level it is still quoted bounded and on one line.
+TEST_F(IndexerConnectorSyncTest, SearchAnswerIsNotWrittenRawToTheLog)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    const std::string answer = "{\"hits\":{\"total\":{\"value\":1},\n\"hits\":[{\"_source\":{\"padding\":\"" +
+                               std::string(600, 'p') + "\",\"user\":\"document-content-marker\"}}]}}";
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke(
+            [&answer](auto, auto postParams, auto)
+            {
+                if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
+                {
+                    std::get<TPostRequestParameters<const std::string&>>(postParams).onSuccess(answer);
+                }
+                else
+                {
+                    std::get<TPostRequestParameters<std::string&&>>(postParams).onSuccess(std::string {answer});
+                }
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+    nlohmann::json searchQuery;
+    searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+
+    EXPECT_TRUE(logs.contains("Search query response: ")) << "the line under test was not captured";
+    EXPECT_FALSE(logs.contains("document-content-marker")) << "content past the quoted length reached the log";
+    EXPECT_FALSE(logs.contains("},\n\"hits\"")) << "a raw newline of the answer was written to the log";
+}

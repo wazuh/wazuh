@@ -197,6 +197,11 @@ class IndexerConnectorAsyncImpl final
     bool m_serverRetryWindowOpen {false};
     std::chrono::steady_clock::time_point m_serverRetryWindowStart {};
     size_t m_pendingServerRetries {0};
+    size_t m_pendingServerRetry500 {0};
+    /// Events and bytes of the batch the last such answer was given to. That batch is in the processor's
+    /// hands, not in the queue, while it is being resent: the queue's own size does not include it.
+    size_t m_heldRetryEvents {0};
+    size_t m_heldRetryBytes {0};
     size_t m_pendingServerRetry502 {0};
     size_t m_pendingServerRetry503 {0};
     size_t m_pendingServerRetry504 {0};
@@ -214,6 +219,7 @@ class IndexerConnectorAsyncImpl final
     std::chrono::steady_clock::time_point m_unclassifiedWindowStart {};
     size_t m_pendingUnclassifiedEvents {0};
     size_t m_pendingUnclassifiedBatches {0};
+    size_t m_pendingUnclassifiedNotRead {0};
     /// Parser for the items of a bulk response that reports errors (dispatch thread only).
     simdjson::dom::parser m_bulkParser;
     /// Deduplication WARN edge (dispatch thread only, like m_consecutiveServerErrors): armed until a
@@ -763,7 +769,7 @@ public:
                         // for its size. Resending would index the batch again, and its outcome per
                         // item is unknown: account for it like any other answer that cannot be read.
                         m_consecutiveServerErrors = 0;
-                        noteUnclassified("response larger than the limit", bulkSize);
+                        noteUnclassified("response larger than the limit", bulkSize, false);
                         return;
                     }
                     else if (statusCode == HTTP_CONTENT_LENGTH)
@@ -837,7 +843,7 @@ public:
                         // as deduplicated, an `index` or `delete` repeats itself); only a data stream
                         // document queued without an id is indexed twice.
                         m_consecutiveServerErrors = 0;
-                        noteServerRetry(statusCode, bulkSize);
+                        noteServerRetry(statusCode, bulkSize, bulkData.size(), 0);
                         throw IndexerConnectorException(error);
                     }
                     else if (statusCode == HTTP_INTERNAL_SERVER_ERROR)
@@ -850,11 +856,7 @@ public:
                         // absorbs newer items, the discarded batch may hold items tried fewer times.
                         if (++m_consecutiveServerErrors < MaxServerErrorRetries)
                         {
-                            LOGFN_DEBUG2(m_logFn,
-                                         "Internal server error (attempt %zu of %zu), retrying with exponential "
-                                         "backoff.",
-                                         m_consecutiveServerErrors,
-                                         MaxServerErrorRetries);
+                            noteServerRetry(statusCode, bulkSize, bulkData.size(), m_consecutiveServerErrors);
                             throw IndexerConnectorException(error);
                         }
                         // Retries exhausted: discard. Note the queue's backoff stays high after this
@@ -869,8 +871,9 @@ public:
                     }
                     else
                     {
-                        // Any other status (a 4xx the request itself earned, an unexpected 3xx or 5xx):
-                        // resending the same request cannot change the answer.
+                        // Any other status: a 4xx the request itself earned, an unexpected 5xx, or a
+                        // redirection, which is never followed (the transport reports it here with its
+                        // 3xx status). Resending the same request cannot change the answer.
                         m_consecutiveServerErrors = 0;
                         discardBatch(statusCode, bulkSize, error, responseBody, false);
                     }
@@ -894,7 +897,9 @@ public:
             m_flushInterval,
             RetryDelay,
             m_maxRetryDelay,
-            std::move(pauseObserver));
+            std::move(pauseObserver),
+            IndexerBulkQueue::DEFAULT_SUMMARY_INTERVAL_SEC,
+            m_logFn);
     }
 
     void bulkIndex(std::string_view id, std::string_view index, std::string_view data)
@@ -1323,7 +1328,11 @@ public:
         bool success = false;
         std::string errorMessage;
 
-        const auto onSuccess = [&hitsResult, &success](std::string&& response)
+        // An answer that cannot be used is recorded here and thrown once post() has returned: the transport
+        // reports an exception that leaves a success callback as a transport failure of its own, which would
+        // bury the reason under a status and a text that describe neither the indexer nor the answer.
+        std::optional<std::string> invalidResponse;
+        const auto onSuccess = [&hitsResult, &success, &invalidResponse](std::string&& response)
         {
             try
             {
@@ -1332,7 +1341,8 @@ public:
                 // Check if the response contains hits
                 if (!jsonResponse.contains("hits"))
                 {
-                    throw IndexerConnectorException("Response does not contain 'hits' field");
+                    invalidResponse = "Response does not contain 'hits' field";
+                    return;
                 }
 
                 hitsResult = std::move(jsonResponse["hits"]);
@@ -1340,7 +1350,7 @@ public:
             }
             catch (const nlohmann::json::exception& e)
             {
-                throw IndexerConnectorException(std::string("Failed to parse search response: ") + e.what());
+                invalidResponse = std::string("Failed to parse search response: ") + e.what();
             }
         };
 
@@ -1360,6 +1370,11 @@ public:
             ConfigurationParameters {.timeout = m_requestTimeoutMs,
                                      .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
                                      .followRedirects = false});
+
+        if (invalidResponse)
+        {
+            throw IndexerConnectorException("Search request returned an invalid response: " + *invalidResponse);
+        }
 
         if (!success)
         {
@@ -1416,7 +1431,9 @@ public:
         nlohmann::json hitsResult;
 
         // Define success callback
-        auto onSuccess = [&success, &hitsResult](const std::string& responseBody)
+        // Recorded and thrown after post(), for the reason given in the point in time search above.
+        std::optional<std::string> invalidResponse;
+        auto onSuccess = [&success, &hitsResult, &invalidResponse](const std::string& responseBody)
         {
             try
             {
@@ -1425,7 +1442,8 @@ public:
                 // Check if the response contains hits
                 if (!jsonResponse.contains("hits"))
                 {
-                    throw IndexerConnectorException("Search response does not contain 'hits' field");
+                    invalidResponse = "Search response does not contain 'hits' field";
+                    return;
                 }
 
                 hitsResult = jsonResponse["hits"];
@@ -1433,7 +1451,7 @@ public:
             }
             catch (const nlohmann::json::exception& e)
             {
-                throw IndexerConnectorException("Failed to parse search response: " + std::string(e.what()));
+                invalidResponse = "Failed to parse search response: " + std::string(e.what());
             }
         };
 
@@ -1454,6 +1472,11 @@ public:
             ConfigurationParameters {.timeout = m_requestTimeoutMs,
                                      .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
                                      .followRedirects = false});
+
+        if (invalidResponse)
+        {
+            throw IndexerConnectorException("Search request returned an invalid response: " + *invalidResponse);
+        }
 
         if (!success)
         {
@@ -1680,25 +1703,39 @@ private:
     }
 
     /**
-     * @brief Logs a bulk response that reports errors but could not be classified: nothing of it was
-     * requeued and the backoff was left as it was. Same window rules as noteRequeue(). Dispatch thread only.
+     * @brief Logs a bulk answer whose outcome per item is not known: nothing of it was requeued and the
+     * backoff was left as it was. Same window rules as noteRequeue(). Dispatch thread only.
      *
-     * @param reason Why it could not be classified (static text).
+     * @param reason Why (static text).
      * @param events Number of events in the batch.
+     * @param answerRead False when the answer itself was refused (larger than the size limit), so it
+     * reported nothing; true when it was read, reported errors, and its items could not be matched.
      */
-    void noteUnclassified(const char* reason, const size_t events)
+    void noteUnclassified(const char* reason, const size_t events, const bool answerRead = true)
     {
-        LOGFN_DEBUG1(m_logFn, "Bulk response with errors not classified (%s), %zu event(s).", reason, events);
+        LOGFN_DEBUG1(m_logFn, "Bulk response not classified (%s), %zu event(s).", reason, events);
 
         if (!m_unclassifiedWindowOpen)
         {
-            LOGFN_WARN(m_logFn,
-                       "Indexer bulk response reports errors but could not be classified (%s): %zu document(s) were "
-                       "not requeued and their delivery is unknown. Further occurrences are summarized every %zu "
-                       "seconds.",
-                       reason,
-                       events,
-                       m_discardSummaryInterval);
+            if (answerRead)
+            {
+                LOGFN_WARN(m_logFn,
+                           "Indexer bulk response reports errors but could not be classified (%s): %zu document(s) "
+                           "were not requeued and their delivery is unknown. Further occurrences are summarized "
+                           "every %zu seconds.",
+                           reason,
+                           events,
+                           m_discardSummaryInterval);
+            }
+            else
+            {
+                LOGFN_WARN(m_logFn,
+                           "Indexer bulk response could not be read (%s): %zu document(s) were not sent again and "
+                           "their delivery is unknown. Further occurrences are summarized every %zu seconds.",
+                           reason,
+                           events,
+                           m_discardSummaryInterval);
+            }
             m_unclassifiedWindowOpen = true;
             m_unclassifiedWindowStart = std::chrono::steady_clock::now();
             return;
@@ -1706,6 +1743,10 @@ private:
 
         m_pendingUnclassifiedEvents += events;
         ++m_pendingUnclassifiedBatches;
+        if (!answerRead)
+        {
+            ++m_pendingUnclassifiedNotRead;
+        }
         maybeLogUnclassifiedSummary();
     }
 
@@ -1732,13 +1773,17 @@ private:
         }
 
         LOGFN_WARN(m_logFn,
-                   "Unclassified bulk responses continue: %zu batch(es), %zu document(s) in the last %lld seconds.",
+                   "Unclassified bulk responses continue: %zu batch(es), %zu document(s) in the last %lld seconds "
+                   "(response not read: %zu batch(es), errors not matched with the batch: %zu).",
                    m_pendingUnclassifiedBatches,
                    m_pendingUnclassifiedEvents,
-                   static_cast<long long>(elapsed.count()));
+                   static_cast<long long>(elapsed.count()),
+                   m_pendingUnclassifiedNotRead,
+                   m_pendingUnclassifiedBatches - m_pendingUnclassifiedNotRead);
 
         m_pendingUnclassifiedEvents = 0;
         m_pendingUnclassifiedBatches = 0;
+        m_pendingUnclassifiedNotRead = 0;
         m_unclassifiedWindowStart = now;
     }
 
@@ -1849,37 +1894,62 @@ private:
     }
 
     /**
-     * @brief Logs a batch kept and resent after a 502, 503 or 504: one WARN that opens a window plus,
-     * while such answers continue, a summary at most once every m_discardSummaryInterval seconds (see
-     * maybeLogServerRetrySummary()). Nothing is lost here; the line is what tells an operator why the
-     * queue is not draining. Dispatch thread only.
+     * @brief Logs a batch kept and resent after a 502, 503, 504 or (within its limit) a 500: one WARN that
+     * opens a window plus, while such answers continue, a summary at most once every
+     * m_discardSummaryInterval seconds (see maybeLogServerRetrySummary()). Nothing is lost here; the line
+     * is what tells an operator why the queue is not draining. Dispatch thread only.
      *
      * @param statusCode HTTP status of the _bulk response.
-     * @param events Number of events in the batch that stays queued.
+     * @param events Number of events in the batch that is kept.
+     * @param bytes Size of that batch.
+     * @param attempt For a 500, which consecutive attempt this was (the batch is discarded at
+     * MaxServerErrorRetries); 0 for the statuses resent without a limit.
      */
-    void noteServerRetry(const long statusCode, const size_t events)
+    void noteServerRetry(const long statusCode, const size_t events, const size_t bytes, const size_t attempt)
     {
         LOGFN_DEBUG2(m_logFn,
                      "Bulk request answered HTTP %ld, %zu event(s) kept, retrying with exponential backoff.",
                      statusCode,
                      events);
 
+        m_heldRetryEvents = events;
+        m_heldRetryBytes = bytes;
+
         if (!m_serverRetryWindowOpen)
         {
-            LOGFN_WARN(m_logFn,
-                       "Indexer answered a bulk request with HTTP %ld: its %zu event(s) stay queued and are sent "
-                       "again with backoff until the indexer accepts them. Further occurrences are summarized every "
-                       "%zu seconds.",
-                       statusCode,
-                       events,
-                       m_discardSummaryInterval);
+            if (attempt == 0)
+            {
+                LOGFN_WARN(m_logFn,
+                           "Indexer answered a bulk request with HTTP %ld: its %zu event(s) are kept and sent "
+                           "again with backoff until the indexer accepts them. Further occurrences are summarized "
+                           "every %zu seconds.",
+                           statusCode,
+                           events,
+                           m_discardSummaryInterval);
+            }
+            else
+            {
+                LOGFN_WARN(m_logFn,
+                           "Indexer answered a bulk request with HTTP %ld (attempt %zu of %zu): its %zu event(s) "
+                           "are kept and sent again with backoff, and discarded if the last attempt gets the same "
+                           "answer. Further occurrences are summarized every %zu seconds.",
+                           statusCode,
+                           attempt,
+                           MaxServerErrorRetries,
+                           events,
+                           m_discardSummaryInterval);
+            }
             m_serverRetryWindowOpen = true;
             m_serverRetryWindowStart = std::chrono::steady_clock::now();
             return;
         }
 
         ++m_pendingServerRetries;
-        if (statusCode == HTTP_BAD_GATEWAY)
+        if (statusCode == HTTP_INTERNAL_SERVER_ERROR)
+        {
+            ++m_pendingServerRetry500;
+        }
+        else if (statusCode == HTTP_BAD_GATEWAY)
         {
             ++m_pendingServerRetry502;
         }
@@ -1917,17 +1987,23 @@ private:
             return;
         }
 
+        // The batch being resent is not in the queue while the processor holds it, so both are given.
         LOGFN_WARN(m_logFn,
                    "Bulk requests are still being refused and resent: %zu attempt(s) in the last %lld seconds "
-                   "(HTTP 502: %zu, 503: %zu, 504: %zu). %llu byte(s) wait in the queue.",
+                   "(HTTP 500: %zu, 502: %zu, 503: %zu, 504: %zu). The batch last refused holds %zu event(s) "
+                   "(%zu bytes); %llu more byte(s) wait in the queue behind it.",
                    m_pendingServerRetries,
                    static_cast<long long>(elapsed.count()),
+                   m_pendingServerRetry500,
                    m_pendingServerRetry502,
                    m_pendingServerRetry503,
                    m_pendingServerRetry504,
+                   m_heldRetryEvents,
+                   m_heldRetryBytes,
                    static_cast<unsigned long long>(m_queue->byteSize()));
 
         m_pendingServerRetries = 0;
+        m_pendingServerRetry500 = 0;
         m_pendingServerRetry502 = 0;
         m_pendingServerRetry503 = 0;
         m_pendingServerRetry504 = 0;

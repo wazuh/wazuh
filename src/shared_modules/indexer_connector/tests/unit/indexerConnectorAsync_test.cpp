@@ -3046,10 +3046,17 @@ TEST_F(IndexerConnectorAsyncTest, DiscardSummaryCountsEachCause)
         << "batch 1 (500 retries exhausted)";
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500 retries exhausted: 0, other: 1)."), 1u)
         << "batch 2 (400)";
-    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Indexer answered a bulk request with HTTP 502"), 1u)
-        << "the first kept batch is announced once";
-    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 502: 0, 503: 0, 504: 1)."), 1u)
-        << "the 504 lands in the summary of the kept batches";
+    // The kept batches: the first 500 opens the window, and with a 0-second interval each later answer that
+    // keeps a batch (the 500 of batch 1, the 502, the 504) is one summary line with its own status.
+    EXPECT_EQ(
+        logs.countAtLevel(Log::LOGLEVEL_WARNING, "Indexer answered a bulk request with HTTP 500 (attempt 1 of 2)"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Indexer answered a bulk request with HTTP"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 1, 502: 0, 503: 0, 504: 0)."), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 0, 502: 1, 503: 0, 504: 0)."), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 0, 502: 0, 503: 0, 504: 1)."), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Bulk requests are still being refused and resent"), 3u);
+    // The batch being resent is in the processor's hands, not in the queue: the summary must still report it.
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "The batch last refused holds 1 event(s) ("), 3u);
     EXPECT_EQ(connector.getDroppedEvents(), 3u);
 }
 
@@ -5977,7 +5984,12 @@ TEST_F(IndexerConnectorAsyncTest, SearchRefusesAnAnswerNestedTooDeep)
     }
     catch (const IndexerConnectorException& e)
     {
-        EXPECT_THAT(e.what(), ::testing::HasSubstr("response nested deeper than 256 levels"));
+        const std::string message {e.what()};
+        EXPECT_THAT(message, ::testing::HasSubstr("Search request returned an invalid response: "));
+        EXPECT_THAT(message, ::testing::HasSubstr("response nested deeper than 256 levels"));
+        // The refusal is the connector's own: it must not read like a transport failure.
+        EXPECT_THAT(message, ::testing::Not(::testing::HasSubstr("status -1")));
+        EXPECT_THAT(message, ::testing::Not(::testing::HasSubstr("Internal error")));
     }
 
     EXPECT_THROW(connector.search("wazuh-index", static_cast<std::size_t>(10), query, std::nullopt),
@@ -6086,5 +6098,111 @@ TEST_F(IndexerConnectorAsyncTest, BulkAnswerLargerThanTheLimitIsNotResent)
     ASSERT_GE(receivedData.size(), 2u);
     EXPECT_EQ(countPostsWith(receivedData, "value0"), 1u) << "the batch whose answer was refused must not be resent";
     EXPECT_NE(receivedData[1].find("value1"), std::string::npos);
-    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "could not be classified (response larger than the limit)"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "could not be read (response larger than the limit)"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "reports errors"), 0u)
+        << "an answer that was not read reported nothing";
+}
+
+// A redirection is never followed, and the transport reports it with its status. The indexer did not process
+// the bulk, so the batch is discarded and counted like any other answer that resending cannot change; it is
+// not left as a batch of unknown delivery.
+TEST_F(IndexerConnectorAsyncTest, BulkAnsweredWithARedirectionIsDiscardedAndCounted)
+{
+    ScopedLogCapture logs;
+
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::promise<void> secondCallPromise;
+    std::future<void> secondCallFuture = secondCallPromise.get_future();
+    std::atomic<int> callIndex {0};
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [this, &secondCallPromise, &callIndex](
+                RequestParamsVariant requestParams, auto postParams, ConfigurationParameters)
+            {
+                const int currentCall = ++callIndex;
+                this->receivedData.push_back(postedData(requestParams));
+
+                if (currentCall == 1)
+                {
+                    answerError(postParams, "Redirection not followed", 307);
+                }
+                else
+                {
+                    answerSuccess(postParams);
+                    if (currentCall == 2)
+                    {
+                        secondCallPromise.set_value();
+                    }
+                }
+            }));
+
+    IndexerConnectorAsyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    connector.bulkIndex("id0", "index1", R"({"field":"value0"})");
+    connector.bulkIndex("id1", "index1", R"({"field":"value1"})");
+
+    ASSERT_EQ(secondCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "Timeout waiting for the second bulk";
+
+    EXPECT_EQ(countPostsWith(receivedData, "value0"), 1u) << "the redirected batch must not be sent again";
+    EXPECT_EQ(connector.getDroppedEvents(), 1u) << "the events the indexer never processed must be counted";
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding 1 event(s): bulk request answered HTTP 307"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "could not be classified"), 0u);
+}
+
+// The summary of the answers whose outcome is unknown says how many of them were not read at all, so the cause
+// of an answer that arrives while the window is open is not lost.
+TEST_F(IndexerConnectorAsyncTest, UnclassifiedSummaryCountsTheAnswersThatWereNotRead)
+{
+    ScopedLogCapture logs;
+
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::promise<void> thirdCallPromise;
+    std::future<void> thirdCallFuture = thirdCallPromise.get_future();
+    std::atomic<int> callIndex {0};
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&thirdCallPromise, &callIndex](RequestParamsVariant, auto postParams, ConfigurationParameters)
+            {
+                const int currentCall = ++callIndex;
+                if (currentCall <= 2)
+                {
+                    answerError(postParams, "Response body exceeds the maximum size of 67108864 bytes", -1);
+                }
+                else
+                {
+                    answerSuccess(postParams);
+                    if (currentCall == 3)
+                    {
+                        thirdCallPromise.set_value();
+                    }
+                }
+            }));
+
+    // One document per batch and a 0-second summary interval.
+    IndexerConnectorAsyncImplSmallBulk connector(
+        config, nullptr, &mockHttpRequest, std::move(mockSelector), "", std::nullopt, {}, 0);
+
+    for (int i = 0; i < 3; ++i)
+    {
+        connector.bulkIndex("id" + std::to_string(i), "index1", R"({"field":"value)" + std::to_string(i) + R"("})");
+    }
+
+    ASSERT_EQ(thirdCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "Timeout waiting for the third bulk";
+
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "could not be read (response larger than the limit)"), 1u);
+    EXPECT_EQ(
+        logs.countAtLevel(Log::LOGLEVEL_WARNING, "Unclassified bulk responses continue: 1 batch(es), 1 document(s)"),
+        1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING,
+                                "(response not read: 1 batch(es), errors not matched with the batch: 0)."),
+              1u);
+    EXPECT_EQ(connector.getDroppedEvents(), 0u);
 }

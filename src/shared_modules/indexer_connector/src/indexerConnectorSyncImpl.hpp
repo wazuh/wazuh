@@ -543,7 +543,7 @@ class IndexerConnectorSyncImpl final
         const auto onSuccessDeleteByQuery =
             [this, &deleteByQueryLeftDocuments, &deleteByQueryConflicts](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Response: %s", printableForLog(response).c_str());
 
             const auto parsed = parseIndexerJsonNoThrow(response);
             if (parsed.is_discarded())
@@ -715,7 +715,7 @@ class IndexerConnectorSyncImpl final
 
         const auto onSuccess = [this, &needToRetry, &indexingFailures](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Response: %s", printableForLog(response).c_str());
 
             // Validate bulk response at document level
             if (!validateBulkResponse(response, m_logFn.c_str()))
@@ -939,7 +939,7 @@ class IndexerConnectorSyncImpl final
 
         const auto onSuccess = [this, &indexingFailures](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Chunk processed successfully: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Chunk processed successfully: %s", printableForLog(response).c_str());
 
             // Validate bulk response at document level
             if (!validateBulkResponse(response, m_logFn.c_str()))
@@ -1330,7 +1330,7 @@ public:
 
         const auto onSuccess = [this, &updateByQueryFailed, &updateByQueryConflicts](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Update by query response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Update by query response: %s", printableForLog(response).c_str());
 
             try
             {
@@ -1555,7 +1555,7 @@ public:
         // parse error. A 2xx with a body that is not JSON is deterministic, so it fails at once.
         const auto onSuccess = [this, &resultJson, &invalidResponse](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Search query response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Search query response: %s", printableForLog(response).c_str());
             try
             {
                 resultJson = parseIndexerJson(response);
@@ -1867,7 +1867,7 @@ public:
 
         const auto onSuccess = [this](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "PIT successfully deleted. Response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "PIT successfully deleted. Response: %s", printableForLog(response).c_str());
         };
 
         const auto onError = [&pitId](const std::string& error, const long statusCode, const std::string&)
@@ -1924,7 +1924,11 @@ public:
         bool needToRetry = false;
         std::string errorMessage;
 
-        const auto onSuccess = [&hitsResult, &success](const std::string& response)
+        // An answer that cannot be used is recorded here and thrown once post() has returned: the transport
+        // reports an exception that leaves a success callback as a transport failure of its own (status -1),
+        // which the error callback below would then describe instead of the answer.
+        std::optional<std::string> invalidResponse;
+        const auto onSuccess = [&hitsResult, &success, &invalidResponse](const std::string& response)
         {
             try
             {
@@ -1932,7 +1936,8 @@ public:
 
                 if (!jsonResponse.contains("hits"))
                 {
-                    throw IndexerConnectorException("Response does not contain 'hits' field");
+                    invalidResponse = "Response does not contain 'hits' field";
+                    return;
                 }
 
                 hitsResult = std::move(jsonResponse["hits"]);
@@ -1940,7 +1945,7 @@ public:
             }
             catch (const nlohmann::json::exception& e)
             {
-                throw IndexerConnectorException(std::string("Failed to parse search response: ") + e.what());
+                invalidResponse = std::string("Failed to parse search response: ") + e.what();
             }
         };
 
@@ -1983,6 +1988,14 @@ public:
                 ConfigurationParameters {.timeout = m_requestTimeoutMs,
                                          .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
                                          .followRedirects = false});
+
+            if (invalidResponse)
+            {
+                LOGFN_WARN(m_logFn,
+                           "Search request returned an invalid response: %s",
+                           printableForLog(*invalidResponse).c_str());
+                throw IndexerConnectorException("Search request returned an invalid response: " + *invalidResponse);
+            }
 
             if (needToRetry)
             {
@@ -2192,7 +2205,7 @@ public:
 
         const auto onSuccess = [this](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Index refresh response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Index refresh response: %s", printableForLog(response).c_str());
         };
         const auto onError = [this](const std::string& error, const long statusCode, const std::string&)
         {

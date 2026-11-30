@@ -587,6 +587,33 @@ TEST_F(IndexerBulkQueueTest, StopDiscardsQueuedEventsVisibly)
     EXPECT_FALSE(logs.contains("secret-event")) << "a queued entry is event content and must not be logged";
 }
 
+// The queue logs through the log function its owner gives it: the line that records lost events must carry
+// the connector's tag, or a search of the log by daemon name misses it.
+TEST_F(IndexerBulkQueueTest, StopDiscardIsLoggedUnderTheOwnersTag)
+{
+    constexpr size_t NEVER_FULL {1024 * 1024};
+    constexpr size_t LONG_FLUSH_SEC {60};
+    const std::string ownerTag {"owner-daemon(indexer-connector)"};
+
+    ScopedLogCapture logs;
+
+    IndexerBulkQueue queue([](uint64_t /*sequence*/, std::vector<std::string>& /*batch*/) {},
+                           UNLIMITED_BYTES,
+                           NEVER_FULL,
+                           LONG_FLUSH_SEC,
+                           RETRY_DELAY_SEC,
+                           MAX_RETRY_DELAY_SEC,
+                           {},
+                           IndexerBulkQueue::DEFAULT_SUMMARY_INTERVAL_SEC,
+                           Log::LogFn {ownerTag});
+
+    queue.push(std::string("event"));
+    queue.stop();
+
+    EXPECT_EQ(logs.countAtLevelWithTag(Log::LOGLEVEL_WARNING, ownerTag, "stopping: discarding 1 queued event(s)"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "stopping: discarding"), 1u);
+}
+
 // Stopping an empty queue loses nothing and says nothing.
 TEST_F(IndexerBulkQueueTest, StopWithAnEmptyQueueLogsNoDiscard)
 {

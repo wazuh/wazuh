@@ -37,6 +37,9 @@
 class IndexerBulkQueue final
 {
 public:
+    /// Seconds between two overflow summaries unless the constructor is told otherwise.
+    static constexpr size_t DEFAULT_SUMMARY_INTERVAL_SEC {30};
+
     using Processor = std::function<void(uint64_t sequence, std::vector<std::string>&)>;
     /// Test hook: called on the worker thread right before each backoff pause, with no lock held. `externalRequest` is
     /// true for a requestBackoff() pause and false for a failed-send retry. It must return promptly and must not throw
@@ -52,6 +55,8 @@ public:
      * @param maxRetryDelaySec  Maximum delay in seconds for exponential backoff.
      * @param pauseObserver     Optional test hook, see PauseObserver (empty in production).
      * @param summaryIntervalSec  Minimum seconds between overflow summaries (test hook, 30 in production).
+     * @param logFn  Where the queue logs. The connector that owns the queue passes its own, so the lines
+     *               about refused and discarded events carry the same tag as the rest of its lines.
      */
     IndexerBulkQueue(Processor processor,
                      size_t maxBytes,
@@ -60,7 +65,8 @@ public:
                      size_t retryDelaySec,
                      size_t maxRetryDelaySec,
                      PauseObserver pauseObserver = {},
-                     size_t summaryIntervalSec = 30)
+                     size_t summaryIntervalSec = DEFAULT_SUMMARY_INTERVAL_SEC,
+                     Log::LogFn logFn = {})
         : m_processor(std::move(processor))
         , m_pauseObserver(std::move(pauseObserver))
         , m_maxBytes(maxBytes)
@@ -68,6 +74,7 @@ public:
         , m_flushInterval(flushIntervalSec)
         , m_backoff(std::chrono::seconds(retryDelaySec), std::chrono::seconds(maxRetryDelaySec))
         , m_summaryInterval(summaryIntervalSec)
+        , m_logFn(std::move(logFn))
     {
         m_worker = std::thread(&IndexerBulkQueue::dispatch, this);
     }
@@ -104,9 +111,9 @@ public:
         // Log recovery after overflow
         if (m_droppedCount > 0)
         {
-            logInfo(LOGGER_DEFAULT_TAG,
-                    "Queue size normalized. Resuming event acceptance after %zu discarded events.",
-                    m_droppedCount.load());
+            LOGFN_INFO(m_logFn,
+                       "Queue size normalized. Resuming event acceptance after %zu discarded events.",
+                       m_droppedCount.load());
             m_droppedCount = 0;
             m_firstOverflowLogged = false;
         }
@@ -179,9 +186,9 @@ public:
         {
             // Counted, never quoted: a queued entry is event content.
             m_totalDroppedCount += entries.size();
-            logWarn(LOGGER_DEFAULT_TAG,
-                    "Indexer connector stopping: discarding %zu event(s) the indexer asked to be sent again.",
-                    entries.size());
+            LOGFN_WARN(m_logFn,
+                       "Indexer connector stopping: discarding %zu event(s) the indexer asked to be sent again.",
+                       entries.size());
             return;
         }
 
@@ -275,10 +282,10 @@ private:
                 {
                     m_pauseObserver(delay, externalBackoffRequested);
                 }
-                logDebug1(LOGGER_DEFAULT_TAG,
-                          "IndexerBulkQueue: pausing %lld ms before next send (%s).",
-                          static_cast<long long>(delay.count()),
-                          externalBackoffRequested ? "external backoff requested" : "previous send failed");
+                LOGFN_DEBUG1(m_logFn,
+                             "IndexerBulkQueue: pausing %lld ms before next send (%s).",
+                             static_cast<long long>(delay.count()),
+                             externalBackoffRequested ? "external backoff requested" : "previous send failed");
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_cv.wait_for(lock, delay, [this]() { return !m_running; });
             }
@@ -300,11 +307,11 @@ private:
                         // Counted, never quoted: a queued entry is event content. The queue is memory
                         // only, so this line and droppedEvents() are all that is left of these events.
                         m_totalDroppedCount += m_buffer.size();
-                        logWarn(LOGGER_DEFAULT_TAG,
-                                "Indexer connector stopping: discarding %zu queued event(s) (%llu bytes) that "
-                                "were not yet sent to the indexer.",
-                                m_buffer.size(),
-                                static_cast<unsigned long long>(m_totalBytes));
+                        LOGFN_WARN(m_logFn,
+                                   "Indexer connector stopping: discarding %zu queued event(s) (%llu bytes) that "
+                                   "were not yet sent to the indexer.",
+                                   m_buffer.size(),
+                                   static_cast<unsigned long long>(m_totalBytes));
                         m_buffer.clear();
                         m_totalBytes = 0;
                     }
@@ -361,16 +368,14 @@ private:
 
                 if (!shouldRetry)
                 {
-                    logWarn(LOGGER_DEFAULT_TAG,
-                            "Indexer connector stopping: discarding %zu event(s) of a batch that was not delivered.",
-                            batch.size());
+                    LOGFN_WARN(m_logFn,
+                               "Indexer connector stopping: discarding %zu event(s) of a batch that was not delivered.",
+                               batch.size());
                 }
 
                 if (shouldRetry)
                 {
-                    logDebug1(LOGGER_DEFAULT_TAG,
-                              "IndexerBulkQueue dispatch error: %s. Will retry after backoff.",
-                              ex.what());
+                    LOGFN_DEBUG1(m_logFn, "IndexerBulkQueue dispatch error: %s. Will retry after backoff.", ex.what());
                     retryPending = true;
                 }
             }
@@ -384,12 +389,12 @@ private:
         if (!m_firstOverflowLogged)
         {
             m_firstOverflowLogged = true;
-            logWarn(LOGGER_DEFAULT_TAG,
-                    "Queue is full (bytes: %llu, max: %zu). Starting to discard events. "
-                    "Periodic summaries will be logged every %zu seconds.",
-                    static_cast<unsigned long long>(m_totalBytes),
-                    m_maxBytes,
-                    m_summaryInterval);
+            LOGFN_WARN(m_logFn,
+                       "Queue is full (bytes: %llu, max: %zu). Starting to discard events. "
+                       "Periodic summaries will be logged every %zu seconds.",
+                       static_cast<unsigned long long>(m_totalBytes),
+                       m_maxBytes,
+                       m_summaryInterval);
             m_lastSummaryTime = now;
             m_lastSummaryDropped = m_overflowDroppedTotal.load();
         }
@@ -399,14 +404,14 @@ private:
             if (elapsed >= static_cast<long long>(m_summaryInterval))
             {
                 const auto currentTotal = m_overflowDroppedTotal.load();
-                logWarn(LOGGER_DEFAULT_TAG,
-                        "Queue overflow continues: %zu events discarded in the last %lld seconds "
-                        "(bytes: %llu, max: %zu, total discarded: %zu).",
-                        currentTotal - m_lastSummaryDropped,
-                        elapsed,
-                        static_cast<unsigned long long>(m_totalBytes),
-                        m_maxBytes,
-                        currentTotal);
+                LOGFN_WARN(m_logFn,
+                           "Queue overflow continues: %zu events discarded in the last %lld seconds "
+                           "(bytes: %llu, max: %zu, total discarded: %zu).",
+                           currentTotal - m_lastSummaryDropped,
+                           elapsed,
+                           static_cast<unsigned long long>(m_totalBytes),
+                           m_maxBytes,
+                           currentTotal);
                 m_lastSummaryTime = now;
                 m_lastSummaryDropped = currentTotal;
             }
@@ -454,6 +459,8 @@ private:
     std::chrono::steady_clock::time_point m_lastSummaryTime;
     size_t m_lastSummaryDropped {0};
     const size_t m_summaryInterval;
+    /// Where the queue logs: the owning connector's log function, or the default tag when none was given.
+    Log::LogFn m_logFn;
 };
 
 #endif // _INDEXER_BULK_QUEUE_HPP
