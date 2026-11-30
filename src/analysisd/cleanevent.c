@@ -25,7 +25,7 @@ static const char *(month[]) = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
 /**
  * @brief Measure an ISO 8601 timestamp with fractional seconds.
  *
- * Expected form: YYYY-MM-DDTHH:MM:SS.<digits>[Z|+HH:MM|+HHMM] (or '-' offset).
+ * Expected form: YYYY-MM-DDTHH:MM:SS.<digits>[Z|+HH:MM|+HHMM|+HH] (or '-' offset).
  * The caller must have validated positions 0 to 19 ("YYYY-MM-DDTHH:MM:SS.").
  *
  * @param str Start of the timestamp (NUL-terminated).
@@ -53,6 +53,9 @@ static size_t iso8601_frac_len(const char *str) {
             }
             if (isdigit((unsigned char)str[i + 3]) && isdigit((unsigned char)str[i + 4])) {
                 return i + 5;
+            }
+            if (str[i + 3] != ':' && !isdigit((unsigned char)str[i + 3])) {
+                return i + 3;   /* +HH */
             }
         }
         return 0;
