@@ -116,6 +116,20 @@ void expect_wfopen(const char * path, const char * mode, FILE *ret) {
     will_return(__wrap_wfopen, ret);
 }
 
+// No __real_ fallback on purpose: referencing it would force every test binary that links these
+// wrappers to pass -Wl,--wrap,w_fopen_vetted_follow, as happens with wfopen above.
+FILE *__wrap_w_fopen_vetted_follow(const char * path, const char * mode) {
+    check_expected(path);
+    check_expected(mode);
+    return mock_type(FILE *);
+}
+
+void expect_w_fopen_vetted_follow(const char * path, const char * mode, FILE *ret) {
+    expect_string(__wrap_w_fopen_vetted_follow, path, path);
+    expect_string(__wrap_w_fopen_vetted_follow, mode, mode);
+    will_return(__wrap_w_fopen_vetted_follow, ret);
+}
+
 char ** __wrap_wreaddir(const char * name) {
     check_expected(name);
     return mock_type(char**);

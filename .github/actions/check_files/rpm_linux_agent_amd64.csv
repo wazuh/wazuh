@@ -111,10 +111,10 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /var/ossec/etc/shared/cis_mysql5-6_enterprise_rcl.txt,root,wazuh,660,file,-rw-rw----,10297,0.1
 /var/ossec/active-response/bin/firewalld-drop,root,wazuh,750,file,-rwxr-x---,18216,0.1
 /var/ossec/active-response/bin/host-deny,root,wazuh,750,file,-rwxr-x---,19400,0.1
-/var/ossec/active-response/bin/kaspersky,root,wazuh,750,file,-rwxr-x---,16648,0.1
+/var/ossec/active-response/bin/kaspersky,root,wazuh,750,file,-rwxr-x---,18744,0.1
 /var/ossec/active-response/bin/firewall-drop,root,wazuh,750,file,-rwxr-x---,21152,0.1
 /var/ossec/active-response/bin/ipfw,root,wazuh,750,file,-rwxr-x---,18008,0.1
-/var/ossec/active-response/bin/restart-wazuh,root,wazuh,750,file,-rwxr-x---,16424,0.1
+/var/ossec/active-response/bin/restart-wazuh,root,wazuh,750,file,-rwxr-x---,18776,0.1
 /var/ossec/active-response/bin/default-firewall-drop,root,wazuh,750,file,-rwxr-x---,21152,0.1
 /var/ossec/active-response/bin/wazuh-slack,root,wazuh,750,file,-rwxr-x---,19352,0.1
 /var/ossec/active-response/bin/ip-customblock,root,wazuh,750,file,-rwxr-x---,17400,0.1

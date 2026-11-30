@@ -405,6 +405,55 @@ FILE * wfopen(const char * pathname, const char * mode);
 
 
 /**
+ * @brief Open a file for reading, following an admin-trusted symlink but rejecting an untrusted one.
+ *
+ * Intended for paths configured by an admin (such as logcollector's `<localfile>` entries and glob
+ * expansions) where following a symlink is an accepted, even intended, feature.
+ *
+ * On POSIX the path is resolved one component at a time, so every symlink on it, including one naming a
+ * directory, is inspected before it is followed. On Linux a symlink on procfs, such as /proc/<pid>/root,
+ * names an object rather than a path, so once inspected it is followed by the kernel. The final entry is
+ * opened non-blocking, so a FIFO cannot block the open. The file is then accepted only when:
+ * - it is a regular file, or a FIFO or character device owned by root or found in a directory owned by
+ *   root that only root can write to;
+ * - every symlink followed is owned by root, sits in a directory only root can write to, or is owned by
+ *   the file's owner;
+ * - if it, or any symlink followed, has more than one hard link, the directory holding it is owned by root
+ *   or by its owner and is not writable by group or others, since a hard link can be made by anyone who
+ *   can write there.
+ *
+ * A rejection sets errno to EINVAL (file type) or EPERM (trust), never ENOENT, so a caller that treats
+ * ENOENT as "file gone" is not misled by it. A path that keeps changing while it is checked, as a symlink
+ * re-pointed during rotation does, is retried a few times and then fails with EAGAIN: it was not rejected,
+ * and may be opened again later.
+ *
+ * Windows follows junctions and symlinks too, and accepts a path that traverses none without further
+ * checks. When it does, the path is resolved one component at a time, as on POSIX: each junction or
+ * symlink met is checked, then its target is read one level only and the walk continues from there, so the
+ * junctions and symlinks inside a link's destination are checked too. Each directory and link on the way
+ * is held open, without delete sharing, so it cannot be renamed, deleted or replaced until the file has
+ * been matched against it. Every junction or symlink met must be owned by SYSTEM, BUILTIN\Administrators,
+ * TrustedInstaller, a member of the local Administrators group or the owner of the file finally read, and
+ * no other principal may modify it, else the open fails with EPERM. The same rejection applies to a
+ * reparse point that redirects the path in a way that cannot be read one level at a time, a link to
+ * anything but a local volume, a chain of more than 40 junctions or symbolic links, and a file reached by
+ * more than one hard link. A component that changes, vanishes or is in a sharing violation while it is
+ * checked is retried and then fails with EAGAIN. The file must be on disk (EINVAL otherwise) and on a
+ * local volume (EPERM otherwise).
+ *
+ * HP-UX and AIX 6.1 lack the *at() calls the component walk needs, and AIX 6.1 also lacks O_NOFOLLOW. There
+ * the walk runs in a short-lived child that changes into each directory it has checked, so every lookup is
+ * relative to a directory already held, and hands the opened descriptor back to the caller over a socket
+ * pair. Solaris 10 lacks readlinkat(), which is emulated the same way. The rules above apply unchanged.
+ *
+ * @param path Path of the file. May be absolute or relative, and may contain symlinks.
+ * @param mode Open mode, either "r" or "rb".
+ * @return File pointer on success, NULL on error (sets errno).
+ */
+FILE * w_fopen_vetted_follow(const char * path, const char * mode);
+
+
+/**
  * @brief Compress a file in GZIP.
  *
  * @param filesrc Source file.
@@ -549,6 +598,26 @@ FILE * w_fopen_r(const char *file, const char * mode, BY_HANDLE_FILE_INFORMATION
  * @return char** Vector with the expanded paths.
  */
 char **expand_win32_wildcards(const char *path);
+
+/**
+ * @brief Checks if a given path is located on network storage.
+ *
+ * Detected network path types:
+ * - Standard UNC paths: \\\\server\\share\\...
+ * - Extended-length UNC paths: \\\\?\\UNC\\server\\share\\...
+ * - Device paths: \\\\.\\device
+ * - Extended-length paths: \\\\?\\C:\\...
+ * - Mapped network drives: Z:\\folder\\file.txt
+ *
+ * Any path starting with two separators is considered a network path, as there
+ * are no legitimate local file paths in Windows that begin with this prefix.
+ * Forward slashes are treated like backslashes, so forms such as //server/share
+ * or /\\server\\share are caught as well.
+ *
+ * @param path A null-terminated string containing the file path to check.
+ * @return true if the path points to a network location, false otherwise.
+ */
+bool is_network_path(const char *path);
 
 #endif // Windows
 
