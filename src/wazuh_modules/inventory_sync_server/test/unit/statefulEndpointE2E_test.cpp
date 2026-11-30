@@ -286,9 +286,10 @@ TEST_F(StatefulEndpointE2ETest, VdConfiguredEnabledFromConfigReachesTheScannerFa
     EXPECT_TRUE(m_events->m_vdConfiguredEnabled.load());
 }
 
-TEST_F(StatefulEndpointE2ETest, AVDSessionWhileTheFeedDownloadsIsRefusedWithRetryAfter)
+TEST_F(StatefulEndpointE2ETest, AVDSessionWhileTheFeedDownloadsIsIndexedAndAnsweredWithRetryAfter)
 {
-    // Same wiring, FAKE scanner reporting "feed not ready" (D17): rejected without processing.
+    // Same wiring, FAKE scanner reporting "feed not ready": the inventory is indexed, the scan is not
+    // run, and the configured Retry-After reaches the wire.
     inventory_sync_server_stop();
     LogRecorder::clear();
 
@@ -308,7 +309,9 @@ TEST_F(StatefulEndpointE2ETest, AVDSessionWhileTheFeedDownloadsIsRefusedWithRetr
     EXPECT_EQ(503, response.status);
     ASSERT_TRUE(response.hasHeader("Retry-After")) << response.raw;
     EXPECT_EQ("77", response.header("Retry-After")) << "the configured value must reach the wire";
-    EXPECT_TRUE(m_events->syncOps().empty());
+    const auto ops = m_events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "indexed, not scanned";
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
 }
 
 /**

@@ -433,16 +433,9 @@ namespace invsync
                     m_syncPipeline,
                     m_indexerConnectorSync,
                     clusterIdentity,
-                    m_config.vd_feed_retry_after_seconds > 0 ? m_config.vd_feed_retry_after_seconds
-                                                             : DEFAULT_VD_RETRY_AFTER_SECS,
                     m_vdScanLane,
                     m_vdScanner,
                     invsync::metrics::RequestCounters::make(*m_metricsManager),
-                    // The shared helper, NOT a getOrCreateCounter with its own strings: the lane
-                    // registers this counter too, and getOrCreate keeps only the first
-                    // registration's metadata -- a second copy of the strings here would be dead
-                    // text that silently drifts.
-                    invsync::metrics::makeVdRetryAfterCounter(*m_metricsManager),
                     agentSessions,
                     agentBusyTotal,
                     m_config.session_metadata_budget_mb > 0
