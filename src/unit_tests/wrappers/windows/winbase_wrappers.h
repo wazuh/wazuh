@@ -20,6 +20,7 @@
 #define FormatMessage wrap_FormatMessage
 #undef  LookupAccountSid
 #define LookupAccountSid wrap_LookupAccountSid
+#define LookupAccountSidW wrap_LookupAccountSidW
 #undef  GetFileSecurity
 #define GetFileSecurity wrap_GetFileSecurity
 #define ReadDirectoryChangesW wrap_ReadDirectoryChangesW
@@ -50,6 +51,10 @@ WINBOOL wrap_LookupAccountSid(LPCSTR lpSystemName,
                               PSID_NAME_USE peUse);
 
 void expect_LookupAccountSid_call(char *name, char *DomainName, int ret_value);
+
+WINBOOL wrap_LookupAccountSidW(LPCWSTR lpSystemName, PSID Sid, LPWSTR Name, LPDWORD cchName,
+                               LPWSTR ReferencedDomainName, LPDWORD cchReferencedDomainName,
+                               PSID_NAME_USE peUse);
 
 WINBOOL wrap_ReadDirectoryChangesW(HANDLE hDirectory,
                                    LPVOID lpBuffer,
