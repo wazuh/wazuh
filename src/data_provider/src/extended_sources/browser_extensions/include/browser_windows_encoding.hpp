@@ -11,6 +11,7 @@
 
 #include <windows.h>
 #include <climits>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,7 +22,7 @@ namespace browser_extensions
     // at a known Win32 boundary; never guess an ANSI code page from the bytes.
     inline std::optional<std::wstring> utf8ToWide(std::string_view input)
     {
-        if (input.size() > INT_MAX || input.find('\0') != std::string_view::npos)
+        if (input.size() > static_cast<size_t>(INT_MAX) || input.find('\0') != std::string_view::npos)
         {
             return std::nullopt;
         }
@@ -47,7 +48,7 @@ namespace browser_extensions
 
     inline std::optional<std::string> wideToUtf8(std::wstring_view input)
     {
-        if (input.size() > INT_MAX || input.find(L'\0') != std::wstring_view::npos)
+        if (input.size() > static_cast<size_t>(INT_MAX) || input.find(L'\0') != std::wstring_view::npos)
         {
             return std::nullopt;
         }

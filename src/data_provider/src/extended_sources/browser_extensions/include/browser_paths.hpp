@@ -10,6 +10,8 @@
 #pragma once
 
 #include "filesystemHelper.h"
+#include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include "browser_windows_encoding.hpp"
