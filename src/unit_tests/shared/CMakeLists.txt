@@ -464,3 +464,9 @@ if(NOT ${TARGET} STREQUAL "winagent")
     target_link_libraries(test_file_op_no_o_nofollow ${file_op_flags})
     add_test(NAME test_file_op_no_o_nofollow COMMAND test_file_op_no_o_nofollow)
 endif()
+
+# Windows SCA diagnostic encoding regression (real Win32 conversion).
+if(${TARGET} STREQUAL "winagent")
+    add_executable(test_sca_winerror_utf8 test_sca_winerror_utf8.c)
+    add_test(NAME test_sca_winerror_utf8 COMMAND test_sca_winerror_utf8)
+endif()
