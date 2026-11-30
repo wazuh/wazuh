@@ -3907,8 +3907,8 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithFeedNotReadyReportsItsOwnRe
         EXPECT_TRUE(syncResult.feedNotReady);
         EXPECT_TRUE(syncResult.managerNotReady);
         EXPECT_EQ(syncResult.failureReason,
-                  "The manager's vulnerability feed is not ready yet; packages and OS inventory will be "
-                  "synchronized once it is.");
+                  "The manager stored the packages, OS and hotfixes inventory; its vulnerability feed is not "
+                  "ready yet, so the vulnerability scan will run on a later synchronization.");
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
