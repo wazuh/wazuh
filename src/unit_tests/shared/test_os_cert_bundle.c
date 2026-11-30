@@ -70,12 +70,14 @@ static void test_stops_at_the_first_match_in_priority_order(void **state) {
 }
 
 static const char *const expected_builtin_candidates[] = {
-    "/etc/ssl/certs/ca-certificates.crt",       // Debian systems
-    "/etc/pki/tls/certs/ca-bundle.crt",         // Redhat and Mandriva
-    "/usr/share/ssl/certs/ca-bundle.crt",       // RedHat
-    "/usr/local/share/certs/ca-root-nss.crt",   // FreeBSD
-    "/etc/ssl/cert.pem",                        // OpenBSD, FreeBSD, MacOS
-    "/etc/ssl/ca-bundle.pem",                   // SUSE (SLES, openSUSE)
+    "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, CentOS, Fedora, Amazon Linux
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL family, where the above is a link to it
+    "/etc/ssl/ca-bundle.pem",                            // SUSE
+    "/var/lib/ca-certificates/ca-bundle.pem",            // SUSE, where the above is a link to it
+    "/usr/share/ssl/certs/ca-bundle.crt",                // Old Red Hat
+    "/usr/local/share/certs/ca-root-nss.crt",            // FreeBSD
+    "/etc/ssl/cert.pem",                                 // OpenBSD, FreeBSD, macOS
     NULL
 };
 

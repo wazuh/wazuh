@@ -113,6 +113,7 @@ def test_refused_while_running(resolver, sandbox, case, refused):
     if refused:
         assert code == 1 and f"--clear refused: {path} names the running process {pid}" in err
         assert "wazuh-manager-control stop" in err
+        assert "remove the pid file and run --clear again" in err
         assert sandbox.tree_state() == before
     else:
         assert code == 0, err

@@ -116,7 +116,6 @@ case "$1" in
             fi
             rm -rf ${DIR}/tmp
             if [ "$1" = "remove" ]; then
-                rm -rf ${DIR}/ruleset
                 rm -rf ${DIR}/var
                 rm -rf ${DIR}/logs
                 rm -rf ${DIR}/data

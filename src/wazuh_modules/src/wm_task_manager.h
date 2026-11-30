@@ -27,8 +27,6 @@
  * exactly one place, the C++ module, and this struct never second-guesses them.
  */
 typedef struct wm_task_manager {
-    unsigned int enabled:1;
-
     /* <task-manager> XML options. */
     int task_ttl;
     int cleanup_interval;

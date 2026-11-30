@@ -11,26 +11,27 @@ on:
       - "src/**"
       - ".github/workflows/5_codeanalysis_scanbuild.yml"
       - ".github/actions/reinstall_cmake/**"
-      # Run by reinstall_cmake (reinstall_cmake/action.yml:29)
+      # Run by reinstall_cmake (the run step of reinstall_cmake/action.yml)
       - "tools/devContainer/reinstall-cmake.sh"
       # .github/actions/upload_s3_artifact only uploads the report of a failed analysis and cannot
       # change the result; 5_builderpackage_manager-multiples.yml exercises it on every pull request.
-      # Read by every configure (src/CMakeLists.txt:140, the VERSION define) and by `make deps`:
-      # src/Makefile:729 runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
-      # indexer templates of every TARGET are downloaded from (src/Makefile:596-614)
+      # Read by every configure (src/CMakeLists.txt reads it into the VERSION define) and by `make deps`:
+      # `GIT_REFS_LIST` in src/Makefile runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
+      # indexer templates of every TARGET are downloaded from (the `INDEXER_TEMPLATE_FILES` rules in src/Makefile)
       - "VERSION.json"
       - "tools/get_git_refs.sh"
-      # `make TARGET=winagent` converts both into src/win32 (src/Makefile:375-376)
+      # `make TARGET=winagent` converts both into src/win32 (the `winagent` rule in src/Makefile)
       - "etc/internal_options.conf"
       - "etc/local_internal_options-win.conf"
       # Installer scripts: make never reads src/init.
       - "!src/init/**"
       # Inputs of the agent build tooling (src/build.py), never run here
       - "!src/ci/**"
-      # Test trees. The cmocka project and the wrappers src/shared/CMakeLists.txt:111-256 compiles
-      # are UNIT_TEST-only, as is every add_subdirectory of a tests/, test/ or integrationTests/
-      # directory (the engine's: ENGINE_BUILD_TEST, src/engine/CMakeLists.txt:40-46); no job here
-      # sets either. The one exception is a source src/syscheckd/src/ebpf/CMakeLists.txt:30 names
+      # Test trees. The cmocka project and the wrappers the `if(UNIT_TEST)` block of
+      # src/shared/CMakeLists.txt compiles are UNIT_TEST-only, as is every add_subdirectory of a
+      # tests/, test/ or integrationTests/ directory (the engine's: ENGINE_BUILD_TEST, forced by
+      # WAZUH_ENGINE_TEST/UNIT_TEST in src/engine/CMakeLists.txt); no job here sets either. The one
+      # exception is the ebpf_syscalls_test source that src/syscheckd/src/ebpf/CMakeLists.txt names
       # outside that gate (EXCLUDE_FROM_ALL, but its absence fails the configure).
       - "!src/unit_tests/**"
       - "!src/**/tests/**"
@@ -43,15 +44,15 @@ on:
       - "!src/**/smokeTests/**"
       - "!src/client-agent/https_client/demo/**"
       # Engine trees no CMake or make file references (python tools, the ruleset, packaging):
-      # src/engine/CMakeLists.txt adds only source/ (:299-330) and docs/
+      # src/engine/CMakeLists.txt adds only source/ (its ${ENGINE_SOURCE_DIR} add_subdirectory list)
+      # and docs/
       - "!src/engine/internal_packages/**"
       - "!src/engine/ruleset/**"
       - "!src/engine/standalone/**"
       - "!src/engine/tools/**"
-      # MSI-only inputs (src/win32/wazuh-installer.wxs:64-71,300,726 and the upgrade scripts): no
+      # MSI-only inputs (the files src/win32/wazuh-installer.wxs packages, and the upgrade scripts): no
       # CMake or make rule reads them; 5_testcomponent_windows-installer-upgrade.yml builds the MSI
       - "!src/win32/wazuh-installer*"
-      - "!src/win32/*.vbs"
       - "!src/win32/do_upgrade.ps1"
       - "!src/win32/upgrade.bat"
       - "!src/win32/license.rtf"
@@ -143,7 +144,7 @@ jobs:
               "!src/engine/internal_packages/**", "!src/engine/ruleset/**", "!src/engine/standalone/**",
               "!src/engine/tools/**",
               "!src/remoted/remoted_module/tools/**", "!src/wazuh_modules/inventory_sync_server/tools/**",
-              "!src/win32/wazuh-installer*", "!src/win32/*.vbs", "!src/win32/do_upgrade.ps1",
+              "!src/win32/wazuh-installer*", "!src/win32/do_upgrade.ps1",
               "!src/win32/upgrade.bat", "!src/win32/license.rtf", "!src/win32/vista_sec.txt",
               "!src/win32/ui/*.jpg",
           ]
@@ -152,13 +153,13 @@ jobs:
               "!src/**/*.py", "!src/**/*.md", "!src/**/COPYING", "!src/engine/COPYING-engine",
               "!src/engine/LICENSE-engine", "!src/shared_modules/dbsync/images/**", "!src/Doxyfile",
           ]
-          # Manager-only trees: src/CMakeLists.txt:346-362 and src/wazuh_modules/CMakeLists.txt:97-102
-          # add them only when TARGET is not an agent. The include/ directories stay in the agent
-          # closure: agent code compiles against them (shared/src/agent_op.c ->
+          # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
+          # src/wazuh_modules/CMakeLists.txt add them only when TARGET is not an agent. The include/ directories
+          # stay in the agent closure: agent code compiles against them (shared/src/agent_op.c ->
           # os_auth/include/auth.h, shared/src/agent_validate_op.c -> wazuh_db/include/wdb.h, and
           # wazuh_modules/src/wm_{content_manager,inventory_sync_server,keystore_server,task_manager,
-          # vulnerability_scanner}.c, globbed for every target at wazuh_modules/CMakeLists.txt:110-119,
-          # -> each module's include/).
+          # vulnerability_scanner}.c, globbed for every target by WAZUH_MODULES_SRC in
+          # wazuh_modules/CMakeLists.txt, -> each module's include/).
           MANAGER_ONLY = [
               "!src/engine/**",
               "!src/remoted/**",
@@ -177,19 +178,21 @@ jobs:
               "!src/wazuh_modules/keystore_server/**", "src/wazuh_modules/keystore_server/include/**",
               "!src/wazuh_modules/task_manager/**", "src/wazuh_modules/task_manager/include/**",
               "!src/wazuh_modules/vulnerability_scanner/**", "src/wazuh_modules/vulnerability_scanner/include/**",
-              # Parsers config/CMakeLists.txt:46-55 removes from the agent's libconfig
+              # Parsers config/CMakeLists.txt removes from the agent's libconfig (`REMOVE_ITEM CONFIG_CORE_SRC`)
               "!src/config/src/authd-config.c", "!src/config/src/global-config.c",
               "!src/config/src/indexer-config.c", "!src/config/src/mconf-config.c",
               "!src/config/src/remote-config.c", "!src/config/src/wazuh_db-config.c",
               "!src/config/src/wmodules-task-manager.c", "!src/config/src/wmodules-vulnerability-detection.c",
           ]
-          # Agent-only trees (src/CMakeLists.txt:327-343, src/wazuh_modules/CMakeLists.txt:103-108).
+          # Agent-only trees (`if(IS_AGENT)` in src/CMakeLists.txt, the agent branch of
+          # src/wazuh_modules/CMakeLists.txt).
           # Their include/ directories stay in the manager closure: shared/include/shared.h ->
           # dbsync/include, shared/include/syscheck_op.h -> syscheckd/include, shared/src/agent_op.c
           # -> data_provider/include, shared/src/log_builder.c -> client-agent/include,
           # util/src/verify-agent-conf.c -> logcollector/include, wm_{agent_info,sca,syscollector}.c
           # -> each module's include/ -> sync_protocol/include. active-response stays whole:
-          # shared/CMakeLists.txt:89 compiles active-response/src/active_responses.c for every target.
+          # ACTIVE_RESPONSE_SRC in shared/CMakeLists.txt compiles active-response/src/active_responses.c for
+          # every target.
           AGENT_ONLY = [
               "!src/rootcheck/**",
               "!src/addagent/**",
@@ -204,22 +207,23 @@ jobs:
               "!src/wazuh_modules/agent_info/**", "src/wazuh_modules/agent_info/include/**",
               "!src/wazuh_modules/sca/**", "src/wazuh_modules/sca/include/**",
               "!src/wazuh_modules/syscollector/**", "src/wazuh_modules/syscollector/include/**",
-              # src/Makefile:166-168 forces USE_SELINUX=no for the manager
+              # src/Makefile forces USE_SELINUX=no for the manager (`override USE_SELINUX := no`)
               "!src/selinux/**",
           ]
-          # Windows-only: src/CMakeLists.txt:340-342 adds win32 only for winagent.
+          # Windows-only: add_subdirectory(win32) in src/CMakeLists.txt runs only for winagent.
           WINDOWS_ONLY = ["!src/win32/**"]
-          # Linux-only eBPF (src/syscheckd/CMakeLists.txt:124-127); its include/ is on every
-          # platform's include path (:44) and syscheckd sources include ebpf_whodata.h.
+          # Linux-only eBPF (the Linux add_subdirectory("src/ebpf") in src/syscheckd/CMakeLists.txt); its
+          # include/ is on every platform's include path (its include_directories) and syscheckd sources
+          # include ebpf_whodata.h.
           NO_EBPF = ["!src/syscheckd/src/ebpf/**", "src/syscheckd/src/ebpf/include/**"]
-          # The SELinux policy hangs off the `agent` make target only (src/Makefile:351-365).
+          # The SELinux policy hangs off the `agent` make target only (`agent: selinux` in src/Makefile).
           NO_SELINUX = ["!src/selinux/**"]
-          # Read by every build: the workflow, the VERSION define (src/CMakeLists.txt:140) and
-          # the ref list of `make deps` (src/Makefile:729).
+          # Read by every build: the workflow, the VERSION define (read in src/CMakeLists.txt) and
+          # the ref list of `make deps` (`GIT_REFS_LIST` in src/Makefile).
           EVERY = [".github/workflows/5_codeanalysis_scanbuild.yml", "VERSION.json", "tools/get_git_refs.sh"]
           # Not run by the macOS job
           CMAKE = [".github/actions/reinstall_cmake/**", "tools/devContainer/reinstall-cmake.sh"]
-          # `make TARGET=winagent` converts both into src/win32 (src/Makefile:375-376).
+          # `make TARGET=winagent` converts both into src/win32 (the `winagent` rule in src/Makefile).
           WINAGENT_INPUTS = ["etc/internal_options.conf", "etc/local_internal_options-win.conf"]
           BUILDS = {
               "agent":    SRC + MANAGER_ONLY + WINDOWS_ONLY + PROSE + EVERY + CMAKE,
