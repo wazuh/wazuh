@@ -19,6 +19,11 @@ file(GLOB UNIT_SRC_FILES ${CMAKE_CURRENT_LIST_DIR}/unit/*.cpp)
 
 add_executable(uds_http_server_utest ${UNIT_SRC_FILES})
 
+# The consumer that registers this module adds its directory EXCLUDE_FROM_ALL, and the test target
+# inherits that, so ctest would register a test that `all` never builds. Opt the test back into
+# `all`; the library is still built only as a dependency of what links it.
+set_target_properties(uds_http_server_utest PROPERTIES EXCLUDE_FROM_ALL FALSE)
+
 # No gtest_main: testMain.cpp owns main() because the binary must define and install its own
 # Log::GLOBAL_LOG_FUNCTION before any test constructs a server (see testLogRecorder.hpp).
 target_link_libraries(
