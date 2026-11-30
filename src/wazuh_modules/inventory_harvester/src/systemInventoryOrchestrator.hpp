@@ -18,6 +18,7 @@
 #include "indexerConnector.hpp"
 #include "loggerHelper.h"
 #include "policyHarvesterManager.hpp"
+#include "socketDBWrapper.hpp"
 #include "systemInventory/systemContext.hpp"
 #include "systemInventory/systemFactoryOrchestrator.hpp"
 #include <memory>
@@ -75,7 +76,7 @@ public:
         logDebug2(LOGGER_DEFAULT_TAG, "SystemInventoryOrchestrator::processEvent finished");
     }
 
-    SystemInventoryOrchestrator()
+    explicit SystemInventoryOrchestrator(SocketDBWrapper& db)
     {
         logDebug2(LOGGER_DEFAULT_TAG, "SystemInventoryOrchestrator constructor");
 
@@ -180,22 +181,22 @@ public:
             Log::GLOBAL_LOG_FUNCTION);
 
         m_orchestrations[SystemContext::Operation::Upsert] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::Upsert, m_indexerConnectorInstances);
+            SystemFactoryOrchestrator::create(SystemContext::Operation::Upsert, m_indexerConnectorInstances, db);
 
         m_orchestrations[SystemContext::Operation::Delete] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::Delete, m_indexerConnectorInstances);
+            SystemFactoryOrchestrator::create(SystemContext::Operation::Delete, m_indexerConnectorInstances, db);
 
         m_orchestrations[SystemContext::Operation::DeleteAgent] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::DeleteAgent, m_indexerConnectorInstances);
+            SystemFactoryOrchestrator::create(SystemContext::Operation::DeleteAgent, m_indexerConnectorInstances, db);
 
-        m_orchestrations[SystemContext::Operation::DeleteAllEntries] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::DeleteAllEntries, m_indexerConnectorInstances);
+        m_orchestrations[SystemContext::Operation::DeleteAllEntries] = SystemFactoryOrchestrator::create(
+            SystemContext::Operation::DeleteAllEntries, m_indexerConnectorInstances, db);
 
         m_orchestrations[SystemContext::Operation::IndexSync] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::IndexSync, m_indexerConnectorInstances);
+            SystemFactoryOrchestrator::create(SystemContext::Operation::IndexSync, m_indexerConnectorInstances, db);
 
-        m_orchestrations[SystemContext::Operation::UpgradeAgentDB] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::UpgradeAgentDB, m_indexerConnectorInstances);
+        m_orchestrations[SystemContext::Operation::UpgradeAgentDB] = SystemFactoryOrchestrator::create(
+            SystemContext::Operation::UpgradeAgentDB, m_indexerConnectorInstances, db);
 
         logDebug2(LOGGER_DEFAULT_TAG, "SystemInventoryOrchestrator finished");
     }

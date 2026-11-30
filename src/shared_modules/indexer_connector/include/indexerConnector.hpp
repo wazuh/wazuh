@@ -16,6 +16,7 @@
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 
 #include "hashHelper.h"
 #include "rocksDBWrapper.hpp"
@@ -181,6 +182,21 @@ public:
      * @param agentId Agent ID.
      */
     void sync(const std::string& agentId);
+
+    /**
+     * @brief IDs of the documents the local mirror holds for an agent.
+     *
+     * @param agentId Agent ID.
+     * @return Document IDs ("<agent>_<item>"), or std::nullopt when there is no local mirror (indexer disabled).
+     */
+    std::optional<std::unordered_set<std::string>> agentDocumentIds(const std::string& agentId) const;
+
+    /**
+     * @brief Published events still waiting to be applied to the local mirror.
+     *
+     * @return Elements in the event queue, in-flight bulk included.
+     */
+    std::size_t pendingMirrorWrites() const;
 
     /**
      * @brief Hash mappings.

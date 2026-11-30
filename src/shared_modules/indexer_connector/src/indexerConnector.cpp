@@ -1754,3 +1754,26 @@ void IndexerConnector::sync(const std::string& agentId)
 {
     m_syncQueue->push(agentId);
 }
+
+std::optional<std::unordered_set<std::string>> IndexerConnector::agentDocumentIds(const std::string& agentId) const
+{
+    if (!m_db)
+    {
+        return std::nullopt;
+    }
+
+    // Same exact per-agent scan as diff(); seek() borrows the key, so it must outlive the loop.
+    const auto agentPrefix = agentId + "_";
+    std::unordered_set<std::string> ids;
+    for (const auto& [key, value] : m_db->seek(agentPrefix))
+    {
+        ids.emplace(key);
+    }
+    return ids;
+}
+
+std::size_t IndexerConnector::pendingMirrorWrites() const
+{
+    // The queue pops a bulk after applying it, so the size also covers the bulk being processed.
+    return m_dispatcher ? m_dispatcher->size() : 0;
+}

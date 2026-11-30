@@ -210,7 +210,7 @@ void InventoryHarvesterFacade::initSystemEventDispatcher() const
     logDebug2(LOGGER_DEFAULT_TAG,
               "InventoryHarvesterFacade::initSystemEventDispatcher: Initializing system event dispatcher.");
     // Init Orchestrator
-    auto systemInventoryOrchestrator = std::make_shared<SystemInventoryOrchestrator>();
+    auto systemInventoryOrchestrator = std::make_shared<SystemInventoryOrchestrator>(*m_wdb);
     const auto parseEventMessage = [](const rocksdb::PinnableSlice& element)
     {
         if (const auto eventMessageBuffer = GetMessageBuffer(element.data()); eventMessageBuffer)
@@ -311,6 +311,10 @@ void InventoryHarvesterFacade::start(
         // Initialize logging
         Log::assignLogFunction(logFunction);
 
+        // The index sync compares the local mirror with wazuh-db before reconciling an agent.
+        m_wdb = std::make_unique<SocketDBWrapper>();
+        m_wdb->init();
+
         PolicyHarvesterManager::instance().initialize(configuration);
 
         // Initialize all event dispatchers.
@@ -355,8 +359,15 @@ void InventoryHarvesterFacade::stop()
     // m_fimDeltasSubscription.reset(); // DISABLED: FIM events are no longer processed.
     m_wdbAgentEventsSubscription.reset();
 
+    // Released before the dispatcher joins its worker, which may be waiting for a wazuh-db answer.
+    if (m_wdb)
+    {
+        m_wdb->teardown();
+    }
+
     // Policy manager teardown
     m_eventSystemInventoryDispatcher.reset();
+    m_wdb.reset();
     // m_eventFimInventoryDispatcher.reset(); DISABLED: FIM events are no longer processed.
 
     logInfo(LOGGER_DEFAULT_TAG, "Inventory harvester module stopped.");
