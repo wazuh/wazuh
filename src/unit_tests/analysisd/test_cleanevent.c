@@ -425,7 +425,7 @@ static void test_OS_CleanMSG_iso8601_empty_fraction_not_predecoded(void **state)
     os_free(msg);
 }
 
-static void test_OS_CleanMSG_iso8601_incomplete_offset_not_predecoded(void **state){
+static void test_OS_CleanMSG_iso8601_msec_offset_hours_only_timestamp(void **state){
 
     Eventinfo *lf = (Eventinfo *)*state;
 
@@ -436,9 +436,64 @@ static void test_OS_CleanMSG_iso8601_incomplete_offset_not_predecoded(void **sta
     int value = OS_CleanMSG(msg, lf);
 
     assert_int_equal(value, 0);
+    assert_string_equal(lf->dec_timestamp, "2021-04-06T14:54:34.255+02");
+    assert_string_equal(lf->hostname, "wazuh-agent01");
+    assert_string_equal(lf->program_name, "AUTH");
+    assert_string_equal(lf->log, "INFO sshd[223468]: LOG BODY");
+
+    os_free(msg);
+}
+
+static void test_OS_CleanMSG_iso8601_offset_one_digit_not_predecoded(void **state){
+
+    Eventinfo *lf = (Eventinfo *)*state;
+
+    char *msg;
+    os_calloc(OS_BUFFER_SIZE, sizeof(char), msg);
+    snprintf(msg, OS_BUFFER_SIZE, "%c:%s:%s", '1', "/var/log/syslog", "2021-04-06T14:54:34.255+0 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
+
+    int value = OS_CleanMSG(msg, lf);
+
+    assert_int_equal(value, 0);
     assert_null(lf->dec_timestamp);
     assert_null(lf->program_name);
-    assert_string_equal(lf->log, "2021-04-06T14:54:34.255+02 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
+    assert_string_equal(lf->log, "2021-04-06T14:54:34.255+0 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
+
+    os_free(msg);
+}
+
+static void test_OS_CleanMSG_iso8601_offset_three_digits_not_predecoded(void **state){
+
+    Eventinfo *lf = (Eventinfo *)*state;
+
+    char *msg;
+    os_calloc(OS_BUFFER_SIZE, sizeof(char), msg);
+    snprintf(msg, OS_BUFFER_SIZE, "%c:%s:%s", '1', "/var/log/syslog", "2021-04-06T14:54:34.255+020 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
+
+    int value = OS_CleanMSG(msg, lf);
+
+    assert_int_equal(value, 0);
+    assert_null(lf->dec_timestamp);
+    assert_null(lf->program_name);
+    assert_string_equal(lf->log, "2021-04-06T14:54:34.255+020 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
+
+    os_free(msg);
+}
+
+static void test_OS_CleanMSG_iso8601_offset_incomplete_minutes_not_predecoded(void **state){
+
+    Eventinfo *lf = (Eventinfo *)*state;
+
+    char *msg;
+    os_calloc(OS_BUFFER_SIZE, sizeof(char), msg);
+    snprintf(msg, OS_BUFFER_SIZE, "%c:%s:%s", '1', "/var/log/syslog", "2021-04-06T14:54:34.255+02:0 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
+
+    int value = OS_CleanMSG(msg, lf);
+
+    assert_int_equal(value, 0);
+    assert_null(lf->dec_timestamp);
+    assert_null(lf->program_name);
+    assert_string_equal(lf->log, "2021-04-06T14:54:34.255+02:0 wazuh-agent01 AUTH:INFO sshd[223468]: LOG BODY");
 
     os_free(msg);
 }
@@ -629,7 +684,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_msec_no_offset_timestamp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_msec_utc_comma_separator_timestamp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_empty_fraction_not_predecoded, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_incomplete_offset_not_predecoded, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_msec_offset_hours_only_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_offset_one_digit_not_predecoded, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_offset_three_digits_not_predecoded, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_offset_incomplete_minutes_not_predecoded, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_iso8601_timestamp_ends_line_not_predecoded, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_rsyslog_timestamp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_syslog_ng_isodate_timestamp, test_setup, test_teardown),
