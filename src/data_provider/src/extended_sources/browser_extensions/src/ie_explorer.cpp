@@ -9,6 +9,7 @@
 
 #include "windowsHelper.h"
 #include "ie_explorer.hpp"
+#include "browser_windows_encoding.hpp"
 #include <iostream>
 #include <string>
 #include <algorithm>
@@ -16,139 +17,75 @@
 
 std::string IEExtensionsProvider::getValueFromHKey(HKEY hKey)
 {
-    // If no subKeys, then get the value name
-    const DWORD MAX_VALUE_NAME = 16384;  // MAX_VALUE_NAME + 1
-    const DWORD MAX_VALUE_DATA = 1048576; // 1MB for registry data
+    // Only the value name is needed. The wide API reports WCHAR counts.
+    std::vector<wchar_t> valueName(16384);
+    DWORD valueNameSize = static_cast<DWORD>(valueName.size());
+    const LONG result = m_ieExtensionsWrapper->RegEnumValueWWrapper(
+                            hKey, 0, valueName.data(), &valueNameSize, nullptr,
+                            nullptr, nullptr, nullptr);
 
-    std::vector<char> valueName(MAX_VALUE_NAME);
-    DWORD valueNameSize;
-    DWORD valueType;
-    std::vector<BYTE> data(MAX_VALUE_DATA);
-    DWORD dataSize;
-
-    // Enumerate all values in the key
-    valueNameSize = static_cast<DWORD>(valueName.size());
-    dataSize = static_cast<DWORD>(data.size());
-
-    LONG valResult = m_ieExtensionsWrapper->RegEnumValueAWrapper(
-                         hKey,
-                         0,
-                         valueName.data(),
-                         &valueNameSize,
-                         nullptr,
-                         &valueType,
-                         data.data(),
-                         &dataSize
-                     );
-
-    if (valResult == ERROR_SUCCESS)
+    if (result == ERROR_SUCCESS && valueNameSize < valueName.size())
     {
-        // Ensure null termination and validate size
-        if (valueNameSize < valueName.size())
-        {
-            valueName[valueNameSize] = '\0';
-        }
-
-        return std::string(valueName.data());
+        return browser_extensions::wideToUtf8(std::wstring_view(valueName.data(), valueNameSize)).value_or("");
     }
-    else if (valResult == ERROR_NO_MORE_ITEMS)
+    if (result != ERROR_SUCCESS && result != ERROR_NO_MORE_ITEMS)
     {
-        return "";
+        std::cerr << "Failed to enumerate values. Error: " << result << std::endl;
     }
-    else
-    {
-        std::cerr << "Failed to enumerate values. Error: " << valResult << std::endl;
-        return "";
-    }
+    return "";
 }
 
 std::string IEExtensionsProvider::getDefaultValueFromHKey(HKEY hKey)
 {
-    const DWORD MAX_VALUE_DATA = 1048576; // 1MB for registry data
-    std::vector<BYTE> data(MAX_VALUE_DATA);
-    DWORD dataSize = static_cast<DWORD>(data.size());
-    DWORD valueType;
+    constexpr DWORD MAX_VALUE_DATA = 1048576; // Byte limit for registry data.
+    std::vector<wchar_t> data(MAX_VALUE_DATA / sizeof(wchar_t));
+    DWORD dataSize = MAX_VALUE_DATA;
+    DWORD valueType = 0;
 
-    // Query the default value by passing empty string as value name
-    LONG result = m_ieExtensionsWrapper->RegQueryValueExAWrapper(
-                      hKey,
-                      "",          // Empty string for default value
-                      nullptr,     // Reserved
-                      &valueType,  // Type of data
-                      data.data(), // Data buffer
-                      &dataSize    // Size of data
-                  );
+    const LONG result = m_ieExtensionsWrapper->RegQueryValueExWWrapper(
+                            hKey, L"", nullptr, &valueType, reinterpret_cast<LPBYTE>(data.data()), &dataSize);
 
     if (result == ERROR_SUCCESS && valueType == REG_SZ)
     {
-        // Ensure data size is within bounds and null-terminated
-        if (dataSize > 0 && dataSize <= data.size())
-        {
-            // Ensure null termination
-            if (dataSize < data.size())
-            {
-                data[dataSize] = '\0';
-            }
-
-            return std::string(reinterpret_cast<char*>(data.data()));
-        }
+        return browser_extensions::registryString(data.data(), dataSize, MAX_VALUE_DATA).value_or("");
     }
-
     return "";
 }
 
 HKEY IEExtensionsProvider::getHKeyFromKeyString(HKEY hive, const std::string& key)
 {
-    HKEY hKey;
-
-    if (m_ieExtensionsWrapper->RegOpenKeyExAWrapper(hive, key.c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS)
-    {
-        return hKey;
-    }
-    else
+    const auto wide = browser_extensions::utf8ToWide(key);
+    if (!wide)
     {
         return nullptr;
     }
+
+    HKEY hKey = nullptr;
+    if (m_ieExtensionsWrapper->RegOpenKeyExWWrapper(hive, wide->c_str(), 0, KEY_READ, &hKey) == ERROR_SUCCESS)
+    {
+        return hKey;
+    }
+    return nullptr;
 }
 
 std::string IEExtensionsProvider::getSubKeyNameFromHKey(HKEY hKey)
 {
-    const DWORD MAX_KEY_NAME = 256; // Windows registry limit
-    std::vector<char> keyName(MAX_KEY_NAME);
+    std::vector<wchar_t> keyName(256); // Windows registry key name limit plus NUL.
     DWORD keyNameSize = static_cast<DWORD>(keyName.size());
-    FILETIME lastWriteTime;
+    FILETIME lastWriteTime {};
+    const LONG result = m_ieExtensionsWrapper->RegEnumKeyExWWrapper(
+                            hKey, 0, keyName.data(), &keyNameSize, nullptr,
+                            nullptr, nullptr, &lastWriteTime);
 
-    keyNameSize = static_cast<DWORD>(keyName.size()); // Reset for each call
-    LONG result = m_ieExtensionsWrapper->RegEnumKeyExAWrapper(
-                      hKey,
-                      0,
-                      keyName.data(),
-                      &keyNameSize,
-                      nullptr,
-                      nullptr,
-                      nullptr,
-                      &lastWriteTime);
-
-    if (result == ERROR_SUCCESS)
+    if (result == ERROR_SUCCESS && keyNameSize < keyName.size())
     {
-        // Ensure null termination and validate size
-        if (keyNameSize < keyName.size())
-        {
-            keyName[keyNameSize] = '\0';
-        }
-
-        return std::string(keyName.data());
+        return browser_extensions::wideToUtf8(std::wstring_view(keyName.data(), keyNameSize)).value_or("");
     }
-
-    if (result == ERROR_NO_MORE_ITEMS)
-    {
-        return "";
-    }
-    else
+    if (result != ERROR_SUCCESS && result != ERROR_NO_MORE_ITEMS)
     {
         std::cerr << "Failed to enumerate subkeys. Error: " << result << std::endl;
-        return "";
     }
+    return "";
 }
 
 std::string IEExtensionsProvider::HKeyToString(HKEY hKey)
@@ -183,6 +120,12 @@ void IEExtensionsProvider::getRegistryPathsFromKeys(HKEY hive, const std::vector
                 clsid = subKeyName;
             }
 
+            m_ieExtensionsWrapper->RegCloseKeyWrapper(hKey);
+            if (clsid.empty())
+            {
+                continue;
+            }
+
             std::string registryPath = HKeyToString(hive) + SEPARATOR + subKey + SEPARATOR + clsid;
 
             if (std::find(regPaths.begin(), regPaths.end(), registryPath) == regPaths.end())
@@ -190,8 +133,6 @@ void IEExtensionsProvider::getRegistryPathsFromKeys(HKEY hive, const std::vector
                 regPaths.push_back(registryPath);  // Insert only if not already present
             }
 
-            // Close the key
-            m_ieExtensionsWrapper->RegCloseKeyWrapper(hKey);
         }
     }
 }
@@ -199,27 +140,29 @@ void IEExtensionsProvider::getRegistryPathsFromKeys(HKEY hive, const std::vector
 std::vector<std::string> IEExtensionsProvider::listSubKeys(HKEY hive)
 {
     std::vector<std::string> subKeys;
+    std::vector<wchar_t> subKey(256);
+    FILETIME ft {};
 
-    DWORD index = 0;
-    const DWORD MAX_KEY_NAME = 256; // Windows registry limit
-    std::vector<char> subKey(MAX_KEY_NAME);
-    DWORD subKeySize = static_cast<DWORD>(subKey.size());
-    FILETIME ft;
-
-    // Enumerate all SIDs under hive
-    while (m_ieExtensionsWrapper->RegEnumKeyExAWrapper(hive, index, subKey.data(), &subKeySize, nullptr, nullptr, nullptr, &ft) == ERROR_SUCCESS)
+    for (DWORD index = 0; ; ++index)
     {
-        // Ensure null termination and validate size
+        DWORD subKeySize = static_cast<DWORD>(subKey.size());
+        const LONG result = m_ieExtensionsWrapper->RegEnumKeyExWWrapper(
+                                hive, index, subKey.data(), &subKeySize, nullptr, nullptr, nullptr, &ft);
+        if (result != ERROR_SUCCESS)
+        {
+            break;
+        }
         if (subKeySize < subKey.size())
         {
-            subKey[subKeySize] = '\0';
+            if (const auto name = browser_extensions::wideToUtf8(std::wstring_view(subKey.data(), subKeySize)))
+            {
+                if (!name->empty())
+                {
+                    subKeys.push_back(*name);
+                }
+            }
         }
-
-        subKeys.emplace_back(std::string(subKey.data()));
-        index++;
-        subKeySize = static_cast<DWORD>(subKey.size()); // Reset buffer size for next item
     }
-
     return subKeys;
 }
 
@@ -315,11 +258,14 @@ std::string IEExtensionsProvider::GetFileVersion(const std::string& filePath)
         return "No version info";
     }
 
-    // Convert std::string (UTF-8/ANSI) to std::wstring (UTF-16)
-    std::wstring wFilePath(filePath.begin(), filePath.end());
+    const auto wFilePath = browser_extensions::utf8ToWide(filePath);
+    if (!wFilePath || wFilePath->empty())
+    {
+        return "No version info";
+    }
 
     DWORD handle = 0;
-    DWORD size = m_ieExtensionsWrapper->GetFileVersionInfoSizeWWrapper(wFilePath.c_str(), &handle);
+    DWORD size = m_ieExtensionsWrapper->GetFileVersionInfoSizeWWrapper(wFilePath->c_str(), &handle);
 
     if (size == 0)
     {
@@ -328,7 +274,7 @@ std::string IEExtensionsProvider::GetFileVersion(const std::string& filePath)
 
     std::vector<BYTE> buffer(size);
 
-    if (!m_ieExtensionsWrapper->GetFileVersionInfoWWrapper(wFilePath.c_str(), handle, size, buffer.data()))
+    if (!m_ieExtensionsWrapper->GetFileVersionInfoWWrapper(wFilePath->c_str(), handle, size, buffer.data()))
     {
         return "Failed to get version info";
     }

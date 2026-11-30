@@ -12,30 +12,33 @@
 #include "gmock/gmock.h"
 #include "filesystemHelper.h"
 #include "ie_explorer.hpp"
+#include <algorithm>
+#include <cstring>
+#include <cwchar>
 
 class MockIEExtensionsWrapper : public IIEExtensionsWrapper
 {
     public:
         MOCK_METHOD(LSTATUS, RegCloseKeyWrapper, (HKEY hKey), (override));
 
-        MOCK_METHOD(LSTATUS, RegEnumValueAWrapper,
-                    (HKEY hKey, DWORD dwIndex, LPSTR lpValueName, LPDWORD lpcchValueName,
+        MOCK_METHOD(LSTATUS, RegEnumValueWWrapper,
+                    (HKEY hKey, DWORD dwIndex, LPWSTR lpValueName, LPDWORD lpcchValueName,
                      LPDWORD lpReserved, LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData),
                     (override));
 
-        MOCK_METHOD(LSTATUS, RegQueryValueExAWrapper,
-                    (HKEY hKey, LPCSTR lpValueName, LPDWORD lpReserved, LPDWORD lpType,
+        MOCK_METHOD(LSTATUS, RegQueryValueExWWrapper,
+                    (HKEY hKey, LPCWSTR lpValueName, LPDWORD lpReserved, LPDWORD lpType,
                      LPBYTE lpData, LPDWORD lpcbData),
                     (override));
 
-        MOCK_METHOD(LSTATUS, RegOpenKeyExAWrapper,
-                    (HKEY hKey, LPCSTR lpSubKey, DWORD ulOptions, REGSAM samDesired,
+        MOCK_METHOD(LSTATUS, RegOpenKeyExWWrapper,
+                    (HKEY hKey, LPCWSTR lpSubKey, DWORD ulOptions, REGSAM samDesired,
                      PHKEY phkResult),
                     (override));
 
-        MOCK_METHOD(LSTATUS, RegEnumKeyExAWrapper,
-                    (HKEY hKey, DWORD dwIndex, LPSTR lpName, LPDWORD lpcchName,
-                     LPDWORD lpReserved, LPSTR lpClass, LPDWORD lpcchClass,
+        MOCK_METHOD(LSTATUS, RegEnumKeyExWWrapper,
+                    (HKEY hKey, DWORD dwIndex, LPWSTR lpName, LPDWORD lpcchName,
+                     LPDWORD lpReserved, LPWSTR lpClass, LPDWORD lpcchClass,
                      PFILETIME lpftLastWriteTime),
                     (override));
 
@@ -52,28 +55,28 @@ class MockIEExtensionsWrapper : public IIEExtensionsWrapper
                     (override));
 };
 
-void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
+void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper, bool malformedName = false)
 {
     EXPECT_CALL(*ieExtensionsWrapper,
-                RegEnumKeyExAWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_,
+                RegEnumKeyExWWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_,
                                      ::testing::_, ::testing::_, ::testing::_, ::testing::_))
-    .WillRepeatedly([](HKEY hKey, DWORD dwIndex, char* lpName, DWORD * lpcchName,
-                       LPDWORD, LPSTR, LPDWORD, PFILETIME)
+    .WillRepeatedly([](HKEY hKey, DWORD dwIndex, wchar_t* lpName, DWORD * lpcchName,
+                       LPDWORD, LPWSTR, LPDWORD, PFILETIME)
     {
         if (hKey == HKEY_USERS)
         {
-            const char* names[] =
+            const wchar_t* names[] =
             {
-                "S-1-5-19",
-                "S-1-5-20",
-                "S-1-5-21-873499442-690455868-1617690636-1001"
+                L"S-1-5-19",
+                L"S-1-5-20",
+                L"S-1-5-21-873499442-690455868-1617690636-1001"
             };
 
             if (dwIndex < 3)
             {
-                size_t len = strlen(names[dwIndex]);
-                memcpy(lpName, names[dwIndex], len);
-                lpName[len] = '\0';
+                size_t len = wcslen(names[dwIndex]);
+                memcpy(lpName, names[dwIndex], len * sizeof(wchar_t));
+                lpName[len] = L'\0';
                 *lpcchName = static_cast<DWORD>(len);
                 return ERROR_SUCCESS;
             }
@@ -82,13 +85,13 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
         }
         else if (hKey == (HKEY)0x128)
         {
-            const char* name = "{1FD49718-1D00-4B19-AF5F-070AF6D5D54C}";
+            const wchar_t* name = L"{1FD49718-1D00-4B19-AF5F-070AF6D5D54C}";
 
             if (dwIndex == 0)
             {
-                size_t len = strlen(name);
-                memcpy(lpName, name, len);
-                lpName[len] = '\0';
+                size_t len = wcslen(name);
+                memcpy(lpName, name, len * sizeof(wchar_t));
+                lpName[len] = L'\0';
                 *lpcchName = static_cast<DWORD>(len);
                 return ERROR_SUCCESS;
             }
@@ -97,13 +100,13 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
         }
         else if (hKey == (HKEY)0x130)
         {
-            const char* name = "";
+            const wchar_t* name = L"";
 
             if (dwIndex == 0)
             {
-                size_t len = strlen(name);
-                memcpy(lpName, name, len);
-                lpName[len] = '\0';
+                size_t len = wcslen(name);
+                memcpy(lpName, name, len * sizeof(wchar_t));
+                lpName[len] = L'\0';
                 *lpcchName = static_cast<DWORD>(len);
                 return ERROR_SUCCESS;
             }
@@ -114,7 +117,7 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
         // Catch-all for any other hKey to suppress warnings
         if (lpcchName && lpName)
         {
-            lpName[0] = '\0';
+            lpName[0] = L'\0';
             *lpcchName = 0;
         }
 
@@ -122,42 +125,42 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
     });
 
 
-    EXPECT_CALL(*ieExtensionsWrapper, RegOpenKeyExAWrapper(::testing::_, ::testing::_, 0, KEY_READ, ::testing::_))
-    .WillRepeatedly([](HKEY, LPCSTR lpSubKey, DWORD, REGSAM,
+    EXPECT_CALL(*ieExtensionsWrapper, RegOpenKeyExWWrapper(::testing::_, ::testing::_, 0, KEY_READ, ::testing::_))
+    .WillRepeatedly([](HKEY, LPCWSTR lpSubKey, DWORD, REGSAM,
                        PHKEY phkResult)
     {
 
-        if (strcmp(lpSubKey, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects") == 0)
+        if (wcscmp(lpSubKey, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x128);
             return ERROR_SUCCESS;
         }
-        else if (strcmp(lpSubKey, "SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects") == 0)
+        else if (wcscmp(lpSubKey, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x128);
             return ERROR_SUCCESS;
         }
-        else if (strcmp(lpSubKey, "S-1-5-21-873499442-690455868-1617690636-1001\\SOFTWARE\\Microsoft\\Internet Explorer\\URLSearchHooks") == 0)
+        else if (wcscmp(lpSubKey, L"S-1-5-21-873499442-690455868-1617690636-1001\\SOFTWARE\\Microsoft\\Internet Explorer\\URLSearchHooks") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x130);
             return ERROR_SUCCESS;
         }
-        else if (strcmp(lpSubKey, "SOFTWARE\\Classes\\CLSID\\{1FD49718-1D00-4B19-AF5F-070AF6D5D54C}\\InProcServer32") == 0)
+        else if (wcscmp(lpSubKey, L"SOFTWARE\\Classes\\CLSID\\{1FD49718-1D00-4B19-AF5F-070AF6D5D54C}\\InProcServer32") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x132);
             return ERROR_SUCCESS;
         }
-        else if (strcmp(lpSubKey, "SOFTWARE\\Classes\\CLSID\\{CFBFAE00-17A6-11D0-99CB-00C04FD64497}\\InProcServer32") == 0)
+        else if (wcscmp(lpSubKey, L"SOFTWARE\\Classes\\CLSID\\{CFBFAE00-17A6-11D0-99CB-00C04FD64497}\\InProcServer32") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x134);
             return ERROR_SUCCESS;
         }
-        else if (strcmp(lpSubKey, "CLSID\\{1FD49718-1D00-4B19-AF5F-070AF6D5D54C}") == 0)
+        else if (wcscmp(lpSubKey, L"CLSID\\{1FD49718-1D00-4B19-AF5F-070AF6D5D54C}") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x136);
             return ERROR_SUCCESS;
         }
-        else if (strcmp(lpSubKey, "CLSID\\{CFBFAE00-17A6-11D0-99CB-00C04FD64497}") == 0)
+        else if (wcscmp(lpSubKey, L"CLSID\\{CFBFAE00-17A6-11D0-99CB-00C04FD64497}") == 0)
         {
             *phkResult = reinterpret_cast<HKEY>(0x138);
             return ERROR_SUCCESS;
@@ -173,18 +176,18 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
     });
 
     EXPECT_CALL(*ieExtensionsWrapper,
-                RegEnumValueAWrapper(::testing::_, 0, ::testing::_, ::testing::_,
+                RegEnumValueWWrapper(::testing::_, 0, ::testing::_, ::testing::_,
                                      ::testing::_, ::testing::_, ::testing::_, ::testing::_))
-    .WillRepeatedly([](HKEY hKey, DWORD dwIndex, LPSTR lpValueName, LPDWORD lpcchValueName,
+    .WillRepeatedly([](HKEY hKey, DWORD dwIndex, LPWSTR lpValueName, LPDWORD lpcchValueName,
                        LPDWORD, LPDWORD, LPBYTE, LPDWORD)
     {
         if (hKey == (HKEY)0x130 && dwIndex == 0)
         {
-            const char* guid = "{CFBFAE00-17A6-11D0-99CB-00C04FD64497}";
-            size_t len = strlen(guid);
+            const wchar_t* guid = L"{CFBFAE00-17A6-11D0-99CB-00C04FD64497}";
+            size_t len = wcslen(guid);
 
-            memcpy(lpValueName, guid, len);
-            lpValueName[len] = '\0';                // null terminate
+            memcpy(lpValueName, guid, len * sizeof(wchar_t));
+            lpValueName[len] = L'\0';                // null terminate
 
             if (lpcchValueName)
             {
@@ -198,39 +201,39 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
     });
 
     EXPECT_CALL(*ieExtensionsWrapper,
-                RegQueryValueExAWrapper(::testing::_, ::testing::StrEq(""), ::testing::_, ::testing::_, ::testing::_, ::testing::_))
-    .WillRepeatedly([](HKEY hKey, LPCSTR lpValueName, LPDWORD,
+                RegQueryValueExWWrapper(::testing::_, ::testing::StrEq(L""), ::testing::_, ::testing::_, ::testing::_, ::testing::_))
+    .WillRepeatedly([malformedName](HKEY hKey, LPCWSTR lpValueName, LPDWORD,
                        LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData)
     {
-        if (strcmp(lpValueName, "") != 0)
+        if (wcscmp(lpValueName, L"") != 0)
         {
             return ERROR_FILE_NOT_FOUND;  // not querying default value
         }
 
-        const char* value = nullptr;
+        const wchar_t* value = nullptr;
 
         if (hKey == (HKEY)0x132)
         {
-            value = "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\139.0.3405.111\\BHO\\ie_to_edge_bho.dll";
+            value = L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\139.0.3405.111\\BHO\\\u0422\u0435\u0441\u0442.dll";
         }
         else if (hKey == (HKEY)0x134)
         {
-            value = "C:\\Windows\\SysWOW64\\ieframe.dll";
+            value = L"C:\\Windows\\SysWOW64\\ieframe.dll";
         }
         else if (hKey == (HKEY)0x136)
         {
-            value = "IEToEdge BHO";
+            value = malformedName ? L"\xD800" : L"IEToEdge \u4E2D";
         }
         else if (hKey == (HKEY)0x138)
         {
-            value = "Microsoft Url Search Hook";
+            value = L"Microsoft Url Search Hook";
         }
         else
         {
             return ERROR_FILE_NOT_FOUND;  // no value for other keys
         }
 
-        size_t len = strlen(value) + 1;  // include null terminator
+        size_t len = wcslen(value) + 1;  // include null terminator
 
         if (lpType)
         {
@@ -239,12 +242,12 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
 
         if (lpcbData)
         {
-            *lpcbData = static_cast<DWORD>(len);
+            *lpcbData = static_cast<DWORD>(len * sizeof(wchar_t));
         }
 
         if (lpData)
         {
-            memcpy(lpData, value, len);
+            memcpy(lpData, value, len * sizeof(wchar_t));
         }
 
         return ERROR_SUCCESS;
@@ -252,13 +255,15 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
 
     EXPECT_CALL(*ieExtensionsWrapper,
                 GetFileVersionInfoSizeWWrapper(::testing::_, ::testing::_))
-    .WillOnce([](LPCWSTR, LPDWORD lpdwHandle) -> DWORD
+    .WillOnce([](LPCWSTR filename, LPDWORD lpdwHandle) -> DWORD
     {
+        EXPECT_STREQ(filename, L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\139.0.3405.111\\BHO\\\u0422\u0435\u0441\u0442.dll");
         if (lpdwHandle) *lpdwHandle = 0;
         return 2132;
     })
-    .WillOnce([](LPCWSTR, LPDWORD lpdwHandle) -> DWORD
+    .WillOnce([](LPCWSTR filename, LPDWORD lpdwHandle) -> DWORD
     {
+        EXPECT_STREQ(filename, L"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\139.0.3405.111\\BHO\\\u0422\u0435\u0441\u0442.dll");
         if (lpdwHandle) *lpdwHandle = 0;
         return 2132;
     })
@@ -316,26 +321,29 @@ void setupWrapper(std::shared_ptr<MockIEExtensionsWrapper>& ieExtensionsWrapper)
                 VerQueryValueWWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_))
     .WillOnce([](const void*, LPCWSTR, LPVOID * lplpBuffer, PUINT puLen)
     {
-        VS_FIXEDFILEINFO* fixedFileInfo = reinterpret_cast<VS_FIXEDFILEINFO*>(lplpBuffer);
-        fixedFileInfo->dwFileVersionMS = (139 << 16) | 0;
-        fixedFileInfo->dwFileVersionLS = (3405 << 16) | 119;
-        *puLen = sizeof(*fixedFileInfo);
+        static VS_FIXEDFILEINFO fixedFileInfo {};
+        fixedFileInfo.dwFileVersionMS = (139 << 16) | 0;
+        fixedFileInfo.dwFileVersionLS = (3405 << 16) | 119;
+        *lplpBuffer = &fixedFileInfo;
+        *puLen = sizeof(fixedFileInfo);
         return TRUE;
     })
     .WillOnce([](const void*, LPCWSTR, LPVOID * lplpBuffer, PUINT puLen)
     {
-        VS_FIXEDFILEINFO* fixedFileInfo = reinterpret_cast<VS_FIXEDFILEINFO*>(lplpBuffer);
-        fixedFileInfo->dwFileVersionMS = (139 << 16) | 0;
-        fixedFileInfo->dwFileVersionLS = (3405 << 16) | 119;
-        *puLen = sizeof(*fixedFileInfo);
+        static VS_FIXEDFILEINFO fixedFileInfo {};
+        fixedFileInfo.dwFileVersionMS = (139 << 16) | 0;
+        fixedFileInfo.dwFileVersionLS = (3405 << 16) | 119;
+        *lplpBuffer = &fixedFileInfo;
+        *puLen = sizeof(fixedFileInfo);
         return TRUE;
     })
     .WillOnce([](const void*, LPCWSTR, LPVOID * lplpBuffer, PUINT puLen)
     {
-        VS_FIXEDFILEINFO* fixedFileInfo = reinterpret_cast<VS_FIXEDFILEINFO*>(lplpBuffer);
-        fixedFileInfo->dwFileVersionMS = (11 << 16) | 0;
-        fixedFileInfo->dwFileVersionLS = (26100 << 16) | 1742;
-        *puLen = sizeof(*fixedFileInfo);
+        static VS_FIXEDFILEINFO fixedFileInfo {};
+        fixedFileInfo.dwFileVersionMS = (11 << 16) | 0;
+        fixedFileInfo.dwFileVersionLS = (26100 << 16) | 1742;
+        *lplpBuffer = &fixedFileInfo;
+        *puLen = sizeof(fixedFileInfo);
         return TRUE;
     });
 
@@ -353,6 +361,9 @@ TEST(IEExplorerTests, NumberOfExtensions)
     IEExtensionsProvider ieExtensionsProvider(ieExtensionsWrapper);
     nlohmann::json extensionsJson = ieExtensionsProvider.collect();
     ASSERT_EQ(extensionsJson.size(), static_cast<size_t>(3));
+    EXPECT_EQ(extensionsJson[0]["name"], u8"IEToEdge \u4E2D");
+    EXPECT_EQ(extensionsJson[0]["path"], u8"C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\139.0.3405.111\\BHO\\\u0422\u0435\u0441\u0442.dll");
+    EXPECT_NO_THROW(extensionsJson.dump());
 }
 
 TEST(IEExplorerTests, NetworkExecutablePathIsNotOpened)
@@ -361,16 +372,16 @@ TEST(IEExplorerTests, NetworkExecutablePathIsNotOpened)
     const auto bhoKey {reinterpret_cast<HKEY>(0x200)};
     const auto serverKey {reinterpret_cast<HKEY>(0x202)};
 
-    EXPECT_CALL(*ieExtensionsWrapper, RegOpenKeyExAWrapper(::testing::_, ::testing::_, 0, KEY_READ, ::testing::_))
-    .WillRepeatedly([&](HKEY hive, LPCSTR lpSubKey, DWORD, REGSAM, PHKEY phkResult)
+    EXPECT_CALL(*ieExtensionsWrapper, RegOpenKeyExWWrapper(::testing::_, ::testing::_, 0, KEY_READ, ::testing::_))
+    .WillRepeatedly([&](HKEY hive, LPCWSTR lpSubKey, DWORD, REGSAM, PHKEY phkResult)
     {
-        if (hive == HKEY_LOCAL_MACHINE && strcmp(lpSubKey, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects") == 0)
+        if (hive == HKEY_LOCAL_MACHINE && wcscmp(lpSubKey, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Browser Helper Objects") == 0)
         {
             *phkResult = bhoKey;
             return ERROR_SUCCESS;
         }
 
-        if (hive == HKEY_LOCAL_MACHINE && strcmp(lpSubKey, "SOFTWARE\\Classes\\CLSID\\{6873AAAA-0000-4000-8000-000000006873}\\InProcServer32") == 0)
+        if (hive == HKEY_LOCAL_MACHINE && wcscmp(lpSubKey, L"SOFTWARE\\Classes\\CLSID\\{6873AAAA-0000-4000-8000-000000006873}\\InProcServer32") == 0)
         {
             *phkResult = serverKey;
             return ERROR_SUCCESS;
@@ -379,29 +390,29 @@ TEST(IEExplorerTests, NetworkExecutablePathIsNotOpened)
         return ERROR_FILE_NOT_FOUND;
     });
 
-    EXPECT_CALL(*ieExtensionsWrapper, RegEnumKeyExAWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_,
+    EXPECT_CALL(*ieExtensionsWrapper, RegEnumKeyExWWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_,
                                                            ::testing::_, ::testing::_, ::testing::_, ::testing::_))
-    .WillRepeatedly([&](HKEY hKey, DWORD dwIndex, char* lpName, DWORD * lpcchName, LPDWORD, LPSTR, LPDWORD, PFILETIME)
+    .WillRepeatedly([&](HKEY hKey, DWORD dwIndex, wchar_t* lpName, DWORD * lpcchName, LPDWORD, LPWSTR, LPDWORD, PFILETIME)
     {
         if (hKey == bhoKey && dwIndex == 0)
         {
-            strcpy(lpName, "{6873AAAA-0000-4000-8000-000000006873}");
-            *lpcchName = static_cast<DWORD>(strlen(lpName));
+            wcscpy(lpName, L"{6873AAAA-0000-4000-8000-000000006873}");
+            *lpcchName = static_cast<DWORD>(wcslen(lpName));
             return ERROR_SUCCESS;
         }
 
         return ERROR_NO_MORE_ITEMS;
     });
 
-    EXPECT_CALL(*ieExtensionsWrapper, RegQueryValueExAWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_))
-    .WillRepeatedly([&](HKEY hKey, LPCSTR, LPDWORD, LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData)
+    EXPECT_CALL(*ieExtensionsWrapper, RegQueryValueExWWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_))
+    .WillRepeatedly([&](HKEY hKey, LPCWSTR, LPDWORD, LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData)
     {
         if (hKey != serverKey)
         {
             return ERROR_FILE_NOT_FOUND;
         }
 
-        const char value[] = "\\\\10.0.0.5\\share\\bho.dll";
+        const wchar_t value[] = L"\\\\10.0.0.5\\share\\bho.dll";
 
         if (lpType) *lpType = REG_SZ;
 
@@ -421,4 +432,18 @@ TEST(IEExplorerTests, NetworkExecutablePathIsNotOpened)
     ASSERT_EQ(extensionsJson.size(), static_cast<size_t>(1));
     EXPECT_EQ(extensionsJson[0]["path"], "\\\\10.0.0.5\\share\\bho.dll");
     EXPECT_EQ(extensionsJson[0]["version"], "No version info");
+}
+
+
+TEST(IEExplorerTests, MalformedNameDoesNotDiscardOtherExtensions)
+{
+    auto wrapper = std::make_shared<MockIEExtensionsWrapper>();
+    setupWrapper(wrapper, true);
+    IEExtensionsProvider provider(wrapper);
+    const auto extensions = provider.collect();
+
+    ASSERT_EQ(extensions.size(), static_cast<size_t>(3));
+    EXPECT_EQ(extensions[0]["name"], "");
+    EXPECT_EQ(extensions[2]["name"], "Microsoft Url Search Hook");
+    EXPECT_NO_THROW(extensions.dump());
 }

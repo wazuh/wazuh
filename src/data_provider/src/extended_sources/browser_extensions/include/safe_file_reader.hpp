@@ -15,6 +15,8 @@
 
 #ifdef _WIN32
 #include <fstream>
+#include <filesystem>
+#include "browser_windows_encoding.hpp"
 #else
 #include <cerrno>
 #include <cstdlib>
@@ -72,7 +74,13 @@ namespace browser_extensions
 
 #ifdef _WIN32
         (void)ownerUid;
-        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        const auto widePath = utf8ToWide(path);
+        if (!widePath || widePath->empty())
+        {
+            return false;
+        }
+
+        std::ifstream file(std::filesystem::path(*widePath), std::ios::binary | std::ios::ate);
 
         if (!file)
         {
