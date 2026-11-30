@@ -21,7 +21,7 @@ flowchart TB
         end
         subgraph ISS["inventory_sync_server (modulesd) — HTTP/1.1 over UDS"]
             SYNCR["POST /stateful"] -->|non-VD sessions| PIPE[SyncPipeline\nworkers sharded by agent id\none IndexerConnectorSync each\ngroup commit]
-            SYNCR -->|"vulnerability-detection sessions\n(queue full ⇒ 503)"| LANE[[VD scan lane\nbounded queue + vd_workers\nscan → ok → index → respond]]
+            SYNCR -->|"vulnerability-detection sessions\n(queue full ⇒ 503)"| LANE[[VD scan lane\nbounded queue + vd_workers\nindex → feed/offset → scan → respond]]
             DELR["POST /_internal/agents/delete\n(manager-internal, UDS-local)"] -->|"enqueue on the agent's shard\nanswers 200 after the flush"| PIPE
             SCANR["POST /_internal/vd/scan\n(manager-internal, UDS-local)"] -->|"enqueue on the lane\nanswers after the scan"| LANE
             PIPE <-.->|in-flight agent registry| LANE
@@ -70,8 +70,6 @@ sequenceDiagram
         S-->>R: 400 / 403
     else the agent already has max_sessions_per_agent sessions pending
         S-->>R: 503 (nothing processed)
-    else VD session and the CVE feed is still downloading
-        S-->>R: 503 + Retry-After (nothing processed)
     else VD session and the scan lane queue is full
         S-->>R: 503 scan capacity exhausted (nothing processed)
     else non-VD session
@@ -84,15 +82,19 @@ sequenceDiagram
         Q-->>R: 200 {"status":"ok"} · 409 {"status":"checksum_mismatch"} · 503/500
     else VD session
         S->>VQ: enqueue on the scan lane (deferred response)
-        Note over VQ: lane worker: re-check indexer availability (503) → re-check feed<br/>(503 + Retry-After) → check Start.feed_offset against the node's current VD feed offset
-        alt feed_offset mismatch
-            VQ-->>R: 409 {"error":"version_mismatch","current_version":N}
-        else offset matches: run the vulnerability scan SYNCHRONOUSLY
+        Note over VQ: lane worker: re-check indexer availability (503)
+        VQ->>IDX: stage the inventory bulk + flush() (the lane's connector)
+        alt indexing failed
+            VQ-->>R: 500 / 503 — nothing scanned
+        else CVE feed not ready (or the scanner still starting up)
+            VQ-->>R: 503 + Retry-After — inventory indexed, scan deferred
+        else feed_offset differs from the node's current VD feed offset
+            VQ-->>R: 409 {"error":"version_mismatch","current_version":N} — inventory indexed
+        else run the vulnerability scan SYNCHRONOUSLY
             alt scan succeeded (or was legitimately skipped)
-                VQ->>IDX: stage the inventory bulk + flush() (the lane's connector)
                 VQ-->>R: 200 — guarantees scan AND ingest
             else scan failed
-                VQ-->>R: 500 — ZERO documents indexed
+                VQ-->>R: 500 (503 with the indexer unreachable) — inventory indexed
             end
         end
     end
@@ -190,19 +192,21 @@ the indexer never delays the strand that is deciding whether to admit the next s
 ## The vulnerability-detection scan lane
 
 Sessions whose `Start.option` is `VDFirst` or `VDSync` carry data the vulnerability scanner must
-evaluate. They run through a dedicated lane so that the scan can GATE the response: a `200` for a
-VD session guarantees the scan ran (unless this node runs no scanner — see the table below) AND the
-inventory was flushed; a failed scan answers `500` with **nothing indexed** and no vulnerability alerts sent.
+evaluate. They run through a dedicated lane that indexes the session's inventory first and lets the
+scan GATE the response: a `200` for a VD session guarantees the scan ran (unless this node runs no
+scanner — see the table below) AND the inventory was flushed. Any other answer keeps the inventory
+indexed and makes the agent re-send the session for the scan; a failed scan sends no vulnerability
+alerts.
 
 ```mermaid
 flowchart LR
     S[Strand: validation + admission gates] -->|non-VD| P[SyncPipeline\nper-agent shards, group commit]
-    S -->|"VD option (feed ready)"| L[[Scan lane\nbounded queue, vd_workers\nown connector]]
-    S -->|CVE feed still downloading| RA[503 + Retry-After]
+    S -->|VD option| L[[Scan lane\nbounded queue, vd_workers\nown connector]]
     S -->|lane queue full| E503[503 scan capacity exhausted]
-    L --> W["lane worker: build scan views →\nrun scan → (ok) index + flush → 200"]
-    W -->|feed_offset mismatch| C409[409 version_mismatch]
-    W -->|scan throws| E500[500 — nothing indexed]
+    L --> W["lane worker: index + flush →\nfeed and feed_offset checks →\nbuild scan views → run scan → 200"]
+    W -->|CVE feed still downloading| RA[503 + Retry-After — inventory indexed]
+    W -->|feed_offset mismatch| C409[409 version_mismatch — inventory indexed]
+    W -->|scan throws| E500[500 — inventory indexed]
     P <-.->|in-flight agent registry\ncross-lane per-agent ordering| L
     W --> IDX[(indexer)]
     P --> IDX
@@ -212,15 +216,24 @@ The gates, in order:
 
 | Situation | Answer | Why |
 |---|---|---|
-| CVE feed still downloading, or the scanner is enabled here but still starting up | `503` + `Retry-After` | Rejected WITHOUT processing, so the re-POST applies scan and ingest together and nothing ever blocks waiting for the feed or the scanner. The delay is `inventory_sync_server_vd_feed_retry_after_seconds`. |
-| Lane queue full | `503` `{"error":"scan capacity exhausted","code":503}` | The queue is deliberately short (`vd_scan_queue_slots`): scans are slow, and an early 503 beats a late timeout — a timed-out agent re-POSTs and re-does scan+ingest in full. |
-| No healthy indexer host when a lane worker picks the session up | `503` (generic body) | Checked before the scan: a scan whose inventory could never land would waste minutes to answer the same `503`. The feed gate above is also re-checked here, answering `503` + `Retry-After` again if the feed became unready while the session waited. |
+| Lane queue full | `503` `{"error":"scan capacity exhausted","code":503}` | The queue is deliberately short (`vd_scan_queue_slots`): scans are slow, and an early 503 beats a late timeout — a timed-out agent re-POSTs the whole session. |
+| No healthy indexer host when a lane worker picks the session up | `503` (generic body) | Checked before anything else: the inventory could not land, and the scan could not store its findings. |
+| Indexing the inventory fails | `500` (`503` when the indexer became unreachable) | The session ends there and nothing is scanned; the agent re-sends it. |
+| CVE feed still downloading, or the scanner is enabled here but still starting up | `503` + `Retry-After`, body `{"error":"vulnerability feed not ready","code":503}` | Checked after the inventory is indexed, so IT Hygiene shows the agent's system, packages and hotfixes while the feed loads. The agent re-sends the session on its next cycle, which finds the documents already stored (an identical re-send is a no-op in the indexer) and retries the scan. Nothing ever blocks waiting for the feed. The header value is `inventory_sync_server_vd_feed_retry_after_seconds`. |
 | `Start.feed_offset` differs from this node's current feed offset (only while this node runs a scanner) | `409` `{"error":"version_mismatch","current_version":N}` | Counted as `vd.offset_mismatch.total`; the agent rebuilds the session against `current_version`. |
-| Scan succeeded | index + flush → `200` | The strong contract: 200 = scanned AND ingested. |
-| Scan threw | `500` `{"error":"vulnerability scan failed","code":500}` | Zero documents indexed and no alerts sent (the scanner sends them only after its findings are stored); the agent retries next cycle and the re-POST redoes both halves. |
-| Scan legitimately skipped (scanner disabled, or enabled but failed to start) | index + `200` | Inventory must keep flowing even with the scanner off or broken. |
-| VD session on a node running no scanner | admitted with no version check, then index + `200` | With no scanner there is no feed version to disagree about, and an agent still carrying an offset from before the module was disabled would otherwise be rejected on every cycle, forever. A scanner that is enabled here but still starting is answered `503` above instead, so packages and vulnerabilities keep going together whenever the module is up. |
+| Scan succeeded | `200` | The strong contract: 200 = scanned AND ingested. Only this answer (or a legitimate skip) ends the agent's first-scan session. |
+| Scan threw | `500` `{"error":"vulnerability scan failed","code":500}` (`503` with the indexer unreachable) | The inventory stays indexed and no alerts are sent (the scanner sends them only after its findings are stored); the agent re-sends the session next cycle for the scan. |
+| Scan legitimately skipped (scanner disabled, or enabled but failed to start) | `200` | Inventory must keep flowing even with the scanner off or broken. |
+| VD session on a node running no scanner | no version check, then `200` | With no scanner there is no feed version to disagree about, and an agent still carrying an offset from before the module was disabled would otherwise be rejected on every cycle, forever. A scanner that is enabled here but still starting is answered `503` above instead. |
 | Shutdown | `503` to everything queued | The lane joins its workers; a scan in flight finishes (there is no cancellation point inside the scanner). |
+
+**Known limitation.** Because the inventory is indexed before the scan, packages in the indexer no
+longer prove that the agent's first vulnerability scan happened. An agent whose inventory was indexed
+without a successful scan (feed still loading, `feed_offset` mismatch, scan failure) and that
+disconnects before its next session is picked up by the master's disconnected-agent sweep on the next
+feed update that brings new data, and that sweep scans it **with** alerts: one per vulnerability the
+agent already had. An on-demand scan of such an agent alerts as well. Agents that stay connected are
+not affected: their re-sent session carries the first scan, which raises no alerts.
 
 Two pieces coordinate the lane with the rest of the system:
 
@@ -436,7 +449,7 @@ per process and never reset), so totals read across a retry are cumulative.
 ## Design decisions
 
 The decisions that shape the module, and what each one buys. This is the narrative distillation;
-the complete numbered catalog (D1–D31, plus the functional and non-functional requirements it
+the complete numbered catalog (D1–D33, plus the functional and non-functional requirements it
 answers to) lives in the module's in-tree developer README,
 `src/wazuh_modules/inventory_sync_server/README.md`:
 
@@ -450,8 +463,8 @@ answers to) lives in the module's in-tree developer README,
 | 6 | **Per-agent ordering by sharding**, not by locking: `hash(agentId) % workers`, one connector per worker, group commit. | Ordering becomes a topology property; the indexer sees few large bulks; no shared connector state on the hot path. |
 | 7 | **A `200` means flushed.** Bulk responses wait for the group commit; immediate sessions flush inside their own execution. | "The agent saw success" and "the indexer has the data" can never diverge. |
 | 8 | **Checksum verification has no retry loop of its own on the server** (only the connector's, which repeats a read answered `502`/`503`/`504` within its retry budget). Mismatch answers `409`; the agent repeats the check and, once the mismatch is confirmed on every attempt, full-resyncs (a cleans + a full delta). | Retrying a deterministic comparison inside the server only delays the answer; whether to check again is the agent's call. |
-| 9 | **VD sessions scan synchronously, and the scan gates indexing** — scan → ok → index → `200`; failure → `500` with nothing indexed. | A VD `200` certifies both halves; there is no window where inventory exists without its scan. |
-| 10 | **Feed not ready ⇒ `503` + `Retry-After`, rejected without processing.** Nobody blocks waiting for the CVE feed. | The re-POST applies ingest and scan together; threads are never parked on a download that can take minutes. |
+| 9 | **VD sessions index their inventory first and scan synchronously; the scan gates the answer** — index → scan → `200`; a failed scan answers `500` with the inventory kept. | A VD `200` certifies both halves, and IT Hygiene never waits for the vulnerability scanner. |
+| 10 | **Feed not ready ⇒ `503` + `Retry-After`, after indexing.** Nobody blocks waiting for the CVE feed. | The agent's re-send retries the scan; its identical documents are no-ops in the indexer; threads are never parked on a download that can take minutes. |
 | 11 | **A short scan-lane queue** with immediate `503` on overflow, and per-agent cross-lane exclusion through a shared registry. | Early rejection beats late timeout; the pipeline and the lane can never interleave one agent's operations. |
 | 12 | **The scanner boundary is a neutral view interface** — no FlatBuffers types cross between the modules, in either direction. | The schema can evolve without recompiling the scanner; the adapter is one translation unit. |
 | 13 | **Agent deletion is an endpoint with a visible result**, deferred to the agent's shard. | The caller can retry a failed deletion instead of losing it silently, and deletion orders correctly against the agent's in-flight sessions. |

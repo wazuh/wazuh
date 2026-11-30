@@ -302,7 +302,7 @@ wazuh_modules.inventory_sync_server_sync_queue_bytes=67108864
 #### wazuh_modules.inventory_sync_server_vd_feed_retry_after_seconds
 
 `Retry-After` value, in seconds, answered with `503` while the vulnerability feed is not ready (or the
-scanner is enabled here but still starting up).
+scanner is enabled here but still starting up). A VD session gets it after its inventory is indexed.
 
 ```ini
 wazuh_modules.inventory_sync_server_vd_feed_retry_after_seconds=10
@@ -311,7 +311,9 @@ wazuh_modules.inventory_sync_server_vd_feed_retry_after_seconds=10
 - **Default value:** `10`
 - **Allowed values:** 10 to 1800
 - **Note:** Only VD sessions (and on-demand scans that reach a lane worker while the feed is not ready)
-  get this header; the agent re-sends the same session after the delay.
+  get this header. It is advisory: agents re-send the session on their next synchronization cycle,
+  whatever its value; tools that honour it, such as the test tool and the benchmarks, wait the given
+  seconds.
   The minimum is 10 because a smaller value tells the whole fleet to hammer the endpoint. This
   setting fixes the header **value** only — how often it fires is driven by the CVE-feed download
   state and is visible as `vd.retry_after.total` in
