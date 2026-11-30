@@ -13,7 +13,6 @@
 #include "actionOrchestrator.hpp"
 #include "contentManager.hpp"
 #include "fakes/fakeServer.hpp"
-#include "hashHelper.h"
 #include "stringHelper.h"
 #include "gtest/gtest.h"
 #include <chrono>
