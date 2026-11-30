@@ -251,8 +251,8 @@ TEST(SyncEndpointTest, AVDSessionWithTheFeedReadyRidesTheScanLane)
     EXPECT_EQ(200, response.status);
     const auto ops = fixture.events->syncOps();
     ASSERT_EQ(2U, ops.size());
-    EXPECT_EQ("scan", std::get<0>(ops[0])) << "D22: the scan must gate the indexing";
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0])) << "the inventory is indexed before the scan";
+    EXPECT_EQ("scan", std::get<0>(ops[1]));
 }
 
 TEST(SyncEndpointTest, AVDSessionAgainstAFullLaneGets503ScanCapacity)

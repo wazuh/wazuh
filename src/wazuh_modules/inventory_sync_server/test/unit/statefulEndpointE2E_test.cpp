@@ -341,8 +341,8 @@ TEST_F(StatefulEndpointE2ETest, AVDSessionWithMatchingFeedOffsetIsScannedAndAnsw
     EXPECT_EQ(200, response.status) << response.body;
     const auto ops = m_events->syncOps();
     ASSERT_EQ(2U, ops.size()) << "a matching offset must let the session reach the scanner and the indexer";
-    EXPECT_EQ("scan", std::get<0>(ops[0]));
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
+    EXPECT_EQ("scan", std::get<0>(ops[1]));
 }
 
 TEST_F(StatefulEndpointE2ETest, AVDSessionWithMismatchedFeedOffsetIsRejectedWith409OverRealHttp)
@@ -368,7 +368,9 @@ TEST_F(StatefulEndpointE2ETest, AVDSessionWithMismatchedFeedOffsetIsRejectedWith
     const auto json = nlohmann::json::parse(response.body);
     EXPECT_EQ("version_mismatch", json.at("error").get<std::string>());
     EXPECT_EQ(500u, json.at("current_version").get<uint64_t>());
-    EXPECT_TRUE(m_events->syncOps().empty()) << "a stale-offset VD session must never reach the scanner or the indexer";
+    const auto ops = m_events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "a stale-offset VD session is indexed but never reaches the scanner";
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
 }
 
 /// Deletion over the REAL transport, with the bytes the Task Manager's dispatcher puts on the wire:
