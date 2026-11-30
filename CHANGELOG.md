@@ -58,6 +58,8 @@ All notable changes to this project will be documented in this file.
 - Fixed active responses on AIX and Windows blocking or unblocking more addresses than the source IP. ([#41935](https://github.com/wazuh/wazuh/pull/41935))
 - Fixed a stack buffer overflow in the Windows agent when reading `snort-full` logs. ([#41943](https://github.com/wazuh/wazuh/pull/41943))
 - Hardened how the agent handles requests received from the manager. ([#41927](https://github.com/wazuh/wazuh/pull/41927))
+- Fixed the agent upgrade module accepting `write` commands with no `buffer` or with a `length` that does not match the decoded data. ([#41962](https://github.com/wazuh/wazuh/pull/41962))
+- Fixed FIM and Syscollector synchronization skipping the entries of a range whose limits contain a single quote. ([#41962](https://github.com/wazuh/wazuh/pull/41962))
 
 ### RESTful API
 
