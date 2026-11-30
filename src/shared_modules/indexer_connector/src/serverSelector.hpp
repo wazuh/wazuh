@@ -41,19 +41,14 @@ public:
      * @param timeout Timeout for monitoring.
      * @param authentication Object that provides secure communication.
      * @param httpRequest Optional HTTP request instance for dependency injection (for testing).
-     * @param indexPattern Index expression the health probe asks about; defaults to the manager's.
      */
     explicit TServerSelector(const std::vector<std::string>& values,
                              const uint32_t timeout = DEFAULT_MONITORING_INTERVAL,
                              const SecureCommunication& authentication = {},
-                             HttpType* httpRequest = nullptr,
-                             std::string indexPattern = MANAGER_INDEX_PATTERN)
+                             HttpType* httpRequest = nullptr)
         : RoundRobinSelector<std::string>(values)
-        , m_monitoring(std::make_shared<TMonitoring<HttpType>>(values,
-                                                               timeout,
-                                                               authentication,
-                                                               httpRequest ? httpRequest : &HttpType::instance(),
-                                                               std::move(indexPattern)))
+        , m_monitoring(std::make_shared<TMonitoring<HttpType>>(
+              values, timeout, authentication, httpRequest ? httpRequest : &HttpType::instance()))
     {
     }
 

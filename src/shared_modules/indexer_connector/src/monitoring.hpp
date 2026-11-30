@@ -53,6 +53,13 @@ constexpr auto SERVER_HEALTH_FIELD_NAME {"status"};
  * Deliberately NOT operator-configurable: a mistyped pattern matches nothing, and `_cluster/health`
  * answers `green` for an empty index list, so the manager would report healthy forever. The exact
  * string is pinned by a unit test for that reason.
+ *
+ * Every comma-separated element must stay a wildcard. A wildcard that matches nothing answers `200`
+ * `green` at once, but a concrete index name that does not exist yet makes `_cluster/health` wait and
+ * answer `408` with `status: red` and `timed_out: true` after 30 seconds. A concrete name such as
+ * `.wazuh-cti-consumers`, which a fresh install does not have yet, would therefore mark every host
+ * unavailable, and each probe would outlast its own 5-second timeout. A unit test checks that every
+ * element ends in `*`.
  */
 constexpr auto MANAGER_INDEX_PATTERN {"wazuh-*,.wazuh-*"};
 
@@ -146,11 +153,6 @@ class TMonitoring final
     /// Tag of the owning module, e.g. `wazuh-manager-modulesd:vulnerability-scanner(monitoring)`. Several modules
     /// monitor the same hosts, so a bare `monitoring` tag made their identical lines look like duplicates.
     LogFn m_logFn {makeLibLogFn(MONITOR_NAME)};
-    /// Index expression the probe asks about. `const` and set by the constructor before the monitor
-    /// thread exists, so the thread only ever reads it and it adds nothing to the shared state the
-    /// class comment reasons about.
-    const std::string m_indexPattern;
-
     /**
      * @brief Checks the health of a server.
      *
@@ -344,7 +346,7 @@ class TMonitoring final
         // indices are included without asking for them, and a `wait_for_*` would turn this poll into
         // a blocking wait of up to its own timeout.
         thread_local std::string url;
-        url = serverAddress + "/_cluster/health/" + m_indexPattern;
+        url = serverAddress + "/_cluster/health/" + MANAGER_INDEX_PATTERN;
 
         m_httpRequest->get(
             RequestParameters {.url = HttpURL(url), .secureCommunication = authentication},
@@ -464,17 +466,13 @@ public:
      * @param interval Interval for monitoring.
      * @param authentication Object that provides secure communication.
      * @param httpRequest Optional HTTP request instance for dependency injection (for testing).
-     * @param indexPattern Index expression the probe asks about. Defaults to MANAGER_INDEX_PATTERN;
-     *                     a test passes its own to assert the URL that is actually built.
      */
     explicit TMonitoring(const std::vector<std::string>& serverAddresses,
                          const uint32_t interval = DEFAULT_MONITORING_INTERVAL,
                          const SecureCommunication& authentication = {},
-                         THttpRequest* httpRequest = nullptr,
-                         std::string indexPattern = MANAGER_INDEX_PATTERN)
+                         THttpRequest* httpRequest = nullptr)
         : m_interval(interval)
         , m_httpRequest(httpRequest ? httpRequest : &THttpRequest::instance())
-        , m_indexPattern(std::move(indexPattern))
     {
 
         // First, initialize the status of the servers.
