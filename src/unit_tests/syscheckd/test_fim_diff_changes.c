@@ -1045,7 +1045,7 @@ void test_gen_diff_str_ok(void **state) {
 }
 
 #ifndef TEST_WINAGENT
-/* GHSA-2j4r-mf29-x4h5: a diff file with an
+/* A diff file with an
  * embedded NUL makes os_strdup() allocate only strlen(buf) bytes, while the
  * truncation scan below still walks back the raw fread() byte count (up to
  * ~59 KB) into that short allocation. Under ASan this is a deterministic

@@ -21,7 +21,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-maild` stopping on an alert whose location starts with `>`, and cutting the alert subject and location one character short when a `>` without `-` preceded the `->` separator. ([#41273](https://github.com/wazuh/wazuh/pull/41273))
 - Added type validation for the `path` and `index` fields of FIM synchronization entries in `wazuh-db`. ([#41511](https://github.com/wazuh/wazuh/pull/41511))
 - Fixed the `report_changes` snapshot following symbolic links and accepting non-regular files on UNIX systems. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
-- Fixed an out-of-bounds read and write in the `report_changes` diff of `wazuh-syscheckd` when the `diff` output contains NUL bytes. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
+- Fixed an out-of-bounds read and write in the `report_changes` diff of `wazuh-syscheckd`. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
 - Fixed `wazuh-remoted` not releasing the agent data it replaced on each agent startup message, and bounded the stored version. ([#41409](https://github.com/wazuh/wazuh/pull/41409))
 - Hardened the validation of the network inventory data in `wazuh-analysisd`. ([#41408](https://github.com/wazuh/wazuh/pull/41408))
 - Fixed `wazuh-clusterd` accepting divided messages and large frames from a peer that had not proven the cluster key, and copying the whole accumulated message on every received chunk, which let a connection without the key make the master hold large amounts of memory and stop serving workers and `cluster_control`. The connection is now closed at the header of a divided message or of a frame larger than 10 MiB received before the peer proves the key, or of a divided chunk larger than 10 MiB. The payload buffer grows as data arrives instead of being allocated from the size in the header, and the chunks are accumulated in place.
@@ -56,7 +56,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the rootcheck hidden-port check being skipped on Linux hosts without `netstat`, such as a default RHEL 9 install. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
 - Fixed the rootcheck hidden-process check taking hours and filling the agent's memory limit on Linux hosts with many threads. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
 - Fixed the `report_changes` snapshot following symbolic links and accepting non-regular files on UNIX systems. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
-- Fixed an out-of-bounds read and write in the `report_changes` diff of `wazuh-syscheckd` when the `diff` output contains NUL bytes. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
+- Fixed an out-of-bounds read and write in the `report_changes` diff of `wazuh-syscheckd`. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
 - Fixed Syscollector reporting no network inventory on Linux while an IPv4 address carries a label other than `<interface>` or `<interface>:<suffix>`, such as keepalived's `label vip`, and reporting the address under the wrong interface when its label is another interface's name. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
 - Fixed active responses acting on source IPs written in non-standard notation. ([#41935](https://github.com/wazuh/wazuh/pull/41935))
 - Fixed active responses on AIX and Windows blocking or unblocking more addresses than the source IP. ([#41935](https://github.com/wazuh/wazuh/pull/41935))
