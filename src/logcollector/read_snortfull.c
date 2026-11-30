@@ -31,12 +31,12 @@ void *read_snortfull(logreader *lf, int *rc, int drop_it) {
     int64_t current_position = w_ftell(lf->fp);
     bool is_valid_context_file = w_get_hash_context(lf, &context, current_position);
 
-    while (can_read() && fgets(str, sizeof(str), lf->fp) != NULL && (!maximum_lines || lines < maximum_lines)) {
+    while (can_read() && (!maximum_lines || lines < maximum_lines) && fgets(str, sizeof(str), lf->fp)) {
 
         lines++;
 
         if (is_valid_context_file) {
-            OS_SHA1_Stream(context, NULL, str);
+            w_hash_read_line(lf, context, str, &current_position);
         }
 
         /* Remove \n at the end of the string */
@@ -111,7 +111,12 @@ file_error:
 
         merror("Bad formated snort full file.");
         *rc = -1;
-        EVP_MD_CTX_free(context);
+        /* The bad line was hashed: store the state so the next read and a restart resume after it */
+        if (is_valid_context_file) {
+            w_update_file_status(lf->file, current_position, context);
+        } else {
+            EVP_MD_CTX_free(context);
+        }
         return (NULL);
 
     }
