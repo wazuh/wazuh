@@ -598,9 +598,10 @@ public:
     /**
      * @brief Get the total number of dropped events.
      *
-     * @return The number of events dropped by queue overflow or discarded after an indexer response
-     * (non-retryable status, or 503 retries exhausted). Items an HTTP 200 bulk response rejected with a
-     * 429 or a cluster_block_exception are requeued and retried, not dropped.
+     * @return The number of events dropped by queue overflow, discarded after an indexer response
+     * (non-retryable status, or 500 retries exhausted) or still queued when the connector stopped. Items
+     * an HTTP 200 bulk response rejected with a 429 or a cluster_block_exception are requeued and retried,
+     * not dropped, and so is a batch answered 502, 503 or 504.
      */
     uint64_t getDroppedEvents() const;
 

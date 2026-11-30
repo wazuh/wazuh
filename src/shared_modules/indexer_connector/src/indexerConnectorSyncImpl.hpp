@@ -15,6 +15,7 @@
 #include "exponentialBackoff.hpp"
 #include "external/nlohmann/json.hpp"
 #include "indexerConnector.hpp"
+#include "indexerResponse.hpp"
 #include "indexerTransport.hpp"
 #include "loggerHelper.h"
 #include "reflectiveJson.hpp"
@@ -41,6 +42,9 @@ constexpr auto HTTP_TOO_MANY_REQUESTS {429};
 constexpr auto HTTP_BAD_GATEWAY {502};
 constexpr auto HTTP_SERVICE_UNAVAILABLE {503};
 constexpr auto HTTP_GATEWAY_TIMEOUT {504};
+
+/// Longest bulk operation name (the key of a response item: "index", "delete"...) quoted in a log line.
+constexpr std::size_t MAX_LOGGED_OPERATION_BYTES {32};
 
 // A proxy, load balancer or an overloaded node answering for the indexer: transient, retried
 // with backoff like 429. 500 is not here: it may be deterministic, and retrying it would only
@@ -155,7 +159,7 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
     try
     {
         // Parse response - nlohmann::json handles large documents efficiently
-        auto responseJson = nlohmann::json::parse(response);
+        auto responseJson = parseIndexerJson(response);
 
         // A _bulk answer always carries `errors`; a 200 body without it is not a bulk result and
         // confirms nothing, so treating it as success would report unindexed documents as indexed.
@@ -229,7 +233,7 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                             "Version conflict on the update of document '%s': the write was refused and its data was "
                             "not stored",
                             docIdIt != result.end() && docIdIt->is_string()
-                                ? docIdIt->get_ref<const std::string&>().c_str()
+                                ? printableForLog(docIdIt->get_ref<const std::string&>()).c_str()
                                 : "unknown");
                     realFailureCount++;
                     continue;
@@ -301,8 +305,12 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                 }
             }
 
-            logWarn(
-                tag, "Indexing failure for %s operation (status %d): %s", operation.c_str(), status, errorMsg.c_str());
+            // 'operation' and 'errorMsg' are the indexer's words: one line each, bounded.
+            logWarn(tag,
+                    "Indexing failure for %s operation (status %d): %s",
+                    printableForLog(operation, MAX_LOGGED_OPERATION_BYTES).c_str(),
+                    status,
+                    printableForLog(errorMsg).c_str());
             realFailureCount++;
         }
 
@@ -334,12 +342,12 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
     }
     catch (const nlohmann::json::exception& e)
     {
-        logWarn(tag, "Failed to parse bulk response: %s", e.what());
+        logWarn(tag, "Failed to parse bulk response: %s", printableForLog(e.what()).c_str());
         return false;
     }
     catch (const std::exception& e)
     {
-        logWarn(tag, "Error validating bulk response: %s", e.what());
+        logWarn(tag, "Error validating bulk response: %s", printableForLog(e.what()).c_str());
         return false;
     }
 }
@@ -466,7 +474,8 @@ class IndexerConnectorSyncImpl final
     }
 
     /// How much of the indexer's response body the search / update_by_query failure text carries.
-    /// OpenSearch puts the error type near the start of the body, so the type survives the cut.
+    /// OpenSearch puts the error type near the start of the body, so the type survives the cut. The
+    /// kept part is quoted through printableForLog(), so it carries no control byte.
     static constexpr std::size_t MAX_FAILURE_BODY_LENGTH {256};
 
     /// @brief True when the indexer answered "this index does not exist" rather than failing.
@@ -503,7 +512,7 @@ class IndexerConnectorSyncImpl final
         if (!responseBody.empty())
         {
             detail += " - ";
-            detail += responseBody.substr(0, MAX_FAILURE_BODY_LENGTH);
+            detail += printableForLog(std::string_view {responseBody}.substr(0, MAX_FAILURE_BODY_LENGTH));
         }
 
         return detail;
@@ -536,14 +545,14 @@ class IndexerConnectorSyncImpl final
         {
             LOGFN_DEBUG2(m_logFn, "Response: %s", response.c_str());
 
-            const auto parsed = nlohmann::json::parse(response, nullptr, false);
+            const auto parsed = parseIndexerJsonNoThrow(response);
             if (parsed.is_discarded())
             {
                 // An unparseable 200 confirms nothing; passing it would report a deletion that
                 // may never have happened.
                 LOGFN_WARN(m_logFn,
                            "deleteByQuery response could not be parsed, cannot confirm the deletion. Response: %s",
-                           response.c_str());
+                           printableForLog(response).c_str());
                 deleteByQueryLeftDocuments = true;
                 return;
             }
@@ -581,7 +590,7 @@ class IndexerConnectorSyncImpl final
                        "Response: %s",
                        failures,
                        conflicts,
-                       response.c_str());
+                       printableForLog(response).c_str());
             deleteByQueryLeftDocuments = true;
         };
 
@@ -661,7 +670,9 @@ class IndexerConnectorSyncImpl final
                         RequestParameters {
                             .url = HttpURL(url), .data = query.dump(), .secureCommunication = m_secureCommunication},
                         PostRequestParameters {.onSuccess = onSuccessDeleteByQuery, .onError = onErrorDeleteByQuery},
-                        ConfigurationParameters {.timeout = m_requestTimeoutMs});
+                        ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                                 .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                                 .followRedirects = false});
                     if (deleteByQueryConflicts > 0 &&
                         !retryAfterVersionConflict(
                             deleteByQueryConflicts, conflictBackoff, conflictBudget, "deleteByQuery"))
@@ -809,11 +820,13 @@ class IndexerConnectorSyncImpl final
 
                 m_bulkRequestsSent.fetch_add(1);
                 m_bulkBytesSent.fetch_add(m_bulkData.size());
-                m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                       .data = m_bulkData,
-                                                       .secureCommunication = m_secureCommunication},
-                                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                    ConfigurationParameters {.timeout = m_requestTimeoutMs});
+                m_httpRequest->post(
+                    RequestParameters {
+                        .url = HttpURL(url), .data = m_bulkData, .secureCommunication = m_secureCommunication},
+                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                    ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                             .maxResponseSize = IndexerResponseLimits::MAX_BULK_RESPONSE_BYTES,
+                                             .followRedirects = false});
                 if (indexingFailures)
                 {
                     m_bulkData.clear();
@@ -1026,11 +1039,13 @@ class IndexerConnectorSyncImpl final
             LOGFN_DEBUG2(m_logFn, "Sending bulk chunk to: %s", url.c_str());
             m_bulkRequestsSent.fetch_add(1);
             m_bulkBytesSent.fetch_add(data.size());
-            m_httpRequest->post(RequestParametersStringView {.url = HttpURL(url),
-                                                             .data = data,
-                                                             .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParametersStringView {
+                    .url = HttpURL(url), .data = data, .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_BULK_RESPONSE_BYTES,
+                                         .followRedirects = false});
             if (indexingFailures)
             {
                 throw IndexerConnectorException("Bulk chunk operation had indexing failures",
@@ -1217,7 +1232,7 @@ public:
                         }
                         catch (const IndexerConnectorException& e)
                         {
-                            LOGFN_WARN(m_logFn, "Error processing bulk: %s", e.what());
+                            LOGFN_WARN(m_logFn, "Error processing bulk: %s", printableForLog(e.what()).c_str());
                         }
                         catch (const std::exception& e)
                         {
@@ -1319,7 +1334,7 @@ public:
 
             try
             {
-                const auto responseJson = nlohmann::json::parse(response);
+                const auto responseJson = parseIndexerJson(response);
 
                 // Same contract as _delete_by_query's 200, conflict handling included: `failures`
                 // is raised, and the skips `conflicts=proceed` tallies in `version_conflicts` are
@@ -1346,7 +1361,7 @@ public:
                                "Response: %s",
                                failures,
                                conflicts,
-                               response.c_str());
+                               printableForLog(response).c_str());
                     updateByQueryFailed = true;
                     return;
                 }
@@ -1374,7 +1389,8 @@ public:
             catch (const std::exception& e)
             {
                 // Unparseable body or one without the documented fields confirms nothing.
-                LOGFN_WARN(m_logFn, "Update by query response could not be validated: %s", e.what());
+                LOGFN_WARN(
+                    m_logFn, "Update by query response could not be validated: %s", printableForLog(e.what()).c_str());
                 updateByQueryFailed = true;
                 return;
             }
@@ -1477,11 +1493,13 @@ public:
             url += indexList;
             url += "/_update_by_query?conflicts=proceed";
 
-            m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                   .data = updateQuery.dump(),
-                                                   .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParameters {
+                    .url = HttpURL(url), .data = updateQuery.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                         .followRedirects = false});
 
             if (updateByQueryConflicts > 0 &&
                 !retryAfterVersionConflict(updateByQueryConflicts, conflictBackoff, conflictBudget, "Update by query"))
@@ -1540,7 +1558,7 @@ public:
             LOGFN_DEBUG2(m_logFn, "Search query response: %s", response.c_str());
             try
             {
-                resultJson = nlohmann::json::parse(response);
+                resultJson = parseIndexerJson(response);
             }
             catch (const nlohmann::json::exception& e)
             {
@@ -1548,7 +1566,7 @@ public:
                 if (!response.empty())
                 {
                     detail += " - ";
-                    detail += response.substr(0, MAX_FAILURE_BODY_LENGTH);
+                    detail += printableForLog(std::string_view {response}.substr(0, MAX_FAILURE_BODY_LENGTH));
                 }
                 invalidResponse = std::move(detail);
             }
@@ -1626,11 +1644,13 @@ public:
 
             LOGFN_DEBUG2(m_logFn, "Executing search query on: %s", url.c_str());
 
-            m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                   .data = searchQuery.dump(),
-                                                   .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParameters {
+                    .url = HttpURL(url), .data = searchQuery.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
+                                         .followRedirects = false});
 
             if (invalidResponse)
             {
@@ -1777,7 +1797,7 @@ public:
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(response);
+                auto jsonResponse = parseIndexerJson(response);
 
                 if (!jsonResponse.contains("pit_id"))
                 {
@@ -1813,9 +1833,12 @@ public:
             LOGFN_DEBUG1(m_logFn, "%s", errorMessage.c_str());
         };
 
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
-                            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
 
         if (!success)
         {
@@ -1853,11 +1876,13 @@ public:
                                             ", Status: " + std::to_string(statusCode));
         };
 
-        m_httpRequest->delete_(RequestParameters {.url = HttpURL(url),
-                                                  .data = deleteBody.dump(),
-                                                  .secureCommunication = m_secureCommunication},
-                               PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                               ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->delete_(
+            RequestParameters {
+                .url = HttpURL(url), .data = deleteBody.dump(), .secureCommunication = m_secureCommunication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
     }
 
     nlohmann::json search(const PointInTime& pit,
@@ -1903,7 +1928,7 @@ public:
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(response);
+                auto jsonResponse = parseIndexerJson(response);
 
                 if (!jsonResponse.contains("hits"))
                 {
@@ -1951,11 +1976,13 @@ public:
             url += m_selector->getNext();
             url += "/_search?allow_partial_search_results=false";
 
-            m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                   .data = requestBody.dump(),
-                                                   .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParameters {
+                    .url = HttpURL(url), .data = requestBody.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
+                                         .followRedirects = false});
 
             if (needToRetry)
             {
@@ -2172,9 +2199,12 @@ public:
             LOGFN_WARN(m_logFn, "Index refresh failed: %s, status code: %ld", error.c_str(), statusCode);
         };
 
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
-                            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
     }
 
     bool isAvailable() const

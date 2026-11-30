@@ -19,6 +19,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 class IndexerBulkQueueTest : public ::testing::Test
@@ -534,9 +535,12 @@ TEST_F(IndexerBulkQueueTest, RequeueFrontIgnoresMaxBytes)
     EXPECT_EQ(queue.byteSize(), 9U);
 }
 
-// Once the queue is stopping, requeued entries are discarded like the rest of the buffer.
-TEST_F(IndexerBulkQueueTest, RequeueFrontAfterStopIsANoOp)
+// Once the queue is stopping, requeued entries are discarded like the rest of the buffer: counted as dropped
+// and reported, since nothing else will ever say what happened to them.
+TEST_F(IndexerBulkQueueTest, RequeueFrontAfterStopDiscardsAndCounts)
 {
+    ScopedLogCapture logs;
+
     IndexerBulkQueue queue([](uint64_t /*sequence*/, std::vector<std::string>& /*batch*/) {},
                            UNLIMITED_BYTES,
                            SEND_ON_EVERY_PUSH,
@@ -545,10 +549,96 @@ TEST_F(IndexerBulkQueueTest, RequeueFrontAfterStopIsANoOp)
                            MAX_RETRY_DELAY_SEC);
     queue.stop();
 
-    EXPECT_NO_THROW(queue.requeueFront({"late"}));
+    EXPECT_NO_THROW(queue.requeueFront({"late", "later"}));
     EXPECT_EQ(queue.byteSize(), 0U);
-    EXPECT_EQ(queue.droppedEvents(), 0U);
+    EXPECT_EQ(queue.droppedEvents(), 2U);
     EXPECT_EQ(queue.requeuedEvents(), 0U) << "discarded entries are not counted as requeued";
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "stopping: discarding 2 event(s)"), 1u);
+}
+
+// The queue is memory only: what it still holds when it stops is lost. The loss is reported with a WARN that
+// carries the count and is added to droppedEvents(), and no entry is quoted.
+TEST_F(IndexerBulkQueueTest, StopDiscardsQueuedEventsVisibly)
+{
+    constexpr size_t NEVER_FULL {1024 * 1024};
+    constexpr size_t LONG_FLUSH_SEC {60};
+    std::atomic<int> sends {0};
+
+    ScopedLogCapture logs;
+
+    IndexerBulkQueue queue([&sends](uint64_t /*sequence*/, std::vector<std::string>& /*batch*/) { ++sends; },
+                           UNLIMITED_BYTES,
+                           NEVER_FULL,
+                           LONG_FLUSH_SEC,
+                           RETRY_DELAY_SEC,
+                           MAX_RETRY_DELAY_SEC);
+
+    queue.push(std::string("secret-event-1"));
+    queue.push(std::string("secret-event-2"));
+    queue.push(std::string("secret-event-3"));
+    ASSERT_EQ(queue.droppedEvents(), 0U);
+
+    queue.stop();
+
+    EXPECT_EQ(sends.load(), 0) << "nothing is sent while stopping";
+    EXPECT_EQ(queue.byteSize(), 0U);
+    EXPECT_EQ(queue.droppedEvents(), 3U);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "stopping: discarding 3 queued event(s) (42 bytes)"), 1u);
+    EXPECT_FALSE(logs.contains("secret-event")) << "a queued entry is event content and must not be logged";
+}
+
+// Stopping an empty queue loses nothing and says nothing.
+TEST_F(IndexerBulkQueueTest, StopWithAnEmptyQueueLogsNoDiscard)
+{
+    ScopedLogCapture logs;
+
+    IndexerBulkQueue queue([](uint64_t /*sequence*/, std::vector<std::string>& /*batch*/) {},
+                           UNLIMITED_BYTES,
+                           SEND_ON_EVERY_PUSH,
+                           FLUSH_INTERVAL_SEC,
+                           RETRY_DELAY_SEC,
+                           MAX_RETRY_DELAY_SEC);
+    queue.stop();
+
+    EXPECT_EQ(queue.droppedEvents(), 0U);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "discarding"), 0u);
+}
+
+// A batch whose send fails while the queue stops is not put back: it is lost with the rest and counted.
+TEST_F(IndexerBulkQueueTest, StopDiscardsTheBatchInHandVisibly)
+{
+    std::promise<void> inProcessorPromise;
+    std::future<void> inProcessorFuture = inProcessorPromise.get_future();
+    std::promise<void> releasePromise;
+    std::shared_future<void> releaseFuture = releasePromise.get_future().share();
+
+    ScopedLogCapture logs;
+
+    IndexerBulkQueue queue(
+        [&inProcessorPromise, releaseFuture](uint64_t /*sequence*/, std::vector<std::string>& /*batch*/)
+        {
+            inProcessorPromise.set_value();
+            releaseFuture.wait();
+            throw std::runtime_error("indexer unreachable");
+        },
+        UNLIMITED_BYTES,
+        SEND_ON_EVERY_PUSH,
+        FLUSH_INTERVAL_SEC,
+        RETRY_DELAY_SEC,
+        MAX_RETRY_DELAY_SEC);
+
+    queue.push(std::string("in-hand"));
+    ASSERT_EQ(inProcessorFuture.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+
+    // stop() flags the queue and then waits for the worker, which is released only after the flag is set.
+    std::thread stopper([&queue]() { queue.stop(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    releasePromise.set_value();
+    stopper.join();
+
+    EXPECT_EQ(queue.droppedEvents(), 1U);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "stopping: discarding 1 event(s) of a batch"), 1u);
+    EXPECT_FALSE(logs.contains("in-hand"));
 }
 
 // Requeued entries that reach the bulk threshold wake the worker instead of waiting for the flush interval.

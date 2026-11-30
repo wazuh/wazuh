@@ -171,14 +171,17 @@ public:
     /// the items of a successful _bulk response that the indexer rejected without writing them, so they are
     /// resent before newer data. Like the requeue of a failed send in dispatch(), it ignores maxBytes (the
     /// overshoot is at most one batch) and counts nothing as dropped. Once the queue is stopping the entries
-    /// are discarded, as the rest of the buffer is.
+    /// are discarded, as the rest of the buffer is, and counted in droppedEvents().
     void requeueFront(std::vector<std::string>&& entries)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         if (!m_running)
         {
-            logDebug1(
-                LOGGER_DEFAULT_TAG, "IndexerBulkQueue stopping: discarding %zu requeued event(s).", entries.size());
+            // Counted, never quoted: a queued entry is event content.
+            m_totalDroppedCount += entries.size();
+            logWarn(LOGGER_DEFAULT_TAG,
+                    "Indexer connector stopping: discarding %zu event(s) the indexer asked to be sent again.",
+                    entries.size());
             return;
         }
 
@@ -294,12 +297,14 @@ private:
                     // shutdown indefinitely (e.g. if the indexer is unreachable). Discard it instead.
                     if (!m_buffer.empty())
                     {
-                        // Counted, never quoted: a queued entry is event content.
-                        logDebug1(LOGGER_DEFAULT_TAG,
-                                  "IndexerBulkQueue stopping: discarding %zu queued event(s) (%llu bytes) "
-                                  "that were not yet sent.",
-                                  m_buffer.size(),
-                                  static_cast<unsigned long long>(m_totalBytes));
+                        // Counted, never quoted: a queued entry is event content. The queue is memory
+                        // only, so this line and droppedEvents() are all that is left of these events.
+                        m_totalDroppedCount += m_buffer.size();
+                        logWarn(LOGGER_DEFAULT_TAG,
+                                "Indexer connector stopping: discarding %zu queued event(s) (%llu bytes) that "
+                                "were not yet sent to the indexer.",
+                                m_buffer.size(),
+                                static_cast<unsigned long long>(m_totalBytes));
                         m_buffer.clear();
                         m_totalBytes = 0;
                     }
@@ -346,6 +351,19 @@ private:
                             m_buffer.push_front(std::move(*it));
                         }
                     }
+                    else
+                    {
+                        // Stopping with a batch in hand whose send failed or was skipped: it goes
+                        // with the rest of the queue, and is accounted for the same way.
+                        m_totalDroppedCount += batch.size();
+                    }
+                }
+
+                if (!shouldRetry)
+                {
+                    logWarn(LOGGER_DEFAULT_TAG,
+                            "Indexer connector stopping: discarding %zu event(s) of a batch that was not delivered.",
+                            batch.size());
                 }
 
                 if (shouldRetry)

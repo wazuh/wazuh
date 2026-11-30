@@ -8400,3 +8400,97 @@ TEST_F(IndexerConnectorSyncTest, TimerFlushWithEveryNodeDownLogsAWarning)
     }
     EXPECT_TRUE(logs.containsAtLevel(Log::LOGLEVEL_WARNING, "Error processing bulk: No available server"));
 }
+
+// =============================================================================
+// What the connector accepts from the indexer: size, depth, redirections, error text
+// =============================================================================
+
+// A search bounds the answer it keeps and refuses to follow a redirection: the request carries the indexer
+// credentials.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryBoundsItsAnswerAndFollowsNoRedirection)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    size_t maxResponseSize {0};
+    bool followRedirects {true};
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke(
+            [&maxResponseSize, &followRedirects](
+                auto /*requestParams*/, const auto& postParams, const ConfigurationParameters& configParams)
+            {
+                maxResponseSize = configParams.maxResponseSize;
+                followRedirects = configParams.followRedirects;
+                std::get<TPostRequestParameters<const std::string&>>(postParams)
+                    .onSuccess(R"({"hits":{"total":{"value":0},"hits":[]}})");
+            }));
+
+    nlohmann::json searchQuery;
+    searchQuery["query"]["match_all"] = nlohmann::json::object();
+    connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+
+    EXPECT_EQ(maxResponseSize, size_t {128} * 1024 * 1024);
+    EXPECT_FALSE(followRedirects);
+}
+
+// An answer nested deeper than the limit fails the search at once, like any other 2xx body that is not usable:
+// callers copy and serialise the result, and both recurse once per level.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryRefusesAnAnswerNestedTooDeep)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    const std::string deepAnswer = R"({"hits":{"total":{"value":1},"hits":[{"_id":"d","_source":)" +
+                                   std::string(100000, '[') + std::string(100000, ']') + R"(}]}})";
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(1)
+        .WillOnce(Invoke([&deepAnswer](auto /*requestParams*/, const auto& postParams, auto /*configParams*/)
+                         { std::get<TPostRequestParameters<const std::string&>>(postParams).onSuccess(deepAnswer); }));
+
+    nlohmann::json searchQuery;
+    searchQuery["query"]["match_all"] = nlohmann::json::object();
+
+    try
+    {
+        connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        const std::string message {e.what()};
+        EXPECT_THAT(message, HasSubstr("Search query returned an invalid response"));
+        EXPECT_THAT(message, HasSubstr("response nested deeper than 256 levels"));
+        EXPECT_LT(message.size(), 1024u) << "the refused body must not be carried whole";
+    }
+}
+
+// A bulk answer nested too deep confirms nothing: it is a failed bulk, not a crash.
+TEST(IndexerConnectorSyncBulkResponseTest, ValidateBulkResponseRefusesAnAnswerNestedTooDeep)
+{
+    const std::string deepAnswer = R"({"errors":true,"items":[{"index":{"status":400,"error":)" +
+                                   std::string(100000, '[') + std::string(100000, ']') + R"(}}]})";
+
+    EXPECT_FALSE(validateBulkResponse(deepAnswer, "test"));
+}
+
+// The indexer's words in a per-item failure line are quoted on one line, bounded.
+TEST(IndexerConnectorSyncBulkResponseTest, ValidateBulkResponseLogsTheIndexerReasonOnOneBoundedLine)
+{
+    ScopedLogCapture logs;
+
+    const std::string answer = "{\"errors\":true,\"items\":[{\"index\":{\"_id\":\"1\",\"status\":400,\"error\":"
+                               "{\"type\":\"mapper_parsing_exception\",\"reason\":\"failed to parse\\n2026/01/01 "
+                               "forged line " +
+                               std::string(4096, 'x') + "\"}}}]}";
+
+    EXPECT_FALSE(validateBulkResponse(answer, "test"));
+
+    EXPECT_TRUE(logs.containsAtLevel(Log::LOGLEVEL_WARNING,
+                                     R"(Indexing failure for index operation (status 400): failed to parse\n2026)"));
+    EXPECT_FALSE(logs.contains("failed to parse\n2026")) << "the reason must not break the line";
+    EXPECT_FALSE(logs.contains(std::string(600, 'x'))) << "the reason must be cut";
+}

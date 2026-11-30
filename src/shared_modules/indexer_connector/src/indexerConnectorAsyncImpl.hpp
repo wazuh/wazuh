@@ -15,6 +15,7 @@
 #include "external/nlohmann/json.hpp"
 #include "indexerBulkQueue.hpp"
 #include "indexerConnector.hpp"
+#include "indexerResponse.hpp"
 #include "indexerTransport.hpp"
 #include "loggerHelper.h"
 #include "reflectiveJson.hpp"
@@ -47,61 +48,6 @@ inline void appendEscapedId(std::string& bulkData, std::string_view id)
     {
         bulkData.append(id);
     }
-}
-
-/// Longest part of an event or of an indexer-supplied error string quoted in one log line.
-constexpr std::size_t LOGGED_TEXT_MAX {512};
-
-/**
- * @brief Render event or indexer text safe to quote in a single log line.
- *
- * Trailing newlines (the NDJSON entry terminator) are dropped, every other control byte is escaped
- * (`\n`, `\r`, `\t`, else `\xNN`) so the text cannot break the line or start a forged one, and only
- * the first @p maxBytes bytes are kept (cut on a UTF-8 boundary), followed by the original size.
- */
-inline std::string printableForLog(std::string_view text, std::size_t maxBytes = LOGGED_TEXT_MAX)
-{
-    static constexpr char HEX[] = "0123456789abcdef";
-
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
-    {
-        text.remove_suffix(1);
-    }
-
-    auto kept = std::min(text.size(), maxBytes);
-    while (kept > 0 && kept < text.size() && (static_cast<unsigned char>(text[kept]) & 0xC0) == 0x80)
-    {
-        --kept;
-    }
-
-    std::string out;
-    out.reserve(kept + 32);
-    for (std::size_t i = 0; i < kept; ++i)
-    {
-        const auto byte = static_cast<unsigned char>(text[i]);
-        switch (byte)
-        {
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (byte < 0x20 || byte == 0x7f)
-                {
-                    out += "\\x";
-                    out += HEX[byte >> 4];
-                    out += HEX[byte & 0x0f];
-                }
-                else
-                {
-                    out += static_cast<char>(byte);
-                }
-        }
-    }
-    if (kept < text.size())
-    {
-        out += "... (" + std::to_string(text.size()) + " bytes)";
-    }
-    return out;
 }
 
 /// What a per-document error line may say about the document: never its content.
@@ -164,7 +110,10 @@ inline BulkEntryMetadata bulkEntryMetadata(std::string_view entry)
 constexpr auto HTTP_VERSION_CONFLICT {409};
 constexpr auto HTTP_CONTENT_LENGTH {413};
 constexpr auto HTTP_TOO_MANY_REQUESTS {429};
+constexpr auto HTTP_INTERNAL_SERVER_ERROR {500};
+constexpr auto HTTP_BAD_GATEWAY {502};
 constexpr auto HTTP_SERVICE_UNAVAILABLE {503};
+constexpr auto HTTP_GATEWAY_TIMEOUT {504};
 
 // Overhead is the fixed JSON scaffolding for one bulk item:
 // {"index":{"_index":"<index>","id":"<id>"}}
@@ -214,11 +163,11 @@ template<typename TSelector,
          size_t RetryDelay = 1,
          size_t MaxSuccessCount = 5,
          size_t MaxRetryDelay = 15,
-         size_t MaxUnavailableRetries = 10>
+         size_t MaxServerErrorRetries = 10>
 class IndexerConnectorAsyncImpl final
 {
     static_assert(RetryDelay > 0, "RetryDelay must be greater than 0");
-    static_assert(MaxUnavailableRetries > 0, "MaxUnavailableRetries must be greater than 0");
+    static_assert(MaxServerErrorRetries > 0, "MaxServerErrorRetries must be greater than 0");
 
     SecureCommunication m_secureCommunication;
     std::unique_ptr<TSelector> m_selector;
@@ -230,22 +179,27 @@ class IndexerConnectorAsyncImpl final
     bool m_error413Logged {false};
     bool m_loggerDropLogged {false};
     size_t m_successCount {0};
-    /// Consecutive HTTP 503 answers to the _bulk request at the head of the queue. Reset by any
+    /// Consecutive HTTP 500 answers to the _bulk request at the head of the queue. Reset by any
     /// other HTTP outcome. Touched only from the processor and its callbacks, which run on the
     /// queue's dispatch thread, so it needs no synchronization.
-    size_t m_consecutiveUnavailable {0};
-    /// Discard log window (dispatch thread only, like m_consecutiveUnavailable): the first discard
+    size_t m_consecutiveServerErrors {0};
+    /// Discard log window (dispatch thread only, like m_consecutiveServerErrors): the first discard
     /// is logged with a WARN and opens the window; later ones are accumulated per cause and
     /// summarized at most once every m_discardSummaryInterval seconds.
     bool m_discardWindowOpen {false};
     std::chrono::steady_clock::time_point m_discardWindowStart {};
     size_t m_pendingDiscardEvents {0};
     size_t m_pendingDiscardBatches {0};
-    size_t m_pendingDiscard500 {0};
-    size_t m_pendingDiscard502 {0};
-    size_t m_pendingDiscard504 {0};
-    size_t m_pendingDiscard503Exhausted {0};
+    size_t m_pendingDiscard500Exhausted {0};
     size_t m_pendingDiscardOther {0};
+    /// Log window for batches kept and resent after a 502, 503 or 504 (dispatch thread only), same rules
+    /// as the discard window.
+    bool m_serverRetryWindowOpen {false};
+    std::chrono::steady_clock::time_point m_serverRetryWindowStart {};
+    size_t m_pendingServerRetries {0};
+    size_t m_pendingServerRetry502 {0};
+    size_t m_pendingServerRetry503 {0};
+    size_t m_pendingServerRetry504 {0};
     /// Requeue log window (dispatch thread only), same rules as the discard window: the first requeue
     /// is logged with a WARN that opens the window, later ones are summarized per cause.
     bool m_requeueWindowOpen {false};
@@ -262,7 +216,7 @@ class IndexerConnectorAsyncImpl final
     size_t m_pendingUnclassifiedBatches {0};
     /// Parser for the items of a bulk response that reports errors (dispatch thread only).
     simdjson::dom::parser m_bulkParser;
-    /// Deduplication WARN edge (dispatch thread only, like m_consecutiveUnavailable): armed until a
+    /// Deduplication WARN edge (dispatch thread only, like m_consecutiveServerErrors): armed until a
     /// bulk answer reports already applied `create` items, re-armed by an answer without any (see noteDeduplicated()).
     bool m_dedupArmed {true};
     /// `create` items answered with a per-item 409 version_conflict_engine_exception (already
@@ -490,7 +444,8 @@ public:
                 if (auto parseResult = parser.parse(data.m_response).get(parsedResponse);
                     parseResult != simdjson::SUCCESS)
                 {
-                    LOGFN_DEBUG2(m_logFn, "Failed to parse the indexer response %s", data.m_response.c_str());
+                    LOGFN_DEBUG2(
+                        m_logFn, "Failed to parse the indexer response %s", printableForLog(data.m_response).c_str());
                     return;
                 }
 
@@ -699,9 +654,10 @@ public:
                         m_successCount++;
                     }
 
-                    // Any HTTP answer other than 503 ends a run of consecutive 503s.
-                    m_consecutiveUnavailable = 0;
+                    // Any HTTP answer other than 500 ends a run of consecutive 500s.
+                    m_consecutiveServerErrors = 0;
                     maybeLogDiscardSummary();
+                    maybeLogServerRetrySummary();
                     maybeLogRequeueSummary();
                     maybeLogUnclassifiedSummary();
 
@@ -801,9 +757,18 @@ public:
                                                                  const long statusCode,
                                                                  const std::string& responseBody)
                 {
-                    if (statusCode == HTTP_CONTENT_LENGTH)
+                    if (isResponseTooLarge(error))
                     {
-                        m_consecutiveUnavailable = 0;
+                        // The indexer answered, so it processed the bulk; only the answer was refused
+                        // for its size. Resending would index the batch again, and its outcome per
+                        // item is unknown: account for it like any other answer that cannot be read.
+                        m_consecutiveServerErrors = 0;
+                        noteUnclassified("response larger than the limit", bulkSize);
+                        return;
+                    }
+                    else if (statusCode == HTTP_CONTENT_LENGTH)
+                    {
+                        m_consecutiveServerErrors = 0;
                         constexpr size_t MINIMAL_BULK_BYTES {4096};
                         LOGFN_DEBUG2(m_logFn, "Received 413 error (Payload Too Large). Reducing bulk threshold.");
                         const auto currentBulkMax = m_queue->bulkMaxBytes();
@@ -838,13 +803,13 @@ public:
                     }
                     else if (statusCode == HTTP_VERSION_CONFLICT)
                     {
-                        m_consecutiveUnavailable = 0;
+                        m_consecutiveServerErrors = 0;
                         LOGFN_DEBUG2(m_logFn, "Document version conflict, retrying with exponential backoff.");
                         throw IndexerConnectorException(error);
                     }
                     else if (statusCode == HTTP_TOO_MANY_REQUESTS)
                     {
-                        m_consecutiveUnavailable = 0;
+                        m_consecutiveServerErrors = 0;
                         LOGFN_DEBUG2(m_logFn, "Too many requests, retrying with exponential backoff.");
                         throw IndexerConnectorException(error);
                     }
@@ -852,7 +817,7 @@ public:
                     {
                         // No HTTP response at all (timeout, connection refused, TLS failure):
                         // Discarding here would turn every transient outage into silent data loss.
-                        m_consecutiveUnavailable = 0;
+                        m_consecutiveServerErrors = 0;
                         LOGFN_DEBUG2(m_logFn,
                                      "Transport-level failure, no HTTP status received (code %ld): %s. "
                                      "Requeueing the batch for retry.",
@@ -860,38 +825,53 @@ public:
                                      error.c_str());
                         throw IndexerConnectorException(error);
                     }
-                    else if (statusCode == HTTP_SERVICE_UNAVAILABLE)
+                    else if (statusCode == HTTP_BAD_GATEWAY || statusCode == HTTP_SERVICE_UNAVAILABLE ||
+                             statusCode == HTTP_GATEWAY_TIMEOUT)
                     {
-                        // 503: the indexer refused the request (e.g. no master, shards unassigned) without
-                        // processing it, so it is safe to retry - but not forever. The queue requeues the
-                        // batch at the front, so consecutive 503s are answers to the same head batch.
+                        // 503: the indexer refused the request without processing it (no master, shards
+                        // unassigned). 502/504: a proxy lost the indexer or its answer, so the bulk may or
+                        // may not have been applied. All three describe an indexer that cannot be reached
+                        // right now, like a refused connection, and are retried the same way: with backoff
+                        // and no attempt limit. Resending a bulk that was applied is harmless for an action
+                        // that carries a document id (a `create` is answered with a per-item 409 and counted
+                        // as deduplicated, an `index` or `delete` repeats itself); only a data stream
+                        // document queued without an id is indexed twice.
+                        m_consecutiveServerErrors = 0;
+                        noteServerRetry(statusCode, bulkSize);
+                        throw IndexerConnectorException(error);
+                    }
+                    else if (statusCode == HTTP_INTERNAL_SERVER_ERROR)
+                    {
+                        // 500: the indexer failed while handling this request. It may be a passing fault
+                        // or this batch may trigger it every time, so it is resent, but not forever: a
+                        // batch that always fails would hold the head of the queue. The queue requeues the
+                        // batch at the front, so consecutive 500s are answers to the same head batch.
                         // Accepted imprecision: if the bulk threshold changes between attempts or the head
                         // absorbs newer items, the discarded batch may hold items tried fewer times.
-                        if (++m_consecutiveUnavailable < MaxUnavailableRetries)
+                        if (++m_consecutiveServerErrors < MaxServerErrorRetries)
                         {
                             LOGFN_DEBUG2(m_logFn,
-                                         "Service unavailable (attempt %zu of %zu), retrying with exponential "
+                                         "Internal server error (attempt %zu of %zu), retrying with exponential "
                                          "backoff.",
-                                         m_consecutiveUnavailable,
-                                         MaxUnavailableRetries);
+                                         m_consecutiveServerErrors,
+                                         MaxServerErrorRetries);
                             throw IndexerConnectorException(error);
                         }
                         // Retries exhausted: discard. Note the queue's backoff stays high after this
-                        // discard (only reportHealthyResponse() resets it, and a 503 is not a healthy
+                        // discard (only reportHealthyResponse() resets it, and a 500 is not a healthy
                         // response), and each retry also waits for the next flush (the requeued batch
-                        // does not fill the bulk threshold). Under a persistent 503 each following batch
-                        // takes about (MaxUnavailableRetries - 1) x (max retry delay + flush interval) to
+                        // does not fill the bulk threshold). Under a persistent 500 each following batch
+                        // takes about (MaxServerErrorRetries - 1) x (max retry delay + flush interval) to
                         // be discarded, not the ramp-up time of the first one.
-                        m_consecutiveUnavailable = 0;
+                        m_consecutiveServerErrors = 0;
                         discardBatch(statusCode, bulkSize, error, responseBody, true);
                         return;
                     }
                     else
                     {
-                        // 500, 502, 504 and any other status: not retried. 502/504 may mean the indexer
-                        // processed the bulk but the answer was lost; resending a data stream action without
-                        // an _id would duplicate documents. The engine now sends an _id, but the policy is kept.
-                        m_consecutiveUnavailable = 0;
+                        // Any other status (a 4xx the request itself earned, an unexpected 3xx or 5xx):
+                        // resending the same request cannot change the answer.
+                        m_consecutiveServerErrors = 0;
                         discardBatch(statusCode, bulkSize, error, responseBody, false);
                     }
                 };
@@ -901,11 +881,13 @@ public:
                 url += "/_bulk";
                 LOGFN_DEBUG2(m_logFn, "Bulk data: %zu bytes, %zu entries.", bulkData.size(), bulkSize);
 
-                m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                       .data = bulkData,
-                                                       .secureCommunication = m_secureCommunication},
-                                    PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
-                                    ConfigurationParameters {.timeout = m_requestTimeoutMs});
+                m_httpRequest->post(
+                    RequestParameters {
+                        .url = HttpURL(url), .data = bulkData, .secureCommunication = m_secureCommunication},
+                    PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
+                    ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                             .maxResponseSize = IndexerResponseLimits::MAX_BULK_RESPONSE_BYTES,
+                                             .followRedirects = false});
             },
             m_maxQueueBytes,
             m_bulkMaxBytes,
@@ -1188,7 +1170,7 @@ public:
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(response);
+                auto jsonResponse = parseIndexerJson(response);
 
                 if (!jsonResponse.contains("pit_id"))
                 {
@@ -1221,14 +1203,17 @@ public:
         {
             errorStatus = statusCode;
             errorMessage = "Failed to create PIT. Error: " + error + ", Status code: " + std::to_string(statusCode) +
-                           ", Response: " + responseBody;
+                           ", Response: " + indexerErrorBodyForLog(responseBody);
             LOGFN_DEBUG1(m_logFn, "%s", errorMessage.c_str());
         };
 
         // Execute the POST request synchronously
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
-                            PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
+            PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
 
         if (!success)
         {
@@ -1262,21 +1247,24 @@ public:
 
             const auto onSuccess = [this](const std::string& response)
             {
-                LOGFN_DEBUG2(m_logFn, "PIT successfully deleted. Response: %s", response.c_str());
+                LOGFN_DEBUG2(m_logFn, "PIT successfully deleted. Response: %s", printableForLog(response).c_str());
             };
 
             const auto onError =
                 [&pitId](const std::string& error, const long statusCode, const std::string& responseBody)
             {
-                throw IndexerConnectorException("Failed to delete PIT " + pitId + ". Error: " + error + ", Status: " +
-                                                std::to_string(statusCode) + ", Response: " + responseBody);
+                throw IndexerConnectorException("Failed to delete PIT " + pitId + ". Error: " + error +
+                                                ", Status: " + std::to_string(statusCode) +
+                                                ", Response: " + indexerErrorBodyForLog(responseBody));
             };
 
-            m_httpRequest->delete_(RequestParameters {.url = HttpURL(url),
-                                                      .data = deleteBody.dump(),
-                                                      .secureCommunication = m_secureCommunication},
-                                   PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
-                                   ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->delete_(
+                RequestParameters {
+                    .url = HttpURL(url), .data = deleteBody.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                         .followRedirects = false});
         }
         catch (const std::exception& e)
         {
@@ -1339,7 +1327,7 @@ public:
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(response);
+                auto jsonResponse = parseIndexerJson(response);
 
                 // Check if the response contains hits
                 if (!jsonResponse.contains("hits"))
@@ -1359,17 +1347,19 @@ public:
         const auto onError = [](const std::string& error, const long statusCode, const std::string& responseBody)
         {
             throw IndexerConnectorException("Search request failed with status " + std::to_string(statusCode) + ": " +
-                                                error + ". Response: " + responseBody,
+                                                error + ". Response: " + indexerErrorBodyForLog(responseBody),
                                             IndexerConnectorException::Category::Other,
                                             statusCode);
         };
 
         // Execute the POST request synchronously
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                               .data = requestBody.dump(),
-                                               .secureCommunication = m_secureCommunication},
-                            PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {
+                .url = HttpURL(url), .data = requestBody.dump(), .secureCommunication = m_secureCommunication},
+            PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
+                                     .followRedirects = false});
 
         if (!success)
         {
@@ -1430,7 +1420,7 @@ public:
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(responseBody);
+                auto jsonResponse = parseIndexerJson(responseBody);
 
                 // Check if the response contains hits
                 if (!jsonResponse.contains("hits"))
@@ -1451,17 +1441,19 @@ public:
         auto onError = [](const std::string& error, const long statusCode, const std::string& responseBody)
         {
             throw IndexerConnectorException("Search request failed with status " + std::to_string(statusCode) + ": " +
-                                                error + ". Response: " + responseBody,
+                                                error + ". Response: " + indexerErrorBodyForLog(responseBody),
                                             IndexerConnectorException::Category::Other,
                                             statusCode);
         };
 
         // Execute the POST request synchronously
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                               .data = requestBody.dump(),
-                                               .secureCommunication = m_secureCommunication},
-                            PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {
+                .url = HttpURL(url), .data = requestBody.dump(), .secureCommunication = m_secureCommunication},
+            PostRequestParametersRValue {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
+                                     .followRedirects = false});
 
         if (!success)
         {
@@ -1759,7 +1751,7 @@ private:
      * @param events Number of events in the discarded batch.
      * @param error Error message of the request.
      * @param responseBody Body of the response (logged at DEBUG2 only).
-     * @param exhausted True when the batch is discarded after MaxUnavailableRetries consecutive 503.
+     * @param exhausted True when the batch is discarded after MaxServerErrorRetries consecutive 500.
      */
     void discardBatch(const long statusCode,
                       const size_t events,
@@ -1771,7 +1763,7 @@ private:
 
         LOGFN_DEBUG1(
             m_logFn, "Bulk request discarded: HTTP %ld, %zu event(s), error: %s.", statusCode, events, error.c_str());
-        LOGFN_DEBUG2(m_logFn, "Discarded bulk response body: %s", responseBody.c_str());
+        LOGFN_DEBUG2(m_logFn, "Discarded bulk response body: %s", printableForLog(responseBody).c_str());
 
         if (!m_discardWindowOpen)
         {
@@ -1782,7 +1774,7 @@ private:
                            "Further discards are summarized every %zu seconds.",
                            events,
                            statusCode,
-                           MaxUnavailableRetries,
+                           MaxServerErrorRetries,
                            m_discardSummaryInterval);
             }
             else
@@ -1803,19 +1795,7 @@ private:
         ++m_pendingDiscardBatches;
         if (exhausted)
         {
-            m_pendingDiscard503Exhausted += events;
-        }
-        else if (statusCode == 500)
-        {
-            m_pendingDiscard500 += events;
-        }
-        else if (statusCode == 502)
-        {
-            m_pendingDiscard502 += events;
-        }
-        else if (statusCode == 504)
-        {
-            m_pendingDiscard504 += events;
+            m_pendingDiscard500Exhausted += events;
         }
         else
         {
@@ -1853,24 +1833,104 @@ private:
         }
 
         LOGFN_WARN(m_logFn,
-                   "Discards continue: %zu event(s) in %zu batch(es) in the last %lld seconds (HTTP 500: %zu, "
-                   "502: %zu, 504: %zu, 503 retries exhausted: %zu, other: %zu).",
+                   "Discards continue: %zu event(s) in %zu batch(es) in the last %lld seconds (HTTP 500 retries "
+                   "exhausted: %zu, other: %zu).",
                    m_pendingDiscardEvents,
                    m_pendingDiscardBatches,
                    static_cast<long long>(elapsed.count()),
-                   m_pendingDiscard500,
-                   m_pendingDiscard502,
-                   m_pendingDiscard504,
-                   m_pendingDiscard503Exhausted,
+                   m_pendingDiscard500Exhausted,
                    m_pendingDiscardOther);
 
         m_pendingDiscardEvents = 0;
         m_pendingDiscardBatches = 0;
-        m_pendingDiscard500 = 0;
-        m_pendingDiscard502 = 0;
-        m_pendingDiscard504 = 0;
-        m_pendingDiscard503Exhausted = 0;
+        m_pendingDiscard500Exhausted = 0;
         m_pendingDiscardOther = 0;
         m_discardWindowStart = now;
+    }
+
+    /**
+     * @brief Logs a batch kept and resent after a 502, 503 or 504: one WARN that opens a window plus,
+     * while such answers continue, a summary at most once every m_discardSummaryInterval seconds (see
+     * maybeLogServerRetrySummary()). Nothing is lost here; the line is what tells an operator why the
+     * queue is not draining. Dispatch thread only.
+     *
+     * @param statusCode HTTP status of the _bulk response.
+     * @param events Number of events in the batch that stays queued.
+     */
+    void noteServerRetry(const long statusCode, const size_t events)
+    {
+        LOGFN_DEBUG2(m_logFn,
+                     "Bulk request answered HTTP %ld, %zu event(s) kept, retrying with exponential backoff.",
+                     statusCode,
+                     events);
+
+        if (!m_serverRetryWindowOpen)
+        {
+            LOGFN_WARN(m_logFn,
+                       "Indexer answered a bulk request with HTTP %ld: its %zu event(s) stay queued and are sent "
+                       "again with backoff until the indexer accepts them. Further occurrences are summarized every "
+                       "%zu seconds.",
+                       statusCode,
+                       events,
+                       m_discardSummaryInterval);
+            m_serverRetryWindowOpen = true;
+            m_serverRetryWindowStart = std::chrono::steady_clock::now();
+            return;
+        }
+
+        ++m_pendingServerRetries;
+        if (statusCode == HTTP_BAD_GATEWAY)
+        {
+            ++m_pendingServerRetry502;
+        }
+        else if (statusCode == HTTP_GATEWAY_TIMEOUT)
+        {
+            ++m_pendingServerRetry504;
+        }
+        else
+        {
+            ++m_pendingServerRetry503;
+        }
+
+        maybeLogServerRetrySummary();
+    }
+
+    /// Closes the server-retry log window after m_discardSummaryInterval seconds, with a summary when
+    /// more such answers arrived in it (see maybeLogDiscardSummary()). Dispatch thread only.
+    void maybeLogServerRetrySummary()
+    {
+        if (!m_serverRetryWindowOpen)
+        {
+            return;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(now - m_serverRetryWindowStart);
+        if (elapsed < std::chrono::seconds(m_discardSummaryInterval))
+        {
+            return;
+        }
+
+        if (m_pendingServerRetries == 0)
+        {
+            m_serverRetryWindowOpen = false;
+            return;
+        }
+
+        LOGFN_WARN(m_logFn,
+                   "Bulk requests are still being refused and resent: %zu attempt(s) in the last %lld seconds "
+                   "(HTTP 502: %zu, 503: %zu, 504: %zu). %llu byte(s) wait in the queue.",
+                   m_pendingServerRetries,
+                   static_cast<long long>(elapsed.count()),
+                   m_pendingServerRetry502,
+                   m_pendingServerRetry503,
+                   m_pendingServerRetry504,
+                   static_cast<unsigned long long>(m_queue->byteSize()));
+
+        m_pendingServerRetries = 0;
+        m_pendingServerRetry502 = 0;
+        m_pendingServerRetry503 = 0;
+        m_pendingServerRetry504 = 0;
+        m_serverRetryWindowStart = now;
     }
 };

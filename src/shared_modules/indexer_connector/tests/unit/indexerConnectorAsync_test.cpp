@@ -42,7 +42,7 @@ using IndexerConnectorAsyncImplSmallBulkNoFlushInterval =
     IndexerConnectorAsyncImpl<MockServerSelector, MockHTTPRequest, 5, 0, 1>;
 // Large template bulk (25000) with a 5-second flush timer and a minimal (1s) retry delay.
 using IndexerConnectorAsyncImplLargeBulk = IndexerConnectorAsyncImpl<MockServerSelector, MockHTTPRequest, 25000, 5, 1>;
-// One item per batch, and a batch is discarded after 2 consecutive HTTP 503 answers.
+// One item per batch, and a batch is discarded after 2 consecutive HTTP 500 answers.
 using IndexerConnectorAsyncImplSmallBulkTwoUnavailable =
     IndexerConnectorAsyncImpl<MockServerSelector, MockHTTPRequest, 5, 5, 1, 5, 15, 2>;
 // Bulk threshold far above a few small documents and a 1-second flush timer: documents pushed back
@@ -2275,8 +2275,9 @@ TEST_F(IndexerConnectorAsyncTest, RequeueWarningsAreRateLimited)
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Requeues continue:"), 1u);
 }
 
-// A 500 is not retried: each batch is sent once, discarded and counted.
-TEST_F(IndexerConnectorAsyncTest, HandleError500InternalServerError)
+// A status that resending cannot change (here a 400) is not retried: each batch is sent once,
+// discarded and counted.
+TEST_F(IndexerConnectorAsyncTest, HandleError400BadRequestIsNotRetried)
 {
     constexpr int BATCHES {3};
 
@@ -2296,7 +2297,7 @@ TEST_F(IndexerConnectorAsyncTest, HandleError500InternalServerError)
                 const int currentCall = ++callIndex;
                 this->receivedData.push_back(postedData(requestParams));
 
-                answerError(postParams, "Internal Server Error", 500);
+                answerError(postParams, "Bad Request", 400);
                 // Fulfilled once, after onError returned (the discard is already counted).
                 if (currentCall == BATCHES)
                 {
@@ -2313,78 +2314,49 @@ TEST_F(IndexerConnectorAsyncTest, HandleError500InternalServerError)
     }
 
     ASSERT_EQ(lastCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-        << "Timeout waiting for the internal server error handling";
+        << "Timeout waiting for the bad request handling";
 
     EXPECT_EQ(callCount, BATCHES);
     for (int i = 0; i < BATCHES; ++i)
     {
         EXPECT_EQ(countPostsWith(receivedData, "value" + std::to_string(i)), 1u)
-            << "value" << i << " must be sent exactly once (a 500 is not retried)";
+            << "value" << i << " must be sent exactly once (a 400 is not retried)";
     }
     EXPECT_EQ(connector.getDroppedEvents(), static_cast<uint64_t>(BATCHES));
 }
 
-// 502 (like 504) may mean OpenSearch actually processed the bulk but the response never made it
-// back - retrying would risk indexing the same documents twice (data streams have no _id to dedupe
-// on), so it must NOT be retried: the batch is discarded and counted. 503 (like 429 and connection
-// errors) means the request was rejected before processing, so it IS retried (up to a limit).
-TEST_F(IndexerConnectorAsyncTest, HandleBadGatewayIsNotRetried)
+// A 502 says a proxy lost the indexer or its answer: the bulk may or may not have been applied. The batch
+// is kept and resent, like after a refused connection. Resending an applied bulk is harmless for actions
+// that carry a document id (a `create` is answered with a per-item 409 and counted as deduplicated).
+TEST_F(IndexerConnectorAsyncTest, BadGatewayIsRetriedUntilSuccess)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
 
-    std::promise<void> secondCallPromise;
-    std::future<void> secondCallFuture = secondCallPromise.get_future();
+    std::promise<void> thirdCallPromise;
+    std::future<void> thirdCallFuture = thirdCallPromise.get_future();
     std::atomic<int> callIndex {0};
 
     EXPECT_CALL(mockHttpRequest, post(_, _, _))
         .WillRepeatedly(Invoke(
-            [this, &secondCallPromise, &callIndex](
+            [this, &thirdCallPromise, &callIndex](
                 RequestParamsVariant requestParams, auto postParams, ConfigurationParameters)
             {
                 this->callCount++;
                 const int currentCall = ++callIndex;
-
-                std::string data;
-                if (std::holds_alternative<TRequestParameters<std::string>>(requestParams))
-                {
-                    data = std::get<TRequestParameters<std::string>>(requestParams).data;
-                }
-                else if (std::holds_alternative<TRequestParameters<std::string_view>>(requestParams))
-                {
-                    data = std::get<TRequestParameters<std::string_view>>(requestParams).data;
-                }
-                else
-                {
-                    data = std::get<TRequestParameters<nlohmann::json>>(requestParams).data.dump();
-                }
-                this->receivedData.push_back(data);
+                this->receivedData.push_back(postedData(requestParams));
 
                 if (currentCall == 1)
                 {
-                    if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
-                    {
-                        std::get<TPostRequestParameters<const std::string&>>(postParams)
-                            .onError("Bad Gateway", 502, "");
-                    }
-                    else
-                    {
-                        std::get<TPostRequestParameters<std::string&&>>(postParams).onError("Bad Gateway", 502, "");
-                    }
+                    answerError(postParams, "Bad Gateway", 502);
                 }
                 else
                 {
-                    if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
+                    answerSuccess(postParams);
+                    if (currentCall == 3)
                     {
-                        std::get<TPostRequestParameters<const std::string&>>(postParams)
-                            .onSuccess(R"({"took":1,"errors":false,"items":[]})");
+                        thirdCallPromise.set_value();
                     }
-                    else
-                    {
-                        std::get<TPostRequestParameters<std::string&&>>(postParams)
-                            .onSuccess(R"({"took":1,"errors":false,"items":[]})");
-                    }
-                    secondCallPromise.set_value();
                 }
             }));
 
@@ -2394,30 +2366,31 @@ TEST_F(IndexerConnectorAsyncTest, HandleBadGatewayIsNotRetried)
     connector.bulkIndex("id0", "index1", R"({"field":"value0"})");
     connector.bulkIndex("id1", "index1", R"({"field":"value1"})");
 
-    ASSERT_EQ(secondCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-        << "Timeout waiting for the second (unrelated) bulk";
+    ASSERT_EQ(thirdCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "Timeout waiting for the batch after the resent one";
 
-    EXPECT_EQ(callCount, 2);
-    ASSERT_GE(receivedData.size(), 2);
+    EXPECT_EQ(callCount, 3);
+    ASSERT_EQ(receivedData.size(), 3);
     EXPECT_NE(receivedData[0].find("value0"), std::string::npos);
-    EXPECT_EQ(receivedData[1].find("value0"), std::string::npos) << "value0 should not have been retried after a 502";
-    EXPECT_NE(receivedData[1].find("value1"), std::string::npos);
-    EXPECT_EQ(connector.getDroppedEvents(), 1u) << "the discarded 502 batch must be counted";
+    EXPECT_EQ(receivedData[1], receivedData[0])
+        << "the batch answered 502 must be resent unchanged, ahead of newer data";
+    EXPECT_NE(receivedData[2].find("value1"), std::string::npos);
+    EXPECT_EQ(connector.getDroppedEvents(), 0u) << "a 502 loses nothing";
 }
 
-// 504, like 502, is discarded (and counted), never retried.
-TEST_F(IndexerConnectorAsyncTest, GatewayTimeoutIsNotRetried)
+// 504, like 502, keeps the batch and resends it.
+TEST_F(IndexerConnectorAsyncTest, GatewayTimeoutIsRetriedUntilSuccess)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
 
-    std::promise<void> secondCallPromise;
-    std::future<void> secondCallFuture = secondCallPromise.get_future();
+    std::promise<void> thirdCallPromise;
+    std::future<void> thirdCallFuture = thirdCallPromise.get_future();
     std::atomic<int> callIndex {0};
 
     EXPECT_CALL(mockHttpRequest, post(_, _, _))
         .WillRepeatedly(Invoke(
-            [this, &secondCallPromise, &callIndex](
+            [this, &thirdCallPromise, &callIndex](
                 RequestParamsVariant requestParams, auto postParams, ConfigurationParameters)
             {
                 this->callCount++;
@@ -2431,9 +2404,9 @@ TEST_F(IndexerConnectorAsyncTest, GatewayTimeoutIsNotRetried)
                 else
                 {
                     answerSuccess(postParams);
-                    if (currentCall == 2)
+                    if (currentCall == 3)
                     {
-                        secondCallPromise.set_value();
+                        thirdCallPromise.set_value();
                     }
                 }
             }));
@@ -2444,15 +2417,16 @@ TEST_F(IndexerConnectorAsyncTest, GatewayTimeoutIsNotRetried)
     connector.bulkIndex("id0", "index1", R"({"field":"value0"})");
     connector.bulkIndex("id1", "index1", R"({"field":"value1"})");
 
-    ASSERT_EQ(secondCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
-        << "Timeout waiting for the second (unrelated) bulk";
+    ASSERT_EQ(thirdCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "Timeout waiting for the batch after the resent one";
 
-    EXPECT_EQ(callCount, 2);
-    ASSERT_GE(receivedData.size(), 2);
+    EXPECT_EQ(callCount, 3);
+    ASSERT_EQ(receivedData.size(), 3);
     EXPECT_NE(receivedData[0].find("value0"), std::string::npos);
-    EXPECT_EQ(receivedData[1].find("value0"), std::string::npos) << "value0 should not have been retried after a 504";
-    EXPECT_NE(receivedData[1].find("value1"), std::string::npos);
-    EXPECT_EQ(connector.getDroppedEvents(), 1u) << "the discarded 504 batch must be counted";
+    EXPECT_EQ(receivedData[1], receivedData[0])
+        << "the batch answered 504 must be resent unchanged, ahead of newer data";
+    EXPECT_NE(receivedData[2].find("value1"), std::string::npos);
+    EXPECT_EQ(connector.getDroppedEvents(), 0u) << "a 504 loses nothing";
 }
 
 // A 503 means the indexer rejected the bulk before processing it: the same batch is resent and
@@ -2503,9 +2477,9 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableIsRetriedUntilSuccess)
     EXPECT_EQ(connector.getDroppedEvents(), 0u);
 }
 
-// After MaxUnavailableRetries (2 here) consecutive 503 answers the head batch is discarded and
-// counted, and the next batch goes out.
-TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableIsDiscardedAfterRetryLimit)
+// After MaxServerErrorRetries (2 here) consecutive 500 answers the head batch is discarded and
+// counted, and the next batch goes out: a batch the indexer fails on every time must not hold the queue.
+TEST_F(IndexerConnectorAsyncTest, InternalServerErrorIsDiscardedAfterRetryLimit)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
@@ -2525,7 +2499,7 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableIsDiscardedAfterRetryLimit)
 
                 if (data.find("valueA") != std::string::npos)
                 {
-                    answerError(postParams, "Service Unavailable", 503);
+                    answerError(postParams, "Internal Server Error", 500);
                 }
                 else
                 {
@@ -2547,16 +2521,74 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableIsDiscardedAfterRetryLimit)
         << "Timeout waiting for the batch after the discarded one";
 
     EXPECT_EQ(callCount, 3);
-    EXPECT_EQ(countPostsWith(receivedData, "valueA"), 2u) << "the 503 batch must be sent exactly twice";
+    EXPECT_EQ(countPostsWith(receivedData, "valueA"), 2u) << "the 500 batch must be sent exactly twice";
     EXPECT_EQ(countPostsWith(receivedData, "valueB"), 1u);
     ASSERT_FALSE(receivedData.empty());
     EXPECT_NE(receivedData.back().find("valueB"), std::string::npos) << "valueA must not be sent after valueB";
     EXPECT_EQ(connector.getDroppedEvents(), 1u);
 }
 
-// Any non-503 HTTP outcome resets the consecutive-503 counter: 503, 200, 503, 200 with a limit of 2
+// A 503 is not counted against that limit: the indexer refused the bulk without processing it, so the batch
+// is resent for as long as it takes. Three 503 answers with a limit of 2 discard nothing.
+TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableIsNotDiscardedAtTheRetryLimit)
+{
+    constexpr int UNAVAILABLE_ANSWERS {3};
+
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::promise<void> otherBatchPromise;
+    std::future<void> otherBatchFuture = otherBatchPromise.get_future();
+    std::atomic<bool> otherBatchSent {false};
+    std::atomic<int> callIndex {0};
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [this, &otherBatchPromise, &otherBatchSent, &callIndex](
+                RequestParamsVariant requestParams, auto postParams, ConfigurationParameters)
+            {
+                this->callCount++;
+                const int currentCall = ++callIndex;
+                const auto data = postedData(requestParams);
+                this->receivedData.push_back(data);
+
+                if (currentCall <= UNAVAILABLE_ANSWERS)
+                {
+                    answerError(postParams, "Service Unavailable", 503);
+                    return;
+                }
+
+                answerSuccess(postParams);
+                if (data.find("valueB") != std::string::npos && !otherBatchSent.exchange(true))
+                {
+                    otherBatchPromise.set_value();
+                }
+            }));
+
+    // The backoff is capped at 1 second so the three pauses stay short.
+    auto fastRetryConfig = config;
+    fastRetryConfig["max_retry_delay_seconds"] = 1;
+    IndexerConnectorAsyncImplSmallBulkTwoUnavailable connector(
+        fastRetryConfig, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    connector.bulkIndex("idA", "index1", R"({"field":"valueA"})");
+    connector.bulkIndex("idB", "index1", R"({"field":"valueB"})");
+
+    ASSERT_EQ(otherBatchFuture.wait_for(std::chrono::seconds(20)), std::future_status::ready)
+        << "Timeout waiting for the batch after the resent one";
+
+    EXPECT_EQ(callCount, UNAVAILABLE_ANSWERS + 2);
+    EXPECT_EQ(countPostsWith(receivedData, "valueA"), static_cast<size_t>(UNAVAILABLE_ANSWERS + 1))
+        << "the 503 batch must be resent until it is accepted";
+    EXPECT_EQ(countPostsWith(receivedData, "valueB"), 1u);
+    ASSERT_FALSE(receivedData.empty());
+    EXPECT_NE(receivedData.back().find("valueB"), std::string::npos) << "valueA must not be sent after valueB";
+    EXPECT_EQ(connector.getDroppedEvents(), 0u);
+}
+
+// Any HTTP outcome other than a 500 resets the consecutive-500 counter: 500, 200, 500, 200 with a limit of 2
 // discards nothing.
-TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnOtherOutcome)
+TEST_F(IndexerConnectorAsyncTest, InternalServerErrorCounterResetsOnOtherOutcome)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
@@ -2576,7 +2608,7 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnOtherOutcome)
 
                 if (currentCall == 1 || currentCall == 3)
                 {
-                    answerError(postParams, "Service Unavailable", 503);
+                    answerError(postParams, "Internal Server Error", 500);
                 }
                 else
                 {
@@ -2608,8 +2640,8 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnOtherOutcome)
 
 namespace
 {
-    // Sends 4 one-item batches: the first is answered 503 twice (retries exhausted with the
-    // TwoUnavailable alias), the other three are answered 500. Returns once the 5th POST's
+    // Sends 4 one-item batches: the first is answered 500 twice (retries exhausted with the
+    // TwoUnavailable alias), the other three are answered 400. Returns once the 5th POST's
     // onError has returned.
     template<typename TConnector>
     void runRepeatedDiscards(TConnector& connector, std::atomic<int>& callIndex, std::future<void>& lastCallFuture)
@@ -2631,11 +2663,11 @@ namespace
             const int currentCall = ++callIndex;
             if (currentCall <= 2)
             {
-                answerError(postParams, "Service Unavailable", 503);
+                answerError(postParams, "Internal Server Error", 500);
             }
             else
             {
-                answerError(postParams, "Internal Server Error", 500);
+                answerError(postParams, "Bad Request", 400);
                 if (currentCall == 5)
                 {
                     lastCallPromise.set_value();
@@ -2668,7 +2700,7 @@ TEST_F(IndexerConnectorAsyncTest, RepeatedDiscardsLogOneWarning)
     runRepeatedDiscards(connector, callIndex, lastCallFuture);
 
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING,
-                                "Discarding 1 event(s): bulk request answered HTTP 503 on 2 consecutive attempts"),
+                                "Discarding 1 event(s): bulk request answered HTTP 500 on 2 consecutive attempts"),
               1u);
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding"), 1u) << "no WARN per discarded batch";
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue"), 0u);
@@ -2701,15 +2733,13 @@ TEST_F(IndexerConnectorAsyncTest, RepeatedDiscardsSummaryEveryInterval)
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding"), 1u);
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue"), 3u);
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue: 1 event(s) in 1 batch(es)"), 3u);
-    EXPECT_EQ(
-        logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 1, 502: 0, 504: 0, 503 retries exhausted: 0, other: 0)."),
-        3u)
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500 retries exhausted: 0, other: 1)."), 3u)
         << "each summary (the last one included) must report only the discards since the previous one";
     EXPECT_EQ(connector.getDroppedEvents(), 4u);
 }
 
 // A discarded batch counts every event it holds, not one per batch: 4 documents sent in a single
-// _bulk answered 500 add 4 to getDroppedEvents() and the WARN reports 4 events.
+// _bulk answered 400 add 4 to getDroppedEvents() and the WARN reports 4 events.
 TEST_F(IndexerConnectorAsyncTest, DiscardCountsEveryEventOfTheBatch)
 {
     constexpr int EVENTS {4};
@@ -2738,7 +2768,7 @@ TEST_F(IndexerConnectorAsyncTest, DiscardCountsEveryEventOfTheBatch)
                     firstPost = postedData(requestParams);
                 }
 
-                answerError(postParams, "Internal Server Error", 500);
+                answerError(postParams, "Bad Request", 400);
                 // Fulfilled once, after onError returned (the discard is already counted).
                 if (currentCall == 1)
                 {
@@ -2764,7 +2794,7 @@ TEST_F(IndexerConnectorAsyncTest, DiscardCountsEveryEventOfTheBatch)
     }
     EXPECT_EQ(callIndex.load(), 1) << "all the events must go out in a single POST";
     EXPECT_EQ(connector.getDroppedEvents(), static_cast<uint64_t>(EVENTS));
-    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding 4 event(s): bulk request answered HTTP 500"), 1u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding 4 event(s): bulk request answered HTTP 400"), 1u);
 }
 
 // A successful response after the summary interval with nothing pending closes the discard window:
@@ -2792,7 +2822,7 @@ TEST_F(IndexerConnectorAsyncTest, DiscardWindowClosesAfterAQuietInterval)
                 }
                 else
                 {
-                    answerError(postParams, "Internal Server Error", 500);
+                    answerError(postParams, "Bad Request", 400);
                     // Fulfilled once, after onError returned.
                     if (currentCall == 3)
                     {
@@ -2815,14 +2845,14 @@ TEST_F(IndexerConnectorAsyncTest, DiscardWindowClosesAfterAQuietInterval)
 
     EXPECT_EQ(callIndex.load(), 3);
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding"), 2u)
-        << "the 200 in between must close the window, so the second 500 opens a new one";
+        << "the 200 in between must close the window, so the second 400 opens a new one";
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue"), 0u);
     EXPECT_EQ(connector.getDroppedEvents(), 2u);
 }
 
-// A 429 (like 409, 413 and transport failures) also resets the consecutive-503 counter: 503, 429,
-// 503, 200 with a limit of 2 resends the same batch until the 200 and discards nothing.
-TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnTooManyRequests)
+// A 429 (like 409, 413, 502, 503, 504 and transport failures) also resets the consecutive-500 counter:
+// 500, 429, 500, 200 with a limit of 2 resends the same batch until the 200 and discards nothing.
+TEST_F(IndexerConnectorAsyncTest, InternalServerErrorCounterResetsOnTooManyRequests)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
@@ -2842,7 +2872,7 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnTooManyReques
 
                 if (currentCall == 1 || currentCall == 3)
                 {
-                    answerError(postParams, "Service Unavailable", 503);
+                    answerError(postParams, "Internal Server Error", 500);
                 }
                 else if (currentCall == 2)
                 {
@@ -2866,7 +2896,7 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnTooManyReques
     // Three backoff pauses (1-1.5 s, 1-2 s, 2-4 s) before the fourth POST.
     ASSERT_EQ(fourthCallFuture.wait_for(std::chrono::seconds(20)), std::future_status::ready)
         << "Timeout waiting for the fourth POST (the batch was discarded on the third, the 429 did not reset the "
-           "503 counter?)";
+           "500 counter?)";
 
     EXPECT_EQ(callCount, 4);
     ASSERT_EQ(receivedData.size(), 4);
@@ -2877,8 +2907,8 @@ TEST_F(IndexerConnectorAsyncTest, ServiceUnavailableCounterResetsOnTooManyReques
     EXPECT_EQ(connector.getDroppedEvents(), 0u);
 }
 
-// The consecutive-503 counter restarts after a batch is discarded: the next batch that keeps getting
-// 503 is sent MaxUnavailableRetries times too, not discarded at its first 503.
+// The consecutive-500 counter restarts after a batch is discarded: the next batch that keeps getting
+// 500 is sent MaxServerErrorRetries times too, not discarded at its first 500.
 TEST_F(IndexerConnectorAsyncTest, ConsecutiveExhaustedBatchesEachGetTheFullRetryLimit)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
@@ -2899,7 +2929,7 @@ TEST_F(IndexerConnectorAsyncTest, ConsecutiveExhaustedBatchesEachGetTheFullRetry
 
                 if (data.find("valueC") == std::string::npos)
                 {
-                    answerError(postParams, "Service Unavailable", 503);
+                    answerError(postParams, "Internal Server Error", 500);
                 }
                 else
                 {
@@ -2924,19 +2954,19 @@ TEST_F(IndexerConnectorAsyncTest, ConsecutiveExhaustedBatchesEachGetTheFullRetry
         << "Timeout waiting for the batch after the two discarded ones";
 
     EXPECT_EQ(callCount, 5);
-    EXPECT_EQ(countPostsWith(receivedData, "valueA"), 2u) << "A must be sent exactly MaxUnavailableRetries times";
+    EXPECT_EQ(countPostsWith(receivedData, "valueA"), 2u) << "A must be sent exactly MaxServerErrorRetries times";
     EXPECT_EQ(countPostsWith(receivedData, "valueB"), 2u)
-        << "B must get the full retry limit too, not inherit A's consecutive 503 count";
+        << "B must get the full retry limit too, not inherit A's consecutive 500 count";
     EXPECT_EQ(countPostsWith(receivedData, "valueC"), 1u);
     EXPECT_EQ(connector.getDroppedEvents(), 2u);
 }
 
-// Each summary attributes the discards since the previous one to their cause: 503 retries
-// exhausted, 502, 504 and any other status each land in their own bucket.
+// Each summary attributes the discards since the previous one to their cause: 500 retries exhausted in
+// one bucket, any other status in the other. A 502 or a 504 in between discards nothing.
 TEST_F(IndexerConnectorAsyncTest, DiscardSummaryCountsEachCause)
 {
-    // POSTs: 1-2 batch 0 (503 x2, exhausted: opens the window), 3-4 batch 1 (503 x2, exhausted),
-    // 5 batch 2 (502), 6 batch 3 (504), 7 batch 4 (400), 8 batch 5 (200).
+    // POSTs: 1-2 batch 0 (500 x2, exhausted: opens the window), 3-4 batch 1 (500 x2, exhausted),
+    // 5 batch 2 (502, kept), 6 batch 2 again (504, kept), 7 batch 2 again (400, discarded), 8 batch 3 (200).
     constexpr int LAST_CALL {8};
 
     // Installed before the connector: its threads log until the connector is destroyed.
@@ -2959,7 +2989,7 @@ TEST_F(IndexerConnectorAsyncTest, DiscardSummaryCountsEachCause)
 
                 if (currentCall <= 4)
                 {
-                    answerError(postParams, "Service Unavailable", 503);
+                    answerError(postParams, "Internal Server Error", 500);
                 }
                 else if (currentCall == 5)
                 {
@@ -2984,16 +3014,18 @@ TEST_F(IndexerConnectorAsyncTest, DiscardSummaryCountsEachCause)
                 }
             }));
 
-    // One document per batch, 2 consecutive 503 exhaust a batch, 0-second summary interval.
+    // One document per batch, 2 consecutive 500 exhaust a batch, 0-second summary interval. The backoff is
+    // capped at 1 second so the four pauses of this sequence stay short.
+    auto fastRetryConfig = config;
+    fastRetryConfig["max_retry_delay_seconds"] = 1;
     IndexerConnectorAsyncImplSmallBulkTwoUnavailable connector(
-        config, nullptr, &mockHttpRequest, std::move(mockSelector), "", std::nullopt, {}, 0);
+        fastRetryConfig, nullptr, &mockHttpRequest, std::move(mockSelector), "", std::nullopt, {}, 0);
 
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 4; ++i)
     {
         connector.bulkIndex("id" + std::to_string(i), "index1", R"({"field":"value)" + std::to_string(i) + R"("})");
     }
 
-    // Two backoff pauses (1-1.5 s and 2-4 s) before the second batch is discarded.
     ASSERT_EQ(lastCallFuture.wait_for(std::chrono::seconds(20)), std::future_status::ready)
         << "Timeout waiting for the eighth POST";
 
@@ -3001,34 +3033,24 @@ TEST_F(IndexerConnectorAsyncTest, DiscardSummaryCountsEachCause)
     ASSERT_EQ(receivedData.size(), static_cast<size_t>(LAST_CALL));
     EXPECT_EQ(countPostsWith(receivedData, "value0"), 2u);
     EXPECT_EQ(countPostsWith(receivedData, "value1"), 2u);
-    for (int i = 2; i < 6; ++i)
-    {
-        EXPECT_EQ(countPostsWith(receivedData, "value" + std::to_string(i)), 1u) << "value" << i;
-    }
+    EXPECT_EQ(countPostsWith(receivedData, "value2"), 3u) << "sent, resent after the 502, resent after the 504";
+    EXPECT_EQ(countPostsWith(receivedData, "value3"), 1u);
 
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING,
-                                "Discarding 1 event(s): bulk request answered HTTP 503 on 2 consecutive attempts"),
+                                "Discarding 1 event(s): bulk request answered HTTP 500 on 2 consecutive attempts"),
               1u);
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discarding"), 1u);
-    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue: 1 event(s) in 1 batch(es)"), 4u);
-    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue"), 4u);
-    EXPECT_EQ(
-        logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 0, 502: 0, 504: 0, 503 retries exhausted: 1, other: 0)."),
-        1u)
-        << "batch 1 (503 retries exhausted)";
-    EXPECT_EQ(
-        logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 0, 502: 1, 504: 0, 503 retries exhausted: 0, other: 0)."),
-        1u)
-        << "batch 2 (502)";
-    EXPECT_EQ(
-        logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 0, 502: 0, 504: 1, 503 retries exhausted: 0, other: 0)."),
-        1u)
-        << "batch 3 (504)";
-    EXPECT_EQ(
-        logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500: 0, 502: 0, 504: 0, 503 retries exhausted: 0, other: 1)."),
-        1u)
-        << "batch 4 (400)";
-    EXPECT_EQ(connector.getDroppedEvents(), 5u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue: 1 event(s) in 1 batch(es)"), 2u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Discards continue"), 2u);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500 retries exhausted: 1, other: 0)."), 1u)
+        << "batch 1 (500 retries exhausted)";
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 500 retries exhausted: 0, other: 1)."), 1u)
+        << "batch 2 (400)";
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Indexer answered a bulk request with HTTP 502"), 1u)
+        << "the first kept batch is announced once";
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "(HTTP 502: 0, 503: 0, 504: 1)."), 1u)
+        << "the 504 lands in the summary of the kept batches";
+    EXPECT_EQ(connector.getDroppedEvents(), 3u);
 }
 
 // Test async queue processing with small bulk size
@@ -5818,4 +5840,251 @@ TEST_F(IndexerConnectorAsyncTest, AppliedConflictInUnclassifiedResponseIsNotCoun
     EXPECT_EQ(connector.getDeduplicatedEvents(), 0u);
     EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, DEDUP_WARN_TAIL), 0u);
     EXPECT_EQ(log.posts(), 1u);
+}
+
+// =============================================================================
+// What the connector accepts from the indexer: size, depth, redirections, error text
+// =============================================================================
+
+namespace
+{
+    // Limits and redirection policy of one mocked request, captured by value: the ConfigurationParameters
+    // object itself must not outlive the call.
+    struct CapturedRequestConfig
+    {
+        size_t maxResponseSize {0};
+        bool followRedirects {true};
+        long timeout {0};
+    };
+
+    CapturedRequestConfig capture(const ConfigurationParameters& configParams)
+    {
+        return {configParams.maxResponseSize, configParams.followRedirects, configParams.timeout};
+    }
+
+    constexpr size_t MEBIBYTE {size_t {1024} * 1024};
+} // namespace
+
+// Every bulk request bounds the answer it keeps and refuses to follow a redirection: the request carries the
+// indexer credentials and the events.
+TEST_F(IndexerConnectorAsyncTest, BulkRequestBoundsItsAnswerAndFollowsNoRedirection)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::promise<CapturedRequestConfig> configPromise;
+    std::future<CapturedRequestConfig> configFuture = configPromise.get_future();
+    std::atomic<bool> captured {false};
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&configPromise, &captured](RequestParamsVariant, auto postParams, ConfigurationParameters configParams)
+            {
+                const auto requestConfig = capture(configParams);
+                answerSuccess(postParams);
+                if (!captured.exchange(true))
+                {
+                    configPromise.set_value(requestConfig);
+                }
+            }));
+
+    IndexerConnectorAsyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+    connector.bulkIndex("id0", "index1", R"({"field":"value0"})");
+
+    ASSERT_EQ(configFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    const auto requestConfig = configFuture.get();
+    EXPECT_EQ(requestConfig.maxResponseSize, 64 * MEBIBYTE);
+    EXPECT_FALSE(requestConfig.followRedirects);
+    EXPECT_EQ(requestConfig.timeout, 60000) << "the request timeout must still be set";
+}
+
+TEST_F(IndexerConnectorAsyncTest, PitAndSearchRequestsBoundTheirAnswersAndFollowNoRedirection)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::vector<CapturedRequestConfig> posts;
+    std::vector<CapturedRequestConfig> deletes;
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&posts](auto requestParams, const auto& postParams, const ConfigurationParameters& configParams)
+            {
+                posts.push_back(capture(configParams));
+                const auto url = postedUrl(requestParams);
+                answerBody(postParams,
+                           url.find("point_in_time") != std::string::npos
+                               ? R"({"pit_id":"p1","creation_time":1})"
+                               : R"({"hits":{"total":{"value":0,"relation":"eq"},"hits":[]}})");
+            }));
+    EXPECT_CALL(mockHttpRequest, delete_(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&deletes](auto /*requestParams*/, const auto& postParams, const ConfigurationParameters& configParams)
+            {
+                deletes.push_back(capture(configParams));
+                answerBody(postParams, R"({"pits":[]})");
+            }));
+
+    IndexerConnectorAsyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector), "limits");
+    nlohmann::json query = {{"match_all", nlohmann::json::object()}};
+    nlohmann::json sort = nlohmann::json::array({{{"_shard_doc", "asc"}}});
+
+    auto pit = connector.createPointInTime({"wazuh-index"}, "5m", false);
+    connector.search(pit, static_cast<std::size_t>(10), query, sort, std::nullopt, std::nullopt);
+    connector.search("wazuh-index", static_cast<std::size_t>(10), query, std::nullopt);
+    connector.deletePointInTime(pit);
+
+    ASSERT_EQ(posts.size(), 3u);
+    EXPECT_EQ(posts[0].maxResponseSize, MEBIBYTE) << "point in time creation";
+    EXPECT_EQ(posts[1].maxResponseSize, 128 * MEBIBYTE) << "search on a point in time";
+    EXPECT_EQ(posts[2].maxResponseSize, 128 * MEBIBYTE) << "search on an index";
+    ASSERT_EQ(deletes.size(), 1u);
+    EXPECT_EQ(deletes[0].maxResponseSize, MEBIBYTE) << "point in time deletion";
+    for (const auto& request : posts)
+    {
+        EXPECT_FALSE(request.followRedirects);
+    }
+    EXPECT_FALSE(deletes[0].followRedirects);
+}
+
+// A search answer nested deeper than the limit is refused before a DOM exists: the caller copies and
+// serialises what search() returns, and both recurse once per level.
+TEST_F(IndexerConnectorAsyncTest, SearchRefusesAnAnswerNestedTooDeep)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    // A valid search answer whose only hit carries 100000 nested arrays.
+    const std::string deepAnswer = R"({"hits":{"total":{"value":1},"hits":[{"_id":"d","_source":{"document":)" +
+                                   std::string(100000, '[') + std::string(100000, ']') + R"(}}]}})";
+
+    // The real transport reports an exception thrown by onSuccess through onError, as status -1.
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(2)
+        .WillRepeatedly(
+            Invoke([&deepAnswer](auto /*requestParams*/, const auto& postParams, const ConfigurationParameters&)
+                   { answerBody(postParams, deepAnswer); }));
+
+    IndexerConnectorAsyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector), "deep");
+    PointInTime pit("deep_pit", 100, "5m");
+    nlohmann::json query = {{"match_all", nlohmann::json::object()}};
+    nlohmann::json sort = nlohmann::json::array({{{"_shard_doc", "asc"}}});
+
+    try
+    {
+        connector.search(pit, static_cast<std::size_t>(10), query, sort, std::nullopt, std::nullopt);
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), ::testing::HasSubstr("response nested deeper than 256 levels"));
+    }
+
+    EXPECT_THROW(connector.search("wazuh-index", static_cast<std::size_t>(10), query, std::nullopt),
+                 IndexerConnectorException);
+}
+
+TEST_F(IndexerConnectorAsyncTest, CreatePointInTimeRefusesAnAnswerNestedTooDeep)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    const std::string deepAnswer =
+        R"({"pit_id":"p1","creation_time":1,"x":)" + std::string(100000, '[') + std::string(100000, ']') + "}";
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke([&deepAnswer](auto /*requestParams*/, const auto& postParams, const ConfigurationParameters&)
+                         { answerBody(postParams, deepAnswer); }));
+
+    IndexerConnectorAsyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector), "deep-pit");
+
+    EXPECT_THROW(connector.createPointInTime({"wazuh-index"}, "5m", false), IndexerConnectorException);
+}
+
+// The exception of a failed read is logged at WARN by the callers: of the indexer's body it carries the error
+// type and reason only, on one line.
+TEST_F(IndexerConnectorAsyncTest, SearchFailureCarriesABoundedSingleLineErrorBody)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    const std::string body =
+        "{\"error\":{\"root_cause\":[{\"type\":\"search_phase_execution_exception\",\"reason\":\"" +
+        std::string(8192, 'c') +
+        "\"}],\"type\":\"search_phase_execution_exception\","
+        "\"reason\":\"all shards failed\\n2026/01/01 00:00:00 forged line\"},\"status\":500}";
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke([&body](auto /*requestParams*/, const auto& postParams, const ConfigurationParameters&)
+                         { answerError(postParams, "Server error", 500, body); }));
+
+    IndexerConnectorAsyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector), "err-body");
+    PointInTime pit("err_pit", 100, "5m");
+    nlohmann::json query = {{"match_all", nlohmann::json::object()}};
+    nlohmann::json sort = nlohmann::json::array({{{"_shard_doc", "asc"}}});
+
+    try
+    {
+        connector.search(pit, static_cast<std::size_t>(10), query, sort, std::nullopt, std::nullopt);
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        const std::string message {e.what()};
+        EXPECT_EQ(e.statusCode(), 500);
+        EXPECT_THAT(message, ::testing::HasSubstr("Search request failed with status 500: Server error. Response: {"));
+        EXPECT_THAT(message, ::testing::HasSubstr(R"("type":"search_phase_execution_exception")"));
+        EXPECT_THAT(message, ::testing::HasSubstr(R"(all shards failed\n2026/01/01)"));
+        EXPECT_EQ(message.find('\n'), std::string::npos);
+        EXPECT_LT(message.size(), 600u) << "the root cause repeated in the body must not be carried";
+    }
+}
+
+// An answer larger than the limit means the indexer did process the bulk: the batch is not sent again, and
+// since its outcome per item cannot be read it is reported like any other unreadable answer.
+TEST_F(IndexerConnectorAsyncTest, BulkAnswerLargerThanTheLimitIsNotResent)
+{
+    ScopedLogCapture logs;
+
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::promise<void> secondCallPromise;
+    std::future<void> secondCallFuture = secondCallPromise.get_future();
+    std::atomic<int> callIndex {0};
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [this, &secondCallPromise, &callIndex](
+                RequestParamsVariant requestParams, auto postParams, ConfigurationParameters)
+            {
+                const int currentCall = ++callIndex;
+                this->receivedData.push_back(postedData(requestParams));
+
+                if (currentCall == 1)
+                {
+                    // What the transport reports when the size limit of the request is crossed.
+                    answerError(postParams, "Response body exceeds the maximum size of 67108864 bytes", -1);
+                }
+                else
+                {
+                    answerSuccess(postParams);
+                    if (currentCall == 2)
+                    {
+                        secondCallPromise.set_value();
+                    }
+                }
+            }));
+
+    IndexerConnectorAsyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    connector.bulkIndex("id0", "index1", R"({"field":"value0"})");
+    connector.bulkIndex("id1", "index1", R"({"field":"value1"})");
+
+    ASSERT_EQ(secondCallFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready)
+        << "Timeout waiting for the second bulk";
+
+    ASSERT_GE(receivedData.size(), 2u);
+    EXPECT_EQ(countPostsWith(receivedData, "value0"), 1u) << "the batch whose answer was refused must not be resent";
+    EXPECT_NE(receivedData[1].find("value1"), std::string::npos);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "could not be classified (response larger than the limit)"), 1u);
 }
