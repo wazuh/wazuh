@@ -6,7 +6,8 @@
 -->
 
 <!--
-  MongoDB legacy text log format (< 4.4):
+  MongoDB legacy text log format, written by MongoDB 3.0 to 4.2 (MongoDB 4.4
+  and later write JSON logs, which these decoders do not cover):
     <timestamp> <severity> <component> [<context>] <message>
 
   The pre-decoder consumes "<timestamp> <severity> " as the syslog timestamp
@@ -16,7 +17,9 @@
   leaves a leading space before the component.
 
   Client addresses can be IPv4 or IPv6, with or without a port. An IPv6
-  address in brackets ("[::1]:5000") is stored without the brackets. The
+  address in brackets ("[::1]:5000") is stored without the brackets. A failed
+  authentication through the unix socket ("anonymous unix socket:27017") has
+  no srcip. The
   regexes use a PCRE2 branch reset group, (?|...|...), so every alternative
   fills the same srcip and srcport captures.
 
@@ -33,12 +36,13 @@
 
 <!--
 2017-03-27T19:32:31.916+0200 I ACCESS   [conn10000] Successfully authenticated as principal snapshots on myUser
+2019-11-14T10:46:42.123+0000 I  ACCESS   [conn12] Successfully authenticated as principal bob on admin from client 10.0.0.5:51234
 -->
 <decoder name="mongodb-successauth">
     <parent>mongodb</parent>
     <prematch type="pcre2" offset="after_parent">^Successfully authenticated</prematch>
-    <regex type="pcre2">^\s*(\S+)\s+\[([^\]]+)\] Successfully authenticated as principal (.+?) on (\S+)</regex>
-    <order>mongodb.component,mongodb.context,srcuser,mongodb.database</order>
+    <regex type="pcre2">^\s*(\S+)\s+\[([^\]]+)\] Successfully authenticated as principal (.+?) on (\S+)(?: from client (?|\[([^\]\s]+)\]:(\d+)|([^\s:\[\]]+):(\d+)))?</regex>
+    <order>mongodb.component,mongodb.context,srcuser,mongodb.database,srcip,srcport</order>
 </decoder>
 
 
@@ -71,7 +75,7 @@
 <decoder name="mongodb-authfailed">
     <parent>mongodb</parent>
     <prematch type="pcre2" offset="after_parent">^(?:\S+ )+authentication failed for</prematch>
-    <regex type="pcre2">^\s*(\S+)\s+\[([^\]]+)\] (?:\S+ )+authentication failed for (.+?) on (\S+) from client (?|\[([^\]\s]+)\](?::(\d+))?|([^\s:\[\]]+)(?::(\d+))?|(\S+)) ;</regex>
+    <regex type="pcre2">^\s*(\S+)\s+\[([^\]]+)\] (?:\S+ )+authentication failed for (.+?) on (\S+) from client (?|\[([^\]\s]+)\](?::(\d+))?|anonymous unix socket\S*|([^\s:\[\]]+)(?::(\d+))?|(\S+)) ;</regex>
     <order>mongodb.component,mongodb.context,srcuser,mongodb.database,srcip,srcport</order>
 </decoder>
 
