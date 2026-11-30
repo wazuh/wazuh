@@ -7,10 +7,10 @@ on:
       - ".github/workflows/5_testunit_uds_http_server.yml"
       - "src/shared_modules/uds_http_server/**"
       # The only in-tree headers outside the module that the library and its test compile: the
-      # library adds shared_modules/utils for loggerHelper.h and proc.hpp (CMakeLists.txt:50; the
-      # test the same, test/CMakeLists.txt:36), and loggerHelper.h includes commonDefs.h from
-      # shared_modules/common (include_directories(.../shared_modules/common) in src/CMakeLists.txt).
-      # The rest of utils/ (its tests, benchmark, jwt, flatbuffers) is not in this closure.
+      # library adds shared_modules/utils for loggerHelper.h and proc.hpp (target_include_directories
+      # in CMakeLists.txt; the test the same, test/CMakeLists.txt), and loggerHelper.h includes commonDefs.h
+      # from shared_modules/common (include_directories(.../shared_modules/common) in src/CMakeLists.txt). The
+      # rest of utils/ (its tests, benchmark, jwt, flatbuffers) is not in this closure.
       - "src/shared_modules/utils/loggerHelper.h"
       - "src/shared_modules/utils/proc.hpp"
       - "src/shared_modules/common/commonDefs.h"
@@ -45,7 +45,7 @@ on:
       - "tools/get_git_refs.sh"
       - "src/shared_modules/http-request"
       # Result-affecting actions this workflow executes. upload_s3_artifact is left out on purpose:
-      # coverage_cpp calls it with continue-on-error (coverage_cpp/action.yml:112-121), so it can only
+      # coverage_cpp calls it with continue-on-error (its "Uploading coverage report" step), so it can only
       # report, and the agent package and -rtr lanes exercise it on PRs.
       - ".github/actions/build_external_deps/**"
       - ".github/actions/build_target_cpp/**"

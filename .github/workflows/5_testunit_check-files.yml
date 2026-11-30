@@ -6,7 +6,7 @@ on:
     paths:
       - '.github/workflows/5_testunit_check-files.yml'
       # The matcher every package lane's installed-file inventory depends on, and its suite
-      # (test_check_files.py:11 imports check_files.path_match; pandas is stubbed at :9).
+      # (test_check_files.py imports check_files.path_match; pandas is stubbed in sys.modules first).
       - '.github/actions/check_files/check_files.py'
       - '.github/actions/check_files/test_check_files.py'
   workflow_dispatch:

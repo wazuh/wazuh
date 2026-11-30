@@ -174,7 +174,9 @@ manager integration workflow.
 - **Why are some checks repeated after the lock?** `<CONF>` is writable by the service group, so `ca/` and
   `export/` can be renamed between a check by name and the write; the write descriptors are checked again (D-5).
 - **Why does `--clear` not read pid files?** Their directory is writable by the service account; the pid is taken
-  from the name (D-11).
+  from the name (D-11). This is stricter than `wazuh-manager-control`, which also requires the file's content and a
+  process running as `wazuh-manager`: a stale pid file whose pid was reused blocks `--clear` while `status` says
+  stopped, and the refusal says to remove that file.
 - **Why is `WAZUH_MANAGER_CERT_SANS` only warned about?** It named the indexer pair the manager used to issue; it
   is ignored, not refused, so an old `local.env` does not stop a start.
 - **Why netlink for the SAN addresses?** `SIOCGIFADDR` gives one IPv4 address per interface and `/proc` lists no

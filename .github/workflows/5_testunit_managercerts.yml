@@ -7,21 +7,23 @@ on:
       - ".github/workflows/5_testunit_managercerts.yml"
       # The module, its tests and tests/ci/assert_no_skipped_tests.sh (run by both jobs below).
       - "src/shared_modules/manager_certs/**"
-      # manager_certs_core links ca_bundle PUBLIC (CMakeLists.txt:40), so every target built here
+      # manager_certs_core links ca_bundle PUBLIC (target_link_libraries in CMakeLists.txt), so every target built here
       # (utest, CLI) compiles its headers and links its archive. Its test/ is not in the closure.
       - "src/shared_modules/ca_bundle/CMakeLists.txt"
       - "src/shared_modules/ca_bundle/include/**"
       - "src/shared_modules/ca_bundle/src/**"
-      # bin/wazuh-manager-certs links manager_config (CMakeLists.txt:63), which embeds its schema at
-      # configure time (manager_config/CMakeLists.txt:20-28); the CLI and component ctests run it.
+      # bin/wazuh-manager-certs links manager_config (target_link_libraries in CMakeLists.txt), which
+      # embeds its schema at configure time (MANAGER_CONFIG_SCHEMA_FILE and configure_file in
+      # manager_config/CMakeLists.txt); the CLI and component ctests run it.
       - "src/shared_modules/manager_config/CMakeLists.txt"
       - "src/shared_modules/manager_config/include/**"
       - "src/shared_modules/manager_config/src/**"
       - "src/shared_modules/manager_config/schema/**"
-      # The one header outside those three modules that the built targets compile: main.cpp includes
-      # managerConfDir.hpp (src/main.cpp:13, include dir at CMakeLists.txt:63), and so does the
-      # manager_config archive the CLI links (manager_config/src/semantics.cpp:12).
+      # The two headers outside those three modules that the built targets compile: main.cpp includes
+      # managerConfDir.hpp, and so does the manager_config archive the CLI links
+      # (manager_config/src/semantics.cpp), which also includes systemCaBundle.hpp.
       - "src/shared_modules/utils/managerConfDir.hpp"
+      - "src/shared_modules/utils/systemCaBundle.hpp"
       # Configure path: build_target_cpp configures src/ as one tree -- src/CMakeLists.txt (registers
       # this module with add_subdirectory(shared_modules/manager_certs), includes src/cmake/*.cmake by
       # include(WazuhRpath)/include(WazuhJemalloc) -- wazuh_set_runtime_rpath comes from
@@ -46,7 +48,7 @@ on:
       - "src/shared_modules/http-request"
       # Result-affecting actions this workflow executes. test_cpp is NOT used: both jobs run ctest
       # elevated by hand. upload_s3_artifact is left out on purpose: coverage_cpp calls it with
-      # continue-on-error (coverage_cpp/action.yml:112-121), so it can only report, and the agent
+      # continue-on-error (its "Uploading coverage report" step), so it can only report, and the agent
       # package and -rtr lanes exercise it on PRs.
       - ".github/actions/build_external_deps/**"
       - ".github/actions/build_target_cpp/**"

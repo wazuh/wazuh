@@ -452,10 +452,6 @@ static cJSON *wm_task_manager_dump(const wm_task_manager *data) {
     cJSON *root = cJSON_CreateObject();
     cJSON *wm_tm = cJSON_CreateObject();
 
-    /* A JSON boolean, not "yes"/"no": getconfig answers with the same types the effective document
-     * uses, so a client reads one shape whether it asked the daemon or read the file. */
-    cJSON_AddBoolToObject(wm_tm, "enabled", data->enabled ? 1 : 0);
-
     cJSON_AddNumberToObject(wm_tm, "task_ttl", data->task_ttl);
     cJSON_AddNumberToObject(wm_tm, "cleanup_interval", data->cleanup_interval);
     cJSON_AddNumberToObject(wm_tm, "max_payload_bytes", data->max_payload_bytes);

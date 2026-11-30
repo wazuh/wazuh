@@ -7,14 +7,14 @@ on:
     paths:
       - ".github/workflows/5_testcomponent_indexer-connector.yml"
       # indexer_connector_ctests compiles tests/component/*.cpp and links the indexer_connector
-      # library (tests/component/CMakeLists.txt:7,20), built from src/ and include/
-      # (CMakeLists.txt:45-53). Every CMakeLists.txt of the module is on the configure path
-      # (CMakeLists.txt:61,64).
+      # library (indexer_connector_ctests in tests/component/CMakeLists.txt), built from src/ and
+      # include/ (`add_library(indexer_connector)` in CMakeLists.txt). Every CMakeLists.txt of the
+      # module is on the configure path (add_subdirectory calls in CMakeLists.txt).
       - "src/shared_modules/indexer_connector/**/CMakeLists.txt"
       - "src/shared_modules/indexer_connector/include/**"
       - "src/shared_modules/indexer_connector/src/**"
       - "src/shared_modules/indexer_connector/tests/component/**"
-      # Linked: keystore (CMakeLists.txt:52-53, tests/component/CMakeLists.txt:21; also built
+      # Linked: keystore (target_link_libraries in CMakeLists.txt and tests/component/CMakeLists.txt; also built
       # standalone by build_external_deps, step "Build keystore", testtool included) -- not its qa/ suite.
       - "src/shared_modules/keystore/**"
       - "!src/shared_modules/keystore/qa/**"
@@ -23,8 +23,8 @@ on:
       # configure path (keystore/CMakeLists.txt, if(UNIT_TEST)).
       - "!src/shared_modules/keystore/tests/**"
       - "src/shared_modules/keystore/tests/**/CMakeLists.txt"
-      # Headers from shared_modules/utils (CMakeLists.txt:32) and common/commonDefs.h (included by
-      # utils/loggerHelper.h:15). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # Headers from shared_modules/utils (include_directories in CMakeLists.txt) and common/commonDefs.h (included by
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
       # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
       # the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
@@ -39,7 +39,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"
@@ -47,7 +47,7 @@ on:
       - "VERSION.json"
       # build_external_deps runs make deps/build-external (src/Makefile `deps`, ref list from
       # tools/get_git_refs.sh, GIT_REFS_LIST) and builds http-request (step "Build http-request"), linked
-      # here as urlrequest (CMakeLists.txt:52). A submodule bump changes only the gitlink path.
+      # here as urlrequest (target_link_libraries in CMakeLists.txt). A submodule bump changes only the gitlink path.
       - "src/Makefile"
       - "src/deps.lock.mk"
       - "tools/get_git_refs.sh"

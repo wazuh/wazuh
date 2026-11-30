@@ -6,15 +6,17 @@ on:
     paths:
       - ".github/workflows/5_testunit_contentmanager.yml"
       # content_manager_utest and content_manager_ctest (tests/unit, tests/component) link the
-      # content_manager library built from src/ and include/ (CMakeLists.txt:51-56). Every
-      # CMakeLists.txt of the module is on the configure path (CMakeLists.txt:64,67). Not the
+      # content_manager library built from src/ and include/ (`add_library(content_manager)` in
+      # CMakeLists.txt). Every CMakeLists.txt of the module is on the configure path
+      # (add_subdirectory calls in CMakeLists.txt). Not the
       # testtool sources (target not built here), README.md or doc/.
       - "src/shared_modules/content_manager/**/CMakeLists.txt"
       - "src/shared_modules/content_manager/include/**"
       - "src/shared_modules/content_manager/src/**"
       - "src/shared_modules/content_manager/tests/**"
-      # Linked: indexer_connector (CMakeLists.txt:55-56, tests/component/CMakeLists.txt:38), and
-      # through it keystore (indexer_connector/CMakeLists.txt:52-53; keystore is also built
+      # Linked: indexer_connector (target_link_libraries in CMakeLists.txt and
+      # tests/component/CMakeLists.txt), and through it keystore (target_link_libraries in
+      # indexer_connector/CMakeLists.txt; keystore is also built
       # standalone by build_external_deps, step "Build keystore") -- none of their test trees or qa/.
       - "src/shared_modules/indexer_connector/**/CMakeLists.txt"
       - "src/shared_modules/indexer_connector/include/**"
@@ -26,15 +28,15 @@ on:
       # configure path (keystore/CMakeLists.txt, if(UNIT_TEST)).
       - "!src/shared_modules/keystore/tests/**"
       - "src/shared_modules/keystore/tests/**/CMakeLists.txt"
-      # Header-only use of the UDS transport (CMakeLists.txt:21-26: contentOnDemand.hpp,
-      # onDemandManager.hpp include uds_http_server/IUdsHttpServer.hpp and logThrottle.hpp) and of
-      # shared/include/defs.h (src/components/executionContext.hpp:17).
+      # Header-only use of the UDS transport (the uds_http_server include dir in CMakeLists.txt:
+      # contentOnDemand.hpp, onDemandManager.hpp include uds_http_server/IUdsHttpServer.hpp and logThrottle.hpp)
+      # and of shared/include/defs.h (included by src/components/executionContext.hpp).
       - "src/shared_modules/uds_http_server/include/**"
       - "src/shared/include/defs.h"
-      # Headers from shared_modules/utils (CMakeLists.txt:37-38) and common/commonDefs.h
-      # (include/content_manager.h:28, utils/loggerHelper.h:15). utils/flatbuffers is built by
-      # build_external_deps, step "Build flatbuffer schemas". utils' own tests and benchmark are another component's
-      # tree; only their CMakeLists.txt are on the configure path (utils/CMakeLists.txt).
+      # Headers from shared_modules/utils (include_directories in CMakeLists.txt) and
+      # common/commonDefs.h (included by include/content_manager.h and utils/loggerHelper.h). utils/flatbuffers
+      # is built by build_external_deps, step "Build flatbuffer schemas". utils' own tests and benchmark are
+      # another component's tree; only their CMakeLists.txt are on the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
       - "!src/shared_modules/utils/tests/**"
       - "!src/shared_modules/utils/benchmark/**"
@@ -47,7 +49,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"

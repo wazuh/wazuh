@@ -291,7 +291,15 @@ if [ "$1" -eq 2 ]; then
   # Determine if upgrade should be blocked
   case "${MAJOR}" in
     ''|*[!0-9]*)
-      print_unsupported_manager_upgrade "${OLD_VERSION}"
+      cat <<EOF >&2
+==============================================================
+ERROR: Cannot determine the version of the installed Wazuh manager.
+
+Detected installed version: ${OLD_VERSION:-unknown}
+
+Remove the installed package (rpm -e wazuh-manager) and install this one again.
+==============================================================
+EOF
       exit 1
       ;;
   esac
