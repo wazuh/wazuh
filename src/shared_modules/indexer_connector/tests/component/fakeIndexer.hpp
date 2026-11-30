@@ -43,6 +43,8 @@ private:
     std::function<void(const std::string&)> m_publishCallback = {};
     std::function<std::string(const std::string&)> m_searchCallback = {};
     std::function<void(const std::string&)> m_deleteScrollCallback = {};
+    /// When set, writes the whole answer of the health route in place of the regular one.
+    std::function<void(httplib::Response&)> m_healthAnswer = {};
     /// Opt-in "unique _id" mode of `/_bulk` (off by default: the endpoint keeps answering a clean 200).
     bool m_uniqueIds {false};
     /// In unique-id mode, how many of the next `/_bulk` requests are applied and then answered 503.
@@ -182,6 +184,20 @@ public:
     }
 
     /**
+     * @brief Replaces the answer of the health route.
+     *
+     * For the answers a real indexer does not give but a host in its place can: a redirection, a body
+     * larger or nested deeper than the connector accepts. The request still counts in healthRequests().
+     * Set it before the connector is built: the health route reads it from the server thread.
+     *
+     * @param answer Writes the status, headers and body of the answer.
+     */
+    void setHealthAnswer(std::function<void(httplib::Response&)> answer)
+    {
+        m_healthAnswer = std::move(answer);
+    }
+
+    /**
      * @brief Sets the publish callback.
      *
      * @param callback New callback.
@@ -306,6 +322,11 @@ public:
                      [this](const httplib::Request& req, httplib::Response& res)
                      {
                          ++m_healthRequests;
+                         if (m_healthAnswer)
+                         {
+                             m_healthAnswer(res);
+                             return;
+                         }
                          // `_cluster/health` answers with a bare object, unlike the cluster-wide
                          // `_cat/health` this replaced, which answered with an array of one row.
                          // Driven by `m_health`, so setHealth() still governs what the probe sees.

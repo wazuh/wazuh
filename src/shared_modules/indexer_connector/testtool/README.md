@@ -108,7 +108,8 @@ document body, with the ids `doc-0`, `doc-1`, … Sync mode flushes once after s
 mode waits for the queue to drain.
 
 > **Important:** The async queue is not persistent. Pending events do not survive process
-> crashes or restarts and are discarded when the connector shuts down.
+> crashes or restarts and are discarded when the connector shuts down (a shutdown logs their number
+> at warning level).
 
 ### Options
 

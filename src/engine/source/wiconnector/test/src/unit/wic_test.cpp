@@ -1755,3 +1755,284 @@ TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeWithConsumerNotFound)
             "ip", 10, [](const std::string&, const std::string&) {}, std::optional<std::string_view>("no-consumer")),
         IndexerConnectorException);
 }
+
+/****************************************************************************************
+ * Answers the indexer is not supposed to give
+ ****************************************************************************************/
+TEST_F(WIndexerConnectorMockTest, GetPolicyHitWithoutIndexNameThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // The member is absent, not of another type: on a const document that lookup must not be reached.
+    nlohmann::json hit = {{"_source", {{"document", {{"name", "p"}}}}}, {"sort", nlohmann::json::array({1, "a"})}};
+    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {hit}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyHitThatIsNotAnObjectThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", nlohmann::json::array({"not-a-hit"})}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
+}
+
+namespace
+{
+// A policy hit whose '_source.space' is the given value, or absent when it is null.
+nlohmann::json policyHitWithSpace(const nlohmann::json& space)
+{
+    nlohmann::json source = {{"document", {{"name", "p"}}}};
+    if (!space.is_null())
+    {
+        source["space"] = space;
+    }
+    return {{"_index", "wazuh-threatintel-policies"}, {"_source", source}, {"sort", nlohmann::json::array({1, "a"})}};
+}
+} // namespace
+
+// The members are absent, not of another type: each level of space.hash.sha256 in turn.
+TEST_F(WIndexerConnectorMockTest, GetPolicyPolicyWithoutSpaceThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {policyHitWithSpace(nullptr)}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyPolicyWithoutSpaceHashThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {policyHitWithSpace(nlohmann::json::object())}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyPolicyWithoutSpaceHashSha256Throws)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {{"total", {{"value", 1}}},
+                           {"hits", {policyHitWithSpace({{"hash", nlohmann::json::object()}})}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    try
+    {
+        connector->getPolicy("default");
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("space.hash.sha256 field not found for policy"));
+    }
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyAnswerThatIsNotAnObjectThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(nlohmann::json::array({1, 2, 3})));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->getPolicy("default"), std::runtime_error);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyNegativeTotalThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // Converted to an unsigned size it would be a request to reserve the whole address space.
+    nlohmann::json hits = {{"total", {{"value", -1}}}, {"hits", nlohmann::json::array()}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->getPolicy("default"), std::runtime_error);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyTotalAboveTheCeilingThrowsBeforeAnyDocumentIsRead)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {
+        {"total", {{"value", 100'001}}},
+        {"hits", {makePolicyHit("wazuh-threatintel-kvdbs", "kv1", nlohmann::json::array({1, "a"}))}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    try
+    {
+        connector->getPolicy("default");
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("the indexer announces 100001 documents"));
+    }
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyCursorThatDoesNotAdvanceThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // Every page ends on the same sort values: the third request would repeat the second one forever.
+    nlohmann::json page = {{"total", {{"value", 1000}}},
+                           {"hits",
+                            {makePolicyHit("wazuh-threatintel-kvdbs", "kv1", nlohmann::json::array({1, "a"})),
+                             makePolicyHit("wazuh-threatintel-decoders", "d1", nlohmann::json::array({2, "b"}))}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).Times(2).WillRepeatedly(Return(page));
+
+    auto connector = makeConnector(/*maxHits=*/2);
+    try
+    {
+        connector->getPolicy("default");
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("the page cursor did not advance"));
+    }
+}
+
+TEST_F(WIndexerConnectorMockTest, GetPolicyLastPageNeedsNoCursor)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // The page that completes the total is not followed by another request, so its hits need no 'sort'.
+    nlohmann::json hit = {{"_index", "wazuh-threatintel-kvdbs"}, {"_source", {{"document", {{"name", "kv1"}}}}}};
+    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {hit}}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    auto resources = connector->getPolicy("default");
+    ASSERT_TRUE(resources.has_value());
+    EXPECT_EQ(resources->kvdbs.size(), 1U);
+}
+
+TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeAnswerThatIsNotAnObjectThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(nlohmann::json("not-hits")));
+
+    auto connector = makeConnector();
+    EXPECT_THROW(connector->streamIocsByType("ip", 2, [](const std::string&, const std::string&) {}),
+                 std::runtime_error);
+}
+
+TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeSkipsAHitThatIsNotAnObject)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {{"hits", nlohmann::json::array({42})}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
+
+    auto connector = makeConnector();
+    std::size_t delivered = 0;
+    connector->streamIocsByType("ip", 2, [&delivered](const std::string&, const std::string&) { ++delivered; });
+    EXPECT_EQ(delivered, 0U);
+}
+
+TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeCursorThatDoesNotAdvanceThrows)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // A full page that always ends on the same sort values.
+    nlohmann::json arr = nlohmann::json::array();
+    for (int i = 0; i < 2; ++i)
+    {
+        arr.push_back({{"_id", "ioc" + std::to_string(i)},
+                       {"_source", {{"document", {{"name", "ioc" + std::to_string(i)}, {"type", "ip"}}}}},
+                       {"sort", nlohmann::json::array({i, "x"})}});
+    }
+    nlohmann::json page = {{"hits", arr}};
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).Times(2).WillRepeatedly(Return(page));
+
+    auto connector = makeConnector();
+    try
+    {
+        connector->streamIocsByType("ip", 2, [](const std::string&, const std::string&) {});
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("the page cursor did not advance"));
+    }
+}
+
+TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeStopsAtThePageCeiling)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // An indexer that never runs out of full pages, each with a cursor of its own.
+    constexpr std::size_t PAGE_CEILING {100'000};
+    std::size_t requests = 0;
+    EXPECT_CALL(*mock, search(_, _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&requests](const PointInTime&,
+                        std::size_t,
+                        const nlohmann::json&,
+                        const nlohmann::json&,
+                        const std::optional<nlohmann::json>&,
+                        const std::optional<nlohmann::json>&)
+            {
+                ++requests;
+                return nlohmann::json {
+                    {"hits",
+                     nlohmann::json::array({{{"_id", "ioc"},
+                                             {"_source", {{"document", {{"name", "ioc"}, {"type", "ip"}}}}},
+                                             {"sort", nlohmann::json::array({requests, "x"})}}})}};
+            }));
+
+    auto connector = makeConnector();
+    try
+    {
+        connector->streamIocsByType("ip", 1, [](const std::string&, const std::string&) {});
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("the indexer keeps answering after 100000 pages"));
+    }
+    EXPECT_EQ(requests, PAGE_CEILING);
+}

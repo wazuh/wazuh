@@ -14,6 +14,7 @@
 #define _MONITORING_HPP
 
 #include "IURLRequest.hpp"
+#include "indexerResponse.hpp"
 #include "secureCommunication.hpp"
 #include <atomic>
 #include <chrono>
@@ -206,6 +207,15 @@ class TMonitoring final
             // Leaving it to an exception was how this read before, and the exception did not even
             // surface here: HTTPRequest::get catches whatever escapes the success callback and
             // funnels it into onError, so the host went Down carrying a raw nlohmann message.
+            //
+            // The probe runs at every start and every interval against whatever answers on the
+            // configured address, so the body is also refused when it nests too deep to be handled
+            // safely (see indexerResponse.hpp).
+            if (exceedsIndexerNestingDepth(response))
+            {
+                unavailableReason = "Malformed health response (nested too deep)";
+                return;
+            }
             const auto data = nlohmann::json::parse(response, nullptr, false);
 
             if (data.is_discarded())
@@ -242,7 +252,7 @@ class TMonitoring final
             std::string errorType, errorReason, durability;
             try
             {
-                const auto errorJson = nlohmann::json::parse(errorBody);
+                const auto errorJson = parseIndexerJson(errorBody);
                 if (errorJson.contains("error"))
                 {
                     const auto& err = errorJson.at("error");
@@ -270,6 +280,13 @@ class TMonitoring final
             {
                 // Ignore JSON parsing errors
             }
+
+            // The indexer's own words end up in log lines and in the "no available server" error of
+            // the selector: one line each, bounded, without control bytes.
+            constexpr std::size_t MAX_ERROR_TYPE_BYTES {128};
+            constexpr std::size_t MAX_ERROR_REASON_BYTES {256};
+            errorType = printableForLog(errorType, MAX_ERROR_TYPE_BYTES);
+            errorReason = printableForLog(errorReason, MAX_ERROR_REASON_BYTES);
 
             // Log based on status code
             if (statusCode == 429)
@@ -314,7 +331,7 @@ class TMonitoring final
             }
             else
             {
-                unavailableReason = error.empty() ? "status: " + std::to_string(statusCode) : error;
+                unavailableReason = error.empty() ? "status: " + std::to_string(statusCode) : printableForLog(error);
             }
 
             LOGFN_DEBUG2(
@@ -329,9 +346,12 @@ class TMonitoring final
         thread_local std::string url;
         url = serverAddress + "/_cluster/health/" + m_indexPattern;
 
-        m_httpRequest->get(RequestParameters {.url = HttpURL(url), .secureCommunication = authentication},
-                           PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                           ConfigurationParameters {.timeout = HEALTH_CHECK_TIMEOUT_MS});
+        m_httpRequest->get(
+            RequestParameters {.url = HttpURL(url), .secureCommunication = authentication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = HEALTH_CHECK_TIMEOUT_MS,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
 
         // The single publish. Everything below reads the local, so the log line, the stored reason and
         // the value readers see can never disagree.

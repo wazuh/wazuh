@@ -305,6 +305,122 @@ TEST_F(MonitoringTest, TestBadResponseFromServer)
 }
 
 /**
+ * @brief A health answer nested deeper than the connector handles marks the host down instead of being parsed.
+ *
+ * The probe runs at every start and every interval against whatever answers on the configured address, and
+ * such a body is only about 100 KB.
+ */
+TEST_F(MonitoringTest, TestHealthResponseNestedTooDeep)
+{
+    const std::string server {"http://localhost:9501"};
+    const std::string deepBody = std::string(100000, '[') + std::string(100000, ']');
+
+    EXPECT_CALL(m_mockHttpRequest, get(::testing::_, ::testing::_, ::testing::_))
+        .WillRepeatedly(::testing::Invoke(
+            [&deepBody](const auto& /*requestParams*/, const auto& postParams, const auto& /*configParams*/)
+            { answer(postParams, ProbeAnswer {200, deepBody}); }));
+
+    std::shared_ptr<TestMonitoring> monitoring;
+    EXPECT_NO_THROW(monitoring = std::make_shared<TestMonitoring>(std::vector<std::string> {server},
+                                                                  MONITORING_HEALTH_CHECK_INTERVAL,
+                                                                  SecureCommunication {},
+                                                                  &m_mockHttpRequest));
+    ASSERT_NE(monitoring, nullptr);
+
+    EXPECT_FALSE(monitoring->isAvailable(server));
+    EXPECT_THAT(monitoring->getUnavailableServersDetails(),
+                ::testing::HasSubstr("Malformed health response (nested too deep)"));
+}
+
+/**
+ * @brief An error body nested too deep is ignored like any other unparseable one: the status decides.
+ */
+TEST_F(MonitoringTest, TestErrorBodyNestedTooDeepIsIgnored)
+{
+    const std::string server {"http://localhost:9502"};
+    const std::string deepBody = std::string(100000, '{') + std::string(100000, '}');
+
+    EXPECT_CALL(m_mockHttpRequest, get(::testing::_, ::testing::_, ::testing::_))
+        .WillRepeatedly(::testing::Invoke(
+            [&deepBody](const auto& /*requestParams*/, const auto& postParams, const auto& /*configParams*/)
+            { answer(postParams, ProbeAnswer {401, deepBody}); }));
+
+    const auto monitoring = std::make_shared<TestMonitoring>(std::vector<std::string> {server},
+                                                             MONITORING_HEALTH_CHECK_INTERVAL,
+                                                             SecureCommunication {},
+                                                             &m_mockHttpRequest);
+
+    EXPECT_FALSE(monitoring->isAvailable(server));
+    EXPECT_THAT(monitoring->getUnavailableServersDetails(),
+                ::testing::HasSubstr("Unauthorized - Check indexer credentials"));
+}
+
+/**
+ * @brief The indexer's error text reaches the log and the selector's exception as one bounded line.
+ *
+ * `error.reason` is whatever the answering host wrote. A line break in it would start a forged log line, and
+ * its length is the host's choice.
+ */
+TEST_F(MonitoringTest, TestErrorTextFromTheIndexerIsOneBoundedLine)
+{
+    const std::string server {"http://localhost:9503"};
+    const std::string reason =
+        "bad credentials\\n2026/01/01 00:00:00 wazuh-manager-modulesd: INFO: forged" + std::string(4096, 'x');
+    const std::string body = R"({"error":{"type":"security_exception","reason":")" + reason + R"("},"status":401})";
+
+    EXPECT_CALL(m_mockHttpRequest, get(::testing::_, ::testing::_, ::testing::_))
+        .WillRepeatedly(::testing::Invoke(
+            [&body](const auto& /*requestParams*/, const auto& postParams, const auto& /*configParams*/)
+            { answer(postParams, ProbeAnswer {401, body}); }));
+
+    const auto monitoring = std::make_shared<TestMonitoring>(std::vector<std::string> {server},
+                                                             MONITORING_HEALTH_CHECK_INTERVAL,
+                                                             SecureCommunication {},
+                                                             &m_mockHttpRequest);
+
+    const auto details = monitoring->getUnavailableServersDetails();
+    EXPECT_THAT(details, ::testing::HasSubstr("Unauthorized (security_exception: bad credentials\\n2026"));
+    EXPECT_EQ(details.find('\n'), std::string::npos) << "the reason must not break the line";
+    EXPECT_LT(details.size(), 1024u) << "the reason must be cut";
+}
+
+/**
+ * @brief The probe bounds the answer it keeps and does not follow a redirection.
+ *
+ * The request carries the indexer credentials: a redirection would hand them to the host it names.
+ */
+TEST_F(MonitoringTest, TheProbeBoundsItsAnswerAndFollowsNoRedirection)
+{
+    const std::string server {"http://localhost:9504"};
+
+    std::once_flag captureOnce;
+    size_t maxResponseSize {0};
+    bool followRedirects {true};
+
+    EXPECT_CALL(m_mockHttpRequest, get(::testing::_, ::testing::_, ::testing::_))
+        .WillRepeatedly(::testing::Invoke(
+            [&](const auto& /*requestParams*/, const auto& postParams, const auto& configParams)
+            {
+                std::call_once(captureOnce,
+                               [&]()
+                               {
+                                   maxResponseSize = configParams.maxResponseSize;
+                                   followRedirects = configParams.followRedirects;
+                               });
+                answer(postParams, GREEN);
+            }));
+
+    const auto monitoring = std::make_shared<TestMonitoring>(std::vector<std::string> {server},
+                                                             MONITORING_HEALTH_CHECK_INTERVAL,
+                                                             SecureCommunication {},
+                                                             &m_mockHttpRequest);
+
+    EXPECT_TRUE(monitoring->isAvailable(server));
+    EXPECT_EQ(maxResponseSize, size_t {1024} * 1024);
+    EXPECT_FALSE(followRedirects);
+}
+
+/**
  * @brief The health probe must ask for the health endpoint, and only for it.
  *
  * Nothing else in this suite looks at the path: every other mock dispatches on the host part of the
