@@ -20,6 +20,7 @@
 #include "chainOfResponsability.hpp"
 #include "deleteElement.hpp"
 #include "indexerConnector.hpp"
+#include "mirrorCompleteness.hpp"
 #include "systemContext.hpp"
 #include "upsertElement.hpp"
 #include <memory>
@@ -38,13 +39,15 @@ public:
      * @brief Creates an orchestrator and returns it.
      *
      * @param type Scanner type.
-     * @param indexerConnector Indexer connector object.
+     * @param indexerConnectorInstances Indexer connector per component.
+     * @param db wazuh-db client.
      * @return std::shared_ptr<ScanContext> Abstract handler.
      */
     static std::shared_ptr<AbstractHandler<std::shared_ptr<SystemContext>>>
     create(SystemContext::Operation operation,
            const std::map<SystemContext::AffectedComponentType, std::unique_ptr<IndexerConnector>, std::less<>>&
-               indexerConnectorInstances)
+               indexerConnectorInstances,
+           SocketDBWrapper& db)
     {
         std::shared_ptr<AbstractHandler<std::shared_ptr<SystemContext>>> orchestration;
         if (operation == SystemContext::Operation::Upsert)
@@ -67,7 +70,8 @@ public:
         }
         else if (operation == SystemContext::Operation::IndexSync)
         {
-            orchestration = std::make_shared<IndexSync<SystemContext>>(indexerConnectorInstances);
+            orchestration = std::make_shared<MirrorCompleteness<SystemContext>>(indexerConnectorInstances, db);
+            orchestration->setLast(std::make_shared<IndexSync<SystemContext>>(indexerConnectorInstances));
         }
         else if (operation == SystemContext::Operation::UpgradeAgentDB)
         {

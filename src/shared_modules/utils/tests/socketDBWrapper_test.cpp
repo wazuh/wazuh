@@ -89,6 +89,48 @@ TEST_F(SocketDBWrapperTest, OkTest)
     ASSERT_EQ(output[0].at("field"), "value");
 }
 
+TEST_F(SocketDBWrapperTest, TimeoutDropsTheLateAnswer)
+{
+    m_query = "SELECT 1;";
+    m_responses = std::vector<std::string> {R"(ok [{"field": "late"}])"};
+    m_sleepTime = 1000;
+
+    nlohmann::json output;
+    EXPECT_THROW(SocketDBWrapper::instance().query(m_query, output, std::chrono::milliseconds(200)),
+                 std::runtime_error);
+
+    // The late answer must not be taken for the next query's.
+    m_query = "SELECT 2;";
+    m_responses = std::vector<std::string> {R"(ok [{"field": "value"}])"};
+    m_sleepTime = 0;
+    EXPECT_NO_THROW(SocketDBWrapper::instance().query(m_query, output, std::chrono::seconds(10)));
+
+    ASSERT_EQ(output[0].at("field"), "value");
+}
+
+TEST_F(SocketDBWrapperTest, TeardownDuringTheWaitLeavesTheResponseUntouched)
+{
+    // An earlier answer gives the stored response its array type; cleared, it would read as an empty table.
+    m_query = "SELECT 1;";
+    m_responses = std::vector<std::string> {R"(ok [{"field": "value"}])"};
+    nlohmann::json first;
+    EXPECT_NO_THROW(SocketDBWrapper::instance().query(m_query, first));
+    ASSERT_TRUE(first.is_array());
+
+    m_query = "SELECT 2;";
+    m_responses = std::vector<std::string> {R"(ok [{"field": "late"}])"};
+    m_sleepTime = 1000;
+    nlohmann::json output;
+    std::thread waiter(
+        [&output, this]()
+        { EXPECT_NO_THROW(SocketDBWrapper::instance().query(m_query, output, std::chrono::seconds(10))); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    SocketDBWrapper::instance().teardown();
+    waiter.join();
+
+    EXPECT_TRUE(output.is_null());
+}
+
 TEST_F(SocketDBWrapperTestNoSetUp, NoSocketTest)
 {
     SocketDBWrapper::instance();

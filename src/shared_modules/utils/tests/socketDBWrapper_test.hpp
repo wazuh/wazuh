@@ -23,8 +23,7 @@ auto constexpr TEST_SOCKET {"queue/db/wdb"};
 class SocketDBWrapperTest : public ::testing::Test
 {
 protected:
-    SocketDBWrapperTest()
-        : m_sleepTime {0}
+    SocketDBWrapperTest() : m_sleepTime {0}
     {
         SocketDBWrapper::instance().init();
     };
@@ -44,9 +43,11 @@ protected:
                 std::string receivedMsg(data, size);
                 ASSERT_EQ(receivedMsg, m_query);
 
+                // Taken before the sleep: a test may set up its next query while this answer is still due.
+                const auto responses = m_responses;
                 std::this_thread::sleep_for(std::chrono::milliseconds(m_sleepTime));
 
-                for (const auto& response : m_responses)
+                for (const auto& response : responses)
                 {
                     m_socketServer->send(fd, response.c_str(), response.size());
                 }
