@@ -114,7 +114,8 @@ def _request_journal(action, since):
 def _api_put(endpoint):
     headers, _ = login()
     response = requests.put(f'{get_base_url()}{endpoint}', headers=headers, verify=False, timeout=60)
-    assert response.status_code == 200, response.text
+    # Both endpoints answer 202: the request is accepted, and served after the answer.
+    assert response.status_code == 202, response.text
     return response
 
 
