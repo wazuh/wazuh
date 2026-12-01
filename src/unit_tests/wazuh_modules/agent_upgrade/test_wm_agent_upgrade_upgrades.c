@@ -501,6 +501,8 @@ void test_wm_agent_upgrade_send_open_retry_ok(void **state)
     expect_string(__wrap_wm_agent_upgrade_parse_agent_response, agent_response, agent_res1);
     will_return(__wrap_wm_agent_upgrade_parse_agent_response, OS_INVALID);
 
+    expect_value(__wrap_sleep, seconds, WM_UPGRADE_WPK_OPEN_WAIT_TIME);
+
     expect_string(__wrap_OS_ConnectUnixDomain, path, REMOTE_LOCAL_SOCK);
     expect_value(__wrap_OS_ConnectUnixDomain, type, SOCK_STREAM);
     expect_value(__wrap_OS_ConnectUnixDomain, max_msg_size, OS_MAXSTR);
@@ -598,6 +600,8 @@ void test_wm_agent_upgrade_send_open_retry_err(void **state)
 
     expect_string_count(__wrap_wm_agent_upgrade_parse_agent_response, agent_response, agent_res, 10);
     will_return_count(__wrap_wm_agent_upgrade_parse_agent_response, OS_INVALID, 10);
+
+    expect_value_count(__wrap_sleep, seconds, WM_UPGRADE_WPK_OPEN_WAIT_TIME, 9);
 
     int res = wm_agent_upgrade_send_open(agent, format, wpk_file);
 
@@ -2708,6 +2712,8 @@ void test_wm_agent_upgrade_send_wpk_to_agent_upgrade_open_file_err(void **state)
     expect_string_count(__wrap_wm_agent_upgrade_parse_agent_response, agent_response, agent_res_err, 10);
     will_return(__wrap_wm_agent_upgrade_parse_agent_response, 0);
     will_return_count(__wrap_wm_agent_upgrade_parse_agent_response, OS_INVALID, 10);
+
+    expect_value_count(__wrap_sleep, seconds, WM_UPGRADE_WPK_OPEN_WAIT_TIME, 9);
 
     int res = wm_agent_upgrade_send_wpk_to_agent(agent_task, config);
 
