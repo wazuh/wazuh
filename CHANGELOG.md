@@ -67,6 +67,12 @@ All notable changes to this project will be documented in this file.
 - Fixed FIM and Syscollector synchronization skipping the entries of a range whose limits contain a single quote. ([#41962](https://github.com/wazuh/wazuh/pull/41962))
 - Fixed `wazuh-modulesd` crashing on a malformed legacy Berkeley DB RPM package record. ([#41964](https://github.com/wazuh/wazuh/pull/41964))
 - Fixed one-byte buffer overflows in whodata, logcollector and FIM config parsing. ([#41960](https://github.com/wazuh/wazuh/pull/41960))
+- Fixed `wazuh-logcollector` skipping a line each time a read stopped at the `logcollector.max_lines` limit. ([#41975](https://github.com/wazuh/wazuh/pull/41975))
+- Fixed `wazuh-logcollector` memory usage growing with the length of a line read with the `multi-line-regex` format. ([#41975](https://github.com/wazuh/wazuh/pull/41975))
+- Fixed `wazuh-logcollector` reading files that contain NUL bytes again from the start, and sending their events again, after every agent restart. ([#41975](https://github.com/wazuh/wazuh/pull/41975))
+- Fixed `wazuh-logcollector` losing the read positions of all monitored files when its status file grew past 64 KiB. ([#41975](https://github.com/wazuh/wazuh/pull/41975))
+- Fixed the Windows agent reading UTF-16 log files again from the start, and sending their events again, after every restart. ([#41975](https://github.com/wazuh/wazuh/pull/41975))
+- Fixed `wazuh-logcollector` dropping a later line after a line longer than the maximum message size in the `json`, `multi-line`, `syslog` and UTF-16 readers. ([#41975](https://github.com/wazuh/wazuh/pull/41975))
 
 ### RESTful API
 
