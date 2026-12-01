@@ -45,6 +45,11 @@ if [ "$TYPE" = "manager" ]; then
     if !(${PWD}/bin/wazuh-logtest-legacy -t > /dev/null 2>&1); then
         exit 1;
     fi
+    # systemctl restart stops every daemon before wazuh-control start tests their configuration
+    if ! ${PWD}/bin/wazuh-control check > /dev/null 2>&1; then
+        log_error "Service wazuh-$TYPE has a configuration error, cannot $PARAM_ACTION"
+        exit 1
+    fi
 fi
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ "$(cat /proc/1/comm 2>/dev/null)" = "systemd" ]; then

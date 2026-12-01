@@ -103,7 +103,7 @@ help()
 {
     # Help message
     echo ""
-    echo "Usage: $0 {start|stop|restart|status|enable|disable|info [-v -r -t]}";
+    echo "Usage: $0 {start|stop|restart|check|status|enable|disable|info [-v -r -t]}";
     exit 1;
 }
 
@@ -403,6 +403,12 @@ restart)
 reload)
     DAEMONS=$(echo $DAEMONS | sed 's/wazuh-execd//')
     restart_service
+    ;;
+check)
+    # With .restart, a failing test does not mark as failed a daemon that keeps running
+    touch ${DIR}/var/run/.restart
+    testconfig
+    rm -f ${DIR}/var/run/.restart
     ;;
 status)
     lock
