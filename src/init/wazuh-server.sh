@@ -27,6 +27,8 @@ fi
 
 AUTHOR="Wazuh Inc."
 USE_JSON=false
+# Set by check: a failing test leaves the lock and the var/run markers alone, since a check owns none of them
+CHECK_ONLY=false
 DAEMONS="wazuh-clusterd wazuh-modulesd wazuh-monitord wazuh-logcollector wazuh-remoted wazuh-syscheckd wazuh-analysisd wazuh-maild wazuh-execd wazuh-db wazuh-authd wazuh-agentlessd wazuh-integratord wazuh-csyslogd wazuh-apid"
 OP_DAEMONS="wazuh-clusterd wazuh-maild wazuh-agentlessd wazuh-integratord wazuh-csyslogd"
 DEPRECATED_DAEMONS="ossec-authd"
@@ -265,12 +267,14 @@ testconfig()
             else
                 echo "${i}: Configuration error. Exiting"
             fi
-            if [ ! -f ${DIR}/var/run/.restart ]; then
-                touch ${DIR}/var/run/${i}.failed
+            if [ "${CHECK_ONLY}" != true ]; then
+                if [ ! -f ${DIR}/var/run/.restart ]; then
+                    touch ${DIR}/var/run/${i}.failed
+                fi
+                rm -f ${DIR}/var/run/*.start
+                rm -f ${DIR}/var/run/.restart
+                unlock;
             fi
-            rm -f ${DIR}/var/run/*.start
-            rm -f ${DIR}/var/run/.restart
-            unlock;
             exit 1;
         fi
     done
@@ -678,10 +682,8 @@ reload)
     restart_service
     ;;
 check)
-    # With .restart, a failing test does not mark as failed a daemon that keeps running
-    touch ${DIR}/var/run/.restart
+    CHECK_ONLY=true
     testconfig
-    rm -f ${DIR}/var/run/.restart
     ;;
 status)
     lock
