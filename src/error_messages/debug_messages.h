@@ -194,6 +194,8 @@
 #define FIM_DIFF_MEMORY_REACHED             "(6379): The diff of '%s' exceeded its memory limit and was discarded."
 #define FIM_DIFF_NO_JOB                     "(6380): Could not limit the memory of the diff process. Error code: %d"
 #define FIM_DIFF_CHILD_EXIT                 "(6381): The diff process ended with exit code %d and signal %d."
+#define FIM_LINK_SKIPPED                    "(6382): Skipping '%s': junctions and symbolic links are not followed."
+#define FIM_LINK_CHECK_FAILED               "(6383): Skipping '%s': it could not be checked for junctions or symbolic links (%d): '%s'."
 
 /* Modules messages */
 #define WM_UPGRADE_RESULT_AGENT_INFO         "(8151): Agent Information obtained: '%s'"

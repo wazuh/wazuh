@@ -660,6 +660,28 @@ time_t fim_scan() {
     return end_of_scan;
 }
 
+#ifdef WIN32
+/**
+ * @brief Checks whether a path goes through a junction or a symbolic link below its monitored directory, which
+ * scans do not walk into. The monitored directory itself may be a link.
+ *
+ * @param path Path to check.
+ * @param configuration Configuration of the monitored directory that holds the path.
+ * @return true if the path must be skipped, false otherwise.
+ */
+static bool fim_path_through_link(const char *path, const directory_t *configuration) {
+    const int result = w_win_path_has_link(path, strlen(configuration->path));
+
+    if (result > 0) {
+        mdebug2(FIM_LINK_SKIPPED, path);
+    } else if (result < 0) {
+        mdebug1(FIM_LINK_CHECK_FAILED, path, errno, strerror(errno));
+    }
+
+    return result != 0;
+}
+#endif
+
 void fim_checker(const char *path,
                  event_data_t *evt_data,
                  const directory_t *parent_configuration,
@@ -688,6 +710,11 @@ void fim_checker(const char *path,
         return;
     }
 
+#ifdef WIN32
+    // Realtime and whodata report paths that no walk of the monitored directory has vetted.
+    const bool from_event = parent_configuration == NULL;
+#endif
+
     if (parent_configuration == NULL) {
         // First time entering fim_checker
         // It's dangerous to go alone! Take this.
@@ -711,6 +738,12 @@ void fim_checker(const char *path,
         mdebug2(FIM_MAX_RECURSION_LEVEL, depth, configuration->recursion_level, path);
         return;
     }
+
+#ifdef WIN32
+    if (from_event && fim_path_through_link(path, configuration)) {
+        return;
+    }
+#endif
 
     // Deleted file. Sending alert.
     if (w_lstat(path, &(evt_data->statbuf)) == -1) {
@@ -799,6 +832,7 @@ void fim_checker(const char *path,
 
 static void fim_process_dir_entry(const char *dir,
                                   const char *name,
+                                  bool is_link,
                                   char *f_name,
                                   event_data_t *evt_data,
                                   const directory_t *configuration,
@@ -830,6 +864,12 @@ static void fim_process_dir_entry(const char *dir,
 #endif
 
     snprintf(s_name, PATH_MAX + 2 - path_size, "%s", name);
+
+    // A link could lead outside the monitored directory.
+    if (is_link) {
+        mdebug2(FIM_LINK_SKIPPED, f_name);
+        return;
+    }
 
     fim_checker(f_name, evt_data, configuration, dbsync_txn, ctx);
 }
@@ -892,7 +932,7 @@ int fim_directory(const char *dir,
             }
         }
 
-        fim_process_dir_entry(dir, name, f_name, evt_data, configuration, dbsync_txn, ctx);
+        fim_process_dir_entry(dir, name, w_win_entry_is_link(&fd), f_name, evt_data, configuration, dbsync_txn, ctx);
         os_free(name);
     } while (FindNextFileW(hFind, &fd));
 
@@ -910,7 +950,7 @@ int fim_directory(const char *dir,
     }
 
     while ((entry = readdir(dp)) != NULL) {
-        fim_process_dir_entry(dir, entry->d_name, f_name, evt_data, configuration, dbsync_txn, ctx);
+        fim_process_dir_entry(dir, entry->d_name, false, f_name, evt_data, configuration, dbsync_txn, ctx);
     }
 
     closedir(dp);

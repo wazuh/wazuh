@@ -259,6 +259,18 @@ long long __wrap_get_UTC_modification_time(const char *file_path) {
     check_expected(file_path);
     return mock();
 }
+
+int __wrap_w_win_path_has_link(const char *path, size_t skip) {
+    check_expected(path);
+    check_expected(skip);
+    return mock_type(int);
+}
+
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret) {
+    expect_string(__wrap_w_win_path_has_link, path, path);
+    expect_value(__wrap_w_win_path_has_link, skip, skip);
+    will_return(__wrap_w_win_path_has_link, ret);
+}
 #endif
 
 int64_t __wrap_w_ftell (FILE *x) {

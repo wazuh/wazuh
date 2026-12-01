@@ -2313,6 +2313,17 @@ static void test_fim_scan_no_limit(void **state) {
 }
 
 #else
+// An event path is checked for links below its monitored directory, expanded as the configuration expands it.
+static void expect_win_path_no_link(const char *path, const char *root) {
+    char expanded_root[OS_MAXSTR];
+
+    if (!ExpandEnvironmentStrings(root, expanded_root, OS_MAXSTR)) {
+        fail();
+    }
+
+    expect_w_win_path_has_link(path, strlen(expanded_root), 0);
+}
+
 static void test_fim_checker_over_max_recursion_level(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .w_evt = NULL };
     char *path = "%WINDIR%\\System32\\drivers\\etc\\random\\test.exe";
@@ -2357,6 +2368,7 @@ static void test_fim_checker_deleted_file(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, -1);
@@ -2408,6 +2420,7 @@ static void test_fim_checker_deleted_file_enoent(void **state) {
     fim_data->local_data->options = 511;
     strcpy(fim_data->local_data->checksum, "");
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, -1);
@@ -2440,6 +2453,7 @@ static void test_fim_checker_fim_regular(void **state) {
         fail();
     }
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\WindowsPowerShell\\v1.0");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2474,6 +2488,7 @@ static void test_fim_checker_fim_regular_ignore(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2504,6 +2519,7 @@ static void test_fim_checker_fim_regular_restrict(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\wbem");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2533,6 +2549,7 @@ static void test_fim_checker_fim_regular_warning(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2572,6 +2589,8 @@ static void test_fim_checker_fim_directory(void **state) {
 
     snprintf(expanded_path_test, OS_MAXSTR, "%s\\test", expanded_path);
 
+    // Only the event path is checked: its entries come from the walk, which skips links itself.
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     expect_string(__wrap_utf8_stat64, pathname, expanded_path_test);
     will_return(__wrap_utf8_stat64, &stat_s);
@@ -2746,6 +2765,7 @@ static void test_fim_checker_root_file_within_recursion_level(void **state) {
     expect_string(__wrap_w_get_file_attrs, file_path, "c:\\test.file");
     will_return(__wrap_w_get_file_attrs, 123456);
 
+    expect_w_win_path_has_link(path, strlen("c:\\"), 0);
     expect_string(__wrap_utf8_stat64, pathname, "c:\\test.file");
     will_return(__wrap_utf8_stat64, &statbuf);
     will_return(__wrap_utf8_stat64, 0);
@@ -2952,6 +2972,65 @@ static void test_fim_scan_no_limit(void **state) {
     expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_ENDED);
 
     fim_scan();
+}
+
+static void test_fim_checker_event_through_link(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+    char debug_msg[OS_SIZE_512];
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\j3", root);
+    snprintf(debug_msg, sizeof(debug_msg),
+             "(6382): Skipping '%s': junctions and symbolic links are not followed.", path);
+
+    // A junction made in a monitored directory is reported by realtime: it is checked, and not followed.
+    expect_w_win_path_has_link(path, strlen(root), 1);
+    expect_string(__wrap__mdebug2, formatted_msg, debug_msg);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+}
+
+static void test_fim_checker_event_link_check_failed(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+    char debug_msg[OS_SIZE_512];
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\private", root);
+    snprintf(debug_msg, sizeof(debug_msg),
+             "(6383): Skipping '%s': it could not be checked for junctions or symbolic links (13): 'Permission denied'.",
+             path);
+
+    // A path that cannot be checked is skipped too.
+    expect_w_win_path_has_link(path, strlen(root), -1);
+    expect_string(__wrap__mdebug1, formatted_msg, debug_msg);
+
+    errno = EACCES;
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+    errno = 0;
 }
 
 #endif
@@ -3328,6 +3407,60 @@ static void test_fim_directory_non_ascii_name(void **state) {
     // lowercase it to 'ğ', so this assertion fails if that regression returns.
     expect_string(__wrap__mdebug2, formatted_msg,
                   "(6319): No configuration found for (file):'test\\a" "\xc4\x9e" ".txt'");
+
+    ret = fim_directory("test", &evt_data, NULL, NULL, NULL);
+    assert_int_equal(ret, 0);
+}
+
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
+#endif
+#ifndef IO_REPARSE_TAG_SYMLINK
+#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
+#endif
+#ifndef IO_REPARSE_TAG_CLOUD
+#define IO_REPARSE_TAG_CLOUD 0x9000001AL
+#endif
+
+static void expect_find_next_entry(const char *name, DWORD attrs, DWORD tag) {
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, name);
+    will_return(wrap_FindNextFile, attrs);
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        will_return(wrap_FindNextFile, tag);
+    }
+    will_return(wrap_FindNextFile, (BOOL)1);
+}
+
+static void test_fim_directory_link_not_followed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    int ret;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, "J3");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    will_return(wrap_FindFirstFile, IO_REPARSE_TAG_MOUNT_POINT);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_find_next_entry("link.txt", FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
+    expect_find_next_entry("cloud.txt", FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+
+    // The junction and the symbolic link are not walked into; the cloud placeholder is.
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6382): Skipping 'test\\j3': junctions and symbolic links are not followed.");
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6382): Skipping 'test\\link.txt': junctions and symbolic links are not followed.");
+    expect_string(__wrap__mdebug2, formatted_msg, "(6319): No configuration found for (file):'test\\cloud.txt'");
 
     ret = fim_directory("test", &evt_data, NULL, NULL, NULL);
     assert_int_equal(ret, 0);
@@ -4765,6 +4898,9 @@ int main(void) {
 
 #ifndef TEST_WINAGENT
         cmocka_unit_test(test_fim_checker_unsupported_path),
+#else
+        cmocka_unit_test(test_fim_checker_event_through_link),
+        cmocka_unit_test(test_fim_checker_event_link_check_failed),
 #endif
 
         /* fim_check_db_state */
@@ -4827,6 +4963,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_directory, setup_struct_dirent, teardown_struct_dirent),
 #ifdef TEST_WINAGENT
         cmocka_unit_test(test_fim_directory_non_ascii_name),
+        cmocka_unit_test(test_fim_directory_link_not_followed),
 #endif
         cmocka_unit_test_setup_teardown(test_fim_directory_ignore, setup_struct_dirent, teardown_struct_dirent),
         cmocka_unit_test(test_fim_directory_nodir),

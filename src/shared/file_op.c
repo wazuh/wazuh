@@ -2195,7 +2195,6 @@ static int cldir_entry_paths(const char * name, const char * base_dir, const cha
 
 static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore);
 static int w_win32_to_errno(DWORD error);
-bool w_win_reparse_tag_is_plain(DWORD tag);
 
 /* Sets errno from a Win32 error, since callers check it for ENOENT. Always returns -1. */
 static int cldir_win_error(DWORD error) {
@@ -2203,19 +2202,13 @@ static int cldir_win_error(DWORD error) {
     return -1;
 }
 
-/* Junctions, symlinks and unknown reparse points are removed without following them. Plain ones, such as cloud
- * file placeholders, hold their own content. */
-static int cldir_win_is_link(const WIN32_FIND_DATAW * fd) {
-    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !w_win_reparse_tag_is_plain(fd->dwReserved0);
-}
-
-/* Removes a file, or a directory and its content. */
+/* Removes a file, or a directory and its content. A link is removed without following it. */
 static int cldir_remove_entry(const char * path, const char * base_dir, const WIN32_FIND_DATAW * fd) {
     if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         return utf8_DeleteFile(path) ? 0 : cldir_win_error(GetLastError());
     }
 
-    if (!cldir_win_is_link(fd) && cldir_ex_ignore_recursive(path, base_dir, NULL) < 0) {
+    if (!w_win_entry_is_link(fd) && cldir_ex_ignore_recursive(path, base_dir, NULL) < 0) {
         return -1;
     }
 
@@ -2276,7 +2269,7 @@ static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, c
         os_free(entry);
 
         if (should_preserve_path(relative_path, ignore)) {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !cldir_win_is_link(&fd)) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !w_win_entry_is_link(&fd)) {
                 // Recursively clean the directory, preserving protected files
                 if (cldir_ex_ignore_recursive(path, base_dir, ignore) < 0) {
                     result = -1;
@@ -4748,6 +4741,86 @@ bool w_win_reparse_tag_is_plain(DWORD tag) {
     return IsReparseTagMicrosoft(tag) && !IsReparseTagNameSurrogate(tag);
 }
 
+bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd) {
+    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !w_win_reparse_tag_is_plain(fd->dwReserved0);
+}
+
+int w_win_path_has_link(const char * path, size_t skip) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+    DWORD error;
+    wchar_t * wide;
+    char * prefix;
+    const size_t len = strlen(path);
+    size_t start;
+    size_t end = skip;
+    int result = 0;
+
+    if (skip > len) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    os_strdup(path, prefix);
+
+    while (end < len) {
+        while (end < len && (path[end] == '\\' || path[end] == '/')) {
+            end++;
+        }
+
+        start = end;
+
+        while (end < len && path[end] != '\\' && path[end] != '/') {
+            end++;
+        }
+
+        if (start == end) {
+            break;
+        }
+
+        prefix[end] = '\0';
+
+        // FindFirstFileW() takes these as wildcards and could report another entry.
+        if (strpbrk(prefix + start, "*?<>\"")) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        if (wide = auto_to_wide(prefix), !wide) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        // Without wildcards it returns the entry itself, as its parent lists it, without following it.
+        hFind = FindFirstFileW(wide, &fd);
+        error = GetLastError();
+        os_free(wide);
+        prefix[end] = path[end];
+
+        if (hFind == INVALID_HANDLE_VALUE) {
+            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+                errno = w_win32_to_errno(error);
+                result = -1;
+            }
+
+            // A missing entry has nothing behind it to read.
+            break;
+        }
+
+        FindClose(hFind);
+
+        if (w_win_entry_is_link(&fd)) {
+            result = 1;
+            break;
+        }
+    }
+
+    os_free(prefix);
+    return result;
+}
+
 /**
  * Length of the volume root at the start of a prefix-less path: 3 for "X:\", 45 for "Volume{GUID}\", or 0
  * for anything else. The second form is how a mounted-folder junction names its target.
@@ -5709,15 +5782,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
 
     /* Read file */
 #ifdef WIN32
-    fd = wfopen(filesrc, "rb");
-
-    if (!fd) {
-        merror("in w_compress_gzfile(): cannot open %s (%d):'%s'",
-                filesrc,
-                errno,
-                strerror(errno));
-        return -1;
-    }
+    fd = w_fopen_vetted_follow(filesrc, "rb");
 #else
     struct stat statbuf;
     int saved_errno;
@@ -5740,6 +5805,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
             errno = saved_errno;
         }
     }
+#endif
 
     if (!fd) {
         if (errno == ELOOP || errno == EINVAL || errno == ENXIO || errno == EMLINK || errno == EPERM
@@ -5757,7 +5823,6 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
                 strerror(errno));
         return -1;
     }
-#endif
 
     /* Open compressed file */
     gz_fd = w_gzopen_private(filedst, "w");

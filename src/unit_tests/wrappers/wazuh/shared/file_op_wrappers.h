@@ -88,6 +88,10 @@ int __wrap_UnmergeFiles(const char *finalpath, const char *optdir, int mode);
 
 #ifdef WIN32
 long long __wrap_get_UTC_modification_time(const char *file_path);
+
+int __wrap_w_win_path_has_link(const char *path, size_t skip);
+
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret);
 #endif
 
 char *__wrap_GetRandomNoise();

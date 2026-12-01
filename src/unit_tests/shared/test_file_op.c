@@ -1976,6 +1976,151 @@ void test_w_win_reparse_tag_is_plain(void **state) {
     assert_false(w_win_reparse_tag_is_plain(0x20000001));
 }
 
+static WIN32_FIND_DATAW find_data(DWORD attrs, DWORD tag) {
+    WIN32_FIND_DATAW fd;
+
+    memset(&fd, 0, sizeof(fd));
+    fd.dwFileAttributes = attrs;
+    fd.dwReserved0 = tag;
+    return fd;
+}
+
+void test_w_win_entry_is_link(void **state) {
+    WIN32_FIND_DATAW fd;
+    (void) state;
+
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+    assert_true(w_win_entry_is_link(&fd));
+
+    fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
+    assert_true(w_win_entry_is_link(&fd));
+
+    // A third-party tag cannot be told apart from a redirection.
+    fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, 0x00000001);
+    assert_true(w_win_entry_is_link(&fd));
+
+    // A cloud placeholder holds its own content.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD);
+    assert_false(w_win_entry_is_link(&fd));
+
+    // The tag only counts on a reparse point.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY, IO_REPARSE_TAG_MOUNT_POINT);
+    assert_false(w_win_entry_is_link(&fd));
+}
+
+// FindFirstFileW() on a path without wildcards: the entry itself, or an error.
+static void expect_find_entry(const wchar_t *path, const char *name, DWORD attrs, DWORD tag) {
+    expect_memory(wrap_FindFirstFile, lpFileName, path, (wcslen(path) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, name);
+    will_return(wrap_FindFirstFile, attrs);
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        will_return(wrap_FindFirstFile, tag);
+    }
+    will_return(wrap_FindFirstFile, (HANDLE) 1);
+}
+
+static void expect_find_entry_error(const wchar_t *path, DWORD error) {
+    expect_memory(wrap_FindFirstFile, lpFileName, path, (wcslen(path) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, NULL);
+    will_return(wrap_FindFirstFile, INVALID_HANDLE_VALUE);
+    will_return(wrap_FindFirstFile, error);
+}
+
+void test_w_win_path_has_link_none(void **state) {
+    (void) state;
+
+    expect_find_entry(L"c:\\mon\\dir", "dir", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(L"c:\\mon\\dir\\file.txt", "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\dir\\file.txt", strlen("c:\\mon")), 0);
+}
+
+void test_w_win_path_has_link_junction(void **state) {
+    (void) state;
+
+    // Nothing below the junction is looked up.
+    expect_find_entry(L"c:\\mon\\j3", "j3", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                      IO_REPARSE_TAG_MOUNT_POINT);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\j3\\secret.txt", strlen("c:\\mon")), 1);
+}
+
+void test_w_win_path_has_link_symlink_last(void **state) {
+    (void) state;
+
+    expect_find_entry(L"c:\\mon\\dir", "dir", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(L"c:\\mon\\dir\\link.txt", "link.txt", FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\dir\\link.txt", strlen("c:\\mon")), 1);
+}
+
+void test_w_win_path_has_link_cloud_placeholder(void **state) {
+    (void) state;
+
+    expect_find_entry(L"c:\\mon\\cloud", "cloud", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+                      IO_REPARSE_TAG_CLOUD);
+    expect_find_entry(L"c:\\mon\\cloud\\file.txt", "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+
+    assert_int_equal(w_win_path_has_link("c:\\mon\\cloud\\file.txt", strlen("c:\\mon")), 0);
+}
+
+void test_w_win_path_has_link_prefix_not_checked(void **state) {
+    (void) state;
+
+    // The prefix itself is never looked up, even when it is a root with its separator.
+    assert_int_equal(w_win_path_has_link("c:\\mon", strlen("c:\\mon")), 0);
+
+    expect_find_entry(L"c:\\file.txt", "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+    assert_int_equal(w_win_path_has_link("c:\\file.txt", strlen("c:\\")), 0);
+}
+
+void test_w_win_path_has_link_missing(void **state) {
+    (void) state;
+
+    expect_find_entry_error(L"c:\\mon\\gone", ERROR_FILE_NOT_FOUND);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\gone\\file.txt", strlen("c:\\mon")), 0);
+
+    expect_find_entry_error(L"c:\\mon\\gone", ERROR_PATH_NOT_FOUND);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\gone\\file.txt", strlen("c:\\mon")), 0);
+}
+
+void test_w_win_path_has_link_find_error(void **state) {
+    (void) state;
+
+    expect_find_entry_error(L"c:\\mon\\private", ERROR_ACCESS_DENIED);
+
+    errno = 0;
+    assert_int_equal(w_win_path_has_link("c:\\mon\\private\\file.txt", strlen("c:\\mon")), -1);
+    assert_int_equal(errno, EACCES);
+}
+
+void test_w_win_path_has_link_wildcard(void **state) {
+    (void) state;
+
+    // A wildcard could make FindFirstFileW() report another entry: refused without a lookup.
+    errno = 0;
+    assert_int_equal(w_win_path_has_link("c:\\mon\\j*\\file.txt", strlen("c:\\mon")), -1);
+    assert_int_equal(errno, EINVAL);
+}
+
+void test_w_win_path_has_link_skip_too_long(void **state) {
+    (void) state;
+
+    errno = 0;
+    assert_int_equal(w_win_path_has_link("c:\\mon", strlen("c:\\mon") + 1), -1);
+    assert_int_equal(errno, EINVAL);
+}
+
+void test_w_compress_gzfile_win_network_path_skipped(void **state) {
+    (void) state;
+
+    // Opened as a monitored file is: a network path is skipped, not read.
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "in w_compress_gzfile(): skipping '\\\\server\\share\\file.txt' (1):'Operation not permitted'");
+
+    assert_int_equal(w_compress_gzfile("\\\\server\\share\\file.txt", "testfiledst.gz"), -2);
+}
+
 // Entry names and bundle framing of UnmergeFiles and TestUnmergeFiles under Windows rules
 
 int unmerge_normalize_name(const char *name, char *normalized);
@@ -3692,6 +3837,17 @@ int main(void) {
         cmocka_unit_test(test_w_win_owner_trusted),
         cmocka_unit_test(test_w_win_reparse_target),
         cmocka_unit_test(test_w_win_reparse_tag_is_plain),
+        cmocka_unit_test(test_w_win_entry_is_link),
+        cmocka_unit_test(test_w_win_path_has_link_none),
+        cmocka_unit_test(test_w_win_path_has_link_junction),
+        cmocka_unit_test(test_w_win_path_has_link_symlink_last),
+        cmocka_unit_test(test_w_win_path_has_link_cloud_placeholder),
+        cmocka_unit_test(test_w_win_path_has_link_prefix_not_checked),
+        cmocka_unit_test(test_w_win_path_has_link_missing),
+        cmocka_unit_test(test_w_win_path_has_link_find_error),
+        cmocka_unit_test(test_w_win_path_has_link_wildcard),
+        cmocka_unit_test(test_w_win_path_has_link_skip_too_long),
+        cmocka_unit_test(test_w_compress_gzfile_win_network_path_skipped),
         cmocka_unit_test(test_unmerge_normalize_name_windows),
         cmocka_unit_test_setup_teardown(test_unmerge_windows_text_mode_bundle, setup_unmerge, teardown_unmerge),
 

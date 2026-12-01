@@ -612,8 +612,8 @@ FILE * w_fopen_vetted_follow(const char * path, const char * mode);
 /**
  * @brief Compress a file in GZIP.
  *
- * On POSIX the source is opened as w_fopen_vetted_follow() does, except a symlink as its last entry is not
- * followed, and it must be a regular file.
+ * The source is opened as w_fopen_vetted_follow() does, except that on POSIX a symlink as its last entry is not
+ * followed and the source must be a regular file.
  *
  * @param filesrc Source file.
  * @param filedst Compressed file path.
@@ -783,6 +783,31 @@ char **expand_win32_wildcards(const char *path);
  * @see https://github.com/wazuh/wazuh/pull/30060
  */
 bool is_network_path(const char *path);
+
+/**
+ * @brief Tells whether a directory entry is a junction, a symbolic link or another reparse point that sends its
+ * name somewhere else.
+ *
+ * Name-preserving reparse points, such as cloud file placeholders or deduplicated files, hold their own content
+ * and are not links. A third-party reparse point is reported as a link, as where it leads cannot be told.
+ *
+ * @param fd Entry as returned by FindFirstFileW() or FindNextFileW().
+ * @return true if the entry must not be followed, false otherwise.
+ */
+bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd);
+
+/**
+ * @brief Checks whether a path goes through a junction or a symbolic link after a given prefix.
+ *
+ * Each component after the first @p skip characters, the last one included, is looked up in its parent
+ * directory without being followed, and checked with w_win_entry_is_link().
+ *
+ * @param path Path to check.
+ * @param skip Length of the leading part of @p path that is not checked, such as a monitored directory.
+ * @return 1 if a component is a link, 0 if none is or a component does not exist, -1 if a component cannot be
+ *         checked (sets errno).
+ */
+int w_win_path_has_link(const char * path, size_t skip);
 
 #endif // Windows
 
