@@ -14,6 +14,96 @@
 #include "os_net/os_net.h"
 
 
+/* Returns a copy of str that cannot leave the single quotes of the shell-format alert file,
+ * truncated to max_len ending in "..." when max_len is not 0. The caller frees it. */
+static char *integrator_shell_value(const char *str, unsigned int max_len)
+{
+    int log_count = 0;
+    char *value;
+    char *tmpstr;
+
+    os_strdup(str ? str : "", value);
+    tmpstr = value;
+
+    while(*tmpstr != '\0')
+    {
+        if(*tmpstr == '\'')
+        {
+            *tmpstr = ' ';
+        }
+        else if(*tmpstr == '\\')
+        {
+            *tmpstr = '/';
+        }
+        else if(*tmpstr == '`')
+        {
+            *tmpstr = ' ';
+        }
+        else if(*tmpstr == '"')
+        {
+            *tmpstr = ' ';
+        }
+        else if(*tmpstr == ';')
+        {
+            *tmpstr = ',';
+        }
+        else if(*tmpstr == '!')
+        {
+            *tmpstr = ' ';
+        }
+        else if(*tmpstr == '$')
+        {
+            *tmpstr = ' ';
+        }
+
+        else if(*tmpstr < 32 || *tmpstr > 122)
+        {
+            *tmpstr = ' ';
+        }
+        log_count++;
+        tmpstr++;
+
+        if(max_len && log_count >= (int)max_len)
+        {
+            *tmpstr='\0';
+            *(tmpstr -1)='.';
+            *(tmpstr -2)='.';
+            *(tmpstr -3)='.';
+            break;
+        }
+    }
+
+    return value;
+}
+
+/* Return a copy of a line of script output with the API key, the hook URL and its path or query (what requests prints on errors) masked */
+static char *mask_secrets(const char *line, const IntegratorConfig *config)
+{
+    const char *secrets[3] = { config->hookurl, NULL, config->apikey };
+    const char *scheme;
+    char *masked;
+    char *previous;
+    int i;
+
+    if (config->hookurl) {
+        scheme = strstr(config->hookurl, "://");
+        secrets[1] = strpbrk(scheme ? scheme + 3 : config->hookurl, "/?");
+    }
+
+    os_strdup(line, masked);
+
+    for (i = 0; i < 3; i++) {
+        /* Single-character values would mask unrelated text and wstr_replace() never ends on empty ones */
+        if (secrets[i] && strlen(secrets[i]) > 1) {
+            previous = masked;
+            masked = wstr_replace(previous, secrets[i], "*****");
+            os_free(previous);
+        }
+    }
+
+    return masked;
+}
+
 void OS_IntegratorD(IntegratorConfig **integrator_config)
 {
     int s = 0;
@@ -294,64 +384,16 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                     fclose(fp);
                     free(unformatted);
                 }else{
-                    int log_count = 0;
                     char *srcip = NULL;
                     json_field = cJSON_GetObjectItem(al_json, "full_log");
-                    char *full_log = json_field ? json_field->valuestring : "";
-                    char *tmpstr = full_log;
+                    char *full_log = integrator_shell_value(json_field ? json_field->valuestring : "", integrator_config[s]->max_log);
+                    char *tmpstr;
 
-                    while(*tmpstr != '\0')
-                    {
-                        if(*tmpstr == '\'')
-                        {
-                            *tmpstr = ' ';
-                        }
-                        else if(*tmpstr == '\\')
-                        {
-                            *tmpstr = '/';
-                        }
-                        else if(*tmpstr == '`')
-                        {
-                            *tmpstr = ' ';
-                        }
-                        else if(*tmpstr == '"')
-                        {
-                            *tmpstr = ' ';
-                        }
-                        else if(*tmpstr == ';')
-                        {
-                            *tmpstr = ',';
-                        }
-                        else if(*tmpstr == '!')
-                        {
-                            *tmpstr = ' ';
-                        }
-                        else if(*tmpstr == '$')
-                        {
-                            *tmpstr = ' ';
-                        }
-
-                        else if(*tmpstr < 32 || *tmpstr > 122)
-                        {
-                            *tmpstr = ' ';
-                        }
-                        log_count++;
-                        tmpstr++;
-
-                        if(log_count >= (int)integrator_config[s]->max_log)
-                        {
-                            *tmpstr='\0';
-                            *(tmpstr -1)='.';
-                            *(tmpstr -2)='.';
-                            *(tmpstr -3)='.';
-                            break;
-                        }
-                    }
                     if (data = cJSON_GetObjectItem(al_json,"data"), data)
                     {
-                        if (json_field = cJSON_GetObjectItem(data,"srcip"), json_field)
+                        if (json_field = cJSON_GetObjectItem(data,"srcip"), cJSON_IsString(json_field))
                         {
-                            srcip = json_field->valuestring;
+                            os_strdup(json_field->valuestring, srcip);
                             tmpstr = srcip;
 
                             while(*tmpstr != '\0')
@@ -390,16 +432,16 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                     date = json_field ? json_field->valuestring : "";
 
                     json_field = cJSON_GetObjectItem(al_json,"location");
-                    location = json_field ? json_field->valuestring : "";
+                    location = integrator_shell_value(json_field ? json_field->valuestring : "", 0);
 
                     json_field = cJSON_GetObjectItem(rule,"id");
-                    rule_id = json_field ? json_field->valuestring : "";
+                    rule_id = integrator_shell_value(json_field ? json_field->valuestring : "", 0);
 
                     json_field = cJSON_GetObjectItem(rule,"level");
                     alert_level = json_field ? json_field->valueint : 0;
 
                     json_field = cJSON_GetObjectItem(rule,"description");
-                    rule_description = json_field ? json_field->valuestring : "";
+                    rule_description = integrator_shell_value(json_field ? json_field->valuestring : "", 0);
 
 
                     fprintf(fp, "alertdate='%s'\nalertlocation='%s'\nruleid='%s'\nalertlevel='%d'\nruledescription='%s'\nalertlog='%s'\nsrcip='%s'", date, location, rule_id, alert_level, rule_description, full_log, srcip == NULL?"":srcip);
@@ -407,6 +449,11 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                     mdebug2("File %s was written.", exec_tmp_file);
                     fclose(fp);
 
+                    os_free(full_log);
+                    os_free(srcip);
+                    os_free(location);
+                    os_free(rule_id);
+                    os_free(rule_description);
                 }
             }
 
@@ -446,26 +493,33 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
             if (cmd) {
                 wfd_t * wfd = wpopenv(integrator_config[s]->path, cmd, W_BIND_STDOUT | W_BIND_STDERR | W_CHECK_WRITE);
                 if (wfd) {
-                    char buffer[4096];
-                    while (fgets(buffer, sizeof(buffer), wfd->file_out)) {
-                        mdebug2("%s", buffer);
+                    char *line = NULL;
+                    char *output = NULL;
+                    size_t line_size = 0;
+                    /* Whole lines, so that a secret is never split between two reads and left unmasked */
+                    while (getline(&line, &line_size, wfd->file_out) != -1) {
+                        os_free(output);
+                        output = mask_secrets(line, integrator_config[s]);
+                        mdebug2("%s", output);
                     }
+                    os_free(line);
                     int wp_closefd = wpclose(wfd);
                     if ( WIFEXITED(wp_closefd) ) {
                         int wstatus = WEXITSTATUS(wp_closefd);
                         if (wstatus == 127) {
                             // 127 means error in exec
-                            merror("Couldn't execute command (%s). Check file and permissions.", exec_full_cmd);
+                            merror("Couldn't execute command (%s). Check file and permissions.", integrator_config[s]->path);
                         } else if(wstatus != 0){
                             merror("Unable to run integration for %s -> %s",  integrator_config[s]->name, INTEGRATORDIR);
-                            merror("While running %s -> %s. Output: %s ",  integrator_config[s]->name, INTEGRATORDIR, buffer);
+                            merror("While running %s -> %s. Output: %s ",  integrator_config[s]->name, INTEGRATORDIR, output ? output : "");
                             merror("Exit status was: %d", wstatus);
                         } else {
                             mdebug1("Command ran successfully.");
                         }
                     } else {
-                        merror("Command (%s) execution exited abnormally.", exec_full_cmd);
+                        merror("Command (%s) execution exited abnormally.", integrator_config[s]->path);
                     }
+                    os_free(output);
 
                 } else {
                     merror("Could not launch command %s (%d)", strerror(errno), errno);

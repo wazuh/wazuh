@@ -120,6 +120,9 @@ LIST(APPEND analysisd_flags "-Wl,--wrap,get_nproc -Wl,--wrap,cJSON_CreateObject 
                              -Wl,--wrap,cJSON_AddStringToObject -Wl,--wrap,cJSON_AddNumberToObject -Wl,--wrap,cJSON_AddItemToObject \
                              ${DEBUG_OP_WRAPPERS}")
 
+LIST(APPEND analysisd_names "test_analysisd_active-response")
+LIST(APPEND analysisd_flags "-Wl,--wrap,Privsep_GetGroup ${DEBUG_OP_WRAPPERS}")
+
 LIST(APPEND analysisd_names "test_analysisd_hotreload")
 LIST(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,RootcheckHotReload -Wl,--wrap,SyscollectorHotReload        \
                             -Wl,--wrap,CiscatHotReload -Wl,--wrap,HostinfoHotReload -Wl,--wrap,WinevtHotReload         \
@@ -143,7 +146,7 @@ LIST(APPEND analysisd_flags "-Wl,--wrap,_os_analysisd_add_logmsg -Wl,--wrap,OSSt
                              -Wl,--wrap,OSStore_Put_ex ${DEBUG_OP_WRAPPERS}")
 
 LIST(APPEND analysisd_names "test_lists_list")
-LIST(APPEND analysisd_flags "-Wl,--wrap,OSMatch_FreePattern")
+LIST(APPEND analysisd_flags "-Wl,--wrap,OSMatch_FreePattern -Wl,--wrap,_merror")
 
 LIST(APPEND analysisd_names "test_rule_list")
 LIST(APPEND analysisd_flags "-Wl,--wrap,OSMatch_FreePattern -Wl,--wrap,OSRegex_FreePattern -Wl,--wrap,os_remove_cdbrules \

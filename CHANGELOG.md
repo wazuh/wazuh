@@ -1,35 +1,90 @@
 # Change Log
 All notable changes to this project will be documented in this file.
 
+## [v4.14.13]
+
+### Manager
+
+#### Fixed
+
+- Fixed `wazuh-db` not escaping map keys in its HTTP responses, which let the operating system platform reported by an agent alter or break the counts of `GET /agents/summary`. ([#41545](https://github.com/wazuh/wazuh/pull/41545))
+- Fixed `wazuh-clusterd` accepting divided messages from a peer that had not proven the cluster key, and copying the whole accumulated message on every received chunk, which let a connection without the key make the master hold hundreds of MiB and stop serving workers and `cluster_control` for tens of seconds. The connection is now closed at the header of a divided message received before the peer proves the key, or of a chunk larger than 10 MiB, and the chunks are accumulated in place. ([#41594](https://github.com/wazuh/wazuh/pull/41594))
+- Fixed `wazuh-reportd` processing no alerts when reading them from a pipe or FIFO on stdin. ([#41737](https://github.com/wazuh/wazuh/pull/41737))
+- Fixed the regex engine keeping the capture positions of an abandoned match attempt, which could return a capture that ends before it starts. ([#41703](https://github.com/wazuh/wazuh/pull/41703))
+- Fixed `wazuh-integratord` writing the alert location, rule ID and rule description unfiltered to the alert file of integrations that do not use the JSON alert format. These fields now get the same character filtering as the alert log. ([#41599](https://github.com/wazuh/wazuh/pull/41599))
+- Fixed analysisd rejecting an `<active-response>` whose `<command>` is defined later in `ossec.conf`. ([#41696](https://github.com/wazuh/wazuh/pull/41696))
+- Fixed agentless `ssh_integrity_check_linux` and `ssh_integrity_check_bsd` hosts sharing the integrity state of files with the same path, which raised false 550 alerts that alternated between the checksums of each host, and the FIM synchronization of the manager deleting the agentless entries from its database, which raised a new 554 alert for each file after every synchronization. Agentless integrity alerts now report the path as `user@host:/path`. ([#41666](https://github.com/wazuh/wazuh/pull/41666))
+- Fixed `PUT /syscheck` and `PUT /rootcheck` reporting the manager (agent `000`) as affected without restarting its scan, and making `wazuh-remoted` log `(1320): Agent '000' not found` on every request. The manager scan is now restarted through the local `wazuh-syscheckd` socket. ([#41791](https://github.com/wazuh/wazuh/issues/41791))
+- Fixed the manager sending its HTTPS requests, such as the vulnerability feed updates, without verifying the server certificate when no CA bundle was found in the known paths. These requests now fail with an error, and `/etc/ssl/ca-bundle.pem`, where SLES and openSUSE keep the bundle, is now one of those paths. ([#41597](https://github.com/wazuh/wazuh/pull/41597))
+- Fixed `alerts.log` omitting the source user of an alert, which `alerts.json` reports as `data.srcuser`. Alerts with a source user now carry a `Src User:` line, the `User:` line still holds the destination user, and `wazuh-maild` includes the source user in alert emails read from `alerts.log`. ([#41817](https://github.com/wazuh/wazuh/pull/41817))
+- Fixed the Windows eventchannel decoder never extracting the `UserID` attribute of the `<Security>` element, so `win.system.securityUserID` was missing from every event, including those of rule 60611. ([#41876](https://github.com/wazuh/wazuh/pull/41876))
+- Fixed analysisd inverting the result of the `address_match_key_value` CDB list lookup, which kept a rule from matching an address or subnet listed with the expected value and made it match addresses that were not in the list. CDB list lookups no longer read past the listed value with an anchored `check_value` nor miss or mismatch entries when several rule-matching threads search the same list, a rule with a `match_key_value` or `address_match_key_value` lookup and no `check_value` now raises a warning when loaded, and destroying a ruleset (logtest session expiry, ruleset reload) now releases the file descriptor and memory map of each CDB list it opened. ([#41862](https://github.com/wazuh/wazuh/pull/41862))
+- Fixed `wazuh-remoted` warning that its message queue is full only the first time since it started, while it kept discarding events. The warning is now repeated at most once a minute while events are discarded, with the number of events discarded since the previous warning. ([#41853](https://github.com/wazuh/wazuh/pull/41853))
+
+### Agent
+
+#### Fixed
+
+- Fixed rootcheck counting a port as a failed listing, and warning `<n> port listing commands failed during the port check.`, when its socket closed before `ss` listed it and no other socket of its protocol was open. An empty `ss` listing now counts as failed only while the port is still in use. ([#41916](https://github.com/wazuh/wazuh/pull/41916))
+
+### Ruleset
+
+#### Fixed
+
+- Fixed the CIS Oracle Linux 10 SCA check 38531 (bootloader password is set) failing on every host, including those with a GRUB2 password, because of a stray quote at the end of its rule. ([#41539](https://github.com/wazuh/wazuh/pull/41539))
+- Fixed the CIS audit configuration file mode checks in the AlmaLinux 9 and 10, Rocky Linux 9 and 10, and Ubuntu 22.04 SCA policies failing compliant hosts and passing hosts with 644 files: their rule chained a second ` -> ` that the SCA module reads as part of one pattern. ([#41807](https://github.com/wazuh/wazuh/pull/41807))
+- Fixed the indexer refusing Amazon Security Lake alerts whose null OCSF fields were decoded as the text `"null"`. These fields are now left out of the alert, and the CloudTrail successful-operation rules no longer depend on that text. ([#40522](https://github.com/wazuh/wazuh/pull/40522))
+
+### Other
+
+#### Changed
+
+- Updated embedded Python from 3.10.21 to 3.12.16, as the 3.10 series has reached end of life. Updated the dependencies without Python 3.12 support for the oldest supported systems (`google-crc32c`, `grpcio-status` and `yarl`, which now requires `propcache`), and replaced the calls removed or deprecated in Python 3.12 in the framework and API. ([#41529](https://github.com/wazuh/wazuh/pull/41529))
+
+#### Fixed
+
+- Fixed removing the Filebeat DEB and RPM packages leaving Filebeat running from the deleted files and enabled at boot. The packages now stop and disable the service on removal, and purging the DEB package removes its SysV init links. ([#41854](https://github.com/wazuh/wazuh/pull/41854))
+
 ## [v4.14.12]
 
 ### Manager
 
 #### Fixed
 
+- Fixed `wazuh-integratord` writing integration credentials to `ossec.log`. The configured hook URL, its path and the API key are masked in the output of an integration script, the errors for a script that cannot be executed or exits abnormally no longer include its arguments, and a script that fails without output no longer logs the output of the previous integration. ([#41499](https://github.com/wazuh/wazuh/pull/41499))
 - Hardened the cluster handshake and request queues. The master now rejects the reserved worker node name `master`, and a request that fails unexpectedly in the cluster request queues is discarded instead of stopping `wazuh-clusterd`. ([#41201](https://github.com/wazuh/wazuh/pull/41201))
 - Fixed `wazuh-remoted` releasing the statistics of inactive agents without synchronizing with the threads that update them. ([#41297](https://github.com/wazuh/wazuh/pull/41297))
 - Fixed `wazuh-remoted` not releasing the agent version it replaced on each agent startup message and using the stored version after an agent shutdown message released it. The stored version is now bounded. ([#41400](https://github.com/wazuh/wazuh/pull/41400))
+- Fixed `wazuh-csyslogd` forwarding alert fields to the `splunk` and `cef` outputs without neutralizing the characters that delimit fields in those formats. A `splunk` value that ends in an odd number of backslashes is now sent with one more, which a receiver using the default `KV_MODE=auto` keeps in the value. ([#41235](https://github.com/wazuh/wazuh/pull/41235))
 - Fixed `wazuh-analysisd` releasing the statistics of inactive agents without synchronizing with the threads that update them. ([#41298](https://github.com/wazuh/wazuh/pull/41298))
 - Fixed `wazuh-analysisd` sending active responses for Windows events whose `win.eventdata.ipAddress` or `win.eventdata.destinationIp` is in the `white_list`, which let the agent block that address. As with `srcip`, no active response is sent for these events, whatever its command. The `::ffff:` prefix of an IPv4-mapped address is now removed regardless of case before checking the lists. ([#41261](https://github.com/wazuh/wazuh/pull/41261))
 - Fixed `wazuh-maild` and `wazuh-monitord` ending an email notification early when its text or subject contained a line with a single dot. ([#41176](https://github.com/wazuh/wazuh/pull/41176))
+- Fixed daemons left outside the systemd service cgroups after a reload on systemd 237 and older. ([#41595](https://github.com/wazuh/wazuh/pull/41595))
 - Fixed `wazuh-maild` stopping when an alert's text contained lines that start with `** Alert`, which `wazuh-analysisd` wrote to `alerts.log` as the start of new alerts. ([#41237](https://github.com/wazuh/wazuh/pull/41237))
 - Fixed `wazuh-maild` stopping on an alert whose location starts with `>`, and cutting the alert subject and location one character short when a `>` without `-` preceded the `->` separator. ([#41265](https://github.com/wazuh/wazuh/pull/41265))
 - Fixed the typo "Succsessful" in the description of the Amazon Security Lake rule for successful Route 53 DNS requests (99080). ([#41519](https://github.com/wazuh/wazuh/pull/41519))
 - Hardened the validation of the network inventory data in `wazuh-analysisd`. ([#41406](https://github.com/wazuh/wazuh/pull/41406))
 - Fixed `wazuh-modulesd` logging the expected retries of the indexer connector queues of the inventory and vulnerability states as warnings or errors: after a `409`, `413` or `429` answer from the indexer, and when the queue stops. A `409` or `429` that persists for a minute is still reported, with the reason given by the indexer. ([#41542](https://github.com/wazuh/wazuh/pull/41542))
+- Hardened how the vulnerability scanner processes syscollector deltas. ([#41388](https://github.com/wazuh/wazuh/pull/41388))
+- Fixed `wazuh-modulesd` occasionally exiting right after it starts on systems with glibc older than 2.34, which left `wazuh-clusterd` stopped after a manager restart. ([#41510](https://github.com/wazuh/wazuh/pull/41510))
+- Fixed the vulnerability scanner filling the disk with the local mirror of the detections (`queue/indexer/db`) when `index-status` is `no`, as it has to be with the indexer disabled. The mirror is no longer kept in that case, an existing one is removed, and enabling the indexing again triggers a re-scan of the agents, including the disconnected ones. ([#41543](https://github.com/wazuh/wazuh/pull/41543))
+- Fixed `wazuh-apid` and `wazuh-clusterd` keeping the supplementary groups of the process that started them, such as `root`, after switching to the `wazuh` user. ([#41287](https://github.com/wazuh/wazuh/pull/41287))
 
 #### Changed
 
 - Removed static-RSA key exchange from the default TLS cipher list of `wazuh-authd` (`<ciphers>` now ends in `!kRSA:@STRENGTH`), so enrollment over TLS 1.2 always uses an ephemeral key exchange. Existing installations keep their `ossec.conf` value and need to update it by hand. ([#41249](https://github.com/wazuh/wazuh/pull/41249))
+- `wazuh-apid` now ignores the `drop_privileges` API configuration option and always runs as the `wazuh` user unless it is started with `-r`, and logs a warning when the option is set in `api.yaml`. At startup, it returns to the `wazuh` user the rotated API log directories and `security.yaml` that an API run as root created. ([#41287](https://github.com/wazuh/wazuh/pull/41287))
 
 ### Agent
 
 #### Fixed
 
 - Fixed the agent package uninstall leaving the service enabled for a later reinstall. ([#41323](https://github.com/wazuh/wazuh/pull/41323))
+- Fixed daemons left outside the systemd service cgroups after a reload on systemd 237 and older. ([#41595](https://github.com/wazuh/wazuh/pull/41595))
 - Hardened the FIM database search for the entries stored under a removed path. ([#41248](https://github.com/wazuh/wazuh/pull/41248))
+- Fixed FIM who-data permanently falling back to real-time when audit 4.0.4 or later leaves a stale socket behind. ([#41617](https://github.com/wazuh/wazuh/pull/41617))
 - Hardened how rootcheck reads files during the system scan. ([#41414](https://github.com/wazuh/wazuh/pull/41414))
+- Fixed rootcheck reporting TCP port 55555 as hidden on macOS agents. The port check now skips the TCP ports that the macOS kernel reserves and refuses to bind. ([#41836](https://github.com/wazuh/wazuh/pull/41836))
 - Hardened how `wazuh-logcollector` writes its state file. ([#41300](https://github.com/wazuh/wazuh/pull/41300))
 - Hardened how FIM updates the directories expanded from wildcard `<directories>` entries. ([#41572](https://github.com/wazuh/wazuh/pull/41572))
 - Fixed FIM on Windows skipping the files under any drive-root folder whose name starts with `$Recycle.Bin`, not only the recycle bin itself. ([#41216](https://github.com/wazuh/wazuh/pull/41216))
@@ -37,6 +92,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-logcollector` keeping the leading tab and indentation of the continuation lines of a multi-line `postgresql_log` message. ([#41307](https://github.com/wazuh/wazuh/pull/41307))
 - Fixed high CPU usage of the Linux users and groups inventory on hosts with many accounts. ([#41344](https://github.com/wazuh/wazuh/pull/41344))
 - Fixed the Linux groups inventory reporting no members for groups with a long member list. ([#41344](https://github.com/wazuh/wazuh/pull/41344))
+- Fixed Syscollector missing per-user and 32-bit Python packages on Windows. ([#41792](https://github.com/wazuh/wazuh/pull/41792))
 - Fixed `wazuh-logcollector` silently discarding, in `mysql_log`, the MySQL 5.7+ general log, the MariaDB error log, the MySQL 5.x and MariaDB lines written before 10:00, and the general log lines that share their second with the previous one. ([#41333](https://github.com/wazuh/wazuh/pull/41333))
 - Fixed the CIS-CAT module on Linux and Unix stopping its evaluations until `wazuh-modulesd` was restarted. ([#41531](https://github.com/wazuh/wazuh/pull/41531))
 - Fixed the CPU name being reported empty on arm64 and POWER Linux agents. ([#41569](https://github.com/wazuh/wazuh/pull/41569))
@@ -44,6 +100,10 @@ All notable changes to this project will be documented in this file.
 - Fixed the agent listing every network interface about once a minute to resolve the host IP when no log output format uses `$(host_ip)`. ([#41579](https://github.com/wazuh/wazuh/pull/41579))
 - Fixed 32-bit Linux agents reporting no network inventory when a route's gateway ends in 128 or higher. ([#41579](https://github.com/wazuh/wazuh/pull/41579))
 - Fixed the MS Graph module applying `only_future_events` only to the first tenant it scanned after a start, and the MS Graph and Office 365 modules sending the same events again at every scan while the API returned a URL out of the configured host. ([#41564](https://github.com/wazuh/wazuh/pull/41564))
+- Fixed the AWS module logging a missing `boto3` module as an unknown error. It now exits with code 4 and logs that `boto3` is required. ([#41674](https://github.com/wazuh/wazuh/pull/41674))
+- Fixed `wazuh-modulesd` occasionally exiting right after it starts on Linux systems with glibc older than 2.34. ([#41510](https://github.com/wazuh/wazuh/pull/41510))
+- Hardened how FIM creates its Auditd health check and plugin configuration files. ([#41694](https://github.com/wazuh/wazuh/pull/41694))
+- Fixed remote upgrades ending as `Timeout` on Windows agents with only PowerShell 2.0, such as Windows 7 SP1 without WMF 3.0 or later. ([#41606](https://github.com/wazuh/wazuh/pull/41606))
 
 ### Ruleset
 
@@ -51,7 +111,7 @@ All notable changes to this project will be documented in this file.
 
 - Fixed SCA checks that failed compliant hosts or passed non-compliant ones: `compare =<` evaluated as equality in the CentOS 8, 9 and 10 and Oracle Linux 9 and 10 policies, the mail transfer agent local-only check inverted in 10 RHEL-family policies, the bootloader `audit=1` and `audit_backlog_limit` checks reading `/etc/default/grub` in the Debian 12, Debian 13 and Ubuntu 22.04 policies, and the sudo authentication timeout check failing compliant values in the Debian 12 and 13 policies. ([#41589](https://github.com/wazuh/wazuh/pull/41589))
 - Fixed the "Ensure sudo is installed." check passing when sudo is not installed and failing on aarch64 in the AlmaLinux 8, 9 and 10, Amazon Linux 2023, CentOS 8, 9 and 10, and Oracle Linux 9 and 10 SCA policies. The check now queries the local rpm database instead of `dnf`. ([#41169](https://github.com/wazuh/wazuh/pull/41169))
-- Fixed the indexer refusing Amazon Security Lake alerts whose null OCSF fields were decoded as the text `"null"`. These fields are now left out of the alert, and the CloudTrail successful-operation rules no longer depend on that text. ([#40522](https://github.com/wazuh/wazuh/pull/40522))
+- Fixed the snort decoder not decoding the Snort `id`, `srcip` or `dstip` of alerts about IPv6 traffic, so ignored Snort ids raised level 8 alerts, and cutting the last octet of an IPv4 `dstip` without a port. ([#41653](https://github.com/wazuh/wazuh/pull/41653))
 
 ### Other
 
@@ -62,6 +122,10 @@ All notable changes to this project will be documented in this file.
 ## [v4.14.11]
 
 ### Manager
+
+#### Removed
+
+- Removed the `df -P` command from the default `ossec.conf` of Linux and Solaris agents and of the manager. ([#41441](https://github.com/wazuh/wazuh/issues/41441))
 
 #### Fixed
 
@@ -120,10 +184,15 @@ All notable changes to this project will be documented in this file.
 #### Changed
 
 - Added a workflow that validates the FIM eBPF whodata events of every syscall on several kernels and filesystems. ([#32502](https://github.com/wazuh/wazuh/issues/32502))
+- Limited the rootcheck hidden-process check on Linux to PIDs up to 32768 by default. The new `rootcheck.max_pid` internal option raises the limit up to 4194304. ([#41313](https://github.com/wazuh/wazuh/issues/41313)) ([#41693](https://github.com/wazuh/wazuh/pull/41693))
+
+#### Removed
+
+- Removed the `df -P` command from the default `ossec.conf` of Linux and Solaris agents and of the manager. ([#41441](https://github.com/wazuh/wazuh/issues/41441))
 
 #### Fixed
 
-- Hardened the macOS agent package so an upgrade no longer follows a symlink or hard link planted under `etc/`. ([#40696](https://github.com/wazuh/wazuh/pull/40696))
+- Hardened the macOS agent package so an upgrade no longer follows a symlink or hard link planted under `etc/`. ([#40696](https://github.com/wazuh/wazuh/pull/40696)) ([#41530](https://github.com/wazuh/wazuh/pull/41530))
 - Hardened how the agent handles requests received from the manager. ([#40467](https://github.com/wazuh/wazuh/pull/40467))
 - Fixed `agent-auth` failing at random with `SSL error (2)` because it did not set the receive timeout of its enrollment socket. ([#40468](https://github.com/wazuh/wazuh/pull/40468))
 - Fixed the macOS agent package not monitoring the active response log. ([#40799](https://github.com/wazuh/wazuh/pull/40799))
@@ -146,16 +215,21 @@ All notable changes to this project will be documented in this file.
 - Fixed the `ms-graph` configuration reported by the Server API leaving out the name of each resource and all its relationships but the last. `api_auth` is now an array with one item per block, and each resource lists its `name` and a `relationships` array. ([#40580](https://github.com/wazuh/wazuh/pull/40580))
 - Fixed `wazuh-syscheckd` crashing and leaving a core file when it is stopped or restarted during a FIM scan or synchronization. ([#40692](https://github.com/wazuh/wazuh/pull/40692))
 - Fixed the journald reader skipping unread entries after a journal rotation when `only-future-events` is enabled. ([#40750](https://github.com/wazuh/wazuh/issues/40750))
-- Fixed the rootcheck hidden-port check being skipped on Linux hosts without `netstat`, such as a default RHEL 9 install. ([#40815](https://github.com/wazuh/wazuh/pull/40815))
+- Fixed the rootcheck hidden-port check being skipped on Linux hosts without `netstat`, such as a default RHEL 9 install. ([#40815](https://github.com/wazuh/wazuh/pull/40815)) ([#41522](https://github.com/wazuh/wazuh/pull/41522))
 - Fixed `wazuh-agentd` and `wazuh-logcollector` crashing or leaving a stale PID file when they are stopped while working. ([#40816](https://github.com/wazuh/wazuh/pull/40816))
 - Fixed Syscollector reporting no network inventory on Linux while an IPv4 address carries a label other than `<interface>` or `<interface>:<suffix>`, such as keepalived's `label vip`, and reporting the address under the wrong interface when its label is another interface's name. ([#40916](https://github.com/wazuh/wazuh/pull/40916))
 - Fixed `wazuh-logcollector` dropping a `snort-full` alert when a read stopped before the alert's date line. ([#40671](https://github.com/wazuh/wazuh/issues/40671))
 - Fixed the agent applying the `agent.conf` blocks of the previous `<config-profile>` until a second restart after the profile was changed. On Linux this affected the labels and client buffer of `wazuh-agentd`; on Windows it affected the whole agent. ([#40930](https://github.com/wazuh/wazuh/pull/40930))
-- Fixed the rootcheck hidden-process check taking hours and filling the agent's memory limit on Linux hosts with many threads, and skipping PIDs above 32768. ([#40913](https://github.com/wazuh/wazuh/pull/40913))
+- Fixed the rootcheck hidden-process check taking hours and filling the agent's memory limit on Linux hosts with many threads, and not allowing PIDs above 32768 to be checked. ([#40913](https://github.com/wazuh/wazuh/pull/40913))
 - Fixed the Windows agent not monitoring the registry keys that match a `windows_registry` wildcard and are created after the agent starts. ([#40978](https://github.com/wazuh/wazuh/pull/40978))
 - Fixed `wazuh-logcollector` skipping the newer journald entries of a read when one entry could not be formatted. ([#41068](https://github.com/wazuh/wazuh/pull/41068))
 - Fixed `wazuh-logcollector` keeping a field of the log line instead of the label configured with the same name for `json` localfiles. ([#41072](https://github.com/wazuh/wazuh/pull/41072))
 - Fixed `wazuh-syscheckd` crash when the eBPF whodata provider fails to load `libbpf.so`. ([#41095](https://github.com/wazuh/wazuh/issues/41095))
+- Fixed the Windows agent failing to start on Windows XP and Windows Server 2003. ([#41438](https://github.com/wazuh/wazuh/pull/41438))
+- Fixed the Linux packages and browser extensions inventory mounting every automounted home directory on each scan. ([#41427](https://github.com/wazuh/wazuh/pull/41427))
+- Fixed high CPU usage of the Linux users and groups inventory on hosts with many accounts. ([#41439](https://github.com/wazuh/wazuh/pull/41439))
+- Fixed the Linux groups inventory reporting no members for groups with a long member list. ([#41439](https://github.com/wazuh/wazuh/pull/41439))
+- Fixed high CPU usage of `wazuh-modulesd` and slow network inventory on Linux hosts with a large IPv6 routing table. ([#41527](https://github.com/wazuh/wazuh/pull/41527))
 
 ## [v4.14.10]
 

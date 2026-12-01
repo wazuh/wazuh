@@ -37,7 +37,6 @@ default_security_configuration = {
 default_api_configuration = {
     "host": ["0.0.0.0", "::"],
     "port": 55000,
-    "drop_privileges": True,
     "experimental_features": False,
     "max_upload_size": 10485760,
     "auth_context_max_payload_size": 65536,
@@ -263,7 +262,7 @@ def generate_self_signed_certificate(private_key: rsa.RSAPrivateKey, certificate
     ).serial_number(
         x509.random_serial_number()
     ).not_valid_before(
-        datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc)
+        datetime.datetime.now(datetime.timezone.utc)
     ).not_valid_after(
         # Our certificate will be valid for one year
         core_utils.get_utc_now() + datetime.timedelta(days=365)
