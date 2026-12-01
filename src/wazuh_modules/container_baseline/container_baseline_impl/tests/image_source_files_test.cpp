@@ -17,7 +17,7 @@ TEST(ImageSourceFiles, TheRpmWriteAheadLogsAreListedAsWal)
     {
         const std::string path {files[i].path};
         const bool isWal = path.size() > 4 && path.compare(path.size() - 4, 4, "-wal") == 0;
-        EXPECT_EQ(isWal, files[i].kind == ImageSourceKind::wal) << path;
+        EXPECT_EQ(isWal, files[i].kind == ImageSourceKind::Wal) << path;
         wal += isWal ? 1 : 0;
     }
 
