@@ -532,6 +532,73 @@ void test_wm_agent_upgrade_send_open_retry_ok(void **state)
     assert_int_equal(res, 0);
 }
 
+void test_wm_agent_upgrade_send_open_retry_ok_new(void **state)
+{
+    (void) state;
+
+    int socket = 555;
+    int agent = 39;
+    char *wpk_file = "test.wpk";
+    char *cmd = "039 upgrade {\"command\":\"open\",\"parameters\":{\"mode\":\"wb\",\"file\":\"test.wpk\"}}";
+    char *agent_res1 = "{\"error\":1,\"message\":\"Upgrade module is disabled or not ready yet\",\"data\":[]}";
+    char *agent_res2 = "{\"error\":0,\"message\":\"ok\",\"data\":[]}";
+    int format = 1;
+
+    expect_string(__wrap_OS_ConnectUnixDomain, path, REMOTE_LOCAL_SOCK);
+    expect_value(__wrap_OS_ConnectUnixDomain, type, SOCK_STREAM);
+    expect_value(__wrap_OS_ConnectUnixDomain, max_msg_size, OS_MAXSTR);
+    will_return(__wrap_OS_ConnectUnixDomain, socket);
+
+    expect_string(__wrap__mtdebug2, tag, "wazuh-modulesd:agent-upgrade");
+    expect_string(__wrap__mtdebug2, formatted_msg, "(8165): Sending message to agent: '039 upgrade {\"command\":\"open\",\"parameters\":{\"mode\":\"wb\",\"file\":\"test.wpk\"}}'");
+
+    expect_value(__wrap_OS_SendSecureTCP, sock, socket);
+    expect_value(__wrap_OS_SendSecureTCP, size, strlen(cmd));
+    expect_string(__wrap_OS_SendSecureTCP, msg, cmd);
+    will_return(__wrap_OS_SendSecureTCP, 0);
+
+    expect_value(__wrap_OS_RecvSecureTCP, sock, socket);
+    expect_value(__wrap_OS_RecvSecureTCP, size, OS_MAXSTR);
+    will_return(__wrap_OS_RecvSecureTCP, agent_res1);
+    will_return(__wrap_OS_RecvSecureTCP, strlen(agent_res1) + 1);
+
+    expect_string(__wrap__mtdebug2, tag, "wazuh-modulesd:agent-upgrade");
+    expect_string(__wrap__mtdebug2, formatted_msg, "(8166): Receiving message from agent: '{\"error\":1,\"message\":\"Upgrade module is disabled or not ready yet\",\"data\":[]}'");
+
+    expect_string(__wrap_wm_agent_upgrade_parse_agent_upgrade_command_response, agent_response, agent_res1);
+    will_return(__wrap_wm_agent_upgrade_parse_agent_upgrade_command_response, 1);
+
+    expect_value(__wrap_sleep, seconds, WM_UPGRADE_WPK_OPEN_WAIT_TIME);
+
+    expect_string(__wrap_OS_ConnectUnixDomain, path, REMOTE_LOCAL_SOCK);
+    expect_value(__wrap_OS_ConnectUnixDomain, type, SOCK_STREAM);
+    expect_value(__wrap_OS_ConnectUnixDomain, max_msg_size, OS_MAXSTR);
+    will_return(__wrap_OS_ConnectUnixDomain, socket);
+
+    expect_string(__wrap__mtdebug2, tag, "wazuh-modulesd:agent-upgrade");
+    expect_string(__wrap__mtdebug2, formatted_msg, "(8165): Sending message to agent: '039 upgrade {\"command\":\"open\",\"parameters\":{\"mode\":\"wb\",\"file\":\"test.wpk\"}}'");
+
+    expect_value(__wrap_OS_SendSecureTCP, sock, socket);
+    expect_value(__wrap_OS_SendSecureTCP, size, strlen(cmd));
+    expect_string(__wrap_OS_SendSecureTCP, msg, cmd);
+    will_return(__wrap_OS_SendSecureTCP, 0);
+
+    expect_value(__wrap_OS_RecvSecureTCP, sock, socket);
+    expect_value(__wrap_OS_RecvSecureTCP, size, OS_MAXSTR);
+    will_return(__wrap_OS_RecvSecureTCP, agent_res2);
+    will_return(__wrap_OS_RecvSecureTCP, strlen(agent_res2) + 1);
+
+    expect_string(__wrap__mtdebug2, tag, "wazuh-modulesd:agent-upgrade");
+    expect_string(__wrap__mtdebug2, formatted_msg, "(8166): Receiving message from agent: '{\"error\":0,\"message\":\"ok\",\"data\":[]}'");
+
+    expect_string(__wrap_wm_agent_upgrade_parse_agent_upgrade_command_response, agent_response, agent_res2);
+    will_return(__wrap_wm_agent_upgrade_parse_agent_upgrade_command_response, 0);
+
+    int res = wm_agent_upgrade_send_open(agent, format, wpk_file);
+
+    assert_int_equal(res, 0);
+}
+
 void test_wm_agent_upgrade_send_open_retry_err(void **state)
 {
     (void) state;
@@ -3825,6 +3892,7 @@ int main(void) {
         cmocka_unit_test(test_wm_agent_upgrade_send_open_ok),
         cmocka_unit_test(test_wm_agent_upgrade_send_open_ok_new),
         cmocka_unit_test(test_wm_agent_upgrade_send_open_retry_ok),
+        cmocka_unit_test(test_wm_agent_upgrade_send_open_retry_ok_new),
         cmocka_unit_test(test_wm_agent_upgrade_send_open_retry_err),
         // wm_agent_upgrade_send_write
         cmocka_unit_test(test_wm_agent_upgrade_send_write_ok),
