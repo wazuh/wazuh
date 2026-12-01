@@ -40,6 +40,7 @@ typedef enum
 {
     SERVICE_ACTIVE,
     SERVICE_TRANSITIONAL,
+    SERVICE_STOPPING,
     SERVICE_INACTIVE,
     SERVICE_QUERY_FAILED
 } service_state_t;
@@ -312,6 +313,11 @@ static bool manager_running(const char *home_path)
  * kills when it ends. There, an inactive unit with manager daemons running (started by hand, outside the unit) is
  * restarted, or for a reload started, through systemd, whose start takes those daemons over; with no manager
  * daemon running the request is ignored, so a stale one never starts a stopped manager.
+ *
+ * A restart does not wait for a unit that is starting or reloading: systemd restarts it from either state, and a
+ * start can outlast the wait, which would drop a request already answered as accepted. A unit that is stopping is
+ * waited for, by a restart too: it ends inactive with no daemon running, and the request is then ignored instead
+ * of undoing the stop.
  */
 static request_step_t request_step(const char *action, service_state_t state, bool request_unit, bool running)
 {
@@ -324,6 +330,8 @@ static request_step_t request_step(const char *action, service_state_t state, bo
     switch (state) {
         case SERVICE_ACTIVE:
             return STEP_SYSTEMCTL;
+        case SERVICE_TRANSITIONAL:
+            return reload ? STEP_WAIT : STEP_SYSTEMCTL;
         case SERVICE_INACTIVE:
             if (!request_unit) {
                 return STEP_CONTROL;
@@ -358,8 +366,12 @@ static service_state_t parse_service_state(const char *state, bool request_unit)
         return SERVICE_ACTIVE;
     }
 
-    if (strcmp(state, "activating") == 0 || strcmp(state, "reloading") == 0 || strcmp(state, "deactivating") == 0) {
+    if (strcmp(state, "activating") == 0 || strcmp(state, "reloading") == 0) {
         return SERVICE_TRANSITIONAL;
+    }
+
+    if (strcmp(state, "deactivating") == 0) {
+        return SERVICE_STOPPING;
     }
 
     if (strcmp(state, "inactive") == 0 || strcmp(state, "failed") == 0 ||

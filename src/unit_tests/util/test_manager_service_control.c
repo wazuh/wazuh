@@ -92,7 +92,7 @@ static void test_service_states(void **state)
         assert_int_equal(parse_service_state("active", request_unit), SERVICE_ACTIVE);
         assert_int_equal(parse_service_state("activating", request_unit), SERVICE_TRANSITIONAL);
         assert_int_equal(parse_service_state("reloading", request_unit), SERVICE_TRANSITIONAL);
-        assert_int_equal(parse_service_state("deactivating", request_unit), SERVICE_TRANSITIONAL);
+        assert_int_equal(parse_service_state("deactivating", request_unit), SERVICE_STOPPING);
         assert_int_equal(parse_service_state("inactive", request_unit), SERVICE_INACTIVE);
         assert_int_equal(parse_service_state("failed", request_unit), SERVICE_INACTIVE);
         assert_int_equal(parse_service_state("", request_unit), SERVICE_QUERY_FAILED);
@@ -150,6 +150,8 @@ static void test_request_step_table(void **state)
         {"restart", SERVICE_INACTIVE, false, true, STEP_SYSTEMCTL},
         {"restart", SERVICE_TRANSITIONAL, false, false, STEP_SYSTEMCTL},
         {"restart", SERVICE_TRANSITIONAL, false, true, STEP_SYSTEMCTL},
+        {"restart", SERVICE_STOPPING, false, false, STEP_SYSTEMCTL},
+        {"restart", SERVICE_STOPPING, false, true, STEP_SYSTEMCTL},
         {"restart", SERVICE_QUERY_FAILED, false, false, STEP_SYSTEMCTL},
         {"restart", SERVICE_QUERY_FAILED, false, true, STEP_SYSTEMCTL},
         /* Outside the request unit: a reload of an inactive manager runs the control script. */
@@ -159,15 +161,20 @@ static void test_request_step_table(void **state)
         {"reload", SERVICE_INACTIVE, false, true, STEP_CONTROL},
         {"reload", SERVICE_TRANSITIONAL, false, false, STEP_WAIT},
         {"reload", SERVICE_TRANSITIONAL, false, true, STEP_WAIT},
+        {"reload", SERVICE_STOPPING, false, false, STEP_WAIT},
+        {"reload", SERVICE_STOPPING, false, true, STEP_WAIT},
         {"reload", SERVICE_QUERY_FAILED, false, false, STEP_WAIT},
         {"reload", SERVICE_QUERY_FAILED, false, true, STEP_WAIT},
-        /* In the request unit, a restart. */
+        /* In the request unit, a restart: a unit that is starting or reloading is restarted at once, one that
+           is stopping is waited for. */
         {"restart", SERVICE_ACTIVE, true, false, STEP_SYSTEMCTL},
         {"restart", SERVICE_ACTIVE, true, true, STEP_SYSTEMCTL},
         {"restart", SERVICE_INACTIVE, true, false, STEP_IGNORE},
         {"restart", SERVICE_INACTIVE, true, true, STEP_SYSTEMCTL},
-        {"restart", SERVICE_TRANSITIONAL, true, false, STEP_WAIT},
-        {"restart", SERVICE_TRANSITIONAL, true, true, STEP_WAIT},
+        {"restart", SERVICE_TRANSITIONAL, true, false, STEP_SYSTEMCTL},
+        {"restart", SERVICE_TRANSITIONAL, true, true, STEP_SYSTEMCTL},
+        {"restart", SERVICE_STOPPING, true, false, STEP_WAIT},
+        {"restart", SERVICE_STOPPING, true, true, STEP_WAIT},
         {"restart", SERVICE_QUERY_FAILED, true, false, STEP_WAIT},
         {"restart", SERVICE_QUERY_FAILED, true, true, STEP_WAIT},
         /* In the request unit, a reload: an inactive unit with daemons outside it is started. */
@@ -177,6 +184,8 @@ static void test_request_step_table(void **state)
         {"reload", SERVICE_INACTIVE, true, true, STEP_START},
         {"reload", SERVICE_TRANSITIONAL, true, false, STEP_WAIT},
         {"reload", SERVICE_TRANSITIONAL, true, true, STEP_WAIT},
+        {"reload", SERVICE_STOPPING, true, false, STEP_WAIT},
+        {"reload", SERVICE_STOPPING, true, true, STEP_WAIT},
         {"reload", SERVICE_QUERY_FAILED, true, false, STEP_WAIT},
         {"reload", SERVICE_QUERY_FAILED, true, true, STEP_WAIT},
     };

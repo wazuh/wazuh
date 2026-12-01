@@ -145,7 +145,7 @@ modulesd and becomes `root` before running:
 
 | Action | systemd is PID 1 | No systemd |
 |--------|------------------|------------|
-| `restart` | `bin/wazuh-manager-control check`, then `/usr/bin/systemctl restart wazuh-manager.service`; in `wazuh-manager-service-control@restart.service` it first waits for the unit's state, as a reload does, and ignores the request when the unit is not active and no manager daemon runs ([below](#restart-and-reload-under-systemd)) | `bin/wazuh-manager-control restart` (it runs the same checks before stopping anything) |
+| `restart` | `bin/wazuh-manager-control check`, then `/usr/bin/systemctl restart wazuh-manager.service`; in `wazuh-manager-service-control@restart.service` it first looks at the unit's state: it waits out a unit that is stopping, and ignores the request when the unit is not active and no manager daemon runs ([below](#restart-and-reload-under-systemd)) | `bin/wazuh-manager-control restart` (it runs the same checks before stopping anything) |
 | `reload` | polls `systemctl is-active wazuh-manager.service` once a second, up to 60 times: `active` → `bin/wazuh-manager-control check`, then `systemctl reload wazuh-manager.service`; `inactive` or `failed` → `bin/wazuh-manager-control reload`, or, when it runs in `wazuh-manager-service-control@reload.service`, `systemctl start wazuh-manager.service` after the check if a manager daemon runs and nothing otherwise ([below](#restart-and-reload-under-systemd)); any other state, or a failed query → wait | `bin/wazuh-manager-control reload` (it runs the same checks before stopping anything) |
 
 The unit's `ExecStop` stops every daemon before its `ExecStart` checks anything, so before handing a
@@ -218,15 +218,21 @@ the helper runs trigger it once more when it ends, not once each, unless a resta
 
 Run from `wazuh-manager-service-control@<action>.service` (its own `/proc/self/cgroup` names that unit), the
 helper never runs `wazuh-manager-control` itself: the daemons it started would live in the oneshot's cgroup,
-which systemd kills when the oneshot ends. It waits up to 60 s for `wazuh-manager.service` to leave
-`activating`, `reloading` or `deactivating`; a unit still in one of those states after that makes the helper fail
-(`cannot determine a safe manager service state`, in the oneshot's journal) and the request is dropped. Otherwise:
+which systemd kills when the oneshot ends. What it does depends on the state of `wazuh-manager.service`:
 
 | `wazuh-manager.service` | Manager daemon running | Restart | Reload |
 |------|------|------|------|
 | `active` | any | check, `systemctl restart` | check, `systemctl reload` |
+| `activating` or `reloading` | any | check, `systemctl restart` | wait |
+| `deactivating` | any | wait | wait |
 | `inactive` or `failed` | yes | check, `systemctl restart` | check, `systemctl start` |
 | `inactive` or `failed` | no | ignored | ignored |
+
+A wait looks at the state again once a second, for up to 60 s; a unit still in that state after that makes the
+helper fail (`cannot determine a safe manager service state`, in the oneshot's journal) and the request is
+dropped. A restart does not wait for a unit that is starting or reloading, because a start can take longer than
+that and systemd restarts the unit from either state. It does wait for a unit that is stopping: the stop ends
+with the unit `inactive` and no daemon running, and the request is then ignored instead of undoing the stop.
 
 A manager daemon runs when a `var/run/wazuh-manager-*.pid` names a live process whose executable
 (`/proc/<pid>/exe`) is inside the installation, so a stale pid file whose pid was reused does not count. An
