@@ -246,14 +246,18 @@ namespace SchemaValidator
                             continue;
                         }
 
+                        const auto& nestedProperties = fieldSchema["properties"];
+
                         if (fieldValue.is_array())
                         {
                             for (size_t i = 0; i < fieldValue.size(); ++i)
                             {
-                                if (!fieldValue[i].is_null())
+                                const auto& element = fieldValue[i];
+
+                                if (!element.is_null())
                                 {
                                     std::string elementPath = fieldPath + "[" + std::to_string(i) + "]";
-                                    validateObject(fieldValue[i], fieldSchema["properties"], elementPath, result);
+                                    validateObject(element, nestedProperties, elementPath, result);
                                 }
                             }
 
@@ -267,7 +271,7 @@ namespace SchemaValidator
                             continue;
                         }
 
-                        validateObject(fieldValue, fieldSchema["properties"], fieldPath, result);
+                        validateObject(fieldValue, nestedProperties, fieldPath, result);
                     }
                     else if (fieldSchema.contains("type"))
                     {
