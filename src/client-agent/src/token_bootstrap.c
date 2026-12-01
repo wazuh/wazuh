@@ -1337,7 +1337,7 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
 
         /* No answer: the manager may still have registered the agent, which explains a later duplicate refusal. */
         if (enroll_result.http_code == 0) {
-            w_enrollment_note_outcome_unknown(&enroll_result, enroll_request.enroll_kid);
+            w_enrollment_note_outcome_unknown(&enroll_result, enroll_request.enroll_kid, built_request.agent_name);
         }
 
         if (report != NULL) {
@@ -1421,9 +1421,11 @@ w_token_enroll_status_t w_agent_token_enroll(const w_token_enroll_opts_t *opts,
      * token's, derived and set above. built_request.enroll_kid is the RE-ENROLLMENT secret's, which
      * w_enrollment_build_request() leaves NULL whenever there is no secret on disk. Passing it
      * named "unknown" in the one refusal an operator most needs to act on: the one telling them
-     * which enrollment token to re-mint. */
+     * which enrollment token to re-mint. A token without a key leaves it empty, and the requested
+     * name then identifies the attempt. */
     w_enroll_status_t enroll_status = w_enrollment_process_response(&enroll_result,
-                                                                   enroll_request.enroll_kid);
+                                                                   enroll_request.enroll_kid,
+                                                                   built_request.agent_name);
 
     if (enroll_status != W_ENROLL_OK) {
         /* w_enrollment_process_response() already logged the specific reason. TRANSPORT/SERVER
