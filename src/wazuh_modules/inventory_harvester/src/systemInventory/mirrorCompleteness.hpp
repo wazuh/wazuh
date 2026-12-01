@@ -61,12 +61,12 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
     // agent answers it within the session, and a new session with the mirror still short means the request was
     // lost, so it is repeated at the pace of the agent's own scans.
     std::unordered_map<std::string, int64_t> m_requested;
-    // Sync session in which the decision was deferred for pending mirror writes and the queue size then, per
-    // agent and component.
+    // Sync session in which the decision was deferred for pending mirror writes, per agent and component, and the
+    // connector's applied count at which those writes are known to be in the mirror.
     struct Deferral
     {
         int64_t session;
-        std::size_t pending;
+        std::uint64_t applied;
     };
     std::unordered_map<std::string, Deferral> m_deferred;
     std::chrono::steady_clock::time_point m_cooldownUntil {};
@@ -271,19 +271,22 @@ public:
         }
 
         // The mirror is written by the connector's own queue, so the events of the scan that preceded this check
-        // may not be in it yet while wazuh-db already has them. Decide on the next check instead of asking the
-        // agent for a resend it does not need. The queue is shared by every agent of the component, so a busy
-        // queue defers one session at most, and only while it drains: a queue that does not shrink (indexer
-        // unavailable) cannot apply a resend either, so none is asked for until it does.
+        // may not be in it yet while wazuh-db already has them. Decide on the next session instead of asking the
+        // agent for a resend it does not need: a scan interval is time enough for the queue to apply them, so the
+        // next session asks as long as the connector applied anything in between. A connector that applied
+        // nothing in a whole interval (indexer unavailable) could not apply a resend either, so none is asked for
+        // until it advances or empties (the applied count moves before the batch leaves the queue, so a check in
+        // between records the final count next to a queue about to drain). Progress, not a count, is what is
+        // waited for: no mark can be left unreachable by an event the queue dropped or a batch counted twice. The
+        // queue is shared by every agent of the component, so a backlog longer than an interval can cost one
+        // resend the agent did not need.
         const auto session = data->syncSessionId();
-        if (const auto pending = it->second->pendingMirrorWrites(); pending > 0)
+        const auto applied = it->second->appliedMirrorWrites();
+        if (const auto deferred = m_deferred.find(key); deferred == m_deferred.end())
         {
-            const auto deferred = m_deferred.find(key);
-            const auto wait = deferred == m_deferred.end() || deferred->second.session == session ||
-                              pending >= deferred->second.pending;
-            if (wait)
+            if (const auto pending = it->second->pendingMirrorWrites(); pending > 0)
             {
-                m_deferred[key] = Deferral {session, pending};
+                m_deferred[key] = Deferral {session, applied};
                 logDebug1(LOGGER_DEFAULT_TAG,
                           "Local mirror lacks %zu of the %zu '%s' items of agent '%s' with %zu writes pending: "
                           "index sync skipped until the next check.",
@@ -294,6 +297,20 @@ public:
                           pending);
                 return nullptr;
             }
+        }
+        else if (deferred->second.session == session ||
+                 (applied == deferred->second.applied && it->second->pendingMirrorWrites() > 0))
+        {
+            deferred->second.applied = applied;
+            logDebug1(LOGGER_DEFAULT_TAG,
+                      "Local mirror lacks %zu of the %zu '%s' items of agent '%s', writes still queued and none "
+                      "applied since the last check (%llu): index sync skipped until the next check.",
+                      missing,
+                      wdbIds.size(),
+                      table.data(),
+                      agentId.c_str(),
+                      static_cast<unsigned long long>(applied));
+            return nullptr;
         }
 
         if (const auto requested = m_requested.find(key);

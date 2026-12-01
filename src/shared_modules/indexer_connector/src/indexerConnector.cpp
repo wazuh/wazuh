@@ -1226,6 +1226,8 @@ IndexerConnector::IndexerConnector(
                 throw PostponedElementException("IndexerConnector is stopping, event processing will be skipped.");
             }
 
+            const auto batchSize = dataQueue.size();
+
             // Accumulator for data to be sent to the indexer via bulk requests.
             std::string bulkData;
 
@@ -1577,6 +1579,7 @@ IndexerConnector::IndexerConnector(
             }
             // A retried batch resends the requests that already succeeded, so the streak ends with the whole batch.
             m_retryingSince.reset();
+            m_mirrorWritesApplied += batchSize;
         },
         DATABASE_BASE_PATH + m_indexName,
         ELEMENTS_PER_BULK,
@@ -1784,4 +1787,9 @@ std::size_t IndexerConnector::pendingMirrorWrites() const
 {
     // The queue pops a bulk after applying it, so the size also covers the bulk being processed.
     return m_dispatcher ? m_dispatcher->size() : 0;
+}
+
+std::uint64_t IndexerConnector::appliedMirrorWrites() const
+{
+    return m_mirrorWritesApplied.load();
 }
