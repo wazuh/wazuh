@@ -12,4 +12,4 @@ add_executable(inventory_harvester_testtool
     ${VD_SCANNER_TESTTOOL_SRC}
     )
 
-target_link_libraries(inventory_harvester_testtool inventory_harvester rocksdb router indexer_connector)
+target_link_libraries(inventory_harvester_testtool inventory_harvester rocksdb router indexer_connector pthread)
