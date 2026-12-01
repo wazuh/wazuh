@@ -60,6 +60,7 @@ typedef struct ThreadInfo {
     char * output;
     bool done;      // The reader has stopped reading; guarded by mutex
     bool abandon;   // The caller gave up waiting for end of file; guarded by mutex
+    bool monotonic; // finished waits on CLOCK_MONOTONIC, so its deadlines must be read from it
 #endif
 } ThreadInfo;
 
@@ -678,9 +679,52 @@ static void wm_exec_free_environ(char ** new_environ) {
 }
 
 /**
+ * @brief Initialize the condition variable the reader signals, on CLOCK_MONOTONIC where the
+ *        system allows it, so a step of the wall clock does not move a command's deadline.
+ *        macOS, for one, has no pthread_condattr_setclock().
+ * @param tinfo Data shared with the reader thread. Its monotonic field tells the clock chosen.
+ */
+static void wm_exec_cond_init(ThreadInfo * tinfo) {
+    tinfo->monotonic = false;
+
+#ifdef __linux__
+    pthread_condattr_t attr;
+
+    if (pthread_condattr_init(&attr) == 0) {
+        // On failure the attribute keeps the wall clock
+        tinfo->monotonic = (pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+        w_cond_init(&tinfo->finished, &attr);
+        pthread_condattr_destroy(&attr);
+        return;
+    }
+#endif
+
+    w_cond_init(&tinfo->finished, NULL);
+}
+
+/**
+ * @brief Read the current time on the clock a command's deadlines are measured against.
+ * @param monotonic Value of ThreadInfo.monotonic: CLOCK_MONOTONIC if true, the wall clock if not.
+ * @param now Filled in with the current time.
+ */
+static void wm_exec_now(bool monotonic, struct timespec * now) {
+#ifdef __linux__
+    if (monotonic) {
+        clock_gettime(CLOCK_MONOTONIC, now);
+        return;
+    }
+#else
+    (void)monotonic;
+#endif
+
+    gettime(now);
+}
+
+/**
  * @brief Wait for the reader thread to stop reading. The caller holds tinfo->mutex.
  * @param tinfo Data shared with the reader thread.
- * @param deadline Absolute time to give up at, or NULL to wait with no limit.
+ * @param deadline Absolute time, as wm_exec_now() reports it, to give up at, or NULL to wait
+ *        with no limit.
  * @return 0 once the reader is done, ETIMEDOUT if the deadline passed first, or the error
  *         pthread_cond_(timed)wait() reported.
  */
@@ -713,7 +757,7 @@ static void wm_exec_stop_reading_command(pid_t pid, ThreadInfo * tinfo) {
 
     kill(-pid, SIGTERM);
 
-    gettime(&deadline);
+    wm_exec_now(tinfo->monotonic, &deadline);
     deadline.tv_sec += wm_kill_timeout;
 
     if (wm_exec_wait_reader(tinfo, &deadline) == 0) {
@@ -723,7 +767,7 @@ static void wm_exec_stop_reading_command(pid_t pid, ThreadInfo * tinfo) {
     mdebug1("Process group %d did not stop %d seconds after SIGTERM. Killing it.", pid, wm_kill_timeout);
     kill(-pid, SIGKILL);
 
-    gettime(&deadline);
+    wm_exec_now(tinfo->monotonic, &deadline);
     deadline.tv_sec += 1;
 
     if (wm_exec_wait_reader(tinfo, &deadline) != 0) {
@@ -772,10 +816,11 @@ static pid_t wm_exec_stop_command(pid_t pid, int * status) {
  *
  * @param pid Process ID of the command.
  * @param status Filled in with the exit status of the command once reaped.
- * @param deadline Absolute time, as gettime() reports it, to give up at.
+ * @param deadline Absolute time, as wm_exec_now() reports it, to give up at.
+ * @param monotonic Clock the deadline was read from, as passed to wm_exec_now().
  * @return pid once reaped, 0 if it is still running at the deadline, or -1 if waitpid() failed.
  */
-static pid_t wm_exec_wait_child(pid_t pid, int * status, const struct timespec * deadline) {
+static pid_t wm_exec_wait_child(pid_t pid, int * status, const struct timespec * deadline, bool monotonic) {
     long step_ms = WM_EXEC_REAP_STEP_MIN_MS;
     struct timespec now;
 
@@ -786,7 +831,7 @@ static pid_t wm_exec_wait_child(pid_t pid, int * status, const struct timespec *
             return reaped;
         }
 
-        gettime(&now);
+        wm_exec_now(monotonic, &now);
 
         if (now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)) {
             return 0;
@@ -826,7 +871,8 @@ int wm_exec_in_dir(char *command, char **output, int *exitcode, int secs, const 
     char ** new_environ = NULL;
     pid_t pid;
     int pipe_fd[2];
-    ThreadInfo tinfo = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, NULL, false, false };
+    // finished is initialized only when the output is read, by wm_exec_cond_init()
+    ThreadInfo tinfo = { .mutex = PTHREAD_MUTEX_INITIALIZER };
     pthread_t thread;
     struct timespec timeout = { 0, 0 };
     int retval = -1;
@@ -1009,11 +1055,13 @@ int wm_exec_in_dir(char *command, char **output, int *exitcode, int secs, const 
 
             // Launch thread
 
+            wm_exec_cond_init(&tinfo);
             w_mutex_lock(&tinfo.mutex);
 
             if (pthread_create(&thread, NULL, reader, &tinfo)) {
                 merror("Couldn't create reading thread.");
                 w_mutex_unlock(&tinfo.mutex);
+                w_cond_destroy(&tinfo.finished);
 
                 // The write end was already closed above. Nobody will read the command's
                 // output, so do not leave it running nor unreaped.
@@ -1025,7 +1073,7 @@ int wm_exec_in_dir(char *command, char **output, int *exitcode, int secs, const 
                 return -1;
             }
 
-            gettime(&timeout);
+            wm_exec_now(tinfo.monotonic, &timeout);
             timeout.tv_sec += secs;
 
             // Wait for reading termination
@@ -1062,11 +1110,11 @@ int wm_exec_in_dir(char *command, char **output, int *exitcode, int secs, const 
             if (reaped == 0 && secs) {
                 // A command just stopped by the timeout closes its output before it can be reaped
                 if (retval == WM_ERROR_TIMEOUT) {
-                    gettime(&timeout);
+                    wm_exec_now(tinfo.monotonic, &timeout);
                     timeout.tv_sec += 1;
                 }
 
-                if (reaped = wm_exec_wait_child(pid, &status, &timeout), reaped == 0) {
+                if (reaped = wm_exec_wait_child(pid, &status, &timeout, tinfo.monotonic), reaped == 0) {
                     retval = WM_ERROR_TIMEOUT;
                     reaped = wm_exec_stop_command(pid, &status);
                 }
