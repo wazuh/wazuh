@@ -51,6 +51,12 @@ list(APPEND shared_tests_names "test_cryptography")
 list(APPEND shared_tests_flags "-Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck -Wl,--wrap=is_fim_shutdown \
                                 -Wl,--wrap=_imp__dbsync_initialize -Wl,--wrap=_imp__rsync_initialize \
                                 -Wl,--wrap=fim_db_teardown ${DEBUG_OP_WRAPPERS}")
+
+list(APPEND shared_tests_names "test_dll_load_notify")
+list(APPEND shared_tests_flags "-Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck -Wl,--wrap=is_fim_shutdown \
+                                -Wl,--wrap=_imp__dbsync_initialize -Wl,--wrap=_imp__rsync_initialize \
+                                -Wl,--wrap=fim_db_teardown -Wl,--wrap=verify_hash_and_pe_signature \
+                                -Wl,--wrap=_plain_mwarn -Wl,--wrap=_plain_mdebug1 ${DEBUG_OP_WRAPPERS}")
 endif()
 
 list(APPEND shared_tests_names "test_rbtree_op")
