@@ -34,6 +34,7 @@ All notable changes to this project will be documented in this file.
 
 - Fixed the CIS Oracle Linux 10 SCA check 38531 (bootloader password is set) failing on every host, including those with a GRUB2 password, because of a stray quote at the end of its rule. ([#41539](https://github.com/wazuh/wazuh/pull/41539))
 - Fixed the CIS audit configuration file mode checks in the AlmaLinux 9 and 10, Rocky Linux 9 and 10, and Ubuntu 22.04 SCA policies failing compliant hosts and passing hosts with 644 files: their rule chained a second ` -> ` that the SCA module reads as part of one pattern. ([#41807](https://github.com/wazuh/wazuh/pull/41807))
+- Fixed the indexer refusing Amazon Security Lake alerts whose null OCSF fields were decoded as the text `"null"`. These fields are now left out of the alert, and the CloudTrail successful-operation rules no longer depend on that text. ([#40522](https://github.com/wazuh/wazuh/pull/40522))
 
 ### Other
 
