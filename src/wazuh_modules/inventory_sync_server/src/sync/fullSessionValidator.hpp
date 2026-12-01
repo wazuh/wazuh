@@ -86,6 +86,8 @@ namespace invsync::sync
     {
         int status {400};
         std::string reason;
+        /// Figures for the manager's own log line; never sent to the agent. May be empty.
+        std::string detail;
     };
 
     using ValidationResult = std::variant<ValidatedSession, ValidationFailure>;

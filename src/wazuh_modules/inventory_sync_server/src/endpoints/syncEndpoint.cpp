@@ -126,7 +126,7 @@ namespace invsync::endpoints::sync
                                    static_cast<unsigned long long>(decision.total),
                                    decision.period().c_str(),
                                    agentIdIt->second.c_str(),
-                                   failure->reason.c_str());
+                                   failure->detail.c_str());
                     }
                 }
                 else if (const auto decision = rejectedThrottle.record())

@@ -447,9 +447,12 @@ namespace invsync::sync
             const auto perDocument = stampedBytesPerDocument(start);
             if (documents != 0 && perDocument > metadataBudgetBytes / documents)
             {
+                // The figures go to the manager's log, not to the answer: the budget is the
+                // manager's configuration.
                 return ValidationFailure {413,
-                                          "Session metadata (" + std::to_string(perDocument) + " bytes) repeated in " +
-                                              std::to_string(documents) + " documents exceeds the budget of " +
+                                          "Session metadata repeated in its documents exceeds the budget",
+                                          std::to_string(perDocument) + " bytes of metadata in " +
+                                              std::to_string(documents) + " documents, budget " +
                                               std::to_string(metadataBudgetBytes) + " bytes"};
             }
         }

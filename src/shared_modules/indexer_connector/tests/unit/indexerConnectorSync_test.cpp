@@ -32,9 +32,11 @@ using ::testing::DoAll;
 using ::testing::HasSubstr;
 using ::testing::Invoke;
 using ::testing::NiceMock;
+using ::testing::Not;
 using ::testing::Return;
 using ::testing::SaveArg;
 using ::testing::StrictMock;
+using ::testing::Throw;
 
 // Define different connector types with GMock
 using IndexerConnectorSyncImplTest = IndexerConnectorSyncImpl<MockServerSelector, MockHTTPRequest>;
@@ -190,6 +192,31 @@ TEST_F(IndexerConnectorSyncTest, DeleteByQueryAddsToMap)
     IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest);
     connector.deleteByQuery("index3", "agent1");
     SUCCEED();
+}
+
+/**
+ * A flush that fails before any request is sent (no host available) drops what was staged, like every
+ * other failed flush: the caller is told it failed and stages its own operations again. Kept, they
+ * were sent with the next flush, whose result then depended on operations it did not stage.
+ */
+TEST_F(IndexerConnectorSyncTest, AFlushThatFindsNoHostDropsWhatWasStaged)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext())
+        .WillOnce(Throw(std::runtime_error("No available server")))
+        .WillRepeatedly(Return("mockserver:9200"));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+    connector.bulkIndex("first-id", "index1", R"({"field":"first"})");
+    EXPECT_THROW(connector.flush(), std::runtime_error);
+    EXPECT_TRUE(receivedData.empty()) << "nothing was sent: no host was available";
+
+    connector.bulkIndex("second-id", "index1", R"({"field":"second"})");
+    EXPECT_NO_THROW(connector.flush());
+
+    ASSERT_EQ(receivedData.size(), 1U);
+    EXPECT_THAT(receivedData.front(), HasSubstr("second-id"));
+    EXPECT_THAT(receivedData.front(), Not(HasSubstr("first-id")));
 }
 
 // HTTP error handling tests using GMock

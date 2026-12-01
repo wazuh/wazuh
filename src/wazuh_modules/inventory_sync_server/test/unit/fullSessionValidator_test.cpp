@@ -424,7 +424,9 @@ TEST(FullSessionValidatorTest, MetadataTimesDocumentsOverTheBudgetIs413)
     const auto refused = validateFullSession(body, "001", CLUSTER, needed - 1);
     const auto& failure = failureOf(refused);
     EXPECT_EQ(413, failure.status);
-    EXPECT_NE(std::string::npos, failure.reason.find("10 documents")) << failure.reason;
+    EXPECT_NE(std::string::npos, failure.detail.find("10 documents")) << failure.detail;
+    EXPECT_EQ(std::string::npos, failure.reason.find_first_of("0123456789"))
+        << "the answer does not carry the manager's budget: " << failure.reason;
 
     EXPECT_NO_THROW(sessionOf(validateFullSession(body, "001", CLUSTER, needed))) << "the budget is inclusive";
     EXPECT_NO_THROW(sessionOf(validateFullSession(body, "001", CLUSTER, 0))) << "0 disables the check";

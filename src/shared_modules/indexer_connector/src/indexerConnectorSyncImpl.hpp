@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -802,6 +803,21 @@ class IndexerConnectorSyncImpl final
         {
             IndexerExponentialBackoff retryBackoff {std::chrono::seconds {RetryDelay},
                                                     std::chrono::seconds {m_maxRetryDelay}};
+            // Whatever makes this flush fail, the staged operations go with it: the caller is told the
+            // flush failed and stages its own again. Kept here, they would ride with the next flush,
+            // which may belong to another caller's data. Every failure below clears them itself except
+            // the ones that throw before a request is sent (no host available), which is what this is
+            // for.
+            DEFER(
+                [this, uncaught = std::uncaught_exceptions()]()
+                {
+                    if (std::uncaught_exceptions() > uncaught)
+                    {
+                        m_bulkData.clear();
+                        m_boundaries.clear();
+                        m_lastBulkTime = std::chrono::steady_clock::now();
+                    }
+                });
             do
             {
                 if (m_stopping.load())
