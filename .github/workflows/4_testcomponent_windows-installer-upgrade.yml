@@ -34,7 +34,7 @@ jobs:
   check_upgrade_result:
     strategy:
           matrix:
-              wazuh_version: [4.5.2-1]
+              wazuh_version: [4.5.2-1, 4.10.5-1]
     runs-on: windows-2025
     needs: build
     steps:
@@ -76,11 +76,11 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: release_log
+          name: release_log_${{ matrix.wazuh_version }}
           path: C:\win-agent-released\win-agent-released.log
       - name: Upload base installation log
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: base_log
+          name: base_log_${{ matrix.wazuh_version }}
           path: C:\win-agent-base\win-agent-base.log
