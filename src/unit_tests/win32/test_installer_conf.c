@@ -311,8 +311,9 @@ static void test_config_missing_fields(void **state) {
 }
 
 static void test_remove_all(void **state) {
-    static const char *const created[] = {"ossec.conf", "client.keys", "client.keys.save", "agent.exe", "backup\\", "upgrade\\",
-                                          "Backup\\old.txt", "logs\\", "logs\\ossec.log", "logs\\sub\\", "logs\\sub\\a.txt"};
+    static const char *const created[] = {"ossec.conf", "client.keys", "client.keys.save", "installer.log", "agent.exe",
+                                          "backup\\", "upgrade\\", "Backup\\old.txt", "logs\\", "logs\\ossec.log",
+                                          "logs\\sub\\", "logs\\sub\\a.txt"};
     char dir[MAX_PATH];
     char path[MAX_PATH];
     wchar_t *home;
@@ -336,18 +337,19 @@ static void test_remove_all(void **state) {
     assert_int_equal(installer_remove_all(home), 0);
     free(home);
 
-    snprintf(path, sizeof(path), "%sossec.conf.save", dir);
+    snprintf(path, sizeof(path), "%sinstaller.log.save", dir);
     text = read_all(path);
-    assert_string_equal(text, "ossec.conf");
-    free(text);
-    DeleteFileA(path);
-    snprintf(path, sizeof(path), "%sclient.keys.save", dir);
-    text = read_all(path);
-    assert_string_equal(text, "client.keys");
+    assert_string_equal(text, "installer.log");
     free(text);
     DeleteFileA(path);
 
     snprintf(path, sizeof(path), "%sossec.conf", dir);
+    assert_int_equal(GetFileAttributesA(path), INVALID_FILE_ATTRIBUTES);
+    snprintf(path, sizeof(path), "%sossec.conf.save", dir);
+    assert_int_equal(GetFileAttributesA(path), INVALID_FILE_ATTRIBUTES);
+    snprintf(path, sizeof(path), "%sclient.keys", dir);
+    assert_int_equal(GetFileAttributesA(path), INVALID_FILE_ATTRIBUTES);
+    snprintf(path, sizeof(path), "%sclient.keys.save", dir);
     assert_int_equal(GetFileAttributesA(path), INVALID_FILE_ATTRIBUTES);
     snprintf(path, sizeof(path), "%sagent.exe", dir);
     assert_int_equal(GetFileAttributesA(path), INVALID_FILE_ATTRIBUTES);

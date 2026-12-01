@@ -92,7 +92,7 @@ const wchar_t *installer_pending_conflict(const wchar_t *entries, size_t len, co
 int installer_is_drive_root(const wchar_t *dir);
 
 /**
- * @brief Keep the configuration and keys as .save copies and delete everything else in the install folder.
+ * @brief Keep installer.log as installer.log.save and delete everything else in the install folder.
  *
  * The backup and upgrade folders are kept. Links found while deleting are removed, never followed.
  * Nothing is deleted if home is a drive root.

@@ -83,7 +83,7 @@
 
         <CustomAction Id="LaunchApplication" BinaryKey="WixCA" DllEntry="WixQuietExec"/>
 
-        <!-- On uninstall, keeps a .save copy of "ossec.conf", "client.keys" and a couple of other files, and removes the rest of the install folder. -->
+        <!-- On uninstall, keeps a .save copy of "installer.log" and removes the rest of the install folder. -->
 
         <CustomAction Id="SetOSVersion0" Property="OS_VERSION" Value="xp"/>
         <CustomAction Id="SetOSVersion1" Property="OS_VERSION" Value="2003"/>

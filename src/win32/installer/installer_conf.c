@@ -691,9 +691,8 @@ int installer_is_drive_root(const wchar_t *dir)
     return !wmemchr(dir, L'\\', len);
 }
 
-static const wchar_t *const SAVED_FILES[] = {L"ossec.conf", L"client.keys", L"local_internal_options.conf", L"installer.log"};
-static const wchar_t *const KEPT_FILES[] = {L"ossec.conf.save", L"client.keys.save", L"local_internal_options.conf.save",
-                                            L"installer.log.save"};
+static const wchar_t *const SAVED_FILES[] = {L"installer.log"};
+static const wchar_t *const KEPT_FILES[] = {L"installer.log.save"};
 static const wchar_t *const KEPT_FOLDERS[] = {L"backup", L"upgrade"};
 
 static int is_listed(const wchar_t *name, const wchar_t *const *list, size_t n)
