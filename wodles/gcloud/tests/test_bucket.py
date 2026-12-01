@@ -466,6 +466,20 @@ def test_WazuhGCloudBucket_process_blob_skips_event_too_long(mock_client, mock_l
         bucket.bucket.delete_blob.assert_not_called()
 
 
+@pytest.mark.parametrize('content_type, encoding', [(None, 'utf-8'), ('text/plain; charset=utf-16', 'utf-16')])
+@patch('buckets.access_logs.GCSAccessLogs.send_msg', return_value=True)
+@patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_WazuhGCloudBucket_process_blob_charset(mock_client, mock_socket, mock_send_msg, content_type, encoding):
+    """Test process_blob decodes the blob with the charset of its content type, or UTF-8 without one."""
+    blob = create_mocked_blob("blob")
+    blob.content_type = content_type
+    blob.download_to_file.side_effect = lambda file: file.write('field\nvalue ñ\n'.encode(encoding))
+    bucket = GCSAccessLogs(**get_wodle_config())
+    assert bucket.process_blob(blob) == 1
+    mock_send_msg.assert_called_once_with(bucket.format_msg(json.dumps({'field': 'value ñ', 'source': 'gcp_bucket'})))
+
+
 @patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
 @patch('buckets.access_logs.GCSAccessLogs.load_information_from_file', return_value=iter([]))
 @patch('buckets.bucket.storage.client.Client.from_service_account_json')

@@ -10,6 +10,7 @@ import logging
 import sqlite3
 from sys import exit, path
 from datetime import datetime, timezone
+from email.message import Message
 from io import TextIOWrapper
 from itertools import chain
 from json import dumps, JSONDecodeError
@@ -318,7 +319,11 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
             with TemporaryFile() as file:
                 blob.download_to_file(file)
                 file.seek(0)
-                events = self.load_information_from_file(TextIOWrapper(file, encoding='utf-8'))
+                # Decode as download_as_text did: with the charset of the content type, or UTF-8 without one
+                content_type = Message()
+                content_type['Content-Type'] = blob.content_type or ''
+                encoding = content_type.get_content_charset('utf-8')
+                events = self.load_information_from_file(TextIOWrapper(file, encoding=encoding))
                 if first_event := next(events, None):
                     with self.initialize_socket():
                         for event in chain([first_event], events):
