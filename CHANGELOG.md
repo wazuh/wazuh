@@ -62,6 +62,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the agent upgrade module accepting `write` commands with no `buffer` or with a `length` that does not match the decoded data. ([#41962](https://github.com/wazuh/wazuh/pull/41962))
 - Fixed FIM and Syscollector synchronization skipping the entries of a range whose limits contain a single quote. ([#41962](https://github.com/wazuh/wazuh/pull/41962))
 - Fixed `wazuh-modulesd` crashing on a malformed legacy Berkeley DB RPM package record. ([#41964](https://github.com/wazuh/wazuh/pull/41964))
+- Fixed one-byte buffer overflows in whodata, logcollector and FIM config parsing. ([#41960](https://github.com/wazuh/wazuh/pull/41960))
 
 ### RESTful API
 
