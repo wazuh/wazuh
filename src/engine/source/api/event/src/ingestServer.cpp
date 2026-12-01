@@ -18,6 +18,8 @@ constexpr std::size_t MAX_BODY_BYTES {1024U * MIB};
 constexpr std::size_t MIN_CONNECTIONS {16};
 constexpr std::size_t MAX_CONNECTIONS {65536};
 constexpr std::uint64_t MAX_INFLIGHT_BYTES {std::uint64_t {8} * 1024U * MIB};
+constexpr std::size_t MAX_EVENTS_PER_BATCH {1024U * 1024U};
+constexpr std::size_t MIN_EVENT_BYTES {65536};
 
 [[noreturn]] void outOfRange(const char* key, std::size_t value, const std::string& range)
 {
@@ -46,6 +48,20 @@ IngestLimits validateIngestLimits(const IngestLimits& limits)
                    limits.maxInFlightBytes,
                    "at least analysisd.server_enriched_events_max_body_bytes (" + std::to_string(limits.maxBodyBytes)
                        + ") and at most " + std::to_string(MAX_INFLIGHT_BYTES));
+    }
+    if (limits.maxEventsPerBatch < 1 || limits.maxEventsPerBatch > MAX_EVENTS_PER_BATCH)
+    {
+        outOfRange("analysisd.server_enriched_events_max_events_per_batch",
+                   limits.maxEventsPerBatch,
+                   "between 1 and " + std::to_string(MAX_EVENTS_PER_BATCH));
+    }
+    if (limits.maxEventBytes < MIN_EVENT_BYTES || limits.maxEventBytes > limits.maxBodyBytes)
+    {
+        outOfRange("analysisd.server_enriched_events_max_event_bytes",
+                   limits.maxEventBytes,
+                   "between " + std::to_string(MIN_EVENT_BYTES)
+                       + " and analysisd.server_enriched_events_max_body_bytes (" + std::to_string(limits.maxBodyBytes)
+                       + ")");
     }
     return limits;
 }
@@ -78,7 +94,10 @@ std::shared_ptr<httpsrv::Server> makeIngestServer(const std::shared_ptr<::router
     route.maxBodyBytes = limits.maxBodyBytes;
     server->addRoute(httpsrv::Method::POST,
                      INGEST_ROUTE,
-                     handlers::pushEvent(orchestrator, dumper, std::move(agentMetadataCache)),
+                     handlers::pushEvent(orchestrator,
+                                         dumper,
+                                         std::move(agentMetadataCache),
+                                         protocol::BatchLimits {limits.maxEventsPerBatch, limits.maxEventBytes}),
                      route);
     httpsrv::registerMetrics(server, "ingest");
     return server;

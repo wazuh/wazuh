@@ -5578,6 +5578,123 @@ void test_flush_batch_skips_a_dropped_batch(void **state) {
     bulk_free(&ctx.bulk);
 }
 
+/* split_full_batch: a turn with more events than the engine accepts in one batch is sent in several */
+
+void test_split_full_batch_sends_and_starts_a_new_batch(void **state) {
+    dispatch_ctx_t ctx = {.agent_id = "7", .cli = (uhttp_client_t *)0x1, .max_events = 2};
+    fill_batch(&ctx, 2);
+    ctx.header_added = 1;
+
+    expect_function_call(__wrap_uhttp_client_reset_headers);
+    will_return(__wrap_uhttp_client_reset_headers, 0);
+    expect_function_call(__wrap_uhttp_client_add_header);
+    expect_string(__wrap_uhttp_client_add_header, header_line, "X-Wazuh-Agent-Id: 007");
+    will_return(__wrap_uhttp_client_add_header, 0);
+    will_return(__wrap_uhttp_post, NULL);
+    will_return(__wrap_uhttp_post, 0);
+    will_return(__wrap_uhttp_post, 200);
+
+    split_full_batch(&ctx);
+
+    assert_int_equal(ctx.batches_sent, 1);
+    assert_int_equal(ctx.bulk.len, 0);
+    assert_int_equal(ctx.header_added, 0);
+    assert_int_equal(ctx.events, 0);
+    assert_int_equal(ctx.drop, 0);
+    assert_int_equal(ctx.split_rc, 0);
+    // The turn reached the engine although nothing is left to send.
+    assert_true(batch_was_sent(&ctx));
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_split_full_batch_leaves_a_batch_below_the_cap(void **state) {
+    dispatch_ctx_t ctx = {.agent_id = "7", .cli = (uhttp_client_t *)0x1, .max_events = 3};
+    fill_batch(&ctx, 2);
+    const size_t len = ctx.bulk.len;
+
+    split_full_batch(&ctx);
+
+    assert_int_equal(ctx.batches_sent, 0);
+    assert_int_equal(ctx.bulk.len, len);
+    assert_int_equal(ctx.events, 2);
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_split_full_batch_never_splits_without_a_cap_or_a_client(void **state) {
+    dispatch_ctx_t no_cap = {.agent_id = "7", .cli = (uhttp_client_t *)0x1};
+    fill_batch(&no_cap, 2);
+    split_full_batch(&no_cap);
+    assert_int_equal(no_cap.batches_sent, 0);
+    assert_int_equal(no_cap.events, 2);
+    bulk_free(&no_cap.bulk);
+
+    dispatch_ctx_t no_client = {.agent_id = "7", .max_events = 1};
+    fill_batch(&no_client, 2);
+    split_full_batch(&no_client);
+    assert_int_equal(no_client.batches_sent, 0);
+    assert_int_equal(no_client.events, 2);
+    bulk_free(&no_client.bulk);
+}
+
+void test_split_full_batch_drops_the_rest_of_the_turn_when_the_post_fails(void **state) {
+    dispatch_ctx_t ctx = {.agent_id = "7", .cli = (uhttp_client_t *)0x1, .max_events = 2};
+    fill_batch(&ctx, 2);
+
+    expect_function_call(__wrap_uhttp_client_reset_headers);
+    will_return(__wrap_uhttp_client_reset_headers, 0);
+    expect_function_call(__wrap_uhttp_client_add_header);
+    expect_string(__wrap_uhttp_client_add_header, header_line, "X-Wazuh-Agent-Id: 007");
+    will_return(__wrap_uhttp_client_add_header, 0);
+    will_return(__wrap_uhttp_post, NULL);
+    will_return(__wrap_uhttp_post, 7);
+    will_return(__wrap_uhttp_post, 0);
+
+    split_full_batch(&ctx);
+
+    assert_int_equal(ctx.split_rc, 7);
+    assert_int_equal(ctx.drop, 1);
+    assert_int_equal(ctx.batches_sent, 0);
+    assert_false(batch_was_sent(&ctx));
+
+    // The events that follow in the turn are not sent: each is counted as failed and added to the drop
+    // report (inside its window here, so no line yet).
+    const time_t last = atomic_load(&s_engine_drop_log.last);
+    const size_t pending = atomic_load(&s_engine_drop_log.pending);
+    const time_t since = atomic_load(&s_engine_drop_log.since);
+    atomic_store(&s_engine_drop_log.last, 1000);
+    atomic_store(&s_engine_drop_log.pending, 0);
+    atomic_store(&s_engine_drop_log.since, 0);
+
+    for (size_t i = 0; i < 3; i++) {
+        evt_item_t *event = calloc(1, sizeof(*event));
+        assert_non_null(event);
+        event->raw = strdup("test event");
+        assert_non_null(event->raw);
+        event->len = strlen(event->raw);
+        expect_value(__wrap_time, time, NULL);
+        will_return(__wrap_time, 1010);
+        expect_function_call(__wrap_rem_inc_recv_events_failed);
+        rr_collect_one(event, &ctx);
+    }
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 3);
+
+    // With the batch that failed, the whole turn is in the report.
+    for (size_t i = 0; i < 2; i++) {
+        expect_value(__wrap_time, time, NULL);
+        will_return(__wrap_time, 1010);
+        expect_function_call(__wrap_rem_inc_recv_events_failed);
+    }
+    count_failed_batch(&ctx);
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 5);
+
+    atomic_store(&s_engine_drop_log.last, last);
+    atomic_store(&s_engine_drop_log.pending, pending);
+    atomic_store(&s_engine_drop_log.since, since);
+    bulk_free(&ctx.bulk);
+}
+
 /* batch_was_sent: after flush_batch, only a batch that reached uhttp_post counts as an engine answer */
 
 void test_batch_was_sent_is_false_for_an_empty_batch(void **state) {
@@ -5932,6 +6049,10 @@ int main(void)
         cmocka_unit_test(test_flush_batch_sends_after_setting_the_identity_header),
         cmocka_unit_test(test_flush_batch_discards_and_counts_when_the_header_fails),
         cmocka_unit_test(test_flush_batch_skips_a_dropped_batch),
+        cmocka_unit_test(test_split_full_batch_sends_and_starts_a_new_batch),
+        cmocka_unit_test(test_split_full_batch_leaves_a_batch_below_the_cap),
+        cmocka_unit_test(test_split_full_batch_never_splits_without_a_cap_or_a_client),
+        cmocka_unit_test(test_split_full_batch_drops_the_rest_of_the_turn_when_the_post_fails),
         // Tests batch_was_sent
         cmocka_unit_test(test_batch_was_sent_is_false_for_an_empty_batch),
         cmocka_unit_test(test_batch_was_sent_is_false_for_a_dropped_batch),

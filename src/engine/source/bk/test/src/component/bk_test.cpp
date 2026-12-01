@@ -1161,3 +1161,39 @@ TEST(BKTraceTest, TermExceptionIsFailure)
     termExceptionIsFailureTest<bk::taskf::Controller>();
     termExceptionIsFailureTest<bk::rx::Controller>();
 }
+
+// So is anything else a term throws: an object that is not a std::exception must not end the stream or the flow
+template<typename Controller>
+void termUnknownExceptionIsFailureTest()
+{
+    auto tThrow = base::Term<base::EngineOp>::create(
+        "tThrow", [](const auto&) -> base::result::Result<base::Event> { throw 42; });
+    auto tAfter = base::Term<base::EngineOp>::create("tAfter",
+                                                     [](const auto& e)
+                                                     {
+                                                         e->setBool(true, "/after");
+                                                         return base::result::makeSuccess(e, "after");
+                                                     });
+    Controller c(base::And::create("and", {tThrow, tAfter}), {"tThrow"});
+    Subscriber<Controller> s;
+    auto subRes = c.subscribe("tThrow", s.getSubscriber());
+    ASSERT_FALSE(base::isError(subRes)) << "Error subscribing: " << base::getError(subRes).message;
+
+    auto event = std::make_shared<json::Json>();
+    ASSERT_NO_THROW(event = c.ingestGet(std::move(event)));
+    ASSERT_NE(event, nullptr);
+    EXPECT_FALSE(event->exists("/after"));
+    ASSERT_EQ(s.traces.size(), 1);
+    EXPECT_EQ(s.traces[0], "[tThrow] -> Failure: operation throw exception.");
+
+    // The controller keeps working after it.
+    auto next = std::make_shared<json::Json>();
+    ASSERT_NO_THROW(next = c.ingestGet(std::move(next)));
+    ASSERT_NE(next, nullptr);
+}
+
+TEST(BKTraceTest, TermUnknownExceptionIsFailure)
+{
+    termUnknownExceptionIsFailureTest<bk::taskf::Controller>();
+    termUnknownExceptionIsFailureTest<bk::rx::Controller>();
+}

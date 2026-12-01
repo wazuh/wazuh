@@ -221,7 +221,7 @@ reads); they must remain owned by `wazuh-manager` (see [Process privileges](#pro
 |:--|:--|:--|:--:|:--:|
 | `analysisd.event_queue_size` | `WAZUH_EVENT_QUEUE_SIZE` | Maximum number of events waiting in the router input queue. Events can be dropped when this queue is full. Allowed range: `8192` to `2147483647`, else the engine fails to start. | `131072` | both |
 | `analysisd.event_queue_eps` | `WAZUH_EVENT_QUEUE_EPS` | Maximum number of events per second the router takes from its input queue. `0` means unlimited. Above this rate the queue fills up and new events are dropped (`router.events.dropped`). | `0` | both |
-| `analysisd.event_queue_max_bytes` | `WAZUH_EVENT_QUEUE_MAX_BYTES` | Maximum total byte size of events waiting in the router input queue. Events are dropped when this quota is full. `0` means unlimited. | `33554432` (32 MB) | both |
+| `analysisd.event_queue_max_bytes` | `WAZUH_EVENT_QUEUE_MAX_BYTES` | Maximum total byte size of events waiting in the router input queue. Each event is charged its text, the text of the header of its batch and a fixed 128 bytes, so an event with little or no text still uses the quota. Events are dropped when this quota is full. `0` means unlimited. | `67108864` (64 MiB) | both |
 
 ### Agent metadata cache
 
@@ -380,6 +380,8 @@ file.
 | `analysisd.server_enriched_events_max_body_bytes` | `WAZUH_SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES` | Largest batch body the ingest server accepts. A request that declares a larger `Content-Length` is answered `413` before its body is read, so the producer splits the batch. Range `33554432..1073741824` (32 MiB to 1 GiB): the minimum keeps the cap above `wazuh-manager-remoted`'s default decoded-body limit. Keep it at or above [`remoted.auth_max_decoded_body_size`](../remoted/configuration.md#remotedauth_max_decoded_body_size): remoted forwards a batch as decoded, and one the engine refuses here reaches the agent as a `503` it retries rather than a `413` it splits. `wazuh-manager-remoted` reads this key from the internal options file (not the environment variable) at start, lowers its decoded cap to it with a warning, and warns when its wire cap [`remoted.auth_max_body_size`](../remoted/configuration.md#remotedauth_max_body_size) is above it; a value it cannot read as an integer in this range is reported with a warning and not compared, and never stops remoted. | `67108864` (64 MiB) | both |
 | `analysisd.server_enriched_events_max_connections` | `WAZUH_SERVER_ENRICHED_EVENTS_MAX_CONNECTIONS` | Concurrent connections the ingest server keeps open (one per batch). Past it a new connection is answered `503`. Also the length of the ingest work queue. Range `16..65536`. | `1024` | both |
 | `analysisd.server_enriched_events_max_inflight_bytes` | `WAZUH_SERVER_ENRICHED_EVENTS_MAX_INFLIGHT_BYTES` | Bytes of batches the ingest server holds at once, from the moment a batch is admitted until its handling ends. A batch that does not fit right now is answered `503`. Each batch is charged its body plus a fixed per-request overhead of the transport (header and read buffers, connection state; about 0.3 MiB with the defaults), so a budget smaller than one maximum-size batch plus that overhead is raised to it at start, with a warning: a batch of exactly `analysisd.server_enriched_events_max_body_bytes` is always admissible. At least `analysisd.server_enriched_events_max_body_bytes`, at most `8589934592` (8 GiB). | `268435456` (256 MiB) | both |
+| `analysisd.server_enriched_events_max_events_per_batch` | `WAZUH_SERVER_ENRICHED_EVENTS_MAX_EVENTS_PER_BATCH` | Events (`E ` lines) one batch may carry. A batch with more is answered `413` and none of its events is queued, so the producer splits the batch and sends it again, as for a body over `analysisd.server_enriched_events_max_body_bytes`. Range `1..1048576`. `wazuh-manager-remoted` reads this key from the internal options file (not the environment variable) at start and sends the events queued for a pre-5.0 agent in batches of at most this many. | `65536` | both |
+| `analysisd.server_enriched_events_max_event_bytes` | `WAZUH_SERVER_ENRICHED_EVENTS_MAX_EVENT_BYTES` | Largest event, in bytes as received, the ingest server queues. A larger event is dropped and counted in `server.events.oversized`; the rest of its batch is queued and the batch is answered `200`. At least `65536` (the largest event of a pre-5.0 agent), at most `analysisd.server_enriched_events_max_body_bytes`. | `1048576` (1 MiB) | both |
 | `analysisd.server_enable_event_processing` | `WAZUH_SERVER_ENABLE_EVENT_PROCESSING` | Master switch for the event-processing pipeline (indexer connector, stream loggers, raw-event indexer, remote-conf and CM/IOC sync, dumper, enriched-events HTTP server). With `false` the manager starts but processes no events: there is no event dumper (its routes answer `500`), and `GET /status` — which the readiness probe of `wazuh-manager-control start` uses — answers with no `spaces` or `ioc` entries and `ready: false`. | `true` | both |
 | `analysisd.api_resource_payload_max_bytes` | `WAZUH_SERVER_API_MAX_RESOURCE_PAYLOAD_SIZE` | Maximum payload size in bytes accepted for a resource in the engine's HTTP API server. | `50000` | both |
 | `analysisd.api_resource_kvdb_payload_max_bytes` | `WAZUH_SERVER_API_MAX_RESOURCE_KVDB_PAYLOAD_SIZE` | Maximum payload size in bytes accepted for a KVDB resource in the engine's HTTP API server. | `100000` | both |
@@ -392,6 +394,7 @@ The built-in defaults, written out (adding these lines changes nothing):
 # Event queue
 analysisd.event_queue_size=131072
 analysisd.event_queue_eps=0
+analysisd.event_queue_max_bytes=67108864
 
 # Indexer connector
 analysisd.indexer_bulk_max_bytes=8388608
@@ -410,7 +413,7 @@ A larger queue and bulk payload for a high event rate, with more frequent synchr
 
 ```ini
 analysisd.event_queue_size=262144
-analysisd.event_queue_max_bytes=67108864
+analysisd.event_queue_max_bytes=134217728
 analysisd.indexer_queue_max_bytes=134217728
 analysisd.indexer_bulk_max_bytes=33554432
 analysisd.indexer_flush_interval=5
@@ -433,8 +436,21 @@ analysisd.cm_sync_interval=7200
 ### Tuning notes
 
 - **Event queue.** `analysisd.event_queue_size` (at least `8192`) and `analysisd.event_queue_max_bytes` bound the
-  router input queue by count and by bytes; whichever fills first drops new events. `analysisd.event_queue_eps`
-  caps how fast the queue is drained, so any non-zero value trades event loss for CPU.
+  router input queue by count and by bytes; whichever fills first drops new events. The bytes of an event are its
+  text plus the header of its batch plus 128 bytes, so with the defaults the byte limit is reached first once events
+  and their header average more than about 380 bytes. `analysisd.event_queue_eps` caps how fast the queue is
+  drained, so any non-zero value trades event loss for CPU.
+- **Batch limits.** `analysisd.server_enriched_events_max_events_per_batch` and
+  `analysisd.server_enriched_events_max_event_bytes` bound what one request can put in the queue. Raise the second
+  only for agents configured to send events larger than 1 MiB. A batch over the first is answered `413` and its
+  producer splits it, so the cap costs extra requests, not events: with the agents' default batch size
+  (`<client><batch><size>`, 1 MiB) it is reached only by events that average less than 16 bytes, with a 32 MiB
+  batch by events of about 500 bytes. Raise it together with the batch size to avoid those extra requests, and do
+  not lower it far below what the agents send: a 5.x agent reacts to a `413` by halving its batch size in bytes
+  and grows it back after each accepted request, so against a low event cap about every other request is
+  refused and delivery slows down several times.
+- **Checking a change.** `wazuh-manager-control check` refuses a value of an ingest limit outside its range, as a
+  start does, so run it before a restart.
 - **Indexer bulk.** A smaller `analysisd.indexer_bulk_max_bytes` and a shorter `analysisd.indexer_flush_interval`
   deliver events to `wazuh-indexer` sooner, in more requests; larger values send fewer, bigger requests.
   `analysisd.indexer_queue_max_bytes` bounds what waits for the indexer.
@@ -502,7 +518,7 @@ curl -s --unix-socket /var/wazuh-manager/queue/sockets/engine-api-http.sock \
 ### Queue monitoring
 
 `router.queue.size`, `router.queue.usage.percent`, `router.queue.bytes.usage.percent` and `router.events.dropped`
-show the input queue; `indexer.queue.usage.percent` and `indexer.events.dropped` the output queue. When the input
+show the input queue (`router.events.dropped` counts every event the queue refused, whatever its load); `indexer.queue.usage.percent` and `indexer.events.dropped` the output queue. When the input
 queue has stayed contended for 10 minutes, the engine logs a warning with the events dropped meanwhile, and repeats
 it at most every 10 minutes while the contention lasts:
 
@@ -537,10 +553,10 @@ grep wazuh-manager-analysisd /var/wazuh-manager/logs/wazuh-manager.log | grep -E
 
 **Cause:** the router input queue is full (by count or by bytes), or the EPS cap keeps it from draining.
 
-1. Increase the queue (defaults `131072` events, `33554432` bytes):
+1. Increase the queue (defaults `131072` events, `67108864` bytes):
    ```ini
    analysisd.event_queue_size=262144
-   analysisd.event_queue_max_bytes=67108864
+   analysisd.event_queue_max_bytes=134217728
    ```
 2. Remove the EPS cap (`0`, the default, means unlimited):
    ```ini

@@ -2,6 +2,7 @@
 #ifndef _ROUTER_IAPI_HPP
 #define _ROUTER_IAPI_HPP
 
+#include <cstddef>
 #include <cstdint>
 #include <future>
 #include <memory>
@@ -25,7 +26,23 @@ struct IngestEvent
     std::shared_ptr<const json::Json> header; ///< Batch header, shared by every event of the batch.
     std::string rawEvent;                     ///< One event of the batch, continuation lines unindented.
     int64_t receivedAtNs {0}; ///< Reception stamp (ns since the Unix epoch) from receptionClock(); 0 = not stamped.
+    uint32_t headerBytes {0}; ///< Size of the batch header text, charged to every event that holds the header.
 };
+
+/// What one queued event costs besides its text and its header: the IngestEvent itself and the bookkeeping of its
+/// string and of its queue slot. An event without text still occupies this much.
+constexpr std::size_t INGEST_EVENT_OVERHEAD_BYTES {sizeof(IngestEvent) + 64};
+
+/**
+ * @brief Bytes an event is charged against the byte limit of the event queue.
+ *
+ * The header is charged to every event of its batch although they share it: one event is enough to keep the whole
+ * header alive, so a smaller charge would let a batch of one tiny event hold memory the limit does not see.
+ */
+inline std::size_t ingestEventCharge(const IngestEvent& event)
+{
+    return event.rawEvent.size() + static_cast<std::size_t>(event.headerBytes) + INGEST_EVENT_OVERHEAD_BYTES;
+}
 
 /**
  * @brief Interface for the Router API

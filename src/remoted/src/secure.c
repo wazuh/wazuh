@@ -449,6 +449,11 @@ typedef struct {
     char  canonical_id[16];  // canonical spelling of agent_id ("001"), set by append_header()
     size_t events;           // events appended to the bulk, counted as failed if the batch is dropped
     bulk_t bulk;             // body to send (header + events)
+    uhttp_client_t *cli;     // client used to send a full batch in the middle of a turn; NULL: never split
+    size_t max_events;       // events one batch may carry (the engine's cap); 0: no limit
+    size_t batches_sent;     // batches of this turn already sent by the split
+    int    split_rc;         // result of the POST that failed in the middle of the turn; 0: none failed
+    uhttp_result_t split_res; // its HTTP and transport result
 } dispatch_ctx_t;
 
 static void dispose_evt_item(void *p) {
@@ -2329,10 +2334,46 @@ static int bulk_append_indented(bulk_t *b, const char *raw, size_t len) {
     return 0;
 }
 
+STATIC int flush_batch(uhttp_client_t *cli, dispatch_ctx_t *ctx, uhttp_result_t *res);
+
+/**
+ * @brief Send the batch built so far when it already holds as many events as the engine accepts in one.
+ *
+ * A turn drains every event an agent has queued, which can be more than the engine's cap on the events of
+ * a batch: the engine would refuse the whole turn. The turn is sent as several batches instead, each with
+ * its own header. If one of them cannot be sent, the rest of the turn is dropped and the failure is left
+ * in the context for the dispatcher, which handles it like the failure of the last batch.
+ */
+static void split_full_batch(dispatch_ctx_t *ctx) {
+    if (!ctx->cli || ctx->max_events == 0 || ctx->drop || ctx->events < ctx->max_events) {
+        return;
+    }
+
+    uhttp_result_t res = {0};
+    const int rc = flush_batch(ctx->cli, ctx, &res);
+    if (rc != 0) {
+        ctx->split_rc = rc;
+        ctx->split_res = res;
+        ctx->drop = 1;
+        return;
+    }
+    if (ctx->drop) {
+        // flush_batch() discarded it (no identity header) and already counted its events.
+        return;
+    }
+
+    ctx->batches_sent++;
+    ctx->bulk.len = 0;
+    ctx->header_added = 0;
+    ctx->events = 0;
+}
+
 // Consumer: Only accumulates in ctx->bulk. Releases each item individually.
 static void rr_collect_one(void *data, void *user) {
     evt_item_t *e = (evt_item_t*)data;
     dispatch_ctx_t *ctx = (dispatch_ctx_t*)user;
+
+    split_full_batch(ctx);
 
     // Ensure header at the top of the body
     if (!ctx->header_added && !ctx->drop) {
@@ -2345,6 +2386,11 @@ static void rr_collect_one(void *data, void *user) {
     }
 
     if (ctx->drop) {
+        // What follows a batch the engine did not take is lost for the same reason as that batch: it goes
+        // to the same report, or the warning would name only the events of the batch that failed.
+        if (ctx->split_rc != 0) {
+            rem_log_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+        }
         rem_inc_recv_events_failed();
         dispose_evt_item(e);
         return;
@@ -2397,7 +2443,7 @@ STATIC int flush_batch(uhttp_client_t *cli, dispatch_ctx_t *ctx, uhttp_result_t 
  * empty nor dropped (flush_batch() drops it when the identity header cannot be set).
  */
 STATIC bool batch_was_sent(const dispatch_ctx_t *ctx) {
-    return ctx && ctx->bulk.len > 0 && !ctx->drop;
+    return ctx && ((ctx->bulk.len > 0 && !ctx->drop) || ctx->batches_sent > 0);
 }
 
 /**
@@ -2421,6 +2467,19 @@ STATIC void note_engine_answer(const dispatch_ctx_t *ctx, bool *engine_offline) 
     rem_flush_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
 }
 
+/**
+ * @brief Count the events of a batch the engine did not take.
+ *
+ * The events of a batch are freed as they are appended, so a batch whose POST fails is lost: its events are
+ * counted as failed and reported by the same throttled warning as the ones dropped while the engine is down.
+ */
+STATIC void count_failed_batch(const dispatch_ctx_t *ctx) {
+    for (size_t i = 0; ctx && i < ctx->events; i++) {
+        rem_log_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+        rem_inc_recv_events_failed();
+    }
+}
+
 // Thread that dispatches each ring turn as a single POST
 void *dispach_events_thread(void *arg) {
     w_rr_queue_t *q = (w_rr_queue_t*)arg;
@@ -2434,6 +2493,17 @@ void *dispach_events_thread(void *arg) {
         .connect_timeout_ms = 2000,
         .keepalive          = false                         // the ingest server closes after each response
     };
+
+    // The engine refuses a batch with more events than its cap, so a turn above it is sent in several. The
+    // key is the engine's: a value remoted cannot use keeps the engine's default.
+    int engine_max_events_read = 65536;
+    if (getDefine_Int_nonfatal(
+            "analysisd", "server_enriched_events_max_events_per_batch", 1, 1048576, &engine_max_events_read) < 0) {
+        mwarn("'analysisd.server_enriched_events_max_events_per_batch' is not an integer between 1 and 1048576; "
+              "remoted sends at most 65536 events in a batch.");
+        engine_max_events_read = 65536;
+    }
+    const size_t engine_max_events_per_batch = (size_t)engine_max_events_read;
 
     uhttp_client_t *cli = NULL;
     int    fail_streak = 0;
@@ -2483,7 +2553,9 @@ void *dispach_events_thread(void *arg) {
             .agent_id     = NULL,
             .header_added = 0,
             .drop         = 0,
-            .events       = 0
+            .events       = 0,
+            .cli          = cli,
+            .max_events   = engine_max_events_per_batch
         };
         bulk_init(&ctx.bulk, 8192);
 
@@ -2493,8 +2565,14 @@ void *dispach_events_thread(void *arg) {
         if (drained > 0) {
             uhttp_result_t res = {0};
             int rc = flush_batch(cli, &ctx, &res);
+            if (ctx.split_rc != 0) {
+                // A batch in the middle of the turn failed: the rest was dropped, nothing was left to send.
+                rc = ctx.split_rc;
+                res = ctx.split_res;
+            }
             if (rc != 0) {
                 // POST failed: discard this batch (already in ctx.bulk) and go offline
+                count_failed_batch(&ctx);
                 // Warn once per outage: every retry fails the same way until the engine is back,
                 // and the dropped events are reported by the throttled warning.
                 if (!engine_offline) {

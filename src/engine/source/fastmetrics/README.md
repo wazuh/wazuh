@@ -180,9 +180,11 @@ Constants and per-space formatters in `interface/fastmetrics/metric_names.hpp`, 
 | `agent.cache.evictions` | COUNTER | `agentcache` (`AgentMetadataCache`; TTL removals only) |
 | `agent.cache.bypass.max_entries` | COUNTER | `agentcache` (`AgentMetadataCache`; entry-capacity admission failures) |
 | `agent.cache.bypass.max_bytes` | COUNTER | `agentcache` (`AgentMetadataCache`; byte-capacity admission failures) |
+| `agent.cache.dropped.members` | COUNTER | `agentcache` (`AgentMetadataCache`; header members outside `wazuh.agent` and `wazuh.cluster`) |
 | `agent.cache.rejected.identity` | COUNTER | `api/event` (one per identity-rejected batch) |
 | `server.bytes.received` | COUNTER | `api/event` |
 | `server.events.received` | COUNTER | `api/event` |
+| `server.events.oversized` | COUNTER | `api/event` (events over `analysisd.server_enriched_events_max_event_bytes`) |
 | `space.{name}.events.unclassified` | COUNTER | `builder/src/policy/policy.cpp` (per-space; production builds only, a test-mode policy uses unregistered counters) |
 | `space.{name}.events.discarded` | COUNTER | `builder/src/policy/policy.cpp` (per-space; production builds only, a test-mode policy uses unregistered counters) |
 | `space.{name}.events.discarded.prefilter` | COUNTER | `builder/src/policy/policy.cpp` (per-space; production builds only, a test-mode policy uses unregistered counters) |

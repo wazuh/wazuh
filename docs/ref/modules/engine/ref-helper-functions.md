@@ -17924,7 +17924,7 @@ Notes:
 - `date` is missing or is not a string
 - `date` does not match `format` entirely: a field is invalid or input remains unparsed
 - the local time falls in a DST gap or fold, or the zone name is unknown
-- the resulting instant is out of range
+- the year is outside 0000 to 9999, or the offset or the zone moves the instant outside `0000-01-01T00:00:00Z` to `9999-12-31T23:59:59Z`
 
 ## Examples
 
@@ -18116,6 +18116,98 @@ normalize:
 
 ### Example 7
 
+Convert a date several centuries before the epoch
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: date_to_epoch($date, '%Y-%m-%dT%H:%M:%SZ')
+```
+
+#### Input Event
+
+```json
+{
+  "date": "1600-01-01T00:00:00Z"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "date": "1600-01-01T00:00:00Z",
+  "target_field": -11676096000.0
+}
+```
+
+*The operation was successful*
+
+### Example 8
+
+Convert the last second of year 9999
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: date_to_epoch($date, '%Y-%m-%dT%H:%M:%SZ')
+```
+
+#### Input Event
+
+```json
+{
+  "date": "9999-12-31T23:59:59Z"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "date": "9999-12-31T23:59:59Z",
+  "target_field": 253402300799.0
+}
+```
+
+*The operation was successful*
+
+### Example 9
+
+Fail when the offset moves the instant past year 9999
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: date_to_epoch($date, '%FT%T%Ez')
+```
+
+#### Input Event
+
+```json
+{
+  "date": "9999-12-31T23:59:59-01:00"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "date": "9999-12-31T23:59:59-01:00"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 10
+
 Fail when the input lacks the Z that the default format requires
 
 #### Asset
@@ -18144,7 +18236,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 8
+### Example 11
 
 Subtract an offset with a colon read with %Ez
 
@@ -18175,7 +18267,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 9
+### Example 12
 
 Subtract an offset without a colon read with %z
 
@@ -18206,7 +18298,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 10
+### Example 13
 
 Parse a space instead of the T and a zero offset
 
@@ -18237,7 +18329,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 11
+### Example 14
 
 Parse the basic ISO 8601 format with a Z
 
@@ -18268,7 +18360,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 12
+### Example 15
 
 Parse the basic ISO 8601 format with an offset
 
@@ -18299,7 +18391,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 13
+### Example 16
 
 Read a date without time zone as UTC when the format has none
 
@@ -18330,7 +18422,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 14
+### Example 17
 
 Convert a local time in the IANA zone America/Argentina/Buenos_Aires (UTC-3) to UTC
 
@@ -18361,7 +18453,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 15
+### Example 18
 
 Convert a local time in the IANA zone Europe/Berlin during DST (UTC+2) to UTC
 
@@ -18392,7 +18484,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 16
+### Example 19
 
 Fail on an unknown IANA zone name
 
@@ -18422,7 +18514,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 17
+### Example 20
 
 Fail on a local time inside the DST gap (the spring-forward hour in New York)
 
@@ -18452,7 +18544,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 18
+### Example 21
 
 Fail on a local time inside the DST fold (the repeated fall-back hour in New York)
 
@@ -18482,7 +18574,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 19
+### Example 22
 
 Fail when the date is a number
 
@@ -18512,7 +18604,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 20
+### Example 23
 
 Fail when the date is null
 
@@ -18540,7 +18632,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 21
+### Example 24
 
 Fail on a format with an unknown specifier
 
@@ -18570,7 +18662,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 22
+### Example 25
 
 Fail on an empty format
 
@@ -18600,7 +18692,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 23
+### Example 26
 
 Fail on a null format
 
@@ -18630,7 +18722,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 24
+### Example 27
 
 Fail on a format that is not a string
 
@@ -18660,7 +18752,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 25
+### Example 28
 
 Fail when input remains after the format (the format has no time part)
 
@@ -18690,7 +18782,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 26
+### Example 29
 
 Fail when the input ends before the format (the input has no time part)
 
@@ -18720,7 +18812,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 27
+### Example 30
 
 Fail on a malformed date string
 
@@ -18750,7 +18842,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 28
+### Example 31
 
 Fail on an empty date string
 
@@ -18780,7 +18872,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 29
+### Example 32
 
 Fail on an invalid day of month (February 30th)
 
@@ -18810,7 +18902,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 30
+### Example 33
 
 Fail on an invalid month (13)
 
@@ -18840,7 +18932,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 31
+### Example 34
 
 Fail on an invalid day (32)
 
@@ -18923,7 +19015,7 @@ Notes:
 ## Fails when
 
 - `epoch` is missing or is not a number (a numeric string such as "1706172785" fails)
-- `epoch` is above 2^63-1
+- `epoch` is outside `0000-01-01T00:00:00Z` to `9999-12-31T23:59:59Z`, that is, below -62167219200 or above 253402300799
 
 ## Examples
 
@@ -19052,6 +19144,128 @@ normalize:
 *The operation was successful*
 
 ### Example 5
+
+Convert the first instant of year 0000
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -62167219200
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -62167219200,
+  "target_field": "0000-01-01T00:00:00.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 6
+
+Convert the last second of year 9999
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 253402300799
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 253402300799,
+  "target_field": "9999-12-31T23:59:59.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 7
+
+Fail one second after year 9999
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 253402300800
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 253402300800
+}
+```
+
+*The operation was performed with errors*
+
+### Example 8
+
+Fail one second before year 0000
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -62167219201
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -62167219201
+}
+```
+
+*The operation was performed with errors*
+
+### Example 9
 
 Fail on a string, even when it holds a number
 

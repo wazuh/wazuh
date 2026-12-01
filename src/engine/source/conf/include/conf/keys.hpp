@@ -76,6 +76,9 @@ constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES = "analysisd.se
 constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_CONNECTIONS = "analysisd.server_enriched_events_max_connections";
 constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_INFLIGHT_BYTES =
     "analysisd.server_enriched_events_max_inflight_bytes";
+constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_EVENTS_PER_BATCH =
+    "analysisd.server_enriched_events_max_events_per_batch";
+constexpr std::string_view SERVER_ENRICHED_EVENTS_MAX_EVENT_BYTES = "analysisd.server_enriched_events_max_event_bytes";
 
 constexpr std::string_view SERVER_ENABLE_EVENT_PROCESSING = "analysisd.server_enable_event_processing";
 

@@ -981,6 +981,11 @@ discarded until its share drains.
 
 - **Default value:** `131072`
 - **Allowed values:** Integer from `0` to `1048576`; `0` removes the per-agent cap
+- **Note:** The events an agent has queued are sent to the engine together. The engine refuses a batch with
+  more events than [`analysisd.server_enriched_events_max_events_per_batch`](../engine/configuration.md)
+  (`65536` by default), so remoted sends them in several batches of at most that many, each with its own
+  header. It reads the engine's key from the internal options file at start; a value outside `1` to
+  `1048576` keeps `65536`, with a warning.
 
 ### remoted.recv_counter_flush
 

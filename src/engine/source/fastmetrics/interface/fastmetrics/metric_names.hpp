@@ -46,10 +46,12 @@ constexpr auto AGENT_CACHE_EVICTIONS = "agent.cache.evictions";
 constexpr auto AGENT_CACHE_INSERTIONS = "agent.cache.insertions";
 constexpr auto AGENT_CACHE_UPDATES = "agent.cache.updates";
 constexpr auto AGENT_CACHE_REJECTED_IDENTITY = "agent.cache.rejected.identity";
+constexpr auto AGENT_CACHE_DROPPED_MEMBERS = "agent.cache.dropped.members";
 
 // Server metrics
 constexpr auto SERVER_BYTES_RECEIVED = "server.bytes.received";
 constexpr auto SERVER_EVENTS_RECEIVED = "server.events.received";
+constexpr auto SERVER_EVENTS_OVERSIZED = "server.events.oversized";
 
 // Per-server-instance metrics (server.<instance>.<suffix>, e.g. server.ingest.sessions)
 constexpr auto SERVER_INFLIGHT_BYTES = "inflight.bytes";

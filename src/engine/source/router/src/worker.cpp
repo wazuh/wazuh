@@ -174,6 +174,12 @@ void RouterWorker::start()
                 {
                     LOG_ERROR_L(functionName.c_str(), "Failed processing queued event in router worker: {}", e.what());
                 }
+                catch (...)
+                {
+                    // Anything that is not a std::exception: the event is lost, the worker goes on.
+                    LOG_ERROR_L(functionName.c_str(),
+                                "Failed processing queued event in router worker: unknown exception");
+                }
             }
             LOG_DEBUG_L(functionName.c_str(), "Router Worker {} finished", tID);
         });
@@ -228,6 +234,10 @@ void TesterWorker::start()
                     {
                         output.emplace(base::Error {std::string("Cannot generate the event id: ") + e.what()});
                     }
+                    catch (...)
+                    {
+                        output.emplace(base::Error {"Cannot generate the event id: unknown exception"});
+                    }
 
                     if (!output)
                     {
@@ -245,6 +255,12 @@ void TesterWorker::start()
                                 functionName.c_str(), "Failed processing test event in tester worker: {}", e.what());
                             output.emplace(base::Error {fmt::format("Failed processing the test event: {}", e.what())});
                         }
+                        catch (...)
+                        {
+                            LOG_ERROR_L(functionName.c_str(),
+                                        "Failed processing test event in tester worker: unknown exception");
+                            output.emplace(base::Error {"Failed processing the test event: unknown exception"});
+                        }
                     }
 
                     try
@@ -254,6 +270,10 @@ void TesterWorker::start()
                     catch (const std::exception& e)
                     {
                         LOG_ERROR_L(functionName.c_str(), "Error when executing API callback: {}", e.what());
+                    }
+                    catch (...)
+                    {
+                        LOG_ERROR_L(functionName.c_str(), "Error when executing API callback: unknown exception");
                     }
                 }
             }
