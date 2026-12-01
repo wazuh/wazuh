@@ -21,6 +21,12 @@ All notable changes to this project will be documented in this file.
 - Fixed analysisd inverting the result of the `address_match_key_value` CDB list lookup, which kept a rule from matching an address or subnet listed with the expected value and made it match addresses that were not in the list. CDB list lookups no longer read past the listed value with an anchored `check_value` nor miss or mismatch entries when several rule-matching threads search the same list, a rule with a `match_key_value` or `address_match_key_value` lookup and no `check_value` now raises a warning when loaded, and destroying a ruleset (logtest session expiry, ruleset reload) now releases the file descriptor and memory map of each CDB list it opened. ([#41862](https://github.com/wazuh/wazuh/pull/41862))
 - Fixed `wazuh-remoted` warning that its message queue is full only the first time since it started, while it kept discarding events. The warning is now repeated at most once a minute while events are discarded, with the number of events discarded since the previous warning. ([#41853](https://github.com/wazuh/wazuh/pull/41853))
 
+### Agent
+
+#### Fixed
+
+- Fixed rootcheck counting a port as a failed listing, and warning `<n> port listing commands failed during the port check.`, when its socket closed before `ss` listed it and no other socket of its protocol was open. An empty `ss` listing now counts as failed only while the port is still in use. ([#41916](https://github.com/wazuh/wazuh/pull/41916))
+
 ### Ruleset
 
 #### Fixed
