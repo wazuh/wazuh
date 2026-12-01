@@ -500,19 +500,20 @@ namespace task_manager::storage
         return tasks;
     }
 
-    std::int64_t SqliteTaskStore::expireAgentTasks(const Timestamp createdBefore)
+    std::int64_t SqliteTaskStore::expireAgentTasks(const Timestamp createdBefore, const int maxRows)
     {
         return inTransaction(false,
                              [&](Session& session)
                              {
                                  auto& statement {session.stmt(Stmt::AgentTaskExpire)};
                                  statement.bind(1, static_cast<std::int64_t>(createdBefore));
+                                 statement.bind(2, std::max(maxRows, 1));
                                  statement.step();
                                  return session.connection.changes();
                              });
     }
 
-    std::int64_t SqliteTaskStore::deleteOldAgentTasks(const Timestamp before)
+    std::int64_t SqliteTaskStore::deleteOldAgentTasks(const Timestamp before, const int maxRows)
     {
         return inTransaction(false,
                              [&](Session& session)
@@ -520,6 +521,7 @@ namespace task_manager::storage
                                  auto& statement {session.stmt(Stmt::AgentTaskDeleteOld)};
                                  statement.bind(1, static_cast<std::int64_t>(before));
                                  statement.bind(2, static_cast<std::int64_t>(before));
+                                 statement.bind(3, std::max(maxRows, 1));
                                  statement.step();
                                  return session.connection.changes();
                              });
