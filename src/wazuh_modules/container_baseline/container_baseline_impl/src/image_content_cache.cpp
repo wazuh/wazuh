@@ -118,15 +118,15 @@ std::string FingerprintImageSourcesAt(const std::string& rootfs)
     {
         switch (files[i].kind)
         {
-            case ImageSourceKind::directory:
+            case ImageSourceKind::Directory:
                 AppendDirectory(fingerprint, rootfs + files[i].path);
                 break;
 
-            case ImageSourceKind::wal:
+            case ImageSourceKind::Wal:
                 AppendWal(fingerprint, rootfs + files[i].path);
                 break;
 
-            case ImageSourceKind::file:
+            case ImageSourceKind::File:
             default:
                 AppendStat(fingerprint, rootfs + files[i].path);
                 break;

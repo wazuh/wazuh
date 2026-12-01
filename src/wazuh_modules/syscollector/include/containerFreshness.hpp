@@ -17,6 +17,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <ratio>
 #include <set>
 #include <sstream>
 #include <string>
@@ -87,12 +88,7 @@ inline const std::vector<std::string>& packageLockNames()
     // Field 3 is the state, field 22 the start time.
     for (int field = 3; field <= 22; ++field)
     {
-        if (!(fields >> token))
-        {
-            return std::nullopt;
-        }
-
-        if (field == 3 && (token == "Z" || token == "X"))
+        if (!(fields >> token) || (field == 3 && (token == "Z" || token == "X")))
         {
             return std::nullopt;
         }
@@ -132,7 +128,7 @@ inline const std::vector<std::string>& packageLockNames()
         return false;
     }
 
-    const std::uint64_t tickNs = 1000000000ULL / ticksPerSecond;
+    const std::uint64_t tickNs = std::nano::den / ticksPerSecond;
     return startTicks * tickNs > eventNs + tickNs;
 }
 

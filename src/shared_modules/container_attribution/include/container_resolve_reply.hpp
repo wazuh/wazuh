@@ -13,6 +13,7 @@
 #include <json.hpp>
 
 #include <string>
+#include <string_view>
 
 namespace container_attribution
 {
@@ -20,15 +21,12 @@ namespace container_attribution
      *
      * LookupResult::json carries the WHOLE reply line, not the "data" object — the
      * client extracts only the status string and leaves parsing to the consumer. */
-    inline std::string ContainerIdFromResolveReply(const std::string& reply)
+    inline std::string ContainerIdFromResolveReply(std::string_view reply)
     {
         const auto parsed = nlohmann::json::parse(reply, nullptr, false);
-
-        if (parsed.is_discarded() || !parsed.is_object()) return {};
-
         const auto data = parsed.find("data");
 
-        if (data != parsed.end() && data->is_object())
+        if (data != parsed.end())
         {
             const auto id = data->find("container_id");
 

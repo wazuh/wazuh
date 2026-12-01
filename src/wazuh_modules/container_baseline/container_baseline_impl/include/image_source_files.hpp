@@ -12,9 +12,9 @@ inline constexpr unsigned IMAGE_SOURCE_OS       = 1u << 2;
 /// @brief How a source is read, and so how it is fingerprinted.
 enum class ImageSourceKind
 {
-    file,      ///< Read as a whole.
-    directory, ///< The files directly inside it are read.
-    wal,       ///< A database's write-ahead log, read with it when not empty.
+    File,      ///< Read as a whole.
+    Directory, ///< The files directly inside it are read.
+    Wal,       ///< A database's write-ahead log, read with it when not empty.
 };
 
 /// @brief A file, inside the container's rootfs, that packages, users, groups
