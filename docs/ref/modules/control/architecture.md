@@ -234,7 +234,8 @@ after writing it:
    (its own `/proc/self/cgroup` names that unit), it never runs `wazuh-manager-control` itself: with the
    manager unit `inactive` or `failed` it ignores the request when no manager daemon runs
    (`manager_running()`), and otherwise runs `systemctl restart` for a restart and `systemctl start` for a
-   reload (`request_step()`).
+   reload (`request_step()`). It looks for a manager daemon once more after the check, which takes a while,
+   and ignores the request when none is left: the manager was stopped by hand meanwhile.
 
 The `bin/.process_list` check matters because `wazuh-manager-control` sources that file
 (`wazuh-manager-control enable debug` writes to it) and the helper runs `wazuh-manager-control` as

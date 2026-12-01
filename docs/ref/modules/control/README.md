@@ -219,7 +219,8 @@ the helper runs trigger it once more when it ends, not once each, unless a resta
 Run from `wazuh-manager-service-control@<action>.service` (its own `/proc/self/cgroup` names that unit), the
 helper never runs `wazuh-manager-control` itself: the daemons it started would live in the oneshot's cgroup,
 which systemd kills when the oneshot ends. It waits up to 60 s for `wazuh-manager.service` to leave
-`activating`, `reloading` or `deactivating`, then:
+`activating`, `reloading` or `deactivating`; a unit still in one of those states after that makes the helper fail
+(`cannot determine a safe manager service state`, in the oneshot's journal) and the request is dropped. Otherwise:
 
 | `wazuh-manager.service` | Manager daemon running | Restart | Reload |
 |------|------|------|------|
@@ -230,7 +231,9 @@ which systemd kills when the oneshot ends. It waits up to 60 s for `wazuh-manage
 A manager daemon runs when a `var/run/wazuh-manager-*.pid` names a live process whose executable
 (`/proc/<pid>/exe`) is inside the installation, so a stale pid file whose pid was reused does not count. An
 ignored request ends with `wazuh-manager-service-control: the manager is not running; <action> request ignored`
-in the oneshot's journal, and the unit succeeds: a stale request never starts a stopped manager. In that unit,
+in the oneshot's journal, and the unit succeeds: a stale request never starts a stopped manager. With the unit
+`inactive` or `failed`, the helper looks again after the check, and a manager stopped by hand meanwhile ends the
+request the same way (`the manager was stopped during the check; <action> request ignored`). In that unit,
 `systemctl is-active` printing `unknown` (systemd before 230, for an unloaded unit) counts as `inactive`.
 
 With the whole manager started by hand (`wazuh-manager-control start`) on a systemd host, its daemons run outside

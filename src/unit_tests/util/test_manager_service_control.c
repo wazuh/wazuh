@@ -379,6 +379,25 @@ static void test_manager_running_finds_a_daemon_of_this_installation(void **stat
     remove_home(home);
 }
 
+/* After the check: an active unit (no home to look at) goes on, a manager stopped by hand meanwhile does not. */
+static void test_still_running_after_the_check(void **state)
+{
+    (void)state;
+    char home[PATH_MAX];
+    make_home(home);
+    const pid_t pid = start_sleep_in_home(home);
+    write_pid_file(home, "wazuh-manager-remoted-1.pid", pid);
+
+    assert_true(still_running(NULL));
+    assert_true(still_running(home));
+
+    stop_child(pid);
+    assert_true(still_running(NULL));
+    assert_false(still_running(home));
+
+    remove_home(home);
+}
+
 static void test_install_paths_are_derived_independently(void **state)
 {
     (void)state;
@@ -441,6 +460,7 @@ int main(void)
         cmocka_unit_test(test_manager_running_ignores_dead_pid),
         cmocka_unit_test(test_manager_running_ignores_garbage_and_other_files),
         cmocka_unit_test(test_manager_running_finds_a_daemon_of_this_installation),
+        cmocka_unit_test(test_still_running_after_the_check),
         cmocka_unit_test(test_install_paths_are_derived_independently),
         cmocka_unit_test(test_check_verdict_requires_a_clean_exit),
         cmocka_unit_test(test_check_refusal_names_the_requested_action),

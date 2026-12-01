@@ -521,11 +521,33 @@ static const char *check_failed_message(const char *action)
                : "the manager configuration or credentials check failed; the manager was not restarted";
 }
 
-/* Runs `systemctl <verb>` on the manager unit once the check passes; a refusal names the requested action. */
-static void execute_systemctl(const char *control_path, const char *verb, const char *action)
+/*
+ * Whether a request that found the manager running outside its unit still has a manager to act on once the
+ * check, which takes a while, is over. home_path is NULL when the unit was active: systemd then knows the
+ * manager's state itself.
+ */
+static bool still_running(const char *home_path)
+{
+    return home_path == NULL || manager_running(home_path);
+}
+
+/*
+ * Runs `systemctl <verb>` on the manager unit once the check passes; a refusal names the requested action. With
+ * home_path set (inactive unit, manager daemons running outside it) the request is ignored when no manager
+ * daemon runs any more: the manager was stopped by hand during the check, and this would start it again.
+ */
+static void execute_systemctl(const char *control_path, const char *verb, const char *action, const char *home_path)
 {
     if (!run_check(control_path)) {
         fail(check_failed_message(action));
+    }
+
+    if (!still_running(home_path)) {
+        dprintf(STDERR_FILENO,
+                "%s: the manager was stopped during the check; %s request ignored\n",
+                PROGRAM_NAME,
+                action);
+        exit(EXIT_SUCCESS);
     }
 
     become_root();
@@ -591,7 +613,7 @@ int main(int argc, char **argv)
             const bool running = request_unit && state == SERVICE_INACTIVE && manager_running(home_path);
             switch (request_step(argv[1], state, request_unit, running)) {
                 case STEP_SYSTEMCTL:
-                    execute_systemctl(control_path, argv[1], argv[1]);
+                    execute_systemctl(control_path, argv[1], argv[1], running ? home_path : NULL);
                     break;
                 case STEP_START:
                     dprintf(STDERR_FILENO,
@@ -599,7 +621,7 @@ int main(int argc, char **argv)
                             "it\n",
                             PROGRAM_NAME,
                             MANAGER_SERVICE);
-                    execute_systemctl(control_path, "start", argv[1]);
+                    execute_systemctl(control_path, "start", argv[1], home_path);
                     break;
                 case STEP_CONTROL:
                     execute_control(control_path, argv[1]);
