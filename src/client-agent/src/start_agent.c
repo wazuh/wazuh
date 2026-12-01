@@ -141,7 +141,7 @@ w_enroll_status_t try_enroll_to_server(void) {
                           &result);
     /* Destroyed AFTER the response is read: a refused enrollment token is named in the log, and
      * the id it names is the kid this request signed with. */
-    const w_enroll_status_t status = w_enrollment_process_response(&result, request.enroll_kid);
+    const w_enroll_status_t status = w_enrollment_process_response(&result, request.enroll_kid, request.agent_name);
     w_enroll_request_destroy(&request);
 
     if (status != W_ENROLL_OK) {

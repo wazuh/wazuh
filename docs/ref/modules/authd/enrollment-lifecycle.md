@@ -591,30 +591,54 @@ In those cases the agent waits
 manager that stays unresponsive past remoted's own wait can still apply the request after the agent
 has been told `503` (`Enrollment outcome unknown`), a proxy has answered `504`, the
 agent could not use a `200`, or it has heard nothing after its request was sent.
-The agent ties these explanations to the credential of that attempt: every refusal of that
-credential is explained, until a stored key or a `4xx` verdict from authd (not `407`, `408` or `429`) ends it. A failure
-before the request was sent (DNS, connection refused, a refused TLS handshake) never triggers them.
+The agent ties these explanations to the credential that signed that attempt or, for an enrollment
+without one (a token without a key, the enrollment password, open enrollment), to the agent name it
+requested. Every refusal of that credential or name is explained, until a stored key or a `4xx`
+verdict from authd (not `407`, `408` or `429`) ends it. A refusal for another credential or name, or
+one after `wazuh-agentd` restarts, keeps the generic message. A failure before the request was sent
+(DNS, connection refused, a refused TLS handshake) never triggers them.
+
+The explanation names what happened to the earlier attempt:
+
+| Earlier attempt | The explanation says it |
+|---|---|
+| No answer after the request was sent, `503` with code `-2`, or `504` | `timed out or got no answer` |
+| A `200` that is not valid JSON, has a missing or invalid field, or carries a malformed `reenroll_secret` | `got an answer from the manager that could not be read` |
+| A `200` whose `reenroll.secret` or `client.keys` could not be written | `got a credential from the manager that the agent could not store (see the earlier error in ossec.log)`, where the earlier error names the file and the reason |
+
+A retry of the same enrollment that goes unanswered afterwards does not replace either of the last
+two causes: the manager is known to have applied that answer.
 
 - **Re-enrollment.** The master has rotated the agent's key and re-enrollment secret, and the agent
   holds neither. Every later re-enrollment is refused (`409`/`9030` while the rotation is being
   written, then `401` `invalid_signature`), and no secret can be restored: authd never accepts the
   previous one. The agent keeps retrying, and every retry is refused until the agent is deleted.
-  It logs `Re-enrollment was refused for this agent's own credential after an earlier attempt timed
-  out or got no answer` on each such refusal. The manager may keep listing the agent as
+  It logs `Re-enrollment was refused for this agent's own credential after an earlier attempt <cause>`
+  on each such refusal. The manager may keep listing the agent as
   `active` while it is locked out.
-- **First enrollment with a token.** The manager registered the agent, which stays `never_connected`,
-  and the retry is refused as a duplicate (`9008`). The agent logs `Enrollment was refused as a
-  duplicate after an earlier attempt in this start timed out or got no answer`, then `Token
-  bootstrap: the manager refused the enrollment; retrying with the same enrollment token.`, and
+- **First enrollment with a credential-bearing token.** The manager registered the agent, which stays
+  `never_connected`, and the retry is refused as a duplicate (`9008`, or `9007` when the agent requests
+  a fixed address). The agent logs `Enrollment was refused as a duplicate after an earlier attempt in
+  this start <cause>`, then `Token bootstrap: the manager refused the enrollment; retrying with the
+  same enrollment token.`, and
   keeps retrying with the same token, which enrolls the agent once it is deleted on the manager. A
   single-use token was already spent by the lost request, so the retry is refused with `9024` instead, the agent adds
   that the earlier attempt most likely registered it, and `wazuh-agentd` exits with
   `Enrollment-token bootstrap failed: enrollment token <id> has no uses left. Create a new
   enrollment token on the manager.`
+- **First enrollment without a credential** (a token without a key, the enrollment password, open
+  enrollment). The retry is refused as a duplicate the same way, and the attempt is matched by the
+  agent name it requested. The agent logs `Enrollment was refused as a duplicate after an earlier
+  attempt in this start <cause>. The manager most likely registered this agent from that attempt.
+  The agent keeps retrying; delete the agent on the manager so a retry can succeed.` A token
+  bootstrap follows it with the same `retrying with the same enrollment token` line. The agent keeps
+  retrying, and enrolls once the agent is deleted on the manager, or, with `<force>` enabled, once
+  `after_registration_time` has passed.
 
 In both cases, delete the agent on the manager and wait for its deletion to finish (see
 [Agent removal](README.md#agent-removal)). A re-enrolling agent then needs a new enrollment token; a
-first enrollment with a multi-use token retries on its own, and one whose token was spent needs a new one.
+first enrollment with a multi-use token, the enrollment password or open enrollment retries on its
+own, and one whose token was spent needs a new one.
 
 ### How the token bootstrap treats a refused enrollment
 
