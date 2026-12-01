@@ -679,9 +679,9 @@ static void wm_exec_free_environ(char ** new_environ) {
 }
 
 /**
- * @brief Initialize the condition variable the reader signals, on CLOCK_MONOTONIC where the
- *        system allows it, so a step of the wall clock does not move a command's deadline.
- *        macOS, for one, has no pthread_condattr_setclock().
+ * @brief Initialize the condition variable the reader signals. On Linux it waits on
+ *        CLOCK_MONOTONIC, so a step of the wall clock does not move a command's deadline,
+ *        unless that clock cannot be set. Other systems keep the wall clock.
  * @param tinfo Data shared with the reader thread. Its monotonic field tells the clock chosen.
  */
 static void wm_exec_cond_init(ThreadInfo * tinfo) {
