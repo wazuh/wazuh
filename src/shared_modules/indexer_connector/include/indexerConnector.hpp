@@ -12,6 +12,7 @@
 #ifndef _INDEXER_CONNECTOR_HPP
 #define _INDEXER_CONNECTOR_HPP
 
+#include <cstdint>
 #include <json.hpp>
 #include <optional>
 #include <set>
@@ -54,6 +55,7 @@ class EXPORTED IndexerConnector final
     std::condition_variable m_cv;
     std::mutex m_mutex;
     std::atomic<bool> m_stopping {false};
+    std::atomic<std::uint64_t> m_mirrorWritesApplied {0};
     std::unique_ptr<Utils::RocksDBWrapper> m_db;
     std::unique_ptr<ThreadSyncQueue> m_syncQueue;
     std::string m_indexName;
@@ -197,6 +199,15 @@ public:
      * @return Elements in the event queue, in-flight bulk included.
      */
     std::size_t pendingMirrorWrites() const;
+
+    /**
+     * @brief Published events applied to the local mirror since the connector started.
+     *
+     * A progress indicator: it only grows, by one batch at a time, when the queue advances.
+     *
+     * @return Applied events.
+     */
+    std::uint64_t appliedMirrorWrites() const;
 
     /**
      * @brief Hash mappings.

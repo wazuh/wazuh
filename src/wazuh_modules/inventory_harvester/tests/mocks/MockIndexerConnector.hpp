@@ -65,6 +65,7 @@ public:
      * @note This method is intended for testing purposes and does not perform any real action.
      */
     MOCK_METHOD(std::size_t, pendingMirrorWrites, (), (const));
+    MOCK_METHOD(std::uint64_t, appliedMirrorWrites, (), (const));
 };
 
 #endif // _MOCK_INDEXERCONNECTOR_HPP

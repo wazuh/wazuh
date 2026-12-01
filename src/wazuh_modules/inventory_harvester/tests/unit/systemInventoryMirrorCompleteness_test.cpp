@@ -77,6 +77,7 @@ protected:
     {
         m_connectors.emplace(Type::Package, std::make_unique<NiceMock<MockIndexerConnector>>());
         ON_CALL(packages(), pendingMirrorWrites()).WillByDefault(Return(0));
+        ON_CALL(packages(), appliedMirrorWrites()).WillByDefault(Return(0));
         m_context = std::make_shared<NiceMock<MockSystemContext>>();
         ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::Package));
         ON_CALL(*m_context, agentId()).WillByDefault(Return("001"));
@@ -262,11 +263,13 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, PendingMirrorWritesDeferTheDeci
     EXPECT_TRUE(m_sent.empty());
 }
 
-TEST_F(InventoryHarvesterMirrorCompletenessTest, PendingWritesDeferOneSessionWhileTheQueueDrains)
+TEST_F(InventoryHarvesterMirrorCompletenessTest, PendingWritesDeferOneSessionWhileTheConnectorAdvances)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).Times(3).WillRepeatedly(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2"}, 3);
-    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5)).WillOnce(Return(5)).WillOnce(Return(3));
+    // 5 writes pending at the first check; the connector keeps applying batches afterwards.
+    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
+    EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(2)).WillOnce(Return(5));
     EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillRepeatedly(Return(42));
 
@@ -274,22 +277,24 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, PendingWritesDeferOneSessionWhi
     m_chain->handleRequest(m_context);
     EXPECT_TRUE(m_sent.empty());
 
-    // A later session, the queue still busy because of other agents but draining: no more waiting.
+    // A later session, the queue still busy because of other agents but advancing: no more waiting.
     EXPECT_CALL(*m_context, syncSessionId()).WillRepeatedly(Return(43));
     m_chain->handleRequest(m_context);
     EXPECT_EQ(m_sent.size(), 1);
 }
 
-TEST_F(InventoryHarvesterMirrorCompletenessTest, NoRequestWhileTheQueueDoesNotDrain)
+TEST_F(InventoryHarvesterMirrorCompletenessTest, NoRequestWhileTheQueueDoesNotAdvance)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).Times(4).WillRepeatedly(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2"}, 4);
-    // The indexer is unavailable: the queue only grows across sessions. A resend could not be applied either.
-    EXPECT_CALL(packages(), pendingMirrorWrites())
-        .WillOnce(Return(5))
-        .WillOnce(Return(7))
-        .WillOnce(Return(9))
-        .WillOnce(Return(2));
+    // The indexer is unavailable: the queue only grows and nothing is applied across sessions. A resend could
+    // not be applied either.
+    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5)).WillOnce(Return(7)).WillOnce(Return(9));
+    EXPECT_CALL(packages(), appliedMirrorWrites())
+        .WillOnce(Return(0))
+        .WillOnce(Return(0))
+        .WillOnce(Return(0))
+        .WillOnce(Return(9));
     EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId())
         .WillOnce(Return(42))
@@ -303,7 +308,57 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, NoRequestWhileTheQueueDoesNotDr
     }
     EXPECT_TRUE(m_sent.empty());
 
-    // The queue drains again: the request goes out.
+    // The indexer is back and the connector applied something: the request goes out.
+    m_chain->handleRequest(m_context);
+    EXPECT_EQ(m_sent.size(), 1);
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, QueueRefilledToTheSameDepthDoesNotStarveTheRequest)
+{
+    EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
+    wdbIds({"p1", "p2"}, 2);
+    // Steady load: the queue drained and refilled to the same depth between the two checks.
+    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
+    EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(5));
+    EXPECT_CALL(packages(), sync(_)).Times(0);
+    EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
+
+    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(m_sent.empty());
+    m_chain->handleRequest(m_context);
+    EXPECT_EQ(m_sent.size(), 1);
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, DrainedQueueWithoutProgressLiftsTheDeferral)
+{
+    EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
+    wdbIds({"p1", "p2"}, 2);
+    // The first check ran between the last batch's count and its pop: the final count next to a queue about to
+    // drain. Nothing else is ever applied, but the empty queue is enough.
+    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5)).WillOnce(Return(0));
+    EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(9)).WillOnce(Return(9));
+    EXPECT_CALL(packages(), sync(_)).Times(0);
+    EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
+
+    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(m_sent.empty());
+    m_chain->handleRequest(m_context);
+    EXPECT_EQ(m_sent.size(), 1);
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, AnyProgressSinceTheDeferralLiftsIt)
+{
+    EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
+    wdbIds({"p1", "p2"}, 2);
+    // Fewer batches applied than writes were pending (an event the queue dropped, a batch counted twice, writes
+    // of other agents): the wait is for progress, not for a count, so no mark can be left unreachable.
+    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
+    EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(1));
+    EXPECT_CALL(packages(), sync(_)).Times(0);
+    EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
+
+    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(m_sent.empty());
     m_chain->handleRequest(m_context);
     EXPECT_EQ(m_sent.size(), 1);
 }
@@ -312,14 +367,15 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, AfterARequestABusyQueueDefersAg
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).Times(3).WillRepeatedly(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2"}, 3);
-    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(50)).WillOnce(Return(20));
+    EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(50));
+    EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(10)).WillOnce(Return(60));
     EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43)).WillOnce(Return(44));
 
     m_chain->handleRequest(m_context); // requested
     m_chain->handleRequest(m_context); // the resend is being applied: deferred, not repeated
     EXPECT_EQ(m_sent.size(), 1);
-    m_chain->handleRequest(m_context); // still short one session later, queue draining: repeated
+    m_chain->handleRequest(m_context); // still short one session later, the connector advanced: repeated
     EXPECT_EQ(m_sent.size(), 2);
 }
 
