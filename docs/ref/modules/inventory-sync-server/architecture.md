@@ -132,8 +132,11 @@ Sessions divide into two scheduling kinds:
   same agent. The checksum reads ask the indexer for `allow_partial_search_results=false`.
 
 The `200` contract is strict on purpose: it is only sent after a successful `flush()`, so "the
-agent saw 200" always means "the indexer accepted the data". A failed flush fails the whole open
-batch; the status is picked by connector availability — `503` when the indexer is the problem
+agent saw 200" always means "the indexer accepted the data". A flush that fails for a reason no
+single session owns (the indexer unreachable, a retry budget spent, a by-query that lost its race)
+fails the whole open batch. One that fails for its content, with the indexer available, does not:
+each session of the batch is staged and flushed again on its own, so only the session whose
+document was refused fails. The status is picked by connector availability — `503` when the indexer is the problem
 (the agent retries, exactly like any other not-ready condition), `500` otherwise (same retry, but
 the log line is operator-actionable). One failure skips the availability check: when the indexer
 answered a read (the checksum's) with a `5xx`, the session is answered `503` without that check
@@ -462,7 +465,8 @@ idempotent.** The mechanisms that make it hold today: document ids are determini
 (a scripted update with `external_gte` semantics: a replay of the same version is rewritten by the version-guarded script and answered `200`, while a `409` on an update means a concurrent writer refused it and, once the indexer's own `retry_on_conflict` retries are spent, fails the flush), deletes address those same ids, and the by-query
 paths (cleans, whole-agent deletion, metadata/group updates) are re-runnable by construction.
 That is what makes every recovery in this module safe: a `500`/`503` answered to a whole batch, a
-partially auto-flushed session, a group commit that died halfway — in all cases the agent re-POSTs
+partially auto-flushed session, a group commit that died halfway, the sessions of a refused group
+commit staged a second time — in all cases the agent re-POSTs
 and the replay converges to the same indexed state
 (`test_re_post_is_idempotent` in the module's integration QA pins the replay half). The contract's flip
 side binds future work: an operation that is NOT idempotent — an increment, an append, anything

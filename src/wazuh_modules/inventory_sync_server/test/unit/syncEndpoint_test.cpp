@@ -393,6 +393,31 @@ TEST(SyncEndpointTest, AnUnavailableIndexerShedsAtAdmission)
     EXPECT_EQ(503, responder->captured->status);
 }
 
+/**
+ * D34: a session whose metadata, repeated in its documents, passes the configured budget is answered
+ * 413 on the strand -- before admission, so it takes no pipeline slot -- with the reason in the body.
+ */
+TEST(SyncEndpointTest, ASessionOverTheMetadataBudgetIs413)
+{
+    invsync::endpoints::sync::Dependencies deps;
+    auto events = std::make_shared<ConnectorEvents>();
+    auto connector = std::make_shared<FakeIndexerConnectorSync>(events, "sync");
+    deps.indexer = connector;
+    deps.cluster = invsync::common::ClusterIdentity {CLUSTER, false};
+    deps.sessionMetadataBudgetBytes = 1;
+    auto handler = invsync::endpoints::sync::makeHandler(deps);
+
+    auto responder = std::make_shared<CapturingResponder>();
+    handler(makeRequest(validDelta()), responder);
+
+    ASSERT_TRUE(responder->captured.has_value());
+    EXPECT_EQ(413, responder->captured->status);
+    const auto body = nlohmann::json::parse(responder->captured->body);
+    EXPECT_EQ(413, body.at("code").get<int>());
+    EXPECT_NE(std::string::npos, body.at("error").get<std::string>().find("exceeds the budget"));
+    EXPECT_TRUE(events->syncOps().empty());
+}
+
 TEST(SyncEndpointTest, AnExpiredPipelineIs503)
 {
     // Simulates the facade's stop(): the weak_ptr no longer locks.

@@ -79,7 +79,7 @@ in this family** (see [Accounting boundaries](#accounting-boundaries)).
 | `409` | Checksum or feed-offset mismatch (the agent retries with a fresh session), or an on-demand scan refused as `scan_in_progress` | diagnostic |
 | `500` | Scan or apply failed server-side (an exhausted version-conflict allowance is not one of these: it answers `503`, see `sync.indexer.conflict.exhausted`; nor is a checksum read the indexer answered `5xx`, see the `503` row) | diagnostic — check the indexer and the logs |
 | `503` | Shed, unavailable, or indexer contention: any of the admission gates, a by-query that ran out of its version-conflict allowance, or a checksum (`ModuleCheck`) read the indexer answered `5xx` (no extra counter: it is not a shed, a conflict or a flush failure) | the gate counters below say which: [`…sync_queue_bytes`](configuration.md#wazuh_modulesinventory_sync_server_sync_queue_bytes), [`…vd_scan_queue_slots`](configuration.md#wazuh_modulesinventory_sync_server_vd_scan_queue_slots), [`…max_sessions_per_agent`](configuration.md#wazuh_modulesinventory_sync_server_max_sessions_per_agent); the transport's own gates are counted in [`server.rejected.*`](#transport--server), except the accept-time connection cap, which shows only in the `server.sessions.*` levels |
-| `other` | Any status outside the set: today only the on-demand scan's `404 agent_not_found` | diagnostic — anything else here is a bug signal |
+| `other` | Any status outside the set: the on-demand scan's `404 agent_not_found`, and the `413` of a session over the [metadata budget](configuration.md#wazuh_modulesinventory_sync_server_session_metadata_budget_mb) | diagnostic — anything else here is a bug signal |
 
 ### Sync pipeline — `sync.pipeline.*`, `sync.shard.<i>.*`, `sync.session.duration.*`
 
@@ -121,7 +121,8 @@ group commits; `sync.indexer.bulk.*` counts the real requests those commits prod
 | `sync.bulk.flush.failures.documents` | counter | count | Group-commit flushes that failed because the indexer rejected documents, left deletions unconfirmed, or answered with a body that confirms nothing | — |
 | `sync.bulk.flush.failures.exhausted` | counter | count | Group-commit flushes that failed by an exhausted retry budget (persistent `429`, `502`, `503` or `504`, or transport failures) | [`…indexer_sync_max_retry_attempts`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_attempts), [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) |
 | `sync.bulk.flush.failures.other` | counter | count | Group-commit flushes that failed for any other reason (hard rejections, unexpected state) | — |
-| `sync.bulk.sessions.failed` | counter | count | Sessions answered `500`/`503` by a failed or poisoned group commit — the blast radius: one bad flush punishes every session in its batch. Compare against `sync.bulk.sessions.total` to size the amplification | — |
+| `sync.bulk.sessions.failed` | counter | count | Sessions answered `500`/`503` after a failed or poisoned group commit: every session of the batch when the failure belongs to no single one (indexer unavailable, retry budget spent, contention), and only the sessions that fail again on their own when the batch was refused for its content | — |
+| `sync.bulk.sessions.retried` | counter | count | Sessions staged and flushed again on their own after the group commit that carried them was refused for its content. The difference with the sessions that then failed is how many sessions the retry spared. A steady rise means some agent keeps sending a document the indexer refuses: the indexer connector's warning names the index | — |
 
 ### Documents — `sync.docs.*`, `sync.bytes.ingested`
 

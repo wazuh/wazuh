@@ -90,8 +90,19 @@ namespace invsync::sync
             }
         }
 
+        /// Whether a session is staged for the first time or again, after the group commit that
+        /// carried it failed (D35). Staging it again writes the same operations and reports nothing:
+        /// its documents were counted, and its skipped ones logged, the first time.
+        enum class Staging
+        {
+            First,
+            Again
+        };
+
         /// @brief Stages a ModuleDelta x SyncData session into the connector's bulk buffer.
-        ProcessOutcome stageBulk(const ValidatedSession& session, indexer::IIndexerConnectorSync& connector) const;
+        ProcessOutcome stageBulk(const ValidatedSession& session,
+                                 indexer::IIndexerConnectorSync& connector,
+                                 Staging staging = Staging::First) const;
 
         /// @brief Executes a self-contained session (Cleans / ModuleCheck / Metadata* / Group*),
         ///        including whatever flush IT needs; the caller must have cut the batch first.

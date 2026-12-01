@@ -62,6 +62,7 @@ namespace invsync::endpoints::sync
             // condition, so a persistent one cannot mask a newly-appearing different one.
             static wazuh::uds_http::LogThrottle rejectedThrottle;
             static wazuh::uds_http::LogThrottle identityThrottle;
+            static wazuh::uds_http::LogThrottle metadataThrottle;
             static wazuh::uds_http::LogThrottle vdThrottle;
             static wazuh::uds_http::LogThrottle goneThrottle;
             static wazuh::uds_http::LogThrottle unavailableThrottle;
@@ -94,8 +95,8 @@ namespace invsync::endpoints::sync
             }
 
             // CPU-only validation (verifier + identity + shape), safe on the strand.
-            auto result =
-                invsync::sync::validateFullSession(request->body, agentIdIt->second, deps.cluster.clusterName);
+            auto result = invsync::sync::validateFullSession(
+                request->body, agentIdIt->second, deps.cluster.clusterName, deps.sessionMetadataBudgetBytes);
             if (auto* failure = std::get_if<invsync::sync::ValidationFailure>(&result))
             {
                 if (failure->status == 403)
@@ -110,6 +111,22 @@ namespace invsync::endpoints::sync
                                    static_cast<unsigned long long>(decision.total),
                                    decision.period().c_str(),
                                    agentIdIt->second.c_str());
+                    }
+                }
+                else if (failure->status == 413)
+                {
+                    // WARN: the agent retries this session every cycle and it is refused every time,
+                    // so its inventory stops updating until an operator acts (D34).
+                    if (const auto decision = metadataThrottle.record())
+                    {
+                        LOGFN_WARN(logFn(),
+                                   "Rejected %llu session(s) with 413 %s: the agent metadata repeated in every "
+                                   "document passes 'inventory_sync_server_session_metadata_budget_mb' (last: agent "
+                                   "'%s': %s).",
+                                   static_cast<unsigned long long>(decision.total),
+                                   decision.period().c_str(),
+                                   agentIdIt->second.c_str(),
+                                   failure->reason.c_str());
                     }
                 }
                 else if (const auto decision = rejectedThrottle.record())

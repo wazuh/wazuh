@@ -267,7 +267,7 @@ TEST(SyncPipelineTest, TheByteCapRefusesWithoutConsumingTheItem)
     EXPECT_FALSE(responder->answered()) << "the caller answers a refused enqueue, not the pipeline";
 }
 
-TEST(SyncPipelineTest, AFailedFlushFailsTheWholeBatch)
+TEST(SyncPipelineTest, AFlushThatKeepsFailingFailsEverySessionOfTheBatch)
 {
     PipelineUnderTest fixture;
     fixture.events->closeFlushGate();
@@ -282,7 +282,8 @@ TEST(SyncPipelineTest, AFailedFlushFailsTheWholeBatch)
     ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-3"), third)));
 
     // Every flush from here on throws, with the connector reporting HEALTHY: the failure is not
-    // an availability problem, so the whole batch must map to 500.
+    // an availability problem, so each session is tried again on its own (D35), fails there too,
+    // and maps to 500.
     {
         std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
         fixture.events->m_syncThrowOn = "flush";
@@ -290,8 +291,186 @@ TEST(SyncPipelineTest, AFailedFlushFailsTheWholeBatch)
     fixture.events->openFlushGate();
 
     EXPECT_EQ(500, first->get().status);
-    EXPECT_EQ(500, second->get().status) << "batch members share the flush verdict";
+    EXPECT_EQ(500, second->get().status) << "its own flush failed as well";
     EXPECT_EQ(500, third->get().status);
+}
+
+namespace
+{
+    /// Holds a worker inside the flush of a first session so that whatever is queued meanwhile
+    /// shares ONE group commit, then returns the responder of that first session.
+    std::shared_ptr<FutureResponder> parkWorkerInFlush(PipelineUnderTest& fixture)
+    {
+        fixture.events->closeFlushGate();
+        auto parked = std::make_shared<FutureResponder>();
+        EXPECT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-parked"), parked)));
+        EXPECT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+        return parked;
+    }
+
+    std::size_t timesStaged(const std::shared_ptr<ConnectorEvents>& events, const std::string& id)
+    {
+        const auto ops = events->syncOps();
+        return static_cast<std::size_t>(
+            std::count_if(ops.begin(), ops.end(), [&id](const auto& op) { return std::get<1>(op) == id; }));
+    }
+} // namespace
+
+/**
+ * D35: the indexer refuses one document of a group commit. The flush fails as a whole, so the
+ * pipeline stages and flushes each of its sessions again on its own: the owner of the document gets
+ * the failure, and the sessions that only shared the batch with it are answered 200 -- on this
+ * attempt and on every re-POST, where before they failed together for as long as the owner kept
+ * sending that document.
+ */
+TEST(SyncPipelineTest, OnlyTheSessionWhoseDocumentIsRefusedFails)
+{
+    PipelineUnderTest fixture;
+    const auto parked = parkWorkerInFlush(fixture);
+
+    auto before = std::make_shared<FutureResponder>();
+    auto owner = std::make_shared<FutureResponder>();
+    auto after = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-before"), before)));
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-refused"), owner)));
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-after"), after)));
+
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncRejectedId = "test-cluster_001_doc-refused";
+    }
+    fixture.events->openFlushGate();
+
+    EXPECT_EQ(200, parked->get().status);
+    EXPECT_EQ(200, before->get().status) << "a session that only shared the batch is not failed with it";
+    EXPECT_EQ(500, owner->get().status) << "the session that owns the refused document";
+    EXPECT_EQ(200, after->get().status);
+    EXPECT_EQ(0, before->extraSends());
+    EXPECT_EQ(0, owner->extraSends());
+    EXPECT_EQ(0, after->extraSends());
+
+    EXPECT_EQ(2U, timesStaged(fixture.events, "test-cluster_001_doc-before")) << "staged again after the failed flush";
+    EXPECT_EQ(2U, timesStaged(fixture.events, "test-cluster_001_doc-after"));
+
+    const auto counter = [&fixture](const std::string& name)
+    {
+        return fixture.metrics->getOrCreateCounter(name, "", "count")->get();
+    };
+    EXPECT_EQ(1U, counter(std::string {invsync::metrics::BULK_FLUSH_FAILURES_PREFIX} + "documents"));
+    EXPECT_EQ(3U, counter(invsync::metrics::BULK_SESSIONS_RETRIED));
+    EXPECT_EQ(1U, counter(invsync::metrics::BULK_SESSIONS_FAILED)) << "only the session that ended failed";
+    EXPECT_EQ(4U, counter(invsync::metrics::DOCS_INDEXED)) << "a session staged again is not counted again";
+}
+
+/// D35: a batch of one already has its owner; flushing it a second time would only repeat the refusal.
+TEST(SyncPipelineTest, ARefusedBatchOfOneSessionIsNotTriedAgain)
+{
+    PipelineUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncRejectedId = "test-cluster_001_doc-refused";
+    }
+
+    auto owner = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-refused"), owner)));
+
+    EXPECT_EQ(500, owner->get().status);
+    EXPECT_EQ(1U, timesStaged(fixture.events, "test-cluster_001_doc-refused"));
+    EXPECT_EQ(0U, fixture.metrics->getOrCreateCounter(invsync::metrics::BULK_SESSIONS_RETRIED, "", "count")->get());
+}
+
+/**
+ * D35: the retries stop as soon as the indexer stops answering. The remaining sessions are answered
+ * 503 without being staged, so a failing indexer is not handed one more request per session.
+ */
+TEST(SyncPipelineTest, TheRetriesStopWhenTheIndexerBecomesUnavailable)
+{
+    PipelineUnderTest fixture;
+    const auto parked = parkWorkerInFlush(fixture);
+
+    auto owner = std::make_shared<FutureResponder>();
+    auto second = std::make_shared<FutureResponder>();
+    auto third = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-refused"), owner)));
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-2"), second)));
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-3"), third)));
+
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncRejectedId = "test-cluster_001_doc-refused";
+        // The first refusal is the group commit; the second, the owner on its own.
+        fixture.events->m_syncUnavailableAtRejection = 2;
+    }
+    fixture.events->openFlushGate();
+
+    EXPECT_EQ(200, parked->get().status);
+    EXPECT_EQ(503, owner->get().status);
+    EXPECT_EQ(503, second->get().status);
+    EXPECT_EQ(503, third->get().status);
+    EXPECT_EQ(1U, timesStaged(fixture.events, "test-cluster_001_doc-2")) << "not staged for an indexer that is gone";
+    EXPECT_EQ(1U, timesStaged(fixture.events, "test-cluster_001_doc-3"));
+    EXPECT_EQ(3U, fixture.metrics->getOrCreateCounter(invsync::metrics::BULK_SESSIONS_FAILED, "", "count")->get());
+}
+
+/// D35: a failure that says nothing about any one session (here, an exhausted retry budget) keeps
+/// the whole-batch answer: every retry would fail the same way.
+TEST(SyncPipelineTest, ADeliveryFailureIsNotRetriedSessionBySession)
+{
+    PipelineUnderTest fixture;
+    const auto parked = parkWorkerInFlush(fixture);
+
+    auto second = std::make_shared<FutureResponder>();
+    auto third = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-2"), second)));
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-3"), third)));
+
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::RetryExhausted;
+    }
+    fixture.events->openFlushGate();
+
+    EXPECT_EQ(500, parked->get().status);
+    EXPECT_EQ(500, second->get().status);
+    EXPECT_EQ(500, third->get().status);
+    EXPECT_EQ(1U, timesStaged(fixture.events, "test-cluster_001_doc-2"));
+    EXPECT_EQ(0U, fixture.metrics->getOrCreateCounter(invsync::metrics::BULK_SESSIONS_RETRIED, "", "count")->get());
+}
+
+/**
+ * D35, the staging path: the connector flushes on its own when its buffer fills, so a refusal can
+ * surface while a LATER session is being staged. That session and the open batch take the same
+ * one-by-one path, the batch first so the order of arrival holds.
+ */
+TEST(SyncPipelineTest, ARefusalWhileStagingIsAttributedTheSameWay)
+{
+    PipelineUnderTest fixture;
+    const auto parked = parkWorkerInFlush(fixture);
+
+    auto second = std::make_shared<FutureResponder>();
+    auto third = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-2"), second)));
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody("doc-3"), third)));
+
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        // doc-2 stages; the staging of doc-3 throws once, as an auto-flush refused by the indexer.
+        fixture.events->m_syncThrowOn = "bulkIndex";
+        fixture.events->m_syncThrowSkip = 1;
+        fixture.events->m_syncThrowLimit = 1;
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->openFlushGate();
+
+    EXPECT_EQ(200, parked->get().status);
+    EXPECT_EQ(200, second->get().status);
+    EXPECT_EQ(200, third->get().status);
+
+    const auto ops = fixture.events->syncOps();
+    ASSERT_GE(ops.size(), 2U);
+    EXPECT_EQ("test-cluster_001_doc-2", std::get<1>(ops[ops.size() - 2])) << "the batch is retried before the session";
+    EXPECT_EQ("test-cluster_001_doc-3", std::get<1>(ops[ops.size() - 1]));
 }
 
 /**

@@ -32,6 +32,9 @@ namespace invsync::sync
     constexpr std::size_t MAX_START_INDICES {64};
     /// D26: one index name -- the indexer's own limit on an index name.
     constexpr std::size_t MAX_START_INDEX_NAME_BYTES {255};
+    /// D34: bytes of Start metadata one session may have stamped into its documents, in total, when
+    /// 'inventory_sync_server_session_metadata_budget_mb' has no opinion.
+    constexpr std::uint64_t DEFAULT_SESSION_METADATA_BUDGET_BYTES {1024ULL * 1024ULL * 1024ULL};
 
     /**
      * @brief A FullSession that passed every request-level validation, ready for a pipeline worker.
@@ -77,8 +80,8 @@ namespace invsync::sync
         std::string clusterName;
     };
 
-    /// A request-level rejection: 400 (protocol) or 403 (identity). The reason lands verbatim in
-    /// the response body's "error" field, so keep it caller-actionable and secret-free.
+    /// A request-level rejection: 400 (protocol), 403 (identity) or 413 (metadata budget, D34). The reason lands
+    /// verbatim in the response body's "error" field, so keep it caller-actionable and secret-free.
     struct ValidationFailure
     {
         int status {400};
@@ -97,16 +100,20 @@ namespace invsync::sync
      * an allowlisted index and a checksum) -> Start list caps (D26) -> reachable-bytes budget (D25:
      * the objects the message reaches may not add up to more than the body, which is what catches
      * vector entries aliasing one string or table) -> the Start strings stamped into every document
-     * must be valid UTF-8 (D29). D26 and D25 run before any copy. Anything past this point is
-     * per-document policy that runs on the worker (skip-with-WARN, never a request failure).
+     * must be valid UTF-8 (D29) -> the metadata budget (D34: the Start metadata times the documents
+     * that will carry it may not pass @p metadataBudgetBytes; 413). D26 and D25 run before any copy.
+     * Anything past this point is per-document policy that runs on the worker (skip-with-WARN, never
+     * a request failure).
      *
      * @param body                 Raw request body (the FlatBuffer).
      * @param authenticatedAgentId Value of the X-Wazuh-Agent-Id header remoted authenticated.
      * @param managerClusterName   This manager's cluster name.
+     * @param metadataBudgetBytes  D34 budget; 0 disables the check.
      */
     ValidationResult validateFullSession(std::string_view body,
                                          std::string_view authenticatedAgentId,
-                                         const std::string& managerClusterName);
+                                         const std::string& managerClusterName,
+                                         std::uint64_t metadataBudgetBytes = DEFAULT_SESSION_METADATA_BUDGET_BYTES);
 
 } // namespace invsync::sync
 

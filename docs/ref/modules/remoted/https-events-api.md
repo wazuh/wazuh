@@ -1642,7 +1642,9 @@ the downstream body to a fixed local message.
 > `dynamic: strict_allow_templates`. A module, metric or key the template does not declare under
 > `wazuh.agent.statistics` or `wazuh.agent.configuration.content` is mapped by a dynamic template from
 > the type of its first value (object, boolean, long, double, or `keyword` for a string), so an
-> agent-side addition needs no change to this endpoint, and none in the index template. A key outside
+> agent-side addition needs no change to this endpoint, and none in the index template. This is by
+> design: neither remoted nor the sync server restricts the module names or keys an agent reports, and
+> every key mapped this way counts against the field limit of an index all agents share. A key outside
 > those paths, or a value whose type conflicts with the existing mapping, makes the indexer reject the
 > whole document, and the previous one stays. Watch the sync server's own metrics rather than the
 > agent's response to confirm ingestion.
