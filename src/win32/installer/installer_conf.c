@@ -12,6 +12,7 @@
 #define PCRE2_CODE_UNIT_WIDTH 8
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <pcre2.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -690,9 +691,8 @@ int installer_is_drive_root(const wchar_t *dir)
     return !wmemchr(dir, L'\\', len);
 }
 
-static const wchar_t *const SAVED_FILES[] = {L"ossec.conf", L"client.keys", L"local_internal_options.conf", L"installer.log"};
-static const wchar_t *const KEPT_FILES[] = {L"ossec.conf.save", L"client.keys.save", L"local_internal_options.conf.save",
-                                            L"installer.log.save"};
+static const wchar_t *const SAVED_FILES[] = {L"installer.log"};
+static const wchar_t *const KEPT_FILES[] = {L"installer.log.save"};
 static const wchar_t *const KEPT_FOLDERS[] = {L"backup", L"upgrade"};
 
 static int is_listed(const wchar_t *name, const wchar_t *const *list, size_t n)
@@ -799,4 +799,38 @@ int installer_remove_all(const wchar_t *home)
     }
     free(dir);
     return rc;
+}
+
+int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms)
+{
+    DWORD deadline = GetTickCount() + timeout_ms;
+    DWORD self = GetCurrentProcessId();
+    PROCESSENTRY32W pe;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    int running = 0;
+
+    if (snap == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            DWORD left = deadline - GetTickCount();
+            HANDLE p;
+
+            if (pe.th32ProcessID == self || _wcsicmp(pe.szExeFile, name)) {
+                continue;
+            }
+            if (!(p = OpenProcess(SYNCHRONIZE, FALSE, pe.th32ProcessID))) {
+                running += GetLastError() != ERROR_INVALID_PARAMETER;
+                continue;
+            }
+            if (WaitForSingleObject(p, left > timeout_ms ? 0 : left) != WAIT_OBJECT_0) {
+                running++;
+            }
+            CloseHandle(p);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return running;
 }

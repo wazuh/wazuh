@@ -92,7 +92,7 @@ const wchar_t *installer_pending_conflict(const wchar_t *entries, size_t len, co
 int installer_is_drive_root(const wchar_t *dir);
 
 /**
- * @brief Keep the configuration and keys as .save copies and delete everything else in the install folder.
+ * @brief Keep installer.log as installer.log.save and delete everything else in the install folder.
  *
  * The backup and upgrade folders are kept. Links found while deleting are removed, never followed.
  * Nothing is deleted if home is a drive root.
@@ -101,5 +101,8 @@ int installer_is_drive_root(const wchar_t *dir);
  * @return 0 on success, -1 if a configuration file could not be renamed.
  */
 int installer_remove_all(const wchar_t *home);
+
+/* Waits up to timeout_ms for the other processes named name to exit. Returns how many are still running or cannot be waited for, or -1. */
+int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms);
 
 #endif
