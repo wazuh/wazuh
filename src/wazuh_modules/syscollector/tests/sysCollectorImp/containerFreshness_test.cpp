@@ -16,6 +16,10 @@
 
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
 namespace
 {
     const auto ADMIT_ALL = [](const std::string&)
@@ -103,6 +107,24 @@ TEST(ContainerFreshnessStartTimeTest, ARunningProcessHasAStartTimeAndAMissingOne
     ASSERT_TRUE(self);
     EXPECT_EQ(processStartTime(static_cast<int>(::getpid())), self) << "stable while it runs";
     EXPECT_FALSE(processStartTime(-1));
+#else
+    GTEST_SKIP() << "/proc is Linux-only";
+#endif
+}
+
+TEST(ContainerFreshnessStartTimeTest, AProcessNameWithANewlineKeepsItsStartTime)
+{
+#if defined(__linux__)
+    const auto self = processStartTime(static_cast<int>(::getpid()));
+    ASSERT_TRUE(self);
+
+    char name[16] {};
+    ASSERT_EQ(::prctl(PR_GET_NAME, name), 0);
+    ASSERT_EQ(::prctl(PR_SET_NAME, "a\nb) c"), 0);
+    const auto renamed = processStartTime(static_cast<int>(::getpid()));
+    ::prctl(PR_SET_NAME, name);
+
+    EXPECT_EQ(renamed, self);
 #else
     GTEST_SKIP() << "/proc is Linux-only";
 #endif

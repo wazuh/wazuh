@@ -19,6 +19,9 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 add_library(container_attribution STATIC src/container_list_refresh.cpp)
 
+# PRIVATE: the headers are included by C++17 targets.
+target_compile_features(container_attribution PRIVATE cxx_std_20)
+
 target_include_directories(container_attribution PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${SRC_FOLDER}/shared_modules/container_instances_client/include

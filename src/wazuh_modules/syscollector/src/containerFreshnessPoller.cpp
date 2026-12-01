@@ -125,7 +125,7 @@ bool ContainerFreshnessPoller::startEngine()
 
     struct rt_filter filter;
     std::memset(&filter, 0, sizeof(filter));
-    filter.type_mask = RT_FILE_ALL_BITS;
+    filter.type_mask = RT_FILE_OPEN_BIT;
     filter.bpf_obj_path = m_config.bpfObjectPath.empty() ? nullptr : m_config.bpfObjectPath.c_str();
     filter.libbpf_path = m_config.libbpfPath.empty() ? nullptr : m_config.libbpfPath.c_str();
     filter.log = engineLogTrampoline;
@@ -212,10 +212,16 @@ void ContainerFreshnessPoller::run()
         {
             const auto now = std::chrono::steady_clock::now();
 
-            if (seeding || m_listRefreshRequested.exchange(false) || now >= nextList)
+            if (m_listRefreshRequested.exchange(false) || now >= nextList)
             {
-                refreshList(seeding);
-                seeding = false;
+                // The seed is the first list applied, not the first asked for:
+                // an unanswered one would make the next list report every
+                // running container as allowed late.
+                if (refreshList(seeding))
+                {
+                    seeding = false;
+                }
+
                 nextList = now + m_config.listInterval;
             }
 
@@ -258,7 +264,7 @@ void ContainerFreshnessPoller::run()
     m_handle = nullptr;
 }
 
-void ContainerFreshnessPoller::refreshList(bool seeding)
+bool ContainerFreshnessPoller::refreshList(bool seeding)
 {
     const auto delta = m_connector.listSince(m_cursorEpoch, m_cursorSeq);
     auto plan = container_attribution::planListRefresh(delta, m_view, m_map.mappedContainerIds(), m_unkeyed);
@@ -267,7 +273,7 @@ void ContainerFreshnessPoller::refreshList(bool seeding)
     // cursor exactly as they were.
     if (!plan.act)
     {
-        return;
+        return false;
     }
 
     const auto applied = plan.installWholeList ? m_map.install(plan.containers) : m_map.applyDelta(plan.events);
@@ -317,6 +323,7 @@ void ContainerFreshnessPoller::refreshList(bool seeding)
 
     m_cursorEpoch = delta.epoch;
     m_cursorSeq = delta.seq;
+    return true;
 }
 
 void ContainerFreshnessPoller::syncAllowlist(const container_attribution::CgroupListDelta& delta)
@@ -324,6 +331,13 @@ void ContainerFreshnessPoller::syncAllowlist(const container_attribution::Cgroup
     if (!m_filtering)
     {
         return;
+    }
+
+    // Removals first: on a full filter they make room for the additions.
+    for (const auto cgroupId : delta.removed)
+    {
+        // Cgroup ids are inodes and are reused.
+        m_engine.denyCgroup(m_handle, cgroupId);
     }
 
     for (const auto& entry : delta.added)
@@ -348,12 +362,6 @@ void ContainerFreshnessPoller::syncAllowlist(const container_attribution::Cgroup
 
             return;
         }
-    }
-
-    for (const auto cgroupId : delta.removed)
-    {
-        // Cgroup ids are inodes and are reused.
-        m_engine.denyCgroup(m_handle, cgroupId);
     }
 }
 
