@@ -28,7 +28,7 @@ metadata:
     - "`date` is missing or is not a string"
     - "`date` does not match `format` entirely: a field is invalid or input remains unparsed"
     - "the local time falls in a DST gap or fold, or the zone name is unknown"
-    - "the resulting instant is out of range"
+    - "the year is outside 0000 to 9999, or the offset or the zone moves the instant outside `0000-01-01T00:00:00Z` to `9999-12-31T23:59:59Z`"
 
 helper_type: map
 
@@ -88,6 +88,23 @@ test:
     should_pass: true
     expected: -1.0
     description: Convert a date before the epoch to a negative value
+  - arguments:
+      date: "1600-01-01T00:00:00Z"
+      format: "%Y-%m-%dT%H:%M:%SZ"
+    should_pass: true
+    expected: -11676096000.0
+    description: Convert a date several centuries before the epoch
+  - arguments:
+      date: "9999-12-31T23:59:59Z"
+      format: "%Y-%m-%dT%H:%M:%SZ"
+    should_pass: true
+    expected: 253402300799.0
+    description: Convert the last second of year 9999
+  - arguments:
+      date: "9999-12-31T23:59:59-01:00"
+      format: "%FT%T%Ez"
+    should_pass: false
+    description: Fail when the offset moves the instant past year 9999
   - arguments:
       date: "2024-05-17T15:10:58"
       format: "%Y-%m-%dT%H:%M:%SZ"

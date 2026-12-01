@@ -122,6 +122,10 @@ server-side identity. See the [ingestion specification](../engine/spec-events.ya
   ingested — see [HTTPS events API](https-events-api.md#error-responses). Repeating other fields is
   not rejected, but it is still outside this specification: each field is defined to appear once,
   and which copy survives is not contractual.
+- **Only `wazuh.agent` and `wazuh.cluster` reach the events.** The engine merges those two objects into
+  every event of the batch and drops any other member of the header, at the root or under `wazuh`,
+  without rejecting the batch. A header cannot set a field the manager sets on an event, such as
+  `wazuh.protocol.queue` or `wazuh.integration.category`.
 
 ### Example Headers
 

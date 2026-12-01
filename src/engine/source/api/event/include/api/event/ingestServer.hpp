@@ -24,13 +24,17 @@ struct IngestLimits
     std::size_t maxBodyBytes {64U * 1024U * 1024U};      ///< analysisd.server_enriched_events_max_body_bytes
     std::size_t maxConnections {1024};                   ///< analysisd.server_enriched_events_max_connections
     std::size_t maxInFlightBytes {256U * 1024U * 1024U}; ///< analysisd.server_enriched_events_max_inflight_bytes
+    std::size_t maxEventsPerBatch {65536};               ///< analysisd.server_enriched_events_max_events_per_batch
+    std::size_t maxEventBytes {1024U * 1024U};           ///< analysisd.server_enriched_events_max_event_bytes
 };
 
 /**
  * @brief Checks the ingest limits; throws std::invalid_argument naming the setting that is out of range.
  *
  * Ranges: body 32 MiB to 1 GiB (at least remoted's default decoded-body cap, so its 413 stays the one
- * agents see); connections 16 to 65536; in-flight budget at least one maximum body and at most 8 GiB.
+ * agents see); connections 16 to 65536; in-flight budget at least one maximum body and at most 8 GiB; events per
+ * batch 1 to 1048576; bytes per event at least 65536 (the largest event of a pre-5.0 agent) and at most one maximum
+ * body.
  *
  * @return The same limits, for chaining.
  */

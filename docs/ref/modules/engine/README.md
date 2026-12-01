@@ -29,6 +29,12 @@ expand into `wazuh.*`: a root member whose first segment is `wazuh` (`wazuh.clus
 dotted name inside the root `wazuh` object, at any depth. Dotted names elsewhere remain accepted.
 Violations return 400 before enqueueing. The cache validates once per distinct (id, exact header bytes) pair.
 
+Of an accepted H line, only the objects `wazuh.agent` and `wazuh.cluster` reach the events, whole. Every other
+member of the root or of `wazuh` is dropped (as is a `wazuh.cluster` that is not an object), counted in
+`agent.cache.dropped.members` and reported in a warning at most once every 90 seconds; the batch is processed.
+A header can therefore not set the fields the engine sets on an event, such as `wazuh.protocol.queue` or
+`wazuh.integration.category`.
+
 The socket is `0660 wazuh-manager`; the engine performs no peer-credential or JWT verification.
 Processes allowed to write to it are trusted to author the carrier from authenticated or server-side
 identity. External local writers must add the header; the H line is never an identity fallback.
@@ -2593,7 +2599,9 @@ Total number of events successfully processed by the router.
 
 ##### `router.events.dropped`
 
-Total number of events dropped by the router because its input queue was full.
+Total number of events the router input queue refused: it was full by count or by bytes, or the event did not
+fit in the bytes left (an event larger than `analysisd.event_queue_max_bytes` never fits). Every refused event is
+counted, whatever the load of the queue.
 
 **Used for:** troubleshooting overload or discard scenarios.
 
@@ -2627,9 +2635,19 @@ Total number of bytes received by the server.
 
 ##### `server.events.received`
 
-Total number of events received by the server.
+Total number of events received by the server and handed to the router input queue. An `E ` line without an
+event and an event over `analysisd.server_enriched_events_max_event_bytes` are not counted here.
 
 **Used for:** input traffic accounting.
+
+---
+
+##### `server.events.oversized`
+
+Total number of events dropped because they were larger than `analysisd.server_enriched_events_max_event_bytes`.
+The rest of their batch was queued. A warning names the agent at most once per minute.
+
+**Used for:** finding producers that send events over the limit.
 
 ---
 
@@ -2825,6 +2843,16 @@ Total number of entries removed by the periodic TTL cleanup.
 
 ---
 
+##### `agent.cache.dropped.members`
+
+Number of members dropped from batch headers because they were outside `wazuh.agent` and `wazuh.cluster`. A
+header counts once per distinct (id, exact header bytes) pair, when it is parsed, not on every batch that
+repeats it.
+
+**Used for:** finding producers that send fields a header may not carry.
+
+---
+
 ##### `agent.cache.rejected.identity`
 
 Number of HTTP batches rejected for a missing, repeated or noncanonical identity carrier, or a
@@ -2907,7 +2935,7 @@ Engine messages, including those of the Indexer Connector, use the `wazuh-manage
 ```
 2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Indexer Connector initialized
 2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Stream logger initialized
-2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Orchestrator initialized and started with event queue size: 131072, events per second: unlimited, max bytes: 33554432.
+2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Orchestrator initialized and started with event queue size: 131072, events per second: unlimited, max bytes: 67108864.
 2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Remote engine's server initialized and started
 2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Engine started
 ```

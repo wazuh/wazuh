@@ -262,7 +262,9 @@ The RxCpp implementation builds a pipeline of chained **observables**:
 
 - **Term**: `input.map(fn)` — transforms the event with the `EngineOp`. An exception thrown by the operation is
   caught: it logs a warning (`[BK::pipeline] Unexpected error processing term: …`) and turns the result into a
-  failure with the trace `[<name>] -> Failure: operation throw exception.`
+  failure with the trace `[<name>] -> Failure: operation throw exception.` That holds for anything thrown, not
+  only a `std::exception` (reported as `unknown exception`): left uncaught, it would end the stream through the
+  default error handler, which terminates the process.
 - **And**: `input.publish().ref_count()` → chains operands with `.filter(success)` between them
 - **Or**: `input.publish().ref_count()` → chains operands with `.filter(failure)` between them
 - **Chain/Broadcast**: `input.publish().ref_count()` → chains all operands in order, then maps the result status to `true`

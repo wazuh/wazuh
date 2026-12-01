@@ -173,7 +173,8 @@ Every route mutation (add, remove, rebuild, priority change, hot swap) is replic
 ### Event Queue Contention Monitoring
 
 `postEvent()` monitors the production queue load ratio, by slot count and by bytes (`analysisd.event_queue_max_bytes`):
-- If either load is ≥ 90% (`CONTENTION_LOAD_PERCENT_THRESHOLD`), a contention window opens and failed pushes are counted (also in `router.events.dropped`, which never resets).
+- Every failed push is counted in `router.events.dropped`, which never resets, whatever the load: the queue also refuses an event that does not fit in the bytes left while its usage is below the threshold.
+- If either load is ≥ 90% (`CONTENTION_LOAD_PERCENT_THRESHOLD`), a contention window opens and the failed pushes of the window are counted for its warning.
 - After 600 s (`CONTENTION_WARNING_INTERVAL_SEC`) of sustained contention, `Event queue has remained contended for at least 600 seconds…` is logged as a warning, repeated at most every 600 s.
 - When load drops below 90%, the window counters reset.
 

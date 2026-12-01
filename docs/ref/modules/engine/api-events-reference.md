@@ -31,6 +31,20 @@ line per minute that also reports how many it dropped since its previous report.
 outside `0x01`..`0x7F` is malformed: `0x00` is no queue (`/logtest` refuses queue `0` too), and the indexer maps
 `wazuh.protocol.queue` as a signed byte, so it would refuse a value above `0x7F`.
 
+Three limits apply to a batch:
+
+- A batch with more than `analysisd.server_enriched_events_max_events_per_batch` event lines (65536 by default)
+  is answered `413` and none of its events is queued: the producer splits the batch and sends it again, as for
+  a body over the byte cap. The body is JSON with an `error` string and `code` 413, and the engine logs
+  `[API::Event] Refused a batch ...` as a WARNING, at most once per minute.
+- An event larger than `analysisd.server_enriched_events_max_event_bytes` (1 MiB by default) is dropped and
+  counted in `server.events.oversized`; the rest of the batch is queued and the request is answered `200`. The
+  engine logs `[API::Event] Dropped <n> event(s) of a batch ...` as a WARNING, at most once per minute.
+- An `E ` line without an event is skipped: it is not queued and not counted.
+
+Of the header line, only the objects `wazuh.agent` and `wazuh.cluster` are merged into the events. Any other
+member is dropped and counted in `agent.cache.dropped.members`; the batch is processed.
+
 On a manager the router overwrites `wazuh.cluster.name` and `wazuh.cluster.node` in every event with the receiving
 node's `cluster.name` and `cluster.node_name`, whatever the batch header carries.
 

@@ -62,6 +62,13 @@ member-name bytes. Rejection happens before capacity admission and leaves any pr
 header unchanged. Capacity bypass never skips identity validation. Admission occurs before event-body validation, so a
 header-only or later-invalid batch can retain its valid header.
 
+The document returned is not the header as received. After the identity checks, `keepAllowedMembers()` keeps
+only the objects `wazuh.agent` and `wazuh.cluster`, whole, and drops every other member of the root and of
+`wazuh` (also a `wazuh.cluster` that is not an object): the header is merged into every event of its batches, and
+the fields the engine sets on an event must not come from it. The kept members are copied into a new document
+instead of erasing the others by name, because a member name may hold any byte. The entry is still found by the
+raw header bytes, so a header is filtered once, when it is parsed. Dropping never rejects the batch.
+
 ## Accounting model
 
 Each retained entry accounts:
@@ -86,8 +93,9 @@ expiry immediately releases accounted bytes even while returned shared pointers 
 ## Metrics
 
 Names are defined in [metric_names.hpp](../fastmetrics/interface/fastmetrics/metric_names.hpp).
-The cache owns hit, insertion, update, TTL eviction and two capacity-bypass counters; the ingress
-handler owns identity rejections. Call `registerCacheMetrics()` once after constructing the
+The cache owns hit, insertion, update, TTL eviction, dropped-member and two capacity-bypass counters; the
+ingress handler owns identity rejections. Dropped members also feed a warning throttled like the bypass one
+(`reportDroppedMembers()`, at most one per 90 s). Call `registerCacheMetrics()` once after constructing the
 shared cache to expose entries, accounted bytes and configured limits. Pull callbacks use weak
 pointers and return zero after destruction. Each failed capacity predicate increments its own
 counter; both can increment for one admission. Removing an obsolete entry on bypass is not a
@@ -97,7 +105,8 @@ uses the steady clock, not the injectable one, and never throws, so reporting ca
 
 ## Tests
 
-`test/src/unit/agentMetadataCache_test.cpp` covers canonical/unique/matching identity, dotted identity
+`test/src/unit/agentMetadataCache_test.cpp` covers canonical/unique/matching identity, the members kept and
+dropped from a header, dotted identity
 aliases (including escaped names, both member orders, warm caches and capacity bypass), exact-byte
 hits, replacement, independent/unlimited limits, exact fits, arithmetic overflow, exception
 safety, TTL/clear accounting, shared-document lifetime, bypass counters, pull lifetimes and

@@ -56,7 +56,8 @@ private:
 
 httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orchestrator,
                                 const std::shared_ptr<::dumper::IDumper>& dumper,
-                                std::shared_ptr<agentcache::AgentMetadataCache> agentMetadataCache)
+                                std::shared_ptr<agentcache::AgentMetadataCache> agentMetadataCache,
+                                const protocol::BatchLimits& batchLimits)
 {
     auto lambdaName = logging::getLambdaName(__FUNCTION__, "apiHandler");
     auto weakOrchestrator = std::weak_ptr(orchestrator);
@@ -64,7 +65,10 @@ httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orc
     // Cache metric pointers (one-time map lookup)
     auto bytesReceivedCounter = fastmetrics::manager().getOrCreateCounter(fastmetrics::names::SERVER_BYTES_RECEIVED);
     auto eventsReceivedCounter = fastmetrics::manager().getOrCreateCounter(fastmetrics::names::SERVER_EVENTS_RECEIVED);
+    auto eventsOversizedCounter =
+        fastmetrics::manager().getOrCreateCounter(fastmetrics::names::SERVER_EVENTS_OVERSIZED);
     auto rejectedBatchLog = std::make_shared<RejectedBatchLog>();
+    auto oversizedEventLog = std::make_shared<RejectedBatchLog>();
 
     auto identityRejectedCounter =
         fastmetrics::manager().getOrCreateCounter(fastmetrics::names::AGENT_CACHE_REJECTED_IDENTITY);
@@ -76,9 +80,12 @@ httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orc
             agentMetadataCache = std::move(agentMetadataCache),
             bytesReceivedCounter,
             eventsReceivedCounter,
+            eventsOversizedCounter,
             identityRejectedCounter,
             identityWarningGate,
-            rejectedBatchLog](const httpsrv::Request& req, httpsrv::Response& res)
+            rejectedBatchLog,
+            oversizedEventLog,
+            batchLimits](const httpsrv::Request& req, httpsrv::Response& res)
     {
         auto orchestratorRef = weakOrchestrator.lock();
         if (!orchestratorRef)
@@ -135,7 +142,49 @@ httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orc
                 orchestratorRef->postEvent(std::move(ingestEvent));
             };
 
-            protocol::parseNDJson(req.body, agentId, enqueueHook, agentMetadataCache);
+            const auto stats = protocol::parseNDJson(
+                req.body, agentId, enqueueHook, agentMetadataCache, protocol::defaultReceptionStamp(), batchLimits);
+
+            // The rest of the batch was queued, so the answer stays 200: the events over the limit are counted
+            // always and reported at most once per window.
+            if (stats.oversized != 0)
+            {
+                eventsOversizedCounter->add(stats.oversized);
+                if (const auto suppressed = oversizedEventLog->record(); suppressed)
+                {
+                    json::Json context;
+                    context.setString(std::string_view(agentId).substr(0, 64), "/agent_id");
+                    LOG_WARNING_L(lambdaName.c_str(),
+                                  "[API::Event] Dropped {} event(s) of a batch {}: larger than the {} bytes an event "
+                                  "may have ({} more batches with such events since the previous report)",
+                                  stats.oversized,
+                                  context.str(),
+                                  batchLimits.maxEventBytes,
+                                  *suppressed);
+                }
+            }
+        }
+        catch (const protocol::BatchTooLarge& e)
+        {
+            // Nothing was queued. 413 makes the producer split the batch and send it again, as for a body over the
+            // byte cap; a 400 would make it give the events up.
+            if (const auto suppressed = rejectedBatchLog->record(); suppressed)
+            {
+                json::Json context;
+                context.setString(std::string_view(agentId).substr(0, 64), "/agent_id");
+                LOG_WARNING_L(lambdaName.c_str(),
+                              "[API::Event] Refused a batch {}: '{}' ({} more requests rejected since the previous "
+                              "report)",
+                              context.str(),
+                              e.what(),
+                              *suppressed);
+            }
+            json::Json body;
+            body.setString(e.what(), "/error");
+            body.setInt(413, "/code");
+            res.status = 413;
+            res.setContent(body.str(), "application/json");
+            return;
         }
         catch (const agentcache::IdentityError& e)
         {

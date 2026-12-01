@@ -23,7 +23,7 @@ metadata:
   group: date
   fails_when:
     - '`epoch` is missing or is not a number (a numeric string such as "1706172785" fails)'
-    - "`epoch` is above 2^63-1"
+    - "`epoch` is outside `0000-01-01T00:00:00Z` to `9999-12-31T23:59:59Z`, that is, below -62167219200 or above 253402300799"
 
 helper_type: map
 
@@ -63,6 +63,24 @@ test:
     should_pass: true
     expected: '1969-12-31T23:59:59.000000Z'
     description: Convert a negative number of seconds, before the epoch
+  - arguments:
+      epoch: -62167219200
+    should_pass: true
+    expected: '0000-01-01T00:00:00.000000Z'
+    description: Convert the first instant of year 0000
+  - arguments:
+      epoch: 253402300799
+    should_pass: true
+    expected: '9999-12-31T23:59:59.000000Z'
+    description: Convert the last second of year 9999
+  - arguments:
+      epoch: 253402300800
+    should_pass: false
+    description: Fail one second after year 9999
+  - arguments:
+      epoch: -62167219201
+    should_pass: false
+    description: Fail one second before year 0000
   - arguments:
       epoch: "1715958658"
     should_pass: false

@@ -107,6 +107,16 @@ struct Options
 
 /// The internal options file. Manager mode: in the fixed configuration directory. Standalone mode never reads the
 /// file (conf::Conf::load()); its path stays relative to the cwd.
+/// The limits of the event ingest server as the settings give them, not yet checked against their ranges.
+api::event::IngestLimits ingestLimitsFrom(const conf::Conf& confManager)
+{
+    return {confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES),
+            confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_CONNECTIONS),
+            confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_INFLIGHT_BYTES),
+            confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_EVENTS_PER_BATCH),
+            confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_EVENT_BYTES)};
+}
+
 std::filesystem::path internalOptionsPath()
 {
     return base::process::isStandaloneModeEnable()
@@ -212,7 +222,16 @@ int main(int argc, char* argv[])
             base::logging::initManager(stderrOnly);
             try
             {
-                conf::Conf(std::make_shared<conf::FileLoader>(internalOptionsPath())).load();
+                conf::Conf testConf(std::make_shared<conf::FileLoader>(internalOptionsPath()));
+                testConf.load();
+                // The ingest limits have ranges that depend on each other, checked when the ingest server is
+                // built: check them here too, or a value out of range passes -t and then stops the start.
+                if (testConf.get<bool>(conf::key::SERVER_ENABLE_EVENT_PROCESSING))
+                {
+                    api::event::validateIngestLimits(ingestLimitsFrom(testConf));
+                    agentcache::validateCleanInterval(
+                        testConf.get<std::size_t>(conf::key::AGENT_METADATA_CACHE_CLEAN_INTERVAL));
+                }
             }
             catch (const std::exception& e)
             {
@@ -703,7 +722,7 @@ int main(int argc, char* argv[])
             const auto qMaxBytes = confManager.get<size_t>(conf::key::EVENT_QUEUE_MAX_BYTES);
 
             const auto eventQueue = std::make_shared<fastqueue::CQueue<router::IngestEvent>>(qSize, qEps);
-            eventQueue->setByteLimit(qMaxBytes, [](const router::IngestEvent& e) { return e.rawEvent.size(); });
+            eventQueue->setByteLimit(qMaxBytes, router::ingestEventCharge);
             const auto testQueue = std::make_shared<fastqueue::StdQueue<router::test::EventTest>>(qSize);
 
             router::Orchestrator::Options config {.m_numThreads = confManager.get<int>(conf::key::ORCHESTRATOR_THREADS),
@@ -933,10 +952,7 @@ int main(int argc, char* argv[])
         {
             // Every cache and ingest setting is validated here, before the ingest server below starts
             // listening: a bad value must stop start-up before any batch is accepted, not after.
-            const auto ingestLimits = api::event::validateIngestLimits(
-                {confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES),
-                 confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_CONNECTIONS),
-                 confManager.get<std::size_t>(conf::key::SERVER_ENRICHED_EVENTS_MAX_INFLIGHT_BYTES)});
+            const auto ingestLimits = api::event::validateIngestLimits(ingestLimitsFrom(confManager));
             agentMetadataCacheCleanInterval = agentcache::validateCleanInterval(
                 confManager.get<std::size_t>(conf::key::AGENT_METADATA_CACHE_CLEAN_INTERVAL));
             agentMetadataCache = std::make_shared<agentcache::AgentMetadataCache>(

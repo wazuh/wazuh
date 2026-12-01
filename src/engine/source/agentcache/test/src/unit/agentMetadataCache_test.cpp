@@ -268,23 +268,77 @@ TEST_F(AgentMetadataCacheTest, GetOrParse_DottedMemberName_Message)
     }
 }
 
-TEST_F(AgentMetadataCacheTest, GetOrParse_DottedNamesOutsideWazuh_Accepted)
+TEST_F(AgentMetadataCacheTest, GetOrParse_DottedNamesOutsideWazuh_AcceptedAndDropped)
 {
     // A dotted name expands only below the object that holds it, so these cannot land on wazuh.*. The
     // root name "wazuh\u0000x" is a 7-character name, not `wazuh`: compared by length, its subtree is
-    // not walked. The cached header must keep every one of these members as sent.
+    // not walked. The header is accepted, and none of these members is kept: they are outside wazuh.agent
+    // and wazuh.cluster.
     auto result = cache.getOrParse("001",
                                    "{\"wazuh\":{\"agent\":{\"id\":\"001\"}},\"x.y\":1,\"wazuhx.agent.id\":\"002\","
                                    "\"labels\":{\"a.b\":\"c\"},\"wazuh\\u0000x\":{\"a.b\":1}}");
 
     ASSERT_NE(result.first, nullptr);
     EXPECT_EQ(result.second, Op::Inserted);
-    const auto stored = result.first->str();
-    for (const auto* member :
-         {R"("x.y":1)", R"("wazuhx.agent.id":"002")", R"("labels":{"a.b":"c"})", R"("wazuh\u0000x":{"a.b":1})"})
-    {
-        EXPECT_NE(stored.find(member), std::string::npos) << member << " missing from " << stored;
-    }
+    EXPECT_EQ(result.first->str(), R"({"wazuh":{"agent":{"id":"001"}}})");
+}
+
+TEST_F(AgentMetadataCacheTest, KeepsTheAgentAndClusterObjectsWhole)
+{
+    // What both producers send: everything below wazuh.agent and wazuh.cluster reaches the events.
+    const std::string header =
+        R"({"wazuh":{"agent":{"id":"001","name":"web","version":"v5.0.0","groups":["default","dmz"],)"
+        R"("host":{"architecture":"x86_64","hostname":"web01","os":{"name":"Ubuntu","version":"24.04",)"
+        R"("platform":"ubuntu","type":"linux"}}},"cluster":{"name":"wazuh","node":"node01"}}})";
+    const auto result = cache.getOrParse("001", header);
+
+    ASSERT_NE(result.first, nullptr);
+    EXPECT_EQ(result.first->str(), header);
+}
+
+TEST_F(AgentMetadataCacheTest, DropsEveryMemberOutsideAgentAndCluster)
+{
+    // The fields the engine sets on an event cannot come from a header: neither the ones under wazuh nor
+    // the ones at the root.
+    const auto dropped = fastmetrics::manager().getOrCreateCounter(fastmetrics::names::AGENT_CACHE_DROPPED_MEMBERS);
+    const auto before = dropped->get();
+
+    const auto result = cache.getOrParse(
+        "001",
+        R"({"wazuh":{"agent":{"id":"001","name":"web"},"cluster":{"name":"wazuh"},"protocol":{"queue":1},)"
+        R"("integration":{"category":"security"},"event":{"id":"x"}},"event":{"original":"x"},)"
+        R"("@timestamp":"1970-01-01T00:00:00Z"})");
+
+    ASSERT_NE(result.first, nullptr);
+    EXPECT_EQ(result.second, Op::Inserted);
+    EXPECT_EQ(result.first->str(), R"({"wazuh":{"agent":{"id":"001","name":"web"},"cluster":{"name":"wazuh"}}})");
+    // protocol, integration and event under wazuh; event and @timestamp at the root.
+    EXPECT_EQ(dropped->get() - before, 5u);
+}
+
+TEST_F(AgentMetadataCacheTest, DropsAClusterThatIsNotAnObject)
+{
+    const auto result = cache.getOrParse("001", R"({"wazuh":{"agent":{"id":"001"},"cluster":"wazuh"}})");
+
+    ASSERT_NE(result.first, nullptr);
+    EXPECT_EQ(result.first->str(), R"({"wazuh":{"agent":{"id":"001"}}})");
+}
+
+TEST_F(AgentMetadataCacheTest, AHeaderWithDroppedMembersStillHitsByItsBytes)
+{
+    // The entry is found by the header as received, so the members dropped from it are not parsed again.
+    const std::string header = R"({"wazuh":{"agent":{"id":"001"},"protocol":{"queue":1}},"x":1})";
+    const auto dropped = fastmetrics::manager().getOrCreateCounter(fastmetrics::names::AGENT_CACHE_DROPPED_MEMBERS);
+
+    const auto first = cache.getOrParse("001", header);
+    const auto afterFirst = dropped->get();
+    const auto second = cache.getOrParse("001", header);
+
+    EXPECT_EQ(first.second, Op::Inserted);
+    EXPECT_EQ(second.second, Op::Retrieved);
+    EXPECT_EQ(second.first.get(), first.first.get());
+    EXPECT_EQ(dropped->get(), afterFirst);
+    EXPECT_LE(first.first->getAllocatedMemory(), json::Json::COMPACT_INITIAL_CAPACITY);
 }
 
 TEST_F(AgentMetadataCacheTest, GetOrParse_DotsInValues_Accepted)
@@ -750,8 +804,9 @@ TEST_F(AgentMetadataCacheTest, AcceptsDottedMetadataOutsideWazuh)
     std::string_view value;
     ASSERT_EQ(first.first->getString(value, "/wazuh/agent/id"), json::RetGet::Success);
     EXPECT_EQ(value, "001");
-    ASSERT_EQ(first.first->getString(value, "/metadata/wazuh.agent.id"), json::RetGet::Success);
-    EXPECT_EQ(value, "002");
+    // Accepted, but nothing outside wazuh.agent and wazuh.cluster is kept.
+    EXPECT_FALSE(first.first->exists("/metadata"));
+    EXPECT_FALSE(first.first->exists("/wazuhx.agent.id"));
 }
 
 TEST_F(AgentMetadataCacheTest, TrustedIdRejectsNoncanonicalId)

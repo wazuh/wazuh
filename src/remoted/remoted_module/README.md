@@ -678,7 +678,8 @@ src/endpoints/
   segment is `wazuh` (`"wazuh.agent.id"`, `"wazuh.cluster.name"`) or any dotted name inside the root
   `wazuh` object (`"agent.id"`): the manager keeps it as a literal sibling, but the indexer would store
   it as a second value of a `wazuh.*` field. Dotted names elsewhere and event (`E`) lines are left
-  alone. The full contract is in
+  alone. Of an accepted header the engine merges only the objects `wazuh.agent` and `wazuh.cluster` into
+  the events; any other member is dropped there, so remoted does not filter the header. The full contract is in
   [Event protocol](../../../docs/ref/modules/remoted/event-protocol.md#rules).
 
   `stateless::makeHandler(forwarder, socketPath, metrics)` applies the slice check before

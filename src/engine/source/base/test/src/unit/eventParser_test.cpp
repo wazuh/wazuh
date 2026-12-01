@@ -182,6 +182,34 @@ TEST(EventParserReasonTest, MissingLocationSeparatorIsReported)
     EXPECT_NE(legacyParseError("1:location-without-message").find("missing unescaped ':'"), std::string::npos);
 }
 
+// The metadata of the batch is merged first: it can add fields, never replace the ones of the event.
+TEST(EventParserMetadataTest, MetadataCannotReplaceTheFieldsOfTheEvent)
+{
+    const json::Json metadata {
+        R"({"wazuh":{"agent":{"id":"001"},"protocol":{"queue":99,"location":"forged"}},"event":{"original":"forged"}})"};
+
+    const auto event = base::eventParsers::parseLegacyEvent("1:location:message", metadata);
+
+    EXPECT_EQ(event->getInt("/wazuh/protocol/queue"), 49); // '1'
+    std::string value;
+    ASSERT_EQ(event->getString(value, "/wazuh/protocol/location"), json::RetGet::Success);
+    EXPECT_EQ(value, "location");
+    ASSERT_EQ(event->getString(value, "/event/original"), json::RetGet::Success);
+    EXPECT_EQ(value, "message");
+    ASSERT_EQ(event->getString(value, "/wazuh/agent/id"), json::RetGet::Success);
+    EXPECT_EQ(value, "001");
+}
+
+TEST(EventParserMetadataTest, MetadataOfAnotherTypeDoesNotFailTheEvent)
+{
+    // A value where the event needs an object used to make the merge throw, and the event was lost as malformed.
+    const json::Json metadata {R"({"wazuh":{"agent":{"id":"001"},"protocol":"forged"}})"};
+
+    base::Event event;
+    ASSERT_NO_THROW(event = base::eventParsers::parseLegacyEvent("1:location:message", metadata));
+    EXPECT_EQ(event->getInt("/wazuh/protocol/queue"), 49);
+}
+
 TEST(EventParserReasonTest, QueueByteAbove7FIsReported)
 {
     const auto reason = legacyParseError("\xC3:location:message");
