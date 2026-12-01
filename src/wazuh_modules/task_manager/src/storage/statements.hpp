@@ -111,12 +111,21 @@ namespace task_manager::storage
         "UPDATE TASKS SET STATUS = 'delivered', DELIVERY_TIME = ? WHERE TASK_ID = ?;",
 
         /* AgentTaskExpire -- agent tasks DO age out while pending. Manager tasks deliberately do
-           not; see MtDeleteTerminalOld. */
-        "UPDATE TASKS SET STATUS = 'expired' WHERE STATUS = 'pending' AND CREATE_TIME < ?;",
+           not; see MtDeleteTerminalOld. At most ? rows per run: the scheduler repeats it,
+           releasing the store between runs. An expired row leaves the range it is selected from,
+           so each run picks up where the last one stopped. */
+        "UPDATE TASKS SET STATUS = 'expired' WHERE rowid IN "
+        "(SELECT rowid FROM TASKS WHERE STATUS = 'pending' AND CREATE_TIME < ? LIMIT ?);",
 
-        /* AgentTaskDeleteOld -- the cutoff binds twice, once per branch. */
-        "DELETE FROM TASKS WHERE (STATUS = 'expired' AND CREATE_TIME < ?) "
-        "OR (STATUS = 'delivered' AND DELIVERY_TIME < ?);",
+        /* AgentTaskDeleteOld -- the cutoff binds twice, once per branch, then the row limit.
+           A UNION ALL of two range seeks rather than one WHERE with an OR, so that each branch
+           reads only its own index (idx_status_create, idx_status_delivery) whatever statistics
+           the planner has. Bounded and repeated like AgentTaskExpire. */
+        "DELETE FROM TASKS WHERE rowid IN "
+        "(SELECT rowid FROM TASKS WHERE STATUS = 'expired' AND CREATE_TIME < ? "
+        "UNION ALL "
+        "SELECT rowid FROM TASKS WHERE STATUS = 'delivered' AND DELIVERY_TIME < ? "
+        "LIMIT ?);",
 
         // -------------------------------------------------------------------------------------
         // Manager tasks: create and claim

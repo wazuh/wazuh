@@ -9,6 +9,7 @@
  */
 
 #include "storage/sqliteTaskStore.hpp"
+#include "storage/statements.hpp"
 
 #include <gtest/gtest.h>
 
@@ -19,8 +20,11 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
+#include <memory>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -449,8 +453,74 @@ TEST_F(StoreTest, AgentTasksDoAgeOutWhilePendingUnlikeManagerTasks)
     task.createTime = 1000;
     m_store->createAgentTask(task);
 
-    EXPECT_EQ(m_store->expireAgentTasks(5000), 1);
+    EXPECT_EQ(m_store->expireAgentTasks(5000, 100), 1);
     EXPECT_TRUE(m_store->takePendingAgentTasks("001", 10).empty());
+}
+
+TEST_F(StoreTest, AgentTaskCleanupIsBoundedAndPicksUpWhereItStopped)
+{
+    for (int i = 0; i < 5; ++i)
+    {
+        AgentTask task;
+        task.taskId = "t" + std::to_string(i);
+        task.agentId = "001";
+        task.taskType = "agent_restart";
+        task.payload = "{}";
+        task.createTime = 1000;
+        ASSERT_TRUE(m_store->createAgentTask(task));
+    }
+
+    // The scheduler repeats each call until it comes back short of the limit.
+    EXPECT_EQ(m_store->expireAgentTasks(5000, 2), 2);
+    EXPECT_EQ(m_store->expireAgentTasks(5000, 2), 2);
+    EXPECT_EQ(m_store->expireAgentTasks(5000, 2), 1);
+    EXPECT_EQ(m_store->expireAgentTasks(5000, 2), 0);
+
+    EXPECT_EQ(m_store->deleteOldAgentTasks(5000, 2), 2);
+    EXPECT_EQ(m_store->deleteOldAgentTasks(5000, 2), 2);
+    EXPECT_EQ(m_store->deleteOldAgentTasks(5000, 2), 1);
+    EXPECT_EQ(m_store->deleteOldAgentTasks(5000, 2), 0);
+}
+
+TEST_F(StoreTest, AgentTaskCleanupAgesEachStatusByItsOwnTime)
+{
+    const auto now {static_cast<Timestamp>(std::time(nullptr))};
+
+    // Created long ago, delivered just now: DELIVERY_TIME is the wall clock.
+    AgentTask delivered;
+    delivered.taskId = "delivered";
+    delivered.agentId = "001";
+    delivered.taskType = "agent_restart";
+    delivered.payload = "{}";
+    delivered.createTime = 1000;
+    ASSERT_TRUE(m_store->createAgentTask(delivered));
+    ASSERT_EQ(m_store->takePendingAgentTasks("001", 10).size(), 1U);
+
+    // Expired rows go by their creation.
+    AgentTask old {delivered};
+    old.taskId = "old";
+    old.agentId = "002";
+    ASSERT_TRUE(m_store->createAgentTask(old));
+
+    AgentTask expired {delivered};
+    expired.taskId = "expired";
+    expired.agentId = "003";
+    expired.createTime = now - 20;
+    ASSERT_TRUE(m_store->createAgentTask(expired));
+    ASSERT_EQ(m_store->expireAgentTasks(now - 10, 100), 2);
+
+    // Pending rows are never deleted, however old.
+    AgentTask stillPending {old};
+    stillPending.taskId = "still-pending";
+    ASSERT_TRUE(m_store->createAgentTask(stillPending));
+
+    // Before every delivery and after the expired row's creation: only the old expired row goes.
+    EXPECT_EQ(m_store->deleteOldAgentTasks(now - 60, 100), 1) << "the old expired row";
+    EXPECT_EQ(m_store->deleteOldAgentTasks(now - 15, 100), 1) << "the expired row, by its creation";
+    EXPECT_EQ(m_store->deleteOldAgentTasks(now - 15, 100), 0) << "the delivery is newer than the cutoff";
+    EXPECT_EQ(m_store->deleteOldAgentTasks(now + 60, 100), 1) << "the delivered row, by its delivery";
+    EXPECT_EQ(m_store->deleteOldAgentTasks(now + 60, 100), 0) << "a pending row is never deleted";
+    EXPECT_EQ(m_store->takePendingAgentTasks("002", 10).size(), 1U);
 }
 
 // ---- schedules -------------------------------------------------------------------------------
@@ -618,6 +688,114 @@ TEST_F(WalStoreTest, TheWalStaysBoundedAcrossManySchedulerPasses)
     EXPECT_LT(peak, BOUND_BYTES) << "WAL peaked at " << peak << " bytes over " << PASSES << " passes";
 }
 
+// ---- query plans -----------------------------------------------------------------------------
+
+namespace
+{
+    /// @brief The details of EXPLAIN QUERY PLAN for one statement, one string per plan row.
+    ///        Raw API: the wrapper's step() refuses to run a statement with unbound parameters,
+    ///        and a plan needs none.
+    std::vector<std::string> queryPlan(sqlite3* db, const std::string& sql)
+    {
+        sqlite3_stmt* raw {nullptr};
+        const std::string explain {"EXPLAIN QUERY PLAN " + sql};
+        if (sqlite3_prepare_v2(db, explain.c_str(), -1, &raw, nullptr) != SQLITE_OK)
+        {
+            throw std::runtime_error(sqlite3_errmsg(db));
+        }
+        std::vector<std::string> rows;
+        while (sqlite3_step(raw) == SQLITE_ROW)
+        {
+            rows.emplace_back(reinterpret_cast<const char*>(sqlite3_column_text(raw, 3)));
+        }
+        sqlite3_finalize(raw);
+        return rows;
+    }
+
+    std::string joined(const std::vector<std::string>& rows)
+    {
+        std::string out;
+        for (const auto& row : rows)
+        {
+            out += row + "; ";
+        }
+        return out;
+    }
+
+    bool mentions(const std::vector<std::string>& rows, const std::string& text)
+    {
+        return std::any_of(
+            rows.begin(), rows.end(), [&](const auto& row) { return row.find(text) != std::string::npos; });
+    }
+
+    bool scansTasks(const std::vector<std::string>& rows)
+    {
+        return std::any_of(rows.begin(), rows.end(), [](const auto& row) { return row.rfind("SCAN TASKS", 0) == 0; });
+    }
+} // namespace
+
+/*
+ * The cleanup pass holds the store mutex for each statement it runs, so each one must read about
+ * the rows it changes and no more. With an index on STATUS alone, deleting delivered rows read
+ * every delivered row -- a day of Active Response -- and remoted's task polls timed out behind it.
+ * The plan is checked as the module runs it (no statistics) and after ANALYZE, which is when the
+ * old schema fell back to a full scan. The pending poll is checked too: an index that leads on
+ * STATUS and sorts by CREATE_TIME is a tempting plan for it, and would read every agent's rows.
+ */
+TEST_F(WalStoreTest, AgentTaskStatementsSeekTheirIndexesWithAndWithoutStatistics)
+{
+    constexpr int ROWS {2000};
+    std::vector<AgentTask> tasks;
+    tasks.reserve(ROWS);
+    for (int i = 0; i < ROWS; ++i)
+    {
+        AgentTask task;
+        task.taskId = "t" + std::to_string(i);
+        task.agentId = "00" + std::to_string(i % 20);
+        task.taskType = "active_response";
+        task.payload = "{}";
+        task.createTime = 1000 + i;
+        tasks.push_back(std::move(task));
+    }
+    ASSERT_EQ(m_store->createAgentTasks(tasks).size(), static_cast<std::size_t>(ROWS));
+    for (int agent = 0; agent < 20; ++agent)
+    {
+        // Most rows delivered, as in steady state; the rest left pending.
+        static_cast<void>(m_store->takePendingAgentTasks("00" + std::to_string(agent), 90));
+    }
+    ASSERT_FALSE(m_store->checkpointWal().busy);
+
+    sqlite3* raw {nullptr};
+    ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(m_dbPath.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr));
+    const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> db {raw, &sqlite3_close_v2};
+
+    const auto sqlOf {[](const Stmt id) { return std::string {STATEMENT_SQL[static_cast<std::size_t>(id)]}; }};
+
+    for (const bool analyzed : {false, true})
+    {
+        if (analyzed)
+        {
+            ASSERT_EQ(SQLITE_OK, sqlite3_exec(db.get(), "ANALYZE;", nullptr, nullptr, nullptr));
+        }
+
+        const auto expire {queryPlan(db.get(), sqlOf(Stmt::AgentTaskExpire))};
+        EXPECT_FALSE(scansTasks(expire)) << analyzed << ": " << joined(expire);
+        EXPECT_TRUE(mentions(expire, "idx_status_create (STATUS=? AND CREATE_TIME<?)"))
+            << analyzed << ": " << joined(expire);
+
+        const auto remove {queryPlan(db.get(), sqlOf(Stmt::AgentTaskDeleteOld))};
+        EXPECT_FALSE(scansTasks(remove)) << analyzed << ": " << joined(remove);
+        EXPECT_TRUE(mentions(remove, "idx_status_create (STATUS=? AND CREATE_TIME<?)"))
+            << analyzed << ": " << joined(remove);
+        EXPECT_TRUE(mentions(remove, "idx_status_delivery (STATUS=? AND DELIVERY_TIME<?)"))
+            << analyzed << ": " << joined(remove);
+
+        const auto poll {queryPlan(db.get(), sqlOf(Stmt::AgentTaskGetPending))};
+        EXPECT_FALSE(scansTasks(poll)) << analyzed << ": " << joined(poll);
+        EXPECT_TRUE(mentions(poll, "idx_agent_status (AGENT_ID=? AND STATUS=?)")) << analyzed << ": " << joined(poll);
+    }
+}
+
 // ---- compaction ------------------------------------------------------------------------------
 
 /*
@@ -656,8 +834,8 @@ TEST_F(WalStoreTest, CompactionShrinksTheFileAfterRowsAreDeleted)
     ASSERT_EQ(m_store->createAgentTasks(tasks).size(), static_cast<std::size_t>(ROWS));
 
     // A day of retention in one go: every row expires, then goes.
-    ASSERT_EQ(m_store->expireAgentTasks(5000), ROWS);
-    ASSERT_EQ(m_store->deleteOldAgentTasks(5000), ROWS);
+    ASSERT_EQ(m_store->expireAgentTasks(5000, ROWS), ROWS);
+    ASSERT_EQ(m_store->deleteOldAgentTasks(5000, ROWS), ROWS);
     ASSERT_FALSE(m_store->checkpointWal().busy);
     const auto full {dbBytes()};
 

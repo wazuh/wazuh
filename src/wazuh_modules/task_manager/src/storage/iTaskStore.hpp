@@ -188,11 +188,18 @@ namespace task_manager::storage
         /// not hand over. Changing it would change observable behaviour for them.
         virtual std::vector<AgentTask> takePendingAgentTasks(const std::string& agentId, int maxTasks) = 0;
 
+        /// @brief Expire at most `maxRows` pending agent tasks created before `createdBefore`.
+        ///
+        /// Bounded so that the caller can hand the store back between calls: the store mutex is
+        /// held for one call, and every request waits behind it. Repeat until a call returns less
+        /// than `maxRows`.
         /// @return Rows expired.
-        virtual std::int64_t expireAgentTasks(Timestamp createdBefore) = 0;
+        virtual std::int64_t expireAgentTasks(Timestamp createdBefore, int maxRows) = 0;
 
+        /// @brief Delete at most `maxRows` agent tasks: expired ones created before `before`, and
+        ///        delivered ones delivered before it. Bounded and repeated like expireAgentTasks().
         /// @return Rows removed.
-        virtual std::int64_t deleteOldAgentTasks(Timestamp before) = 0;
+        virtual std::int64_t deleteOldAgentTasks(Timestamp before, int maxRows) = 0;
 
         // ---- manager tasks -------------------------------------------------------------------
 

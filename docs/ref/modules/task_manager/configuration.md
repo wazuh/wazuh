@@ -45,7 +45,9 @@ Interval between cleanup passes. Each pass expires pending agent tasks older tha
 `expired` agent tasks created more than 24 h ago and `delivered` ones delivered more than 24 h ago,
 applies the [manager-task retention rules](manager-tasks.md#retention), returns the space those
 deletions freed to the filesystem in 1 MiB steps, and checkpoints the database WAL. There is no
-separate daily `VACUUM`.
+separate daily `VACUUM`. Agent tasks are expired and deleted 500 at a time, and the Task Manager
+answers other requests between those batches and between the 1 MiB steps, so a pass with a large
+backlog takes longer but does not stall agent task polls.
 
 - **Default value:** `300` (5 minutes)
 - **Allowed values:** integer 0–2147483647 (seconds). `0` means "use default".
