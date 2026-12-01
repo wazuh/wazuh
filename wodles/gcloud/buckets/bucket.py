@@ -10,8 +10,11 @@ import logging
 import sqlite3
 from sys import exit, path
 from datetime import datetime, timezone
+from io import TextIOWrapper
+from itertools import chain
 from json import dumps, JSONDecodeError
 from os.path import join, dirname, realpath
+from tempfile import TemporaryFile
 
 path.append(join(dirname(realpath(__file__)), '..', '..'))  # noqa: E501
 import utils
@@ -294,7 +297,7 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 self.db_connector.close()
         return processed_messages
 
-    def load_information_from_file(self, msg: str):
+    def load_information_from_file(self, file):
         raise NotImplementedError
 
     def process_blob(self, blob):
@@ -312,13 +315,16 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
         """
         num_events = 0
         try:
-            events = self.load_information_from_file(blob.download_as_text())
-            if len(events) > 0:
-                with self.initialize_socket():
-                    for event in events:
-                        if not self.send_msg(self.format_msg(dumps(event))):
-                            self.logger.error(f'Skipped an event of "{blob.name}" in {self.bucket_name}')
-                        num_events += 1
+            with TemporaryFile() as file:
+                blob.download_to_file(file)
+                file.seek(0)
+                events = self.load_information_from_file(TextIOWrapper(file, encoding='utf-8'))
+                if first_event := next(events, None):
+                    with self.initialize_socket():
+                        for event in chain([first_event], events):
+                            if not self.send_msg(self.format_msg(dumps(event))):
+                                self.logger.error(f'Skipped an event of "{blob.name}" in {self.bucket_name}')
+                            num_events += 1
             if self.delete_file:
                 self.bucket.delete_blob(blob.name)
         except google_exceptions.NotFound:

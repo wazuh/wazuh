@@ -428,13 +428,14 @@ def test_WazuhGCloudBucket_load_information_from_file(mock_client):
 def test_WazuhGCloudBucket_process_blob(mock_client, mock_load_information, mock_socket, mock_send_msg, delete_file):
     """Test process_blob sends formatted messages to the socket and request blob deletion if required."""
     num_events = 100
-    mock_load_information.return_value = [f"event {i}" for i in range(num_events)]
+    events = [f"event {i}" for i in range(num_events)]
+    mock_load_information.side_effect = lambda _: iter(events)
     mock_send_msg.return_value = True
     bucket = GCSAccessLogs(**get_wodle_config(delete_file=delete_file))
     bucket.db_table_name = TEST_TABLE_NAME
     bucket.bucket = MagicMock()
     num_messages_sent = bucket.process_blob(create_mocked_blob("blob"))
-    mock_send_msg.assert_has_calls([call(bucket.format_msg(json.dumps(msg))) for msg in mock_load_information()])
+    mock_send_msg.assert_has_calls([call(bucket.format_msg(json.dumps(msg))) for msg in events])
     assert num_messages_sent == num_events
     if delete_file:
         bucket.bucket.delete_blob.assert_called_with("blob")
@@ -449,7 +450,7 @@ def test_WazuhGCloudBucket_process_blob_skips_event_too_long(mock_client, mock_l
                                                              mock_send_msg, delete_file):
     """Test process_blob logs which blob an event too long for the socket came from, and keeps processing the blob as
     with any other event, deleting it if required."""
-    mock_load_information.return_value = ["event 1", "event 2", "event 3"]
+    mock_load_information.return_value = iter(["event 1", "event 2", "event 3"])
     mock_send_msg.side_effect = [True, False, True]
     bucket = GCSAccessLogs(**get_wodle_config(delete_file=delete_file))
     bucket.db_table_name = TEST_TABLE_NAME
@@ -463,6 +464,16 @@ def test_WazuhGCloudBucket_process_blob_skips_event_too_long(mock_client, mock_l
         bucket.bucket.delete_blob.assert_called_once_with("blob")
     else:
         bucket.bucket.delete_blob.assert_not_called()
+
+
+@patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
+@patch('buckets.access_logs.GCSAccessLogs.load_information_from_file', return_value=iter([]))
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_WazuhGCloudBucket_process_blob_no_events(mock_client, mock_load_information, mock_socket):
+    """Test process_blob does not open the socket for a blob without events."""
+    bucket = GCSAccessLogs(**get_wodle_config())
+    assert bucket.process_blob(create_mocked_blob("blob")) == 0
+    mock_socket.assert_not_called()
 
 
 @patch('buckets.access_logs.GCSAccessLogs.load_information_from_file')
@@ -488,16 +499,15 @@ def test_GCSAccessLogs__init__(mock_client):
 @patch('buckets.bucket.storage.client.Client.from_service_account_json')
 def test_GSCAccessLogs_load_information_from_file(mock_client, file_path):
     """Test load_information_from_file process files with the expected format and returns valid events."""
-    contents = None
-    header = None
     with open(file_path) as f:
-        contents = f.read()
-        f.seek(0, 0)
         header = f.readline().rstrip()
     header = header.split(",")
     header.append("source")
     bucket = GCSAccessLogs(**get_wodle_config())
-    for event in bucket.load_information_from_file(contents):
+    with open(file_path) as f:
+        events = list(bucket.load_information_from_file(f))
+    assert events
+    for event in events:
         keys = event.keys()
         assert set(header) == set(keys)
         for key in keys:

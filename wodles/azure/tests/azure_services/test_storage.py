@@ -331,7 +331,7 @@ def test_get_blobs(
     with open(join(TEST_DATA_PATH, test_file)) as f:
         contents = f.read()
         data_mock = MagicMock(name='data_mock')
-        data_mock.readall.return_value = contents
+        data_mock.readinto.side_effect = lambda stream: stream.write(contents.encode())
         container_client.download_blob.return_value = data_mock
 
     service_client = MagicMock(name='service_client_mock')
@@ -359,7 +359,7 @@ def test_get_blobs(
     container_client.list_blobs.assert_called_with(name_starts_with=None)
     container_client.download_blob.assert_has_calls(
         [
-            call(blob, offset=None, encoding='UTF-8', max_concurrency=2)
+            call(blob, offset=None, max_concurrency=2)
             for blob in blob_list if extension and extension in blob.name
         ]
     )
@@ -449,7 +449,7 @@ def test_get_blobs_only_with_prefix(mock_send, mock_update):
     container_client.list_blobs.return_value = iter(blob_list)
 
     data_mock = MagicMock(name='data_mock')
-    data_mock.readall.return_value = ''
+    data_mock.readinto.side_effect = lambda stream: stream.write(b'')
     container_client.download_blob.return_value = data_mock
 
     # Mock for the service client
@@ -477,7 +477,7 @@ def test_get_blobs_only_with_prefix(mock_send, mock_update):
 
     container_client.list_blobs.assert_called_with(name_starts_with=prefix)
     container_client.download_blob.assert_has_calls(
-        [call(blob, offset=None, encoding='UTF-8', max_concurrency=2) for blob in blob_list if prefix in blob.name]
+        [call(blob, offset=None, max_concurrency=2) for blob in blob_list if prefix in blob.name]
     )
 
 
@@ -552,10 +552,10 @@ def test_get_blobs_blob_data_ko(mock_update, mock_logging, exception):
 
 @pytest.mark.parametrize('exception', [json.JSONDecodeError, TypeError, KeyError])
 @patch('azure_services.storage.logging.error')
-@patch('azure_services.storage.loads')
+@patch('azure_services.storage.load')
 @patch('azure_services.storage.update_row_object')
 def test_get_blobs_json_ko(mock_update, mock_loads, mock_logging, exception):
-    """Test get_blobs_list_blobs handles exceptions from 'json.loads'."""
+    """Test get_blobs_list_blobs handles exceptions from 'json.load'."""
     num_blobs = 5
     blob_list = [create_mocked_blob(blob_name=f'blob_{i}') for i in range(num_blobs)]
 
@@ -563,7 +563,7 @@ def test_get_blobs_json_ko(mock_update, mock_loads, mock_logging, exception):
     container_client.list_blobs.return_value = iter(blob_list)
 
     data_mock = MagicMock(name='data_mock')
-    data_mock.readall.return_value = 'invalid'
+    data_mock.readinto.side_effect = lambda stream: stream.write(b'invalid')
     container_client.download_blob.return_value = data_mock
 
     # Mock for the service client
@@ -595,13 +595,13 @@ def test_download_blob_success(retries):
     container = MagicMock()
     blob = create_mocked_blob("blob1")
     data_mock = MagicMock(name='data_mock', size=7)
-    data_mock.readall.return_value = 'content'
+    data_mock.readinto.side_effect = lambda stream: stream.write(b'content')
 
     container.download_blob.return_value = data_mock
 
-    result = download_blob(container, blob, number_of_retries=retries)
-    assert result == ('content', 7)
-    container.download_blob.assert_called_once_with(blob, offset=None, encoding="UTF-8", max_concurrency=2)
+    content, size = download_blob(container, blob, number_of_retries=retries)
+    assert (content.read(), size) == ('content', 7)
+    container.download_blob.assert_called_once_with(blob, offset=None, max_concurrency=2)
 
 
 def test_download_blob_retry_then_success():
@@ -609,12 +609,12 @@ def test_download_blob_retry_then_success():
     container = MagicMock()
     blob = create_mocked_blob("blob2")
     data_mock = MagicMock(name='data_mock', size=7)
-    data_mock.readall.return_value = 'content'
+    data_mock.readinto.side_effect = lambda stream: stream.write(b'content')
 
     container.download_blob.side_effect = [ResourceModifiedError("mod"), data_mock]
 
-    result = download_blob(container, blob, number_of_retries=3)
-    assert result == ('content', 7)
+    content, size = download_blob(container, blob, number_of_retries=3)
+    assert (content.read(), size) == ('content', 7)
     assert container.download_blob.call_count == 2
 
 
@@ -636,13 +636,14 @@ def test_download_blob_retry_when_modified_while_reading():
     container = MagicMock()
     blob = create_mocked_blob("blob4")
     modified = MagicMock(name='modified_mock')
-    modified.readall.side_effect = ResourceModifiedError("mod")
+    modified.readinto.side_effect = ResourceModifiedError("mod")
     data_mock = MagicMock(name='data_mock', size=7)
-    data_mock.readall.return_value = 'content'
+    data_mock.readinto.side_effect = lambda stream: stream.write(b'content')
 
     container.download_blob.side_effect = [modified, data_mock]
 
-    assert download_blob(container, blob, number_of_retries=3) == ('content', 7)
+    content, size = download_blob(container, blob, number_of_retries=3)
+    assert (content.read(), size) == ('content', 7)
     assert container.download_blob.call_count == 2
 
 
@@ -711,9 +712,9 @@ class FakeContainer:
         if self.failed_reads:
             # The blob changes while its chunks are downloaded
             self.failed_reads -= 1
-            downloader.readall.side_effect = ResourceModifiedError('The condition specified was not met.')
+            downloader.readinto.side_effect = ResourceModifiedError('The condition specified was not met.')
         else:
-            downloader.readall.return_value = data.decode(encoding) if encoding else data
+            downloader.readinto.side_effect = lambda stream: stream.write(data)
         return downloader
 
 
