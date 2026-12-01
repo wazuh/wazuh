@@ -917,15 +917,14 @@ take_over_outside_daemons()
 
     _outside=""
     for _daemon in ${DAEMONS}; do
-        pstatus ${_daemon} quiet
-        if [ $? = 1 ]; then
-            for _pid in `cat ${DIR}/var/run/${_daemon}-*.pid 2>/dev/null`; do
-                if [ -r "/proc/${_pid}/cgroup" ] && ! in_manager_unit "/proc/${_pid}/cgroup"; then
-                    _outside="${_outside:+${_outside} }${_daemon}"
-                    break
-                fi
-            done
-        fi
+        # Only pids daemon_pids() vouches for, the ones stop_service() signals: a pid file a dead daemon left
+        # behind, whose pid another program got since, takes nothing over.
+        for _pid in `_pstatus_quiet="quiet"; daemon_pids ${_daemon}`; do
+            if [ -r "/proc/${_pid}/cgroup" ] && ! in_manager_unit "/proc/${_pid}/cgroup"; then
+                _outside="${_outside:+${_outside} }${_daemon}"
+                break
+            fi
+        done
     done
 
     if [ -n "${_outside}" ]; then
@@ -940,9 +939,11 @@ take_over_outside_daemons()
             stop_service
         fi
         DAEMONS="${_saved_daemons}"
-        # As restart_service() does after its stop: the start's own resolvecredentials() ran while the daemons
-        # outside the unit were still up, and so resolved nothing.
-        resolvecredentials
+        # As restart_service() does after its stop, when modulesd was one of them: the start's own
+        # resolvecredentials() found it running and resolved nothing. Otherwise that call already did the work.
+        case " ${_outside} " in
+            *" wazuh-manager-modulesd "*) resolvecredentials ;;
+        esac
     fi
 }
 

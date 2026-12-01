@@ -511,6 +511,33 @@ check "a take-over refused by the credentials leaves no daemon running" "" "$(ru
 check "a take-over refused by the credentials releases the lock" "no" \
     "$([ -d "${WORK}/creds_refused/var/start-script-lock" ] && echo yes || echo no)"
 
+# With modulesd not among the daemons taken over, the start's own resolution already ran: no second one.
+new_tree creds_once
+printf '%s' "${RESOLVER_STUB}" > "${WORK}/creds_once/bin/wazuh-manager-resolve-credentials"
+chmod +x "${WORK}/creds_once/bin/wazuh-manager-resolve-credentials"
+hand_start creds_once wazuh-manager-db
+printf '%s\n' "${UNIT_CGROUP}" > "${WORK}/creds_once/cgroup"
+check "start in the unit over a hand-started wazuh-db succeeds" "0" "$(control creds_once start)"
+check "a take-over without modulesd resolves the credentials once" "1" \
+    "$(grep -cx -- '--prestart' "${WORK}/creds_once/resolver.log")"
+
+# A pid file a dead daemon left behind, whose pid another program got since, takes nothing over: the start
+# in the unit neither signals that process nor counts the daemon as running outside the unit.
+new_tree takeover_reused_pid
+sleep 300 &
+victim=$!
+echo "${victim}" > "${WORK}/takeover_reused_pid/var/run/wazuh-manager-db-${victim}.pid"
+printf '%s\n' "${UNIT_CGROUP}" > "${WORK}/takeover_reused_pid/cgroup"
+check "start in the unit succeeds with a pid file naming another process" "0" "$(control takeover_reused_pid start)"
+check "the take-over does not signal a process that is not the daemon" "alive" \
+    "$(kill -0 "${victim}" 2>/dev/null && echo alive || echo gone)"
+check "the take-over reports nothing for it" "" \
+    "$(grep -h 'Running outside wazuh-manager.service' "${WORK}/takeover_reused_pid/out")"
+kill "${victim}" 2>/dev/null
+wait "${victim}" 2>/dev/null
+rm -f "${WORK}/takeover_reused_pid/var/run/wazuh-manager-db-${victim}.pid"
+check "every daemon runs after that start" "${DAEMONS}" "$(running takeover_reused_pid)"
+
 # The control script never calls systemctl itself: a hand start stays outside the unit.
 new_tree no_systemctl
 printf '#!/bin/sh\necho "$*" >> "%s"\nexit 0\n' "${WORK}/no_systemctl/systemctl.log" > "${WORK}/no_systemctl/stubbin/systemctl"

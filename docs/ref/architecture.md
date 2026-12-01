@@ -330,10 +330,13 @@ daemon that died, or on hosts without systemd.
 
 **A start inside the unit takes over daemons started by hand.** When `wazuh-manager-control start` runs in
 `wazuh-manager.service` (its own `/proc/<pid>/cgroup` has a line ending in `/wazuh-manager.service`), it first
-stops every running daemon whose process is outside the unit's control group, resolves the credentials as a
-restart does after its stop, and the start then brings those daemons up inside. It does this after the checks
-pass and under the start lock, so a start refused by its checks stops nothing, and a process whose cgroup cannot
-be read counts as inside. A reload never takes over `wazuh-manager-remoted`, which it does not restart. So, on an
+stops every running daemon whose process is outside the unit's control group, and the start then brings those
+daemons up inside. Only a process `stop` would signal counts, so a pid file a dead daemon left behind, whose pid
+another program got since, takes nothing over. When `wazuh-manager-modulesd` is one of the daemons stopped, the
+credentials are resolved again after the stop, as a restart does. The take-over runs after the configuration and
+credentials checks pass and under the start lock, so a start those checks refuse stops nothing. As on a restart,
+a refusal by the credential resolution after the stop, or a daemon that fails to start, leaves the daemons taken
+over stopped. A process whose cgroup cannot be read counts as inside. A reload never takes over `wazuh-manager-remoted`, which it does not restart. So, on an
 `inactive` unit, `systemctl start` or `systemctl restart wazuh-manager` and the Server API's restart or reload
 move a manager started by hand into the unit; on an `active` unit, `systemctl restart` and the API restart move a
 daemon relaunched by hand into it, and a reload does too unless that daemon is `wazuh-manager-remoted`. Right after a hand start
