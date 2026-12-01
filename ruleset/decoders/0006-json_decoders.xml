@@ -16,7 +16,7 @@
 </decoder>
 
 <decoder name="json-security-lake">
-  <prematch>"vendor_name": "AWS"\.+"category_uid":|"category_uid":\.+"vendor_name": "AWS"</prematch>
+  <prematch>"vendor_name":\s*"AWS"\.+"category_uid":|"category_uid":\.+"vendor_name":\s*"AWS"</prematch>
   <plugin_decoder>JSON_Decoder</plugin_decoder>
   <json_null_field>discard</json_null_field>
 </decoder>
