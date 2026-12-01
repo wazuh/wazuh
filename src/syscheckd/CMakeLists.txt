@@ -103,7 +103,8 @@ if (UNIX)
             string(REPLACE ";" ":" PLATFORM_REQUIRED_RUNTIME_PATH_STR "${CMAKE_PLATFORM_REQUIRED_RUNTIME_PATH}")
             target_link_libraries(wazuh-syscheckd -Wl,-blibpath:${INSTALL_PREFIX}/lib:${CXX_IMPLICIT_LINK_DIRECTORIES_STR}:${PLATFORM_REQUIRED_RUNTIME_PATH_STR})
         elseif(CMAKE_SYSTEM_NAME STREQUAL "HP-UX")
-            # Do nothing for HP-UX
+            # libxnet is needed for the SCM_RIGHTS descriptor passing of the vetted path walk used by report_changes.
+            target_link_libraries(wazuh-syscheckd xnet)
         else()
             string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,-rpath,$ORIGIN/../lib")
         endif(CMAKE_SYSTEM_NAME STREQUAL "AIX")
