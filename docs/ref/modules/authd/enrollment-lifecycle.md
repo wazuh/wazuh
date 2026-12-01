@@ -629,13 +629,20 @@ two causes: the manager is known to have applied that answer.
 - **First enrollment without a credential** (a token without a key, the enrollment password, open
   enrollment). The retry is refused as a duplicate the same way, and the attempt is matched by the
   agent name it requested. The agent logs `Enrollment was refused as a duplicate after an earlier
-  attempt in this start <cause>. The manager most likely registered this agent from that attempt.
-  The agent keeps retrying; delete the agent on the manager so a retry can succeed.` A token
+  attempt in this start <cause>. The manager most likely registered this agent from that attempt,
+  unless another agent already uses this name or address. The agent keeps retrying; if the agent
+  the manager lists under this name has never connected, delete it so a retry can succeed.` A token
   bootstrap follows it with the same `retrying with the same enrollment token` line. The agent keeps
   retrying, and enrolls once the agent is deleted on the manager, or, with `<force>` enabled, once
   `after_registration_time` has passed.
 
-In both cases, delete the agent on the manager and wait for its deletion to finish (see
+  A name is not unique to one host: a cloned host, or a fixed `<agent_name>`, asks for the name an
+  active agent already holds, and authd refuses that with the same `9008` (`9007` for a shared
+  address). The agent cannot tell the two refusals apart, so check the agent first: the
+  registration a lost answer leaves behind has never connected (`never_connected`). Deleting an
+  agent that has connected removes a live agent and hands its name to this host.
+
+In all three cases, delete the agent on the manager and wait for its deletion to finish (see
 [Agent removal](README.md#agent-removal)). A re-enrolling agent then needs a new enrollment token; a
 first enrollment with a multi-use token, the enrollment password or open enrollment retries on its
 own, and one whose token was spent needs a new one.

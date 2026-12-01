@@ -702,12 +702,23 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
                        lost_clause);
             } else if ((token_kid || !has_kid) && (authd_code == 9007 || authd_code == 9008) &&
                        lost != W_ENROLL_LOST_NONE) {
-                /* Without a kid the attempt is matched by the name it requested. */
                 *keep_unknown = true;
-                merror("Enrollment was refused as a duplicate after an earlier attempt in this start %s. "
-                       "The manager most likely registered this agent from that attempt. The agent keeps "
-                       "retrying%s; delete the agent on the manager so a retry can succeed.",
-                       lost_clause, token_kid ? " with the same enrollment token" : "");
+                if (token_kid) {
+                    merror("Enrollment was refused as a duplicate after an earlier attempt in this start %s. "
+                           "The manager most likely registered this agent from that attempt. The agent keeps "
+                           "retrying with the same enrollment token; delete the agent on the manager so a "
+                           "retry can succeed.",
+                           lost_clause);
+                } else {
+                    /* Matched by the requested name, which a cloned host can share with a live agent: the
+                     * refusal is the same, so only a registration that never connected is safe to delete. */
+                    merror("Enrollment was refused as a duplicate after an earlier attempt in this start %s. "
+                           "The manager most likely registered this agent from that attempt, unless another "
+                           "agent already uses this name or address. The agent keeps retrying; if the agent "
+                           "the manager lists under this name has never connected, delete it so a retry can "
+                           "succeed.",
+                           lost_clause);
+                }
             } else {
                 merror("Enrollment rejected by the manager: duplicate agent.%s%s",
                        manager_message ? " " : "", manager_message ? manager_message : "");

@@ -2543,8 +2543,9 @@ static void test_enroll_duplicate_after_a_timeout_names_the_cause_and_is_retried
 
 #define KEYLESS_LOST_REGISTRATION_MSG \
     "Enrollment was refused as a duplicate after an earlier attempt in this start timed out or got no " \
-    "answer. The manager most likely registered this agent from that attempt. The agent keeps retrying; " \
-    "delete the agent on the manager so a retry can succeed."
+    "answer. The manager most likely registered this agent from that attempt, unless another agent " \
+    "already uses this name or address. The agent keeps retrying; if the agent the manager lists under " \
+    "this name has never connected, delete it so a retry can succeed."
 
 /* A timed-out attempt with a token without a key, then a duplicate. */
 static void token_enroll_keyless_timeout_then_duplicate(const char *retry_name, const char *expected) {

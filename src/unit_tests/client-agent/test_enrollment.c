@@ -922,11 +922,16 @@ static void test_process_response_409_is_duplicate(void **state) {
     "manager most likely applied that attempt and rotated the credential when it answered, so the stored " \
     "one is stale. The agent keeps retrying, and every retry will be refused until this agent is deleted " \
     "on the manager and enrolled again with a new enrollment token."
-#define LOST_REGISTRATION_CAUSE_MSG(clause, retrying) \
+#define LOST_TOKEN_REGISTRATION_CAUSE_MSG(clause) \
     "Enrollment was refused as a duplicate after an earlier attempt in this start " clause ". The manager " \
-    "most likely registered this agent from that attempt. The agent keeps retrying" retrying "; delete " \
-    "the agent on the manager so a retry can succeed."
-#define LOST_KEYLESS_REGISTRATION_MSG LOST_REGISTRATION_CAUSE_MSG("timed out or got no answer", "")
+    "most likely registered this agent from that attempt. The agent keeps retrying with the same " \
+    "enrollment token; delete the agent on the manager so a retry can succeed."
+#define LOST_KEYLESS_REGISTRATION_CAUSE_MSG(clause) \
+    "Enrollment was refused as a duplicate after an earlier attempt in this start " clause ". The manager " \
+    "most likely registered this agent from that attempt, unless another agent already uses this name or " \
+    "address. The agent keeps retrying; if the agent the manager lists under this name has never " \
+    "connected, delete it so a retry can succeed."
+#define LOST_KEYLESS_REGISTRATION_MSG LOST_KEYLESS_REGISTRATION_CAUSE_MSG("timed out or got no answer")
 #define LOST_TOKEN_USE_CAUSE_MSG(clause) \
     "An earlier attempt with this token " clause ". It most likely registered this agent and used the " \
     "token's last use. Delete the agent on the manager before enrolling again with a new enrollment token."
@@ -1289,7 +1294,7 @@ static void test_an_invalid_200_then_duplicate_names_an_unreadable_answer(void *
 
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg,
-                  LOST_REGISTRATION_CAUSE_MSG(UNREADABLE_CLAUSE, " with the same enrollment token"));
+                  LOST_TOKEN_REGISTRATION_CAUSE_MSG(UNREADABLE_CLAUSE));
     assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
@@ -1450,7 +1455,7 @@ static void test_an_unanswered_retry_does_not_hide_an_unusable_200(void **state)
     note_timed_out_attempt(NULL, "test-agent");
 
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
-    expect_string(__wrap__merror, formatted_msg, LOST_REGISTRATION_CAUSE_MSG(UNREADABLE_CLAUSE, ""));
+    expect_string(__wrap__merror, formatted_msg, LOST_KEYLESS_REGISTRATION_CAUSE_MSG(UNREADABLE_CLAUSE));
     assert_int_equal(w_enrollment_process_response(&duplicate, NULL, "test-agent"), W_ENROLL_ERR_DUPLICATE);
 }
 
@@ -2080,7 +2085,7 @@ static void test_a_key_store_failure_then_keyless_duplicate_names_the_local_stor
     assert_int_equal(IsFile(KEYS_FILE), -1);
 
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
-    expect_string(__wrap__merror, formatted_msg, LOST_REGISTRATION_CAUSE_MSG(UNSTORED_CLAUSE, ""));
+    expect_string(__wrap__merror, formatted_msg, LOST_KEYLESS_REGISTRATION_CAUSE_MSG(UNSTORED_CLAUSE));
     assert_int_equal(w_enrollment_process_response(&duplicate, NULL, "test-agent"), W_ENROLL_ERR_DUPLICATE);
 }
 #endif
