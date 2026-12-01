@@ -61,6 +61,7 @@ static wfd_t * show_backup;
 
 // Aux functions
 void set_gs_journald_ofe(bool exist, bool ofe, uint64_t timestamp);
+int check_pattern_expand(int do_seek);
 
 /* setup/teardown */
 
@@ -3618,6 +3619,110 @@ void test_host_ip_in_formats_glob(void ** state) {
     assert_true(host_ip_in_formats());
 }
 
+/* check_pattern_expand */
+
+// glob() and stat() run for real (test_mode off) on a temporary directory.
+typedef struct {
+    char dir[64];
+    char link[PATH_MAX];
+    char pattern[PATH_MAX];
+    logreader_glob glob_list[2];
+    logreader_glob * globs_bak;
+    int maximum_files_bak;
+    int current_files_bak;
+} pattern_expand_ctx_t;
+
+static int setup_pattern_expand(void ** state) {
+    pattern_expand_ctx_t * ctx = calloc(1, sizeof(pattern_expand_ctx_t));
+    if (ctx == NULL) {
+        return -1;
+    }
+
+    snprintf(ctx->dir, sizeof(ctx->dir), "/tmp/lc_pattern_expand_XXXXXX");
+    if (mkdtemp(ctx->dir) == NULL) {
+        free(ctx);
+        return -1;
+    }
+
+    snprintf(ctx->link, sizeof(ctx->link), "%s/match.log", ctx->dir);
+    snprintf(ctx->pattern, sizeof(ctx->pattern), "%s/*.log", ctx->dir);
+
+    // On the heap: a regression that adds the match reallocs it
+    ctx->glob_list[0].gpath = ctx->pattern;
+    ctx->glob_list[0].gfiles = calloc(1, sizeof(logreader));
+    if (ctx->glob_list[0].gfiles == NULL) {
+        rmdir(ctx->dir);
+        free(ctx);
+        return -1;
+    }
+    ctx->glob_list[1].gpath = NULL;
+
+    ctx->globs_bak = globs;
+    ctx->maximum_files_bak = maximum_files;
+    ctx->current_files_bak = current_files;
+    globs = ctx->glob_list;
+    maximum_files = 10;
+    current_files = 0;
+
+    *state = ctx;
+    return 0;
+}
+
+static int teardown_pattern_expand(void ** state) {
+    pattern_expand_ctx_t * ctx = *state;
+
+    test_mode = 1;
+    globs = ctx->globs_bak;
+    maximum_files = ctx->maximum_files_bak;
+    current_files = ctx->current_files_bak;
+
+    // unlink() and remove() are wrapped in this binary
+    unlinkat(AT_FDCWD, ctx->link, 0);
+    unlinkat(AT_FDCWD, ctx->dir, AT_REMOVEDIR);
+    free(ctx->glob_list[0].gfiles);
+    free(ctx);
+    return 0;
+}
+
+// A match deleted after glob() listed it: stat() fails with ENOENT, as a dangling symlink does.
+void test_check_pattern_expand_match_gone(void ** state) {
+    pattern_expand_ctx_t * ctx = *state;
+    char expected[OS_MAXSTR];
+
+    assert_int_equal(symlink("missing.log", ctx->link), 0);
+
+    snprintf(expected, sizeof(expected), "File '%s' not found (deleted, or a symlink to a missing target). Skipping it.", ctx->link);
+    expect_string(__wrap__mdebug1, formatted_msg, expected);
+
+    test_mode = 0;
+    int ret = check_pattern_expand(1);
+    test_mode = 1;
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(current_files, 0);
+    assert_null(ctx->glob_list[0].gfiles[0].file);
+}
+
+// Any other stat() failure is still reported.
+void test_check_pattern_expand_stat_error(void ** state) {
+    pattern_expand_ctx_t * ctx = *state;
+    char expected[OS_MAXSTR];
+
+    // A symlink to itself: stat() fails with ELOOP
+    assert_int_equal(symlink("match.log", ctx->link), 0);
+
+    snprintf(expected, sizeof(expected), "Error on stat '%s' due to [(%d)-(%s)]", ctx->link, ELOOP, strerror(ELOOP));
+    expect_string(__wrap__merror, formatted_msg, expected);
+
+    test_mode = 0;
+    int ret = check_pattern_expand(1);
+    test_mode = 1;
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(current_files, 0);
+    assert_null(ctx->glob_list[0].gfiles[0].file);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         // Test w_get_hash_context
@@ -3762,7 +3867,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_not_used, setup_host_ip_formats, teardown_host_ip_formats),
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_file, setup_host_ip_formats, teardown_host_ip_formats),
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_after_command, setup_host_ip_formats, teardown_host_ip_formats),
-        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_glob, setup_host_ip_formats, teardown_host_ip_formats)
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_glob, setup_host_ip_formats, teardown_host_ip_formats),
+
+        // Test check_pattern_expand
+        cmocka_unit_test_setup_teardown(test_check_pattern_expand_match_gone, setup_pattern_expand, teardown_pattern_expand),
+        cmocka_unit_test_setup_teardown(test_check_pattern_expand_stat_error, setup_pattern_expand, teardown_pattern_expand)
 
     };
 
