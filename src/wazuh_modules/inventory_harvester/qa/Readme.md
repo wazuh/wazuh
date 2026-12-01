@@ -22,6 +22,7 @@ These tests verify that after certain operations are performed, the affected ind
      }
      ```
    - **`config.json` and `template.json`**: Configuration files used by the `inventory_harvester_testtool` for that specific test.
+     The tool stands in for wazuh-db: before an index sync the harvester reads from wazuh-db the IDs an agent's table holds, and the tool answers from the optional `wazuh_db` key of `config.json` (`{"<agent id>": {"<table>": ["<id>", ...]}}`), with no rows when the key is absent.
 
 ## Running Tests Locally
 

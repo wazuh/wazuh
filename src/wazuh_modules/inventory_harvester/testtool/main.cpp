@@ -18,13 +18,51 @@
 #include "json.hpp"
 #include "routerModule.hpp"
 #include "routerProvider.hpp"
+#include "socketDBWrapper.hpp"
+#include "socketServer.hpp"
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <regex>
 #include <thread>
 
 std::mutex G_MUTEX;
 auto constexpr MAX_LEN {65536};
+
+// Answers the ID query the harvester sends to wazuh-db before an index sync
+// ("agent <id> sql SELECT ... FROM <table> [WHERE ... > '<last>'] ORDER BY 1 LIMIT <n>") with the IDs the stub holds
+// for that agent and table, in key order, honouring the cursor and the page size.
+static std::string wdbStubAnswer(const nlohmann::json& stub, const std::string& query)
+{
+    static const std::regex pattern(
+        R"(^agent (\S+) sql SELECT rowid, .* FROM (\S+)(?: WHERE rowid > (\d+))? ORDER BY rowid LIMIT (\d+)$)");
+    std::smatch match;
+    if (!std::regex_match(query, match, pattern))
+    {
+        return "err Unsupported query: " + query;
+    }
+
+    // The IDs listed for the table get rowids 1, 2, 3... in that order.
+    nlohmann::json ids = nlohmann::json::array();
+    if (const auto agent = stub.find(match[1].str()); agent != stub.end())
+    {
+        if (const auto table = agent->find(match[2].str()); table != agent->end())
+        {
+            ids = *table;
+        }
+    }
+    const auto last = match[3].matched ? std::stoll(match[3].str()) : 0;
+    const auto limit = std::stoul(match[4].str());
+
+    auto rows = nlohmann::json::array();
+    for (long long rowid = last + 1; rowid <= static_cast<long long>(ids.size()) && rows.size() < limit; ++rowid)
+    {
+        const auto& id = ids.at(rowid - 1);
+        rows.push_back({{"rowid", rowid}, {"id", id.is_string() ? id.get<std::string>() : id.dump()}});
+    }
+    return "ok " + rows.dump();
+}
 
 enum class InputType : std::uint8_t
 {
@@ -120,6 +158,20 @@ int main(const int argc, const char* argv[])
             // Flush the log file every time a message is written.
             logFile.flush();
         };
+
+        // The harvester checks its mirror against wazuh-db before every index sync and skips the sync without an
+        // answer. Stand in for wazuh-db: each query is answered from "wazuh_db" in the configuration
+        // (agent id -> table -> [ids]), empty by default, so the sync runs as on a node whose wazuh-db holds
+        // nothing the mirror lacks.
+        std::filesystem::create_directories(std::filesystem::path(WDB_SOCKET).parent_path());
+        SocketServer<Socket<OSPrimitives, SizeHeaderProtocol>, EpollWrapper> wdbStub(WDB_SOCKET);
+        const auto wdbRows = configuration.value("wazuh_db", nlohmann::json::object());
+        wdbStub.listen(
+            [&wdbStub, &wdbRows](const int fd, const char* body, uint32_t bodySize, const char*, uint32_t)
+            {
+                const auto answer = wdbStubAnswer(wdbRows, std::string(body, bodySize));
+                wdbStub.send(fd, answer.c_str(), answer.size());
+            });
 
         inventoryHarvester.start(logFunction, configuration);
 
