@@ -51,6 +51,9 @@ namespace
         bool v1 {false};
         int v1Result {0};
         bool allowFails {false};
+        // How many cgroups the filter holds; negative is unbounded.
+        int allowCapacity {-1};
+        std::set<unsigned long long> live;
         bool dropsUnavailable {false};
 
         int opens {0};
@@ -61,6 +64,7 @@ namespace
         std::vector<std::string> openedParents;
         int openedMode {-1};
         unsigned int openedSkip {0};
+        unsigned int openedTypes {0};
         std::vector<unsigned long long> allowed;
         std::vector<unsigned long long> denied;
         std::vector<int> modes;
@@ -96,6 +100,7 @@ namespace
         g_engine.openedParents = ListOf(filter->parent_dir_filter);
         g_engine.openedMode = filter->cgroup_mode;
         g_engine.openedSkip = filter->skip_mask;
+        g_engine.openedTypes = filter->type_mask;
         return g_engine.openFails ? nullptr : reinterpret_cast<rt_handle_t>(1);
     }
 
@@ -138,18 +143,21 @@ namespace
 
     int FakeAllow(rt_handle_t, unsigned long long cgroupId)
     {
-        if (g_engine.allowFails)
+        if (g_engine.allowFails ||
+                (g_engine.allowCapacity >= 0 && g_engine.live.size() >= static_cast<std::size_t>(g_engine.allowCapacity)))
         {
             return -1;
         }
 
         g_engine.allowed.push_back(cgroupId);
+        g_engine.live.insert(cgroupId);
         return 0;
     }
 
     int FakeDeny(rt_handle_t, unsigned long long cgroupId)
     {
         g_engine.denied.push_back(cgroupId);
+        g_engine.live.erase(cgroupId);
         return 0;
     }
 
@@ -346,6 +354,7 @@ TEST_F(ContainerFreshnessPollerTest, ItOpensAnAllowlistedHandleWithTheNameListsA
     EXPECT_EQ(g_engine.opens, 1);
     EXPECT_EQ(g_engine.openedMode, RT_CGROUP_MODE_ALLOWLIST);
     EXPECT_EQ(g_engine.openedSkip, RT_SKIP_PROC_CONTEXT);
+    EXPECT_EQ(g_engine.openedTypes, RT_FILE_OPEN_BIT) << "a lock is taken by opening it";
     EXPECT_EQ(g_engine.openedNames, (std::vector<std::string> {"lock", ".rpm.lock"}));
     EXPECT_TRUE(g_engine.openedParents.empty());
     EXPECT_EQ(g_engine.closes, 1);
@@ -473,6 +482,19 @@ TEST_F(ContainerFreshnessPollerTest, AnUnansweredListChangesNothing)
     EXPECT_EQ(fileEvents, (std::vector<std::pair<std::string, std::string>> {{"a", "/var/lib/dpkg/lock"}}));
 }
 
+TEST_F(ContainerFreshnessPollerTest, TheSeedIsTheFirstListAnswered)
+{
+    lists.push_back(ContainerDelta {}); // not available
+    lists.push_back(FullList({Container("a", 11)}));
+    g_engine.refreshAtPoll = 1;
+    g_engine.maxPolls = 2;
+    run();
+    ASSERT_EQ(listRequests, 2);
+
+    EXPECT_EQ(g_engine.allowed, (std::vector<unsigned long long> {11}));
+    EXPECT_TRUE(changed.empty()) << "a container running before the first answer is read by the startup pass";
+}
+
 TEST_F(ContainerFreshnessPollerTest, ACallbackThatThrowsDoesNotEndTheLoop)
 {
     lists.push_back(FullList({Container("a", 11)}));
@@ -493,6 +515,20 @@ TEST_F(ContainerFreshnessPollerTest, AFullAllowlistFallsBackToEveryEvent)
     run();
 
     EXPECT_EQ(g_engine.modes, (std::vector<int> {RT_CGROUP_MODE_ALL}));
+}
+
+TEST_F(ContainerFreshnessPollerTest, AFullAllowlistMakesRoomWithTheCgroupsThatLeft)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    lists.push_back(FullList({Container("b", 21)}));
+    g_engine.allowCapacity = 1;
+    g_engine.refreshAtPoll = 1;
+    g_engine.maxPolls = 2;
+    run();
+    ASSERT_EQ(listRequests, 2);
+
+    EXPECT_TRUE(g_engine.modes.empty()) << "a's cgroup left before b's was added";
+    EXPECT_EQ(g_engine.live, (std::set<unsigned long long> {21}));
 }
 
 #endif // __linux__

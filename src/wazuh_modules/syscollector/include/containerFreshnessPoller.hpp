@@ -110,7 +110,8 @@ class ContainerFreshnessPoller
 
     private:
         bool startEngine();
-        void refreshList(bool seeding);
+        /// False when the query went unanswered and nothing was applied.
+        bool refreshList(bool seeding);
         void syncAllowlist(const container_attribution::CgroupListDelta& delta);
         void resolvePending();
         void onEvent(const struct rt_file_event* event);

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <ratio>
@@ -107,13 +108,9 @@ inline const std::vector<std::string>& packageLockNames()
 /// A running process's start time; nothing when it is gone.
 [[nodiscard]] inline std::optional<std::uint64_t> processStartTime(int pid)
 {
+    // The whole file: a process name may contain a newline.
     std::ifstream stat {"/proc/" + std::to_string(pid) + "/stat"};
-    std::string line;
-
-    if (!std::getline(stat, line))
-    {
-        return std::nullopt;
-    }
+    const std::string line {std::istreambuf_iterator<char> {stat}, std::istreambuf_iterator<char> {}};
 
     return parseProcStartTime(line);
 }
