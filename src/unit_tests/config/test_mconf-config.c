@@ -117,12 +117,24 @@ static void test_w_mconf_validate_checks_files(void **state) {
     (void) state;
     const char prefix[] = "(1244): Invalid configuration at 'test_mconf-config.conf': /remote/https/certificate";
 
-    /* Valid document whose default certificate does not exist in the working directory: the loader
-     * accepts it, the -t validation does not. */
+    /* Valid document naming certificate files, as relative paths, that do not exist in the working
+     * directory: the loader accepts it, the -t validation does not. Every file is named explicitly so
+     * that no schema default (absolute paths under /etc/wazuh-manager/certs) makes the result depend
+     * on the host, and the indexer host is plain http so the check of the system CA bundle, which
+     * only applies to https hosts, does not either. */
     if (write_conf("<wazuh_config>\n"
                    "  <global><agents_disconnection_time>10m</agents_disconnection_time></global>\n"
+                   "  <remote><https>\n"
+                   "    <certificate>test_mconf-config-missing-cert.pem</certificate>\n"
+                   "    <key>test_mconf-config-missing-key.pem</key>\n"
+                   "    <ca_certificate>test_mconf-config-missing-ca.pem</ca_certificate>\n"
+                   "  </https></remote>\n"
+                   "  <auth>\n"
+                   "    <ssl_manager_cert>test_mconf-config-missing-manager-cert.pem</ssl_manager_cert>\n"
+                   "    <ssl_manager_key>test_mconf-config-missing-manager-key.pem</ssl_manager_key>\n"
+                   "  </auth>\n"
                    "  <cluster><key>0123456789abcdef0123456789abcdef</key></cluster>\n"
-                   "  <indexer><hosts><host>https://127.0.0.1:9200</host></hosts></indexer>\n"
+                   "  <indexer><hosts><host>http://127.0.0.1:9200</host></hosts></indexer>\n"
                    "</wazuh_config>\n") != 0) {
         fail();
     }
@@ -144,7 +156,7 @@ static void test_w_mconf_validate_checks_files(void **state) {
                    "    <ssl_manager_key>test_mconf-config.conf</ssl_manager_key>\n"
                    "  </auth>\n"
                    "  <cluster><key>0123456789abcdef0123456789abcdef</key></cluster>\n"
-                   "  <indexer><hosts><host>https://127.0.0.1:9200</host></hosts></indexer>\n"
+                   "  <indexer><hosts><host>http://127.0.0.1:9200</host></hosts></indexer>\n"
                    "</wazuh_config>\n") != 0) {
         fail();
     }

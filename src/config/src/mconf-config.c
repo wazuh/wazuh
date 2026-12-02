@@ -42,7 +42,7 @@ int w_mconf_load(const char *cfgfile) {
     /* home = NULL: relative paths resolve against the current working directory, which the daemons
      * have already changed to the manager home. check_files = 0: start-up does not require the
      * certificate files to exist (the installer generates them after writing the configuration, and the
-     * XML readers never checked them either); `-t` does, through w_mconf_validate() (P44). */
+     * XML readers never checked them either); `-t` does, through w_mconf_validate(). */
     if (mconf_load_ex(cfgfile, NULL, 0, &g_mconf, err, sizeof(err)) != 0) {
         merror(CONFIG_INVALID, cfgfile, err);
         g_mconf = NULL;

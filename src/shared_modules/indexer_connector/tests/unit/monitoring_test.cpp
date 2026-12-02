@@ -452,9 +452,40 @@ TEST_F(MonitoringTest, TheProbeRequestsTheHealthUrl)
                                                              SecureCommunication {},
                                                              &m_mockHttpRequest);
 
-    // The complete URL, pattern included: this is the one assertion that pins the DEFAULT pattern,
-    // the one that ships. A test-injected pattern would only exercise the plumbing (CA-11).
+    // The complete URL, pattern included: this is the one assertion that pins the pattern that ships.
     EXPECT_EQ(probedUrl, server + "/_cluster/health/wazuh-*,.wazuh-*");
+}
+
+/**
+ * @brief Every element of the manager's index pattern must be a wildcard.
+ *
+ * A wildcard that matches nothing answers `green` at once, but a concrete index that does not exist
+ * makes `_cluster/health` wait and answer `408`/`red` after 30 seconds, so adding one concrete name to
+ * the pattern would mark every host unavailable on a fresh install. This guards the rule independently
+ * of the exact string pinned above.
+ */
+TEST_F(MonitoringTest, EveryElementOfTheManagerIndexPatternIsAWildcard)
+{
+    const std::string pattern {MANAGER_INDEX_PATTERN};
+    ASSERT_FALSE(pattern.empty());
+
+    std::size_t begin = 0;
+    while (begin <= pattern.size())
+    {
+        const auto end = std::min(pattern.find(',', begin), pattern.size());
+        const auto element = pattern.substr(begin, end - begin);
+
+        if (element.empty())
+        {
+            ADD_FAILURE() << "empty element in '" << pattern << "'";
+        }
+        else
+        {
+            EXPECT_EQ(element.back(), '*') << "element '" << element << "' of '" << pattern << "' is not a wildcard";
+        }
+
+        begin = end + 1;
+    }
 }
 
 /**
