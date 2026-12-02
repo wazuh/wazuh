@@ -18,6 +18,8 @@ on:
       # generate.py venv|wheels writes the package's THIRD-PARTY-NOTICES (override_dh_auto_install in
       # debs/SPECS/rules, %build in the spec); it reads python_overrides from components.json and texts/
       - 'packages/externals/third-party-notices/**'
+      # Provenance notes; generate.py never reads it.
+      - '!packages/externals/third-party-notices/texts/README.md'
       # License texts both packages install (debs/SPECS/rules `install -m 0644`, the spec's %license)
       - 'src/engine/LICENSE-engine'
       - 'src/engine/COPYING-engine'
