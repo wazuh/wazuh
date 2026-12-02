@@ -93,6 +93,10 @@ for it), and needs the soft stack limit (`RLIMIT_STACK`) it inherits to be finit
 (`infinity` does not qualify), as described in
 [Process Limits](../../../docs/ref/modules/engine/configuration.md#process-limits).
 
+The bundle's engine links jemalloc and turns on its background purge threads at start-up, so memory freed after an
+IoC load goes back to the system while it is idle; the log says `jemalloc: background_thread enabled`. Setting
+`MALLOC_CONF=background_thread:true` is not needed.
+
 ### Log file and rotation
 
 These variables mirror the Log4j2 rolling-file settings of wazuh-indexer (the engine implements rotation itself

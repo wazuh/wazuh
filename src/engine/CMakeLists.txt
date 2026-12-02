@@ -406,6 +406,36 @@ endif()
 # Link jemalloc for reduced memory fragmentation (unless explicitly disabled)
 wazuh_link_jemalloc(wazuh-engine PLAIN)
 
+# Engine-only jemalloc tuning: main.cpp turns on jemalloc's background purge threads once the process is
+# daemonized (WAZUH_ENGINE_JEMALLOC_TUNING). Only when jemalloc really is the engine's allocator:
+# - linked by wazuh_link_jemalloc() above. The link libraries decide, not JEMALLOC_LIB alone: that cache
+#   variable survives a reconfigure with DISABLE_JEMALLOC=ON, when nothing links it;
+# - no sanitizer that interposes malloc. FSANITIZE/TSANITIZE only instrument Debug builds (CMAKE_CXX_FLAGS_DEBUG),
+#   UBSan alone does not replace the allocator.
+get_target_property(_engineLinkLibs wazuh-engine LINK_LIBRARIES)
+set(_engineJemallocTuning OFF)
+if(JEMALLOC_LIB AND JEMALLOC_LIB IN_LIST _engineLinkLibs)
+  set(_engineJemallocTuning ON)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _engineBuildType)
+  set(_engineFlags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}")
+  if(_engineBuildType)
+    string(APPEND _engineFlags
+           " ${CMAKE_C_FLAGS_${_engineBuildType}} ${CMAKE_CXX_FLAGS_${_engineBuildType}}"
+           " ${CMAKE_EXE_LINKER_FLAGS_${_engineBuildType}}")
+  endif()
+  if(ENGINE_ENABLE_ASAN OR ENGINE_ENABLE_TSAN)
+    set(_engineJemallocTuning OFF)
+  elseif((FSANITIZE OR TSANITIZE) AND _engineBuildType STREQUAL "DEBUG")
+    set(_engineJemallocTuning OFF)
+  elseif(_engineFlags MATCHES "-fsanitize=[^ ]*(address|thread|memory|leak|hwaddress)")
+    set(_engineJemallocTuning OFF)
+  endif()
+endif()
+if(_engineJemallocTuning)
+  target_compile_definitions(wazuh-engine PRIVATE WAZUH_ENGINE_JEMALLOC_TUNING)
+endif()
+message(STATUS "wazuh-engine jemalloc tuning (background_thread): ${_engineJemallocTuning}")
+
 # Print LD anc CXX flags
 message(STATUS "engine CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 message(STATUS "engine CMAKE_EXE_LINKER_FLAGS: ${CMAKE_EXE_LINKER_FLAGS}")

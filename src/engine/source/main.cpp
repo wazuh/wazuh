@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <algorithm>
 #include <csignal>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -10,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <sys/resource.h>
 
 #include <agentcache/agentMetadataCache.hpp>
@@ -123,6 +125,37 @@ std::filesystem::path internalOptionsPath()
                ? base::process::getWazuhHome() / "etc/wazuh-manager-internal-options.conf"
                : std::filesystem::path(std::string(base::managerConfig::MANAGER_CONF_DIR))
                      / "wazuh-manager-internal-options.conf";
+}
+
+/// Turn on jemalloc's background purge threads, so the memory the engine frees while idle goes back to the system.
+/// Called once the process is daemonized: a thread does not survive fork(), so background_thread set before the
+/// double fork (MALLOC_CONF, malloc_conf) leaves the daemon with the option on and no thread running. mallctl is
+/// looked up at run time rather than through jemalloc's header, and only the engine does this: the other manager
+/// daemons keep their allocator settings.
+void enableJemallocBackgroundThread()
+{
+#ifdef WAZUH_ENGINE_JEMALLOC_TUNING
+    using MallctlFn = int (*)(const char*, void*, std::size_t*, void*, std::size_t);
+    const auto mallctl = reinterpret_cast<MallctlFn>(dlsym(RTLD_DEFAULT, "mallctl"));
+    if (mallctl == nullptr)
+    {
+        const char* reason = dlerror();
+        LOG_WARNING("jemalloc: background_thread not enabled, mallctl not found: {}",
+                    reason != nullptr ? reason : "unknown reason");
+        return;
+    }
+
+    bool enable = true;
+    const int rc = mallctl("background_thread", nullptr, nullptr, &enable, sizeof(enable));
+    if (rc != 0)
+    {
+        LOG_WARNING("jemalloc: background_thread not enabled: {}", std::strerror(rc));
+        return;
+    }
+    LOG_INFO("jemalloc: background_thread enabled");
+#else
+    LOG_INFO("jemalloc tuning not applicable in this build");
+#endif
 }
 
 Options parseOptions(int argc, char* argv[])
@@ -314,6 +347,9 @@ int main(int argc, char* argv[])
             _exit(EXIT_FAILURE);
         }
     }
+
+    // After goDaemon(): jemalloc's background threads would not survive its fork()
+    enableJemallocBackgroundThread();
 
     // Load the configuration (types and ranges are checked here, as `-t` does)
     auto confManager = conf::Conf(std::make_shared<conf::FileLoader>(internalOptionsPath()));
