@@ -39,7 +39,7 @@ list(APPEND remoted_flags "-Wl,--wrap,_mdebug2 -Wl,--wrap,_mdebug1 -Wl,--wrap,w_
                             -Wl,--wrap,pthread_mutex_unlock -Wl,--wrap,wdb_get_distinct_agent_groups -Wl,--wrap,unlink -Wl,--wrap,getpid \
                             -Wl,--wrap,w_create_sendsync_payload -Wl,--wrap,w_send_clustered_message \
                             -Wl,--wrap,get_cluster_name -Wl,--wrap,get_node_name -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop \
-                            -Wl,--wrap,w_query_agentd")
+                            -Wl,--wrap,w_query_agentd -Wl,--wrap,legacy_ar_conf_load -Wl,--wrap,legacy_merged_sum")
 
 list(APPEND remoted_names "test_secure")
 list(APPEND remoted_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,accept -Wl,--wrap,close \
@@ -120,6 +120,9 @@ list(APPEND remoted_names "test_request")
 list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,key_lock_read -Wl,--wrap,key_unlock \
                            -Wl,--wrap,w_get_agent_net_protocol_from_keystore \
                            -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,w_query_agentd")
+
+list(APPEND remoted_names "test_legacy_merged_sum")
+list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS}")
 
 list(APPEND remoted_names "test_queue")
 list(APPEND remoted_flags "-Wl,--wrap,rem_inc_recv_discarded -Wl,--wrap,_mdebug2 -Wl,--wrap,_mwarn -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop")

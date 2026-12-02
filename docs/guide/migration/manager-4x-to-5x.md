@@ -85,7 +85,7 @@ The two methods do not keep the same things:
 | Registration date (`dateAdd`) | The time of the import: `POST /agents/insert` accepts none | Kept |
 | Version and OS until the agent reconnects | Empty, status `never_connected` | The 4.x values, status `disconnected` |
 | Group membership | Exactly the 4.x groups, in the 4.x order | Exactly the 4.x groups, from `global.db` |
-| Custom groups' `agent.conf` | Kept | Kept |
+| Custom groups' `agent.conf` | Kept, re-formatted by the API: a hand-edited file changes, and its 4.x agents reload once ([why](agent-groups-migration.md#4x-agents-keep-their-configuration-when-their-group-is-unchanged)) | Kept byte for byte |
 | `default` group's `agent.conf` | Appended to the 5.0 one when the 4.x one sets anything | Appended by hand ([Groups](#groups)) |
 | SCA policies in a group folder | Kept when the group's `agent.conf` loads them | Kept, with the whole folder |
 | Other files in a group folder | Named in the review, left behind | Kept, with the whole folder |

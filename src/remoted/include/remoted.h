@@ -62,6 +62,7 @@ typedef struct pending_data_t
     char* message;
     char* group;
     os_md5 merged_sum;
+    os_md5 legacy_merged_sum;  ///< merged_sum in the 4.x layout, accepted from 4.x agents
     os_md5 last_reported_merged_sum;
     int changed;
 } pending_data_t;
