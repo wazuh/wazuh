@@ -244,6 +244,7 @@ def test_indexer_passes_each_node_to_the_client():
     async_opensearch.assert_called_once_with(
         hosts=nodes,
         http_compress=True,
+        use_ssl=True,
         timeout=30,
         http_auth=("wazuh-manager", "wazuh-manager"),
         ssl_context=ssl_context,
@@ -265,6 +266,30 @@ def test_indexer_requires_ssl_context_for_a_tls_node():
         Indexer(hosts=nodes, user="wazuh-manager", password="wazuh-manager")
 
     assert "SSL context required" in error.value.remediation
+
+
+def test_indexer_node_without_use_ssl_uses_tls():
+    """A node that does not set "use_ssl" uses TLS, so it needs the TLS context."""
+    with patch("wazuh.core.indexer.indexer.AsyncOpenSearch"), pytest.raises(WazuhIndexerError) as error:
+        Indexer(hosts=[{"host": "node1", "port": 9200}], user="wazuh-manager", password="wazuh-manager")
+
+    assert "SSL context required" in error.value.remediation
+
+
+@pytest.mark.parametrize("node, scheme", [
+    ({"host": "node1", "port": 9200}, "https"),
+    ({"host": "node1", "port": 9200, "use_ssl": True}, "https"),
+    ({"host": "node1", "port": 9200, "use_ssl": False}, "http"),
+], ids=["absent", "true", "false"])
+def test_indexer_node_connection_scheme(node, scheme):
+    """The connection opensearch-py builds for each node follows its "use_ssl", TLS when absent."""
+    indexer = Indexer(hosts=[node], user="wazuh-manager", password="wazuh-manager",
+                      ssl_context=ssl.create_default_context())
+
+    connection = indexer._client.transport.connection_class(
+        **{**indexer._client.transport.kwargs, **node}
+    )
+    assert connection.host == f"{scheme}://node1:9200"
 
 
 @pytest.mark.asyncio

@@ -222,8 +222,8 @@ class Indexer:
     Parameters
     ----------
     hosts : List[dict]
-        opensearch-py nodes of the Wazuh Indexer: "host" and "port", plus "use_ssl" and
-        "url_prefix" for each node that needs them.
+        opensearch-py nodes of the Wazuh Indexer: "host" and "port", plus "use_ssl"
+        (True when absent) and "url_prefix" for each node that needs them.
     user : str, optional
         Username for authentication. Defaults to an empty string.
     password : str, optional
@@ -276,6 +276,8 @@ class Indexer:
         parameters = {
             "hosts": self.hosts,
             "http_compress": True,
+            # Default for every node; a node's own "use_ssl" overrides it.
+            "use_ssl": True,
             "timeout": 30,
         }
 
@@ -286,7 +288,7 @@ class Indexer:
                 2201, None, "'user' and 'password' are required"
             )
 
-        if any(node.get("use_ssl") for node in self.hosts):
+        if any(node.get("use_ssl", True) for node in self.hosts):
             # Use cached SSL context (verification settings are already configured in the context)
             if self.ssl_context:
                 parameters["ssl_context"] = self.ssl_context
