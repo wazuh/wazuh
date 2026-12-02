@@ -230,6 +230,22 @@ async def test_get_indexer_client_keeps_the_host_path(host, node):
     assert create_indexer.await_args.kwargs["hosts"] == [node]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host, node", [
+    ("https://indexer.example.com", {"host": "indexer.example.com", "port": 443, "use_ssl": True}),
+    ("http://indexer.example.com", {"host": "indexer.example.com", "port": 80, "use_ssl": False}),
+    ("https://gateway.example.com/indexer",
+     {"host": "gateway.example.com", "port": 443, "use_ssl": True, "url_prefix": "/indexer"}),
+    ("https://[fd00::1]", {"host": "fd00::1", "port": 443, "use_ssl": True}),
+    ("http://indexer.example.com:9200", {"host": "indexer.example.com", "port": 9200, "use_ssl": False}),
+], ids=["https", "http", "https-path", "ipv6", "explicit-port"])
+async def test_get_indexer_client_host_without_port_uses_the_scheme_port(host, node):
+    """A host without a port uses its scheme's port, as for the C++ indexer connector, not 9200."""
+    _, create_indexer = await _run_get_indexer_client({}, hosts=(host,), with_create_indexer=True)
+
+    assert create_indexer.await_args.kwargs["hosts"] == [node]
+
+
 def test_indexer_passes_each_node_to_the_client():
     """Each node keeps its own TLS switch and path prefix; the TLS context is shared by all of them."""
     nodes = [

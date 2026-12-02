@@ -562,7 +562,13 @@ async def get_indexer_client() -> AsyncIterator[Indexer]:
                     extra_message=f"Invalid host URL at position {i}: {hosts_raw[i]}",
                 )
             scheme = p.scheme.lower()
-            node = {"host": p.hostname, "port": p.port, "use_ssl": scheme == "https"}
+            # Without a port, the scheme's own port, as curl uses for the C++ indexer connector;
+            # opensearch-py would otherwise default a node to 9200.
+            node = {
+                "host": p.hostname,
+                "port": p.port or (443 if scheme == "https" else 80),
+                "use_ssl": scheme == "https",
+            }
             # A bare "/" is no prefix: opensearch-py would keep it and request "//<path>".
             if p.path.strip("/"):
                 node["url_prefix"] = p.path
