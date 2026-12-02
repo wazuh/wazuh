@@ -20,20 +20,31 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
+#include <vector>
 
 #include "types.hpp"
 
 namespace indexer_client
 {
     /// Upper bound of an action line's fixed bytes (`{"update":{"_index":"` + `","_id":"` + `"}}\n` = 34,
-    /// `src/write/encoding.cpp` INDEX/DELETE/UPDATE_PREFIX, ID_INFIX, ACTION_SUFFIX), with room to spare.
+    /// or 58 with `,"retry_on_conflict":` and its at most 3 digits; `src/write/encoding.cpp`
+    /// INDEX/DELETE/UPDATE_PREFIX, ID_INFIX, ACTION_SUFFIX, ID_CLOSE, RETRY_INFIX, RETRY_ACTION_SUFFIX), with room to
+    /// spare. Checked by a static_assert in `encoding.cpp`.
     constexpr std::size_t CHUNK_ACTION_FRAME_BYTES {64};
 
-    /// Upper bound of the scripted line's fixed bytes of an IndexVersionedScript (`encoding.cpp` SCRIPT_OPEN, the
-    /// source, SCRIPT_PARAMS, SCRIPT_VERSION, SCRIPT_DOC, SCRIPT_UPSERT, SCRIPT_TAIL: 272 B with V1_GUARD_SOURCE,
-    /// 473 B with SKIP_UNCHANGED_SOURCE).
+    /// Upper bound of the scripted line's fixed bytes of an IndexVersionedScript with WriteMode::Replace or
+    /// WriteMode::SkipUnchanged (`encoding.cpp` SCRIPT_OPEN, the source, SCRIPT_PARAMS, SCRIPT_VERSION, SCRIPT_DOC,
+    /// SCRIPT_UPSERT, SCRIPT_TAIL: 272 B with V1_GUARD_SOURCE, 473 B with SKIP_UNCHANGED_SOURCE). Checked by a
+    /// static_assert in `encoding.cpp`.
     constexpr std::size_t CHUNK_VERSIONED_FRAME_BYTES {512};
+
+    /// Upper bound of the scripted line's fixed bytes of a WriteMode::ReplacePreserving write, either kind: the
+    /// longest Painless source (`src/write/encoding.hpp` PRESERVE_VERSIONED_SOURCE) and the script frame with
+    /// `"doc_version":`, the `,` before `"paths":`, and the empty upsert `{}` (about 825 B). The paths and the
+    /// version digits are not included. Checked by a static_assert in `encoding.cpp`.
+    constexpr std::size_t CHUNK_PRESERVING_FRAME_BYTES {1024};
 
     /**
      * @brief Per-worker chunk cap: 0.8 · quota / (2 · lanes), so every lane can hold an open and a pending chunk.
@@ -72,11 +83,31 @@ namespace indexer_client
         return size;
     }
 
+    /// `params.paths` as the encoder frames it (`[["a","b"],["c"]]`), bounded from above: each path escaped, its
+    /// `[""]`, a comma, and every `.` turned into `","`.
+    inline std::size_t preservedPathsSizeBound(const std::vector<std::string>& paths)
+    {
+        std::size_t size = 2; // The outer [].
+        for (const auto& path : paths)
+        {
+            const auto dots = static_cast<std::size_t>(std::count(path.begin(), path.end(), '.'));
+            size += 5 + escapedSizeBound(path) + 2 * dots;
+        }
+        return size;
+    }
+
     /**
      * @brief What the library will charge for @p op (payload + the per-op result reserve), never less.
      *
-     * Delete: the action line alone. IndexVersionedScript: everything lives in the head, the document twice plus the
-     * v1 script. Any other kind: action line + body + '\n' + the body's heap slack (taken as its whole capacity).
+     * Every kind pays the action line, `retry_on_conflict` at its widest included. Then:
+     * - Delete: nothing else.
+     * - IndexVersionedScript with WriteMode::Replace: everything lives in the head, the version, the v1 script and
+     *   the document twice (`params.doc` and the upsert).
+     * - WriteMode::ReplacePreserving (Index or IndexVersionedScript): everything lives in the head, the document
+     *   once (the upsert is `{}`), the longest preserving script, the framed paths and the version.
+     *   A plain Index may instead be sent as a plain `index` line (the too-large fallback), charged as the default
+     *   below: it pays the larger of both.
+     * - Any other kind: action line + body + '\n' + the body's heap slack (taken as its whole capacity).
      *
      * @param op The operation, as it will be added.
      * @param resultReserve Bytes the library charges per op besides its payload (`src/write/bucket.hpp`
@@ -86,13 +117,21 @@ namespace indexer_client
     {
         std::size_t bytes = CHUNK_ACTION_FRAME_BYTES + op.index.size() + escapedSizeBound(op.id) +
                             static_cast<std::size_t>(resultReserve);
+        const std::size_t plain = op.body.capacity() + 1;
+        if (op.mode.kind == WriteMode::Kind::ReplacePreserving &&
+            (op.kind == Op::Kind::Index || op.kind == Op::Kind::IndexVersionedScript))
+        {
+            const std::size_t scripted = CHUNK_PRESERVING_FRAME_BYTES + op.version.size() +
+                                         preservedPathsSizeBound(op.mode.preservedPaths) + op.body.size();
+            return bytes + (op.kind == Op::Kind::Index ? std::max(scripted, plain) : scripted);
+        }
         switch (op.kind)
         {
             case Op::Kind::Delete: break;
             case Op::Kind::IndexVersionedScript:
                 bytes += CHUNK_VERSIONED_FRAME_BYTES + op.version.size() + 2 * op.body.size();
                 break;
-            default: bytes += op.body.capacity() + 1; break;
+            default: bytes += plain; break;
         }
         return bytes;
     }

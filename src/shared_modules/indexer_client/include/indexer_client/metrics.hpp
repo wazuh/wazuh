@@ -45,6 +45,12 @@
 // the document (an earlier attempt of the same bulk was applied after a timeout or a connection loss), so it was not
 // indexed twice. Every resolution path counts it alike (submit, post, Group).
 //
+// PRESERVING FALLBACKS. preservingFallbacks counts the Index + WriteMode::ReplacePreserving ops admitted as a plain
+// `index` because their scripted form did not fit bulk.maxBytes while the plain form was admitted (their preserved
+// paths are not kept on that write). Counted once per op at its admission, on every admission path (submit, post,
+// Group): a refused attempt is not counted, an admitted one is even if it is dropped or abandoned before it is sent. A
+// rate-limited WARN names the bucket, the index and the `_id` (truncated).
+//
 // QUERIES. responseBytesInFlight = Σ body bytes of query HttpResults delivered to the query engine and not yet
 // returned to the consumer (classification + DOM); peakResponseBytesInFlight is its process-wide maximum. There is no
 // global charge for them: the gauge makes the memory that reads hold observable.
@@ -150,7 +156,8 @@ namespace indexer_client
         std::array<std::uint64_t, static_cast<std::size_t>(RejectCause::Count)> rejected {};
         std::array<std::uint64_t, static_cast<std::size_t>(DropCause::Count)> dropped {};
         std::uint64_t ok {0};
-        std::uint64_t deduplicated {0}; ///< Of `ok`: 409s of IndexDataStream ops with `_id` (DEDUPLICATED).
+        std::uint64_t deduplicated {0};        ///< Of `ok`: 409s of IndexDataStream ops with `_id` (DEDUPLICATED).
+        std::uint64_t preservingFallbacks {0}; ///< Preserving ops admitted as a plain `index` (PRESERVING FALLBACKS).
         std::array<std::uint64_t, static_cast<std::size_t>(FailCause::Count)> failed {};
         std::array<std::uint64_t, static_cast<std::size_t>(RetryCause::Count)> retries {};
         std::uint64_t lateResults {0};

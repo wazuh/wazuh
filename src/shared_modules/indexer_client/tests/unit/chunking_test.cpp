@@ -92,3 +92,24 @@ TEST(ChunkingTest, EstimateChargeTakesTheReserveAsGiven)
     const auto index = op(Op::Kind::Index, "idx", "id", "{}");
     EXPECT_EQ(estimateCharge(index, 0) + 4096U, estimateCharge(index, 4096));
 }
+
+TEST(ChunkingTest, FallbackChargeCoversSpareCapacity)
+{
+    // A preserving Index whose body has 64 KiB of spare capacity may be admitted as a plain `index` line, charged by
+    // that capacity: the estimate takes the larger of the scripted bound and that plain charge.
+    auto preserving = op(Op::Kind::Index, "idx", "id", "{}");
+    preserving.mode.kind = WriteMode::Kind::ReplacePreserving;
+    preserving.mode.preservedPaths = {"wazuh.case"};
+    preserving.body.reserve(64 * 1024);
+    const std::string plainLine = R"({"index":{"_index":"idx","_id":"id"}})"
+                                  "\n";
+    const auto plainCharge = plainLine.size() + preserving.body.capacity() + 1U + RESERVE;
+    EXPECT_GE(estimateCharge(preserving, RESERVE), plainCharge);
+    // frame 64 + index 3 + id 2 + reserve + the plain form's capacity + '\n' (above the scripted bound here)
+    EXPECT_EQ(64U + 3U + 2U + RESERVE + preserving.body.capacity() + 1U, estimateCharge(preserving, RESERVE));
+
+    // The same op without spare capacity: the scripted bound (frame 1024 + the framed path + the body once) wins.
+    auto tight = op(Op::Kind::Index, "idx", "id", "{}");
+    tight.mode = preserving.mode;
+    EXPECT_GT(estimateCharge(tight, RESERVE), 64U + 3U + 2U + RESERVE + 1024U);
+}

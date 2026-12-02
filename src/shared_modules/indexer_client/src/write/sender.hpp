@@ -87,8 +87,10 @@
 //              per item:
 //              Ok / NotFound ⇒ Ok with its outcome; Conflict ⇒ by the op's effective policy (OpState::conflictRetry):
 //              Success ⇒ Ok keeping 409 and the type, Retry ⇒ requeue {true, Backoff} with lastError
-//              {VersionConflict, 409, type, reason}; item Retry ⇒ requeue {true, Backoff} with the item's error; both
-//              kinds of requeue in one call for the batch; Permanent ⇒ Failed(ItemPermanent, status, type, reason).
+//              {VersionConflict, 409, type, reason}, a conflict requeue (RequeueOp::conflict: past the op's
+//              maxConflictRequeues it comes back exhausted); item Retry ⇒ requeue {true, Backoff} with the item's
+//              error; both kinds of requeue in one call for the batch; Permanent ⇒ Failed(ItemPermanent, status, type,
+//              reason).
 // A 2xx of a request sent after the node's burst marker counts a clean send; paceRelaxAfter clean sends halve
 // the pace (cleanSends = 0) and a pace below paceInitial becomes 0. A 2xx NEVER shortens a notBefore or a nextSendAt in
 // force. RequeueResult.exhausted ⇒

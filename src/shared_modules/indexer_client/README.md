@@ -551,7 +551,9 @@ queues and hands them to an internal sink. The production sink is the [bulk send
 ### Encoding per kind
 
 `encode(Op&&, const ConflictPolicy&, bool trustedBody = false, HeadTable* heads = nullptr)` (`src/write/encoding.hpp`, normative
-for the details below) runs in `submit`, `post` and in `Group::add`, on the producer's thread, once; those pass the bucket's
+for the details below) runs in `submit`, `post` and in `Group::add`, on the producer's thread, once per op, except an `Index` +
+`ReplacePreserving` op whose size bound exceeds `bulk.maxBytes`, encoded twice: the size probe (the op with a `{}` body), then the
+op itself as a script or in its plain form (**Plain fallback at admission** below); those pass the bucket's
 `BucketSpec::trustedBodies` and the write path's `HeadTable`. The result is the operation's NDJSON lines (each ends in `\n`) as an
 `Encoded{head, cachedHead, body}`: on the wire the operation is `headView()` + `body` + `\n` (the `\n` only with a
 body; `appendWire`), `wire()` is its exact size on the wire, and a retry re-sends them without re-encoding. `headView()` is the
@@ -576,8 +578,9 @@ it.
   `appendEscaped` like the `Index` line; `body` as above. That line is never shared: it is not cached per thread and never enters the
   `HeadTable`, so a thread that alternates ops with and without an id for the same index keeps the shared line for the ones without
   (`cachedHead` is `nullptr` only for the ones with an id). A resend carries the same line, byte for byte, with the same `_id`.
-- The update kinds (`IndexVersionedScript`, every `ReplacePreserving`) and `Delete`: `head` holds every line (the update kinds copy
-  the document twice, which is their wire format) and `body` is empty.
+- The update kinds (`IndexVersionedScript`, every `ReplacePreserving`) and `Delete`: `head` holds every line (`IndexVersionedScript`
+  with `Replace` copies the document twice, which is its wire format; a `ReplacePreserving` write carries it once, its upsert being
+  `{}`) and `body` is empty.
 
 On success `op.body` is left empty (moved from, or freed for the update kinds); on failure `op` is untouched. The shapes are
 byte-for-byte the v1's (`indexerConnectorSyncImpl.hpp` of the deleted v1 library):
@@ -590,8 +593,8 @@ byte-for-byte the v1's (`indexerConnectorSyncImpl.hpp` of the deleted v1 library
 | `Delete` | `{"delete":{"_index":"<i>","_id":"<id>"}}` (one line, no body) |
 | `IndexVersionedScript` | `{"update":{"_index":"<i>","_id":"<id>"<R>}}` + `{"script":{...,"params":{"doc_version":<version>,"doc":<body>}},"upsert":<body>,"scripted_upsert":true}`; the Painless source keeps the document unless `document_version` is older, then sets `ctx.op = 'none'`; the document travels twice |
 | `IndexVersionedScript` + `SkipUnchanged` | as `IndexVersionedScript`, with `SKIP_UNCHANGED_SOURCE` as the Painless source: the same version guard, and a document identical to the stored one sets `ctx.op = 'none'` too. The two documents are compared only when their `state.document_version` are equal, and a missing document is created without comparing |
-| `Index` + `ReplacePreserving` | `{"update":{"_index":"<i>","_id":"<id>"<R>}}` + `{"script":{"source":"<PRESERVE_SOURCE>","lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":<body>,"scripted_upsert":true}` |
-| `IndexVersionedScript` + `ReplacePreserving` | as above with `"<PRESERVE_VERSIONED_SOURCE>"` and `"params":{"doc_version":<version>,"paths":<P>,"doc":<body>}` |
+| `Index` + `ReplacePreserving` | `{"update":{"_index":"<i>","_id":"<id>"<R>}}` + `{"script":{"source":"<PRESERVE_SOURCE>","lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":{},"scripted_upsert":true}`; the document travels once |
+| `IndexVersionedScript` + `ReplacePreserving` | as above with `"<PRESERVE_VERSIONED_SOURCE>"` and `"params":{"doc_version":<version>,"paths":<P>,"doc":<body>}`; the document travels once |
 
 `<R>` is `,"retry_on_conflict":<n>` and appears only on the `update` actions (`IndexVersionedScript` and every `ReplacePreserving`
 line) and only when the effective [conflict policy](#conflict-policy) is `Retry`; with `Success` the line is the plain one (v1
@@ -599,8 +602,10 @@ parity). An `index`, `create` or `delete` line never carries it (OpenSearch answ
 paths in the given order, each an array of its segments, e.g. `[["case"],["a","b"]]`.
 
 **`ReplacePreserving`.** It is admitted only for `Index` and `IndexVersionedScript`; with `Delete`, `IndexAutoId` or
-`IndexDataStream` the op is `InvalidArgument` (`mode: ...`). The document travels twice, as in `IndexVersionedScript`: once in
-`params.doc` and once as `upsert` (a missing document is created by running the script on the upsert). The two Painless sources are
+`IndexDataStream` the op is `InvalidArgument` (`mode: ...`). The document travels **once**, in `params.doc`; the `upsert` is the
+constant empty object `{}` (`EMPTY_UPSERT`, `src/write/encoding.cpp`), so a missing document is created by running the script on that
+empty upsert, which yields the same document as sending the body as the upsert (checked against a real OpenSearch, `OpenSearchPreserve.*`).
+Only `IndexVersionedScript` with `Replace` still sends the document twice. The two Painless sources are
 **constants** exported by `encoding.hpp` (`PRESERVE_SOURCE`, `PRESERVE_VERSIONED_SOURCE`): OpenSearch caches the compiled script per
 source, so the paths travel in `params.paths`, never inside the source. Semantics, in this order:
 
@@ -610,6 +615,51 @@ source, so the paths travel in `params.paths`, never inside the source. Semantic
 3. `ctx._source` becomes a copy of `params.doc` (fields the agent no longer sends disappear; `params.doc` itself is never mutated);
 4. every path that was present is restored, copying each intermediate map before the `put`: the stored value wins over the agent's
    at that path. An absent path leaves the agent's value (or nothing).
+
+**Size against the plain versioned write.** The constant source of a versioned preserving write is longer than the
+`IndexVersionedScript` + `Replace` one, but it carries the body once. A versioned preserving write is no larger on the wire than the
+versioned `Replace` of the same op when the body is at least the crossover
+Δ = |`PRESERVE_VERSIONED_SOURCE`| − |`V1_GUARD_SOURCE`| + 1 + |`"paths":`| + |`<P>`| + 2 bytes, 571 bytes for one path `wazuh.case`
+(it does not depend on the action line nor on the version digits). Below Δ the preserving write is larger, so an op that fitted
+`bulk.maxBytes` as a versioned `Replace` can be refused `PayloadTooLarge` at the same cap. Against the previous preserving shape
+(the document twice) every preserving write is now smaller by the body size minus 2 bytes.
+
+*The bound for the Inventory Sync headers.* Its upserts are `ReplacePreserving` writes of `wazuh.case`, versioned
+(`IndexVersionedScript`) when the agent sends a positive `version`, with the adapter's `Retry{5}`, so the numbers below are what
+it meets. The headers are the allowlisted `wazuh-states-*` indices (the longest,
+`wazuh-states-inventory-browser-extensions`, is 41 bytes), an `_id` `{cluster}_{agent(3)}_{document id}` that the module refuses
+above 512 bytes (raw bytes, before JSON escaping), a decimal `version` of 1 to 19 digits (the encoder accepts a canonical integer
+up to `INT64_MAX`, 9223372036854775807) and `retry_on_conflict` 5. With an `_id` of 512 bytes that needs no escaping, the action
+line is 609 bytes; with it, the versioned `Replace` wire is 882 to 900 bytes of fixed overhead plus **twice** the body, and the
+versioned preserving wire is 1435 to 1453 bytes plus `<P>` (18 bytes for `wazuh.case`) plus the body **once**. Escaping widens
+the `_id` on the wire (`appendEscaped`, `src/write/encoding.cpp`): `"`, `\` and the five short escapes (`\b`, `\f`, `\n`, `\r`,
+`\t`) take 2 bytes each, every other control byte below 0x20 takes 6 (`\u00XX`), so the upper bound is an `_id` of 6 × 512 =
+3072 wire bytes: an action line of 3169 bytes, a versioned `Replace` overhead of 3442 to 3460 bytes and a versioned preserving
+one of 3995 to 4013 bytes plus `<P>`. The difference does not depend on the header, so Δ above holds (571 bytes for
+`wazuh.case`): for a body below Δ, a versioned preserving write is larger than the `Replace` and is refused `PayloadTooLarge`
+when `bulk.maxBytes` lies between the two wires. The effective cap of the inventory bucket is
+`indexer_sync_connector_max_bulk_size` (4096 bytes to 100 MiB, default 10 MiB), clipped to quota − `RESULT_RESERVE` (2048) − 1 MiB
+when the quota the runtime's global cap leaves it (at least 64 MiB, or the cap + `RESULT_RESERVE` + 1 MiB if larger) does not
+hold the cap. The runtime refuses a bucket whose `bulk.maxBytes + RESULT_RESERVE` exceeds its `quotaBytes`, or whose
+`quotaBytes` exceeds the global quota. The plain fallback below is for `Index` only, so a versioned preserving write has none.
+
+**Plain fallback at admission.** `encodeForAdmission` (`src/write/group.hpp`, `.cpp`) runs in `submit`, `post` and `Group::add` in place
+of `encode`. For an `Index` + `ReplacePreserving` op **only** (never `IndexVersionedScript`), whose scripted wire would exceed
+`bulk.maxBytes`, it admits the op as the plain `Index` line when that plain form fits `bulk.maxBytes`; the plain form is then admitted like
+any op, so its charge plus `RESULT_RESERVE` must be admissible by the bucket (its quota and the global cap). Two refusals differ.
+A **size** refusal is `PayloadTooLarge`, as before: neither form fits `bulk.maxBytes`, or the plain form's charge plus
+`RESULT_RESERVE` is above the bucket's `quotaBytes` or the global cap, so the op could never be admitted. **Queue pressure** is
+not a size refusal: when the plain form would fit an empty bucket but there is no room now, the bucket's
+[overflow policy](#overflow-policies) applies to it as to any op (`Reject` refuses it `QueueFull`, `Block` waits, `DropNewest`
+drops it, `DropOldest` evicts queued ops to admit it; in `Group::add` both drop policies refuse as `Reject`). The op is validated
+first (an invalid op fails as always, never replaced), and an op whose size bound is at most `bulk.maxBytes` skips the size probe.
+What is lost: the preserved paths **of that write** (the stored values at those paths are overwritten by the body, as with `Replace`).
+The plain line carries no `retry_on_conflict` (an `index` action never does) and no version, and the client-side conflict policy
+stays the op's effective one. The decision is made once, at admission: a 413 from a node never triggers a plain resend; it is split
+and retried as any other write. Once the op is admitted in its plain form, the bucket's `preserving_fallbacks` counter
+([Catalog](#catalog)) moves and a WARN is logged at most once per `log_summary_interval_ms` ([Log lines](#log-lines)). Both count
+**admissions**, not writes sent: an op admitted plain and later dropped (evicted by `DropOldest`), cancelled, failed or left in
+an abandoned group still counts; one refused or dropped on arrival (`DropNewest`) does not.
 
 **Caveat.** The in-process fake indexer does not run Painless: the tests freeze the bytes of both shapes and check the
 outcomes the sender maps (`updated`, `noop`, `created`), but the preservation itself is proven only against a real OpenSearch.
@@ -643,6 +693,16 @@ when it is admitted.
 `onConflict.retryOnConflict`) and in the bucket's spec (registration refuses it). `Retry` on `create`
 (`IndexDataStream`), `IndexAutoId` or `Index`/`Delete` is accepted but only changes how a 409 item is treated: for `create` the 409
 means "the document exists", so retrying it can never succeed and is useless.
+
+**`maxConflictRequeues`** (`ConflictPolicy`, only with `Retry`; ignored with `Success`) caps how many times the client requeues an op
+whose item survived the node's own `retry_on_conflict` with a 409. Unset means no cap of its own (the bucket's `RetryPolicy` still
+applies); `0` means the first surviving 409 ends the op; `N` allows at most `N` requeues caused by a 409 of that op. Requeues for other
+causes (429, 503, a failed bulk) are not counted. Past the cap the op ends `Failed(RetryExhausted)` carrying the last 409, never `Ok`;
+a cancellation or a close that happens first wins. Implementation: the sender flags a requeue that comes from a 409 item
+(`RequeueOp::conflict`, `src/write/sender.cpp`); `Bucket::requeue` counts only those flagged requeues in `OpState::conflictRequeues`
+against `OpState::maxConflictRequeues` (set from the effective policy by `OpState::applyConflictPolicy`, so only a `Retry` op has a cap),
+checking cancellation and close first, and the cap together with `maxAttempts` and `maxDuration`. The cap is per op, whether the policy
+comes from `Op::onConflict` or from the bucket.
 
 **Deduplicated 409.** A `create` carrying an `_id` (`IndexDataStream` with an `id`) that the indexer answers with a 409
 `version_conflict_engine_exception` means the document is already there, typically because an earlier attempt of the same bulk was applied
@@ -766,8 +826,10 @@ When the charge does not fit, the bucket's `Overflow` decides:
 ### Staged admission of `post`
 
 A bucket with `Overflow::DropNewest` that is not `ordered` (the engine's `events` and `raw` buckets) admits the `post()`
-calls without a tag in batches. Everything else admits operation by operation as above: `submit()`, a group's
-`add()`, a `post()` with a tag (so `cancel(tag)` sees it) and every `post()` on another policy or an ordered bucket.
+calls without a tag in batches, except a preserving op written plain (its fallback is counted only once admitted:
+**Plain fallback at admission** under [Encoding per kind](#encoding-per-kind)). Everything else admits operation by
+operation as above: `submit()`, a group's `add()`, a `post()` with a tag (so `cancel(tag)` sees it), that plain op and
+every `post()` on another policy or an ordered bucket.
 
 - **Stripes.** The bucket has `K = max(1, min(64, 2 x hardware_concurrency()))` stripes; each producer thread always uses the
   same one. A staged `post()` takes only its stripe's mutex. The stripe is flushed with **one** take of the bucket's mutex
@@ -1814,7 +1876,7 @@ buckets of one client whose sanitized names are equal. The set of names is there
 
 ### Catalog
 
-Counts per prefix: bucket 52, client 3, runtime 7, query 8, PIT 10, node 31. Source = the field of the snapshot type.
+Counts per prefix: bucket 53, client 3, runtime 7, query 8, PIT 10, node 31. Source = the field of the snapshot type.
 
 **Bucket**, prefix `indexer_client.bucket.<consumer>.<bucket>.` (`BucketMetrics`):
 
@@ -1825,6 +1887,7 @@ Counts per prefix: bucket 52, client 3, runtime 7, query 8, PIT 10, node 31. Sou
 | `dropped.<cause>` (4) | counter | `dropped[DropCause]` |
 | `ok` | counter | `ok` |
 | `deduplicated` | counter | `deduplicated` |
+| `preserving_fallbacks` | counter | `preservingFallbacks`: preserving writes admitted as a plain `index` because their scripted form did not fit `bulk.maxBytes` |
 | `failed.<cause>` (7) | counter | `failed[FailCause]` |
 | `retries.<cause>` (5) | counter | `retries[RetryCause]` |
 | `late_results` | counter | `lateResults` |
@@ -1916,6 +1979,7 @@ compare-and-swap crossed the threshold claims the line with an `exchange`, so a 
 |---|---|---|
 | WARN | `Indexer client bucket '<consumer>/<bucket>' reached 80% of its quota (<charge> of <quota> bytes charged).` | The bucket's charge crosses 0.8 × quota upwards |
 | WARN | `Indexer client bucket '<consumer>/<bucket>' has no room for new operations (<charge> of <quota> bytes charged): its overflow policy '<policy>' applies.` | The first admission **the bucket's own quota** refuses and resolves by overflow: a `QueueFull` refusal, `DropNewest`, a `DropOldest` eviction or a `Block` that has to wait. A refusal of the global cap logs the global line below, never this one |
+| WARN | `Indexer client bucket '<consumer>/<bucket>': <n> preserving write(s) did not fit bulk.maxBytes as a script and were admitted as a plain index, without keeping their preserved paths (the latest: index '<index>'[ (truncated, <n> bytes)], _id '<id>'[ (truncated, <n> bytes)]).` | An `Index` + `ReplacePreserving` op was admitted through the [plain fallback](#encoding-per-kind); `<n>` is the fallbacks since the previous such line, the index and `_id` those of the latest (each printed sanitized and truncated to 64 bytes). Logs again after at least `log_summary_interval_ms` since the previous one, and only when another fallback arrives: the fallbacks of a burst after its first line wait for the next one, so `<n>` can lag; the sustained signal is the `preserving_fallbacks` counter |
 | WARN | `Indexer client global quota reached 80% (<charge> of <cap> bytes charged).` | The global charge crosses 0.8 × `global_quota_bytes` upwards |
 | WARN | `Indexer client global quota is full (<charge> of <cap> bytes charged): every bucket applies its overflow policy.` | The first admission the global cap refuses |
 | WARN | `Indexer client bucket '<consumer>/<bucket>' got an ambiguous HTTP <status> for a bulk of <n> operations: they failed without being resent (onAmbiguous5xx = fail); the indexer may have applied them.` — or, for a response over the cap, `... got a response over max_response_bytes for a bulk of <n> operations: ...` (same tail) | The first `Failed(Ambiguous)` of the bucket after a 2xx `_bulk` (or since its creation); re-armed by the next 2xx `_bulk`. See [Ambiguous 5xx](#ambiguous-5xx) |
@@ -1946,7 +2010,7 @@ began is not kept: its activity since the previous summary is not logged. The en
 (`EngineIndexerRuntime::finishStop()`), so its Client is still registered then. The summary body has its own mutex, so a timer run still in
 progress and the final one may overlap. Limiter changes (window, target, pace) stay at DEBUG.
 
-**What is never logged at INFO or above:** a document body, a `reason`, an id or a URL, except the 16-byte prefix of a PIT id in the PIT WARN. The summary's only free text from
+**What is never logged at INFO or above:** a document body, a `reason`, an id or a URL, except the 16-byte prefix of a PIT id in the PIT WARN and the index and `_id` of the preserving-fallback WARN, each printed sanitized (control bytes replaced) and truncated to 64 bytes, so up to 64 bytes of each identifier remain visible. The summary's only free text from
 the indexer is the `itemErrorType` token, with control bytes replaced.
 
 **Deviations accepted:**
@@ -1968,9 +2032,10 @@ the bucket's quota; the staging machines (barriers, deadlines) stay in the consu
 | Symbol | Meaning |
 |---|---|
 | `chunkCap(quotaBytes, lanes)` | Per-worker chunk cap, `0.8 * quota / (2 * lanes)` (never below 1; `lanes` 0 counts as 1): every lane can hold an open and a pending chunk. The reserve is a parameter of the caller, not a constant here. |
-| `estimateCharge(op, resultReserve)` | What the library will charge for the op (payload plus the per-op result reserve, `RESULT_RESERVE_BYTES`), never less. `Delete`: the action line alone; `IndexVersionedScript`: the document twice plus the script; any other kind: action line + body + `'\n'` + the body's heap slack (its whole capacity). |
+| `estimateCharge(op, resultReserve)` | What the library will charge for the op (payload plus the per-op result reserve, `RESULT_RESERVE_BYTES`), never less. `Delete`: the action line alone; `IndexVersionedScript` with `Replace`: the document twice plus the script; `ReplacePreserving`: the document once plus the longest preserving script, the version digits and the framed paths, and for a plain `Index` the larger of that and the plain form (the [fallback](#encoding-per-kind) may send either); any other kind: action line + body + `'\n'` + the body's heap slack (its whole capacity). |
 | `escapedSizeBound(id)` | Upper bound of the `_id` once [escaped](#encoding-per-kind): 2 bytes for `"` and `\`, at most 6 for any other control character. |
-| `CHUNK_ACTION_FRAME_BYTES` (64), `CHUNK_VERSIONED_FRAME_BYTES` (512) | Upper bounds of the fixed bytes of an action line and of an `IndexVersionedScript` head (`src/write/encoding.cpp`); if the encoder grows past them, `estimateCharge` under-reports. |
+| `preservedPathsSizeBound(paths)` | Upper bound of `params.paths` as framed (`[["a","b"],["c"]]`): 2 for the outer brackets, then per path 5 plus its escaped size plus 2 per `.` |
+| `CHUNK_ACTION_FRAME_BYTES` (64), `CHUNK_VERSIONED_FRAME_BYTES` (512), `CHUNK_PRESERVING_FRAME_BYTES` (1024) | Upper bounds of the fixed bytes of an action line, of an `IndexVersionedScript` + `Replace` head and of a `ReplacePreserving` head (longest source plus frames, about 825 B, paths and version digits apart); `static_assert`s in `src/write/encoding.cpp` fail the build if the encoder grows past them, so `estimateCharge` cannot under-report. |
 
 **`metricsSlot.hpp`** is the pull-metrics source of a consumer: `MetricsSlot(maxAge, prefixes)` holds its `Client`
 **weakly** (a scrape never keeps a closed `Client` alive; without a live one the bucket values read 0) and, optionally, the process's
@@ -2137,11 +2202,11 @@ installed through `WritePath::setSink`, a callback result log). Every case ends 
 
 | File | Cases |
 |---|---|
-| `writeEncoding_test.cpp` | `EncodingPerKind`, `EncodingRejectsInvalid`, `EncodingConflictRetryLine`, `EncodingPreservingShapes` (the frozen byte vectors), `EncodingPreservingRejects`, `SubmitCarriesReason`, `WriteInternalErrorTest.EncodeSizeMismatchRefusedNotAborted` |
+| `writeEncoding_test.cpp` | `EncodingPerKind`, `EncodingRejectsInvalid`, `EncodingConflictRetryLine`, `EncodingPreservingShapes` (the frozen byte vectors), `EncodingPreservingRejects`, `PreservingNotLargerThanTodayAboveDelta` and `VersionedBelowDeltaRefusedAtSameCap` (body-once size against the versioned write, crossover at the pinned Δ), `PreservingFallbackTest.*` (the plain fallback through `submit`, `Group::add`, `post` and striped `post`; never for a versioned op), `BulkTest.PreservingTooLargeFallsBackPlainNotAfter413`, `SubmitCarriesReason`, `WriteInternalErrorTest.EncodeSizeMismatchRefusedNotAborted` |
 | `writeAdmission_test.cpp` | `ChargeIsWireBytesPlusReserve`, `GlobalCapAcrossBuckets`, `OverflowReject`, `OverflowBlockTimeout`, `OverflowDropNewest`, `OverflowDropOldest`, `OverflowBlockWakes`, `BlockedProducerWakesOnClose`, `NoDropWithoutCounter`, `BlockFromRuntimeThreadIsReentrancy`, `PayloadTooLargeAtSubmit`, `WriteInternalErrorTest.BucketDestroyedWithQueuedOpsCompletesThem` and `WriteInternalErrorTest.ForeignBucketResolutionLoggedNotAborted` |
 | `writeScheduler_test.cpp` | `ThresholdsFormBatches`, `DrrNoStarvation`, `DrrShareByWeight`, `DocumentNeverSplitDebtCarries`, `ThreadsStayKPlusMWithBuckets`, `DrrTinyQuantumFastForwards`, `MaxAgeExpiringDuringAPassIsServed`, `DrrDebtBulkReachesMaxBytes`, `DrrDebtShareByWeight`, `DrrDebtKeptWhenEmpty` |
 | `writeClose_test.cpp` | `SubmitRacesClose`, `CloseAndShutdownResolveRetained`, `ShutdownWithHeldBatch`, `DefaultSinkIsTheBulkSender` |
-| `writeReserve_test.cpp` | `ResultReserveMeasured` (allocation counter, five phases; skipped under ASAN/TSAN) |
+| `writeReserve_test.cpp` | `ResultReserveMeasured` (allocation counter, five phases; skipped under ASAN/TSAN), `PreservingSubCapSkipsProbe` (a preserving op under its size bound skips the size probe: fewer allocations than the probed op; skipped under ASAN/TSAN) |
 
 **Classifier and retry lane suites** (component, `tests/component/`; neither needs a real indexer):
 
@@ -2176,7 +2241,7 @@ a node's health on demand; `BulkScript::tooLargeAbove(k)` (`tests/fake/bulkRespo
 
 | File | Cases |
 |---|---|
-| `bulkConflict_test.cpp` | `ConflictRetryThenOk`, `ConflictSuccessKeeps409`, `ConflictRetryExhausts`, `BucketRetryOnWire`, `BucketRetryPolicyRegisters`, `PreservingOutcomes` |
+| `bulkConflict_test.cpp` | `ConflictRetryThenOk`, `ConflictSuccessKeeps409`, `ConflictRetryExhausts`, `BucketRetryOnWire`, `BucketRetryPolicyRegisters`, `ConflictRequeueCapFires`, `ConflictRequeueCap*` (cap 0, N, unset; mixed 409/429; inherited vs explicit policy; fallback item; cancellation), `PreservingConflictThenSuccess`, `PreservingConflictPersists`, `PreservingOutcomes` |
 | `writeGroup_test.cpp` | `GroupHundredOneRejected`, `TwoBuildingGroupsDoNotBlock`, `GroupAddWaitsForCommittedRoom`, `GroupAddTimesOut`, `AbandonedGroupReleases`, `GroupTooLarge`, `CommitFlushesNow`, `GroupItemRetryCompletesOnce`, `GroupAcrossSplit413`, `GroupDropPoliciesRejectLikeReject`, `GroupAfterCloseAndShutdown`, `GroupOutlivesRuntime`, `GroupReservesReturnedWhenBucketDies`, `EmptyCommit`, `GroupStatsInvariant`, `GroupLastAddReason` |
 | `writeReentrancy_test.cpp` | `CallbackBlockingCallsAreReentrancy` (`submit`, `Ticket::wait`, `GroupTicket::wait` and `Group::add` from a callback), `CallbackRequestCloseAndClientDestroy` |
 
@@ -2297,7 +2362,7 @@ Its suites:
 
 | Suite | Covers |
 |---|---|
-| `OpenSearchPreserve.*` | the real Painless of `ReplacePreserving`: nested paths, `noop` by version, `"upsert":{}` creates the same document as `"upsert":<doc>`, two conflicting clients with `Retry` without loss or duplicates; the real Painless of `SkipUnchanged`: an identical document is a `noop`, a changed or newer one is replaced, an older one is a `noop` |
+| `OpenSearchPreserve.*` | the real Painless of `ReplacePreserving`: nested paths, a `wazuh.case` with arbitrary fields kept while everything else is replaced whole, both write kinds created as sent from `"upsert":{}`, the version guard table (`VersionGuard*`), `ConflictAbsorbed` (every agent write applied under concurrent edits) and the observational `ConflictWitness`, `noop` by version, `"upsert":{}` creates the same document as `"upsert":<doc>`, two conflicting clients with `Retry` without loss or duplicates; the real Painless of `SkipUnchanged`: an identical document is a `noop`, a changed or newer one is replaced, an older one is a `noop` |
 | `OpenSearchBulk.*` | per-item results with `errors:false`, deletes |
 | `OpenSearchPit.*` | real expiry yields `PitExpired` on a 404 `search_context_missing_exception`, confirmed delete, slices with the same id |
 | `OpenSearchSizes.*`, `OpenSearchLoad.*` | informative measurements |

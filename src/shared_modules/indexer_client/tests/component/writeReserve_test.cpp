@@ -722,6 +722,54 @@ TEST_F(WriteTest, SubmitAllocationsFused)
 #endif
 }
 
+// A preserving op whose size bound (body, script, index, 6 bytes per `_id` byte, paths, 512 of frames) is at most
+// bulk.maxBytes skips the size probe (a copy of the op and an encode with the smallest body). The same op on a bucket
+// whose maxBytes is just above its scripted wire, below that bound, pays for the probe: it allocates more. Both are
+// admitted as scripts. Mutant: the bound shortcut removed (every unversioned preserving op probed).
+TEST_F(WriteTest, PreservingSubCapSkipsProbe)
+{
+#if !WRITE_RESERVE_COUNTER
+    GTEST_SKIP() << "the allocation counter is compiled out under ASAN/TSAN (they own operator new)";
+#else
+    const auto makeOp = []
+    {
+        ic::Op op;
+        op.kind = ic::Op::Kind::Index;
+        op.index = "w-states";
+        op.id = std::string(64, 'i'); // Beyond the small-string buffer: the probe's copy of the op allocates.
+        op.body = R"({"pad":")" + std::string(256, 'x') + R"("})";
+        op.mode = ic::WriteMode {ic::WriteMode::Kind::ReplacePreserving, {std::string {"wazuh.case"}}};
+        return op;
+    };
+    const auto encoded = wr::encode(makeOp(), ic::ConflictPolicy {});
+    ASSERT_TRUE(encoded.ok());
+    const std::size_t tightMax = encoded.value.wire() + 64; // Room for a retry_on_conflict, far below the bound.
+    ASSERT_NO_FATAL_FAILURE(start(1, 1));
+    installSink(TestSink::Mode::Hold, 0);
+    auto c = client("c",
+                    {bucketSpec("wide", 1u << 20, ic::Overflow::Kind::Reject, 64 * 1024),
+                     bucketSpec("tight", 1u << 20, ic::Overflow::Kind::Reject, tightMax)});
+    const auto callsOf = [&](const char* bucket)
+    {
+        auto writer = c->writer(bucket);
+        auto op = makeOp();
+        bool accepted = false;
+        std::uint64_t calls = 0;
+        {
+            AllocationWindow window;
+            accepted = writer->submit(std::move(op)).accepted;
+            calls = window.calls();
+        }
+        EXPECT_TRUE(accepted) << bucket;
+        return calls;
+    };
+    const auto wide = callsOf("wide");
+    const auto tight = callsOf("tight");
+    EXPECT_LT(wide, tight) << "sub-cap: " << wide << " allocations, probed: " << tight;
+    EXPECT_EQ(stats("wide").preservingFallbacks + stats("tight").preservingFallbacks, 0u) << "both fit as scripts";
+#endif
+}
+
 // The charge of a posted op is its wire size + the heap slack of its body + RESULT_RESERVE: a 1 500 B
 // body with reserve(3 000) charges wire + 1 500 + R; a Delete and an SSO body charge wire + R (so no exact charge of
 // the other suites changes). The sink receives the wire bytes only, and the charge returns to 0 at resolution. Mutant

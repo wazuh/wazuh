@@ -211,7 +211,8 @@ namespace indexer_client::detail::write
             Submit submit(Op request, Callback cb) override
             {
                 Submit submit;
-                auto op = prepare(std::move(request), submit.cause, submit.reason);
+                bool plain = false;
+                auto op = prepare(std::move(request), submit.cause, submit.reason, plain);
                 if (!op)
                 {
                     return submit;
@@ -230,6 +231,10 @@ namespace indexer_client::detail::write
                 }
                 submit.accepted = true;
                 submit.ticket = Ticket(ticket);
+                if (plain && !admission.dropNewest)
+                {
+                    m_bucket->notePreservingFallback(request.index, request.id);
+                }
                 if (admission.dropNewest)
                 {
                     if (!withCallback)
@@ -261,12 +266,13 @@ namespace indexer_client::detail::write
             Posted post(Op request) override
             {
                 Posted posted;
-                auto op = prepare(std::move(request), posted.cause, posted.reason);
+                bool plain = false;
+                auto op = prepare(std::move(request), posted.cause, posted.reason, plain);
                 if (!op)
                 {
                     return posted;
                 }
-                if (m_stages && op->tag.empty())
+                if (m_stages && op->tag.empty() && !plain)
                 {
                     // DropNewest, not ordered, no tag: staged in this thread's stripe and admitted
                     // with the rest of it; closing or an op that can never fit falls through to admit().
@@ -284,6 +290,8 @@ namespace indexer_client::detail::write
                         return posted;
                     }
                 }
+                // A preserving op written plain is never staged: it is admitted here, and its fallback is counted
+                // only when admitted (a DropNewest drop at this admission is not counted).
                 const auto admission = admit(op);
                 if (admission.cause != Cause::None)
                 {
@@ -292,6 +300,10 @@ namespace indexer_client::detail::write
                     return posted;
                 }
                 posted.accepted = true;
+                if (plain && !admission.dropNewest)
+                {
+                    m_bucket->notePreservingFallback(request.index, request.id);
+                }
                 if (admission.dropNewest)
                 {
                     // Nothing charged (no callback) and nobody to tell: counted as submit counts it without callback.
@@ -342,14 +354,15 @@ namespace indexer_client::detail::write
 
         private:
             /// submit / post, before the bucket: the effective conflict policy (the op's when set, else the
-            /// bucket's) and encode(); then the whole OpState (payload = charge; head, body, firstSubmit with
-            /// the call's only clock read, bucket, conflict, tag and key) built outside the bucket's mutex.
-            /// Null with `cause` and `reason` (the field first) on InvalidArgument.
-            std::shared_ptr<OpState> prepare(Op&& request, Cause& cause, std::string& reason)
+            /// bucket's) and encodeForAdmission() (group.hpp; `plain` = the preserving fallback); then the whole
+            /// OpState (payload = charge; head, body, firstSubmit with the call's only clock read, bucket, conflict,
+            /// tag and key) built outside the bucket's mutex. Null with `cause` and `reason` (the field first) on
+            /// InvalidArgument.
+            std::shared_ptr<OpState> prepare(Op&& request, Cause& cause, std::string& reason, bool& plain)
             {
                 const auto& spec = m_bucket->spec();
                 const ConflictPolicy effective = request.onConflict ? *request.onConflict : spec.onConflict;
-                auto outcome = encode(std::move(request), effective, spec.trustedBodies, &m_path->heads());
+                auto outcome = encodeForAdmission(std::move(request), effective, *m_bucket, &m_path->heads(), plain);
                 if (!outcome.ok())
                 {
                     m_bucket->countInvalidArgument();
@@ -365,7 +378,7 @@ namespace indexer_client::detail::write
                 op->reserveCharged = true;
                 op->firstSubmit = std::chrono::steady_clock::now();
                 op->owner = m_bucket.get(); // A plain pointer for the owner check; no weak count per op.
-                op->conflictRetry = effective.kind == ConflictPolicy::Kind::Retry;
+                op->applyConflictPolicy(effective);
                 // encode() only moved the body out: the tag and the key fields are still the request's.
                 op->tag = std::move(request.tag);
                 op->hasKey = spec.ordered && !request.id.empty(); // `_id` iff the op has one.
