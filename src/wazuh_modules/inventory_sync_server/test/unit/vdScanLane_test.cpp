@@ -534,6 +534,73 @@ TEST(VdScanLaneTest, IndexingFailingWithAnUnavailableIndexerAnswers503)
     EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan")) << "an indexing failure scans nothing";
 }
 
+/**
+ * Documents the indexer REJECTED (a mapping error) are not a connector failure: the same documents come
+ * back on every re-send, so stopping at them would leave the agent without a scan for as long as they do
+ * not change. The scan still runs, and the session is answered as failed after it.
+ */
+TEST(VdScanLaneTest, RejectedDocumentsStillScanAndAnswer500AfterTheScan)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(500, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("Internal error"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_NE(names.end(), std::find(names.begin(), names.end(), "scan"))
+        << "rejected documents must not stop the scan";
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
+TEST(VdScanLaneTest, RejectedDocumentsWhileTheFeedIsNotReadyGetTheFeedAnswer)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_vdFeedReady.store(false);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("vulnerability feed not ready"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+}
+
+/// Any other connector failure still ends the session before the scan, whatever its cause.
+TEST(VdScanLaneTest, AConnectorFailureOtherThanRejectedDocumentsScansNothing)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::RetryExhausted;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(500, response.status);
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+}
+
 TEST(VdScanLaneTest, StopAnswers503ToQueuedSessions)
 {
     LaneUnderTest fixture;
