@@ -245,6 +245,12 @@ All cluster logs are written to `/var/wazuh-manager/logs/cluster.log`, in the fo
 `/var/wazuh-manager/logs/cluster/<YYYY>/<Mon>/cluster.log-<DD>.gz` (mode `0640`, directories
 `0750`); it is not rotated by the manager's log rotation task.
 
+At start, as root, the daemon gives an existing `cluster.log` to `wazuh-manager` with mode `0660` when the file
+belongs to root or already to `wazuh-manager`. A `cluster.log` that belongs to any other user is not taken over and
+the start is refused, `Error when trying to start the Wazuh cluster. Refusing a log file that belongs to another
+user (uid <n>): <path>` on the standard error (the journal under systemd). This happens, for example, to a log tree
+restored from a host where `wazuh-manager` has another uid: `chown wazuh-manager:wazuh-manager` the file.
+
 ---
 
 ## Inspecting the cluster: `cluster_control`

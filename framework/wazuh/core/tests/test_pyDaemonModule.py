@@ -149,3 +149,19 @@ def test_delete_child_pids_leaves_other_users_processes(mock_process):
     foreign.kill.assert_not_called()
     logger.error.assert_not_called()
     logger.debug.assert_called_once_with('Process with ID 17 runs as another user; leaving it running.')
+
+
+def test_spawn_process_pool_worker_signals():
+    """Check a pool worker writes its pid file, ignores SIGINT and ends on SIGTERM whatever handler it was forked
+    with, so the pool that terminates it does not wait for it forever."""
+    import os
+    import signal
+    from wazuh.core import pyDaemonModule
+
+    with patch('wazuh.core.pyDaemonModule.create_pid') as create_pid_mock, \
+            patch('wazuh.core.pyDaemonModule.signal.signal') as signal_mock:
+        pyDaemonModule.spawn_process_pool_worker('wazuh-manager-apid_auth')
+
+    create_pid_mock.assert_called_once_with('wazuh-manager-apid_auth', os.getpid())
+    signal_mock.assert_any_call(signal.SIGINT, signal.SIG_IGN)
+    signal_mock.assert_any_call(signal.SIGTERM, signal.SIG_DFL)

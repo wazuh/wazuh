@@ -232,22 +232,34 @@ def fix_cluster_log_ownership():
     wazuh-manager account, so the name may be a link (or hard link, FIFO) that account planted: the file is opened
     without following a link, without waiting on a FIFO and without creating anything, and its owner and mode are
     changed through the descriptor, only when it is a regular file with a single link that belongs to this user (the
-    earlier run as root) or already to wazuh-manager. A file of any other user is left as it is.
+    earlier run as root) or already to wazuh-manager. A file of any other user is left as it is and the start is
+    refused, naming the file and its owner: the daemon could not write its log.
     """
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+    log_path = f'{common.WAZUH_PATH}/logs/cluster.log'
+    foreign_owner = None
     try:
-        fd = os.open(f'{common.WAZUH_PATH}/logs/cluster.log', flags)
+        fd = os.open(log_path, flags)
     except OSError:
         return
     try:
         st = os.fstat(fd)
-        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid in (os.geteuid(), common.wazuh_uid()):
-            os.fchown(fd, common.wazuh_uid(), common.wazuh_gid())
-            os.fchmod(fd, 0o660)  # nosec B103
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return
+        if st.st_uid not in (os.geteuid(), common.wazuh_uid()):
+            foreign_owner = st.st_uid
+            return
+        os.fchown(fd, common.wazuh_uid(), common.wazuh_gid())
+        os.fchmod(fd, 0o660)  # nosec B103
     except OSError:
         pass
     finally:
         os.close(fd)
+        if foreign_owner is not None:
+            # The daemon could not write its log after the drop: say which file and why instead of failing on it.
+            print(f"Error when trying to start the Wazuh cluster. Refusing a log file that belongs to another user "
+                  f"(uid {foreign_owner}): {log_path}", file=sys.stderr)
+            sys.exit(1)
 
 
 def drop_privileges():

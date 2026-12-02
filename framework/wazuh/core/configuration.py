@@ -775,7 +775,8 @@ def get_internal_options_value(high_name: str, low_name: str, max_: int, min_: i
     return option
 
 
-# Limits of an uploaded agent.conf, counted on the wrapped document (its <root> included). The upload builds a
+# Limits of an uploaded agent.conf. The depth is counted on the wrapped document, its <root> included; the nodes
+# (elements, comments and processing instructions) are those of the body. The upload builds a
 # document tree and an indented copy of it, whose size grows with the nesting depth times the number of lines, so
 # both are bounded before either is built. An agent.conf nests a handful of levels and holds hundreds of nodes.
 AGENT_CONF_MAX_DEPTH = 32
@@ -1033,11 +1034,14 @@ class _AgentConfShape:
     def _count_node(self):
         self.nodes += 1
         if self.nodes > AGENT_CONF_MAX_NODES:
-            raise WazuhError(1113, f'the configuration holds more than {AGENT_CONF_MAX_NODES} elements and comments')
+            raise WazuhError(1113, f'the configuration holds more than {AGENT_CONF_MAX_NODES} elements, comments and '
+                                   'processing instructions')
 
     def startElement(self, name, attrs):
-        self._count_node()
         self.depth += 1
+        # The wrapping <root> is a level of the document, not a node of the body.
+        if self.depth > 1:
+            self._count_node()
         if self.depth > AGENT_CONF_MAX_DEPTH:
             raise WazuhError(1113, f'the configuration nests more than {AGENT_CONF_MAX_DEPTH - 1} levels of elements')
 

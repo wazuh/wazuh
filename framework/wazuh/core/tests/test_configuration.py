@@ -656,11 +656,13 @@ def _nested(levels: int) -> str:
 
 
 @pytest.mark.parametrize('content, reason', [
-    # <root> is one level and one node of the wrapped document.
+    # The wrapping <root> is one level of the document; it is not one of the body's nodes.
     (_nested(configuration.AGENT_CONF_MAX_DEPTH), 'nests more than'),
     ('<agent_config>' + '<a/>' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>', 'holds more than'),
     ('<agent_config>' + '<!---->' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>', 'holds more than'),
-    ('<agent_config>' + '<?a?>' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>', 'holds more than'),
+    ('<agent_config>' + '<?a?>' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>',
+     'holds more than .* processing instructions'),
+    ('<a/>' * (configuration.AGENT_CONF_MAX_NODES + 1), 'holds more than'),
     # The limit is met before the place where the document stops being well formed.
     (_nested(configuration.AGENT_CONF_MAX_DEPTH) + '<unclosed>', 'nests more than'),
 ])
@@ -680,11 +682,13 @@ def test_upload_group_configuration_refuses_a_document_over_the_limits(mock_open
 
 @pytest.mark.parametrize('content', [
     _nested(configuration.AGENT_CONF_MAX_DEPTH - 1),
-    '<agent_config>' + '<a/>' * (configuration.AGENT_CONF_MAX_NODES - 2) + '</agent_config>',
+    '<agent_config>' + '<a/>' * (configuration.AGENT_CONF_MAX_NODES - 1) + '</agent_config>',
+    '<a/>' * configuration.AGENT_CONF_MAX_NODES,
+    '<!---->' * (configuration.AGENT_CONF_MAX_NODES - 1) + '<?a?>',
     '<agent_config>' + 'text ' * 20000 + '</agent_config>',
 ])
 def test_check_agent_conf_shape_accepts_a_document_at_the_limits(content):
-    """The limits count the wrapping <root>; text is not counted."""
+    """A body of exactly the most nodes and levels passes; text is not counted."""
     configuration._check_agent_conf_shape(f'<root>\n{content}\n</root>')
 
 

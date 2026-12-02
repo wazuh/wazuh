@@ -459,8 +459,9 @@ def test_fix_cluster_log_ownership(cluster_log_home):
     assert log.read_text() == 'previous\n'
 
 
-def test_fix_cluster_log_ownership_of_another_user(cluster_log_home):
-    """Check that a cluster.log that belongs neither to this user nor to wazuh-manager is left as it is."""
+def test_fix_cluster_log_ownership_of_another_user(cluster_log_home, capsys):
+    """Check that a cluster.log that belongs neither to this user nor to wazuh-manager is left as it is, and that
+    the start is refused naming the file and its owner."""
     import os
     from wazuh.core import common
 
@@ -471,8 +472,12 @@ def test_fix_cluster_log_ownership_of_another_user(cluster_log_home):
     with patch.object(common, 'wazuh_uid', return_value=os.getuid() + 1), \
             patch('os.geteuid', return_value=os.getuid() + 2), \
             patch('os.fchown') as fchown, patch('os.fchmod') as fchmod:
-        wazuh_manager_clusterd.fix_cluster_log_ownership()
+        with pytest.raises(SystemExit) as exit_info:
+            wazuh_manager_clusterd.fix_cluster_log_ownership()
 
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err == ('Error when trying to start the Wazuh cluster. Refusing a log file that '
+                                       f'belongs to another user (uid {os.getuid()}): {log}\n')
     fchown.assert_not_called()
     fchmod.assert_not_called()
     assert os.stat(log).st_mode & 0o7777 == 0o600

@@ -181,7 +181,7 @@ constants of `framework/wazuh/core/cluster/`, not configuration:
 | Time to complete the handshake (`hello` accepted) | 30 s | the connection is closed (`handshake not completed within deadline`) |
 | Time to receive a payload whose header has arrived | 30 s | the connection is closed (`incomplete message payload not received within deadline`) |
 | Connections closed by the master before the handshake, in a row (worker side) | 3, then every 30 | WARNING on the worker suggesting a cluster key mismatch (`The master closed the connection before the handshake completed <n> times in a row`); the count spans the reconnections and restarts after a completed handshake or a restart of clusterd |
-| `hello` requests on one connection | 1 | a connection is named once: a second `hello` is error 3063 and the connection is closed. A local client is named when it connects and sends none |
+| `hello` requests on one connection | 1 | a connection is named once: a second `hello` is answered with error 3063 and the connection is then closed. A local client is named when it connects and sends none |
 | Size of one message, divided or not | 256 MiB | error 3050 |
 | Divided messages being received at once | 10 | error 3051 |
 | Size of one frame of a divided message (senders use 5 MiB) | 10 MiB | error 3063, the connection is closed |

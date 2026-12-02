@@ -626,7 +626,7 @@ All exceptions inherit from `WazuhException` (defined in `core/exception.py`), w
 
 | Range | Category | Examples |
 |-------|----------|----------|
-| 900–901 | API process pool errors | A child process of the API terminated while it held the request (`901`) or before it took it (`900`). The request fails, the pool is created again (`A process pool of the API stopped working and was created again.` in the log) and the requests that follow run |
+| 900–901 | API process pool errors | A child process of the API terminated while it held the request (`901`) or before it took it (`900`). The request fails, the pool is created again (`A process pool of the API stopped working and was created again.` in the log) and the requests that follow run. This holds for the pool that runs the requests and for the authentication pool, whatever [`authentication_pool_size`](configuration.md#authentication_pool_size) is |
 | 999–1099 | Core Wazuh errors | Incompatible Python, internal error, command errors, socket issues |
 | 1100–1199 | Configuration errors | Invalid section/field/type, validation, protected options (`1127`, `1129`, `1132`), a masked value with no counterpart (`1133`) |
 | 1300–1399 | Statistics errors | Invalid parameters |

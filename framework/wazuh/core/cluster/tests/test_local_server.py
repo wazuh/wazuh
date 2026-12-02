@@ -85,11 +85,18 @@ async def test_LocalServerHandler_refuses_hello(event_loop):
     with patch("wazuh.core.cluster.local_server.context_tag", ContextVar("tag", default="")):
         lsh = LocalServerHandler(server=ServerMock(), loop=event_loop, fernet_key=None, cluster_items={},
                                  logger=logging.getLogger("connection_made"))
-        lsh.connection_made(transport="testing")
+        transport = MagicMock()
+        transport.is_closing.return_value = False
+        lsh.connection_made(transport=transport)
         name = lsh.name
 
         with pytest.raises(WazuhClusterError, match=".* 3063 .*"):
             lsh.hello(b"worker1")
+        transport.close.assert_not_called()
+
+        # The close runs after the request that was refused has been answered.
+        await asyncio.sleep(0)
+        transport.close.assert_called_once_with()
 
     assert lsh.name == name
     assert lsh.server.clients == {name: lsh}
