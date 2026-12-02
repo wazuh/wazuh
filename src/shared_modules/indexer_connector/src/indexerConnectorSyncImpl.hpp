@@ -519,7 +519,14 @@ class IndexerConnectorSyncImpl final
         return detail;
     }
 
-    void processBulk()
+    /// Who runs a flush, which decides what a failed one leaves staged.
+    enum class FlushOwner
+    {
+        Caller, ///< flush() or a size-triggered flush while staging: the failure is thrown to the caller.
+        Timer   ///< The background thread: the failure is only logged.
+    };
+
+    void processBulk(const FlushOwner owner = FlushOwner::Caller)
     {
         bool needToRetry = false;
         long lastServerStatus {0};
@@ -527,6 +534,26 @@ class IndexerConnectorSyncImpl final
         {
             throw IndexerConnectorException("No data to process");
         }
+
+        // A flush that fails in front of its caller leaves nothing staged, whatever failed and in
+        // which phase: the caller is told and stages its own operations again. Kept here, they
+        // would be sent by the next flush, whose result then depends on operations it did not stage
+        // (bulk writes), or would run again after the retry already succeeded (queries).
+        //
+        // Not on the timer: nobody is told about that failure, so dropping here what the failure
+        // paths below do not drop themselves (a flush that finds no host) would lose operations
+        // whose owner then flushes an empty buffer and reads it as stored.
+        DEFER(
+            [this, owner, uncaught = std::uncaught_exceptions()]()
+            {
+                if (owner == FlushOwner::Caller && std::uncaught_exceptions() > uncaught)
+                {
+                    m_bulkData.clear();
+                    m_boundaries.clear();
+                    m_deleteByQuery.clear();
+                    m_lastBulkTime = std::chrono::steady_clock::now();
+                }
+            });
 
         // No success callback below may throw: THttpRequest::post() invokes them inside its own
         // try block and remaps anything thrown there to onError(statusCode = -1), which the error
@@ -803,21 +830,6 @@ class IndexerConnectorSyncImpl final
         {
             IndexerExponentialBackoff retryBackoff {std::chrono::seconds {RetryDelay},
                                                     std::chrono::seconds {m_maxRetryDelay}};
-            // Whatever makes this flush fail, the staged operations go with it: the caller is told the
-            // flush failed and stages its own again. Kept here, they would ride with the next flush,
-            // which may belong to another caller's data. Every failure below clears them itself except
-            // the ones that throw before a request is sent (no host available), which is what this is
-            // for.
-            DEFER(
-                [this, uncaught = std::uncaught_exceptions()]()
-                {
-                    if (std::uncaught_exceptions() > uncaught)
-                    {
-                        m_bulkData.clear();
-                        m_boundaries.clear();
-                        m_lastBulkTime = std::chrono::steady_clock::now();
-                    }
-                });
             do
             {
                 if (m_stopping.load())
@@ -1229,7 +1241,7 @@ public:
                     {
                         try
                         {
-                            processBulk();
+                            processBulk(FlushOwner::Timer);
 
                             // Invoke pending callbacks after releasing mutex
                             if (m_shouldNotifyAfterBulk)

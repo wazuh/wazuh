@@ -451,11 +451,19 @@ namespace invsync::sync
         //
         // Bounded: one extra flush per session of the failed batch, on this worker, which is the
         // one already serving these agents.
+        //
+        // A refusal the indexer does not tie to a document (cause Other) may belong to one session,
+        // such as an operation over the indexer's payload limit, or to none, such as an indexer that
+        // refuses every write. Two sessions in a row refused that way are read as the second: the
+        // rest get the batch's answer without one more request each.
+        constexpr std::size_t MAX_CONSECUTIVE_UNTIED_REFUSALS {2};
+        std::size_t untiedRefusals {0};
         bool indexerGone {false};
         for (auto& item : items)
         {
             if (m_stopping.load(std::memory_order_acquire))
             {
+                m_bulkSessionsFailed->add();
                 respond(item, 503, SHUTTING_DOWN_BODY);
                 continue;
             }
@@ -463,6 +471,14 @@ namespace invsync::sync
             {
                 m_bulkSessionsFailed->add();
                 respond(item, 503, INDEXER_UNAVAILABLE_BODY);
+                continue;
+            }
+            if (untiedRefusals >= MAX_CONSECUTIVE_UNTIED_REFUSALS)
+            {
+                m_bulkSessionsFailed->add();
+                std::vector<Item> just;
+                just.push_back(std::move(item));
+                respondConnectorFailure(just, connector, indexer::ConnectorError::Cause::Other);
                 continue;
             }
 
@@ -475,6 +491,7 @@ namespace invsync::sync
                     connector.flush();
                 }
                 respond(item, outcome.status, outcome.body);
+                untiedRefusals = 0;
             }
             catch (const std::exception& e)
             {
@@ -484,6 +501,7 @@ namespace invsync::sync
                            e.what());
                 const auto* typed = dynamic_cast<const indexer::ConnectorError*>(&e);
                 const auto cause = typed ? typed->cause() : indexer::ConnectorError::Cause::Other;
+                untiedRefusals = cause == indexer::ConnectorError::Cause::Other ? untiedRefusals + 1 : 0;
 
                 // Whatever a failed staging left behind must not ride with the next session.
                 try

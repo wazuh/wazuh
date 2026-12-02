@@ -219,6 +219,124 @@ TEST_F(IndexerConnectorSyncTest, AFlushThatFindsNoHostDropsWhatWasStaged)
     EXPECT_THAT(receivedData.front(), Not(HasSubstr("first-id")));
 }
 
+/**
+ * The same failure on the timer drops nothing: the timer has nobody to tell, so the operations stay
+ * staged for the flush of the caller that owns them. Dropped there, that caller's flush would find
+ * an empty buffer and return cleanly over operations that never reached the indexer.
+ */
+TEST_F(IndexerConnectorSyncTest, ATimerFlushThatFindsNoHostKeepsWhatWasStaged)
+{
+    config["flush_interval_seconds"] = 1;
+
+    std::atomic<bool> hostUp {false};
+    std::atomic<int> refusals {0};
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext())
+        .WillRepeatedly(Invoke(
+            [&hostUp, &refusals]() -> std::string
+            {
+                if (!hostUp.load())
+                {
+                    ++refusals;
+                    throw std::runtime_error("No available server");
+                }
+                return "mockserver:9200";
+            }));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+    {
+        const auto lock = connector.scopeLock();
+        connector.bulkIndex("first-id", "index1", R"({"field":"first"})");
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (refusals.load() == 0 && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    ASSERT_GT(refusals.load(), 0) << "the timer never tried to flush";
+
+    // Whoever sends it once a host is back, the timer or this flush, the operation was not lost.
+    hostUp.store(true);
+    EXPECT_NO_THROW(connector.flush());
+
+    const auto lock = connector.scopeLock();
+    ASSERT_EQ(receivedData.size(), 1U);
+    EXPECT_THAT(receivedData.front(), HasSubstr("first-id"));
+}
+
+/**
+ * A flush that holds queries and bulk operations and fails in its bulk phase leaves neither staged:
+ * the caller stages both again. The query ran once; kept, the next flush would run it again.
+ */
+TEST_F(IndexerConnectorSyncTest, AFlushThatFailsInItsBulkPhaseDropsTheStagedQueriesToo)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::vector<std::string> urls;
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&urls](RequestParamsVariant requestParams, auto postParams, ConfigurationParameters)
+            {
+                const auto url = std::visit([](const auto& params) { return params.url.url(); }, requestParams);
+                urls.push_back(url);
+                const auto bulk = url.find("/_bulk") != std::string::npos;
+                std::visit(
+                    [bulk](const auto& params)
+                    {
+                        if (bulk)
+                        {
+                            params.onError("Internal Server Error", 500, "");
+                        }
+                        else
+                        {
+                            params.onSuccess(R"({"took":1,"errors":false,"items":[]})");
+                        }
+                    },
+                    postParams);
+            }));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+    connector.deleteByQuery("test-index", "agent-123");
+    connector.bulkIndex("id1", "test-index", R"({"field":"value"})");
+
+    EXPECT_THROW(connector.flush(), IndexerConnectorException);
+    ASSERT_EQ(urls.size(), 2U);
+    EXPECT_THAT(urls[0], HasSubstr("/_delete_by_query"));
+    EXPECT_THAT(urls[1], HasSubstr("/_bulk"));
+
+    EXPECT_NO_THROW(connector.flush());
+    EXPECT_EQ(urls.size(), 2U) << "nothing was left staged: the second flush sends nothing";
+}
+
+/// The other phase: a query that fails drops the bulk operations staged with it.
+TEST_F(IndexerConnectorSyncTest, AFlushThatFailsInItsQueryPhaseDropsTheStagedBulkToo)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::atomic<int> postCount {0};
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&postCount](RequestParamsVariant, auto postParams, ConfigurationParameters)
+            {
+                ++postCount;
+                std::visit([](const auto& params) { params.onError("Document version conflict", 409, ""); },
+                           postParams);
+            }));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+    connector.deleteByQuery("test-index", "agent-123");
+    connector.bulkIndex("id1", "test-index", R"({"field":"value"})");
+
+    EXPECT_THROW(connector.flush(), IndexerConnectorException);
+    EXPECT_EQ(postCount.load(), 1);
+
+    EXPECT_NO_THROW(connector.flush());
+    EXPECT_EQ(postCount.load(), 1) << "nothing was left staged: the second flush sends nothing";
+}
+
 // HTTP error handling tests using GMock
 TEST_F(IndexerConnectorSyncTest, HandleError413PayloadTooLarge)
 {

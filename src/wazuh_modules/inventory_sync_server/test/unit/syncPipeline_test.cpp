@@ -439,6 +439,49 @@ TEST(SyncPipelineTest, ADeliveryFailureIsNotRetriedSessionBySession)
 }
 
 /**
+ * D35: a refusal the indexer does not tie to a document may belong to one session or to none. Two
+ * sessions in a row refused that way on their own end the retries: the rest get the batch's answer
+ * without being staged, so an indexer that refuses every write is not sent one request per session.
+ */
+TEST(SyncPipelineTest, TheRetriesStopAfterTwoSessionsInARowAreRefusedWithoutADocument)
+{
+    PipelineUnderTest fixture;
+    const auto parked = parkWorkerInFlush(fixture);
+
+    std::vector<std::shared_ptr<FutureResponder>> responders;
+    for (const auto* id : {"doc-2", "doc-3", "doc-4", "doc-5"})
+    {
+        responders.push_back(std::make_shared<FutureResponder>());
+        ASSERT_TRUE(fixture.pipeline->enqueue(makeItem(deltaBody(id), responders.back())));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::Other;
+    }
+    fixture.events->openFlushGate();
+
+    EXPECT_EQ(500, parked->get().status);
+    for (const auto& responder : responders)
+    {
+        EXPECT_EQ(500, responder->get().status);
+        EXPECT_EQ(0, responder->extraSends());
+    }
+    EXPECT_EQ(2U, timesStaged(fixture.events, "test-cluster_001_doc-2"));
+    EXPECT_EQ(2U, timesStaged(fixture.events, "test-cluster_001_doc-3"));
+    EXPECT_EQ(1U, timesStaged(fixture.events, "test-cluster_001_doc-4")) << "not staged again after two refusals";
+    EXPECT_EQ(1U, timesStaged(fixture.events, "test-cluster_001_doc-5"));
+
+    const auto counter = [&fixture](const std::string& name)
+    {
+        return fixture.metrics->getOrCreateCounter(name, "", "count")->get();
+    };
+    EXPECT_EQ(2U, counter(invsync::metrics::BULK_SESSIONS_RETRIED));
+    EXPECT_EQ(5U, counter(invsync::metrics::BULK_SESSIONS_FAILED)) << "the parked session and the four of the batch";
+}
+
+/**
  * D35, the staging path: the connector flushes on its own when its buffer fills, so a refusal can
  * surface while a LATER session is being staged. That session and the open batch take the same
  * one-by-one path, the batch first so the order of arrival holds.

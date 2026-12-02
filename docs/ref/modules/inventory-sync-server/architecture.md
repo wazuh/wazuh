@@ -136,7 +136,9 @@ agent saw 200" always means "the indexer accepted the data". A flush that fails 
 single session owns (the indexer unreachable, a retry budget spent, a by-query that lost its race)
 fails the whole open batch. One that fails for its content, with the indexer available, does not:
 each session of the batch is staged and flushed again on its own, so only the session whose
-document was refused fails. The status is picked by connector availability — `503` when the indexer is the problem
+document was refused fails. When two sessions in a row are refused on their own and the indexer
+names no document, the refusal is not about a session: the rest of the batch is answered like the
+second one, without one more request each. The status is picked by connector availability — `503` when the indexer is the problem
 (the agent retries, exactly like any other not-ready condition), `500` otherwise (same retry, but
 the log line is operator-actionable). One failure skips the availability check: when the indexer
 answered a read (the checksum's) with a `5xx`, the session is answered `503` without that check

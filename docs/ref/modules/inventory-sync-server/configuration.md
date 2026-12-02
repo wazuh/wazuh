@@ -387,7 +387,9 @@ wazuh_modules.inventory_sync_server_session_metadata_budget_mb=1024
   many groups with long names that also reports a very large inventory. With ordinary metadata
   (about 300 bytes) the default allows more than three million documents per session. Raise it for
   such an agent rather than lowering the group limits; lower it to bound what one session can make
-  the indexer store.
+  the indexer store. The charge is the metadata's text: the field names and the JSON encoding
+  around it are not counted, so read the value as the order of magnitude of what is sent, not as
+  an exact byte limit.
 - **Note:** A rising count usually means a slow indexer or vulnerability scanner, not a broken
   agent: the agents re-send faster than their sessions are applied. Raising the value only queues
   more duplicates.

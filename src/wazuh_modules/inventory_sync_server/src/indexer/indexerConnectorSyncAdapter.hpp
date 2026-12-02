@@ -37,10 +37,10 @@ namespace invsync::indexer
      * contract is the connector's, not this module's. `flush()` and the query methods take no
      * lock here: they take the mutex themselves where they need it.
      *
-     * `flush()`, `executeUpdateByQuery()` and `executeSearchQuery()` translate the connector's
-     * exception into the seam's ConnectorError. Only the search looks at the HTTP status: a 5xx
-     * answer to a read becomes IndexerUnavailable, which the pipeline answers 503. A 5xx on a write
-     * keeps the cause of its category.
+     * `flush()`, `bulkIndex()`, `bulkDelete()`, `executeUpdateByQuery()` and `executeSearchQuery()`
+     * translate the connector's exception into the seam's ConnectorError. Only the search looks at the HTTP status: a
+     * 5xx answer to a read becomes IndexerUnavailable, which the pipeline answers 503. A 5xx on a write keeps the cause
+     * of its category.
      *
      * The class is a template over the connector so a unit test can drive these translations
      * through the production overrides with a test connector; `IndexerConnectorSyncAdapter` is the
@@ -73,25 +73,6 @@ namespace invsync::indexer
             return m_inner.isAvailable();
         }
 
-        void bulkIndex(std::string_view id, std::string_view index, std::string_view data) override
-        {
-            const auto lock = m_inner.scopeLock();
-            m_inner.bulkIndex(id, index, data);
-        }
-
-        void
-        bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version) override
-        {
-            const auto lock = m_inner.scopeLock();
-            m_inner.bulkIndex(id, index, data, version);
-        }
-
-        void bulkDelete(std::string_view id, std::string_view index) override
-        {
-            const auto lock = m_inner.scopeLock();
-            m_inner.bulkDelete(id, index);
-        }
-
         void
         deleteByQuery(const std::string& index, const std::string& agentId, const std::string& clusterName) override
         {
@@ -105,6 +86,48 @@ namespace invsync::indexer
             return {stats.requests, stats.bytes, stats.conflictRetries};
         }
         // LCOV_EXCL_STOP
+
+        // Staging an operation can flush: the connector sends what it holds when the next operation
+        // would not fit. That flush fails like flush() does, so it is translated like flush().
+        void bulkIndex(std::string_view id, std::string_view index, std::string_view data) override
+        {
+            try
+            {
+                const auto lock = m_inner.scopeLock();
+                m_inner.bulkIndex(id, index, data);
+            }
+            catch (const IndexerConnectorException& e)
+            {
+                throw ConnectorError {e.what(), causeOf(e.category())};
+            }
+        }
+
+        void
+        bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version) override
+        {
+            try
+            {
+                const auto lock = m_inner.scopeLock();
+                m_inner.bulkIndex(id, index, data, version);
+            }
+            catch (const IndexerConnectorException& e)
+            {
+                throw ConnectorError {e.what(), causeOf(e.category())};
+            }
+        }
+
+        void bulkDelete(std::string_view id, std::string_view index) override
+        {
+            try
+            {
+                const auto lock = m_inner.scopeLock();
+                m_inner.bulkDelete(id, index);
+            }
+            catch (const IndexerConnectorException& e)
+            {
+                throw ConnectorError {e.what(), causeOf(e.category())};
+            }
+        }
 
         void executeUpdateByQuery(const std::vector<std::string>& indices, const nlohmann::json& updateQuery) override
         {
