@@ -688,19 +688,81 @@ void fim_db_remove_link_entry(void * data, void * ctx) {
     fim_generate_delete_event(path, ctx_data->event, ctx_data->config);
 }
 
+static void fim_process_missing(const char *path, event_data_t *evt_data, const directory_t *configuration);
+
+/**
+ * @brief Callback that collects the paths stored below a directory a scan could not list.
+ *
+ * A path under a directory configured on its own is left out: that directory is scanned with its own configuration.
+ *
+ * @param data Path of the entry.
+ * @param ctx Paths collected so far, a fim_kept_paths_t.
+ */
+void fim_db_collect_kept_path(void * data, void * ctx) {
+    const char *path = (const char *)data;
+    fim_kept_paths_t *kept = (fim_kept_paths_t *)ctx;
+
+    if (fim_configuration_directory(path) != kept->config) {
+        return;
+    }
+
+    os_realloc(kept->paths, (kept->count + 1) * sizeof(char *), kept->paths);
+    os_strdup(path, kept->paths[kept->count]);
+    kept->count++;
+}
+
+/**
+ * @brief Callback that syncs a stored entry, unchanged, into the scan transaction so the scan keeps it.
+ *
+ * @param data Stored entry, a fim_entry.
+ * @param ctx Scan transaction.
+ */
+void fim_db_keep_entry(void * data, void * ctx) {
+    fim_db_transaction_sync_row((TXN_HANDLE)ctx, (const fim_entry *)data);
+}
+
+/**
+ * @brief Keeps the entries stored below a directory that a scan could not list, so the scan does not report them
+ * as deleted. The next scan that lists the directory updates them.
+ *
+ * @param dir Directory that was not listed.
+ * @param configuration Configuration of the monitored directory that holds @p dir.
+ * @param dbsync_txn Scan transaction.
+ */
+static void fim_db_keep_entries_below(const char *dir, const directory_t *configuration, TXN_HANDLE dbsync_txn) {
+    fim_kept_paths_t kept = { .config = configuration, .paths = NULL, .count = 0 };
+    callback_context_t collect = { .callback = fim_db_collect_kept_path, .context = &kept };
+    callback_context_t keep = { .callback = fim_db_keep_entry, .context = dbsync_txn };
+    char pattern[PATH_MAX];
+
+    // Prefix pattern: <dir><sep>%
+    snprintf(pattern, sizeof(pattern), "%s%c%%", dir, PATH_SEP);
+    fim_db_file_pattern_search(pattern, collect);
+
+    // Synced once the search is over, so that no row is written while the search reads them.
+    for (size_t i = 0; i < kept.count; i++) {
+        fim_db_get_path(kept.paths[i], keep);
+        os_free(kept.paths[i]);
+    }
+
+    os_free(kept.paths);
+}
+
 /**
  * @brief Checks whether a path goes through a junction or a symbolic link below its monitored directory, which
  * scans do not walk into. The monitored directory itself may be a link.
  *
  * The directories of the path stay pinned until the caller releases @p pins, so the check holds while the event is
  * processed. Entries stored for the path, or below it, were reached before it went through a link (a directory
- * replaced by a junction, for instance), so they are reported as deleted now instead of on the next scan.
+ * replaced by a junction, for instance), so they are reported as deleted now instead of on the next scan. A path
+ * with a missing directory on the way is processed as missing here, without being looked up. A path that cannot be
+ * checked is skipped with a warning.
  *
  * @param path Path to check.
  * @param evt_data Event the path comes from.
  * @param configuration Configuration of the monitored directory that holds the path.
  * @param pins Set to the pins to release with w_win_unpin_path() when false is returned.
- * @return true if the path must be skipped, false otherwise.
+ * @return true if the path has been dealt with or must be skipped, false if the caller processes it.
  */
 static bool fim_path_through_link(const char *path,
                                   event_data_t *evt_data,
@@ -710,12 +772,19 @@ static bool fim_path_through_link(const char *path,
     char pattern[PATH_MAX];
 
     if (result < 0) {
-        mdebug1(FIM_LINK_CHECK_FAILED, path, errno, strerror(errno));
+        mwarn(FIM_WARN_EVENT_NOT_CHECKED, path, errno, strerror(errno));
         return true;
     }
 
     if (result == 0) {
         return false;
+    }
+
+    if (result == 2) {
+        // A directory on the way is missing, so the path is too. It is not looked up: the directory could be
+        // created as a link meanwhile.
+        fim_process_missing(path, evt_data, configuration);
+        return true;
     }
 
     mdebug2(FIM_LINK_SKIPPED, path);
@@ -815,6 +884,42 @@ void fim_checker(const char *path,
 #endif
 }
 
+/**
+ * @brief Processes a path that does not exist: an event reports the entry stored for it as deleted.
+ *
+ * @param path Path that does not exist.
+ * @param evt_data Event the path comes from.
+ * @param configuration Configuration of the monitored directory that holds the path.
+ */
+static void fim_process_missing(const char *path, event_data_t *evt_data, const directory_t *configuration) {
+    if((evt_data->mode == FIM_REALTIME && !(configuration->options & REALTIME_ACTIVE)) ||
+       (evt_data->mode == FIM_WHODATA && !(configuration->options & WHODATA_ACTIVE))) {
+        /* Don't send alert if received mode and mode in configuration aren't the same.
+        Scheduled mode events must always be processed to preserve the state of the agent's DB.
+        */
+        return;
+    }
+
+    // Delete alerts in scheduled scan is triggered in the transaction delete rows operation.
+    if (evt_data->mode != FIM_SCHEDULED) {
+        evt_data->type = FIM_DELETE;
+        get_data_ctx ctx = {
+            .event = (event_data_t *)evt_data,
+            .config = configuration,
+            .path = path
+        };
+        callback_context_t callback_data;
+        callback_data.callback = process_delete_event;
+        callback_data.context = &ctx;
+        fim_db_get_path(path, callback_data);
+
+        if (configuration->options & CHECK_SEECHANGES)
+        {
+            fim_diff_process_delete_file(path);
+        }
+    }
+}
+
 static void fim_check_path(const char *path,
                            event_data_t *evt_data,
                            const directory_t *configuration,
@@ -828,33 +933,7 @@ static void fim_check_path(const char *path,
             return;
         }
 
-        if((evt_data->mode == FIM_REALTIME && !(configuration->options & REALTIME_ACTIVE)) ||
-           (evt_data->mode == FIM_WHODATA && !(configuration->options & WHODATA_ACTIVE))) {
-            /* Don't send alert if received mode and mode in configuration aren't the same.
-            Scheduled mode events must always be processed to preserve the state of the agent's DB.
-            */
-            return;
-        }
-
-        // Delete alerts in scheduled scan is triggered in the transaction delete rows operation.
-        if (evt_data->mode != FIM_SCHEDULED) {
-            evt_data->type = FIM_DELETE;
-            get_data_ctx ctx = {
-                .event = (event_data_t *)evt_data,
-                .config = configuration,
-                .path = path
-            };
-            callback_context_t callback_data;
-            callback_data.callback = process_delete_event;
-            callback_data.context = &ctx;
-            fim_db_get_path(path, callback_data);
-
-            if (configuration->options & CHECK_SEECHANGES)
-            {
-                fim_diff_process_delete_file(path);
-            }
-        }
-
+        fim_process_missing(path, evt_data, configuration);
         return;
     }
 
@@ -984,6 +1063,10 @@ int fim_directory(const char *dir,
         if (pinned != 0) {
             if (pinned < 0) {
                 mwarn(FIM_WARN_DIR_NOT_PINNED, dir, errno, strerror(errno));
+
+                if (dbsync_txn != NULL) {
+                    fim_db_keep_entries_below(dir, configuration, dbsync_txn);
+                }
             } else {
                 mdebug2(FIM_LINK_SKIPPED, dir);
             }

@@ -89,12 +89,6 @@ int __wrap_UnmergeFiles(const char *finalpath, const char *optdir, int mode);
 #ifdef WIN32
 long long __wrap_get_UTC_modification_time(const char *file_path);
 
-int __wrap_w_win_path_has_link(const char *path, size_t skip);
-
-void expect_w_win_path_has_link(const char *path, size_t skip, int ret);
-
-void expect_w_win_path_has_link_error(const char *path, size_t skip, int error);
-
 int __wrap_w_win_pin_dir(const char *path, HANDLE *handle);
 
 /* For ret 0, handle is what the wrapper returns; it is ignored otherwise. */

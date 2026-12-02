@@ -841,8 +841,8 @@ typedef struct w_win_pins {
  * @param skip Length of the leading part of @p path that is not pinned nor checked, such as a monitored directory.
  * @param pins Set to the pinned handles. Release them with w_win_unpin_path() when 0 is returned; nothing stays
  *             pinned otherwise.
- * @return 1 if a component is a link, 0 if none is or a component does not exist, -1 if a component cannot be
- *         pinned or checked (sets errno).
+ * @return 0 if no component is a link (the last one may not exist), 1 if a component is a link, 2 if a directory
+ *         before the last component does not exist, -1 if a component cannot be pinned or checked (sets errno).
  */
 int w_win_pin_path(const char * path, size_t skip, w_win_pins_t * pins);
 

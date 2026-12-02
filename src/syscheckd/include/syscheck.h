@@ -118,6 +118,15 @@ typedef struct get_data_ctx {
     const char *path;
 } get_data_ctx;
 
+/**
+ * @brief Paths stored below a directory that a scan could not list, collected to be kept.
+ */
+typedef struct fim_kept_paths_t {
+    const directory_t *config;
+    char **paths;
+    size_t count;
+} fim_kept_paths_t;
+
 typedef struct create_json_event_ctx {
     event_data_t* event;
     const directory_t* config;

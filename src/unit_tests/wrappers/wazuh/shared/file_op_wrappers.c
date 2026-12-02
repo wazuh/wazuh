@@ -260,30 +260,6 @@ long long __wrap_get_UTC_modification_time(const char *file_path) {
     return mock();
 }
 
-int __wrap_w_win_path_has_link(const char *path, size_t skip) {
-    int ret;
-
-    check_expected(path);
-    check_expected(skip);
-
-    if (ret = mock_type(int), ret < 0) {
-        errno = mock_type(int);
-    }
-
-    return ret;
-}
-
-void expect_w_win_path_has_link(const char *path, size_t skip, int ret) {
-    expect_string(__wrap_w_win_path_has_link, path, path);
-    expect_value(__wrap_w_win_path_has_link, skip, skip);
-    will_return(__wrap_w_win_path_has_link, ret);
-}
-
-void expect_w_win_path_has_link_error(const char *path, size_t skip, int error) {
-    expect_w_win_path_has_link(path, skip, -1);
-    will_return(__wrap_w_win_path_has_link, error);
-}
-
 int __wrap_w_win_pin_dir(const char *path, HANDLE *handle) {
     int ret;
 

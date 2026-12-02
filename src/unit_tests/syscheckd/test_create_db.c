@@ -56,6 +56,8 @@ void fim_db_remove_entry(void * data, void * ctx);
 void fim_db_remove_wildcard_entry(void * data, void * ctx);
 #ifdef TEST_WINAGENT
 void fim_db_remove_link_entry(void * data, void * ctx);
+void fim_db_collect_kept_path(void * data, void * ctx);
+void fim_db_keep_entry(void * data, void * ctx);
 #endif
 void process_delete_event(void * data, void * ctx);
 void fim_db_process_missing_entry(void * data, void * ctx);
@@ -3087,7 +3089,7 @@ static void test_fim_checker_event_link_check_failed(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
     char root[OS_SIZE_256];
     char path[OS_SIZE_256];
-    char debug_msg[OS_SIZE_512];
+    char warn_msg[OS_SIZE_512];
 
     expect_function_call_any(__wrap_pthread_rwlock_wrlock);
     expect_function_call_any(__wrap_pthread_rwlock_unlock);
@@ -3101,16 +3103,51 @@ static void test_fim_checker_event_link_check_failed(void **state) {
 
     str_lowercase(root);
     snprintf(path, sizeof(path), "%s\\private", root);
-    snprintf(debug_msg, sizeof(debug_msg),
-             "(6383): Skipping '%s': it could not be checked for junctions or symbolic links (13): 'Permission denied'.",
+    snprintf(warn_msg, sizeof(warn_msg),
+             "(6992): The change to '%s' was not processed: it could not be checked for junctions or symbolic links "
+             "(13): 'Permission denied'. The next scheduled scan checks it.",
              path);
 
-    // A path that cannot be checked is skipped too, without touching what is stored for it.
+    // A path that cannot be checked is skipped too, with a warning, without touching what is stored for it.
     expect_w_win_pin_path_error(path, strlen(root), EACCES);
-    expect_string(__wrap__mdebug1, formatted_msg, debug_msg);
+    expect_string(__wrap__mwarn, formatted_msg, warn_msg);
 
     fim_checker(path, &evt_data, NULL, NULL, NULL);
     errno = 0;
+}
+
+static void test_fim_checker_event_missing_dir(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+
+    directory_t *configuration = OSList_GetDataFromIndex(syscheck.directories, 3);
+    const int saved_recursion_level = configuration->recursion_level;
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\gone\\file.txt", root);
+
+    // A directory on the way is missing: the stored entry is reported as deleted without looking the path up, as
+    // the directory could be created as a link meanwhile.
+    expect_w_win_pin_path(path, strlen(root), 2);
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+
+    configuration->recursion_level = 2;
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+    configuration->recursion_level = saved_recursion_level;
+
+    assert_int_equal(evt_data.type, FIM_DELETE);
 }
 
 #endif
@@ -3546,20 +3583,33 @@ static void test_fim_directory_link_not_followed(void **state) {
     assert_int_equal(ret, 0);
 }
 
+static bool pin_listing_read;
+
+static int listing_handle_read(const LargestIntegralType value, const LargestIntegralType check_value_data) {
+    pin_listing_read = true;
+    return value == check_value_data;
+}
+
+static int pin_closed_after_listing(const LargestIntegralType value, const LargestIntegralType check_value_data) {
+    return pin_listing_read && value == check_value_data;
+}
+
 static void test_fim_directory_pinned(void **state) {
     (void) state;
     event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
     directory_t configuration = { .path = "c:\\mon" };
     int ret;
 
-    // The directory stays pinned until it is open for listing.
+    // The directory stays pinned until its listing has been read to the end.
+    pin_listing_read = false;
     expect_w_win_pin_dir("c:\\mon\\sub", 0, (HANDLE)123);
     expect_memory(wrap_FindFirstFile, lpFileName, L"c:\\mon\\sub\\*", (wcslen(L"c:\\mon\\sub\\*") + 1) * sizeof(wchar_t));
     will_return(wrap_FindFirstFile, ".");
     will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_DIRECTORY);
     will_return(wrap_FindFirstFile, (HANDLE)1);
-    expect_CloseHandle_call((HANDLE)123, 1);
-    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    expect_check(wrap_CloseHandle, hObject, pin_closed_after_listing, (HANDLE)123);
+    will_return(wrap_CloseHandle, 1);
+    expect_check(wrap_FindNextFile, hFindFile, listing_handle_read, (HANDLE)1);
     will_return(wrap_FindNextFile, NULL);
     will_return(wrap_FindNextFile, (BOOL)0);
     will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
@@ -3592,9 +3642,27 @@ static void test_fim_directory_pin_failed(void **state) {
     expect_w_win_pin_dir_error("c:\\mon\\sub", EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
                   "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be opened to check it for junctions "
-                  "or symbolic links (13): 'Permission denied'.");
+                  "or symbolic links (13): 'Permission denied'. The entries stored for it are kept.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, NULL, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_pin_failed_scan(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // During a scan, the entries stored below the directory are kept, so it does not report them as deleted.
+    expect_w_win_pin_dir_error("c:\\mon\\sub", EBUSY);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be opened to check it for junctions "
+                  "or symbolic links (16): 'Device or resource busy'. The entries stored for it are kept.");
+    expect_fim_db_file_pattern_search("c:\\mon\\sub\\%", FIMDB_OK);
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
     assert_int_equal(ret, OS_INVALID);
     errno = 0;
 }
@@ -4303,6 +4371,58 @@ static void test_fim_db_remove_link_entry_similar_name(void **state) {
 
     // '_' in the LIKE pattern matches 'x': the entry is not below the link, so nothing is looked up or reported.
     fim_db_remove_link_entry("c:\\mon\\myxdir\\file.txt", &ctx);
+}
+
+static void test_fim_db_collect_kept_path(void **state) {
+    OSList *saved_directories = syscheck.directories;
+
+    directory_t *mon = fim_create_directory("c:\\mon", 0, NULL, 512, NULL, 1024, 0);
+    // Two OSList_InsertData() calls, then two lookups that step over both nodes.
+    for (int i = 0; i < 2; i++) {
+        expect_function_call(__wrap_pthread_rwlock_wrlock);
+        expect_function_call(__wrap_pthread_mutex_lock);
+        expect_function_call(__wrap_pthread_mutex_unlock);
+        expect_function_call(__wrap_pthread_rwlock_unlock);
+    }
+    for (int lookup = 0; lookup < 2; lookup++) {
+        expect_function_call(__wrap_pthread_rwlock_wrlock);
+        expect_function_call(__wrap_pthread_rwlock_unlock);
+        for (int i = 0; i < 2; i++) {
+            expect_function_call(__wrap_pthread_rwlock_rdlock);
+            expect_function_call(__wrap_pthread_mutex_lock);
+            expect_function_call(__wrap_pthread_mutex_unlock);
+            expect_function_call(__wrap_pthread_rwlock_unlock);
+        }
+    }
+    directory_t *nested = fim_create_directory("c:\\mon\\sub\\own", 0, NULL, 512, NULL, 1024, 0);
+    syscheck.directories = OSList_Create();
+    OSList_InsertData(syscheck.directories, NULL, mon);
+    OSList_InsertData(syscheck.directories, NULL, nested);
+    fim_kept_paths_t kept = { .config = mon, .paths = NULL, .count = 0 };
+
+    // An entry of the monitored directory is collected; one of a directory configured on its own is not.
+    fim_db_collect_kept_path("c:\\mon\\sub\\file", &kept);
+    fim_db_collect_kept_path("c:\\mon\\sub\\own\\file", &kept);
+
+    assert_int_equal(kept.count, 1);
+    assert_string_equal(kept.paths[0], "c:\\mon\\sub\\file");
+    os_free(kept.paths[0]);
+    os_free(kept.paths);
+
+    expect_list_destroy();
+    OSList_Destroy(syscheck.directories);
+    free_directory(mon);
+    free_directory(nested);
+    syscheck.directories = saved_directories;
+}
+
+static void test_fim_db_keep_entry(void **state) {
+    fim_entry entry = { .type = FIM_TYPE_FILE };
+
+    // The stored entry is synced, unchanged, into the scan transaction.
+    will_return(__wrap_fim_db_transaction_sync_row, FIMDB_OK);
+
+    fim_db_keep_entry(&entry, (TXN_HANDLE)1);
 }
 
 static void test_fim_db_remove_link_entry_nested_config(void **state) {
@@ -5126,6 +5246,7 @@ int main(void) {
         cmocka_unit_test(test_fim_checker_event_through_link_report_changes),
         cmocka_unit_test(test_fim_checker_event_through_link_mode_inactive),
         cmocka_unit_test(test_fim_checker_event_link_check_failed),
+        cmocka_unit_test(test_fim_checker_event_missing_dir),
 #endif
 
         /* fim_check_db_state */
@@ -5192,6 +5313,7 @@ int main(void) {
         cmocka_unit_test(test_fim_directory_pinned),
         cmocka_unit_test(test_fim_directory_pinned_link),
         cmocka_unit_test(test_fim_directory_pin_failed),
+        cmocka_unit_test(test_fim_directory_pin_failed_scan),
         cmocka_unit_test(test_fim_directory_root_not_pinned),
 #endif
         cmocka_unit_test_setup_teardown(test_fim_directory_ignore, setup_struct_dirent, teardown_struct_dirent),
@@ -5232,6 +5354,8 @@ int main(void) {
         cmocka_unit_test(test_fim_db_remove_link_entry),
         cmocka_unit_test(test_fim_db_remove_link_entry_nested_config),
         cmocka_unit_test(test_fim_db_remove_link_entry_similar_name),
+        cmocka_unit_test(test_fim_db_collect_kept_path),
+        cmocka_unit_test(test_fim_db_keep_entry),
 #endif
 
         /* fim_diff_folder_size */

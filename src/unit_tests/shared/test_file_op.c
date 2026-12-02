@@ -2286,14 +2286,14 @@ void test_w_win_pin_path_missing(void **state) {
     snprintf(file, sizeof(file), "%s\\gone\\file.txt", a);
     to_wide(a, wa);
 
-    // A missing directory ends the walk: what is pinned so far stays pinned, and the event goes on.
+    // A missing directory is reported, as it could be created as a link before the path is opened; nothing stays
+    // pinned.
     expect_find_entry(wa, "a", FILE_ATTRIBUTE_DIRECTORY, 0);
-
-    assert_int_equal(w_win_pin_path(file, strlen(root), &pins), 0);
-    assert_int_equal(pins.count, 1);
-
     expect_real_close();
-    w_win_unpin_path(&pins);
+
+    assert_int_equal(w_win_pin_path(file, strlen(root), &pins), 2);
+    assert_int_equal(pins.count, 0);
+    assert_null(pins.handles);
 
     remove_pin_tree(root, a, b);
 }

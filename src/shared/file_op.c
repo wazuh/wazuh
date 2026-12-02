@@ -4872,7 +4872,9 @@ static int w_win_pin_component(const char * path, size_t start, HANDLE * handle)
             break;
         }
 
-        Sleep(50);
+        if (attempt < 2) {
+            Sleep(50);
+        }
     }
 
     os_free(wide);
@@ -4961,12 +4963,7 @@ int w_win_pin_path(const char * path, size_t skip, w_win_pins_t * pins) {
         result = w_win_pin_component(prefix, start, &pin);
         prefix[end] = path[end];
 
-        if (result == 2) {
-            // A missing directory has nothing behind it to read.
-            result = 0;
-            break;
-        }
-
+        // A missing directory could be created as a link before the path is opened, so the caller is told.
         if (result != 0) {
             break;
         }
