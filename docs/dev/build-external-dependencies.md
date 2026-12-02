@@ -67,7 +67,7 @@ Pick the smallest form that expresses the change:
 | Overlay (a file of ours over the upstream tree) | `packages/externals/overlay/<dir>/`, and `"overlay": "<dir>"` in the entry | rpm, popt |
 | Patch | `packages/externals/patches/<lib>/NNNN-<name>.patch`, listed in `patches`; header with `Why:`, `Upstream:` and `Remove when:` | RxCpp, rpm, procps, date |
 
-Keep each library's code inside its own block: a change there rebuilds only that library and the ones that link it. A change outside the blocks rebuilds every compiled library. Every dependency builds from its upstream release; only `geo_db`, which is data, is a `snapshot`.
+Keep each library's code inside its own block: a change there rebuilds only that library and the ones that link it. A change outside the blocks rebuilds every compiled library. Every dependency builds from its upstream release.
 
 ## Approve a publication
 
@@ -100,6 +100,8 @@ make -C src deps TARGET=manager DEPS_POOL_URL=file:///tmp/pool
 ```
 
 `--local DIR` takes refs from a local pool tree first (for example the `pool-new` artifact of a run); `--without cpython` leaves entries out.
+
+The GeoIP databases the manager embeds are not in the inventory. `make deps TARGET=manager` downloads the two the manifest at `GEO_DB_MANIFEST_URL` lists (default `https://api.cloud.wazuh.com/maxmind_geoip/manifest.json`) into `src/external/geo_db/`, checks each against the md5 of the manifest and fails if it cannot, so a package carries the export of the day it was built. An existing `src/external/geo_db/manifest.json` is not downloaded again: for an offline build, copy that directory from a tree where `make deps` ran.
 
 To build everything from sources instead of precompiled tarballs: `make deps EXTERNAL_SRC_ONLY=yes`. On the Linux agent it skips `libbpf-bootstrap`, which has no sources, so the agent runs without eBPF whodata. With `DEBUG=yes` the dependencies build in Debug (`-g -O0`); `EXTERNAL_SANITIZE=yes` also instruments them, which only C++ module tests can use (the C executables that link `libwazuhext` no longer link). Run `make clean-external` when switching between Release, Debug and a sanitizer. Pool artifacts are always Release and uninstrumented: `build_external.sh` refuses to run with `DEBUG`, `FSANITIZE`, `TSANITIZE` or `EXTERNAL_SANITIZE` set.
 
@@ -209,7 +211,7 @@ A ref no branch uses stays in the pool. Every week the manager scan of internal-
 | `name` | Name in `EXTERNAL_RES` and directory under `src/external/`. |
 | `version` | Upstream release the sources match, checked by content (build files often carry a stale version). |
 | `revision` | Exact upstream tag or commit. |
-| `source` | `upstream`, or `snapshot` for a published file (only `geo_db`). |
+| `source` | `upstream`, or `snapshot` for a published file (no entry uses it). |
 | `url` | Download URL; placeholders `{version}`, `{version_us}`, `{version_dash}`, `{version_concat}`, `{revision}`. |
 | `upstream_sha256` / `snapshot_sha256` | sha256 of the downloaded file. |
 | `format`, `strip` | Archive format (`tar.gz`, `tar.bz2`, `tar.xz`, `zip`, `file`) and leading directories to strip. |
@@ -257,7 +259,7 @@ A ref no branch uses stays in the pool. Every week the manager scan of internal-
 | cpython | - | x | - | - | bin |
 | libffi, jemalloc, rocksdb, simdjson, abseil-cpp, re2, spdlog, yaml-cpp, pugixml, libmaxminddb, protobuf, date, fmt, llhttp | - | x | - | - | bin |
 | asio, expected-lite, restinio, RxCpp, taskflow, concurrentqueue, fast_float, cpp-httplib | - | x | - | - | src (header-only) |
-| geo_db, tzdata | - | x | - | - | src (data) |
+| tzdata | - | x | - | - | src (data) |
 
 ### 4.x branches
 
@@ -334,8 +336,8 @@ It needs a full clone of wazuh/wazuh with every branch and tag. A ref is kept wh
 
 <details><summary>Inventory field details</summary>
 
-- `version`: when no release matches the sources (rapidjson, date), the closest earlier release; `geo_db` carries its date.
-- `revision`: for procps, which has no tags for 3.2.x, the release tarball name; for `geo_db`, the CTI export it came from.
+- `version`: when no release matches the sources (rapidjson, date), the closest earlier release.
+- `revision`: for procps, which has no tags for 3.2.x, the release tarball name.
 - `snapshot`: `deps.py check` requires it to point under `packages.wazuh.com/deps/`; never use one to carry a code change.
 - `subdir`: a relative path without `..` (procps uses `proc`). `overlay`: must exist and hold at least one file. Patches are relative to the tree after `subdir` and applied with `git apply -p1`; each header needs `Why:`, `Upstream:` and `Remove when:` before the first `diff`.
 - `links` must match the `DEPENDS` of the library's `ExternalProject_Add` (for cpython, the manager's `WAZUHEXT_WHOLE_LIBS`); no cycles.
