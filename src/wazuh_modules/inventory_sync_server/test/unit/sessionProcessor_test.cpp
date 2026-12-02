@@ -173,6 +173,65 @@ TEST_F(SessionProcessorTest, TheUnchangedDocumentChoiceReachesEveryVersionedWrit
               events->unchangedModes());
 }
 
+/**
+ * An agent must not send the user's annotation, but a body that carries `wazuh.case` reaches the connector with it
+ * unchanged after the overlay and the merge. When the write is applied as a scripted update, the indexer client library
+ * stores it if the stored document has no `wazuh.case` (on create or later) and keeps the stored one otherwise; an
+ * over-size unversioned upsert written plain replaces it, and a stale versioned one changes nothing. The document's own
+ * version survives as well. This case characterizes the pass-through to the connector; it does not exercise the
+ * preserving write.
+ */
+TEST_F(SessionProcessorTest, AgentSuppliedCaseIsKeptAsSent)
+{
+    ValueSpec annotated;
+    annotated.id = "doc-case";
+    annotated.version = 3;
+    annotated.data = R"({"package":{"name":"vim"},"state":{"document_version":3},)"
+                     R"("wazuh":{"case":{"q7x":"open","n0de":{"k":[1,2]}},"agent":{"id":"999"}}})";
+
+    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {annotated}));
+    const auto outcome = processor.stageBulk(prepared.session, connector);
+
+    EXPECT_EQ(200, outcome.status);
+    EXPECT_TRUE(outcome.staged);
+    const auto ops = events->syncOps();
+    ASSERT_EQ(1U, ops.size());
+    EXPECT_EQ("3", std::get<4>(ops[0]));
+    const auto document = nlohmann::json::parse(std::get<3>(ops[0]));
+    EXPECT_EQ(nlohmann::json::parse(R"({"q7x":"open","n0de":{"k":[1,2]}})"), document["wazuh"]["case"])
+        << "the agent's annotation was changed on its way to the connector";
+    EXPECT_EQ(3, document["state"]["document_version"]);
+    EXPECT_EQ("001", document["wazuh"]["agent"]["id"]) << "the overlay still applies";
+    EXPECT_EQ(CLUSTER, document["wazuh"]["cluster"]["name"]);
+}
+
+/**
+ * `sync.docs.indexed` counts what was staged -- upserts and deletes alike -- when it is staged, before any indexer
+ * result.
+ */
+TEST_F(SessionProcessorTest, SyncDocsIndexedCountsStaged)
+{
+    auto metrics = std::make_shared<wazuh::metrics::Manager>();
+    const SessionProcessor counting {CLUSTER, metrics};
+    ValueSpec first;
+    first.id = "doc-1";
+    ValueSpec second;
+    second.id = "doc-2";
+    second.version = 5;
+    ValueSpec deletion;
+    deletion.operation = invsync::test::fb::Operation_Delete;
+    deletion.id = "doc-3";
+
+    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {first, second, deletion}));
+    const auto outcome = counting.stageBulk(prepared.session, connector);
+
+    EXPECT_EQ(200, outcome.status);
+    EXPECT_TRUE(outcome.staged);
+    EXPECT_EQ(3U, events->syncOps().size());
+    EXPECT_EQ(0, events->m_syncFlushes.load()) << "counted at staging, with nothing flushed";
+    EXPECT_EQ(3U, metrics->getOrCreateCounter(invsync::metrics::DOCS_INDEXED, "", "count")->get());
+}
+
 TEST_F(SessionProcessorTest, PerDocumentProblemsAreSkippedNotFailed)
 {
     ValueSpec outsideAllowlist;

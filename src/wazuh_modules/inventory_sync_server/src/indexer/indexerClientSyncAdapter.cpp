@@ -546,18 +546,22 @@ namespace invsync::indexer
                 op.body = std::string {data};
                 op.version = std::string {version};
                 op.tag = tag;
-                if (kind == indexer_client::Op::Kind::IndexVersionedScript)
+                if (kind == indexer_client::Op::Kind::Index || kind == indexer_client::Op::Kind::IndexVersionedScript)
                 {
-                    // A concurrent agent update must not drop the value (UPDATE_RETRY_ON_CONFLICT): a concurrent
-                    // versioned upsert can hit a version conflict, so the update op retries on conflict.
+                    // Every upsert keeps the stored PRESERVED_PATH (a scripted update), so a concurrent write of the
+                    // same document can answer 409: the indexer re-runs it (UPDATE_RETRY_ON_CONFLICT) and a 409 that
+                    // survives is requeued at most CONFLICT_REQUEUE_CAP times before the session fails. Set before
+                    // estimateCharge, which follows op.mode.
+                    op.mode.kind = indexer_client::WriteMode::Kind::ReplacePreserving;
+                    op.mode.preservedPaths = {std::string {PRESERVED_PATH}};
                     indexer_client::ConflictPolicy retry;
                     retry.kind = indexer_client::ConflictPolicy::Kind::Retry;
                     retry.retryOnConflict = UPDATE_RETRY_ON_CONFLICT;
+                    retry.maxConflictRequeues = CONFLICT_REQUEUE_CAP;
                     op.onConflict = retry;
-                    if (unchanged == UnchangedDocument::Skip)
-                    {
-                        op.mode.kind = indexer_client::WriteMode::Kind::SkipUnchanged;
-                    }
+                    // Asked only with a version: the script leaves a document untouched when, with its stored
+                    // PRESERVED_PATH put back, the sent one equals it.
+                    op.mode.skipUnchanged = unchanged == UnchangedDocument::Skip;
                 }
                 return op;
             };

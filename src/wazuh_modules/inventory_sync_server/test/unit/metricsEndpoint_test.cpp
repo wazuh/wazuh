@@ -316,6 +316,13 @@ TEST(MetricsEndpointTest, PublishesBothBuckets)
     EXPECT_EQ(entriesWithPrefix(document, BUCKET_PREFIX), entriesWithPrefix(document, AGENT_STATE_PREFIX))
         << "the same catalog under each bucket's own prefix";
     EXPECT_GT(entriesWithPrefix(document, AGENT_STATE_PREFIX), 0U);
+    // The fallback counter of the preserving writes, under each bucket (agent-state never writes preserving).
+    const auto inventoryFallbacks = reading(document, std::string {BUCKET_PREFIX} + "preserving_fallbacks");
+    const auto agentStateFallbacks = reading(document, std::string {AGENT_STATE_PREFIX} + "preserving_fallbacks");
+    EXPECT_EQ(1U, inventoryFallbacks.entries) << "the inventory bucket's preserving_fallbacks is registered once";
+    EXPECT_EQ(0, inventoryFallbacks.value) << "no preserving fallback was counted for the session's small document";
+    EXPECT_EQ(1U, agentStateFallbacks.entries) << "the agent-state bucket's preserving_fallbacks is registered once";
+    EXPECT_EQ(0, agentStateFallbacks.value);
     EXPECT_EQ(0U, entriesWithPrefix(document, "indexer_client.bucket.inventory_sync_server.agent-state."))
         << "the bucket name is published sanitized";
 
@@ -331,6 +338,8 @@ TEST(MetricsEndpointTest, PublishesBothBuckets)
         << "a restart must not register the inventory bucket's metrics again";
     EXPECT_EQ(1U, reading(fresh, std::string {AGENT_STATE_PREFIX} + "accepted").entries)
         << "a restart must not register the agent-state bucket's metrics again";
+    EXPECT_EQ(1U, reading(fresh, std::string {BUCKET_PREFIX} + "preserving_fallbacks").entries);
+    EXPECT_EQ(1U, reading(fresh, std::string {AGENT_STATE_PREFIX} + "preserving_fallbacks").entries);
     EXPECT_EQ(0, reading(fresh, std::string {BUCKET_PREFIX} + "accepted").value)
         << "a rebuilt Client starts its counters from 0";
     EXPECT_EQ(0, reading(fresh, std::string {AGENT_STATE_PREFIX} + "accepted").value);

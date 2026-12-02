@@ -501,8 +501,8 @@ wazuh_modules.inventory_sync_server_indexer_sync_max_retry_attempts=5
 
 - **Default value:** `5`
 - **Allowed values:** 0 to 1000
-- **Note:** `0` means no attempts bound (retries are then limited only by
-  `max_retry_duration_seconds`); `1` is a single attempt with no retry. The by-query version-conflict
+- **Note:** `0` means no attempts bound (retries are then limited by
+  `max_retry_duration_seconds` and, for a `409` on an upsert, by up to three client requeues); `1` is a single attempt with no retry. An upsert whose `409` survives the indexer's own `retry_on_conflict` (5) is requeued up to three times, also bounded by this option, the retry duration (15 s by default and at most; a shorter configured value lowers it) and the batch deadline (18 s at most; a shorter configured retry duration lowers it too): at the defaults the write goes out at most 4 times for consecutive surviving `409`s, and the requeued operation holds its worker's pending chunk for about 7 s of nominal backoff, varied by jitter and request time. The by-query version-conflict
   allowance is separate and is bounded by the retry duration.
 
 #### wazuh_modules.inventory_sync_server_indexer_sync_max_retry_duration_seconds
