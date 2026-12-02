@@ -717,11 +717,11 @@
     },
     {
       "name": "libyaml",
-      "version": "0.2.1",
-      "revision": "0.2.1",
+      "version": "0.2.5",
+      "revision": "0.2.5",
       "source": "upstream",
       "url": "https://pyyaml.org/download/libyaml/yaml-{version}.tar.gz",
-      "upstream_sha256": "78281145641a080fb32d6e7a87b9c0664d611dcb4d542e90baf731f51cbb59cd",
+      "upstream_sha256": "c642ae9b75fee120b2d96c712538bd2cf283228d2337df2cf2988e3c02678ef4",
       "format": "tar.gz",
       "strip": 1,
       "patches": [],
@@ -735,11 +735,11 @@
         "windows"
       ],
       "cpe": "cpe:2.3:a:pyyaml:libyaml:*:*:*:*:*:*:*:*",
-      "purl": "pkg:github/yaml/libyaml@0.2.1",
+      "purl": "pkg:github/yaml/libyaml@0.2.5",
       "license": "MIT",
       "author": "Kirill Simonov",
       "homepage": "https://github.com/yaml/libyaml",
-      "notes": "Release tarball 0.2.1, which ships configure. The published tree was commit 01f3a878 with the same code, whose build files still declared 0.1.7; yaml_get_version_string() now reports 0.2.1."
+      "notes": "Release tarball 0.2.5, which ships configure. Its license file is named License."
     },
     {
       "name": "llhttp",
