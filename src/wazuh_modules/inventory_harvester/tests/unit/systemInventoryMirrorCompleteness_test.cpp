@@ -1,5 +1,5 @@
 /*
- * Wazuh Inventory Harvester - Mirror completeness Unit Test
+ * Wazuh Inventory Harvester - Mirror completeness unit tests
  * Copyright (C) 2015, Wazuh Inc.
  * November 30, 2026.
  *
@@ -10,6 +10,7 @@
  */
 
 #include <chrono>
+#include <future>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <thread>
@@ -28,6 +29,7 @@ using ::testing::Le;
 using ::testing::NiceMock;
 using ::testing::Optional;
 using ::testing::Return;
+using ::testing::SaveArg;
 using ::testing::SetArgReferee;
 using ::testing::Throw;
 
@@ -37,7 +39,7 @@ namespace
     using Connectors = std::map<Type, std::unique_ptr<MockIndexerConnector>, std::less<>>;
     using MirrorCheck = MirrorCompleteness<MockSystemContext, MockIndexerConnector, MockSocketDBWrapper>;
     using Ids = std::unordered_set<std::string>;
-
+    using Guard = std::function<bool(const std::string&)>;
     // The budget of a whole check is 5 s; every page is asked for with what is left of it.
     const auto TIMEOUT = Optional(AllOf(Gt(std::chrono::milliseconds::zero()), Le(std::chrono::seconds(5))));
     constexpr auto NO_DATA_REQUEST {"syscollector_packages dbsync no_data {\"begin\":\"a\",\"end\":\"z\",\"id\":42}"};
@@ -64,6 +66,10 @@ namespace
     }
 } // namespace
 
+/**
+ * @brief The handler hands the component's connector a guard; the connector's sync worker runs it before the
+ * reconciliation. These tests capture the guard the mock connector receives and run it in place of the worker.
+ */
 class InventoryHarvesterMirrorCompletenessTest : public ::testing::Test
 {
 protected:
@@ -72,12 +78,11 @@ protected:
     std::vector<std::pair<std::string, std::string>> m_sent;
     std::shared_ptr<NiceMock<MockSystemContext>> m_context;
     std::shared_ptr<AbstractHandler<std::shared_ptr<MockSystemContext>>> m_chain;
+    Guard m_guard;
 
     void SetUp() override
     {
-        m_connectors.emplace(Type::Package, std::make_unique<NiceMock<MockIndexerConnector>>());
-        ON_CALL(packages(), pendingMirrorWrites()).WillByDefault(Return(0));
-        ON_CALL(packages(), appliedMirrorWrites()).WillByDefault(Return(0));
+        connector(Type::Package);
         m_context = std::make_shared<NiceMock<MockSystemContext>>();
         ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::Package));
         ON_CALL(*m_context, agentId()).WillByDefault(Return("001"));
@@ -85,7 +90,6 @@ protected:
         ON_CALL(*m_context, syncRangeBegin()).WillByDefault(Return("a"));
         ON_CALL(*m_context, syncRangeEnd()).WillByDefault(Return("z"));
         ON_CALL(*m_context, syncSessionId()).WillByDefault(Return(42));
-
         chain([this](std::string_view agentId, const std::string& message) { m_sent.emplace_back(agentId, message); });
     }
 
@@ -94,6 +98,16 @@ protected:
     {
         m_chain = std::make_shared<MirrorCheck>(m_connectors, m_wdb, std::move(sender), budget);
         m_chain->setLast(std::make_shared<IndexSync<MockSystemContext, MockIndexerConnector>>(m_connectors));
+    }
+
+    // A connector for the component whose guarded sync requests hand their guard to the test.
+    MockIndexerConnector& connector(Type type)
+    {
+        auto& mock = *m_connectors.emplace(type, std::make_unique<NiceMock<MockIndexerConnector>>()).first->second;
+        ON_CALL(mock, pendingMirrorWrites()).WillByDefault(Return(0));
+        ON_CALL(mock, appliedMirrorWrites()).WillByDefault(Return(0));
+        ON_CALL(mock, sync(_, _)).WillByDefault(SaveArg<1>(&m_guard));
+        return mock;
     }
 
     MockIndexerConnector& packages()
@@ -106,15 +120,38 @@ protected:
     {
         EXPECT_CALL(m_wdb, query(pageQuery(""), _, TIMEOUT)).Times(times).WillRepeatedly(SetArgReferee<1>(rows(ids)));
     }
+
+    // Processes the integrity check and runs the guard it produced, as the sync worker would: whether the
+    // reconciliation may run.
+    bool run()
+    {
+        m_guard = nullptr;
+        EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+        EXPECT_TRUE(m_guard) << "no guarded sync was requested";
+        return m_guard && m_guard("001");
+    }
 };
 
-TEST_F(InventoryHarvesterMirrorCompletenessTest, CompleteMirrorRunsTheIndexSync)
+TEST_F(InventoryHarvesterMirrorCompletenessTest, TheEventThreadOnlyHandsTheConnectorAGuard)
+{
+    EXPECT_CALL(packages(), agentDocumentIds(_)).Times(0);
+    EXPECT_CALL(m_wdb, query(_, _, _)).Times(0);
+    EXPECT_CALL(packages(), sync(_)).Times(0);
+    EXPECT_CALL(packages(), sync("001", _)).WillOnce(SaveArg<1>(&m_guard));
+
+    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+
+    EXPECT_TRUE(m_guard);
+    EXPECT_TRUE(m_sent.empty());
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, CompleteMirrorAllowsTheIndexSync)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1", "001_p2"}));
     wdbIds({"p1", "p2"});
-    EXPECT_CALL(packages(), sync("001")).Times(1);
+    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -123,9 +160,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, StaleMirrorEntriesDoNotBlockThe
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_old", "001_p1", "001_p2"}));
     wdbIds({"p1", "p2"});
-    EXPECT_CALL(packages(), sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -134,9 +170,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, PartialMirrorRequestsAFullResyn
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2", "p3"});
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
 
     ASSERT_EQ(m_sent.size(), 1);
     EXPECT_EQ(m_sent.front().first, "001");
@@ -147,11 +182,31 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, SameCountDifferentIdsIsAPartial
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_a", "001_b"}));
     wdbIds({"b", "c"});
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
 
     EXPECT_EQ(m_sent.size(), 1);
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, TheGuardCarriesTheSessionOfItsOwnCheck)
+{
+    EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
+    wdbIds({"p1", "p2"}, 2);
+    EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
+    EXPECT_CALL(*m_context, syncRangeBegin()).WillOnce(Return("a")).WillOnce(Return("b"));
+
+    // Two checks queued before either guard runs: each carries the fields of its own integrity check.
+    m_chain->handleRequest(m_context);
+    const auto first = m_guard;
+    m_chain->handleRequest(m_context);
+    const auto second = m_guard;
+
+    EXPECT_FALSE(second("001"));
+    EXPECT_FALSE(first("001"));
+
+    ASSERT_EQ(m_sent.size(), 2);
+    EXPECT_EQ(m_sent[0].second, "syscollector_packages dbsync no_data {\"begin\":\"b\",\"end\":\"z\",\"id\":43}");
+    EXPECT_EQ(m_sent[1].second, NO_DATA_REQUEST);
 }
 
 TEST_F(InventoryHarvesterMirrorCompletenessTest, IdsAreReadFromWazuhDBInPages)
@@ -167,9 +222,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, IdsAreReadFromWazuhDBInPages)
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(mirror));
     EXPECT_CALL(m_wdb, query(pageQuery(""), _, TIMEOUT)).WillOnce(SetArgReferee<1>(rows(first)));
     EXPECT_CALL(m_wdb, query(pageQuery("400"), _, TIMEOUT)).WillOnce(SetArgReferee<1>(rows({"p9999"}, 401)));
-    EXPECT_CALL(packages(), sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -181,9 +235,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, OversizedPageIsReadAgainWithFew
         .WillOnce(Throw(std::runtime_error("Error parsing JSON response: [{\"id\":\"p1\"},{\"id\":\"p")));
     EXPECT_CALL(m_wdb, query(pageQuery("", "sys_programs", "item_id", "100"), _, TIMEOUT))
         .WillOnce(SetArgReferee<1>(rows({"p1", "p2"})));
-    EXPECT_CALL(packages(), sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -191,15 +244,12 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, OversizedPageIsReadAgainWithFew
 TEST_F(InventoryHarvesterMirrorCompletenessTest, NumericIdsAreComparedAsText)
 {
     ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::Process));
-    m_connectors.emplace(Type::Process, std::make_unique<NiceMock<MockIndexerConnector>>());
-    auto& processes = *m_connectors.at(Type::Process);
-    ON_CALL(processes, pendingMirrorWrites()).WillByDefault(Return(0));
+    auto& processes = connector(Type::Process);
     EXPECT_CALL(processes, agentDocumentIds("001")).WillOnce(Return(Ids {"001_1", "001_42"}));
     EXPECT_CALL(m_wdb, query(pageQuery("", "sys_processes", "pid"), _, TIMEOUT))
         .WillOnce(SetArgReferee<1>(nlohmann::json::array({{{"rowid", 1}, {"id", 1}}, {{"rowid", 2}, {"id", "42"}}})));
-    EXPECT_CALL(processes, sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -208,9 +258,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, EmptyIdsNeverBecomeDocumentsAnd
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
     wdbIds({"", "p1"});
-    EXPECT_CALL(packages(), sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -219,17 +268,14 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, EmptyHardwareSerialIsTheUnknown
 {
     ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::Hardware));
     ON_CALL(*m_context, syncAttributesType()).WillByDefault(Return("syscollector_hwinfo"));
-    m_connectors.emplace(Type::Hardware, std::make_unique<NiceMock<MockIndexerConnector>>());
-    auto& hardware = *m_connectors.at(Type::Hardware);
-    ON_CALL(hardware, pendingMirrorWrites()).WillByDefault(Return(0));
+    auto& hardware = connector(Type::Hardware);
     EXPECT_CALL(hardware, agentDocumentIds("001")).WillOnce(Return(Ids {})).WillOnce(Return(Ids {"001_unknown"}));
     EXPECT_CALL(m_wdb, query(pageQuery("", "sys_hwinfo", "board_serial"), _, TIMEOUT))
         .Times(2)
         .WillRepeatedly(SetArgReferee<1>(rows({""})));
-    EXPECT_CALL(hardware, sync("001")).Times(1);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
+    EXPECT_TRUE(run());
 
     ASSERT_EQ(m_sent.size(), 1);
     EXPECT_EQ(m_sent.front().second, "syscollector_hwinfo dbsync no_data {\"begin\":\"a\",\"end\":\"z\",\"id\":42}");
@@ -238,15 +284,12 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, EmptyHardwareSerialIsTheUnknown
 TEST_F(InventoryHarvesterMirrorCompletenessTest, EmptySystemNameIsADocument)
 {
     ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::System));
-    m_connectors.emplace(Type::System, std::make_unique<NiceMock<MockIndexerConnector>>());
-    auto& system = *m_connectors.at(Type::System);
-    ON_CALL(system, pendingMirrorWrites()).WillByDefault(Return(0));
+    auto& system = connector(Type::System);
     EXPECT_CALL(system, agentDocumentIds("001")).WillOnce(Return(Ids {"001_"}));
     EXPECT_CALL(m_wdb, query(pageQuery("", "sys_osinfo", "os_name"), _, TIMEOUT))
         .WillOnce(SetArgReferee<1>(rows({""})));
-    EXPECT_CALL(system, sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -256,9 +299,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, PendingMirrorWritesDeferTheDeci
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2"});
     EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -270,16 +312,15 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, PendingWritesDeferOneSessionWhi
     // 5 writes pending at the first check; the connector keeps applying batches afterwards.
     EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
     EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(2)).WillOnce(Return(5));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillRepeatedly(Return(42));
 
-    m_chain->handleRequest(m_context);
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
+    EXPECT_FALSE(run());
     EXPECT_TRUE(m_sent.empty());
 
     // A later session, the queue still busy because of other agents but advancing: no more waiting.
     EXPECT_CALL(*m_context, syncSessionId()).WillRepeatedly(Return(43));
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_EQ(m_sent.size(), 1);
 }
 
@@ -295,7 +336,6 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, NoRequestWhileTheQueueDoesNotAd
         .WillOnce(Return(0))
         .WillOnce(Return(0))
         .WillOnce(Return(9));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId())
         .WillOnce(Return(42))
         .WillOnce(Return(43))
@@ -304,12 +344,12 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, NoRequestWhileTheQueueDoesNotAd
 
     for (int i = 0; i < 3; ++i)
     {
-        m_chain->handleRequest(m_context);
+        EXPECT_FALSE(run());
     }
     EXPECT_TRUE(m_sent.empty());
 
     // The indexer is back and the connector applied something: the request goes out.
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_EQ(m_sent.size(), 1);
 }
 
@@ -320,12 +360,11 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, QueueRefilledToTheSameDepthDoes
     // Steady load: the queue drained and refilled to the same depth between the two checks.
     EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
     EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(5));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
 
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_TRUE(m_sent.empty());
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_EQ(m_sent.size(), 1);
 }
 
@@ -337,12 +376,11 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, DrainedQueueWithoutProgressLift
     // drain. Nothing else is ever applied, but the empty queue is enough.
     EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5)).WillOnce(Return(0));
     EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(9)).WillOnce(Return(9));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
 
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_TRUE(m_sent.empty());
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_EQ(m_sent.size(), 1);
 }
 
@@ -354,12 +392,11 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, AnyProgressSinceTheDeferralLift
     // of other agents): the wait is for progress, not for a count, so no mark can be left unreachable.
     EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(5));
     EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(1));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43));
 
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_TRUE(m_sent.empty());
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
     EXPECT_EQ(m_sent.size(), 1);
 }
 
@@ -369,13 +406,12 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, AfterARequestABusyQueueDefersAg
     wdbIds({"p1", "p2"}, 3);
     EXPECT_CALL(packages(), pendingMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(50));
     EXPECT_CALL(packages(), appliedMirrorWrites()).WillOnce(Return(0)).WillOnce(Return(10)).WillOnce(Return(60));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(43)).WillOnce(Return(44));
 
-    m_chain->handleRequest(m_context); // requested
-    m_chain->handleRequest(m_context); // the resend is being applied: deferred, not repeated
+    EXPECT_FALSE(run()); // requested
+    EXPECT_FALSE(run()); // the resend is being applied: deferred, not repeated
     EXPECT_EQ(m_sent.size(), 1);
-    m_chain->handleRequest(m_context); // still short one session later, the connector advanced: repeated
+    EXPECT_FALSE(run()); // still short one session later, the connector advanced: repeated
     EXPECT_EQ(m_sent.size(), 2);
 }
 
@@ -396,9 +432,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, TheCursorIsTheRowidOfTheLastRow
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(mirror));
     EXPECT_CALL(m_wdb, query(pageQuery(""), _, TIMEOUT)).WillOnce(SetArgReferee<1>(page));
     EXPECT_CALL(m_wdb, query(pageQuery("7000"), _, TIMEOUT)).WillOnce(SetArgReferee<1>(rows({})));
-    EXPECT_CALL(packages(), sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -407,11 +442,26 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, WazuhDBTimeoutPausesTheChecks)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
     EXPECT_CALL(m_wdb, query(pageQuery(""), _, _)).WillOnce(Throw(std::runtime_error("DB query timed out")));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
     // Within the cooldown wazuh-db is not queried again and nothing is reconciled.
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
+
+    EXPECT_TRUE(m_sent.empty());
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, TheCooldownIsSharedByEveryComponent)
+{
+    EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
+    EXPECT_CALL(m_wdb, query(pageQuery(""), _, _)).WillOnce(Throw(std::runtime_error("DB query timed out")));
+    EXPECT_FALSE(run());
+
+    // wazuh-db is one for all: the users check of the same pause asks nothing either.
+    ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::User));
+    auto& users = connector(Type::User);
+    EXPECT_CALL(users, agentDocumentIds("001")).WillOnce(Return(Ids {"001_root"}));
+    EXPECT_CALL(m_wdb, query(pageQuery("", "sys_users", "user_name"), _, _)).Times(0);
+    EXPECT_FALSE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -440,9 +490,8 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, LaterPagesGetWhatIsLeftOfTheBud
         .WillOnce(answer(rows(fullPage), std::chrono::milliseconds(30)));
     EXPECT_CALL(m_wdb, query(pageQuery("400"), _, TIMEOUT))
         .WillOnce(answer(rows({}), std::chrono::milliseconds::zero()));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
 
     ASSERT_EQ(timeouts.size(), 2u);
     EXPECT_LE(timeouts[1], timeouts[0] - std::chrono::milliseconds(30));
@@ -469,11 +518,10 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, SlowPagesExhaustTheBudgetOfTheW
                 response = page;
             });
     EXPECT_CALL(m_wdb, query(pageQuery("400"), _, _)).Times(0);
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
     // The exhausted budget pauses the checks like a timeout: nothing is asked within the cooldown.
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -488,17 +536,11 @@ TEST_P(InventoryHarvesterMirrorSourceTest, EveryComponentReadsItsOwnTableAndColu
 {
     const auto [type, table, column] = GetParam();
     ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(type));
-    if (type != Type::Package)
-    {
-        m_connectors.emplace(type, std::make_unique<NiceMock<MockIndexerConnector>>());
-    }
-    auto& connector = *m_connectors.at(type);
-    ON_CALL(connector, pendingMirrorWrites()).WillByDefault(Return(0));
-    EXPECT_CALL(connector, agentDocumentIds("001")).WillOnce(Return(Ids {"001_x"}));
+    auto& mock = type == Type::Package ? packages() : connector(type);
+    EXPECT_CALL(mock, agentDocumentIds("001")).WillOnce(Return(Ids {"001_x"}));
     EXPECT_CALL(m_wdb, query(pageQuery("", table, column), _, TIMEOUT)).WillOnce(SetArgReferee<1>(rows({"x"})));
-    EXPECT_CALL(connector, sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -523,36 +565,46 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, OneRequestPerSyncSession)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).Times(3).WillRepeatedly(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2"}, 3);
-    EXPECT_CALL(packages(), sync(_)).Times(0);
     EXPECT_CALL(*m_context, syncSessionId()).WillOnce(Return(42)).WillOnce(Return(42)).WillOnce(Return(43));
 
-    m_chain->handleRequest(m_context);
-    m_chain->handleRequest(m_context);
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
+    EXPECT_FALSE(run());
+    EXPECT_FALSE(run());
 
     // Same session twice: one request. A new session with the mirror still short: the request is repeated.
     EXPECT_EQ(m_sent.size(), 2);
 }
 
-TEST_F(InventoryHarvesterMirrorCompletenessTest, MirrorFilledAgainRunsTheIndexSync)
+TEST_F(InventoryHarvesterMirrorCompletenessTest, MirrorFilledAgainAllowsTheIndexSync)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001"))
         .WillOnce(Return(Ids {"001_p1"}))
         .WillOnce(Return(Ids {"001_p1", "001_p2"}));
     wdbIds({"p1", "p2"}, 2);
-    EXPECT_CALL(packages(), sync("001")).Times(1);
 
-    m_chain->handleRequest(m_context);
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
+    EXPECT_TRUE(run());
 
     EXPECT_EQ(m_sent.size(), 1);
 }
 
-TEST_F(InventoryHarvesterMirrorCompletenessTest, NoMirrorRunsTheIndexSyncWithoutQueryingWazuhDB)
+TEST_F(InventoryHarvesterMirrorCompletenessTest, NoMirrorAllowsTheIndexSyncWithoutQueryingWazuhDB)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(std::nullopt));
     EXPECT_CALL(m_wdb, query(_, _, _)).Times(0);
-    EXPECT_CALL(packages(), sync("001")).Times(1);
+
+    EXPECT_TRUE(run());
+
+    EXPECT_TRUE(m_sent.empty());
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, ComponentWithoutATableSyncsUnguarded)
+{
+    ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::Invalid));
+    auto& other = connector(Type::Invalid);
+    EXPECT_CALL(other, sync(_, _)).Times(0);
+    EXPECT_CALL(other, sync("001")).Times(1);
+    EXPECT_CALL(m_wdb, query(_, _, _)).Times(0);
 
     m_chain->handleRequest(m_context);
 
@@ -562,10 +614,9 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, NoMirrorRunsTheIndexSyncWithout
 TEST_F(InventoryHarvesterMirrorCompletenessTest, WazuhDBErrorSkipsTheIndexSync)
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
-    EXPECT_CALL(m_wdb, query(pageQuery(""), _, _)).WillOnce(Throw(std::runtime_error("DB query timed out")));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
+    EXPECT_CALL(m_wdb, query(pageQuery(""), _, _)).WillOnce(Throw(std::runtime_error("Cannot execute SQL query")));
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -574,9 +625,22 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, UnexpectedWazuhDBResponseSkipsT
 {
     EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
     EXPECT_CALL(m_wdb, query(pageQuery(""), _, _)).WillOnce(SetArgReferee<1>(nlohmann::json::object()));
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    EXPECT_EQ(m_chain->handleRequest(m_context), nullptr);
+    EXPECT_FALSE(run());
+
+    EXPECT_TRUE(m_sent.empty());
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, ClosedWazuhDBClientSkipsWithoutACooldown)
+{
+    EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
+    // The module is stopping: the client answers nothing. The next check, if any, asks again.
+    EXPECT_CALL(m_wdb, query(pageQuery(""), _, TIMEOUT))
+        .WillOnce(SetArgReferee<1>(nlohmann::json()))
+        .WillOnce(SetArgReferee<1>(rows({"p1"})));
+
+    EXPECT_FALSE(run());
+    EXPECT_TRUE(run());
 
     EXPECT_TRUE(m_sent.empty());
 }
@@ -595,10 +659,48 @@ TEST_F(InventoryHarvesterMirrorCompletenessTest, FailedRequestIsRetriedOnTheNext
 
     EXPECT_CALL(packages(), agentDocumentIds("001")).Times(2).WillRepeatedly(Return(Ids {"001_p1"}));
     wdbIds({"p1", "p2"}, 2);
-    EXPECT_CALL(packages(), sync(_)).Times(0);
 
-    m_chain->handleRequest(m_context);
-    m_chain->handleRequest(m_context);
+    EXPECT_FALSE(run());
+    EXPECT_FALSE(run());
 
     EXPECT_EQ(m_sent.size(), 2);
+}
+
+TEST_F(InventoryHarvesterMirrorCompletenessTest, AReadQueuedBehindATimeoutSkipsAtOnce)
+{
+    chain([this](std::string_view agentId, const std::string& message) { m_sent.emplace_back(agentId, message); },
+          std::chrono::milliseconds(50));
+    EXPECT_CALL(packages(), agentDocumentIds("001")).WillOnce(Return(Ids {"001_p1"}));
+    auto& users = connector(Type::User);
+    EXPECT_CALL(users, agentDocumentIds("001")).WillOnce(Return(Ids {"001_root"}));
+    // The packages read holds the one wazuh-db client until it times out; the users read, queued behind it on
+    // another worker, must find the cooldown instead of waiting for a timeout of its own.
+    std::promise<void> packagesReading;
+    EXPECT_CALL(m_wdb, query(pageQuery(""), _, _))
+        .WillOnce(
+            [&packagesReading](const std::string&, nlohmann::json&, const std::optional<std::chrono::milliseconds>&)
+            {
+                packagesReading.set_value();
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                throw std::runtime_error("DB query timed out");
+            });
+    EXPECT_CALL(m_wdb, query(pageQuery("", "sys_users", "user_name"), _, _)).Times(0);
+
+    m_chain->handleRequest(m_context);
+    const auto packagesGuard = m_guard;
+    ON_CALL(*m_context, affectedComponentType()).WillByDefault(Return(Type::User));
+    m_chain->handleRequest(m_context);
+    const auto usersGuard = m_guard;
+
+    std::thread packagesWorker([&packagesGuard]() { EXPECT_FALSE(packagesGuard("001")); });
+    // The users read starts once the packages read holds the client.
+    packagesReading.get_future().wait();
+    const auto usersStarted = std::chrono::steady_clock::now();
+    EXPECT_FALSE(usersGuard("001"));
+    const auto usersWaited = std::chrono::steady_clock::now() - usersStarted;
+    packagesWorker.join();
+
+    // It waited for the packages read to give up (80 ms), not for a timeout of its own on top.
+    EXPECT_LT(usersWaited, std::chrono::milliseconds(150));
+    EXPECT_TRUE(m_sent.empty());
 }

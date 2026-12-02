@@ -37,7 +37,22 @@ class ServerSelector;
 class SecureCommunication;
 
 using ThreadDispatchQueue = ThreadEventDispatcher<std::string, std::function<void(std::queue<std::string>&)>>;
-using ThreadSyncQueue = Utils::AsyncDispatcher<std::string, std::function<void(const std::string&)>>;
+/**
+ * @brief Decides, on the sync worker and right before the agent's documents are reconciled with the indexer,
+ * whether the reconciliation runs. Returns false to skip it; the agent is then not counted as synced.
+ */
+using SyncGuard = std::function<bool(const std::string& agentId)>;
+
+/**
+ * @brief A sync request queued for the sync worker.
+ */
+struct SyncRequest
+{
+    std::string agentId; ///< Agent whose documents are reconciled.
+    SyncGuard guard;     ///< Run before the reconciliation; empty to reconcile unconditionally.
+};
+
+using ThreadSyncQueue = Utils::AsyncDispatcher<SyncRequest, std::function<void(const SyncRequest&)>>;
 using TimePoint = std::chrono::system_clock::time_point;
 
 /**
@@ -182,8 +197,11 @@ public:
      * This method is used to synchronize the inventory database to the indexer.
      *
      * @param agentId Agent ID.
+     * @param guard Run on the sync worker once the request passes the rate limit, just before the reconciliation;
+     * a false return skips it and leaves the agent out of the rate limit, so the next request is examined again.
+     * Not run for a request the rate limit or a sync in progress drops.
      */
-    void sync(const std::string& agentId);
+    void sync(const std::string& agentId, SyncGuard guard = {});
 
     /**
      * @brief IDs of the documents the local mirror holds for an agent.

@@ -44,8 +44,9 @@ class FullSyncRequester final
             throw std::runtime_error(std::string("Unable to create socket for ") + path);
         }
 
-        // Runs on the harvester's only event thread: a full remoted queue or backlog must fail the request, which
-        // a later check repeats, not stall every agent's inventory. The limit bounds both connect() and send().
+        // Runs on the sync worker of the component's indexer connector: a full remoted queue or backlog must fail
+        // the request, which a later check repeats, not hold the component's reconciliations. The limit bounds both
+        // connect() and send().
         const timeval sendTimeout {.tv_sec = 1, .tv_usec = 0};
         ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
 

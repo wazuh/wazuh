@@ -22,6 +22,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -29,20 +30,27 @@
 #include <vector>
 
 /**
- * @brief Runs before IndexSync. The index sync deletes every document of the agent that the local mirror does not
+ * @brief Guards the index sync. The index sync deletes every document of the agent that the local mirror does not
  * hold, and the mirror is only filled by the events this node receives: when wazuh-db already matches the agent, the
  * agent sends nothing else, so a partial mirror would cut the index down for good. When the mirror lacks any of the
  * items wazuh-db has, the index sync is skipped and the agent is asked to resend its full state, which fills the
- * mirror and the index. Runs on the single thread of the event dispatcher.
+ * mirror and the index.
+ *
+ * The handler runs on the event thread and only hands the connector a guard; the check itself runs on the sync
+ * worker of the component's connector, once the request has passed the connector's rate limit and right before the
+ * reconciliation. So the event thread never waits for wazuh-db, nothing is read for a sync that would not run, and
+ * the components compare their mirrors in parallel; the wazuh-db reads take turns on the one client. The guards of
+ * every component share this object's state.
  */
 template<typename TContext, typename TIndexerConnector = IndexerConnector, typename TSocketDBWrapper = SocketDBWrapper>
 class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext>>
 {
     using Sender = std::function<void(std::string_view, const std::string&)>;
+    using Type = typename TContext::AffectedComponentType;
 
-    // wazuh-db answers in milliseconds; the wait runs on the harvester's only event thread, so a slow wazuh-db is
-    // given up quickly and the checks pause for a while instead of holding every agent's inventory. The budget
-    // covers the whole read of an agent's IDs, every page included, not each answer.
+    // wazuh-db answers in milliseconds; a slow wazuh-db is given up quickly and the checks pause for a while instead
+    // of holding the component's reconciliations, and the agent's sync-in-progress mark, for long. The budget covers
+    // the whole read of an agent's IDs, every page included, not each answer.
     static constexpr std::chrono::seconds WDB_TIMEOUT {5};
     static constexpr std::chrono::seconds WDB_COOLDOWN {60};
     // A wazuh-db answer is one socket message (OS_MAXSTR, 64 KiB), so the IDs are read in pages ordered by rowid:
@@ -52,11 +60,26 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
     static constexpr std::size_t WDB_PAGE {400};
     static constexpr std::size_t WDB_MIN_PAGE {25};
 
-    const std::map<typename TContext::AffectedComponentType, std::unique_ptr<TIndexerConnector>, std::less<>>&
-        m_indexerConnectorInstances;
+    // What the check needs from the integrity check it guards, copied: it runs later, on another thread.
+    struct Check
+    {
+        Type type;
+        std::string agentId;
+        std::string_view table;
+        std::string_view column;
+        int64_t session;
+        std::string begin;
+        std::string end;
+        std::string attributesType;
+    };
+
+    const std::map<Type, std::unique_ptr<TIndexerConnector>, std::less<>>& m_indexerConnectorInstances;
     TSocketDBWrapper& m_db;
     Sender m_sender;
     const std::chrono::milliseconds m_budget;
+    // Guards state, shared by the sync workers of every component. The maps are keyed by agent and component; the
+    // cooldown is one for all, since wazuh-db is.
+    std::mutex m_mutex;
     // Sync session the last resync was requested for, per agent and component. A session gets one request: the
     // agent answers it within the session, and a new session with the mirror still short means the request was
     // lost, so it is repeated at the pace of the agent's own scans.
@@ -72,9 +95,8 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
     std::chrono::steady_clock::time_point m_cooldownUntil {};
 
     // wazuh-db table and the column that becomes the document ID (see the element builders).
-    static std::pair<std::string_view, std::string_view> source(typename TContext::AffectedComponentType type)
+    static std::pair<std::string_view, std::string_view> source(Type type)
     {
-        using Type = typename TContext::AffectedComponentType;
         switch (type)
         {
             case Type::Package: return {"sys_programs", "item_id"};
@@ -97,9 +119,8 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
     // The item part of the document ID for a wazuh-db value, as the element builders derive it: the hardware
     // builder maps an empty serial to "unknown", the system builder accepts an empty name, every other builder
     // rejects an empty ID, so such a row never becomes a document and must not be waited for.
-    static std::optional<std::string> docItem(typename TContext::AffectedComponentType type, const nlohmann::json& row)
+    static std::optional<std::string> docItem(Type type, const nlohmann::json& row)
     {
-        using Type = typename TContext::AffectedComponentType;
         const auto& id = row.at("id");
         std::string value = id.is_string() ? id.template get<std::string>() : id.dump();
         if (value.empty())
@@ -116,8 +137,10 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
         return value;
     }
 
-    // Every value of the ID column, as text, in wazuh-db for the agent, in rowid order.
-    std::vector<nlohmann::json> wdbRows(std::string_view agentId, std::string_view table, std::string_view column)
+    // Every value of the ID column, as text, in wazuh-db for the agent, in rowid order. std::nullopt when the
+    // wazuh-db client has been closed (the module is stopping): its query returns nothing instead of answering.
+    std::optional<std::vector<nlohmann::json>>
+    wdbRows(std::string_view agentId, std::string_view table, std::string_view column)
     {
         std::vector<nlohmann::json> rows;
         std::optional<int64_t> last;
@@ -161,6 +184,10 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
                 pageSize /= 4;
                 continue;
             }
+            if (page.is_null())
+            {
+                return std::nullopt;
+            }
             if (!page.is_array())
             {
                 throw std::runtime_error("Unexpected wazuh-db response: " + page.dump());
@@ -177,13 +204,192 @@ class MirrorCompleteness final : public AbstractHandler<std::shared_ptr<TContext
         }
     }
 
+    // The check: whether the connector may reconcile the agent's documents. Runs on the connector's sync worker.
+    bool allows(const TIndexerConnector& connector, const Check& check)
+    {
+        const auto& agentId = check.agentId;
+        const auto started = std::chrono::steady_clock::now();
+        const auto mirror = connector.agentDocumentIds(agentId);
+        if (!mirror.has_value())
+        {
+            return true;
+        }
+
+        std::vector<std::string> wdbIds;
+        {
+            // One wazuh-db client, so the reads take turns under the lock, and the cooldown is checked right before
+            // each one: a read queued behind a timeout skips at once instead of waiting for its own.
+            std::scoped_lock lock {m_mutex};
+            // Without the wazuh-db IDs the mirror cannot be trusted, and a sync on an unverified mirror deletes.
+            if (std::chrono::steady_clock::now() < m_cooldownUntil)
+            {
+                logDebug1(LOGGER_DEFAULT_TAG,
+                          "wazuh-db timed out recently: index sync of agent '%s' skipped until the next check.",
+                          agentId.c_str());
+                return false;
+            }
+
+            try
+            {
+                const auto rows = wdbRows(agentId, check.table, check.column);
+                if (!rows.has_value())
+                {
+                    logDebug1(LOGGER_DEFAULT_TAG,
+                              "wazuh-db client closed: index sync of agent '%s' skipped.",
+                              agentId.c_str());
+                    return false;
+                }
+                for (const auto& row : *rows)
+                {
+                    if (auto item = docItem(check.type, row); item.has_value())
+                    {
+                        wdbIds.emplace_back(std::move(*item));
+                    }
+                }
+            }
+            catch (const std::exception& e)
+            {
+                if (std::string_view(e.what()).find("timed out") != std::string_view::npos)
+                {
+                    m_cooldownUntil = std::chrono::steady_clock::now() + WDB_COOLDOWN;
+                }
+                logWarn(LOGGER_DEFAULT_TAG,
+                        "Unable to read the '%s' items of agent '%s' from wazuh-db: index sync skipped until the "
+                        "next check. %s",
+                        check.table.data(),
+                        agentId.c_str(),
+                        e.what());
+                return false;
+            }
+        }
+
+        const auto agentPrefix = agentId + "_";
+        std::size_t missing {0};
+        for (const auto& id : wdbIds)
+        {
+            if (mirror->count(agentPrefix + id) == 0)
+            {
+                ++missing;
+            }
+        }
+
+        logDebug2(LOGGER_DEFAULT_TAG,
+                  "Mirror check of agent '%s', '%s': %zu wazuh-db items, %zu mirror documents, %zu missing, %.1f ms.",
+                  agentId.c_str(),
+                  check.table.data(),
+                  wdbIds.size(),
+                  mirror->size(),
+                  missing,
+                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+
+        const auto key = agentId + ":" + std::string(check.table);
+        std::unique_lock lock {m_mutex};
+        if (missing == 0)
+        {
+            m_requested.erase(key);
+            m_deferred.erase(key);
+            return true;
+        }
+
+        // The mirror is written by the connector's own queue, so the events of the scan that preceded this check
+        // may not be in it yet while wazuh-db already has them. Decide on the next session instead of asking the
+        // agent for a resend it does not need: a scan interval is time enough for the queue to apply them, so the
+        // next session asks as long as the connector applied anything in between. A connector that applied
+        // nothing in a whole interval (indexer unavailable) could not apply a resend either, so none is asked for
+        // until it advances or empties (the applied count moves before the batch leaves the queue, so a check in
+        // between records the final count next to a queue about to drain). Progress, not a count, is what is
+        // waited for: no mark can be left unreachable by an event the queue dropped or a batch counted twice. The
+        // queue is shared by every agent of the component, so a backlog longer than an interval can cost one
+        // resend the agent did not need.
+        const auto session = check.session;
+        const auto applied = connector.appliedMirrorWrites();
+        if (const auto deferred = m_deferred.find(key); deferred == m_deferred.end())
+        {
+            if (const auto pending = connector.pendingMirrorWrites(); pending > 0)
+            {
+                m_deferred[key] = Deferral {session, applied};
+                logDebug1(LOGGER_DEFAULT_TAG,
+                          "Local mirror lacks %zu of the %zu '%s' items of agent '%s' with %zu writes pending: "
+                          "index sync skipped until the next check.",
+                          missing,
+                          wdbIds.size(),
+                          check.table.data(),
+                          agentId.c_str(),
+                          pending);
+                return false;
+            }
+        }
+        else if (deferred->second.session == session ||
+                 (applied == deferred->second.applied && connector.pendingMirrorWrites() > 0))
+        {
+            deferred->second.applied = applied;
+            logDebug1(LOGGER_DEFAULT_TAG,
+                      "Local mirror lacks %zu of the %zu '%s' items of agent '%s', writes still queued and none "
+                      "applied since the last check (%llu): index sync skipped until the next check.",
+                      missing,
+                      wdbIds.size(),
+                      check.table.data(),
+                      agentId.c_str(),
+                      static_cast<unsigned long long>(applied));
+            return false;
+        }
+
+        if (const auto requested = m_requested.find(key);
+            requested != m_requested.end() && requested->second == session)
+        {
+            logDebug1(LOGGER_DEFAULT_TAG,
+                      "Local mirror lacks %zu of the %zu '%s' items of agent '%s', resync already requested for "
+                      "session %lld: index sync skipped.",
+                      missing,
+                      wdbIds.size(),
+                      check.table.data(),
+                      agentId.c_str(),
+                      static_cast<long long>(session));
+            return false;
+        }
+        lock.unlock();
+
+        const nlohmann::json range {{"begin", check.begin}, {"end", check.end}, {"id", session}};
+        std::string message {check.attributesType};
+        message.append(" dbsync no_data ").append(range.dump());
+
+        try
+        {
+            m_sender(agentId, message);
+            lock.lock();
+            m_requested[key] = session;
+            // The resend itself queues writes: the next busy session defers again before a repeat is considered.
+            m_deferred.erase(key);
+            lock.unlock();
+            logWarn(LOGGER_DEFAULT_TAG,
+                    "Local mirror lacks %zu of the %zu '%s' items wazuh-db has for agent '%s': index sync skipped, "
+                    "full resync requested.",
+                    missing,
+                    wdbIds.size(),
+                    check.table.data(),
+                    agentId.c_str());
+        }
+        catch (const std::exception& e)
+        {
+            logWarn(LOGGER_DEFAULT_TAG,
+                    "Local mirror lacks %zu of the %zu '%s' items wazuh-db has for agent '%s': index sync skipped, "
+                    "full resync request failed: %s",
+                    missing,
+                    wdbIds.size(),
+                    check.table.data(),
+                    agentId.c_str(),
+                    e.what());
+        }
+
+        return false;
+    }
+
 public:
     // LCOV_EXCL_START
     ~MirrorCompleteness() = default;
 
     explicit MirrorCompleteness(
-        const std::map<typename TContext::AffectedComponentType, std::unique_ptr<TIndexerConnector>, std::less<>>&
-            indexerConnectorInstances,
+        const std::map<Type, std::unique_ptr<TIndexerConnector>, std::less<>>& indexerConnectorInstances,
         TSocketDBWrapper& db,
         Sender sender = FullSyncRequester::send,
         std::chrono::milliseconds budget = WDB_TIMEOUT)
@@ -196,7 +402,8 @@ public:
     // LCOV_EXCL_STOP
 
     /**
-     * @brief Handles request and passes control to the next step of the chain.
+     * @brief Asks the component's connector to sync the agent, guarded by the check, and ends the chain. A component
+     * without a connector or a wazuh-db table passes to the next step.
      *
      * @param data Context.
      * @return std::shared_ptr<TContext> Abstract handler.
@@ -210,153 +417,20 @@ public:
             return AbstractHandler<std::shared_ptr<TContext>>::handleRequest(std::move(data));
         }
 
-        const std::string agentId {data->agentId()};
-        const auto mirror = it->second->agentDocumentIds(agentId);
-        if (!mirror.has_value())
-        {
-            return AbstractHandler<std::shared_ptr<TContext>>::handleRequest(std::move(data));
-        }
-
-        // Without the wazuh-db IDs the mirror cannot be trusted, and a sync on an unverified mirror deletes.
-        if (std::chrono::steady_clock::now() < m_cooldownUntil)
-        {
-            logDebug1(LOGGER_DEFAULT_TAG,
-                      "wazuh-db timed out recently: index sync of agent '%s' skipped until the next check.",
-                      agentId.c_str());
-            return nullptr;
-        }
-
-        std::vector<std::string> wdbIds;
-        try
-        {
-            for (const auto& row : wdbRows(agentId, table, column))
-            {
-                if (auto item = docItem(data->affectedComponentType(), row); item.has_value())
-                {
-                    wdbIds.emplace_back(std::move(*item));
-                }
-            }
-        }
-        catch (const std::exception& e)
-        {
-            if (std::string_view(e.what()).find("timed out") != std::string_view::npos)
-            {
-                m_cooldownUntil = std::chrono::steady_clock::now() + WDB_COOLDOWN;
-            }
-            logWarn(LOGGER_DEFAULT_TAG,
-                    "Unable to read the '%s' items of agent '%s' from wazuh-db: index sync skipped until the next "
-                    "check. %s",
-                    table.data(),
-                    agentId.c_str(),
-                    e.what());
-            return nullptr;
-        }
-
-        const auto agentPrefix = agentId + "_";
-        std::size_t missing {0};
-        for (const auto& id : wdbIds)
-        {
-            if (mirror->count(agentPrefix + id) == 0)
-            {
-                ++missing;
-            }
-        }
-
-        const auto key = agentId + ":" + std::string(table);
-        if (missing == 0)
-        {
-            m_requested.erase(key);
-            m_deferred.erase(key);
-            return AbstractHandler<std::shared_ptr<TContext>>::handleRequest(std::move(data));
-        }
-
-        // The mirror is written by the connector's own queue, so the events of the scan that preceded this check
-        // may not be in it yet while wazuh-db already has them. Decide on the next session instead of asking the
-        // agent for a resend it does not need: a scan interval is time enough for the queue to apply them, so the
-        // next session asks as long as the connector applied anything in between. A connector that applied
-        // nothing in a whole interval (indexer unavailable) could not apply a resend either, so none is asked for
-        // until it advances or empties (the applied count moves before the batch leaves the queue, so a check in
-        // between records the final count next to a queue about to drain). Progress, not a count, is what is
-        // waited for: no mark can be left unreachable by an event the queue dropped or a batch counted twice. The
-        // queue is shared by every agent of the component, so a backlog longer than an interval can cost one
-        // resend the agent did not need.
-        const auto session = data->syncSessionId();
-        const auto applied = it->second->appliedMirrorWrites();
-        if (const auto deferred = m_deferred.find(key); deferred == m_deferred.end())
-        {
-            if (const auto pending = it->second->pendingMirrorWrites(); pending > 0)
-            {
-                m_deferred[key] = Deferral {session, applied};
-                logDebug1(LOGGER_DEFAULT_TAG,
-                          "Local mirror lacks %zu of the %zu '%s' items of agent '%s' with %zu writes pending: "
-                          "index sync skipped until the next check.",
-                          missing,
-                          wdbIds.size(),
-                          table.data(),
-                          agentId.c_str(),
-                          pending);
-                return nullptr;
-            }
-        }
-        else if (deferred->second.session == session ||
-                 (applied == deferred->second.applied && it->second->pendingMirrorWrites() > 0))
-        {
-            deferred->second.applied = applied;
-            logDebug1(LOGGER_DEFAULT_TAG,
-                      "Local mirror lacks %zu of the %zu '%s' items of agent '%s', writes still queued and none "
-                      "applied since the last check (%llu): index sync skipped until the next check.",
-                      missing,
-                      wdbIds.size(),
-                      table.data(),
-                      agentId.c_str(),
-                      static_cast<unsigned long long>(applied));
-            return nullptr;
-        }
-
-        if (const auto requested = m_requested.find(key);
-            requested != m_requested.end() && requested->second == session)
-        {
-            logDebug1(LOGGER_DEFAULT_TAG,
-                      "Local mirror lacks %zu of the %zu '%s' items of agent '%s', resync already requested for "
-                      "session %lld: index sync skipped.",
-                      missing,
-                      wdbIds.size(),
-                      table.data(),
-                      agentId.c_str(),
-                      static_cast<long long>(session));
-            return nullptr;
-        }
-
-        const nlohmann::json range {{"begin", data->syncRangeBegin()}, {"end", data->syncRangeEnd()}, {"id", session}};
-        std::string message {data->syncAttributesType()};
-        message.append(" dbsync no_data ").append(range.dump());
-
-        try
-        {
-            m_sender(agentId, message);
-            m_requested[key] = session;
-            // The resend itself queues writes: the next busy session defers again before a repeat is considered.
-            m_deferred.erase(key);
-            logWarn(LOGGER_DEFAULT_TAG,
-                    "Local mirror lacks %zu of the %zu '%s' items wazuh-db has for agent '%s': index sync skipped, "
-                    "full resync requested.",
-                    missing,
-                    wdbIds.size(),
-                    table.data(),
-                    agentId.c_str());
-        }
-        catch (const std::exception& e)
-        {
-            logWarn(LOGGER_DEFAULT_TAG,
-                    "Local mirror lacks %zu of the %zu '%s' items wazuh-db has for agent '%s': index sync skipped, "
-                    "full resync request failed: %s",
-                    missing,
-                    wdbIds.size(),
-                    table.data(),
-                    agentId.c_str(),
-                    e.what());
-        }
-
+        Check check {data->affectedComponentType(),
+                     std::string {data->agentId()},
+                     table,
+                     column,
+                     data->syncSessionId(),
+                     std::string {data->syncRangeBegin()},
+                     std::string {data->syncRangeEnd()},
+                     std::string {data->syncAttributesType()}};
+        const auto* connector = it->second.get();
+        const auto agentId = check.agentId;
+        // The connector outlives its workers, and the guards run on them, so the raw pointer is safe there.
+        it->second->sync(agentId,
+                         [this, connector, check = std::move(check)](const std::string&)
+                         { return allows(*connector, check); });
         return nullptr;
     }
 };

@@ -1587,8 +1587,9 @@ IndexerConnector::IndexerConnector(
 
     m_syncQueue = std::make_unique<ThreadSyncQueue>(
         // coverity[missing_lock]
-        [this, selector, secureCommunication](const std::string& agentId)
+        [this, selector, secureCommunication](const SyncRequest& request)
         {
+            const auto& agentId = request.agentId;
             std::unique_lock lock(m_syncMutex);
 
             // Check if we should skip due to rate limit
@@ -1623,6 +1624,14 @@ IndexerConnector::IndexerConnector(
 
             try
             {
+                if (request.guard && !request.guard(agentId))
+                {
+                    lock.lock();
+                    m_syncInProgress.erase(agentId);
+                    logDebug2(IC_NAME, "Agent '%s' sync skipped by its guard.", agentId.c_str());
+                    return;
+                }
+
                 logDebug2(IC_NAME, "Syncing agent '%s' with indexer.", agentId.c_str());
                 diff(getAgentDocumentsIds(selector->getNext(), agentId, secureCommunication),
                      agentId,
@@ -1721,7 +1730,7 @@ IndexerConnector::IndexerConnector(
         true);
 
     m_syncQueue = std::make_unique<ThreadSyncQueue>(
-        [](const std::string& agentId)
+        [](const SyncRequest&)
         {
             // We don't sync the DB when the indexer is disabled
         },
@@ -1740,6 +1749,9 @@ IndexerConnector::~IndexerConnector()
     m_stopping.store(true);
     m_cv.notify_all();
 
+    // Joined here, while every member its worker uses (the dispatcher, the sync bookkeeping, the guards' view of
+    // this connector) is still alive; a member destructor would join it too late.
+    m_syncQueue->cancel();
     m_dispatcher->cancel();
 
     if (m_initializeThread.joinable())
@@ -1753,9 +1765,9 @@ void IndexerConnector::publish(const std::string& message)
     m_dispatcher->push(message);
 }
 
-void IndexerConnector::sync(const std::string& agentId)
+void IndexerConnector::sync(const std::string& agentId, SyncGuard guard)
 {
-    m_syncQueue->push(agentId);
+    m_syncQueue->push(SyncRequest {agentId, std::move(guard)});
 }
 
 std::optional<std::unordered_set<std::string>> IndexerConnector::agentDocumentIds(const std::string& agentId) const

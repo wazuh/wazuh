@@ -30,10 +30,12 @@
  */
 class SystemInventoryOrchestrator final
 {
-    std::map<SystemContext::AffectedComponentType, std::unique_ptr<IndexerConnector>, std::less<>>
-        m_indexerConnectorInstances;
+    // Declared before the connectors so that it outlives them: the sync guards the index sync handler gives the
+    // connectors run on their workers, which are joined when the connectors are destroyed.
     std::map<SystemContext::Operation, std::shared_ptr<AbstractHandler<std::shared_ptr<SystemContext>>>>
         m_orchestrations;
+    std::map<SystemContext::AffectedComponentType, std::unique_ptr<IndexerConnector>, std::less<>>
+        m_indexerConnectorInstances;
 
     void
     run(const std::variant<const SyscollectorDeltas::Delta*, const Synchronization::SyncMsg*, const nlohmann::json*>&

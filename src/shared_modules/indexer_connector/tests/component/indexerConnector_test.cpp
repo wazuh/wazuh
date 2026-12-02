@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -2011,4 +2012,111 @@ TEST_F(IndexerConnectorTest, PublishDeleteByQuerySearchPhaseFailureLogged)
         "failed'"};
     ASSERT_NO_THROW(waitUntil([&expectedWarning]() { return hasCapturedLog(Log::LOGLEVEL_WARNING, expectedWarning); },
                               MAX_INDEXER_PUBLISH_TIME_MS));
+}
+
+/**
+ * @brief The sync guard runs on the sync worker after the rate limit and before the reconciliation: a false return
+ * skips the reconciliation and keeps the agent out of the rate limit, a true one runs it, and a request the rate
+ * limit drops never runs the guard.
+ */
+TEST_F(IndexerConnectorTest, SyncGuardDecidesTheReconciliation)
+{
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    IndexerConnector indexerConnector(indexerConfig, TEMPLATE_FILE_PATH, "", true, nullptr, INDEXER_TIMEOUT);
+    ASSERT_NO_THROW(waitUntil([this]() { return m_indexerServers[A_IDX]->initialized(); }, MAX_INDEXER_INIT_TIME_MS));
+
+    std::atomic<int> searches {0};
+    m_indexerServers[A_IDX]->setSearchCallback(
+        [&searches](const std::string&) -> std::string
+        {
+            ++searches;
+            return R"({"_scroll_id":"abcdef","hits": {"total" : {"value": 0}, "hits": []}})";
+        });
+
+    std::atomic<int> guardRuns {0};
+    const auto guard = [&guardRuns](const bool allow)
+    {
+        return [&guardRuns, allow](const std::string& agentId)
+        {
+            EXPECT_EQ(agentId, "001");
+            ++guardRuns;
+            return allow;
+        };
+    };
+
+    // Declined: the guard ran and the indexer was not searched.
+    indexerConnector.sync("001", guard(false));
+    ASSERT_NO_THROW(waitUntil([&guardRuns]() { return guardRuns.load() == 1; }, MAX_INDEXER_PUBLISH_TIME_MS));
+    EXPECT_ANY_THROW(waitUntil([&searches]() { return searches.load() > 0; }, 500));
+    EXPECT_EQ(searches, 0);
+
+    // Not counted as synced: the next request is examined again, and this time allowed.
+    indexerConnector.sync("001", guard(true));
+    ASSERT_NO_THROW(waitUntil([&searches]() { return searches.load() == 1; }, MAX_INDEXER_PUBLISH_TIME_MS));
+    EXPECT_EQ(guardRuns, 2);
+
+    // Synced a moment ago: the rate limit drops the request before the guard.
+    indexerConnector.sync("001", guard(true));
+    EXPECT_ANY_THROW(waitUntil([&guardRuns]() { return guardRuns.load() > 2; }, 500));
+    EXPECT_EQ(guardRuns, 2);
+    EXPECT_EQ(searches, 1);
+}
+
+/**
+ * @brief A guard still running on the sync worker keeps the connector's destruction waiting, and the reconciliation
+ * it allows completes with every member alive: the index name the search needs, the dispatcher, the sync
+ * bookkeeping. Without a sanitizer this only proves the wait; built with AddressSanitizer, a destructor that joined
+ * the worker after those members fails it with a heap-use-after-free on the index name.
+ */
+TEST_F(IndexerConnectorTest, DestructionWaitsForARunningSyncGuard)
+{
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    auto indexerConnector {
+        std::make_unique<IndexerConnector>(indexerConfig, TEMPLATE_FILE_PATH, "", true, nullptr, INDEXER_TIMEOUT)};
+    ASSERT_NO_THROW(waitUntil([this]() { return m_indexerServers[A_IDX]->initialized(); }, MAX_INDEXER_INIT_TIME_MS));
+
+    std::atomic<int> searches {0};
+    m_indexerServers[A_IDX]->setSearchCallback(
+        [&searches](const std::string&) -> std::string
+        {
+            ++searches;
+            return R"({"_scroll_id":"abcdef","hits": {"total" : {"value": 0}, "hits": []}})";
+        });
+
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::atomic<bool> guardStarted {false};
+    std::atomic<std::size_t> pendingSeen {0};
+    auto* connector = indexerConnector.get();
+    indexerConnector->sync("001",
+                           [&](const std::string&)
+                           {
+                               guardStarted = true;
+                               released.wait();
+                               // The guard's view of the connector, read after destruction began.
+                               pendingSeen = connector->pendingMirrorWrites() + connector->appliedMirrorWrites() + 1;
+                               return true;
+                           });
+    ASSERT_NO_THROW(waitUntil([&guardStarted]() { return guardStarted.load(); }, MAX_INDEXER_PUBLISH_TIME_MS));
+
+    std::atomic<bool> destroyed {false};
+    std::thread destroyer(
+        [&]()
+        {
+            indexerConnector.reset();
+            destroyed = true;
+        });
+    EXPECT_ANY_THROW(waitUntil([&destroyed]() { return destroyed.load(); }, 500));
+    EXPECT_FALSE(destroyed);
+
+    release.set_value();
+    destroyer.join();
+    EXPECT_TRUE(destroyed);
+    EXPECT_GE(pendingSeen, 1u);
+    // The reconciliation the guard allowed ran during the destruction, against a live connector.
+    EXPECT_EQ(searches, 1);
 }
