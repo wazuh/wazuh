@@ -19,7 +19,7 @@ on:
       # VERSION= in generate_package.sh); also file(READ VERSION.json) in src/CMakeLists.txt and the
       # fallback refs of tools/get_git_refs.sh
       - 'VERSION.json'
-      # No packages/** but the inventory below: the builder image is pulled prebuilt from ghcr by version
+      # No packages/** but the notices tooling and the inventory below: the builder image is pulled prebuilt from ghcr by version
       # tag (--dont-build-docker in the callee), published only after merge by the push dispatcher
       # 5_builderprecompiled_docker-images-upload.yml; a PR's packages/ never reaches it.
       #
@@ -38,7 +38,9 @@ on:
       - 'src/engine/LICENSE-engine'
       - 'src/engine/COPYING-engine'
       # generate.py notices --artefact standalone (generate_package.sh): the script, components.json, texts/
-      - 'src/engine/tools/third-party-notices/**'
+      - 'packages/externals/third-party-notices/**'
+      # Provenance notes; generate.py never reads it.
+      - '!packages/externals/third-party-notices/texts/README.md'
       # ... and the inventory it resolves each component against (INVENTORY in generate.py)
       - 'packages/externals/dependencies.json'
       # Link closure outside src/engine. The engine is configured inside the src/ tree
