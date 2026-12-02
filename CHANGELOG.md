@@ -25,15 +25,15 @@ All notable changes to this project will be documented in this file.
 
 ### Agent
 
+#### Changed
+
+- Windows FIM `report_changes` no longer keeps a copy of a file the agent would not read as a monitored log file, such as a hard-linked file in a folder that other users can write to. Its changes are still reported, without their content. ([#42022](https://github.com/wazuh/wazuh/pull/42022))
+
 #### Fixed
 
 - Fixed rootcheck counting a port as a failed listing, and warning `<n> port listing commands failed during the port check.`, when its socket closed before `ss` listed it and no other socket of its protocol was open. An empty `ss` listing now counts as failed only while the port is still in use. ([#41916](https://github.com/wazuh/wazuh/pull/41916))
 - Fixed Windows FIM following junctions, symbolic links and volume mount points found below a monitored directory. ([#42022](https://github.com/wazuh/wazuh/pull/42022))
 - Fixed the Windows agent reporting signed system DLLs as unsigned when the Windows catalog service could not be reached, such as while the host shuts down. The agent now logs that the signature could not be verified, at debug level if the agent or the host is stopping. ([#42021](https://github.com/wazuh/wazuh/pull/42021))
-
-#### Changed
-
-- Windows FIM `report_changes` no longer keeps a copy of a file the agent would not read as a monitored log file, such as a hard-linked file in a folder that other users can write to. Its changes are still reported, without their content. ([#42022](https://github.com/wazuh/wazuh/pull/42022))
 
 ### Ruleset
 

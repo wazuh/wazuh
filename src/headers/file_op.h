@@ -817,18 +817,21 @@ typedef struct w_win_file_id_t {
     DWORD volume;
     DWORD index_high;
     DWORD index_low;
+    bool reparse;
 } w_win_file_id_t;
 
 /**
- * @brief Gets the identity of a directory, so that a later lookup of the same path can tell whether it still leads
- * to it.
+ * @brief Gets the identity of the directory at a path, without following a reparse point at it, so that a later
+ * lookup of the same path can tell whether it still names that directory.
+ *
+ * A link set at the path later is another object, and a directory turned into a link in place gains a reparse
+ * point, so either one changes the identity.
  *
  * @param path Path of the directory.
- * @param follow false for the directory at the path itself, true for the one a link at the path leads to.
- * @param id Identity of the directory.
+ * @param id Identity of the directory, and whether it has a reparse point.
  * @return 0 on success, -1 on error (sets errno; ENOTDIR if the path is not a directory).
  */
-int w_win_dir_id(const char * path, bool follow, w_win_file_id_t * id);
+int w_win_dir_id(const char * path, w_win_file_id_t * id);
 
 #endif // Windows
 

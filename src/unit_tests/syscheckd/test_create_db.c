@@ -55,8 +55,6 @@ void fim_db_remove_entry(void * data, void * ctx);
 void fim_db_remove_wildcard_entry(void * data, void * ctx);
 #ifdef TEST_WINAGENT
 void fim_db_remove_link_entry(void * data, void * ctx);
-void fim_db_collect_kept_path(void * data, void * ctx);
-void fim_db_keep_entry(void * data, void * ctx);
 #endif
 void process_delete_event(void * data, void * ctx);
 void fim_db_process_missing_entry(void * data, void * ctx);
@@ -2649,6 +2647,7 @@ static void test_fim_checker_whodata_scan_sacl_file(void **state) {
         fail();
     }
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\WindowsPowerShell\\v1.0");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2694,6 +2693,9 @@ static void test_fim_checker_whodata_scan_sacl_directory(void **state) {
     str_lowercase(expanded_path);
 
     snprintf(expanded_path_test, OS_MAXSTR, "%s\\test", expanded_path);
+
+    // The event path is checked for links; the subdirectory comes from the walk.
+    expect_win_path_no_link(expanded_path, path);
 
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     expect_string(__wrap_utf8_stat64, pathname, expanded_path_test);
@@ -2997,7 +2999,7 @@ static void test_fim_checker_event_through_link(void **state) {
     }
 
     str_lowercase(root);
-    snprintf(path, sizeof(path), "%s\\j3", root);
+    snprintf(path, sizeof(path), "%s\\lnk", root);
     snprintf(debug_msg, sizeof(debug_msg),
              "(6382): Skipping '%s': junctions and symbolic links are not followed.", path);
 
@@ -3108,10 +3110,20 @@ static void test_fim_checker_event_link_check_failed(void **state) {
              path);
 
     // A path that cannot be checked is skipped, with a warning, without touching what is stored for it.
+    time_t saved_time = time_mock_value;
     expect_w_win_path_has_link_error(path, strlen(root), EACCES);
+    time_mock_value = 100000;
     expect_string(__wrap__mwarn, formatted_msg, warn_msg);
 
     fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    // Within a minute, the same warning goes to debug level.
+    expect_w_win_path_has_link_error(path, strlen(root), EACCES);
+    time_mock_value = 100030;
+    expect_string(__wrap__mdebug1, formatted_msg, warn_msg);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+    time_mock_value = saved_time;
     errno = 0;
 }
 
@@ -3560,7 +3572,7 @@ static void test_fim_directory_link_not_followed(void **state) {
     expect_function_call_any(__wrap_pthread_mutex_unlock);
 
     expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
-    will_return(wrap_FindFirstFile, "J3");
+    will_return(wrap_FindFirstFile, "LNK");
     will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
     will_return(wrap_FindFirstFile, IO_REPARSE_TAG_MOUNT_POINT);
     will_return(wrap_FindFirstFile, (HANDLE)1);
@@ -3573,7 +3585,7 @@ static void test_fim_directory_link_not_followed(void **state) {
 
     // The junction and the symbolic link are not walked into; the cloud placeholder is.
     expect_string(__wrap__mdebug2, formatted_msg,
-                  "(6382): Skipping 'test\\j3': junctions and symbolic links are not followed.");
+                  "(6382): Skipping 'test\\lnk': junctions and symbolic links are not followed.");
     expect_string(__wrap__mdebug2, formatted_msg,
                   "(6382): Skipping 'test\\link.txt': junctions and symbolic links are not followed.");
     expect_string(__wrap__mdebug2, formatted_msg, "(6319): No configuration found for (file):'test\\cloud.txt'");
@@ -3606,7 +3618,7 @@ static void test_fim_directory_checked(void **state) {
     // directory itself is taken, then it is listed. "." and ".." are not checked against it.
     expect_listing(L"c:\\mon\\a\\sub\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
     expect_w_win_path_has_link("c:\\mon\\a\\sub", strlen("c:\\mon"), 0);
-    expect_w_win_dir_id("c:\\mon\\a\\sub", false, 7);
+    expect_w_win_dir_id("c:\\mon\\a\\sub", 7, false);
     expect_find_next_entry("..", FILE_ATTRIBUTE_DIRECTORY, 0);
     expect_listing_end();
 
@@ -3622,7 +3634,7 @@ static void test_fim_directory_became_link(void **state) {
 
     // Replaced by a junction, or turned into one in place, after its parent was listed: the listing may be the
     // junction's target, so it is dropped before any entry is read.
-    expect_listing(L"c:\\mon\\sub\\*", "secret.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 1);
     expect_string(__wrap__mdebug2, formatted_msg,
                   "(6382): Skipping 'c:\\mon\\sub': junctions and symbolic links are not followed.");
@@ -3638,12 +3650,12 @@ static void test_fim_directory_moved(void **state) {
     int ret;
 
     // A directory above it is gone, and could be created again as a link: the listing is dropped before any entry
-    // is read, and its stored entries are not kept.
-    expect_listing(L"c:\\mon\\a\\sub\\*", "secret.txt", FILE_ATTRIBUTE_NORMAL);
+    // is read.
+    expect_listing(L"c:\\mon\\a\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link("c:\\mon\\a\\sub", strlen("c:\\mon"), 2);
     expect_string(__wrap__mdebug1, formatted_msg,
-                  "(6383): Directory 'c:\\mon\\a\\sub' was moved or replaced while it was being listed: the rest of "
-                  "its entries are not checked.");
+                  "(6383): Directory 'c:\\mon\\a\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
 
     ret = fim_directory("c:\\mon\\a\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
     assert_int_equal(ret, OS_INVALID);
@@ -3656,12 +3668,23 @@ static void test_fim_directory_moved_before_id(void **state) {
     int ret;
 
     // Gone between the check and the lookup of its identity.
-    expect_listing(L"c:\\mon\\sub\\*", "secret.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
-    expect_w_win_dir_id_error("c:\\mon\\sub", false, ENOENT);
+    expect_w_win_dir_id_error("c:\\mon\\sub", ENOENT);
     expect_string(__wrap__mdebug1, formatted_msg,
-                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced while it was being listed: the rest of "
-                  "its entries are not checked.");
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+
+    // Replaced by a file.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id_error("c:\\mon\\sub", ENOTDIR);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
     assert_int_equal(ret, OS_INVALID);
@@ -3674,14 +3697,13 @@ static void test_fim_directory_id_failed(void **state) {
     directory_t configuration = { .path = "c:\\mon" };
     int ret;
 
-    // Its identity cannot be taken: skipped as one that cannot be checked, with its stored entries kept.
+    // Its identity cannot be taken: skipped as one that cannot be checked.
     expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
-    expect_w_win_dir_id_error("c:\\mon\\sub", false, EACCES);
+    expect_w_win_dir_id_error("c:\\mon\\sub", EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
                   "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
-                  "symbolic links (13): 'Permission denied'. The entries stored for it are kept.");
-    expect_fim_db_file_pattern_search("c:\\mon\\sub\\%", FIMDB_OK);
+                  "symbolic links (13): 'Permission denied'.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
     assert_int_equal(ret, OS_INVALID);
@@ -3698,16 +3720,35 @@ static void test_fim_directory_replaced_while_listed(void **state) {
     // and not for the second one (renamed, with a junction created at its path): the listing stops there.
     expect_listing(L"c:\\mon\\sub\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
     expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
-    expect_w_win_dir_id("c:\\mon\\sub", false, 7);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
     expect_find_next_entry("j", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
-    expect_w_win_dir_id("c:\\mon\\sub", true, 7);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
     expect_string(__wrap__mdebug2, formatted_msg,
                   "(6382): Skipping 'c:\\mon\\sub\\j': junctions and symbolic links are not followed.");
-    expect_find_next_entry("secret.txt", FILE_ATTRIBUTE_NORMAL, 0);
-    expect_w_win_dir_id("c:\\mon\\sub", true, 8);
+    expect_find_next_entry("entry.txt", FILE_ATTRIBUTE_NORMAL, 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 8, false);
     expect_string(__wrap__mdebug1, formatted_msg,
-                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced while it was being listed: the rest of "
-                  "its entries are not checked.");
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_converted_while_listed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Emptied and turned into a junction in place: the same directory, now with a reparse point.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, true);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
     assert_int_equal(ret, 0);
@@ -3736,12 +3777,11 @@ static void test_fim_directory_check_failed(void **state) {
     directory_t configuration = { .path = "c:\\mon" };
     int ret;
 
-    // Outside a scan, nothing is stored to keep.
     expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link_error("c:\\mon\\sub", strlen("c:\\mon"), EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
                   "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
-                  "symbolic links (13): 'Permission denied'. The entries stored for it are kept.");
+                  "symbolic links (13): 'Permission denied'.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, NULL, NULL);
     assert_int_equal(ret, OS_INVALID);
@@ -3754,13 +3794,13 @@ static void test_fim_directory_check_failed_scan(void **state) {
     directory_t configuration = { .path = "c:\\mon" };
     int ret;
 
-    // During a scan, the entries stored below the directory are kept, so it does not report them as deleted.
+    // During a scan too: its entries are not synced, so the scan reports them as deleted, as for a directory it
+    // cannot open.
     expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link_error("c:\\mon\\sub", strlen("c:\\mon"), EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
                   "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
-                  "symbolic links (13): 'Permission denied'. The entries stored for it are kept.");
-    expect_fim_db_file_pattern_search("c:\\mon\\sub\\%", FIMDB_OK);
+                  "symbolic links (13): 'Permission denied'.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
     assert_int_equal(ret, OS_INVALID);
@@ -4458,6 +4498,29 @@ static void test_fim_db_remove_link_entry(void **state) {
     syscheck.directories = saved_directories;
 }
 
+static void test_fim_db_remove_link_entry_case(void **state) {
+    OSList *saved_directories = syscheck.directories;
+    event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .type = FIM_DELETE };
+    char *file = "c:\\mon\\j\\file";
+
+    directory_t *mon = fim_create_directory("c:\\mon", 0, NULL, 512, NULL, 1024, 0);
+    expect_list_insert_and_lookup();
+    syscheck.directories = OSList_Create();
+    OSList_InsertData(syscheck.directories, NULL, mon);
+    get_data_ctx ctx = { .event = &evt_data, .config = mon, .path = "C:\\Mon\\J" };
+
+    // Windows paths compare without case.
+    expect_string(__wrap_fim_db_get_path, file_path, file);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+
+    fim_db_remove_link_entry(file, &ctx);
+
+    expect_list_destroy();
+    OSList_Destroy(syscheck.directories);
+    free_directory(mon);
+    syscheck.directories = saved_directories;
+}
+
 static void test_fim_db_remove_link_entry_similar_name(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .type = FIM_DELETE };
     directory_t mon = { .path = "c:\\mon" };
@@ -4466,65 +4529,6 @@ static void test_fim_db_remove_link_entry_similar_name(void **state) {
     // A name that only starts with the link's one is not below it. The search does not return it; the callback
     // does not report it either.
     fim_db_remove_link_entry("c:\\mon\\my_dirx\\file.txt", &ctx);
-}
-
-static void test_fim_db_collect_kept_path(void **state) {
-    OSList *saved_directories = syscheck.directories;
-
-    directory_t *mon = fim_create_directory("c:\\mon", 0, NULL, 512, NULL, 1024, 0);
-    // Two OSList_InsertData() calls, then two lookups that step over both nodes.
-    for (int i = 0; i < 2; i++) {
-        expect_function_call(__wrap_pthread_rwlock_wrlock);
-        expect_function_call(__wrap_pthread_mutex_lock);
-        expect_function_call(__wrap_pthread_mutex_unlock);
-        expect_function_call(__wrap_pthread_rwlock_unlock);
-    }
-    for (int lookup = 0; lookup < 2; lookup++) {
-        expect_function_call(__wrap_pthread_rwlock_wrlock);
-        expect_function_call(__wrap_pthread_rwlock_unlock);
-        for (int i = 0; i < 2; i++) {
-            expect_function_call(__wrap_pthread_rwlock_rdlock);
-            expect_function_call(__wrap_pthread_mutex_lock);
-            expect_function_call(__wrap_pthread_mutex_unlock);
-            expect_function_call(__wrap_pthread_rwlock_unlock);
-        }
-    }
-    directory_t *nested = fim_create_directory("c:\\mon\\sub\\own", 0, NULL, 512, NULL, 1024, 0);
-    syscheck.directories = OSList_Create();
-    OSList_InsertData(syscheck.directories, NULL, mon);
-    OSList_InsertData(syscheck.directories, NULL, nested);
-    fim_kept_paths_t kept = { .config = mon, .paths = NULL, .count = 0 };
-
-    // An entry of the monitored directory is collected; one of a directory configured on its own is not.
-    fim_db_collect_kept_path("c:\\mon\\sub\\file", &kept);
-    fim_db_collect_kept_path("c:\\mon\\sub\\own\\file", &kept);
-
-    assert_int_equal(kept.count, 1);
-    assert_string_equal(kept.paths[0], "c:\\mon\\sub\\file");
-    os_free(kept.paths[0]);
-    os_free(kept.paths);
-
-    expect_list_destroy();
-    OSList_Destroy(syscheck.directories);
-    free_directory(mon);
-    free_directory(nested);
-    syscheck.directories = saved_directories;
-}
-
-static void test_fim_db_keep_entry(void **state) {
-    fim_entry entry = { .type = FIM_TYPE_FILE };
-    char ansi_path[] = "c:\\mon\\sub\\?????.txt";
-    fim_keep_ctx_t ctx = { .txn = (TXN_HANDLE)1, .path = "c:\\mon\\sub\\\xd1\x84\xd0\xb0\xd0\xb9\xd0\xbb.txt" };
-
-    entry.file_entry.path = ansi_path;
-
-    // The stored entry is synced, unchanged, into the scan transaction, under its stored UTF-8 path rather than the
-    // ANSI one it comes back with.
-    will_return(__wrap_fim_db_transaction_sync_row, FIMDB_OK);
-
-    fim_db_keep_entry(&entry, &ctx);
-
-    assert_ptr_equal(entry.file_entry.path, ctx.path);
 }
 
 static void test_fim_db_remove_link_entry_nested_config(void **state) {
@@ -5229,10 +5233,12 @@ void test_fim_db_remove_entry(void **state){
 
 void test_fim_db_process_missing_entry(void **state){
     fim_data_t* fim_data = (fim_data_t*) *state;
-    fim_data->fentry->file_entry.path = "mock_path";
+    // The event path is checked, not the stored entry's path, which comes back in the ANSI code page on Windows.
+    fim_data->fentry->file_entry.path = "ansi_path";
     directory_t config;
     get_data_ctx get_data;
     get_data.config = &config;
+    get_data.path = "mock_path";
 
     #ifndef TEST_WINAGENT
         expect_function_call_any(__wrap_pthread_rwlock_wrlock);
@@ -5418,6 +5424,7 @@ int main(void) {
         cmocka_unit_test(test_fim_directory_moved_before_id),
         cmocka_unit_test(test_fim_directory_id_failed),
         cmocka_unit_test(test_fim_directory_replaced_while_listed),
+        cmocka_unit_test(test_fim_directory_converted_while_listed),
         cmocka_unit_test(test_fim_directory_third_party_dir_tag),
         cmocka_unit_test(test_fim_directory_check_failed),
         cmocka_unit_test(test_fim_directory_check_failed_scan),
@@ -5461,8 +5468,7 @@ int main(void) {
         cmocka_unit_test(test_fim_db_remove_link_entry),
         cmocka_unit_test(test_fim_db_remove_link_entry_nested_config),
         cmocka_unit_test(test_fim_db_remove_link_entry_similar_name),
-        cmocka_unit_test(test_fim_db_collect_kept_path),
-        cmocka_unit_test(test_fim_db_keep_entry),
+        cmocka_unit_test(test_fim_db_remove_link_entry_case),
 #endif
 
         /* fim_diff_folder_size */

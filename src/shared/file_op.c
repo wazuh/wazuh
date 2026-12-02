@@ -4848,7 +4848,7 @@ int w_win_path_has_link(const char * path, size_t skip) {
     return result;
 }
 
-int w_win_dir_id(const char * path, bool follow, w_win_file_id_t * id) {
+int w_win_dir_id(const char * path, w_win_file_id_t * id) {
     BY_HANDLE_FILE_INFORMATION info;
     DWORD error;
     HANDLE hDir;
@@ -4859,9 +4859,10 @@ int w_win_dir_id(const char * path, bool follow, w_win_file_id_t * id) {
         return -1;
     }
 
-    // Attribute access only, shared in full: nobody else is kept from renaming or deleting the directory.
+    // Attribute access only, shared in full: nobody else is kept from renaming or deleting the directory. A reparse
+    // point at the path is opened itself, not followed.
     hDir = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
-                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     os_free(wide);
 
     if (hDir == INVALID_HANDLE_VALUE) {
@@ -4886,6 +4887,7 @@ int w_win_dir_id(const char * path, bool follow, w_win_file_id_t * id) {
     id->volume = info.dwVolumeSerialNumber;
     id->index_high = info.nFileIndexHigh;
     id->index_low = info.nFileIndexLow;
+    id->reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     return 0;
 }
 

@@ -2047,10 +2047,10 @@ void test_w_win_path_has_link_junction(void **state) {
     (void) state;
 
     // Nothing below the junction is looked up.
-    expect_find_entry(L"c:\\mon\\j3", "j3", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
+    expect_find_entry(L"c:\\mon\\lnk", "lnk", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT,
                       IO_REPARSE_TAG_MOUNT_POINT);
 
-    assert_int_equal(w_win_path_has_link("c:\\mon\\j3\\secret.txt", strlen("c:\\mon")), 1);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\lnk\\file.txt", strlen("c:\\mon")), 1);
 }
 
 void test_w_win_path_has_link_symlink_last(void **state) {
@@ -2156,7 +2156,7 @@ void test_w_win_dir_id(void **state) {
     char dir[MAX_PATH];
     char other[MAX_PATH];
     w_win_file_id_t id;
-    w_win_file_id_t followed;
+    w_win_file_id_t again;
     w_win_file_id_t other_id;
 
     make_temp_path("dir_id", dir, sizeof(dir));
@@ -2167,17 +2167,19 @@ void test_w_win_dir_id(void **state) {
     assert_int_equal(_mkdir(dir), 0);
     assert_int_equal(_mkdir(other), 0);
 
-    // A directory that is no link has the same identity whether a link at its path would be followed or not.
+    // The same directory has the same identity each time, without a reparse point.
     expect_real_close();
-    assert_int_equal(w_win_dir_id(dir, false, &id), 0);
+    assert_int_equal(w_win_dir_id(dir, &id), 0);
     expect_real_close();
-    assert_int_equal(w_win_dir_id(dir, true, &followed), 0);
-    assert_memory_equal(&id, &followed, sizeof(id));
+    assert_int_equal(w_win_dir_id(dir, &again), 0);
+    assert_true(id.volume == again.volume && id.index_high == again.index_high && id.index_low == again.index_low);
+    assert_false(id.reparse);
 
     // Another directory has another one.
     expect_real_close();
-    assert_int_equal(w_win_dir_id(other, true, &other_id), 0);
-    assert_memory_not_equal(&id, &other_id, sizeof(id));
+    assert_int_equal(w_win_dir_id(other, &other_id), 0);
+    assert_false(id.volume == other_id.volume && id.index_high == other_id.index_high &&
+                 id.index_low == other_id.index_low);
 
     _rmdir(dir);
     _rmdir(other);
@@ -2192,7 +2194,7 @@ void test_w_win_dir_id_missing(void **state) {
     _rmdir(dir);
 
     errno = 0;
-    assert_int_equal(w_win_dir_id(dir, true, &id), -1);
+    assert_int_equal(w_win_dir_id(dir, &id), -1);
     assert_int_equal(errno, ENOENT);
 }
 
@@ -2210,7 +2212,7 @@ void test_w_win_dir_id_file(void **state) {
 
     expect_real_close();
     errno = 0;
-    assert_int_equal(w_win_dir_id(path, false, &id), -1);
+    assert_int_equal(w_win_dir_id(path, &id), -1);
     assert_int_equal(errno, ENOTDIR);
 
     DeleteFileA(path);

@@ -725,90 +725,17 @@ void fim_db_remove_link_entry(void * data, void * ctx) {
 }
 
 /**
- * @brief Callback that collects the paths stored below a directory a scan could not list.
- *
- * A path under a directory configured on its own is left out: that directory is scanned with its own configuration.
- *
- * @param data Path of the entry.
- * @param ctx Paths collected so far, a fim_kept_paths_t.
- */
-void fim_db_collect_kept_path(void * data, void * ctx) {
-    const char *path = (const char *)data;
-    fim_kept_paths_t *kept = (fim_kept_paths_t *)ctx;
-
-    if (fim_configuration_directory(path) != kept->config) {
-        return;
-    }
-
-    if (kept->count == kept->capacity) {
-        kept->capacity = kept->capacity ? kept->capacity * 2 : 16;
-        os_realloc(kept->paths, kept->capacity * sizeof(char *), kept->paths);
-    }
-
-    os_strdup(path, kept->paths[kept->count]);
-    kept->count++;
-}
-
-/**
- * @brief Callback that syncs a stored entry, unchanged, into the scan transaction so the scan keeps it.
- *
- * @param data Stored entry, a fim_entry.
- * @param ctx Scan transaction and stored path of the entry, a fim_keep_ctx_t.
- */
-void fim_db_keep_entry(void * data, void * ctx) {
-    fim_entry *entry = (fim_entry *)data;
-    const fim_keep_ctx_t *keep = (const fim_keep_ctx_t *)ctx;
-
-    // The entry comes back with its path in the ANSI code page, which loses the characters outside it; the stored
-    // path is the UTF-8 one.
-    entry->file_entry.path = (char *)keep->path;
-    fim_db_transaction_sync_row((TXN_HANDLE)keep->txn, entry);
-}
-
-/**
- * @brief Keeps the entries stored below a directory that a scan could not list, so the scan does not report them
- * as deleted. The next scan that lists the directory updates them.
- *
- * @param dir Directory that was not listed.
- * @param configuration Configuration of the monitored directory that holds @p dir.
- * @param dbsync_txn Scan transaction.
- */
-static void fim_db_keep_entries_below(const char *dir, const directory_t *configuration, TXN_HANDLE dbsync_txn) {
-    fim_kept_paths_t kept = { .config = configuration, .paths = NULL, .count = 0, .capacity = 0 };
-    callback_context_t collect = { .callback = fim_db_collect_kept_path, .context = &kept };
-    fim_keep_ctx_t keep_ctx = { .txn = dbsync_txn, .path = NULL };
-    callback_context_t keep = { .callback = fim_db_keep_entry, .context = &keep_ctx };
-    char pattern[PATH_MAX];
-
-    // Prefix pattern: <dir><sep>%
-    snprintf(pattern, sizeof(pattern), "%s%c%%", dir, PATH_SEP);
-    fim_db_file_pattern_search(pattern, collect);
-
-    // Synced once the search is over, so that no row is written while the search reads them.
-    for (size_t i = 0; i < kept.count; i++) {
-        keep_ctx.path = kept.paths[i];
-        fim_db_get_path(kept.paths[i], keep);
-        os_free(kept.paths[i]);
-    }
-
-    os_free(kept.paths);
-}
-
-/**
  * @brief Skips a directory below a monitored one that is a link, that is no longer at its path, or that could not
  * be checked.
  *
- * During a scan, the entries stored below a directory that could not be checked are kept, so the scan does not
- * report them as deleted. Those of a directory that is no longer at its path are reported as deleted.
+ * Its entries are not synced, so a scan reports those it stored as deleted, as for a directory it cannot open.
  *
  * @param dir Directory to skip.
  * @param link 1 if the directory is a link, 2 if it or a directory above it is gone, -1 if it could not be checked
  *             (errno set).
- * @param configuration Configuration of the monitored directory that holds @p dir.
- * @param dbsync_txn Scan transaction, NULL outside a scan.
  * @return 0 for a link, OS_INVALID otherwise.
  */
-static int fim_directory_skip(const char *dir, int link, const directory_t *configuration, TXN_HANDLE dbsync_txn) {
+static int fim_directory_skip(const char *dir, int link) {
     if (link == 1) {
         mdebug2(FIM_LINK_SKIPPED, dir);
         return 0;
@@ -816,13 +743,8 @@ static int fim_directory_skip(const char *dir, int link, const directory_t *conf
 
     if (link == 2) {
         mdebug1(FIM_DIR_CHANGED, dir);
-        return OS_INVALID;
-    }
-
-    mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
-
-    if (dbsync_txn != NULL) {
-        fim_db_keep_entries_below(dir, configuration, dbsync_txn);
+    } else {
+        mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
     }
 
     return OS_INVALID;
@@ -838,13 +760,44 @@ static int fim_directory_skip(const char *dir, int link, const directory_t *conf
 static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_id) {
     w_win_file_id_t now;
 
-    if (w_win_dir_id(dir, true, &now) == 0 && now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
-        now.index_low == dir_id->index_low) {
+    // A link set at the path is another object, and a directory turned into one in place gains the reparse point.
+    if (w_win_dir_id(dir, &now) == 0 && now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
+        now.index_low == dir_id->index_low && now.reparse == dir_id->reparse) {
         return true;
     }
 
     mdebug1(FIM_DIR_CHANGED, dir);
     return false;
+}
+
+/**
+ * @brief Logs that an event path could not be checked for links.
+ *
+ * A user who keeps SYSTEM from listing a folder of theirs makes every change in it fail the check, so the warning
+ * is logged at most once a minute and the others at debug level. The scan warns about that folder on its own.
+ *
+ * @param path Path of the event.
+ */
+static pthread_mutex_t fim_event_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static time_t fim_event_warn_last = 0;
+
+static void fim_warn_event_not_checked(const char *path) {
+    const int error = errno;
+    const time_t now = time(NULL);
+    bool warn;
+
+    w_mutex_lock(&fim_event_warn_mutex);
+    warn = (now - fim_event_warn_last >= 60 || now < fim_event_warn_last);
+    if (warn) {
+        fim_event_warn_last = now;
+    }
+    w_mutex_unlock(&fim_event_warn_mutex);
+
+    if (warn) {
+        mwarn(FIM_WARN_EVENT_NOT_CHECKED, path, error, strerror(error));
+    } else {
+        mdebug1(FIM_WARN_EVENT_NOT_CHECKED, path, error, strerror(error));
+    }
 }
 
 /**
@@ -866,7 +819,7 @@ static bool fim_path_through_link(const char *path, event_data_t *evt_data, cons
     char pattern[PATH_MAX];
 
     if (result < 0) {
-        mwarn(FIM_WARN_EVENT_NOT_CHECKED, path, errno, strerror(errno));
+        fim_warn_event_not_checked(path);
         return true;
     }
 
@@ -1115,15 +1068,15 @@ int fim_directory(const char *dir,
     if (configuration != NULL && strlen(dir) > strlen(configuration->path)) {
         int link = w_win_path_has_link(dir, strlen(configuration->path));
 
-        // The directory itself, not what a link set at its path afterwards would lead to.
-        if (link == 0 && w_win_dir_id(dir, false, &dir_id) < 0) {
-            link = (errno == ENOENT) ? 2 : -1;
+        if (link == 0 && w_win_dir_id(dir, &dir_id) < 0) {
+            // Gone, or replaced by a file.
+            link = (errno == ENOENT || errno == ENOTDIR) ? 2 : -1;
         }
 
         if (link != 0) {
             FindClose(hFind);
             os_free(f_name);
-            return fim_directory_skip(dir, link, configuration, dbsync_txn);
+            return fim_directory_skip(dir, link);
         }
 
         anchored = true;
@@ -1396,10 +1349,12 @@ void fim_process_wildcard_removed(directory_t *configuration) {
 // Callback
 void fim_db_process_missing_entry(void * data, void * ctx)
 {
-    fim_entry *new_entry = (fim_entry *)data;
     struct get_data_ctx *ctx_data = (struct get_data_ctx *)ctx;
+    (void)data;
 
-    fim_checker(new_entry->file_entry.path, ctx_data->event, NULL, NULL, NULL);
+    // The stored entry is the event path itself; its path comes back in the ANSI code page, which loses the
+    // characters outside it, so the event path is used.
+    fim_checker(ctx_data->path, ctx_data->event, NULL, NULL, NULL);
 }
 
 void fim_process_missing_entry(char * pathname, fim_event_mode mode, whodata_evt * w_evt) {
