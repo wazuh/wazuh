@@ -312,6 +312,8 @@ char *fim_registry_value_diff(const char *key_name,
         fim_diff_quota_add(backup_file_size);
         if (ret == -2){
             os_strdup("Unable to calculate diff due to 'disk_quota' limit has been reached.", diff_changes);
+        } else if (ret == -3) {
+            fim_diff_delete_compress_folder(diff->compress_folder);
         }
         goto cleanup;
     }

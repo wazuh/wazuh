@@ -661,24 +661,51 @@ time_t fim_scan() {
 }
 
 #ifdef WIN32
+void fim_db_remove_entry(void * data, void * ctx);
+
 /**
  * @brief Checks whether a path goes through a junction or a symbolic link below its monitored directory, which
  * scans do not walk into. The monitored directory itself may be a link.
  *
+ * Entries stored for the path, or below it, were reached before it went through a link (a directory replaced by a
+ * junction, for instance), so they are reported as deleted now instead of on the next scan.
+ *
  * @param path Path to check.
+ * @param evt_data Event the path comes from.
  * @param configuration Configuration of the monitored directory that holds the path.
  * @return true if the path must be skipped, false otherwise.
  */
-static bool fim_path_through_link(const char *path, const directory_t *configuration) {
+static bool fim_path_through_link(const char *path, event_data_t *evt_data, const directory_t *configuration) {
     const int result = w_win_path_has_link(path, strlen(configuration->path));
+    char pattern[PATH_MAX];
 
-    if (result > 0) {
-        mdebug2(FIM_LINK_SKIPPED, path);
-    } else if (result < 0) {
+    if (result < 0) {
         mdebug1(FIM_LINK_CHECK_FAILED, path, errno, strerror(errno));
+        return true;
     }
 
-    return result != 0;
+    if (result == 0) {
+        return false;
+    }
+
+    mdebug2(FIM_LINK_SKIPPED, path);
+
+    // Scheduled scans remove these entries when their transaction ends.
+    if (evt_data->mode == FIM_SCHEDULED) {
+        return true;
+    }
+
+    evt_data->type = FIM_DELETE;
+    get_data_ctx ctx = { .event = evt_data, .config = configuration, .path = path };
+    callback_context_t callback_data = { .callback = fim_db_remove_entry, .context = &ctx };
+
+    fim_generate_delete_event(path, evt_data, configuration);
+
+    // Prefix pattern: <path><sep>%
+    snprintf(pattern, sizeof(pattern), "%s%c%%", path, PATH_SEP);
+    fim_db_file_pattern_search(pattern, callback_data);
+
+    return true;
 }
 #endif
 
@@ -740,7 +767,7 @@ void fim_checker(const char *path,
     }
 
 #ifdef WIN32
-    if (from_event && fim_path_through_link(path, configuration)) {
+    if (from_event && fim_path_through_link(path, evt_data, configuration)) {
         return;
     }
 #endif

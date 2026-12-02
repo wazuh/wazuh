@@ -2978,6 +2978,7 @@ static void test_fim_checker_event_through_link(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
     char root[OS_SIZE_256];
     char path[OS_SIZE_256];
+    char pattern[OS_SIZE_256];
     char debug_msg[OS_SIZE_512];
 
     expect_function_call_any(__wrap_pthread_rwlock_wrlock);
@@ -2999,7 +3000,53 @@ static void test_fim_checker_event_through_link(void **state) {
     expect_w_win_path_has_link(path, strlen(root), 1);
     expect_string(__wrap__mdebug2, formatted_msg, debug_msg);
 
+    // What was stored for the path, or below it, before it became a link is reported as deleted.
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_ERR);
+    snprintf(pattern, sizeof(pattern), "%s\\%%", path);
+    expect_fim_db_file_pattern_search(pattern, FIMDB_OK);
+
     fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    assert_int_equal(evt_data.type, FIM_DELETE);
+}
+
+static void test_fim_checker_event_through_link_report_changes(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+    char pattern[OS_SIZE_256];
+    char debug_msg[OS_SIZE_512];
+
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+
+    ((directory_t *)OSList_GetDataFromIndex(syscheck.directories, 3))->options |= CHECK_SEECHANGES;
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\data", root);
+    snprintf(debug_msg, sizeof(debug_msg),
+             "(6382): Skipping '%s': junctions and symbolic links are not followed.", path);
+
+    // A directory replaced by a junction: it and what was stored below it are reported as deleted.
+    expect_w_win_path_has_link(path, strlen(root), 1);
+    expect_string(__wrap__mdebug2, formatted_msg, debug_msg);
+    expect_fim_diff_process_delete_file(path, 0);
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+    snprintf(pattern, sizeof(pattern), "%s\\%%", path);
+    expect_fim_db_file_pattern_search(pattern, FIMDB_OK);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    ((directory_t *)OSList_GetDataFromIndex(syscheck.directories, 3))->options &= ~CHECK_SEECHANGES;
 }
 
 static void test_fim_checker_event_link_check_failed(void **state) {
@@ -3024,11 +3071,10 @@ static void test_fim_checker_event_link_check_failed(void **state) {
              "(6383): Skipping '%s': it could not be checked for junctions or symbolic links (13): 'Permission denied'.",
              path);
 
-    // A path that cannot be checked is skipped too.
-    expect_w_win_path_has_link(path, strlen(root), -1);
+    // A path that cannot be checked is skipped too, without touching what is stored for it.
+    expect_w_win_path_has_link_error(path, strlen(root), EACCES);
     expect_string(__wrap__mdebug1, formatted_msg, debug_msg);
 
-    errno = EACCES;
     fim_checker(path, &evt_data, NULL, NULL, NULL);
     errno = 0;
 }
@@ -4900,6 +4946,7 @@ int main(void) {
         cmocka_unit_test(test_fim_checker_unsupported_path),
 #else
         cmocka_unit_test(test_fim_checker_event_through_link),
+        cmocka_unit_test(test_fim_checker_event_through_link_report_changes),
         cmocka_unit_test(test_fim_checker_event_link_check_failed),
 #endif
 

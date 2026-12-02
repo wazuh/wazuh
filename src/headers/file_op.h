@@ -788,8 +788,8 @@ bool is_network_path(const char *path);
  * @brief Tells whether a directory entry is a junction, a symbolic link or another reparse point that sends its
  * name somewhere else.
  *
- * Name-preserving reparse points, such as cloud file placeholders or deduplicated files, hold their own content
- * and are not links. A third-party reparse point is reported as a link, as where it leads cannot be told.
+ * A link is a reparse point whose tag has the name surrogate bit set. Other reparse points, such as cloud file
+ * placeholders, deduplicated files or third-party archive stubs, hold their own content and are not links.
  *
  * @param fd Entry as returned by FindFirstFileW() or FindNextFileW().
  * @return true if the entry must not be followed, false otherwise.

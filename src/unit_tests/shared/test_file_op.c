@@ -1995,9 +1995,13 @@ void test_w_win_entry_is_link(void **state) {
     fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
     assert_true(w_win_entry_is_link(&fd));
 
-    // A third-party tag cannot be told apart from a redirection.
-    fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, 0x00000001);
+    // A third-party tag marked as a name surrogate stands for another entry.
+    fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, 0x20000001);
     assert_true(w_win_entry_is_link(&fd));
+
+    // A third-party tag without it, such as an archive stub, holds its own content.
+    fd = find_data(FILE_ATTRIBUTE_REPARSE_POINT, 0x00000001);
+    assert_false(w_win_entry_is_link(&fd));
 
     // A cloud placeholder holds its own content.
     fd = find_data(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD);

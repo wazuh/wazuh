@@ -2195,6 +2195,7 @@ static int cldir_entry_paths(const char * name, const char * base_dir, const cha
 
 static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, const char ** ignore);
 static int w_win32_to_errno(DWORD error);
+bool w_win_reparse_tag_is_plain(DWORD tag);
 
 /* Sets errno from a Win32 error, since callers check it for ENOENT. Always returns -1. */
 static int cldir_win_error(DWORD error) {
@@ -2202,13 +2203,19 @@ static int cldir_win_error(DWORD error) {
     return -1;
 }
 
-/* Removes a file, or a directory and its content. A link is removed without following it. */
+/* Junctions, symlinks and unknown reparse points are removed without following them. Plain ones, such as cloud
+ * file placeholders, hold their own content. */
+static int cldir_win_is_link(const WIN32_FIND_DATAW * fd) {
+    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !w_win_reparse_tag_is_plain(fd->dwReserved0);
+}
+
+/* Removes a file, or a directory and its content. */
 static int cldir_remove_entry(const char * path, const char * base_dir, const WIN32_FIND_DATAW * fd) {
     if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         return utf8_DeleteFile(path) ? 0 : cldir_win_error(GetLastError());
     }
 
-    if (!w_win_entry_is_link(fd) && cldir_ex_ignore_recursive(path, base_dir, NULL) < 0) {
+    if (!cldir_win_is_link(fd) && cldir_ex_ignore_recursive(path, base_dir, NULL) < 0) {
         return -1;
     }
 
@@ -2269,7 +2276,7 @@ static int cldir_ex_ignore_recursive(const char * name, const char * base_dir, c
         os_free(entry);
 
         if (should_preserve_path(relative_path, ignore)) {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !w_win_entry_is_link(&fd)) {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && !cldir_win_is_link(&fd)) {
                 // Recursively clean the directory, preserving protected files
                 if (cldir_ex_ignore_recursive(path, base_dir, ignore) < 0) {
                     result = -1;
@@ -4742,7 +4749,8 @@ bool w_win_reparse_tag_is_plain(DWORD tag) {
 }
 
 bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd) {
-    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !w_win_reparse_tag_is_plain(fd->dwReserved0);
+    // The name surrogate bit is what marks a tag as standing for another named entity.
+    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd->dwReserved0);
 }
 
 int w_win_path_has_link(const char * path, size_t skip) {
