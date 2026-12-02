@@ -256,6 +256,14 @@ add_subdirectory(external)
 # and outside the deps-recipe blocks, as the external dependencies do not include it and no pool key changes.
 add_definitions(-DCPPHTTPLIB_USE_POLL)
 
+# Windows version our own code is built for: Vista, the value most targets already set one by one. The files of
+# the other targets would take the toolchain default, which mingw-w64 moved from Server 2003 to Windows 10, and
+# could then call functions that the oldest supported Windows versions do not have. Placed here for the same
+# reason as above: the external dependencies do not get it and no pool key changes.
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+  add_definitions(-D_WIN32_WINNT=0x600)
+endif()
+
 # Compiler hardening of the manager's own binaries and shared libraries, the engine included: stack protector,
 # _FORTIFY_SOURCE=2, PIE and full RELRO (the protections #38571 gave the 4.x Makefile build).
 #
