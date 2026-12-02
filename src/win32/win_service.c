@@ -14,6 +14,7 @@
 #include "os_win.h"
 #include <winsvc.h>
 #include "syscheckd/src/db/include/db.h"
+#include "dll_load_notify.h"
 #ifndef ARGV0
 #define ARGV0 "wazuh-agent"
 #endif
@@ -37,6 +38,18 @@ static LPTSTR g_lpszServiceDescription = "Wazuh Windows Agent";
 
 static SERVICE_STATUS          ossecServiceStatus;
 static SERVICE_STATUS_HANDLE   ossecServiceStatusHandle;
+
+#ifdef OSSECHIDS
+// Set when the service is told that the system is shutting down. It is written by the control handler and read by
+// os_WinMain once the dispatcher returns, and by any thread that hits a fatal error, so it is only accessed with
+// interlocked operations.
+static volatile LONG host_shutting_down = 0;
+
+static bool is_host_shutting_down(void)
+{
+    return InterlockedCompareExchange(&host_shutting_down, 0, 0) != 0;
+}
+#endif
 
 void WINAPI OssecServiceStart (DWORD argc, LPTSTR *argv);
 void wm_kill_children();
@@ -363,11 +376,32 @@ VOID WINAPI OssecServiceCtrlHandler(DWORD dwOpcode)
 
     if (ossecServiceStatusHandle) {
         switch (dwOpcode) {
+#ifdef OSSECHIDS
+            case SERVICE_CONTROL_SHUTDOWN:
+                // The system is shutting down. Other services such as the Cryptographic Services stop from now on, so
+                // the signature checks of modules loaded meanwhile cannot be completed and must not be reported as
+                // tampering.
+                dll_verification_notify_stopping();
+
+                // The agent keeps the previous behavior and is terminated by the system, without its exit process.
+                // It reports itself as stopped right away, because the system waits for every service that accepts
+                // this control to stop, up to WaitToKillServiceTimeout, before it goes on with the shutdown.
+                InterlockedExchange(&host_shutting_down, 1);
+                ossecServiceStatus.dwWin32ExitCode          = 0;
+                ossecServiceStatus.dwCheckPoint             = 0;
+                ossecServiceStatus.dwWaitHint               = 0;
+                ossecServiceStatus.dwCurrentState           = SERVICE_STOPPED;
+                SetServiceStatus (ossecServiceStatusHandle, &ossecServiceStatus);
+                break;
+#endif
             case SERVICE_CONTROL_STOP:
                 if (InterlockedCompareExchange(&stop_in_progress, 1, 0) != 0) {
                     return;
                 }
 
+#ifdef OSSECHIDS
+                dll_verification_notify_stopping();
+#endif
                 ossecServiceStatus.dwWin32ExitCode          = 0;
                 ossecServiceStatus.dwCheckPoint             = 0;
                 /* The stop path below blocks: wm_kill_children(), stop_wmodules() and the FIM
@@ -412,6 +446,15 @@ VOID WINAPI OssecServiceCtrlHandler(DWORD dwOpcode)
 /* Set the error code in the service */
 void WinSetError()
 {
+#ifdef OSSECHIDS
+    // The service already reported itself as stopped when the system began shutting down, and the system terminates
+    // the process at the end of the shutdown. Running the stop sequence now would report the status again to the
+    // service control manager after SERVICE_STOPPED, and the caller would then exit with the modules still running, so
+    // the thread that hit the error waits for that termination instead.
+    if (is_host_shutting_down()) {
+        Sleep(INFINITE);
+    }
+#endif
     OssecServiceCtrlHandler(SERVICE_CONTROL_STOP);
 }
 
@@ -427,6 +470,15 @@ int os_WinMain(__attribute__((unused)) int argc, __attribute__((unused)) char **
         plain_minfo("Unable to set service information.");
         return (1);
     }
+
+#ifdef OSSECHIDS
+    // The dispatcher returns once the service reports itself as stopped. On a system shutdown the modules are still
+    // running, and returning from main would run the process exit handlers under them, so wait for the system to
+    // terminate the process instead.
+    if (is_host_shutting_down()) {
+        Sleep(INFINITE);
+    }
+#endif
 
     return (1);
 }
@@ -446,7 +498,11 @@ void WINAPI OssecServiceStart (__attribute__((unused)) DWORD argc, __attribute__
 
     ossecServiceStatus.dwServiceType            = SERVICE_WIN32;
     ossecServiceStatus.dwCurrentState           = SERVICE_START_PENDING;
+#ifdef OSSECHIDS
+    ossecServiceStatus.dwControlsAccepted       = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+#else
     ossecServiceStatus.dwControlsAccepted       = SERVICE_ACCEPT_STOP;
+#endif
     ossecServiceStatus.dwWin32ExitCode          = 0;
     ossecServiceStatus.dwServiceSpecificExitCode = 0;
     ossecServiceStatus.dwCheckPoint             = 0;

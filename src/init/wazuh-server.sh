@@ -86,10 +86,23 @@ take_dir()
     ( umask 022; mkdir "$1" ) > /dev/null 2>&1 && write_pid "$1/pid" && [ "$(cat "$1/pid" 2>/dev/null)" = "$$" ]
 }
 
-# True when the pid file $1 names no live process, or names none at all.
+# True when the pid file $1 names no run of this script other than this one, or names none at all. The lock
+# outlives a reboot, so a live process with its pid is not enough: it must be a wazuh-control,
+# wazuh-manager-control (or older ossec-control) run. If ps cannot tell, it counts as one.
 pid_gone()
 {
-    ! kill -0 $(cat "$1" 2>/dev/null) > /dev/null 2>&1
+    _pg_pid=$(cat "$1" 2>/dev/null)
+    [ "${_pg_pid}" = "$$" ] && return 0
+    kill -0 ${_pg_pid} > /dev/null 2>&1 || return 0
+    _pg_args=`UNIX95= ps -p ${_pg_pid} -o args= 2>/dev/null`
+    case " ${_pg_args} " in
+        "  "|*/wazuh-control\ *|*\ wazuh-control\ *|*/wazuh-manager-control\ *|*\ wazuh-manager-control\ *|*/ossec-control\ *|*\ ossec-control\ *) return 1 ;;
+    esac
+    # Solaris and HP-UX cut the command line (80 and 64 characters), which can hide the script name
+    case `uname -s` in
+        SunOS|HP-UX) [ ${#_pg_args} -ge 63 ] && return 1 ;;
+    esac
+    return 0
 }
 
 # True when this run holds the lock.

@@ -642,6 +642,12 @@ TEST_F(StringUtilsTest, isMultipartNumeric_StartsWithAlpha)
     EXPECT_FALSE(Utils::isMultipartNumeric("r151"));
 }
 
+TEST_F(StringUtilsTest, isMultipartNumeric_EmptyPart)
+{
+    EXPECT_FALSE(Utils::isMultipartNumeric("1..2"));
+    EXPECT_FALSE(Utils::isMultipartNumeric("157..0"));
+}
+
 TEST_F(StringUtilsTest, parseStrToBoolYes)
 {
     EXPECT_TRUE(Utils::parseStrToBool("yes"));

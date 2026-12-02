@@ -215,7 +215,8 @@ check "a failed reload leaves only remoted running" "wazuh-manager-remoted" "$(r
 # A restart refused by its checks has not taken the lock yet: the lock, and the start and restart markers,
 # belong to the run that holds it.
 new_tree refused_while_locked
-sleep 300 &
+# The holder runs under the control script's name: lock() takes the lock of any other program as stale.
+(exec -a wazuh-manager-control sleep 300) &
 holder=$!
 mkdir "${WORK}/refused_while_locked/var/start-script-lock"
 echo "${holder}" > "${WORK}/refused_while_locked/var/start-script-lock/pid"
@@ -351,7 +352,8 @@ check "a stopped apid fails status on a master" "1" "$(control status_master sta
 # A restart waiting for the lock has not written its marker yet, so a stop holding the lock can't drop it.
 new_tree queued_restart
 control queued_restart start > /dev/null
-sleep 300 &
+# The holder runs under the control script's name: lock() takes the lock of any other program as stale.
+(exec -a wazuh-manager-control sleep 300) &
 holder=$!
 mkdir "${WORK}/queued_restart/var/start-script-lock"
 echo "${holder}" > "${WORK}/queued_restart/var/start-script-lock/pid"
