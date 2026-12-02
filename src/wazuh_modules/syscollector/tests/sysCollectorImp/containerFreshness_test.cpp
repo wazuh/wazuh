@@ -54,6 +54,22 @@ namespace
     };
 
     const std::string FILLERS = " 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21";
+
+    // The holder classes' default: every table.
+    constexpr unsigned ALL = ~0u;
+
+    /// What takeDue() returns when `ids` are each due for `classes`.
+    ContainerTables dueFor(std::initializer_list<std::string> ids, unsigned classes = ALL)
+    {
+        ContainerTables due;
+
+        for (const auto& id : ids)
+        {
+            due[id] = classes;
+        }
+
+        return due;
+    }
 } // namespace
 
 TEST(ContainerFreshnessLockPathTest, EveryPackageLockMatches)
@@ -148,7 +164,7 @@ TEST(ContainerFreshnessLockHoldersTest, AHolderIsDueOnceWhenItExits)
     EXPECT_TRUE(holders.hasHolders());
 
     processes.exit(10, 1);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
     EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL).empty()) << "served once";
     EXPECT_FALSE(holders.hasHolders());
 }
@@ -162,11 +178,11 @@ TEST(ContainerFreshnessLockHoldersTest, ChainedInstallsAreEachDueWhenTheyEnd)
     holders.note("a", 10, processes.start(10, 1));
     processes.exit(10, 1);
     holders.note("a", 20, processes.start(20, 2));
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}))
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}))
             << "the first install is reported while the second runs";
 
     processes.exit(20, 2);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
 }
 
 TEST(ContainerFreshnessLockHoldersTest, AHolderThatNeverExitsHoldsBackNoOtherInstall)
@@ -178,7 +194,7 @@ TEST(ContainerFreshnessLockHoldersTest, AHolderThatNeverExitsHoldsBackNoOtherIns
     holders.note("a", 10, processes.start(10, 1));
     holders.note("a", 20, processes.start(20, 2));
     processes.exit(20, 2);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
     EXPECT_TRUE(holders.hasHolders()) << "still checked while it runs";
 }
 
@@ -189,12 +205,12 @@ TEST(ContainerFreshnessLockHoldersTest, AHolderAlreadyGoneIsDueAtOnce)
 
     holders.note("a", 10, std::nullopt);
     EXPECT_FALSE(holders.hasHolders());
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
 
     // Even beside a holder that never exits.
     holders.note("b", 20, processes.start(20, 1));
     holders.note("b", 21, std::nullopt);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"b"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"b"}));
 }
 
 TEST(ContainerFreshnessLockHoldersTest, ARunningPidWithAnotherStartTimeHasExited)
@@ -204,7 +220,7 @@ TEST(ContainerFreshnessLockHoldersTest, ARunningPidWithAnotherStartTimeHasExited
 
     holders.note("a", 10, 1);
     processes.running = {{10, 7}};
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
 }
 
 TEST(ContainerFreshnessLockHoldersTest, OneProcessOpeningALockSeveralTimesIsOneHolder)
@@ -219,7 +235,7 @@ TEST(ContainerFreshnessLockHoldersTest, OneProcessOpeningALockSeveralTimesIsOneH
     holders.note("a", 10, startTime);
 
     processes.exit(10, 1);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
     EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL).empty());
 }
 
@@ -232,7 +248,7 @@ TEST(ContainerFreshnessLockHoldersTest, ContainersAreIndependent)
     holders.note("b", 20, processes.start(20, 1));
 
     processes.exit(10, 1);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}));
 }
 
 TEST(ContainerFreshnessLockHoldersTest, ANonAdmittedContainerIsDroppedNotRefreshed)
@@ -250,23 +266,42 @@ TEST(ContainerFreshnessLockHoldersTest, ANonAdmittedContainerIsDroppedNotRefresh
     EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL).empty()) << "dropped, not kept";
 }
 
-TEST(ContainerFreshnessLockHoldersTest, AChangedContainerIsDueAtOnce)
+TEST(ContainerFreshnessLockHoldersTest, AChangedContainerIsDueAtOnceForItsTables)
 {
+    constexpr unsigned HOLDER = 1u << 3;
+    constexpr unsigned CHANGED = 1u << 0;
     LockHolders holders;
     Processes processes;
+    holders.setHolderClasses(HOLDER);
 
-    holders.markChanged("a");
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"a"}));
+    holders.markChanged("a", CHANGED);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}, CHANGED));
     EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL).empty()) << "once";
 
     // Even while a known holder still runs: its own exit is reported later.
     holders.note("b", 10, processes.start(10, 1));
-    holders.markChanged("b");
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"b"}));
+    holders.markChanged("b", CHANGED);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"b"}, CHANGED));
     EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL).empty());
 
     processes.exit(10, 1);
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), (std::vector<std::string> {"b"})) << "the holder's exit";
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"b"}, HOLDER))
+            << "the holder's exit, for its own tables only";
+}
+
+TEST(ContainerFreshnessLockHoldersTest, CausesForOneContainerAreMerged)
+{
+    constexpr unsigned HOLDER = 1u << 3;
+    LockHolders holders;
+    Processes processes;
+    holders.setHolderClasses(HOLDER);
+
+    holders.note("a", 10, processes.start(10, 1));
+    holders.markChanged("a", 1u << 0);
+    holders.markChanged("a", 1u << 1);
+    processes.exit(10, 1);
+
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL), dueFor({"a"}, (1u << 0) | (1u << 1) | HOLDER));
 }
 
 TEST(ContainerFreshnessLockHoldersTest, ClearForgetsEverything)
@@ -275,7 +310,7 @@ TEST(ContainerFreshnessLockHoldersTest, ClearForgetsEverything)
     Processes processes;
 
     holders.note("a", 10, processes.start(10, 1));
-    holders.markChanged("b");
+    holders.markChanged("b", ALL);
     holders.clear();
 
     EXPECT_FALSE(holders.hasHolders());
