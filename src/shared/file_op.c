@@ -2392,6 +2392,121 @@ int cldir_ex_ignore(const char * name, const char ** ignore) {
 #endif
 }
 
+#ifdef WIN32
+int w_cldir_nofollow(const char * path) {
+    return cldir_ex(path);
+}
+#else
+// HP-UX and AIX 6.1 lack openat()/unlinkat(), Solaris < 11 lacks fdopendir(); the test macro selects their path on Linux.
+#if defined(O_NOFOLLOW) && defined(AT_REMOVEDIR) && !defined(HPUX) && !defined(W_VETTED_TEST_NO_O_NOFOLLOW) && \
+    !(defined(SUN_MAJOR_VERSION) && SUN_MAJOR_VERSION < 11)
+#define W_CLDIR_AT
+#endif
+
+#ifdef W_CLDIR_AT
+// Each level holds a descriptor and a DIR buffer; the diff trees are a few levels deep.
+#define W_CLDIR_MAX_DEPTH 256
+
+/* Removes the entries of dirfd relative to it, never following a symlink. Always closes dirfd. */
+static int w_cldir_fd(int dirfd, unsigned int depth) {
+    DIR * dir;
+    struct dirent * entry;
+    int ret = 0;
+
+    if (dir = fdopendir(dirfd), !dir) {
+        int saved = errno;
+        close(dirfd);
+        errno = saved;
+        return -1;
+    }
+
+    while (ret == 0 && (entry = readdir(dir))) {
+        const char * name = entry->d_name;
+        int childfd;
+
+        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
+            continue;
+        }
+
+        // rmdir before unlink, as rmdir_ex() does: root can unlink() a directory on AIX and Solaris.
+        if (unlinkat(dirfd, name, AT_REMOVEDIR) == 0 || errno == ENOENT) {
+            continue;
+        }
+
+        if (errno == ENOTDIR) {
+            if (unlinkat(dirfd, name, 0) < 0 && errno != ENOENT) {
+                ret = -1;
+            }
+            continue;
+        }
+
+        if (errno != ENOTEMPTY && errno != EEXIST) {
+            ret = -1;
+            continue;
+        }
+
+        if (depth >= W_CLDIR_MAX_DEPTH) {
+            errno = ENAMETOOLONG;
+            ret = -1;
+            continue;
+        }
+
+        if (childfd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK), childfd < 0) {
+            ret = (errno == ENOENT) ? 0 : -1;
+            continue;
+        }
+
+        if (w_cldir_fd(childfd, depth + 1) < 0 || (unlinkat(dirfd, name, AT_REMOVEDIR) < 0 && errno != ENOENT)) {
+            ret = -1;
+        }
+    }
+
+    if (closedir(dir) < 0 && ret == 0) {
+        ret = -1;
+    }
+
+    return ret;
+}
+#endif
+
+int w_cldir_nofollow(const char * path) {
+    char dir[PATH_MAX + 1];
+    size_t len;
+
+    // With a trailing '/', open() follows a symlinked final component despite O_NOFOLLOW.
+    if (len = strlen(path), len == 0 || len > PATH_MAX) {
+        errno = (len == 0) ? ENOENT : ENAMETOOLONG;
+        return -1;
+    }
+
+    memcpy(dir, path, len + 1);
+
+    while (len > 1 && dir[len - 1] == '/') {
+        dir[--len] = '\0';
+    }
+
+#ifdef W_CLDIR_AT
+    int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+
+    return fd < 0 ? -1 : w_cldir_fd(fd, 0);
+#else
+    // No *at() walk: reject a symlink with lstat(), then clear by path.
+    struct stat st;
+
+    if (lstat(dir, &st) < 0) {
+        return -1;
+    }
+
+    if (!S_ISDIR(st.st_mode)) {
+        errno = S_ISLNK(st.st_mode) ? ELOOP : ENOTDIR;
+        return -1;
+    }
+
+    return cldir_ex(dir);
+#endif
+}
+#endif /* !WIN32 */
+
 
 int TempFile(File *file, const char *source, int copy) {
     FILE *fp_src;
