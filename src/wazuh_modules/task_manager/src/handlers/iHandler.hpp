@@ -27,9 +27,9 @@ namespace task_manager
      * it checks between units of work.
      *
      * That bounds a handler at the granularity of its own loop, not at an arbitrary instant, so a
-     * handler must keep its units small. The routed handlers do not need it -- libcurl enforces
-     * their deadline -- but the local ones do: they are the only work that can outlive the 30 s
-     * shutdown budget.
+     * handler must keep its units small. The routed handlers have no loop -- their one unit is a
+     * request that can wait minutes for the consumer -- so their client polls the flag from
+     * libcurl's progress callback and aborts the transfer.
      */
     class StopToken
     {

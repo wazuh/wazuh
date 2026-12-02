@@ -20,6 +20,7 @@ namespace task_manager::registry
     /// @brief libcurl codes, spelled out because http_op.h deliberately does not leak curl.h.
     constexpr int CURLE_COULDNT_CONNECT_CODE {7};
     constexpr int CURLE_OPERATION_TIMEDOUT_CODE {28};
+    constexpr int CURLE_ABORTED_BY_CALLBACK_CODE {42};
 
     /**
      * @brief One consumer call's raw result, decoupled from libcurl so the mapping can be tested
@@ -51,6 +52,7 @@ namespace task_manager::registry
      *   0                        -> ok
      *   -7  couldn't connect     -> not_ready   (a boot race must not cost retry budget)
      *   -28 timed out            -> timeout
+     *   -42 aborted by a stop    -> not_ready   (one deferral; the manager stopping must not cost retry budget)
      *   any other negative       -> retryable   (mid-transfer; the peer died)
      *   409                      -> busy        (whatever the body says, INCLUDING an unparseable one)
      *   4xx except 408/429       -> terminal, or retryable when the type forbids terminal failure

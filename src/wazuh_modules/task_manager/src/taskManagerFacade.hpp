@@ -62,9 +62,9 @@ namespace task_manager
      *   6. close the store.
      *
      * Doing 5 before 3 would tear down the runtime while a handler might still answer through a
-     * responder; doing 4 before 3 would flush a batch the executor is still adding to. In-flight
-     * rows are left `claimed` on purpose -- the next boot's startup sweep reclaims them, and every
-     * handler is idempotent.
+     * responder; doing 4 before 3 would flush a batch the executor is still adding to. Rows claimed
+     * but not started are left `claimed` on purpose -- the next boot's startup sweep reclaims them,
+     * and every handler is idempotent.
      */
     class TaskManagerFacade
     {
