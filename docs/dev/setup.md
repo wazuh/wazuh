@@ -50,7 +50,7 @@ dnf install libcmocka-devel
 
 ### Windows Agent Build Requirements
 
-To build the Windows agent, you need MinGW. A MinGW build of CMocka and Wine are only needed for the cross-compiled unit tests, not to build.
+To build the Windows agent, you need MinGW with mingw-w64 11 or later, which is what Ubuntu 24.04 ships: its C runtime carries the stack protector runtime the build uses. A MinGW build of CMocka and Wine are only needed for the cross-compiled unit tests, not to build.
 
 #### Installing MinGW and Wine on Ubuntu 24.04
 
