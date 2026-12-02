@@ -510,8 +510,8 @@ namespace invsync::vd
                     continue;
                 }
                 LOGFN_WARN(logFn(),
-                           "The indexer rejected part of the inventory of agent %s: %s. The vulnerability scan still "
-                           "runs; the session is answered as failed and the agent will retry.",
+                           "The indexer rejected part of the inventory of agent %s: %s. The session goes on to the "
+                           "vulnerability scan checks, but it is not acknowledged and the agent will send it again.",
                            item.session.agentId.c_str(),
                            e.what());
             }
