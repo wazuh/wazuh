@@ -307,6 +307,82 @@ void test_OS_ReadTimestamps_valid_line(void **state)
     assert_int_equal(keys->keyentries[1]->time_added, 1628683533);
 }
 
+// Test OS_ReadKeys
+
+#define TEST_RAW_KEY "6dd186d1740f6c80d4d380ebe72c8061db175881e07e809eb44404c836a7ef96"
+
+static void expect_key_added(void)
+{
+    expect_string(__wrap_OS_IsValidIP, ip_address, "any");
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, -1);
+}
+
+void test_OS_ReadKeys_name_length(void **state)
+{
+    keystore keys;
+    char longest_name[KEYSIZE + 1];
+    char too_long_name[KEYSIZE + 2];
+    char too_long_id[KEYSIZE + 2];
+    char longest_name_line[OS_SIZE_512];
+    char too_long_name_line[OS_SIZE_512];
+    char too_long_id_line[OS_SIZE_512];
+    char error[OS_SIZE_512];
+
+    memset(&keys, 0, sizeof(keys));
+    memset(longest_name, 'a', KEYSIZE);
+    longest_name[KEYSIZE] = '\0';
+    memset(too_long_name, 'b', KEYSIZE + 1);
+    too_long_name[KEYSIZE + 1] = '\0';
+    memset(too_long_id, '9', KEYSIZE + 1);
+    too_long_id[KEYSIZE + 1] = '\0';
+
+    OS_PassEmptyKeyfile();
+    test_mode = 1;
+
+    expect_wfopen(KEYS_FILE, "r", (FILE *)1);
+
+    // The longest name an agent may have is read whole
+    snprintf(longest_name_line, sizeof(longest_name_line), "001 %s any " TEST_RAW_KEY "\n", longest_name);
+    expect_value(__wrap_fgets, __stream, 1);
+    will_return(__wrap_fgets, longest_name_line);
+    expect_key_added();
+
+    // A longer one is not loaded as a shorter name
+    snprintf(too_long_name_line, sizeof(too_long_name_line), "002 %s any " TEST_RAW_KEY "\n", too_long_name);
+    expect_value(__wrap_fgets, __stream, 1);
+    will_return(__wrap_fgets, too_long_name_line);
+    expect_string(__wrap__merror, formatted_msg, "(1401): Error reading authentication key: '002'.");
+
+    // Neither is an entry whose ID does not fit
+    snprintf(too_long_id_line, sizeof(too_long_id_line), "%s agent3 any " TEST_RAW_KEY "\n", too_long_id);
+    expect_value(__wrap_fgets, __stream, 1);
+    will_return(__wrap_fgets, too_long_id_line);
+    snprintf(error, sizeof(error), "(1401): Error reading authentication key: '%.*s'.", KEYSIZE, too_long_id);
+    expect_string(__wrap__merror, formatted_msg, error);
+
+    // An ordinary entry after them is loaded
+    expect_value(__wrap_fgets, __stream, 1);
+    will_return(__wrap_fgets, "004 agent4 any " TEST_RAW_KEY "\n");
+    expect_key_added();
+
+    expect_value(__wrap_fgets, __stream, 1);
+    will_return(__wrap_fgets, NULL);
+    expect_fclose((FILE *)1, 0);
+
+    OS_ReadKeys(&keys, W_RAW_KEY, 0);
+
+    assert_int_equal(keys.keysize, 2);
+    assert_string_equal(keys.keyentries[0]->id, "001");
+    assert_int_equal(strlen(keys.keyentries[0]->name), KEYSIZE);
+    assert_string_equal(keys.keyentries[0]->name, longest_name);
+    assert_string_equal(keys.keyentries[1]->id, "004");
+    assert_string_equal(keys.keyentries[1]->name, "agent4");
+
+    test_mode = 0;
+    OS_FreeKeys(&keys);
+}
+
 // Test OS_WriteTimestamps
 
 void test_OS_WriteTimestamps_file_error(void **state)
@@ -601,7 +677,8 @@ int main(void)
         cmocka_unit_test(test_move_netdata_carries_counters_ahead_of_rids),
         cmocka_unit_test(test_move_netdata_carries_local_counter_ahead_of_rids),
         cmocka_unit_test(test_move_netdata_keeps_rids_counters_ahead_of_memory),
-        cmocka_unit_test(test_move_netdata_replaced_key_keeps_rids_counters)
+        cmocka_unit_test(test_move_netdata_replaced_key_keeps_rids_counters),
+        cmocka_unit_test(test_OS_ReadKeys_name_length)
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

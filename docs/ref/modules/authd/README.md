@@ -81,6 +81,11 @@ material; that one is the order things happen in.
    it to `/etc/wazuh-manager/client.keys`. If the answer cannot be written, the new entry is
    removed from the keystore again.
 
+`client.keys` is read back as it was written: a name of 128 characters is loaded whole. A line edited
+by hand whose name is longer than 128 characters, or whose ID is, is not loaded: each reader logs
+`(1401): Error reading authentication key: '<id>'`, the agent is treated as removed (its row leaves
+`global.db` at the next synchronization) and the line is gone at authd's next write of the file.
+
 Over `POST /enroll` the request can carry, instead of the enrollment password, an
 [enrollment token](#enrollment-tokens) (a `wazuh-enroll+jwt` bearer whose `kid` is the token id) or
 the agent's own [re-enrollment credential](#re-enrollment-secret) (`kid` = its agent id). Both reach

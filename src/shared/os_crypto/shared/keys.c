@@ -306,7 +306,9 @@ void OS_ReadKeys(keystore *keys, key_mode_t key_mode, int save_removed)
                 merror(INVALID_KEY " Error %d (%s).", id, errno, strerror(errno));
             }
             else if ((size_t)bytes_written >= sizeof(id)) {
+                /* An ID that does not fit is not the ID of the line: the entry is not loaded */
                 merror(INVALID_KEY, id);
+                continue;
             }
 
             /* Update counter */
@@ -342,7 +344,14 @@ void OS_ReadKeys(keystore *keys, key_mode_t key_mode, int save_removed)
 
             *tmp_str = '\0';
             tmp_str++;
-            strncpy(name, valid_str, KEYSIZE - 1);
+
+            /* A name may be KEYSIZE bytes long, which is what the buffer holds. A longer one is
+             * not loaded cut: it would be the name of another agent. */
+            if (strlen(valid_str) > KEYSIZE) {
+                merror(INVALID_KEY, id);
+                continue;
+            }
+            strncpy(name, valid_str, KEYSIZE);
 
             /* Get IP address */
             valid_str = tmp_str;
