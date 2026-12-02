@@ -102,13 +102,21 @@ namespace invsync::indexer
             }
         }
 
-        void
-        bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version) override
+        void bulkIndex(std::string_view id,
+                       std::string_view index,
+                       std::string_view data,
+                       std::string_view version,
+                       UnchangedDocument unchanged) override
         {
             try
             {
                 const auto lock = m_inner.scopeLock();
-                m_inner.bulkIndex(id, index, data, version);
+                m_inner.bulkIndex(id,
+                                  index,
+                                  data,
+                                  version,
+                                  unchanged == UnchangedDocument::Skip ? ::UnchangedDocument::Skip
+                                                                       : ::UnchangedDocument::Write);
             }
             catch (const IndexerConnectorException& e)
             {

@@ -456,14 +456,23 @@ namespace invsync::vd
             // in the indexer whatever the feed or the scanner do, and the scan reads the session
             // itself, not the indexer. What waits for the scan is the answer: a 200 tells the agent
             // its first-scan session is done, so it only leaves once the scan has returned. Every
-            // other answer makes the agent re-send the same session, which finds its documents
-            // already indexed (the indexer skips identical ones) and retries the scan. No group
+            // other answer makes the agent re-send the same session and retries the scan. No group
             // commit here -- one VD session at a time per worker, staged and flushed within the
             // request.
+            //
+            // While the feed is not ready, the agent re-sends the session unchanged on every cycle until
+            // it loads, so its documents are staged asking the indexer to skip the ones identical to
+            // what it stores. With the feed ready they are written like any other session: the
+            // comparison would only cost the indexer work. The feed is read again below for the answer;
+            // a feed that changes state in between only means one write staged the other way, with
+            // the same stored result.
+            const auto unchanged =
+                m_scanner->feedReady() ? indexer::UnchangedDocument::Write : indexer::UnchangedDocument::Skip;
             sync::ProcessOutcome staging;
             try
             {
-                staging = m_processor.stageBulk(item.session, connector);
+                staging =
+                    m_processor.stageBulk(item.session, connector, sync::SessionProcessor::Staging::First, unchanged);
                 if (staging.staged)
                 {
                     connector.flush();
