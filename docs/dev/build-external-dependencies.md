@@ -165,7 +165,7 @@ Whole-line `#` comments of those files are ignored, so a comment or header edit 
 
 ### The workflow
 
-Runs on pull requests (drafts included) that touch the key paths, `packages/externals/**` (except its `tests/`), the S3 artifact actions it uses or the workflow itself, and by hand (`gh workflow run 5_builderpackage_externals.yml --ref <branch>`). Use **Re-run failed jobs** for a failed leg.
+Runs on pull requests (drafts included) that touch the key paths, `packages/externals/**` (except its `tests/` and `third-party-notices/`), the S3 artifact actions it uses or the workflow itself, and by hand (`gh workflow run 5_builderpackage_externals.yml --ref <branch>`). Use **Re-run failed jobs** for a failed leg.
 
 ```
 check ─► build-externals (7 legs) ─┐                                    ┌─► smoke-build (7) ───┐
