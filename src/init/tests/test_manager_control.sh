@@ -10,8 +10,10 @@
 # Drives the manager's wazuh-manager-control (wazuh-server.sh) start, restart and reload against a
 # throwaway install directory whose programs are stubs: each daemon starts a background sleep under
 # its own name and writes its pid file, as a daemon does once it is up, unless a fail-<daemon> file
-# asks it to exit 1 (with a deaf-<daemon> file the process it starts ignores SIGTERM); its -t passes
-# unless a testfail-<daemon> file holds the output it prints on stderr before exiting 1;
+# asks it to exit 1 (with a deaf-<daemon> file the process it starts ignores SIGTERM, with a
+# termunlink-<daemon> file it is a process that, on SIGTERM, removes its pid file and exits a second
+# later, as clusterd does); its -t passes unless a testfail-<daemon> file holds the output it prints on
+# stderr before exiting 1;
 # wazuh-manager-conf accepts the configuration (a master, authd enabled); the bundled interpreter
 # answers the engine readiness probe; there is no credential resolver, so the credential steps are
 # skipped. Checks which daemons are left running when one of them does not start.
@@ -60,12 +62,60 @@ esac
 if [ -f "${dir}/deaf-${name}" ]; then
     # A subshell of this stub, so its command line names the daemon.
     (trap "" TERM; while :; do sleep 1; done) > /dev/null 2>&1 &
+elif [ -f "${dir}/termunlink-${name}" ]; then
+    # A subshell: its command line is this stub, which names the daemon.
+    (
+        trap "rm -f \"${dir}/var/run/${name}-\${BASHPID}.pid\"; kill \$!; sleep 1; exit 0" TERM
+        sleep 300 &
+        wait $!
+    ) > /dev/null 2>&1 &
 else
     exec -a "${title}" sleep 300 > /dev/null 2>&1 &
 fi
 echo $! > "${dir}/var/run/${name}-$!.pid"
 exit 0
 '
+
+# Put in PATH as sort, the command that reads each pid file the control script looks up, last.
+# Armed for one daemon by a file in the tree: sigterm-<daemon> sends that daemon SIGTERM right after a
+# lookup has read its pid file and returns once the pid file is gone; misread-<daemon> lets one read of
+# the pid file through and empties the next one, as a read racing a write of the file would. Anything
+# else runs the real command.
+SHIM='#!/bin/bash
+PATH=":${PATH}:"
+PATH="${PATH//:$(dirname "$0"):/:}"
+PATH="${PATH#:}"
+PATH="${PATH%:}"
+cmd=$(basename "$0")
+file="${!#}"
+dir="${file%/var/run/*}"
+base="${file##*/}"
+daemon="${base%-*}"
+pid="${base##*-}"
+pid="${pid%.pid}"
+if [ "${cmd} $1" = "sort -u" ] && [ -f "${dir}/sigterm-${daemon}" ]; then
+    rm -f "${dir}/sigterm-${daemon}"
+    sort "$@"
+    rc=$?
+    kill -TERM "${pid}"
+    for _ in {1..50}; do
+        [ -e "${file}" ] || break
+        sleep 0.1
+    done
+    exit ${rc}
+fi
+if [ "${cmd} $1" = "sort -u" ] && [ -f "${dir}/misread-${daemon}" ]; then
+    if [ -f "${dir}/misread-${daemon}.seen" ]; then
+        rm -f "${dir}/misread-${daemon}" "${dir}/misread-${daemon}.seen"
+        exit 0
+    fi
+    touch "${dir}/misread-${daemon}.seen"
+fi
+exec "${cmd}" "$@"
+'
+mkdir "${WORK}/shim"
+printf '%s' "${SHIM}" > "${WORK}/shim/sort"
+chmod +x "${WORK}/shim/sort"
 
 # validate succeeds; get answers the two keys the control script reads. A conf-invalid file makes it fail every
 # command with no output, as the real CLI does on a configuration its validator refuses.
@@ -469,6 +519,45 @@ check "restart does not print the linked file" "" \
 check "every daemon runs after that restart" "${DAEMONS}" "$(running planted_link)"
 kill "${victim}" 2>/dev/null
 wait "${victim}" 2>/dev/null
+
+# Prints gone once <pid> has exited, within 3 s, or alive. Nothing reaps a stub here, so a zombie is gone.
+gone() {
+
+    local tries
+
+    for tries in 1 2 3 4 5 6; do
+        case "$(ps -o stat= -p "$1")" in
+            ''|Z*) echo gone; return ;;
+        esac
+        sleep 0.5
+    done
+    echo alive
+
+}
+
+# clusterd removes its pid file on SIGTERM, before it exits: one that gets SIGTERM after stop has seen it
+# running and before stop signals it (as when it is listed twice) is still signalled, with its pid.
+new_tree stop_term_unlink
+touch "${WORK}/stop_term_unlink/termunlink-wazuh-manager-clusterd"
+control stop_term_unlink start > /dev/null
+clusterd_pid=$(cat "${WORK}/stop_term_unlink/var/run/wazuh-manager-clusterd-"*.pid)
+touch "${WORK}/stop_term_unlink/sigterm-wazuh-manager-clusterd"
+check "stop succeeds when clusterd removes its pid file meanwhile" "0" \
+    "$(PATH="${WORK}/shim:${PATH}" control stop_term_unlink stop)"
+check "clusterd got SIGTERM between stop's lookup and its signal" "no" \
+    "$([ -e "${WORK}/stop_term_unlink/sigterm-wazuh-manager-clusterd" ] && echo yes || echo no)"
+check "stop does not run kill without a pid" "" \
+    "$(grep -i 'kill: usage' "${WORK}/stop_term_unlink/out" "${WORK}/stop_term_unlink/err")"
+check "stop leaves clusterd stopped" "gone" "$(gone "${clusterd_pid}")"
+check "stop stops every daemon" "" "$(running stop_term_unlink)"
+
+# A lookup of a running daemon's pid file can come back empty once: a daemon seen running after its launch
+# is not looked up again.
+new_tree start_misread
+touch "${WORK}/start_misread/misread-wazuh-manager-clusterd"
+check "start succeeds when a lookup misses clusterd after it was seen running" "0" \
+    "$(PATH="${WORK}/shim:${PATH}" control start_misread start)"
+check "every daemon runs after that start" "${DAEMONS}" "$(running start_misread)"
 
 echo
 echo "${checks} checks, ${failures} failed"
