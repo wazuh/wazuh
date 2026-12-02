@@ -534,6 +534,54 @@ TEST(VdScanLaneTest, IndexingFailingWithAnUnavailableIndexerAnswers503)
     EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan")) << "an indexing failure scans nothing";
 }
 
+/// The failure answer goes out through respondConnectorFailure(), not finish(): it must still count
+/// one request by its status and take one lane-time sample, not a second "other" one.
+TEST(VdScanLaneTest, AnIndexingFailureIsCountedOnceAndSampledOnce)
+{
+    auto metrics = std::make_shared<wazuh::metrics::Manager>();
+    LaneUnderTest fixture {VdScanLaneConfig {}, metrics};
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "bulkIndex";
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+    auto item = makeItem(vdDeltaBody(), responder);
+    item.enqueuedAt = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(std::move(item)));
+    EXPECT_EQ(500, responder->get().status);
+    ASSERT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+
+    const auto valueOf = [&metrics](const char* name)
+    {
+        return static_cast<uint64_t>(metrics->get(name)->value());
+    };
+    EXPECT_EQ(1U, valueOf("sync.requests.total.500"));
+    EXPECT_EQ(0U, valueOf("sync.requests.total.other"));
+    const auto laneTime = std::dynamic_pointer_cast<wazuh::metrics::IHistogram>(metrics->get("vd.lane.time"));
+    ASSERT_NE(nullptr, laneTime);
+    EXPECT_EQ(1U, laneTime->snapshot().count);
+}
+
+/// A flush that fails after the staging succeeded ends the session the same way: no scan.
+TEST(VdScanLaneTest, AFlushFailureAnswers500WithoutScanning)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    EXPECT_EQ(500, responder->get().status);
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events));
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
 /**
  * Documents the indexer REJECTED (a mapping error) are not a connector failure: the same documents come
  * back on every re-send, so stopping at them would leave the agent without a scan for as long as they do
@@ -599,6 +647,80 @@ TEST(VdScanLaneTest, AConnectorFailureOtherThanRejectedDocumentsScansNothing)
     EXPECT_EQ(500, response.status);
     const auto names = opNames(*fixture.events);
     EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+}
+
+// The feed is read twice: before staging, to choose what happens to unchanged documents, and after the
+// flush, to choose the answer. A feed that changes state while the inventory is being flushed must be
+// answered by its state AFTER the flush, whatever the staging chose.
+
+namespace
+{
+    std::string versionedVdBody()
+    {
+        SessionSpec spec;
+        spec.option = invsync::test::fb::Option_VDFirst;
+        spec.agentId = "001";
+        ValueSpec value;
+        value.id = "doc-1";
+        value.version = 5;
+        return invsync::test::buildSyncDataSession(spec, {value});
+    }
+
+    std::string retryAfterOf(const HttpResponse& response)
+    {
+        for (const auto& [name, value] : response.headers)
+        {
+            if (name == "Retry-After")
+            {
+                return value;
+            }
+        }
+        return {};
+    }
+} // namespace
+
+TEST(VdScanLaneTest, AFeedTurningUnreadyWhileTheInventoryIsFlushedAnswers503)
+{
+    VdScanLaneConfig config;
+    config.retryAfterSeconds = 77;
+    LaneUnderTest fixture {config};
+    fixture.events->closeFlushGate();
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(versionedVdBody(), responder)));
+    ASSERT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+
+    fixture.events->m_vdFeedReady.store(false);
+    fixture.events->openFlushGate();
+
+    const auto response = responder->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_EQ("77", retryAfterOf(response));
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events)) << "no scan once the feed is gone";
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              fixture.events->unchangedModes())
+        << "staged while the feed was still ready";
+}
+
+TEST(VdScanLaneTest, AFeedTurningReadyWhileTheInventoryIsFlushedScansAndAnswers200)
+{
+    LaneUnderTest fixture;
+    fixture.events->m_vdFeedReady.store(false);
+    fixture.events->closeFlushGate();
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(versionedVdBody(), responder)));
+    ASSERT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+
+    fixture.events->m_vdFeedReady.store(true);
+    fixture.events->openFlushGate();
+
+    const auto response = responder->get();
+    EXPECT_EQ(200, response.status);
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan"}), opNames(*fixture.events));
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Skip},
+              fixture.events->unchangedModes())
+        << "staged while the feed was not ready";
 }
 
 TEST(VdScanLaneTest, StopAnswers503ToQueuedSessions)
