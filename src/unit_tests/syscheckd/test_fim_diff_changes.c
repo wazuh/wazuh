@@ -1987,6 +1987,15 @@ void test_fim_file_diff_create_compress_rejected(void **state) {
 
     expect_fim_diff_create_compress_file(GENERIC_PATH, COMPRESS_TMP_FILE, -2);
 
+#ifdef TEST_WINAGENT
+    // The stored copy is about to go: said once, at warning level.
+    char warn_msg[OS_SIZE_1024];
+    snprintf(warn_msg, sizeof(warn_msg),
+             "(6991): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its "
+             "content changes are not reported.", GENERIC_PATH);
+    expect_string(__wrap__mwarn, formatted_msg, warn_msg);
+#endif
+
     expect_fim_diff_delete_compress_folder(COMPRESS_FOLDER, 0, 0, 0);
 
     expect_path_unlock();

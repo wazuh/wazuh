@@ -809,6 +809,50 @@ bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd);
  */
 int w_win_path_has_link(const char * path, size_t skip);
 
+/**
+ * @brief Opens a directory so that it cannot be renamed or replaced, and checks that it is not a link.
+ *
+ * The directory is opened without FILE_SHARE_DELETE, so while @p handle stays open its name keeps referring to it,
+ * and the check of its last component holds until the caller closes @p handle. A sharing violation is retried a few
+ * times.
+ *
+ * @param path Directory to open.
+ * @param handle Set to the open handle when 0 is returned, to INVALID_HANDLE_VALUE otherwise.
+ * @return 0 if the directory is open and is not a link, 1 if it is a link, -1 on error (sets errno).
+ */
+int w_win_pin_dir(const char * path, HANDLE * handle);
+
+/**
+ * @brief Handles that keep the directories of a path from being renamed or replaced.
+ */
+typedef struct w_win_pins {
+    HANDLE * handles;
+    size_t count;
+} w_win_pins_t;
+
+/**
+ * @brief Pins the directories of a path after a given prefix, and checks that no component is a link.
+ *
+ * Each directory after the first @p skip characters is pinned as w_win_pin_dir() does, from the first to the last,
+ * and checked once pinned; the last component is checked without being pinned. The checks hold until
+ * w_win_unpin_path() releases the pins.
+ *
+ * @param path Path to pin.
+ * @param skip Length of the leading part of @p path that is not pinned nor checked, such as a monitored directory.
+ * @param pins Set to the pinned handles. Release them with w_win_unpin_path() when 0 is returned; nothing stays
+ *             pinned otherwise.
+ * @return 1 if a component is a link, 0 if none is or a component does not exist, -1 if a component cannot be
+ *         pinned or checked (sets errno).
+ */
+int w_win_pin_path(const char * path, size_t skip, w_win_pins_t * pins);
+
+/**
+ * @brief Releases the pins taken by w_win_pin_path().
+ *
+ * @param pins Pins to release.
+ */
+void w_win_unpin_path(w_win_pins_t * pins);
+
 #endif // Windows
 
 /**

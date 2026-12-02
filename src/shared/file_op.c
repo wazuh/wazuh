@@ -4753,6 +4753,13 @@ bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd) {
     return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd->dwReserved0);
 }
 
+// Lookup errors after which nothing is behind the name: missing, a file where a directory is expected, or a name
+// the file system refuses (an alternate data stream, a path past MAX_PATH).
+static bool w_win_lookup_missing(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY ||
+           error == ERROR_BAD_PATHNAME || error == ERROR_INVALID_NAME || error == ERROR_FILENAME_EXCED_RANGE;
+}
+
 int w_win_path_has_link(const char * path, size_t skip) {
     WIN32_FIND_DATAW fd;
     HANDLE hFind;
@@ -4808,7 +4815,7 @@ int w_win_path_has_link(const char * path, size_t skip) {
         prefix[end] = path[end];
 
         if (hFind == INVALID_HANDLE_VALUE) {
-            if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            if (!w_win_lookup_missing(error)) {
                 errno = w_win32_to_errno(error);
                 result = -1;
             }
@@ -4827,6 +4834,164 @@ int w_win_path_has_link(const char * path, size_t skip) {
 
     os_free(prefix);
     return result;
+}
+
+/**
+ * Pins the entry @p path names and checks that its last component, which starts at @p start, is not a link.
+ *
+ * @return 0 if pinned, 1 if it is a link, 2 if it does not exist, -1 on error (sets errno).
+ */
+static int w_win_pin_component(const char * path, size_t start, HANDLE * handle) {
+    wchar_t * wide;
+    HANDLE pin = INVALID_HANDLE_VALUE;
+    DWORD error = ERROR_SUCCESS;
+    int result;
+
+    *handle = INVALID_HANDLE_VALUE;
+
+    // CreateFileW() would refuse them as invalid names, which count as missing.
+    if (strpbrk(path + start, "*?<>\"")) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    if (wide = auto_to_wide(path), !wide) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Opens the entry itself, link or not. Without FILE_SHARE_DELETE it cannot be renamed or deleted while open; a
+    // handle with attribute access only would not count, as Windows skips the sharing check for it. Another process
+    // renaming it at that moment makes the open fail with a sharing violation, so it is retried a few times.
+    for (int attempt = 0; attempt < 3; attempt++) {
+        pin = CreateFileW(wide, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                          OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        error = GetLastError();
+
+        if (pin != INVALID_HANDLE_VALUE || error != ERROR_SHARING_VIOLATION) {
+            break;
+        }
+
+        Sleep(50);
+    }
+
+    os_free(wide);
+
+    if (pin == INVALID_HANDLE_VALUE) {
+        if (w_win_lookup_missing(error)) {
+            return 2;
+        }
+
+        errno = w_win32_to_errno(error);
+        return -1;
+    }
+
+    result = w_win_path_has_link(path, start);
+
+    if (result != 0) {
+        CloseHandle(pin);
+        return result;
+    }
+
+    *handle = pin;
+    return 0;
+}
+
+int w_win_pin_dir(const char * path, HANDLE * handle) {
+    size_t last = strlen(path);
+    int result;
+
+    while (last > 0 && (path[last - 1] == '\\' || path[last - 1] == '/')) {
+        last--;
+    }
+
+    while (last > 0 && path[last - 1] != '\\' && path[last - 1] != '/') {
+        last--;
+    }
+
+    if (result = w_win_pin_component(path, last, handle), result == 2) {
+        errno = ENOENT;
+        return -1;
+    }
+
+    return result;
+}
+
+int w_win_pin_path(const char * path, size_t skip, w_win_pins_t * pins) {
+    const size_t len = strlen(path);
+    size_t start;
+    size_t end = skip;
+    char * prefix;
+    HANDLE pin;
+    int result = 0;
+
+    pins->handles = NULL;
+    pins->count = 0;
+
+    if (skip > len) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    os_strdup(path, prefix);
+
+    while (end < len) {
+        while (end < len && (path[end] == '\\' || path[end] == '/')) {
+            end++;
+        }
+
+        start = end;
+
+        while (end < len && path[end] != '\\' && path[end] != '/') {
+            end++;
+        }
+
+        if (start == end) {
+            break;
+        }
+
+        // The last component is only checked: it may be a file another process holds open, and a directory is
+        // pinned when it is listed.
+        if (path[strspn(path + end, "\\/") + end] == '\0') {
+            result = w_win_path_has_link(path, start);
+            break;
+        }
+
+        prefix[end] = '\0';
+        result = w_win_pin_component(prefix, start, &pin);
+        prefix[end] = path[end];
+
+        if (result == 2) {
+            // A missing directory has nothing behind it to read.
+            result = 0;
+            break;
+        }
+
+        if (result != 0) {
+            break;
+        }
+
+        os_realloc(pins->handles, (pins->count + 1) * sizeof(HANDLE), pins->handles);
+        pins->handles[pins->count++] = pin;
+    }
+
+    os_free(prefix);
+
+    if (result != 0) {
+        const int saved_errno = errno;
+        w_win_unpin_path(pins);
+        errno = saved_errno;
+    }
+
+    return result;
+}
+
+void w_win_unpin_path(w_win_pins_t * pins) {
+    while (pins->count > 0) {
+        CloseHandle(pins->handles[--pins->count]);
+    }
+
+    os_free(pins->handles);
 }
 
 /**
@@ -5493,7 +5658,8 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
     PSECURITY_DESCRIPTOR sd = NULL;
     w_win_admins_t admins;
     BY_HANDLE_FILE_INFORMATION info;
-    BY_HANDLE_FILE_INFORMATION info_again;
+    // Every path that compares it fills it first; zeroed so the static analyzer can tell.
+    BY_HANDLE_FILE_INFORMATION info_again = { 0 };
     PSID file_owner = NULL;
     wchar_t * converted;
     HANDLE hFile;

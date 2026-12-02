@@ -2086,6 +2086,13 @@ void test_w_win_path_has_link_missing(void **state) {
 
     expect_find_entry_error(L"c:\\mon\\gone", ERROR_PATH_NOT_FOUND);
     assert_int_equal(w_win_path_has_link("c:\\mon\\gone\\file.txt", strlen("c:\\mon")), 0);
+
+    // A file where a directory was expected, or a name the file system refuses: nothing behind it either.
+    expect_find_entry_error(L"c:\\mon\\file.txt\\sub", ERROR_DIRECTORY);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\file.txt\\sub", strlen("c:\\mon\\file.txt")), 0);
+
+    expect_find_entry_error(L"c:\\mon\\bad", ERROR_BAD_PATHNAME);
+    assert_int_equal(w_win_path_has_link("c:\\mon\\bad", strlen("c:\\mon")), 0);
 }
 
 void test_w_win_path_has_link_find_error(void **state) {
@@ -2113,6 +2120,182 @@ void test_w_win_path_has_link_skip_too_long(void **state) {
     errno = 0;
     assert_int_equal(w_win_path_has_link("c:\\mon", strlen("c:\\mon") + 1), -1);
     assert_int_equal(errno, EINVAL);
+}
+
+// The pins are real handles: the CloseHandle() wrapper closes them for real, so the folders can be removed.
+static int close_real_handle(const LargestIntegralType value, const LargestIntegralType check_value_data) {
+    (void) check_value_data;
+    CloseHandle((HANDLE)(uintptr_t)value);
+    return 1;
+}
+
+static void expect_real_close(void) {
+    expect_check(wrap_CloseHandle, hObject, close_real_handle, 0);
+    will_return(wrap_CloseHandle, 1);
+}
+
+// w_win_pin_dir() opens a real directory; only the lookup of its last component goes through the wrapper.
+static void make_pin_dir(const char *name, char *dir, size_t size, wchar_t *wide, size_t wide_size) {
+    char tmp[MAX_PATH];
+
+    assert_true(GetTempPathA(sizeof(tmp), tmp) > 0);
+    snprintf(dir, size, "%swazuh_%s_%lu", tmp, name, (unsigned long)GetCurrentProcessId());
+    // A previous run may have left it behind.
+    _rmdir(dir);
+    assert_int_equal(_mkdir(dir), 0);
+    assert_true(MultiByteToWideChar(CP_UTF8, 0, dir, -1, wide, (int)wide_size) > 0);
+}
+
+void test_w_win_pin_dir(void **state) {
+    (void) state;
+    char dir[MAX_PATH];
+    wchar_t wide[MAX_PATH];
+    HANDLE handle;
+
+    make_pin_dir("pin", dir, sizeof(dir), wide, MAX_PATH);
+
+    // Only the last component is checked: the caller vetted the rest.
+    expect_find_entry(wide, "pin", FILE_ATTRIBUTE_DIRECTORY, 0);
+
+    assert_int_equal(w_win_pin_dir(dir, &handle), 0);
+    assert_true(handle != INVALID_HANDLE_VALUE);
+
+    // Wine does not enforce the missing FILE_SHARE_DELETE on directories, so the pin itself is not checked here.
+    CloseHandle(handle);
+    _rmdir(dir);
+}
+
+void test_w_win_pin_dir_link(void **state) {
+    (void) state;
+    char dir[MAX_PATH];
+    wchar_t wide[MAX_PATH];
+    HANDLE handle;
+
+    make_pin_dir("pin_link", dir, sizeof(dir), wide, MAX_PATH);
+
+    expect_find_entry(wide, "pin", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+    expect_real_close();
+
+    assert_int_equal(w_win_pin_dir(dir, &handle), 1);
+    assert_true(handle == INVALID_HANDLE_VALUE);
+
+    assert_int_equal(_rmdir(dir), 0);
+}
+
+void test_w_win_pin_dir_missing(void **state) {
+    (void) state;
+    char tmp[MAX_PATH];
+    char dir[MAX_PATH];
+    HANDLE handle;
+
+    assert_true(GetTempPathA(sizeof(tmp), tmp) > 0);
+    snprintf(dir, sizeof(dir), "%swazuh_pin_missing_%lu", tmp, (unsigned long)GetCurrentProcessId());
+
+    errno = 0;
+    assert_int_equal(w_win_pin_dir(dir, &handle), -1);
+    assert_int_equal(errno, ENOENT);
+    assert_true(handle == INVALID_HANDLE_VALUE);
+}
+
+// <tmp>\wazuh_<name>_<pid>\a\b, real directories under the monitored one (<tmp>\wazuh_<name>_<pid>).
+static void make_pin_tree(const char *name, char *root, char *a, char *b, size_t size) {
+    char tmp[MAX_PATH];
+
+    assert_true(GetTempPathA(sizeof(tmp), tmp) > 0);
+    snprintf(root, size, "%swazuh_%s_%lu", tmp, name, (unsigned long)GetCurrentProcessId());
+    snprintf(a, size, "%s\\a", root);
+    snprintf(b, size, "%s\\a\\b", root);
+    _rmdir(b);
+    _rmdir(a);
+    _rmdir(root);
+    assert_int_equal(_mkdir(root), 0);
+    assert_int_equal(_mkdir(a), 0);
+    assert_int_equal(_mkdir(b), 0);
+}
+
+static void remove_pin_tree(const char *root, const char *a, const char *b) {
+    assert_int_equal(_rmdir(b), 0);
+    assert_int_equal(_rmdir(a), 0);
+    assert_int_equal(_rmdir(root), 0);
+}
+
+static void to_wide(const char *path, wchar_t *wide) {
+    assert_true(MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, MAX_PATH) > 0);
+}
+
+void test_w_win_pin_path(void **state) {
+    (void) state;
+    char root[MAX_PATH], a[MAX_PATH], b[MAX_PATH], file[MAX_PATH];
+    wchar_t wa[MAX_PATH], wb[MAX_PATH], wfile[MAX_PATH];
+    w_win_pins_t pins;
+
+    make_pin_tree("pin_path", root, a, b, MAX_PATH);
+    snprintf(file, sizeof(file), "%s\\file.txt", b);
+    to_wide(a, wa);
+    to_wide(b, wb);
+    to_wide(file, wfile);
+
+    // Both directories are pinned, then checked; the file is only checked.
+    expect_find_entry(wa, "a", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(wb, "b", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(wfile, "file.txt", FILE_ATTRIBUTE_ARCHIVE, 0);
+
+    assert_int_equal(w_win_pin_path(file, strlen(root), &pins), 0);
+    assert_int_equal(pins.count, 2);
+
+    expect_real_close();
+    expect_real_close();
+    w_win_unpin_path(&pins);
+    assert_int_equal(pins.count, 0);
+    assert_null(pins.handles);
+
+    remove_pin_tree(root, a, b);
+}
+
+void test_w_win_pin_path_link(void **state) {
+    (void) state;
+    char root[MAX_PATH], a[MAX_PATH], b[MAX_PATH], file[MAX_PATH];
+    wchar_t wa[MAX_PATH], wb[MAX_PATH];
+    w_win_pins_t pins;
+
+    make_pin_tree("pin_path_link", root, a, b, MAX_PATH);
+    snprintf(file, sizeof(file), "%s\\file.txt", b);
+    to_wide(a, wa);
+    to_wide(b, wb);
+
+    // b is a junction: nothing below it is looked up, and nothing stays pinned.
+    expect_find_entry(wa, "a", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_find_entry(wb, "b", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+    expect_real_close();
+    expect_real_close();
+
+    assert_int_equal(w_win_pin_path(file, strlen(root), &pins), 1);
+    assert_int_equal(pins.count, 0);
+    assert_null(pins.handles);
+
+    remove_pin_tree(root, a, b);
+}
+
+void test_w_win_pin_path_missing(void **state) {
+    (void) state;
+    char root[MAX_PATH], a[MAX_PATH], b[MAX_PATH], file[MAX_PATH];
+    wchar_t wa[MAX_PATH];
+    w_win_pins_t pins;
+
+    make_pin_tree("pin_path_missing", root, a, b, MAX_PATH);
+    snprintf(file, sizeof(file), "%s\\gone\\file.txt", a);
+    to_wide(a, wa);
+
+    // A missing directory ends the walk: what is pinned so far stays pinned, and the event goes on.
+    expect_find_entry(wa, "a", FILE_ATTRIBUTE_DIRECTORY, 0);
+
+    assert_int_equal(w_win_pin_path(file, strlen(root), &pins), 0);
+    assert_int_equal(pins.count, 1);
+
+    expect_real_close();
+    w_win_unpin_path(&pins);
+
+    remove_pin_tree(root, a, b);
 }
 
 void test_w_compress_gzfile_win_network_path_skipped(void **state) {
@@ -3851,6 +4034,12 @@ int main(void) {
         cmocka_unit_test(test_w_win_path_has_link_find_error),
         cmocka_unit_test(test_w_win_path_has_link_wildcard),
         cmocka_unit_test(test_w_win_path_has_link_skip_too_long),
+        cmocka_unit_test(test_w_win_pin_dir),
+        cmocka_unit_test(test_w_win_pin_dir_link),
+        cmocka_unit_test(test_w_win_pin_dir_missing),
+        cmocka_unit_test(test_w_win_pin_path),
+        cmocka_unit_test(test_w_win_pin_path_link),
+        cmocka_unit_test(test_w_win_pin_path_missing),
         cmocka_unit_test(test_w_compress_gzfile_win_network_path_skipped),
         cmocka_unit_test(test_unmerge_normalize_name_windows),
         cmocka_unit_test_setup_teardown(test_unmerge_windows_text_mode_bundle, setup_unmerge, teardown_unmerge),

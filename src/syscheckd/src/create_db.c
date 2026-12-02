@@ -25,6 +25,7 @@
 #ifdef WIN32
 #include "../unit_tests/wrappers/windows/stat64_wrappers.h"
 #include "../unit_tests/wrappers/windows/fileapi_wrappers.h"
+#include "../unit_tests/wrappers/windows/handleapi_wrappers.h"
 #endif
 /* Remove static qualifier when unit testing */
 #define static
@@ -661,22 +662,51 @@ time_t fim_scan() {
 }
 
 #ifdef WIN32
-void fim_db_remove_entry(void * data, void * ctx);
+/**
+ * @brief Callback that reports an entry stored below a path that now goes through a link.
+ *
+ * An entry under a directory configured on its own is left alone: that directory is monitored on its own terms,
+ * even when the link is on its way.
+ *
+ * @param data Path of the entry.
+ * @param ctx Context of the path that goes through the link.
+ */
+void fim_db_remove_link_entry(void * data, void * ctx) {
+    const char *path = (const char *)data;
+    get_data_ctx *ctx_data = (get_data_ctx *)ctx;
+    const size_t len = strlen(ctx_data->path);
+
+    // The search pattern is a LIKE pattern, where '_' matches any character.
+    if (strncmp(path, ctx_data->path, len) != 0 || path[len] != PATH_SEP) {
+        return;
+    }
+
+    if (fim_configuration_directory(path) != ctx_data->config) {
+        return;
+    }
+
+    fim_generate_delete_event(path, ctx_data->event, ctx_data->config);
+}
 
 /**
  * @brief Checks whether a path goes through a junction or a symbolic link below its monitored directory, which
  * scans do not walk into. The monitored directory itself may be a link.
  *
- * Entries stored for the path, or below it, were reached before it went through a link (a directory replaced by a
- * junction, for instance), so they are reported as deleted now instead of on the next scan.
+ * The directories of the path stay pinned until the caller releases @p pins, so the check holds while the event is
+ * processed. Entries stored for the path, or below it, were reached before it went through a link (a directory
+ * replaced by a junction, for instance), so they are reported as deleted now instead of on the next scan.
  *
  * @param path Path to check.
  * @param evt_data Event the path comes from.
  * @param configuration Configuration of the monitored directory that holds the path.
+ * @param pins Set to the pins to release with w_win_unpin_path() when false is returned.
  * @return true if the path must be skipped, false otherwise.
  */
-static bool fim_path_through_link(const char *path, event_data_t *evt_data, const directory_t *configuration) {
-    const int result = w_win_path_has_link(path, strlen(configuration->path));
+static bool fim_path_through_link(const char *path,
+                                  event_data_t *evt_data,
+                                  const directory_t *configuration,
+                                  w_win_pins_t *pins) {
+    const int result = w_win_pin_path(path, strlen(configuration->path), pins);
     char pattern[PATH_MAX];
 
     if (result < 0) {
@@ -690,14 +720,9 @@ static bool fim_path_through_link(const char *path, event_data_t *evt_data, cons
 
     mdebug2(FIM_LINK_SKIPPED, path);
 
-    // Scheduled scans remove these entries when their transaction ends.
-    if (evt_data->mode == FIM_SCHEDULED) {
-        return true;
-    }
-
     evt_data->type = FIM_DELETE;
     get_data_ctx ctx = { .event = evt_data, .config = configuration, .path = path };
-    callback_context_t callback_data = { .callback = fim_db_remove_entry, .context = &ctx };
+    callback_context_t callback_data = { .callback = fim_db_remove_link_entry, .context = &ctx };
 
     fim_generate_delete_event(path, evt_data, configuration);
 
@@ -708,6 +733,16 @@ static bool fim_path_through_link(const char *path, event_data_t *evt_data, cons
     return true;
 }
 #endif
+
+/**
+ * @brief Processes a path that fim_checker() accepted: reports it as deleted, or checks it as a file or a directory.
+ */
+static void fim_check_path(const char *path,
+                           event_data_t *evt_data,
+                           const directory_t *configuration,
+                           int depth,
+                           TXN_HANDLE dbsync_txn,
+                           fim_txn_context_t *ctx);
 
 void fim_checker(const char *path,
                  event_data_t *evt_data,
@@ -767,11 +802,25 @@ void fim_checker(const char *path,
     }
 
 #ifdef WIN32
-    if (from_event && fim_path_through_link(path, evt_data, configuration)) {
+    w_win_pins_t pins = { NULL, 0 };
+
+    if (from_event && fim_path_through_link(path, evt_data, configuration, &pins)) {
         return;
     }
-#endif
 
+    fim_check_path(path, evt_data, configuration, depth, dbsync_txn, ctx);
+    w_win_unpin_path(&pins);
+#else
+    fim_check_path(path, evt_data, configuration, depth, dbsync_txn, ctx);
+#endif
+}
+
+static void fim_check_path(const char *path,
+                           event_data_t *evt_data,
+                           const directory_t *configuration,
+                           int depth,
+                           TXN_HANDLE dbsync_txn,
+                           fim_txn_context_t *ctx) {
     // Deleted file. Sending alert.
     if (w_lstat(path, &(evt_data->statbuf)) == -1) {
         if(errno != ENOENT) {
@@ -924,6 +973,26 @@ int fim_directory(const char *dir,
         return OS_INVALID;
     }
 
+    HANDLE pin = INVALID_HANDLE_VALUE;
+
+    // A directory below the monitored one was checked when its parent was listed. Keep it from being replaced by a
+    // link while its entries are processed, since they are opened by path; its own subdirectories are pinned the
+    // same way, so the whole path below the monitored directory stays as checked.
+    if (configuration != NULL && strlen(dir) > strlen(configuration->path)) {
+        const int pinned = w_win_pin_dir(dir, &pin);
+
+        if (pinned != 0) {
+            if (pinned < 0) {
+                mwarn(FIM_WARN_DIR_NOT_PINNED, dir, errno, strerror(errno));
+            } else {
+                mdebug2(FIM_LINK_SKIPPED, dir);
+            }
+
+            os_free(f_name);
+            return pinned < 0 ? OS_INVALID : 0;
+        }
+    }
+
     char *pattern;
     os_malloc(strlen(dir) + 3, pattern);
     snprintf(pattern, strlen(dir) + 3, "%s%c*", dir, PATH_SEP);
@@ -939,6 +1008,11 @@ int fim_directory(const char *dir,
 
     if (hFind == INVALID_HANDLE_VALUE) {
         mwarn(FIM_PATH_NOT_OPEN, dir, win_strerror(last_error));
+
+        if (pin != INVALID_HANDLE_VALUE) {
+            CloseHandle(pin);
+        }
+
         os_free(f_name);
         return OS_INVALID;
     }
@@ -964,6 +1038,10 @@ int fim_directory(const char *dir,
     } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
+
+    if (pin != INVALID_HANDLE_VALUE) {
+        CloseHandle(pin);
+    }
 #else
     DIR *dp;
     struct dirent *entry;

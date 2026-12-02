@@ -503,6 +503,10 @@ char *fim_file_diff(const char *filename, const directory_t *configuration) {
         if (ret == -2){
             os_strdup("Unable to calculate diff due to 'disk_quota' limit has been reached.", diff_changes);
         } else if (ret == -3) {
+#ifdef WIN32
+            // Once per path: the copy is gone after this, and a file never copied is only logged at debug level.
+            mwarn(FIM_WARN_DIFF_SOURCE_REFUSED, filename);
+#endif
             fim_diff_delete_compress_folder(diff->compress_folder);
         }
         goto cleanup;
