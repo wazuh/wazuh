@@ -13,6 +13,7 @@ BRANCH=""                  # if empty, use locally mounted sources
 CHECKSUM="no"              # yes|no
 VERBOSE=""                 # if set, enable -x and export WAZUH_VERBOSE
 CUSTOM_CODE_VOL=""
+SOURCES_DIR=""
 
 # --- Helpers -----------------------------------------------------------------
 usage() {
@@ -26,7 +27,8 @@ Usage: $0 [options]
   -b, --branch <branch|tag>    build from GitHub branch/tag instead of local sources
   --checksum                   generate .sha512
   --tag <tag>                  docker image tag (default: local)
-  --sources <abs_path>         mount local code at /wazuh-local-src inside the container
+  --sources <abs_path>         mount local code at /wazuh-local-src inside the container; the notices
+                               tooling comes from its tree when it has one, from this checkout otherwise
   --verbose                    verbose mode
   -h, --help                   this help
 EOF
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
     -b|--branch)           BRANCH="$2"; shift 2;;
     --checksum)            CHECKSUM="yes"; shift 1;;
     --tag)                 DOCKER_TAG="$2"; shift 2;;
-    --sources)             CUSTOM_CODE_VOL="-v $2:/wazuh-local-src"; shift 2;;
+    --sources)             SOURCES_DIR="$2"; CUSTOM_CODE_VOL="-v $2:/wazuh-local-src"; shift 2;;
     --verbose)             VERBOSE="yes"; shift 1;;
     -h|--help)             usage 0;;
     *) echo "Unknown option: $1"; usage 1;;
@@ -63,8 +65,18 @@ done
 [ -n "$VERBOSE" ] && set -x
 
 SCRIPT_DIR="$( cd "$( dirname "$0" )" && pwd -P )"
-# Prefer repo root (git), otherwise two levels up from packages/
-REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || echo "$(cd "$SCRIPT_DIR/.." && pwd -P)")"
+# Prefer repo root (git), otherwise three levels up from src/engine/internal_packages
+REPO_ROOT="$(git -C "$SCRIPT_DIR" rev-parse --show-toplevel 2>/dev/null || echo "$(cd "$SCRIPT_DIR/../../.." && pwd -P)")"
+# The notices generator the specs run, outside src/engine: the one of the tree --sources names, two levels
+# above its src/engine, or this checkout's. Without the check docker would mount an empty directory.
+NOTICES_DIR="${REPO_ROOT}/packages/externals/third-party-notices"
+if [ -n "$SOURCES_DIR" ] && [ -f "${SOURCES_DIR}/../../packages/externals/third-party-notices/generate.py" ]; then
+  NOTICES_DIR="$(cd -P "${SOURCES_DIR}/../../packages/externals/third-party-notices" && pwd -P)"
+fi
+if [ ! -f "${NOTICES_DIR}/generate.py" ]; then
+  echo "ERROR: '${NOTICES_DIR}/generate.py' not found."
+  exit 1
+fi
 
 ARCH_PATH="$(norm_arch_path "$ARCH_INPUT")"
 
@@ -109,6 +121,7 @@ echo "[i] System: $SYSTEM | Arch: $ARCH_PATH | Out: $OUTDIR"
 docker run --rm -t ${PLATFORM_FLAG} \
   -v "${OUTDIR}:/var/local/wazuh" \
   ${CUSTOM_CODE_VOL} \
+  -v "${NOTICES_DIR}:/third-party-notices:ro" \
   "${ENV_VARS[@]}" \
   "${CONTAINER_NAME}:${DOCKER_TAG}" \
   "$REVISION" "$JOBS" "$CHECKSUM"
