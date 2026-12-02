@@ -81,6 +81,7 @@ when exported before launching the script.
 |---|---|---|
 | `WAZUH_STANDALONE_LOG_LEVEL` | `info` | Log verbosity level |
 | `WAZUH_SERVER_ENABLE_EVENT_PROCESSING` | `false` (the engine's own default is `true`) | Enable/disable event processing |
+| `WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES` | `0` (the engine's own default is `67108864`) | Capacity of the block cache shared by the IoC stores. The bundle has no event pipeline; its only IoC lookups are the tester's (`/logtest`), which without a block cache read through the OS page cache, so `0` avoids reserving a cache for them |
 | `WAZUH_SERVER_API_MAX_RESOURCE_PAYLOAD_SIZE` | `50000` | Max payload size (bytes) for API resource requests |
 | `WAZUH_SERVER_API_MAX_RESOURCE_KVDB_PAYLOAD_SIZE` | `100000` | Max payload size (bytes) for KVDB API requests |
 

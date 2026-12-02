@@ -21,6 +21,10 @@ export WAZUH_CM_RULESET_PATH="${DATA_PATH}/content"
 export WAZUH_SERVER_API_SOCKET="${SOCKET_PATH}/engine-api-http.sock"
 export WAZUH_STREAMLOG_BASE_PATH="${LOG_PATH}"
 export WAZUH_SERVER_ENABLE_EVENT_PROCESSING="false"
+# No block cache for the IoC stores: the bundle has no event pipeline, so the only IoC lookups are the
+# tester's (/logtest), which without a block cache read through the OS page cache. 0 avoids reserving a
+# cache for them.
+export WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES="0"
 export WAZUH_SERVER_API_MAX_RESOURCE_PAYLOAD_SIZE="50000"
 export WAZUH_SERVER_API_MAX_RESOURCE_KVDB_PAYLOAD_SIZE="100000"
 

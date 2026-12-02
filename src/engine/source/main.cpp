@@ -448,7 +448,8 @@ int main(int argc, char* argv[])
         // KVDB IOC
         {
             auto kvdbPath = std::filesystem::path(confManager.get<std::string>(conf::key::KVDB_IOC_PATH));
-            IOCkvdb = std::make_shared<ioc::kvdb::KVDBManager>(kvdbPath, store);
+            IOCkvdb = std::make_shared<ioc::kvdb::KVDBManager>(
+                kvdbPath, store, confManager.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES));
             LOG_INFO("IOC initialized");
             // Initialize required DBs for iocs
             ioc::kvdb::details::initializeDBs(IOCkvdb);
