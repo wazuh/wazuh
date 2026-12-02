@@ -22,9 +22,10 @@ class WazuhException(Exception):
 
     ERRORS = {
         # < 999: API
-        900: 'One of the API child processes terminated abruptly. The API process pool is not usable anymore. '
-             'Please restart the Wazuh API',
-        901: 'API executor subprocess broke. A service restart may be needed',
+        900: 'One of the API child processes terminated abruptly and its process pool is being created again. '
+             'Retry the request; restart the Wazuh API if the error persists',
+        901: 'The API child process running the request terminated abruptly and its process pool is being created '
+             'again. Retry the request; restart the Wazuh API if the error persists',
 
         # Wazuh: 0999 - 1099
         999: 'Incompatible version of Python',

@@ -399,7 +399,7 @@ Other MITRE endpoints: `/mitre/tactics`, `/mitre/groups`, `/mitre/software`, `/m
 | DELETE | `/groups` | Delete groups |
 | GET | `/groups/{group_id}/agents` | Group agents |
 | GET | `/groups/{group_id}/configuration` | Group config, as JSON: one entry per set of `<agent_config>` filters, with those `filters` and the `config` of every block that has them. Sections are keyed by tag (a wodle by its `name`); `syscheck`, `rootcheck`, `sca`, `syscollector` and `client` sections are merged into one object, any other section is a list with one object per occurrence, including sections the manager does not know |
-| PUT | `/groups/{group_id}/configuration` | Update group config. The body is checked with `verify-agent-conf` before it is stored: an XML error is `1113`, an element the agent configuration readers do not accept (an unknown section included) is `1114` (`Wazuh syntax error`, with the validator's message) and nothing is written. A `<localfile>` `<label>` whose key starts with `_` is refused the same way (`1114`, `Invalid value for element 'label': keys starting with _ are reserved for internal use.`). A validator that has not finished one second before [`intervals.request_timeout`](configuration.md#request_timeout) elapses (9 seconds by default) is killed and the request answers `1115` (`Error executing verify-agent-conf: the configuration could not be verified within <n> seconds; it was not applied`), with `verify-agent-conf did not finish within <n> seconds and was killed` in `api.log`; raise `request_timeout` on a manager that needs longer. A credential option sent back masked (`*****`) keeps its current value, or is refused with `1133` when the current file has no counterpart at the same place (see [Authentication](authentication.md#sensitive-configuration-values)) |
+| PUT | `/groups/{group_id}/configuration` | Update group config. The body is checked with `verify-agent-conf` before it is stored: an XML error is `1113`, and so is a body nested more than 31 levels deep or holding more than 50,000 elements, comments and processing instructions, which is refused before it is parsed into a document; an element the agent configuration readers do not accept (an unknown section included) is `1114` (`Wazuh syntax error`, with the validator's message) and nothing is written. A `<localfile>` `<label>` whose key starts with `_` is refused the same way (`1114`, `Invalid value for element 'label': keys starting with _ are reserved for internal use.`). A validator that has not finished one second before [`intervals.request_timeout`](configuration.md#request_timeout) elapses (9 seconds by default) is killed and the request answers `1115` (`Error executing verify-agent-conf: the configuration could not be verified within <n> seconds; it was not applied`), with `verify-agent-conf did not finish within <n> seconds and was killed` in `api.log`; raise `request_timeout` on a manager that needs longer. A credential option sent back masked (`*****`) keeps its current value, or is refused with `1133` when the current file has no counterpart at the same place (see [Authentication](authentication.md#sensitive-configuration-values)) |
 | GET | `/groups/{group_id}/files` | Group files |
 | GET | `/groups/{group_id}/files/{file_name}` | File content |
 
@@ -418,7 +418,7 @@ Other MITRE endpoints: `/mitre/tactics`, `/mitre/groups`, `/mitre/software`, `/m
 | GET | `/cluster/{node_id}/status` | Node status |
 | GET | `/cluster/{node_id}/info` | Node info |
 | GET | `/cluster/{node_id}/configuration` | Node config. Sensitive values are masked unless the caller holds `cluster:read_secrets` over that node |
-| PUT | `/cluster/{node_id}/configuration` | Update node config. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise) |
+| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise) |
 | GET | `/cluster/{node_id}/configuration/{component}/{configuration}` | Active config, from the daemon that holds it. The valid pairs are `auth/auth`, `request/global`, `request/remote`, `request/internal` (remoted's `remoted.*` internal options), `wazuh-manager-db/wdb`, `wazuh-manager-db/internal` (`wazuh_db.*` internal options) and `wmodules/wmodules`; any other pair is an error. `auth/auth` carries the enrollment password, masked unless the caller holds `cluster:read_secrets` over that node; serving it in clear is logged as `secret_read` in that node's `cluster.log` |
 | GET | `/cluster/{node_id}/daemons/stats` | Daemon stats |
 | GET | `/cluster/{node_id}/daemons/remoted/tls` | TLS certificate validity of remoted's listener and its CA bundle (dates, `x509-sha256` identities, which CA signs the leaf). `available: false` with a `reason` when remoted on that node cannot answer |
@@ -508,6 +508,8 @@ collections whose `q` is turned into a `wazuh-manager-db` query (agents), and wi
 not match expected format*) on the collections the framework filters in memory (groups, MITRE, users,
 roles, policies, enrollment tokens and cluster nodes, for example).
 Clauses can be grouped with parentheses: `(status=active,status=pending);os.platform=ubuntu`.
+On the agents collection the value `all` filters nothing, with any operator: the clause is always true, so
+`q=status=active;os.platform=all` is `q=status=active`, and `q=status=active,os.platform=all` matches every agent.
 A value holds letters, digits, spaces, `_ - . : ? \ / ' " = @ % < > { }`, `[ ]` and balanced parentheses, plus
 `+` on the collections filtered in memory and `$` on the agents collection. Any other character (`*`, `#`, `&`, `|`, `!`, ...) makes the clause invalid:
 error `1407`, on every collection — the value is never cut at that character and matched by what precedes it.
@@ -624,7 +626,7 @@ All exceptions inherit from `WazuhException` (defined in `core/exception.py`), w
 
 | Range | Category | Examples |
 |-------|----------|----------|
-| 900–901 | API process pool errors | Child process terminated, executor failure |
+| 900–901 | API process pool errors | A child process of the API terminated while it held the request (`901`) or before it took it (`900`). The request fails, the pool is created again (`A process pool of the API stopped working and was created again.` in the log) and the requests that follow run |
 | 999–1099 | Core Wazuh errors | Incompatible Python, internal error, command errors, socket issues |
 | 1100–1199 | Configuration errors | Invalid section/field/type, validation, protected options (`1127`, `1129`, `1132`), a masked value with no counterpart (`1133`) |
 | 1300–1399 | Statistics errors | Invalid parameters |

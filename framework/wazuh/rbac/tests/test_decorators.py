@@ -1144,6 +1144,50 @@ def test_mask_sensitive_config_raw_xml_repeated_leaf_openings_are_linear(db_setu
     assert time.perf_counter() - start < 2.0
 
 
+@pytest.mark.parametrize('payload', [
+    "<cluster>" + "<key><!--" * 8000,
+    "<cluster>" + "<key><!x" * 8000,
+    "<cluster>" + "<key><!x" * 8000 + "<!--",
+    "<password><!" * 8000,
+], ids=['w3c', 'osxml', 'osxml_then_w3c', 'by_name'])
+def test_mask_sensitive_config_raw_xml_unterminated_comments_are_linear(db_setup, payload):
+    """A comment that is never closed is consumed once, whatever the number of leaf openings before it."""
+    db_setup.rbac.set({'rbac_mode': 'white'})
+
+    @db_setup.mask_sensitive_config()
+    def get_conf_raw():
+        return payload
+
+    start = time.perf_counter()
+    get_conf_raw()
+    assert time.perf_counter() - start < 2.0
+
+
+@pytest.mark.parametrize('tail', ['<!-- never closed </key>', '<! never closed </key>'])
+def test_mask_sensitive_config_raw_xml_value_before_unterminated_comment(db_setup, tail):
+    """A leaf whose close sits in a comment that is never closed is an unclosed leaf: left as it is."""
+    db_setup.rbac.set({'rbac_mode': 'white'})
+    payload = "<ossec_config><cluster><key>SECRETCLUSTERKEY" + tail + " TRAILINGTEXT"
+
+    @db_setup.mask_sensitive_config()
+    def get_conf_raw():
+        return payload
+
+    assert get_conf_raw() == payload
+
+
+def test_mask_sensitive_config_raw_xml_osxml_comment_closed_by_a_later_comment(db_setup):
+    """A '<!' comment that runs into a '<!--' one ends where that one does, as os_xml reads it."""
+    db_setup.rbac.set({'rbac_mode': 'white'})
+    payload = "<ossec_config><cluster><key>SECRETCLUSTERKEY<! old <!-- </key> --></key></cluster></ossec_config>"
+
+    @db_setup.mask_sensitive_config()
+    def get_conf_raw():
+        return payload
+
+    assert "SECRETCLUSTERKEY" not in get_conf_raw()
+
+
 _XML_CLUSTER_NEVER_CLOSES = """\
 <ossec_config>
   <cluster>

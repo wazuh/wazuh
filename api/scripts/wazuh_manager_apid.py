@@ -42,9 +42,10 @@ def prepare_log_file(filepath: str):
     This runs as root, in `logs/`, a directory the service account can write. Its entries are
     therefore untrusted: a symbolic link planted there would hand any root file to the service
     account if it were followed by a chown or chmod by path. The file is opened without following
-    a final symbolic link, checked through the descriptor to be a regular file with a single link,
-    and changed through that same descriptor, so what is checked is what is changed. It is never
-    written here: the handlers open it only after the privilege drop.
+    a final symbolic link, checked through the descriptor to be a regular file with a single link
+    that belongs to this user or to the service user, and changed through that same descriptor, so
+    what is checked is what is changed. It is never written here: the handlers open it only after
+    the privilege drop.
 
     Parameters
     ----------
@@ -54,8 +55,8 @@ def prepare_log_file(filepath: str):
     Raises
     ------
     OSError
-        The path is a symbolic link, is not a regular file, has more than one link, or cannot be
-        opened or changed.
+        The path is a symbolic link, is not a regular file, has more than one link, belongs to
+        another user, or cannot be opened or changed.
     """
     # O_NONBLOCK keeps a planted FIFO from blocking the start (it fails with ENXIO instead).
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
@@ -70,6 +71,10 @@ def prepare_log_file(filepath: str):
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise OSError(errno.EPERM, 'Refusing a log file that is not a regular file with a single link',
                           filepath)
+        # A log this user left (a file just created here, or one from a run as root) or one the service user
+        # already owns is the API's own. A file of any other user is not taken over.
+        if st.st_uid not in (os.geteuid(), common.wazuh_uid()):
+            raise OSError(errno.EPERM, 'Refusing a log file that belongs to another user', filepath)
         if st.st_uid != common.wazuh_uid() or st.st_gid != common.wazuh_gid():
             os.fchown(fd, common.wazuh_uid(), common.wazuh_gid())
         os.fchmod(fd, 0o660)  # nosec B103 - the service group writes the API log
@@ -400,11 +405,16 @@ def start(params: dict):
 
     pools = common.mp_pools.get()
 
-    try:
-        pools.update({'process_pool': ProcessPoolExecutor(
+    def new_process_pool() -> ProcessPoolExecutor:
+        return ProcessPoolExecutor(
             max_workers=1,
             initializer=partial(pyDaemonModule.spawn_process_pool_worker, pyDaemonModule.API_LOCAL_REQUEST_PROCESS)
-        )})
+        )
+
+    try:
+        pools.update({'process_pool': new_process_pool()})
+        # A pool whose worker died is created again by the request that finds it broken.
+        common.mp_pool_factories['process_pool'] = new_process_pool
 
     # Handle exception when the user running Wazuh cannot access /dev/shm.
     except (FileNotFoundError, PermissionError):

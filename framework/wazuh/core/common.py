@@ -11,7 +11,7 @@ from functools import lru_cache, wraps
 from grp import getgrnam
 from multiprocessing import Value
 from pwd import getpwnam
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 
 # ===================================================== Functions ======================================================
@@ -159,6 +159,8 @@ broadcast: ContextVar[bool] = ContextVar('broadcast', default=False)
 cluster_nodes: ContextVar[list] = ContextVar('cluster_nodes', default=list())
 origin_module: ContextVar[str] = ContextVar('origin_module', default='framework')
 mp_pools: ContextVar[Dict] = ContextVar('mp_pools',default={})
+# How to build again each pool of `mp_pools` that can be replaced once it breaks: {pool name: callable returning it}.
+mp_pool_factories: Dict[str, Callable] = {}
 _context_cache = dict()
 
 

@@ -54,6 +54,48 @@ async def test_LocalServerHandler_connection_made(event_loop):
 
 
 @pytest.mark.asyncio
+async def test_LocalServerHandler_connection_made_draws_a_free_id(event_loop):
+    """Check a new local client never takes the id of a connected one."""
+
+    class ServerMock:
+        def __init__(self):
+            self.clients = {"7": "connected client"}
+
+    random_mock = MagicMock()
+    random_mock.randint.side_effect = [7, 7, 9]
+    with patch("wazuh.core.cluster.local_server.random.SystemRandom", return_value=random_mock), \
+            patch("wazuh.core.cluster.local_server.context_tag", ContextVar("tag", default="")):
+        lsh = LocalServerHandler(server=ServerMock(), loop=event_loop, fernet_key=None, cluster_items={},
+                                 logger=logging.getLogger("connection_made"))
+        lsh.connection_made(transport="testing")
+
+    assert lsh.name == "9"
+    assert lsh.server.clients == {"7": "connected client", "9": lsh}
+
+
+@pytest.mark.asyncio
+async def test_LocalServerHandler_refuses_hello(event_loop):
+    """Check a local client, named when it connects, cannot take another name."""
+
+    class ServerMock:
+        def __init__(self):
+            self.clients = {}
+            self.configuration = {"node_name": "master"}
+
+    with patch("wazuh.core.cluster.local_server.context_tag", ContextVar("tag", default="")):
+        lsh = LocalServerHandler(server=ServerMock(), loop=event_loop, fernet_key=None, cluster_items={},
+                                 logger=logging.getLogger("connection_made"))
+        lsh.connection_made(transport="testing")
+        name = lsh.name
+
+        with pytest.raises(WazuhClusterError, match=".* 3063 .*"):
+            lsh.hello(b"worker1")
+
+    assert lsh.name == name
+    assert lsh.server.clients == {name: lsh}
+
+
+@pytest.mark.asyncio
 @patch("wazuh.core.cluster.local_server.server.AbstractServerHandler.process_request")
 async def test_LocalServerHandler_process_request(process_request_mock, event_loop):
     """Check the functions that are executed according to the command received."""

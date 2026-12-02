@@ -274,6 +274,16 @@ def test_AbstractServerHandler_hello(event_loop):
         assert mock_contextvar.get() == abstract_server_handler.tag
         event_loop.create_task.assert_called_once()
 
+    # A connection that has a name is not named again, whatever the name it asks for.
+    for name in (b"another_name", b"else_test", b"elif_test", b"../../etc"):
+        with pytest.raises(WazuhClusterError, match=".* 3063 .*"):
+            abstract_server_handler.hello(name)
+    assert abstract_server_handler.name == "else_test"
+    assert abstract_server_handler.server.clients == {"else_test": abstract_server_handler}
+    event_loop.create_task.assert_called_once()
+
+    # The refusals of a connection that has no name yet.
+    abstract_server_handler.name = None
     with pytest.raises(WazuhClusterError, match=".* 3029 .*"):
         abstract_server_handler.hello(b"elif_test")
 

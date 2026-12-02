@@ -231,7 +231,8 @@ def fix_cluster_log_ownership():
     A log an earlier run created as root could not be written after the privilege drop. logs/ is writable by the
     wazuh-manager account, so the name may be a link (or hard link, FIFO) that account planted: the file is opened
     without following a link, without waiting on a FIFO and without creating anything, and its owner and mode are
-    changed through the descriptor, only when it is a regular file with a single link.
+    changed through the descriptor, only when it is a regular file with a single link that belongs to this user (the
+    earlier run as root) or already to wazuh-manager. A file of any other user is left as it is.
     """
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
     try:
@@ -240,7 +241,7 @@ def fix_cluster_log_ownership():
         return
     try:
         st = os.fstat(fd)
-        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+        if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_uid in (os.geteuid(), common.wazuh_uid()):
             os.fchown(fd, common.wazuh_uid(), common.wazuh_gid())
             os.fchmod(fd, 0o660)  # nosec B103
     except OSError:
