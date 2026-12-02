@@ -260,47 +260,11 @@ long long __wrap_get_UTC_modification_time(const char *file_path) {
     return mock();
 }
 
-int __wrap_w_win_pin_dir(const char *path, HANDLE *handle) {
-    int ret;
-
-    check_expected(path);
-
-    if (ret = mock_type(int), ret == 0) {
-        *handle = mock_type(HANDLE);
-    } else {
-        *handle = INVALID_HANDLE_VALUE;
-
-        if (ret < 0) {
-            errno = mock_type(int);
-        }
-    }
-
-    return ret;
-}
-
-void expect_w_win_pin_dir(const char *path, int ret, HANDLE handle) {
-    expect_string(__wrap_w_win_pin_dir, path, path);
-    will_return(__wrap_w_win_pin_dir, ret);
-
-    if (ret == 0) {
-        will_return(__wrap_w_win_pin_dir, handle);
-    }
-}
-
-void expect_w_win_pin_dir_error(const char *path, int error) {
-    expect_w_win_pin_dir(path, -1, INVALID_HANDLE_VALUE);
-    will_return(__wrap_w_win_pin_dir, error);
-}
-
-int __wrap_w_win_pin_path(const char *path, size_t skip, struct w_win_pins *pins) {
+int __wrap_w_win_path_has_link(const char *path, size_t skip) {
     int ret;
 
     check_expected(path);
     check_expected(skip);
-
-    // Nothing is pinned, so the real w_win_unpin_path() has nothing to release.
-    pins->handles = NULL;
-    pins->count = 0;
 
     if (ret = mock_type(int), ret < 0) {
         errno = mock_type(int);
@@ -309,16 +273,17 @@ int __wrap_w_win_pin_path(const char *path, size_t skip, struct w_win_pins *pins
     return ret;
 }
 
-void expect_w_win_pin_path(const char *path, size_t skip, int ret) {
-    expect_string(__wrap_w_win_pin_path, path, path);
-    expect_value(__wrap_w_win_pin_path, skip, skip);
-    will_return(__wrap_w_win_pin_path, ret);
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret) {
+    expect_string(__wrap_w_win_path_has_link, path, path);
+    expect_value(__wrap_w_win_path_has_link, skip, skip);
+    will_return(__wrap_w_win_path_has_link, ret);
 }
 
-void expect_w_win_pin_path_error(const char *path, size_t skip, int error) {
-    expect_w_win_pin_path(path, skip, -1);
-    will_return(__wrap_w_win_pin_path, error);
+void expect_w_win_path_has_link_error(const char *path, size_t skip, int error) {
+    expect_w_win_path_has_link(path, skip, -1);
+    will_return(__wrap_w_win_path_has_link, error);
 }
+
 #endif
 
 int64_t __wrap_w_ftell (FILE *x) {

@@ -127,6 +127,14 @@ typedef struct fim_kept_paths_t {
     size_t count;
 } fim_kept_paths_t;
 
+/**
+ * @brief Scan transaction and stored path of an entry kept by a scan.
+ */
+typedef struct fim_keep_ctx_t {
+    void *txn;
+    const char *path;
+} fim_keep_ctx_t;
+
 typedef struct create_json_event_ctx {
     event_data_t* event;
     const directory_t* config;
