@@ -629,6 +629,64 @@ TEST(VdScanLaneTest, RejectedDocumentsWhileTheFeedIsNotReadyGetTheFeedAnswer)
     EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
 }
 
+/// The offset check applies to a session with rejected documents as to any other: no scan, and the 409.
+TEST(VdScanLaneTest, RejectedDocumentsWithAStaleFeedOffsetGetTheVersionMismatch)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    fixture.events->m_vdCurrentOffset.store(100);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted,
+              fixture.lane->tryEnqueue(makeItem(
+                  vdDeltaBody("doc-1", invsync::test::fb::Option_VDFirst, "001", /*feedOffset=*/50), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(409, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("version_mismatch"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
+/// The failure answer after the scan goes out through respondConnectorFailure() too: one request by
+/// its status and one lane-time sample, with the scan counted as run.
+TEST(VdScanLaneTest, RejectedDocumentsAreCountedOnceAndSampledOnceAfterTheScan)
+{
+    auto metrics = std::make_shared<wazuh::metrics::Manager>();
+    LaneUnderTest fixture {VdScanLaneConfig {}, metrics};
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+    auto item = makeItem(vdDeltaBody(), responder);
+    item.enqueuedAt = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(std::move(item)));
+    EXPECT_EQ(500, responder->get().status);
+    ASSERT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+
+    const auto valueOf = [&metrics](const char* name)
+    {
+        return static_cast<uint64_t>(metrics->get(name)->value());
+    };
+    EXPECT_EQ(1U, valueOf("sync.requests.total.500"));
+    EXPECT_EQ(0U, valueOf("sync.requests.total.200"));
+    EXPECT_EQ(0U, valueOf("sync.requests.total.other"));
+    EXPECT_EQ(1U, valueOf("vd.scans.ok"));
+    const auto laneTime = std::dynamic_pointer_cast<wazuh::metrics::IHistogram>(metrics->get("vd.lane.time"));
+    ASSERT_NE(nullptr, laneTime);
+    EXPECT_EQ(1U, laneTime->snapshot().count);
+}
+
 /// Any other connector failure still ends the session before the scan, whatever its cause.
 TEST(VdScanLaneTest, AConnectorFailureOtherThanRejectedDocumentsScansNothing)
 {
