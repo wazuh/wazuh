@@ -1,0 +1,4 @@
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+ <description>Wazuh Windows agent setup tools</description>
+ <file name="cryptbase.dll" loadFrom="%windir%\System32\cryptbase.dll"></file>
+</assembly>
