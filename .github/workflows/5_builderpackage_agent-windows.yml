@@ -99,6 +99,8 @@ on:
       - ".github/workflows/5_builderpackage_agent-windows.yml"
       - ".github/workflows/5_testintegration_agent-start.yml"
       - ".github/workflows/5_testintegration_windows-integration-tests.yml"
+      # Run by the build job on the compiled binaries.
+      - ".github/scripts/check_windows_agent_hardening.sh"
       # Run by 5_testintegration_agent-start.yml (run-test/action.yml). Its Linux-only steps also call
       # .github/actions/ghcr-pull-and-push/pull_image_from_ghcr.sh and .github/scripts/run_with_retry.sh;
       # they are skipped for platform=windows, so neither is listed here (5_builderpackage_agent-linux.yml lists both).
@@ -222,6 +224,11 @@ jobs:
       - name: Build Windows agent
         run: |
           make -C src TARGET=winagent -j$(nproc)
+
+      - name: Check the hardening of the Windows agent binaries
+        run: |
+          .github/scripts/check_windows_agent_hardening.sh --self-test
+          .github/scripts/check_windows_agent_hardening.sh src
 
       - name: Upload compiled binaries as artifact
         uses: ./.github/actions/upload_s3_artifact
