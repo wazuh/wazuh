@@ -966,6 +966,43 @@ cJSON* wdb_exec(sqlite3* db, const char * sql) {
     return result;
 }
 
+static int wdb_quick_check_row(void *sound, int columns, char **values, __attribute__((unused)) char **names) {
+    // The check answers one row, "ok", for a file with nothing wrong; anything else describes damage.
+    *(bool *)sound = columns > 0 && values[0] && strcmp(values[0], "ok") == 0;
+    return 0;
+}
+
+bool wdb_is_global_database(const char *path) {
+    sqlite3 *db = NULL;
+    char *error = NULL;
+    bool sound = false;
+    bool valid = false;
+
+    // Read-only: the file is judged as it is, and nothing is created when it does not exist.
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        // An empty file is a sound database too, so the agent table is asked for as well.
+        if (sqlite3_exec(db, "PRAGMA quick_check(1);", wdb_quick_check_row, &sound, &error) == SQLITE_OK && sound) {
+            sqlite3_free(error);
+            error = NULL;
+            valid = sqlite3_exec(db, "SELECT 1 FROM agent LIMIT 1;", NULL, NULL, &error) == SQLITE_OK;
+        }
+    }
+
+    if (!valid) {
+        if (error) {
+            mdebug1("'%s' is not a Global database: %s", path, error);
+        } else if (!db || sqlite3_errcode(db) != SQLITE_OK) {
+            mdebug1("'%s' is not a Global database: %s", path, db ? sqlite3_errmsg(db) : "out of memory");
+        } else {
+            mdebug1("'%s' is not a Global database: its integrity check found damage", path);
+        }
+    }
+    sqlite3_free(error);
+    sqlite3_close_v2(db);
+
+    return valid;
+}
+
 cJSON* wdb_exec_restricted(sqlite3* db, const char * sql) {
     // With no database allowed beside the main one, SQLite refuses ATTACH, and VACUUM with it
     // (it attaches its target). The statement can read and write this database and no other file.

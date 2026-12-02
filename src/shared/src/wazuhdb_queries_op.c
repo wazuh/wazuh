@@ -51,7 +51,7 @@ static bool wdb_query_fits(int written, size_t size, const char *command) {
     if (written >= 0 && (size_t)written < size) {
         return true;
     }
-    mdebug1("Global DB query '%s' is too long to be sent.", command);
+    mwarn("Global DB query '%s' is too long to be sent.", command);
     return false;
 }
 

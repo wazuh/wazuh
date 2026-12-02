@@ -146,6 +146,11 @@ cJSON* __wrap_wdb_exec_restricted(sqlite3 *db, const char *sql) {
     return __wrap_wdb_exec(db, sql);
 }
 
+bool __wrap_wdb_is_global_database(const char *path) {
+    check_expected(path);
+    return mock();
+}
+
 void __wrap_wdb_leave(__attribute__((unused)) wdb_t *wdb){;}
 
 int __wrap_wdb_sql_exec(__attribute__((unused)) wdb_t *wdb,

@@ -410,6 +410,15 @@ cJSON* wdb_exec(sqlite3* db, const char * sql);
  */
 cJSON* wdb_exec_restricted(sqlite3* db, const char * sql);
 
+/**
+ * @brief Whether a file is a Global database that can be put in use: SQLite finds nothing wrong
+ *        in it and it has the agent table. The file is opened read-only and closed again.
+ *
+ * @param [in] path File to check.
+ * @return true when it is, false when it is not or it cannot be read.
+ */
+bool wdb_is_global_database(const char *path);
+
 // Execute SQL script into an database
 int wdb_sql_exec(wdb_t *wdb, const char *sql_exec);
 

@@ -2002,6 +2002,16 @@ int wdb_global_restore_backup(wdb_t** wdb, char* snapshot, bool save_pre_restore
         snprintf(global_tmp_path, OS_SIZE_256, "%s/%s.db.back", WDB2_DIR, WDB_GLOB_NAME);
 
         if (!w_uncompress_gzfile(backup_to_restore_path, global_tmp_path)) {
+            // What was decompressed is put in use only if it is a database: a snapshot that was cut
+            // or is another kind of file decompresses without an error.
+            if (!wdb_is_global_database(global_tmp_path)) {
+                merror("Snapshot %s does not hold a Global database. Backup restore stopped.", backup_to_restore_path);
+                unlink(global_tmp_path);
+                snprintf(output, OS_MAXSTR + 1, "err Snapshot is not a Global database");
+                result = OS_INVALID;
+                goto end;
+            }
+
             // Preparing DB for restoration. The file is replaced only once the handle is closed:
             // an open handle would keep reading and writing the database being replaced.
             if (wdb_close(*wdb, true) != OS_SUCCESS) {

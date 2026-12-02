@@ -6337,6 +6337,28 @@ void test_wdb_global_restore_backup_no_snapshot(void **state) {
     assert_int_equal(result, OS_INVALID);
 }
 
+void test_wdb_global_restore_backup_not_a_database(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    int result = OS_INVALID;
+
+    // The snapshot decompresses, but what comes out is not a Global database
+    expect_string(__wrap_w_uncompress_gzfile, gzfilesrc, "backup/db/global.db-backup-TIMESTAMP.gz");
+    expect_string(__wrap_w_uncompress_gzfile, gzfiledst, "queue/db/global.db.back");
+    will_return(__wrap_w_uncompress_gzfile, OS_SUCCESS);
+    expect_string(__wrap_wdb_is_global_database, path, "queue/db/global.db.back");
+    will_return(__wrap_wdb_is_global_database, false);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Snapshot backup/db/global.db-backup-TIMESTAMP.gz does not hold a Global database. Backup restore stopped.");
+    // The database in use is neither closed nor replaced
+    expect_string(__wrap_unlink, file, "queue/db/global.db.back");
+    will_return(__wrap_unlink, OS_SUCCESS);
+
+    result = wdb_global_restore_backup(&data->wdb, "global.db-backup-TIMESTAMP.gz", false, data->output);
+
+    assert_string_equal(data->output, "err Snapshot is not a Global database");
+    assert_int_equal(result, OS_INVALID);
+}
+
 void test_wdb_global_restore_backup_close_failed(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
     int result = OS_INVALID;
@@ -6344,6 +6366,8 @@ void test_wdb_global_restore_backup_close_failed(void **state) {
     expect_string(__wrap_w_uncompress_gzfile, gzfilesrc, "backup/db/global.db-backup-TIMESTAMP.gz");
     expect_string(__wrap_w_uncompress_gzfile, gzfiledst, "queue/db/global.db.back");
     will_return(__wrap_w_uncompress_gzfile, OS_SUCCESS);
+    expect_string(__wrap_wdb_is_global_database, path, "queue/db/global.db.back");
+    will_return(__wrap_wdb_is_global_database, true);
     will_return(__wrap_wdb_close, 0);
     will_return(__wrap_wdb_close, OS_INVALID);
     expect_string(__wrap__merror, formatted_msg,
@@ -6368,6 +6392,8 @@ void test_wdb_global_restore_backup_rename_failed(void **state) {
     expect_string(__wrap_w_uncompress_gzfile, gzfilesrc, "backup/db/global.db-backup-TIMESTAMP.gz");
     expect_string(__wrap_w_uncompress_gzfile, gzfiledst, "queue/db/global.db.back");
     will_return(__wrap_w_uncompress_gzfile, OS_SUCCESS);
+    expect_string(__wrap_wdb_is_global_database, path, "queue/db/global.db.back");
+    will_return(__wrap_wdb_is_global_database, true);
     will_return(__wrap_wdb_close, 0);
     will_return(__wrap_wdb_close, OS_SUCCESS);
     expect_string(__wrap_rename, __old, "queue/db/global.db.back");
@@ -6417,6 +6443,8 @@ void test_wdb_global_restore_backup_success(void **state) {
     expect_string(__wrap_w_uncompress_gzfile, gzfilesrc, "backup/db/global.db-backup-TIMESTAMP.gz");
     expect_string(__wrap_w_uncompress_gzfile, gzfiledst, "queue/db/global.db.back");
     will_return(__wrap_w_uncompress_gzfile, OS_SUCCESS);
+    expect_string(__wrap_wdb_is_global_database, path, "queue/db/global.db.back");
+    will_return(__wrap_wdb_is_global_database, true);
     will_return(__wrap_wdb_close, 1);
     will_return(__wrap_wdb_close, OS_SUCCESS);
     // The current database is not removed: rename() replaces it
@@ -8894,6 +8922,7 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_global_restore_backup_invalid_most_recent_name, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_restore_backup_compression_failed, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_restore_backup_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_restore_backup_not_a_database, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_restore_backup_close_failed, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_restore_backup_rename_failed, test_setup, test_teardown),
         /* Tests wdb_global_get_most_recent_backup */

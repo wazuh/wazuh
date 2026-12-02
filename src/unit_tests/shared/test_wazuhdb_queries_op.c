@@ -1977,7 +1977,7 @@ void test_wdb_insert_group_too_long(void **state)
 {
     char *name = too_long_name();
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB query 'insert-agent-group' is too long to be sent.");
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'insert-agent-group' is too long to be sent.");
 
     assert_int_equal(OS_INVALID, wdb_insert_group(name, NULL));
 
@@ -1988,7 +1988,7 @@ void test_wdb_find_group_too_long(void **state)
 {
     char *name = too_long_name();
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB query 'find-group' is too long to be sent.");
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'find-group' is too long to be sent.");
 
     assert_int_equal(OS_INVALID, wdb_find_group(name, NULL));
 
@@ -1999,7 +1999,7 @@ void test_wdb_remove_group_db_too_long(void **state)
 {
     char *name = too_long_name();
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB query 'delete-group' is too long to be sent.");
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'delete-group' is too long to be sent.");
 
     assert_int_equal(OS_INVALID, wdb_remove_group_db(name, NULL));
 
@@ -2033,7 +2033,7 @@ void test_wdb_update_agent_data_too_long(void **state)
 
     // The data printed is longer than a command can be
     will_return(__wrap_cJSON_PrintUnformatted, too_long_name());
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB query 'update-agent-data' is too long to be sent.");
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'update-agent-data' is too long to be sent.");
     expect_function_call(__wrap_cJSON_Delete);
 
     assert_int_equal(OS_INVALID, wdb_update_agent_data(agent_data, NULL));
