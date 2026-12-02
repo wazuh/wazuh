@@ -437,7 +437,8 @@ bool KVDBManager::exists(std::string_view dbName) const noexcept
     return it->second->hasInstance();
 }
 
-std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_view key) const
+template<typename ReadFn>
+std::optional<json::Json> KVDBManager::readKey(std::string_view dbName, ReadFn&& read) const
 {
     const std::string db(dbName);
 
@@ -457,12 +458,22 @@ std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_
     // Delegate to handle (lock-free read via atomic load)
     try
     {
-        return handle->get(key);
+        return read(*handle);
     }
     catch (const std::exception& e)
     {
         throw std::runtime_error(fmt::format("KVDB '{}': {}", db, e.what()));
     }
+}
+
+std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_view key) const
+{
+    return readKey(dbName, [key](const DbHandle& handle) { return handle.get(key); });
+}
+
+std::optional<json::Json> KVDBManager::getForLoad(std::string_view dbName, std::string_view key) const
+{
+    return readKey(dbName, [key](const DbHandle& handle) { return handle.getForLoad(key); });
 }
 
 std::vector<std::optional<json::Json>> KVDBManager::multiGet(std::string_view dbName,

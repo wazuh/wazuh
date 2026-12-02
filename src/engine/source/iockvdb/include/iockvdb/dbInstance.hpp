@@ -78,6 +78,13 @@ public:
 
     std::optional<json::Json> get(std::string_view key) const;
 
+    /**
+     * @brief Same as get(), but the read does not insert the blocks it touches into the block cache.
+     *
+     * For loads that read each key once: caching those blocks would only evict the ones enrichment lookups use.
+     */
+    std::optional<json::Json> getForLoad(std::string_view key) const;
+
     std::vector<std::optional<json::Json>> multiGet(const std::vector<std::string_view>& keys) const;
 
     void put(std::string_view key, std::string_view value);
@@ -116,6 +123,8 @@ public:
     void markForDeletion() { m_shouldDeleteOnDestroy = true; }
 
 private:
+    std::optional<json::Json> read(const rocksdb::ReadOptions& options, std::string_view key) const;
+
     struct DbDeleter
     {
         void operator()(rocksdb::DB* p) const noexcept

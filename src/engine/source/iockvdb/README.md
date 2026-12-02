@@ -43,8 +43,8 @@ The module is purpose-built for the IOC enrichment pipeline: each IOC type (conn
 
 | Operation | Lock Acquired | Contention |
 |-----------|---------------|------------|
-| `KVDBManager::get()` / `multiGet()` | Registry shared_lock (handle lookup only), then atomic load | Readers-only |
-| `DbHandle::get()` / `multiGet()` (`IReadOnlyKVDBHandler`) | None (atomic load) | Lock-free |
+| `KVDBManager::get()` / `getForLoad()` / `multiGet()` | Registry shared_lock (handle lookup only), then atomic load | Readers-only |
+| `DbHandle::get()` / `multiGet()` (`IReadOnlyKVDBHandler`), `DbHandle::getForLoad()` | None (atomic load) | Lock-free |
 | `exists()` | Registry shared_lock | Readers-only |
 | `add()` | Registry shared_lock check, unique_lock insert, then structural mutex | Serialized per-DB |
 | `put()` | Registry shared_lock + structural mutex | Serialized per-DB |
@@ -117,8 +117,8 @@ iockvdb/
 │   └── dbInstance.hpp               # DbInstance — RocksDB wrapper with lifecycle
 ├── src/
 │   ├── manager.cpp                  # Manager lifecycle, persistence, retired queue
-│   ├── dbHandle.cpp                 # Lock-free get/multiGet/put delegation
-│   └── dbInstance.cpp               # RocksDB get/multiGet/put, JSON parsing
+│   ├── dbHandle.cpp                 # Lock-free get/getForLoad/multiGet/put delegation
+│   └── dbInstance.cpp               # RocksDB get/getForLoad/multiGet/put, JSON parsing
 └── test/
     ├── mocks/iockvdb/
     │   ├── mockManager.hpp          # GMock of IKVDBManager
@@ -145,12 +145,19 @@ class IKVDBManager {
     virtual void put(std::string_view dbName, std::string_view key, std::string_view value) = 0;
     virtual void hotSwap(std::string_view sourceDb, std::string_view targetDb) = 0;
     virtual std::optional<json::Json> get(std::string_view dbName, std::string_view key) const = 0;
+    virtual std::optional<json::Json> getForLoad(std::string_view dbName, std::string_view key) const = 0;
     virtual std::vector<std::optional<json::Json>> multiGet(
         std::string_view dbName, const std::vector<std::string_view>& keys) const = 0;
     virtual void remove(std::string_view dbName) = 0;
 };
 }
 ```
+
+`getForLoad()` returns what `get()` returns and throws the same errors (same messages), but its RocksDB read uses
+`ReadOptions::fill_cache = false`, so the data blocks it touches are not inserted into the shared block cache. It is the
+read of the loaders, which read each key once (`updateValueInDB()`): a full load through `get()` would fill the cache with
+blocks nobody reads again and evict the ones that serve enrichment lookups. Enrichment keeps reading with `get()` /
+`multiGet()`, which fill the cache.
 
 ### `IReadOnlyKVDBHandler` (iReadOnlyHandler.hpp)
 
@@ -179,7 +186,7 @@ Namespace `ioc::kvdb::details`:
 | `getDbAndKeyFromIOC(json)` | Returns `(dbName, key)` pair from an IOC document (throws on an unknown type) |
 | `getDbNameFromType(typeStr)` | Maps a type string to its database name (throws on an unknown type) |
 | `initializeDBs(manager, suffix = "")` | Creates all 6 IOC databases (name + `suffix`) if they don't exist |
-| `updateValueInDB(manager, db, key, value)` | Upserts a value, appending to arrays if key exists |
+| `updateValueInDB(manager, db, key, value)` | Upserts a value, appending to arrays if key exists; reads the previous value with `getForLoad()`, so a load does not fill the block cache |
 | `getSupportedIocTypes()` | Returns all supported IOC type strings |
 | `findIOCTypeInfo(key)` | Looks up `IOCTypeInfo` for a type string |
 | `parseIOCType(key)` | Maps a type string to `IOCType` (`UNKNOWN` if unsupported) |
@@ -204,6 +211,7 @@ Namespace `ioc::kvdb::details`:
 ### `DbHandle` (dbHandle.hpp / dbHandle.cpp)
 
 - Implements `IReadOnlyKVDBHandler` for transparent read access.
+- **`getForLoad(key)`**: the load-time read behind `KVDBManager::getForLoad()`. It is public but outside `IReadOnlyKVDBHandler`, which serves readers, not loaders; it shares with `get()`/`multiGet()` the "no instance / being deleted" checks.
 - **Atomic instance pointer**: `shared_ptr<DbInstance> m_current` accessed via `atomic_load_explicit` / `atomic_exchange_explicit` with acquire/release semantics.
 - **State machine**: Atomic `DbState` with `tryEnterDeleting()` using `compare_exchange_strong`.
 - **Structural mutex**: Per-handle `std::mutex` serializes `add`/`put`/`hotSwap`/`remove` without blocking readers.
@@ -212,6 +220,7 @@ Namespace `ioc::kvdb::details`:
 
 - Wraps a raw `rocksdb::DB*` pointer with a custom deleter (`DbDeleter`).
 - **`get(key)`**: Reads from RocksDB, parses result as JSON. Returns `std::nullopt` if not found.
+- **`getForLoad(key)`**: Same read and parsing as `get()` (one shared private helper) with `fill_cache = false`: the blocks read are not kept in the block cache.
 - **`multiGet(keys)`**: Batch-reads via `rocksdb::DB::MultiGet()`, returns vector of optional JSON values.
 - **`put(key, value)`**: Writes directly to RocksDB.
 - **Destruction**: `~DbInstance` flushes the memtable; the custom `DbDeleter` then cancels background work, flushes again and closes. If `markForDeletion()` was called, the directory (and its parent, if empty) is removed from disk.
@@ -228,15 +237,8 @@ Namespace `ioc::kvdb::details`:
 
 ## Testing
 
-- **Unit tests** (`iockvdb_utest`: `kvdb_handler_test.cpp`, `kvdb_manager_test.cpp`): exercise the interfaces through
-  `MockReadOnlyKVDBHandler` and `MockKVDBManager` (`HandlerUnitTest`, `HandlerMultiThreadTest`, `ManagerUnitTest`, the
-  `*StrictTest` cases), plus `DbHandleTest`, the only cases on a real `DbHandle` (`get()`/`multiGet()` throw without an
-  instance or while deleting, `name()`). No unit test runs `KVDBManager`.
-- **Component tests** (`iockvdb_ctest`: `kvdb_test.cpp`, `KVDBComponentTest.*`): `KVDBManager` on real RocksDB
-  instances with a mocked store: concurrent reads, puts and hot-swaps, persistence across restarts and its failure
-  paths (`DBState::fromJson` rejections, unopenable or missing instances), `add()` rollback, and the rejections of
-  `put()`, `hotSwap()` and `remove()`.
-  The bloom filter and migration tests check a new store's OPTIONS file, the table properties of a reloaded store, that a store written without a filter gets its tables rewritten with one on reload (data unchanged), and that a store whose tables all carry a filter is left untouched on the next reload.
+- **Unit tests** (`iockvdb_utest`: `kvdb_handler_test.cpp`, `kvdb_manager_test.cpp`): exercise the interfaces through `MockReadOnlyKVDBHandler` and `MockKVDBManager` (`HandlerUnitTest`, `HandlerMultiThreadTest`, `ManagerUnitTest`, the `*StrictTest` cases), plus `DbHandleTest`, the only cases on a real `DbHandle` (`get()`/`multiGet()` throw without an instance or while deleting, `name()`). No unit test runs `KVDBManager`.
+- **Component tests** (`iockvdb_ctest`: `kvdb_test.cpp`, `KVDBComponentTest.*`): `KVDBManager` on real RocksDB instances with a mocked store: concurrent reads, puts and hot-swaps, persistence across restarts and its failure paths (`DBState::fromJson` rejections, unopenable or missing instances), `add()` rollback, and the rejections of `put()`, `hotSwap()` and `remove()`. `LoadReadsDoNotFillBlockCache` loads every key of a reopened store with `updateValueInDB()` and checks that no data block is cached before any `get()`; `GetForLoadMatchesGet` and `GetForLoadMatchesGetWithoutInstance` check that `getForLoad()` returns and throws exactly what `get()` does. The bloom filter and migration tests check a new store's OPTIONS file, the table properties of a reloaded store, that a store written without a filter gets its tables rewritten with one on reload (data unchanged), and that a store whose tables all carry a filter is left untouched on the next reload.
 
 ## Consumers
 

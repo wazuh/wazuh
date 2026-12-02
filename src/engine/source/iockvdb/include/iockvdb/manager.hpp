@@ -76,6 +76,8 @@ public:
 
     std::optional<json::Json> get(std::string_view dbName, std::string_view key) const override;
 
+    std::optional<json::Json> getForLoad(std::string_view dbName, std::string_view key) const override;
+
     std::vector<std::optional<json::Json>> multiGet(std::string_view dbName,
                                                     const std::vector<std::string_view>& keys) const override;
 
@@ -105,6 +107,14 @@ public:
     std::optional<std::uint64_t> blockCacheCapacityOf(std::string_view dbName) const;
 
 private:
+    /**
+     * @brief Read one key of a store through its handle, with the error messages of get().
+     * @param read Reads the key from the handle (get or getForLoad).
+     * @throw std::runtime_error if the store does not exist, has no instance or the read fails.
+     */
+    template<typename ReadFn>
+    std::optional<json::Json> readKey(std::string_view dbName, ReadFn&& read) const;
+
     /**
      * @brief Live instance of a store.
      * @throw std::runtime_error if the store does not exist or has no instance.
