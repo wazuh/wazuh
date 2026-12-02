@@ -73,18 +73,30 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` occasionally exiting right after it starts on systems with glibc older than 2.34, which left `wazuh-clusterd` stopped after a manager restart. ([#41510](https://github.com/wazuh/wazuh/pull/41510))
 - Fixed the vulnerability scanner filling the disk with the local mirror of the detections (`queue/indexer/db`) when `index-status` is `no`, as it has to be with the indexer disabled. The mirror is no longer kept in that case, an existing one is removed, and enabling the indexing again triggers a re-scan of the agents, including the disconnected ones. ([#41543](https://github.com/wazuh/wazuh/pull/41543))
 - Fixed `wazuh-apid` and `wazuh-clusterd` keeping the supplementary groups of the process that started them, such as `root`, after switching to the `wazuh` user. ([#41287](https://github.com/wazuh/wazuh/pull/41287))
+- Fixed `wazuh-control` refusing to start, stop or report the status of the manager after a reboot when its old start lock held the PID of another process. ([#41829](https://github.com/wazuh/wazuh/pull/41829))
+- Fixed the Azure Storage integration skipping every blob under a `<path>` of more than one folder. Without `<time_offset>`, the first run after upgrading sends the blobs skipped since the block started. ([#41840](https://github.com/wazuh/wazuh/pull/41840))
+- Fixed `wazuh-logcollector` not sending anything to an output target, `agent` included, after some restarts when several targets are configured. A target whose name shared a hash bucket with another one got no sender thread, so its queue filled up and its logs were dropped. ([#41889](https://github.com/wazuh/wazuh/pull/41889))
+- Fixed the vulnerability scanner treating Windows, macOS (pkg, macports) and Snap package versions made only of numbers and dots as different when they differ only in trailing zeros, such as Firefox `157.0` against `157.0.0`. Such packages were reported as vulnerable to CVEs fixed in their installed version, and missed when they matched an affected version or range limit written with a different number of zeros. ([#41912](https://github.com/wazuh/wazuh/pull/41912))
+- Fixed the `gcp-bucket` and Azure Storage integrations loading each blob whole into memory. ([#41884](https://github.com/wazuh/wazuh/pull/41884))
+- Fixed `wazuh-logcollector` sending a log without its `<out_format>` when the formatted log was too long. The log is now cut to fit, and the rest of the format is kept. ([#41938](https://github.com/wazuh/wazuh/pull/41938))
 
 #### Changed
 
 - Removed static-RSA key exchange from the default TLS cipher list of `wazuh-authd` (`<ciphers>` now ends in `!kRSA:@STRENGTH`), so enrollment over TLS 1.2 always uses an ephemeral key exchange. Existing installations keep their `ossec.conf` value and need to update it by hand. ([#41249](https://github.com/wazuh/wazuh/pull/41249))
 - `wazuh-apid` now ignores the `drop_privileges` API configuration option and always runs as the `wazuh` user unless it is started with `-r`, and logs a warning when the option is set in `api.yaml`. At startup, it returns to the `wazuh` user the rotated API log directories and `security.yaml` that an API run as root created. ([#41287](https://github.com/wazuh/wazuh/pull/41287))
+- The Azure Storage `<path>` option now accepts date fields, such as `%Y%m%d/`, to list only the folders in the time window instead of the whole container. ([#41840](https://github.com/wazuh/wazuh/pull/41840))
+- The Azure Storage `<container>` block now has the `<path_lookback>` and `<path_max_folders>` options to limit the date folders listed. ([#41840](https://github.com/wazuh/wazuh/pull/41840))
+- An existing Azure Storage `<path>` with a literal `%` before `Y`, `y`, `m`, `d`, `j`, `H` or `%` now needs it written as `%%`. ([#41840](https://github.com/wazuh/wazuh/pull/41840))
 
 ### Agent
 
 #### Fixed
 
 - Fixed the agent package uninstall leaving the service enabled for a later reinstall. ([#41323](https://github.com/wazuh/wazuh/pull/41323))
+- Fixed the agent package uninstall check ignoring the `agent_config` filters of the shared `agent.conf`. ([#41740](https://github.com/wazuh/wazuh/issues/41740))
 - Fixed daemons left outside the systemd service cgroups after a reload on systemd 237 and older. ([#41595](https://github.com/wazuh/wazuh/pull/41595))
+- Fixed the Windows agent installer failing on hosts without VBScript. ([#41812](https://github.com/wazuh/wazuh/pull/41812))
+- Fixed the Windows agent uninstall leaving files and pending active response blocks behind. ([#41890](https://github.com/wazuh/wazuh/pull/41890))
 - Hardened the FIM database search for the entries stored under a removed path. ([#41248](https://github.com/wazuh/wazuh/pull/41248))
 - Fixed FIM who-data permanently falling back to real-time when audit 4.0.4 or later leaves a stale socket behind. ([#41617](https://github.com/wazuh/wazuh/pull/41617))
 - Hardened how rootcheck reads files during the system scan. ([#41414](https://github.com/wazuh/wazuh/pull/41414))
@@ -93,13 +105,18 @@ All notable changes to this project will be documented in this file.
 - Hardened how FIM updates the directories expanded from wildcard `<directories>` entries. ([#41572](https://github.com/wazuh/wazuh/pull/41572))
 - Fixed FIM on Windows skipping the files under any drive-root folder whose name starts with `$Recycle.Bin`, not only the recycle bin itself. ([#41216](https://github.com/wazuh/wazuh/pull/41216))
 - Fixed Syscollector logging a false warning when stopped during a long scan. ([#41514](https://github.com/wazuh/wazuh/pull/41514))
+- Fixed the Windows hotfix inventory listing failed updates and updates that are staged or pending a reboot. ([#41830](https://github.com/wazuh/wazuh/pull/41830))
+- Fixed the Windows hotfix inventory listing cumulative updates removed outside Windows Update on Windows 11 24H2 and later. ([#41830](https://github.com/wazuh/wazuh/pull/41830))
+- Fixed the Windows hotfix inventory listing .NET Framework 4.0 updates on Windows 8 and later. ([#41830](https://github.com/wazuh/wazuh/pull/41830))
 - Fixed `wazuh-logcollector` keeping the leading tab and indentation of the continuation lines of a multi-line `postgresql_log` message. ([#41307](https://github.com/wazuh/wazuh/pull/41307))
 - Fixed high CPU usage of the Linux users and groups inventory on hosts with many accounts. ([#41344](https://github.com/wazuh/wazuh/pull/41344))
 - Fixed the Linux groups inventory reporting no members for groups with a long member list. ([#41344](https://github.com/wazuh/wazuh/pull/41344))
 - Fixed Syscollector missing per-user and 32-bit Python packages on Windows. ([#41792](https://github.com/wazuh/wazuh/pull/41792))
+- Fixed Syscollector missing globally installed scoped npm packages (`@scope/name`). ([#41925](https://github.com/wazuh/wazuh/pull/41925))
 - Fixed `wazuh-logcollector` silently discarding, in `mysql_log`, the MySQL 5.7+ general log, the MariaDB error log, the MySQL 5.x and MariaDB lines written before 10:00, and the general log lines that share their second with the previous one. ([#41333](https://github.com/wazuh/wazuh/pull/41333))
 - Fixed the CIS-CAT module on Linux and Unix stopping its evaluations until `wazuh-modulesd` was restarted. ([#41531](https://github.com/wazuh/wazuh/pull/41531))
 - Fixed the CPU name being reported empty on arm64 and POWER Linux agents. ([#41569](https://github.com/wazuh/wazuh/pull/41569))
+- Fixed `wazuh-logcollector` not sending anything to an output target, `agent` included, after some restarts when several targets are configured. A target whose name shared a hash bucket with another one got no sender thread, so its queue filled up and its logs were dropped. ([#41889](https://github.com/wazuh/wazuh/pull/41889))
 - Fixed high CPU and memory usage of the Linux network inventory on hosts with a large IPv4 routing table. ([#41579](https://github.com/wazuh/wazuh/pull/41579))
 - Fixed the agent listing every network interface about once a minute to resolve the host IP when no log output format uses `$(host_ip)`. ([#41579](https://github.com/wazuh/wazuh/pull/41579))
 - Fixed 32-bit Linux agents reporting no network inventory when a route's gateway ends in 128 or higher. ([#41579](https://github.com/wazuh/wazuh/pull/41579))
@@ -108,6 +125,10 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` occasionally exiting right after it starts on Linux systems with glibc older than 2.34. ([#41510](https://github.com/wazuh/wazuh/pull/41510))
 - Hardened how FIM creates its Auditd health check and plugin configuration files. ([#41694](https://github.com/wazuh/wazuh/pull/41694))
 - Fixed remote upgrades ending as `Timeout` on Windows agents with only PowerShell 2.0, such as Windows 7 SP1 without WMF 3.0 or later. ([#41606](https://github.com/wazuh/wazuh/pull/41606))
+- Fixed `wazuh-control` leaving agent daemons stopped when a reload took more than 45 s, running a second instance of a daemon when a restart arrived during a reload, and refusing to start, stop or report the status after a reboot when its old start lock held the PID of another process. ([#41829](https://github.com/wazuh/wazuh/pull/41829))
+- Fixed `wazuh-logcollector` reporting a message as not sent when it reconnected to a `<socket>` output and sent it again successfully. It logged `Cannot send message to socket`, sent that event to the manager and counted the message as dropped in its statistics. ([#41875](https://github.com/wazuh/wazuh/pull/41875))
+- Fixed FIM who-data on Windows rewriting the SACL of every file and folder under a monitored directory each time an event made it rescan the directory, which made Windows Search re-index them. ([#41898](https://github.com/wazuh/wazuh/pull/41898))
+- Fixed `wazuh-logcollector` sending a log without its `<out_format>` when the formatted log was too long. The log is now cut to fit, and the rest of the format is kept. ([#41938](https://github.com/wazuh/wazuh/pull/41938))
 
 ### Ruleset
 
