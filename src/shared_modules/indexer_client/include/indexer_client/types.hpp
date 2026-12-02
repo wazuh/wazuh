@@ -198,9 +198,22 @@ namespace indexer_client
         };
         Kind kind {Kind::Success};
         std::uint32_t retryOnConflict {3};
+        /// Only with Kind::Retry (ignored with Success): how many times the client requeues an op whose item survived
+        /// the node's `retry_on_conflict` with a 409. Unset = no cap of its own (the bucket's RetryPolicy still
+        /// applies); 0 = the first surviving 409 ends the op; N = at most N requeues caused by a 409 of that op.
+        /// Requeues for other causes (429, 503, a failed bulk) are not counted. Past the cap the op ends
+        /// Failed(RetryExhausted) carrying the last 409, never Ok; a cancellation or a close that happens first wins.
+        std::optional<std::uint32_t> maxConflictRequeues;
     };
 
     /// How a write replaces the stored document.
+    ///
+    /// ReplacePreserving (only for Op::Kind::Index and Op::Kind::IndexVersionedScript) writes an `update` with a
+    /// constant Painless script: the incoming body becomes the document and the stored value of each preserved
+    /// path is put back; a missing document is created as sent. The body travels once (`params.doc`, with an
+    /// empty `upsert`). An unversioned Index whose scripted form does not fit `bulk.maxBytes` while its plain
+    /// `index` form fits the cap and the quota is sent as a plain `index` (the preserved paths are lost on that
+    /// write; counted and warned); a versioned op never falls back.
     struct WriteMode final
     {
         enum class Kind

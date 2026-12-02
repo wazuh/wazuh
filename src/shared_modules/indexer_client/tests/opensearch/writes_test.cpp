@@ -14,8 +14,14 @@
 // retry_on_conflict under two concurrent clients, and the per-item outcomes of a bulk.
 
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <iostream>
+#include <optional>
+#include <random>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "openSearchSupport.hpp"
 #include "write/encoding.hpp"
@@ -211,8 +217,8 @@ TEST_F(OpenSearchPreserve, SkipUnchangedLeavesAnIdenticalDocumentUntouched)
 
 TEST_F(OpenSearchPreserve, UpsertEmptyCreatesAgentDoc)
 {
-    // Is `"upsert":{}` equivalent to the library's `"upsert":<doc>` for a missing document? The raw line is
-    // written by hand with the production script; the library's line goes to another id; both must create the doc.
+    // A missing document written with `"upsert":{}`: the raw line is written by hand with the production script, the
+    // library's own line (which now sends `"upsert":{}` itself) goes to another id; both must create the document sent.
     const nlohmann::json doc = {{"agent", {{"id", "002"}}}, {"os", {{"name", "windows"}}}, {"n", 7}};
     const nlohmann::json action = {{"update", {{"_index", m_index}, {"_id", "raw-empty-upsert"}}}};
     const nlohmann::json script = {
@@ -243,7 +249,8 @@ TEST_F(OpenSearchPreserve, UpsertEmptyCreatesAgentDoc)
     EXPECT_EQ(created.outcome, ItemOutcome::Created);
     const auto libSource = getSource(m_index, "lib-upsert", nullptr);
     ASSERT_TRUE(libSource.has_value());
-    EXPECT_EQ(*libSource, *rawSource) << "\"upsert\":{} and \"upsert\":<doc> must create the same document";
+    EXPECT_EQ(*libSource, *rawSource) << "the raw line and the library's line must create the same document";
+    EXPECT_EQ(*libSource, doc);
     std::cout << MEASURE << "upsert_empty.equivalent=" << (*libSource == *rawSource ? 1 : 0) << "\n";
 }
 
@@ -354,6 +361,597 @@ TEST_F(OpenSearchPreserve, ConcurrentRetryOnConflict)
     // conflict, so whether a 409 reaches the client in MAX_ROUNDS is chance (measured: 0-2). The client's own retry of
     // a 409 is pinned by the fake's suites; here the contract is that no write is lost or duplicated.
     RecordProperty("client_visible_409", std::to_string(conflicts1 + conflicts2));
+}
+
+// ---- `wazuh.case`: the path the consumers preserve.
+
+namespace
+{
+    /// Index / IndexVersionedScript (`version`) + ReplacePreserving{wazuh.case}.
+    Op caseWrite(const std::string& index, const std::string& id, const nlohmann::json& doc, std::uint64_t version = 0)
+    {
+        Op op = version == 0 ? plainIndex(index, id, doc) : versioned(index, id, version, doc);
+        op.mode.kind = WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        return op;
+    }
+
+    /// Stores `doc` as is (out of band, as the user's tools would), refreshed.
+    void store(const std::string& index, const std::string& id, const nlohmann::json& doc)
+    {
+        const auto put = raw("PUT", "/" + index + "/_doc/" + id + "?refresh=true", doc.dump());
+        ASSERT_TRUE(put.status == 200 || put.status == 201) << put.body;
+    }
+
+    /// `doc` with `wazuh.case` = `kept`.
+    nlohmann::json withCase(nlohmann::json doc, const nlohmann::json& kept)
+    {
+        doc["wazuh"]["case"] = kept;
+        return doc;
+    }
+
+    /// An agent document of `version` (state.document_version) carrying `data`.
+    nlohmann::json agentDoc(std::uint64_t version, const std::string& data)
+    {
+        return {{"wazuh", {{"agent", {{"id", "001"}, {"name", "agent-" + data}}}}},
+                {"package", {{"name", "openssl"}, {"data", data}}},
+                {"state", {{"document_version", version}}}};
+    }
+
+    /// One write of a version guard table: the op's version, its body, and whether it must be written.
+    struct GuardStep final
+    {
+        std::uint64_t opVersion;
+        nlohmann::json body;
+        bool written;
+    };
+
+    /// Runs `steps` in order on `id` (the first creates it): each result is Ok (no script error); a written step leaves
+    /// `_source` = its body and `_version` + 1, a noop leaves both unchanged.
+    void runGuard(IWriter& writer, const std::string& index, const std::string& id, const std::vector<GuardStep>& steps)
+    {
+        for (std::size_t i = 0; i < steps.size(); ++i)
+        {
+            SCOPED_TRACE("step " + std::to_string(i) + " op version " + std::to_string(steps[i].opVersion));
+            std::int64_t before = 0;
+            const auto previous = getSource(index, id, &before);
+            const auto result = submitAndWait(writer, caseWrite(index, id, steps[i].body, steps[i].opVersion));
+            ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+            EXPECT_EQ(result.cause, Cause::None);
+            std::int64_t after = 0;
+            const auto source = getSource(index, id, &after);
+            ASSERT_TRUE(source.has_value());
+            if (!previous)
+            {
+                EXPECT_EQ(result.outcome, ItemOutcome::Created);
+                EXPECT_EQ(*source, steps[i].body);
+                EXPECT_EQ(after, 1);
+            }
+            else if (steps[i].written)
+            {
+                EXPECT_EQ(result.outcome, ItemOutcome::Updated);
+                EXPECT_EQ(*source, steps[i].body) << "the document sent";
+                EXPECT_EQ(after, before + 1);
+            }
+            else
+            {
+                EXPECT_EQ(result.outcome, ItemOutcome::Noop);
+                EXPECT_EQ(*source, *previous) << "a noop leaves _source intact";
+                EXPECT_EQ(after, before);
+            }
+        }
+    }
+} // namespace
+
+// A stored `wazuh.case` whose fields have random names (one of them null, others nested, an array, a number) survives a
+// write that changes `wazuh.agent` and carries no `wazuh.case`, for both write kinds: `wazuh.case` identical (null
+// included), `wazuh.agent` the new one, everything else the new document.
+TEST_F(OpenSearchPreserve, KeepsWazuhCaseWithArbitraryFields)
+{
+    auto client = makeClient("os-case-fields", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const auto seed = std::random_device {}();
+    std::cout << MEASURE << "case_fields.seed=" << seed << "\n";
+    std::mt19937 random(seed);
+    const auto name = [&]
+    {
+        return "f" + std::to_string(random());
+    };
+
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {7}})
+    {
+        const std::string id = version == 0 ? "case-plain" : "case-versioned";
+        SCOPED_TRACE(id);
+        nlohmann::json kept = nlohmann::json::object();
+        kept[name()] = nullptr;
+        kept[name()] = "open";
+        kept[name()] = {{name(), {{name(), 42}}}};
+        kept[name()] = nlohmann::json::array({"a", "b"});
+        auto stored = withCase(agentDoc(version == 0 ? 1 : version - 1, "old"), kept);
+        stored["wazuh"]["agent"]["name"] = "old-name";
+        ASSERT_NO_FATAL_FAILURE(store(m_index, id, stored));
+
+        auto incoming = agentDoc(version == 0 ? 1 : version, "new");
+        incoming["wazuh"]["agent"]["name"] = "new-name";
+        ASSERT_FALSE(incoming["wazuh"].contains("case"));
+        const auto result = submitAndWait(*writer, caseWrite(m_index, id, incoming, version));
+        ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+        EXPECT_EQ(result.outcome, ItemOutcome::Updated);
+
+        const auto source = getSource(m_index, id, nullptr);
+        ASSERT_TRUE(source.has_value());
+        std::cout << "IC-BODY case_fields." << id << "._source=" << source->dump() << "\n";
+        ASSERT_TRUE(source->contains("wazuh") && source->at("wazuh").contains("case")) << source->dump();
+        EXPECT_EQ(source->at("wazuh").at("case"), kept) << "identical, the null field included";
+        EXPECT_EQ(source->at("wazuh").at("agent"), incoming["wazuh"]["agent"]);
+        EXPECT_EQ(*source, withCase(incoming, kept)) << "everything else is the new document";
+    }
+}
+
+// A stored document with nested fields the new document lacks, inside `wazuh` (`wazuh.agent.extra`, `wazuh.other`) and
+// outside (`package.extra.deep`, `host`): after the write, for both kinds, they are gone; only `wazuh.case` survives.
+TEST_F(OpenSearchPreserve, ReplacesEverythingElseWhole)
+{
+    auto client = makeClient("os-case-whole", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {4}})
+    {
+        const std::string id = version == 0 ? "whole-plain" : "whole-versioned";
+        SCOPED_TRACE(id);
+        const nlohmann::json kept = {{"status", "in-progress"}, {"owner", "analyst"}};
+        auto stored = withCase(agentDoc(1, "old"), kept);
+        stored["wazuh"]["agent"]["extra"] = {{"nested", {{"x", 1}}}};
+        stored["wazuh"]["other"] = {{"y", 2}};
+        stored["package"]["extra"] = {{"deep", {{"z", 3}}}};
+        stored["host"] = {{"ip", "10.0.0.1"}};
+        ASSERT_NO_FATAL_FAILURE(store(m_index, id, stored));
+
+        const auto incoming = agentDoc(version == 0 ? 2 : version, "new");
+        const auto result = submitAndWait(*writer, caseWrite(m_index, id, incoming, version));
+        ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+        EXPECT_EQ(result.outcome, ItemOutcome::Updated);
+        const auto source = getSource(m_index, id, nullptr);
+        ASSERT_TRUE(source.has_value());
+        EXPECT_FALSE(source->at("wazuh").at("agent").contains("extra")) << source->dump();
+        EXPECT_FALSE(source->at("wazuh").contains("other")) << source->dump();
+        EXPECT_FALSE(source->at("package").contains("extra")) << source->dump();
+        EXPECT_FALSE(source->contains("host")) << source->dump();
+        EXPECT_EQ(*source, withCase(incoming, kept)) << "only wazuh.case survives";
+    }
+}
+
+// The versioned preserving write to an `_id` that does not exist (the library's own `"upsert":{}` line) ⇒ Created,
+// `_source` equal to the document sent; the plain kind likewise.
+TEST_F(OpenSearchPreserve, VersionedUpsertEmptyCreatesAgentDoc)
+{
+    auto client = makeClient("os-case-create", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    for (const std::uint64_t version : {std::uint64_t {5}, std::uint64_t {0}})
+    {
+        const std::string id = version == 0 ? "create-plain" : "create-versioned";
+        SCOPED_TRACE(id);
+        const auto doc = agentDoc(version == 0 ? 1 : version, "created");
+        const auto result = submitAndWait(*writer, caseWrite(m_index, id, doc, version));
+        ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+        EXPECT_EQ(result.outcome, ItemOutcome::Created);
+        EXPECT_EQ(result.httpStatus, 201);
+        std::int64_t stored = 0;
+        const auto source = getSource(m_index, id, &stored);
+        ASSERT_TRUE(source.has_value());
+        EXPECT_EQ(*source, doc) << "the document sent, not {}";
+        EXPECT_EQ(stored, 1);
+    }
+}
+
+// The version guard of the versioned preserving write, each case followed by an older and a newer write.
+TEST_F(OpenSearchPreserve, VersionGuardLowerIsNoop)
+{
+    auto client = makeClient("os-guard-lower", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    runGuard(*client->writer("inventory"),
+             m_index,
+             "guard-lower",
+             {{5, agentDoc(5, "v5"), true},
+              {3, agentDoc(3, "v3"), false},
+              {1, agentDoc(1, "older"), false},
+              {9, agentDoc(9, "newer"), true}});
+}
+
+TEST_F(OpenSearchPreserve, VersionGuardEqualIsWritten)
+{
+    auto client = makeClient("os-guard-equal", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    runGuard(*client->writer("inventory"),
+             m_index,
+             "guard-equal",
+             {{5, agentDoc(5, "v5"), true},
+              {5, agentDoc(5, "v5-again"), true},
+              {4, agentDoc(4, "older"), false},
+              {6, agentDoc(6, "newer"), true}});
+}
+
+TEST_F(OpenSearchPreserve, VersionGuardHigherIsWritten)
+{
+    auto client = makeClient("os-guard-higher", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    runGuard(*client->writer("inventory"),
+             m_index,
+             "guard-higher",
+             {{5, agentDoc(5, "v5"), true},
+              {8, agentDoc(8, "v8"), true},
+              {6, agentDoc(6, "older"), false},
+              {9, agentDoc(9, "newer"), true}});
+}
+
+// A body without `state` clears the stored guard: the following older write is applied.
+TEST_F(OpenSearchPreserve, VersionGuardAbsentStateClearsGuard)
+{
+    auto client = makeClient("os-guard-nostate", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto stateless = agentDoc(6, "no-state");
+    stateless.erase("state");
+    runGuard(*client->writer("inventory"),
+             m_index,
+             "guard-nostate",
+             {{5, agentDoc(5, "v5"), true},
+              {6, stateless, true},
+              {1, agentDoc(1, "older"), true},
+              {2, agentDoc(2, "newer"), true}});
+}
+
+// The body's version below the op's: the body is stored and governs, so a following write whose op version is below
+// the previous op's but above the body's is applied; then a newer one.
+TEST_F(OpenSearchPreserve, VersionGuardBodyBelowOp)
+{
+    auto client = makeClient("os-guard-below", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    runGuard(*client->writer("inventory"),
+             m_index,
+             "guard-below",
+             {{5, agentDoc(5, "v5"), true},
+              {6, agentDoc(2, "body-2"), true},
+              {3, agentDoc(3, "older-than-op"), true},
+              {1, agentDoc(1, "older-than-body"), false},
+              {7, agentDoc(7, "newer"), true}});
+}
+
+// The body's version above the op's: the body is stored and governs, so a following write whose op version is above
+// the previous op's but below the body's is a noop; a newer one is applied.
+TEST_F(OpenSearchPreserve, VersionGuardBodyAboveOp)
+{
+    auto client = makeClient("os-guard-above", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    runGuard(*client->writer("inventory"),
+             m_index,
+             "guard-above",
+             {{5, agentDoc(5, "v5"), true},
+              {6, agentDoc(9, "body-9"), true},
+              {7, agentDoc(7, "older-than-body"), false},
+              {10, agentDoc(10, "newer"), true}});
+}
+
+namespace
+{
+    /// A one-document-per-bulk bucket with ConflictPolicy::Retry{3} and no maxAttempts.
+    BucketSpec retryBucket(const std::string& name)
+    {
+        auto bucket = quickBucket(name);
+        bucket.bulk.maxDocs = 1;
+        bucket.bulk.maxAge = Duration {2};
+        bucket.onConflict.kind = ConflictPolicy::Kind::Retry;
+        bucket.onConflict.retryOnConflict = 3;
+        bucket.retry.maxAttempts = std::nullopt;
+        bucket.retry.maxDuration = Duration {120000};
+        bucket.retry.base = Duration {5};
+        bucket.retry.cap = Duration {100};
+        return bucket;
+    }
+
+    /// The user's editor: a partial `_update` of `wazuh.case` with the server's own retry_on_conflict; the status of
+    /// its answer (200 = acknowledged).
+    int editCase(const std::string& index, const std::string& id, const nlohmann::json& kept)
+    {
+        const nlohmann::json body = {{"doc", {{"wazuh", {{"case", kept}}}}}};
+        return raw("POST", "/" + index + "/_update/" + id + "?retry_on_conflict=5", body.dump()).status;
+    }
+
+    /// A thread that is stopped and joined when it goes out of scope: `stop` is set, then the thread joined, so a
+    /// fatal assertion (which returns from the test body) never leaves a joinable thread behind. The body must end
+    /// once `stop` is set.
+    class StoppingThread final
+    {
+    public:
+        template<typename Body>
+        StoppingThread(std::atomic<bool>& stop, Body&& body)
+            : m_stop(stop)
+            , m_thread(std::forward<Body>(body))
+        {
+        }
+        StoppingThread(const StoppingThread&) = delete;
+        StoppingThread& operator=(const StoppingThread&) = delete;
+        ~StoppingThread()
+        {
+            join();
+        }
+
+        void join()
+        {
+            m_stop.store(true);
+            if (m_thread.joinable())
+            {
+                m_thread.join();
+            }
+        }
+
+    private:
+        std::atomic<bool>& m_stop;
+        std::thread m_thread;
+    };
+
+    /// The steady-clock span of one request.
+    struct Span final
+    {
+        std::chrono::steady_clock::time_point start;
+        std::chrono::steady_clock::time_point end;
+    };
+
+    /// One editor request: its span and the status of its answer.
+    struct Edit final
+    {
+        Span span;
+        int status;
+    };
+
+    /// Whether the editor was in flight over the whole agent window: at least two edits acknowledged inside it (the
+    /// editor sends back to back, so the second one was in flight from the first's answer on), or one edit spanning it.
+    bool editorCovered(const Span& agent, const std::vector<Edit>& edits)
+    {
+        int inside = 0;
+        for (const auto& edit : edits)
+        {
+            if (edit.status != 200)
+            {
+                continue;
+            }
+            if (edit.span.start <= agent.start && agent.end <= edit.span.end)
+            {
+                return true;
+            }
+            inside += agent.start <= edit.span.end && edit.span.end <= agent.end ? 1 : 0;
+        }
+        return inside >= 2;
+    }
+} // namespace
+
+// Hard gate. In each round one agent write (versioned preserving, Retry{3}) of an `_id` and the user's editor wait on
+// one barrier and are released together; the agent submits once the first edit has started. The editor sends `_update`s
+// of `wazuh.case` (each a new value) back to back, at least one, until the agent's ticket has completed, so editor
+// traffic is in flight during the agent's whole client-side window (submit to ticket completion), and with it during
+// every bulk POST of that window. A round overlaps when at least two edits are acknowledged inside that window, or one
+// edit spans it. The library does not expose when its bulk POST is dispatched, and a real node offers no hook to order
+// the two updates on the server, so a server-side interleaving cannot be forced: at least one overlapping round of the
+// forty is required and the count is reported, as is any client-visible 409 (which stays optional). Every agent write
+// is applied (Ok, updated), an edit is acknowledged or a 409, `_version` counts the agent writes plus the acknowledged
+// edits, and the final source is the agent's last document plus the editor's last acknowledged `wazuh.case`.
+TEST_F(OpenSearchPreserve, ConflictAbsorbed)
+{
+    constexpr int ROUNDS = 40;
+    auto client = makeClient("os-case-absorbed", {retryBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const std::string id = "absorbed";
+    auto created = submitAndWait(*writer, caseWrite(m_index, id, agentDoc(1, "seed"), 1));
+    ASSERT_EQ(created.status, Status::Ok) << created.reason;
+    ASSERT_EQ(created.outcome, ItemOutcome::Created);
+
+    nlohmann::json lastCase;
+    nlohmann::json lastAgent;
+    int overlapping = 0;
+    std::int64_t acknowledged = 0;
+    std::int64_t editorRequests = 0;
+    for (int round = 0; round < ROUNDS; ++round)
+    {
+        SCOPED_TRACE(round);
+        const auto doc = agentDoc(static_cast<std::uint64_t>(round + 2), "round-" + std::to_string(round));
+        std::atomic<int> ready {0};
+        std::atomic<bool> go {false};
+        std::atomic<bool> stop {false};
+        std::atomic<bool> agentDone {false};
+        std::atomic<bool> editing {false};
+        std::atomic<bool> editorDone {false};
+        // Both wait for the release; a stop without it (the test body left early) ends them without a request.
+        const auto released = [&]
+        {
+            ++ready;
+            while (!go.load() && !stop.load())
+            {
+                std::this_thread::yield();
+            }
+            return go.load();
+        };
+        std::vector<Edit> edits;
+        std::vector<nlohmann::json> sent;
+        std::optional<Submit> submit;
+        std::optional<Outcome<OpResult>> result;
+        Span agentSpan;
+        {
+            StoppingThread editor(
+                stop,
+                [&]
+                {
+                    if (!released())
+                    {
+                        editorDone.store(true);
+                        return;
+                    }
+                    do
+                    {
+                        const nlohmann::json kept = {
+                            {"status", "round-" + std::to_string(round) + "-" + std::to_string(edits.size())},
+                            {"by", "editor"}};
+                        Edit edit {};
+                        edit.span.start = std::chrono::steady_clock::now();
+                        editing.store(true);
+                        edit.status = editCase(m_index, id, kept);
+                        edit.span.end = std::chrono::steady_clock::now();
+                        edits.push_back(edit);
+                        sent.push_back(kept);
+                    } while (!agentDone.load() && !stop.load());
+                    editorDone.store(true);
+                });
+            StoppingThread agent(stop,
+                                 [&]
+                                 {
+                                     if (released())
+                                     {
+                                         // The editor's first request has started before the agent submit.
+                                         while (!editing.load() && !stop.load())
+                                         {
+                                             std::this_thread::yield();
+                                         }
+                                         agentSpan.start = std::chrono::steady_clock::now();
+                                         submit = writer->submit(
+                                             caseWrite(m_index, id, doc, static_cast<std::uint64_t>(round + 2)));
+                                         if (submit->accepted)
+                                         {
+                                             result = submit->ticket.wait(after(indexer_client::testing::scaled(60s)));
+                                         }
+                                         agentSpan.end = std::chrono::steady_clock::now();
+                                     }
+                                     agentDone.store(true);
+                                 });
+            while (ready.load() < 2)
+            {
+                std::this_thread::yield();
+            }
+            go.store(true); // The barrier: the first edit starts now, the agent submit right after it.
+            // Leaving the scope sets `stop`: wait for both to end on their own first.
+            while (!agentDone.load() || !editorDone.load())
+            {
+                std::this_thread::yield();
+            }
+        } // Both joined.
+        ASSERT_TRUE(submit.has_value());
+        ASSERT_TRUE(submit->accepted) << submit->reason;
+        ASSERT_TRUE(result.has_value());
+        ASSERT_TRUE(result->ok()) << toString(result->cause);
+        EXPECT_EQ(result->value.status, Status::Ok) << toString(result->value.cause) << " " << result->value.reason;
+        EXPECT_EQ(result->value.outcome, ItemOutcome::Updated) << "every agent write applied";
+        ASSERT_FALSE(edits.empty()) << "at least one edit per round";
+        for (std::size_t i = 0; i < edits.size(); ++i)
+        {
+            ASSERT_TRUE(edits[i].status == 200 || edits[i].status == 409) << "edit " << i << ": " << edits[i].status;
+            if (edits[i].status == 200)
+            {
+                ++acknowledged;
+                lastCase = sent[i];
+            }
+        }
+        editorRequests += static_cast<std::int64_t>(edits.size());
+        overlapping += editorCovered(agentSpan, edits) ? 1 : 0;
+        lastAgent = doc;
+    }
+    ASSERT_GT(acknowledged, 0) << "no edit acknowledged";
+    std::int64_t version = 0;
+    const auto source = getSource(m_index, id, &version);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(*source, withCase(lastAgent, lastCase)) << "the agent's data and the editor's last wazuh.case";
+    EXPECT_EQ(version, 1 + ROUNDS + acknowledged)
+        << "no write lost: the seed, every agent write, every acknowledged edit";
+    const auto conflicts = bucketOf(client->metrics()).retries[static_cast<std::size_t>(RetryCause::VersionConflict)];
+    std::cout << MEASURE << "conflict_absorbed.rounds=" << ROUNDS << " overlapping_rounds=" << overlapping
+              << " editor_requests=" << editorRequests << " editor_acknowledged=" << acknowledged
+              << " client_visible_409=" << conflicts << "\n";
+    RecordProperty("overlapping_rounds", std::to_string(overlapping));
+    RecordProperty("editor_requests", std::to_string(editorRequests));
+    RecordProperty("editor_acknowledged", std::to_string(acknowledged));
+    RecordProperty("client_visible_409", std::to_string(conflicts));
+    EXPECT_GE(overlapping, 1) << "no round had editor traffic in flight over the agent's whole window";
+}
+
+// Observational. The live race: an editor loops `_update` of `wazuh.case` while the agent writes a burst of versioned
+// preserving writes (Retry{3}) of the same `_id`, and a second agent with the Success policy does the same versions.
+// Whether a 409 reached either client is reported, never required. Asserted: every Retry write is Ok with outcome
+// updated, or noop when the other agent had already stored a newer version (the version guard; a conflict is never
+// left to the caller); a Success write is Ok (a 409 kept as such); the stored `state.document_version` is the highest
+// written; and `wazuh.case` is the editor's last acknowledged value.
+TEST_F(OpenSearchPreserve, ConflictWitness)
+{
+    constexpr int WRITES = 300;
+    auto retrying = makeClient("os-case-witness-retry", {retryBucket("inventory")});
+    auto successSpec = retryBucket("inventory");
+    successSpec.onConflict = ConflictPolicy {};
+    auto succeeding = makeClient("os-case-witness-success", {successSpec});
+    ASSERT_NE(retrying, nullptr);
+    ASSERT_NE(succeeding, nullptr);
+    const std::string id = "witness";
+    ASSERT_EQ(submitAndWait(*retrying->writer("inventory"), caseWrite(m_index, id, agentDoc(1, "seed"), 1)).status,
+              Status::Ok);
+
+    std::atomic<bool> done {false};
+    nlohmann::json lastCase;
+    int edits = 0;
+    StoppingThread editor(done,
+                          [&]
+                          {
+                              while (!done.load())
+                              {
+                                  const nlohmann::json kept = {{"status", "edit-" + std::to_string(edits)}};
+                                  if (editCase(m_index, id, kept) == 200)
+                                  {
+                                      lastCase = kept;
+                                      ++edits;
+                                  }
+                              }
+                          });
+    std::vector<Ticket> retryTickets;
+    std::vector<Ticket> successTickets;
+    for (int i = 0; i < WRITES; ++i)
+    {
+        const auto version = static_cast<std::uint64_t>(i + 2);
+        auto r = retrying->writer("inventory")->submit(caseWrite(m_index, id, agentDoc(version, "r"), version));
+        auto s = succeeding->writer("inventory")->submit(caseWrite(m_index, id, agentDoc(version, "s"), version));
+        ASSERT_TRUE(r.accepted && s.accepted) << r.reason << s.reason;
+        retryTickets.push_back(r.ticket);
+        successTickets.push_back(s.ticket);
+    }
+    int successConflicts = 0;
+    int retryNoops = 0;
+    for (const auto& ticket : retryTickets)
+    {
+        const auto result = ticket.wait(after(indexer_client::testing::scaled(120s)));
+        ASSERT_TRUE(result.ok()) << toString(result.cause);
+        EXPECT_EQ(result.value.status, Status::Ok) << toString(result.value.cause) << " " << result.value.reason;
+        EXPECT_TRUE(result.value.outcome == ItemOutcome::Updated || result.value.outcome == ItemOutcome::Noop)
+            << "outcome " << static_cast<int>(result.value.outcome);
+        EXPECT_NE(result.value.httpStatus, 409) << "a Retry write never ends in a conflict";
+        retryNoops += result.value.outcome == ItemOutcome::Noop ? 1 : 0;
+    }
+    for (const auto& ticket : successTickets)
+    {
+        const auto result = ticket.wait(after(indexer_client::testing::scaled(120s)));
+        ASSERT_TRUE(result.ok()) << toString(result.cause);
+        EXPECT_EQ(result.value.status, Status::Ok) << toString(result.value.cause) << " " << result.value.reason;
+        successConflicts += result.value.httpStatus == 409 ? 1 : 0;
+    }
+    editor.join();
+    const auto source = getSource(m_index, id, nullptr);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source->at("state").at("document_version"), WRITES + 1) << "the highest version written is stored";
+    if (edits > 0)
+    {
+        EXPECT_EQ(source->at("wazuh").at("case"), lastCase) << "the editor's last acknowledged wazuh.case";
+    }
+    const auto retryConflicts =
+        bucketOf(retrying->metrics()).retries[static_cast<std::size_t>(RetryCause::VersionConflict)];
+    std::cout << MEASURE << "conflict_witness.writes=" << WRITES << " edits=" << edits << " retry_noops=" << retryNoops
+              << " retry_client_visible_409=" << retryConflicts << " success_client_visible_409=" << successConflicts
+              << "\n";
+    RecordProperty("retry_client_visible_409", std::to_string(retryConflicts));
+    RecordProperty("success_client_visible_409", std::to_string(successConflicts));
 }
 
 TEST_F(OpenSearchBulk, ErrorsFalseOutcomes)

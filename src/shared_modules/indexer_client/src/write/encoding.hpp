@@ -64,8 +64,8 @@ namespace indexer_client::detail::write
     ///   4. Every present path is restored: each intermediate map on its way is copied (new HashMap of the existing
     ///      Map, or a new empty one when absent or not a Map) before the put, and the old value wins over the agent's
     ///      at that path (user wins). An absent path leaves the agent's value (or nothing) in place.
-    ///   With scripted_upsert a missing document runs the script on the upsert (the same document): nothing is
-    ///   restored that was not already there.
+    ///   The document travels once, as params.doc, with an empty upsert `{}`: with scripted_upsert a missing
+    ///   document runs the script on that empty source, which becomes params.doc (no path is present to restore).
     inline constexpr std::string_view PRESERVE_SOURCE =
         "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
         "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
@@ -191,12 +191,14 @@ namespace indexer_client::detail::write
     ///                        the same line with "<SKIP_UNCHANGED_SOURCE>" as its source
     ///   Index + ReplacePreserving
     ///                        {"update":{"_index":"<i>","_id":"<id>"<R>}}\n{"script":{"source":"<PRESERVE_SOURCE>",
-    ///                        "lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":<body>,
-    ///                        "scripted_upsert":true}\n
+    ///                        "lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":{},
+    ///                        "scripted_upsert":true}\n   (the body once; too large for bulk.maxBytes, it may be
+    ///                        admitted as the plain Index line instead: encodeForAdmission, group.hpp)
     ///   IndexVersionedScript + ReplacePreserving
     ///                        {"update":{"_index":"<i>","_id":"<id>"<R>}}\n{"script":{"source":
     ///                        "<PRESERVE_VERSIONED_SOURCE>","lang":"painless","params":{"doc_version":<version>,
-    ///                        "paths":<P>,"doc":<body>}},"upsert":<body>,"scripted_upsert":true}\n
+    ///                        "paths":<P>,"doc":<body>}},"upsert":{},"scripted_upsert":true}\n   (the body once; never
+    ///                        falls back)
     /// <R> = ,"retry_on_conflict":<n> only with an effective ConflictPolicy::Retry (update actions only: an index,
     /// create or delete line with it is a 400 for the whole request); with Success the line is today's (v1 parity).
     /// <P> = the preserved paths in the given order, each as an array of its segments: [["case"],["a","b"]] (the
@@ -208,10 +210,10 @@ namespace indexer_client::detail::write
     /// validated as always and, once the op is valid, the line is found or interned (an invalid index never enters
     /// the table nor the cache). For those kinds `body` is `op.body`
     /// itself, moved in with its buffer and capacity, never copied nor
-    /// re-reserved; for the update kinds and Delete `head` holds every line (the update kinds copy the document twice,
-    /// which is their wire format) and `body` is empty. On success `op.body` is left empty (moved from, or its
-    /// memory freed for the update kinds); the rest of `op` is not consumed. Failures are Cause::InvalidArgument with
-    /// the field first in `reason`
+    /// re-reserved; for the update kinds and Delete `head` holds every line (the update kinds copy the document into
+    /// it: twice for IndexVersionedScript + Replace, once for the preserving writes) and `body` is empty. On success
+    /// `op.body` is left empty (moved from, or its memory freed for the update kinds); the rest of `op` is not
+    /// consumed. Failures are Cause::InvalidArgument with the field first in `reason`
     /// ("index: ...", "id: ...", "version: ...", "body: ...", "mode: ...", "onConflict.retryOnConflict: ..."):
     ///   - unsafe or empty index; missing `_id` where required (Index, Delete, IndexVersionedScript) or present
     ///     where the kind has none (IndexAutoId); for IndexDataStream (optional `_id`) one longer than 512 bytes

@@ -172,6 +172,18 @@ namespace indexer_client::detail::write
         /// The effective ConflictPolicy is Retry: a 409 item goes back to the retry lane. Set before admit,
         /// immutable afterwards (read lock-free by the sender).
         bool conflictRetry {false};
+        /// With conflictRetry: ConflictPolicy::maxConflictRequeues (unset = no cap of its own). Set before admit,
+        /// immutable afterwards; read by Bucket::requeue under the bucket's mutex.
+        std::optional<std::uint32_t> maxConflictRequeues;
+        /// The requeues caused by a 409 of this op (RequeueOp::conflict). Written by Bucket::requeue under the
+        /// bucket's mutex.
+        std::uint32_t conflictRequeues {0};
+        /// Sets conflictRetry and maxConflictRequeues from the op's effective policy (submit, post and Group::add).
+        void applyConflictPolicy(const ConflictPolicy& effective) noexcept
+        {
+            conflictRetry = effective.kind == ConflictPolicy::Kind::Retry;
+            maxConflictRequeues = conflictRetry ? effective.maxConflictRequeues : std::nullopt;
+        }
         /// The group this op belongs to (group.hpp): strong, so its result slot exists at resolution; null for a
         /// plain submit. `groupIndex` = its add position.
         std::shared_ptr<GroupState> group;
@@ -208,6 +220,9 @@ namespace indexer_client::detail::write
     {
         std::shared_ptr<OpState> op;
         LastError lastError;
+        /// Requeued for a 409 of this op that survived the node's retry_on_conflict: counted against
+        /// OpState::maxConflictRequeues (other causes are not).
+        bool conflict {false};
     };
 
     /// How a batch's ops go back to the retry lane. The uses: failover {mayHaveSent, Now}; request 429
@@ -350,6 +365,8 @@ namespace indexer_client::detail::write
             0}; ///< Pinned ops sent to another node once the window ended (counted at dispatch).
         std::uint64_t resolvedOk {0};
         std::uint64_t deduplicated {0}; ///< Of resolvedOk: 409s of dedupOnConflict ops (metrics.hpp DEDUPLICATED).
+        /// Ops admitted as a plain `index` by the preserving fallback (metrics.hpp PRESERVING FALLBACKS).
+        std::uint64_t preservingFallbacks {0};
         std::uint64_t resolvedFailed {0};
         std::uint64_t resolvedDropped {0};
         std::uint64_t retained {0}; ///< Pending + delivered to the sink, not yet resolved.
@@ -545,7 +562,9 @@ namespace indexer_client::detail::write
         /// returns them as exhausted / closed; skips ops already claimed and ops not in the delivered set. Every op
         /// handled takes `lastError` into OpState::last* (one with `cause == None` keeps the op's previous last error).
         /// Charge unchanged. Exhausted: attempts >= maxAttempts or now - firstAttempt >= maxDuration (an unset
-        /// bound never exhausts). A Backoff jitter is drawn once per call, so the ops of one batch stay together.
+        /// bound never exhausts), or a RequeueOp::conflict whose op already has maxConflictRequeues 409-caused requeues
+        /// (conflictRequeues counts only the ones that went back to the lane). A Backoff jitter is drawn once per
+        /// call, so the ops of one batch stay together.
         RequeueResult requeue(std::vector<RequeueOp> ops, const RequeueSpec& spec, TimePoint now);
         /// Clears the dedup flag set by admit / enqueueGroup (the scheduler consumed the notification).
         void clearNotified() noexcept;
@@ -626,6 +645,14 @@ namespace indexer_client::detail::write
         /// `now` (never backwards). The caller takes `now` outside any lock. Called with no lock held; emits the line
         /// itself.
         void noteDedupResponse(std::uint64_t k, TimePoint now, Duration interval);
+        /// An Index + ReplacePreserving op of `index` / `id` was admitted as a plain `index` (encodeForAdmission,
+        /// group.hpp): counts it in preservingFallbacks and logs one WARN naming the bucket, this op's index and `_id`
+        /// (control bytes as '?', each cut at 64 bytes and marked truncated) and how many fallbacks happened
+        /// since the previous WARN (this one included) when no WARN of this kind was logged in the last
+        /// RuntimeConfig::logSummaryInterval (or ever). Only the WARN moves the mark: a run that never pauses warns
+        /// once per interval. Takes `now` and the interval itself, outside the mutex; called with
+        /// no lock held; emits the line itself.
+        void notePreservingFallback(std::string_view index, std::string_view id);
         BucketStats stats() const;
         /// The metrics of this bucket (metrics.hpp BucketMetrics), read under the bucket mutex.
         BucketMetrics metrics() const;
@@ -793,8 +820,9 @@ namespace indexer_client::detail::write
         {
             Quota80,
             Full,
-            Ambiguous,   ///< `charge` holds the ops of the bulk, `httpStatus` its status.
-            Deduplicated ///< `charge` holds the deduplicated ops of the response (noteDedupResponse).
+            Ambiguous,         ///< `charge` holds the ops of the bulk, `httpStatus` its status.
+            Deduplicated,      ///< `charge` holds the deduplicated ops of the response (noteDedupResponse).
+            PreservingFallback ///< `charge` holds the fallbacks since the previous WARN; `index`/`id` the latest op.
         };
         struct EdgeLine final
         {
@@ -802,15 +830,20 @@ namespace indexer_client::detail::write
             std::uint64_t charge {0};
             int httpStatus {0};
             bool responseTooLarge {false}; ///< Ambiguous: the response went over max_response_bytes.
+            std::string index;             ///< PreservingFallback only.
+            std::string id;                ///< PreservingFallback only.
         };
-        /// Queues `line` (m_mutex held); a failed allocation drops the line, never a counter.
-        void pushEdgeLocked(const EdgeLine& line) noexcept;
+        /// Queues `line` (m_mutex held); a failed allocation drops the line, never a counter. Returns whether it was
+        /// queued.
+        bool pushEdgeLocked(const EdgeLine& line) noexcept;
         const std::uint64_t m_threshold80; ///< 80 % and 70 % of quotaBytes, rounded down.
         const std::uint64_t m_threshold70;
         bool m_armed80 {true};
         bool m_armedFull {true};
-        bool m_armedAmbiguous {true};         ///< Cleared by countAmbiguous, set by a 2xx bulk (countBulk).
-        std::optional<TimePoint> m_lastDedup; ///< The latest noteDedupResponse's `now`.
+        bool m_armedAmbiguous {true};                ///< Cleared by countAmbiguous, set by a 2xx bulk (countBulk).
+        std::optional<TimePoint> m_lastDedup;        ///< The latest noteDedupResponse's `now`.
+        std::optional<TimePoint> m_lastFallbackWarn; ///< The `now` of the latest preserving fallback WARN.
+        std::uint64_t m_fallbacksSinceWarn {0};      ///< Preserving fallbacks not reported by a WARN yet.
         std::vector<EdgeLine> m_edgeLines;
         std::atomic<bool> m_edgePending {false};
         LogInterval m_interval; ///< Keys and sample of the current interval (totals come from m_logMark).
