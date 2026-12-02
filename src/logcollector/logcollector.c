@@ -2785,10 +2785,6 @@ STATIC void w_save_file_status() {
     if (!written) {
         w_remove_file_status_tmp();
     } else if (rename_ex(LOCALFILE_STATUS_TMP, LOCALFILE_STATUS) != 0) {
-#ifdef WIN32
-        DWORD error = GetLastError();
-        merror(RENAME_ERROR, LOCALFILE_STATUS_TMP, LOCALFILE_STATUS, (int) error, win_strerror(error));
-#endif
         w_remove_file_status_tmp();
     }
 
