@@ -68,7 +68,7 @@ The agent wrapped each event in a JSON object containing a human-readable messag
 
 #### Wazuh 5.0
 
-The agent now forwards the native Windows Event XML exactly as returned by `EvtRender()`, matching the export format of Windows Event Viewer:
+The agent now forwards native Windows Event XML in the format returned by `EvtRender()`, matching the export format of Windows Event Viewer:
 
 ```xml
 <Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
@@ -97,6 +97,7 @@ This change standardizes event data for downstream processing and makes forwarde
 
 !!! note
     This change applies to **Windows agents only**. The `<log_format>eventchannel</log_format>` configuration is unchanged.
+    On the `Security` channel, the agent can fill an empty or `-` `MemberName` with the account name resolved from `MemberSid` at collection time. The SID itself is unchanged.
 
 ---
 
