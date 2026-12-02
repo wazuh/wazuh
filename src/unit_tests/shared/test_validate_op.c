@@ -1307,6 +1307,27 @@ void OS_GetIPv4FromIPv6_empty_group(void **state) {
     assert_int_equal(ret, 0);
 }
 
+void OS_ExpandIPv6_empty_address(void **state) {
+
+    char address[IPSIZE + 1] = {0};
+
+    int ret = OS_ExpandIPv6(address, IPSIZE);
+
+    assert_string_equal("", address);
+    assert_int_equal(ret, OS_INVALID);
+}
+
+void OS_ExpandIPv6_only_separator(void **state) {
+
+    char address[IPSIZE + 1] = {0};
+    strncpy(address, "/", IPSIZE);
+
+    int ret = OS_ExpandIPv6(address, IPSIZE);
+
+    assert_string_equal("/", address);
+    assert_int_equal(ret, OS_INVALID);
+}
+
 /* getDefine_Int_default */
 
 static void write_defines(const char *file, const char *content)
@@ -1554,6 +1575,9 @@ int main(void) {
         cmocka_unit_test(OS_GetIPv4FromIPv6_compile_fail),
         cmocka_unit_test(OS_GetIPv4FromIPv6_match_fail),
         cmocka_unit_test(OS_GetIPv4FromIPv6_empty_group),
+        // Test OS_ExpandIPv6
+        cmocka_unit_test(OS_ExpandIPv6_empty_address),
+        cmocka_unit_test(OS_ExpandIPv6_only_separator),
         // Tests getDefine_Int_default
         cmocka_unit_test_teardown(test_getDefine_Int_default_absent, teardown_defines),
         cmocka_unit_test_teardown(test_getDefine_Int_default_present, teardown_defines),

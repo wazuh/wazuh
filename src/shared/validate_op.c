@@ -647,7 +647,9 @@ int OS_ExpandIPv6(char *ip_address, size_t size)
     memset(&net6, 0, sizeof(net6));
     strncpy(aux_ip, ip_address, IPSIZE);
 
-    if (OS_INVALID == get_ipv6_numeric(strtok_r(aux_ip, "/", &save_ptr), &net6)) {
+    const char *address = strtok_r(aux_ip, "/", &save_ptr);
+
+    if (address == NULL || OS_INVALID == get_ipv6_numeric(address, &net6)) {
         return OS_INVALID;
     }
 
