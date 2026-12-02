@@ -15,11 +15,13 @@
 #include "common/metricNames.hpp"
 #include "indexer/IIndexerConnectorSync.hpp"
 #include "sync/agentSessionLimiter.hpp"
+#include "sync/fullSessionValidator.hpp"
 #include "sync/syncPipeline.hpp"
 #include "vd/IVdScanner.hpp"
 #include "vd/vdScanLane.hpp"
 #include <uds_http_server/IUdsHttpServer.hpp>
 
+#include <cstdint>
 #include <memory>
 
 namespace invsync::endpoints::sync
@@ -86,12 +88,15 @@ namespace invsync::endpoints::sync
         std::shared_ptr<invsync::sync::AgentSessionLimiter> agentSessions;
         /// D28: sessions refused by that cap (sync.agent_busy.total).
         std::shared_ptr<wazuh::metrics::ICounter> agentBusyTotal;
+        /// D34: bytes of Start metadata one session may have stamped into its documents; 0 disables
+        /// the check.
+        std::uint64_t sessionMetadataBudgetBytes {invsync::sync::DEFAULT_SESSION_METADATA_BUDGET_BYTES};
     };
 
     /**
      * @brief Build the endpoint's route handler.
      *
-     * The handler validates on the strand and either rejects inline (400/403/413-at-transport/503)
+     * The handler validates on the strand and either rejects inline (400/403/413/503)
      * or enqueues {request, responder, session} on the pipeline and returns without answering --
      * the transport's deferred-response contract is what makes that safe.
      */

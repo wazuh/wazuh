@@ -70,13 +70,17 @@ Two details worth knowing:
   [Agent-supplied metadata](#agent-supplied-metadata-stats-and-config).
 - The report is stored as it arrives. The module renames no metric and reshapes no module body, so the
   field names in the index are the ones the agent emits, and a metric the agent adds needs no change
-  here, nor in the index template: `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
+  here, nor in the index template. This is by design, and it means the module does not restrict which
+  module names or keys an agent reports: `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
   module or metric it does not declare under `statistics` is mapped by a dynamic template from the type
   of its first value. A metric whose type later changes makes the indexer reject the whole document,
   and the previous one stays; the write is fire-and-forget, so the agent is still answered `200`,
   and the indexer connector logs the rejection as one escaped, size-capped WARNING that names the
   document without quoting it
   (`Error indexing document (type mapper_parsing_exception - reason: '…') - index: 'wazuh-agent-stats', id: '…', document size: … bytes`).
+  Every key mapped this way counts against the index's field limit, which all agents share: once it is
+  reached, a document that brings one more new key is rejected the same way. The same holds for
+  `/config` and `wazuh-agent-config`.
 
 `400` when the body is not a JSON object, when `modules` is missing, is not an object, is empty, or
 holds a module whose body is not an object. The empty case is a rejection on purpose: indexing a
@@ -287,7 +291,7 @@ The body is a FlatBuffers `Message{FullSession}` (see [Schemas](flatbuffers.md))
 
 | `Start.mode` | Accepted payload | What it does |
 |---|---|---|
-| `ModuleDelta` | `SyncData` (values ≥ 1, contexts optional) | Upserts/deletes state documents. Each value maps to one document: `_id` = `{cluster}_{agent}_{id}`, the document is overlaid with authoritative `wazuh.*` fields (agent id/name/version, groups, cluster) so a payload can never impersonate another agent (a non-object value the payload put on one of those paths, such as `"wazuh":"x"`, is replaced), and a positive `version` becomes a versioned upsert. Documents targeting an index outside the allowlist (or writing to the clean-only `wazuh-states-vulnerabilities`), documents missing their `id` (or an upsert missing its `data`), documents whose `_id` would exceed the indexer's 512-byte limit, and upserts whose `data` is not a JSON object, nests deeper than 256 levels or has a dotted member name that would expand into `wazuh.*` — a root name whose first segment is `wazuh` (`"wazuh.agent.id"`) or a dotted name inside `wazuh` (`"agent.id"`), which the indexer would store as a second value of the overlaid field, are skipped with a warning, never failing the request; if everything was skipped the answer is a no-op `200`. |
+| `ModuleDelta` | `SyncData` (values ≥ 1, contexts optional) | Upserts/deletes state documents. Each value maps to one document: `_id` = `{cluster}_{agent}_{id}`, the document is overlaid with authoritative `wazuh.*` fields (agent id/name/version, groups, cluster) so a payload can never impersonate another agent (a non-object value the payload put on one of those paths, such as `"wazuh":"x"`, is replaced), and a positive `version` becomes a versioned upsert. Documents targeting an index outside the allowlist (or writing to the clean-only `wazuh-states-vulnerabilities`), documents missing their `id` (or an upsert missing its `data`), documents whose `_id` would exceed the indexer's 512-byte limit or whose `id` is not valid UTF-8, and upserts whose `data` is not a JSON object, nests deeper than 256 levels or has a dotted member name that would expand into `wazuh.*` — a root name whose first segment is `wazuh` (`"wazuh.agent.id"`) or a dotted name inside `wazuh` (`"agent.id"`), which the indexer would store as a second value of the overlaid field, are skipped with a warning, never failing the request; if everything was skipped the answer is a no-op `200`. |
 | `ModuleDelta` | `Cleans` (items ≥ 1) | Deletes this agent's documents from each named index (deduplicated, allowlisted). A full resync is composed by the agent as two requests: a `Cleans` of the module's indices, then a `ModuleDelta` with the complete dataset. |
 | `ModuleCheck` | `ChecksumModule` | Integrity verification of one index: the server pages this agent's documents in deterministic order, aggregates their checksums (SHA-1), and compares with the declared value — `200` on match, `409` on mismatch, `503` when the indexer answered `5xx` to the read (it asks for `allow_partial_search_results=false`, so a read the indexer cannot answer over every shard is refused instead of returned partial; generic body, no `Retry-After`, never `409`). No retry loop in the session (only the connector's own, which repeats a read answered `502`/`503`/`504` within its retry budget before the `503`): the agent repeats a check answered `409` and full-resyncs once the mismatch is confirmed on every attempt; a `503` ends the check without a verdict, once the agent's sender has spent its attempt budget retrying the same request (one refused check is answered `503` more than once). |
 | `MetadataDelta` / `GroupDelta` | *(none)* | Reconciles agent metadata (or group membership) across the agent's already-indexed documents with one update-by-query, guarded by `global_version` so a stale update can never overwrite a newer one. |
@@ -297,8 +301,8 @@ Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vuln
 synchronously BEFORE indexing (see [Architecture](architecture.md)); only `SyncData` sessions
 scan — a VD-flagged `Cleans`/`ChecksumModule` follows the normal path.
 
-Three structural limits apply to every session, whatever its payload. Each is answered `400` before
-any document is touched:
+Four structural limits apply to every session, whatever its payload. Each is answered before any
+document is touched, `400` for the first three and `413` for the last:
 
 - **No shared objects.** The strings, byte vectors and tables a message reaches may not add up to
   more bytes than the message itself, counting each one at the smallest size it could be encoded in.
@@ -310,6 +314,12 @@ any document is touched:
   multigroup limits), and `Start.index` at most 64 names of at most 255 bytes each.
 - **UTF-8 `Start` strings.** The agent name and version, architecture, hostname, the four OS fields
   and every group name are copied into each indexed document, so each must be valid UTF-8.
+- **Metadata budget.** Because those strings and groups are copied into every upserted document, the
+  bytes they add up to, multiplied by the number of upserts in the session, may not pass
+  [`inventory_sync_server_session_metadata_budget_mb`](configuration.md#wazuh_modulesinventory_sync_server_session_metadata_budget_mb)
+  (1024 MiB by default). Deletes are not counted. A session over it is answered `413` and logged at
+  warning level with the agent id; an agent with ordinary metadata does not come near it (500,000
+  documents with 300 bytes of metadata use 143 MiB).
 
 Re-POSTing any session is idempotent: same `_id`s, same overlay, versioned upserts. That is the
 whole retry contract — there are no acknowledgments and no session state to resume.
@@ -324,8 +334,8 @@ whole retry contract — there are no acknowledgments and no session state to re
 | `409` | `{"error":"version_mismatch","current_version":N}` | a VDFirst/VDSync session whose `feed_offset` is stale; the agent rebuilds and retries with `current_version` (see [vulnerability-scanner's architecture.md](../vulnerability-scanner/architecture.md#feed-update-rescan-scanvd--rescandisconnectedagents)). |
 | `400` | `{"error":"<reason>","code":400}` | has a protocol bug; retrying the same request cannot succeed. |
 | `403` | `{"error":"identity mismatch","code":403}` | claimed an identity that does not match the authenticated one (or a foreign cluster). |
-| `413` | `{"error":...,"code":413}` | declared more bytes than the server's TOTAL in-flight budget; must split the session. |
-| `500` | `{"error":"vulnerability scan failed","code":500}` or `{"error":"Internal error","code":500}` | retries next cycle; the session is not confirmed. After a failed scan nothing was indexed; after a failed flush the indexer rejected items of the batch and other items of it may be stored. |
+| `413` | `{"error":...,"code":413}` | declared more bytes than the server's TOTAL in-flight budget, or its metadata repeated in its documents passes the metadata budget. The agent reports it at warning level and sends the session again on its next cycle; it is refused again while it stays over the limit. |
+| `500` | `{"error":"vulnerability scan failed","code":500}` or `{"error":"Internal error","code":500}` | retries next cycle; the session is not confirmed. After a failed scan nothing was indexed; after a failed flush the indexer rejected items of this session and other items of it may be stored. A session is not failed by a document another session sent: when a flush shared by several sessions is refused for its content, each session is sent again on its own and answered with its own result. |
 | `503` | One deliberately GENERIC body for indexer-unavailable / admission-queue-full / too-many-pending-sessions-for-this-agent / shutting-down (which of them fired is an operator concern, not the agent's — the pipeline, per-agent and VD-capacity gates have their own counters in [`GET /metrics`](metrics.md), `sync.pipeline.shed.total`, `sync.agent_busy.total` and `vd.capacity.503.total`; the transport's byte-budget and connection-cap gates are visible only as the `server.*` levels there, plus the logs). Three cases are the exception, with reason-specific bodies: `"vulnerability feed not ready"` and `"indexer contention"` (`{"error":"indexer contention","code":503,"reason":"version_conflicts"}`: a metadata, groups or deletion by-query ran out of its version-conflict allowance against a competing writer of the same agent's documents — typically a duplicate of this very session, re-sent by the agent after remoted stopped waiting for the first copy, still being applied on this or another node; counted as `sync.indexer.conflict.exhausted`, and the documents already written are consistent) — the two `503`s that carry `Retry-After: <seconds>` — and `"scan capacity exhausted"`. The generic body is also what a `ModuleCheck` session gets when the indexer answered `5xx` to its read (no `Retry-After`; it increments `sync.requests.total.503` and no shed, conflict or flush-failure counter). | retries later; on `Retry-After` it re-sends the same session after the delay. Without it, the agent's HTTPS sender treats the `503` as backpressure and retries within its attempt budget with backoff; if the final `503` reaches the sync protocol it marks the manager as not ready and records a communication error. For a `ModuleCheck` the integrity check ends without a verdict: no resync (only a `409` spends the mismatch-confirmation budget), and the agent tries again at its next periodic check. |
 
 ## `GET /metrics`
@@ -377,7 +387,7 @@ These can be returned on any route, by the transport rather than by a handler:
 | `404` | Unknown path |
 | `405` | Known path, wrong verb. Carries an `Allow` header listing that path's verbs |
 | `411` / `400` (chunked) | Chunked transfer encoding is not supported. `Transfer-Encoding: chunked` without `Content-Length` is answered `411`; sent together with `Content-Length` it is answered `400`, because the HTTP parser refuses that pair while reading the headers. See the [transport's status codes](../utils/uds-http-server/README.md) |
-| `413` | A body declaring more bytes than the total in-flight budget (or over `max_body_size`, when one is explicitly configured), or, on the two `_internal` routes, more than `control_max_body_bytes` |
+| `413` | A body declaring more bytes than the total in-flight budget (or over `max_body_size`, when one is explicitly configured), or, on the two `_internal` routes, more than `control_max_body_bytes`. `POST /stateful` adds its own `413`, from the handler: a session over the metadata budget |
 | `414` | Request target over `max_url_size` |
 | `431` | A header name or value over its cap, or more than 32 header lines |
 | `500` | A route handler threw. The server keeps serving |

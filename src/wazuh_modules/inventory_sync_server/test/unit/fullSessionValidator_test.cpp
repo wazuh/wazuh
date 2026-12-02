@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -389,6 +390,89 @@ TEST(FullSessionValidatorTest, StartListsAtTheirLimitsValidate)
     const auto& session = sessionOf(result);
     EXPECT_EQ(invsync::sync::MAX_START_GROUPS, session.groups.size());
     EXPECT_EQ(invsync::sync::MAX_START_INDICES, session.indices.size());
+}
+
+namespace
+{
+    /// Bytes of Start metadata the default SessionSpec makes staging write into each document: the
+    /// eight strings, the groups, the agent id and the cluster name.
+    std::uint64_t stampedBytesOf(const SessionSpec& spec)
+    {
+        std::uint64_t bytes {spec.agentId.size() + spec.clusterName.size() + spec.agentName.size() +
+                             spec.agentVersion.size() + spec.architecture.size() + spec.hostname.size() +
+                             spec.osname.size() + spec.osplatform.size() + spec.ostype.size() + spec.osversion.size()};
+        for (const auto& group : spec.groups)
+        {
+            bytes += group.size();
+        }
+        return bytes;
+    }
+} // namespace
+
+/**
+ * D34: the Start metadata is copied into every upserted document, so what a session makes the server
+ * write is that metadata times its upserts. Neither factor is refused alone; their product is, with
+ * 413 -- the answer the agent already reads as "too large" and reports.
+ */
+TEST(FullSessionValidatorTest, MetadataTimesDocumentsOverTheBudgetIs413)
+{
+    const SessionSpec spec;
+    const std::vector<invsync::test::ValueSpec> values(10);
+    const auto body = invsync::test::buildSyncDataSession(spec, values);
+    const auto needed = stampedBytesOf(spec) * values.size();
+
+    const auto refused = validateFullSession(body, "001", CLUSTER, needed - 1);
+    const auto& failure = failureOf(refused);
+    EXPECT_EQ(413, failure.status);
+    EXPECT_NE(std::string::npos, failure.detail.find("10 documents")) << failure.detail;
+    EXPECT_EQ(std::string::npos, failure.reason.find_first_of("0123456789"))
+        << "the answer does not carry the manager's budget: " << failure.reason;
+
+    EXPECT_NO_THROW(sessionOf(validateFullSession(body, "001", CLUSTER, needed))) << "the budget is inclusive";
+    EXPECT_NO_THROW(sessionOf(validateFullSession(body, "001", CLUSTER, 0))) << "0 disables the check";
+    EXPECT_NO_THROW(sessionOf(validateFullSession(body, "001", CLUSTER))) << "far under the default budget";
+}
+
+/// D34: a delete carries no document, so it receives no metadata and is not charged for any.
+TEST(FullSessionValidatorTest, DeletesAreNotChargedToTheMetadataBudget)
+{
+    const SessionSpec spec;
+    invsync::test::ValueSpec upsert;
+    invsync::test::ValueSpec removal;
+    removal.operation = invsync::schema::fb::Operation_Delete;
+    const auto body = invsync::test::buildSyncDataSession(spec, {upsert, removal, removal, removal});
+
+    EXPECT_NO_THROW(sessionOf(validateFullSession(body, "001", CLUSTER, stampedBytesOf(spec))));
+    EXPECT_EQ(413, failureOf(validateFullSession(body, "001", CLUSTER, stampedBytesOf(spec) - 1)).status);
+}
+
+/**
+ * D34, the case it exists for: the largest groups list the product allows, repeated in a body of
+ * minimal documents. Within every other limit, and several hundred times its own size at the indexer.
+ */
+TEST(FullSessionValidatorTest, MaximalGroupsUnderManySmallDocumentsAreRefusedByTheDefaultBudget)
+{
+    SessionSpec spec;
+    spec.groups.clear();
+    for (std::size_t i = 0; i < invsync::sync::MAX_START_GROUPS; ++i)
+    {
+        auto name = std::to_string(i);
+        name.resize(invsync::sync::MAX_START_GROUP_NAME_BYTES, 'g');
+        spec.groups.push_back(std::move(name));
+    }
+    invsync::test::ValueSpec small;
+    small.data = "{}";
+    const std::vector<invsync::test::ValueSpec> values(40000, small);
+    const auto body = invsync::test::buildSyncDataSession(spec, values);
+
+    // 40,000 documents x about 32 KiB of groups is over 1.2 GiB from a body of a few MiB.
+    ASSERT_LT(body.size(), std::size_t {8} * 1024 * 1024);
+    EXPECT_EQ(413, failureOf(validateFullSession(body, "001", CLUSTER)).status);
+
+    // The same documents from an agent in one group are a normal inventory.
+    SessionSpec ordinary;
+    const auto ordinaryBody = invsync::test::buildSyncDataSession(ordinary, values);
+    EXPECT_NO_THROW(sessionOf(validateFullSession(ordinaryBody, "001", CLUSTER)));
 }
 
 /**
