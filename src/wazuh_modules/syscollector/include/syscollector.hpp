@@ -167,8 +167,9 @@ class EXPORTED Syscollector final
         /// the expensive thing, and the decision to pay for it belongs where
         /// the cadence is known.
         ///
-        /// @param refresh Containers to re-scan as well, in the same walk.
-        bool scanContainerBaselineDelta(const std::vector<std::string>& refresh = {});
+        /// @param refresh Containers to re-scan as well, in the same walk, each
+        ///                for the tables named.
+        bool scanContainerBaselineDelta(const ContainerTables& refresh = {});
 
         /// Emits DELETED events for exactly these containers' rows.
         /// Counterpart to sweepContainerRowsNotIn(), for when the set that has
@@ -210,10 +211,10 @@ class EXPORTED Syscollector final
         bool notifyDisableCollectorsDataClean();
         void deleteDisableCollectorsData();
 
-        /// Asks the scan thread to re-scan these containers, merged with any
-        /// request it has not served yet. Waits while a scan, sync or recovery
-        /// holds the scan mutex. Linux only.
-        void requestContainerRefresh(const std::vector<std::string>& containerIds);
+        /// Asks the scan thread to re-scan these containers' named tables,
+        /// merged with any request it has not served yet. Waits while a scan,
+        /// sync or recovery holds the scan mutex. Linux only.
+        void requestContainerRefresh(const ContainerTables& containers);
 
         /// A file event inside a container, by process `pid` at `timestampNs`
         /// since boot. On a package lock, the process becomes a holder: the
@@ -410,13 +411,14 @@ class EXPORTED Syscollector final
         /// transactions, so the shared notifyChange/processEvent pipeline computes
         /// deltas and emits stateless + stateful events exactly as for host rows.
         /// See container_baseline_scanner.hpp.
-        /// @param only_these   Containers to inventory; empty means the whole
+        /// @param only_these   Containers to inventory, each for the tables
+        ///                     named; empty means every table of the whole
         ///                     node. A delta pass names what changed.
         /// @param sweep_absent Whether absence from the connector's list may be
         ///                     read as removal. Only true for a whole-node
         ///                     pass: on a partial one, every container not
         ///                     visited looks absent, which is most of them.
-        void scanContainerBaseline(const std::vector<std::string>& only_these = {}, bool sweep_absent = true);
+        void scanContainerBaseline(const ContainerTables& only_these = {}, bool sweep_absent = true);
 
         /// @brief scanContainerBaseline() with the stopping/paused checks and
         /// the ScanGuard that scan() would otherwise have supplied. Used only
@@ -429,7 +431,7 @@ class EXPORTED Syscollector final
         /// @param refresh    Containers to re-scan on request; ignored by a
         ///                   whole-node pass, which walks them anyway.
         /// @return Whether the pass ran: false when stopping or paused.
-        bool runContainerBaselinePass(bool delta_only = false, const std::vector<std::string>& refresh = {});
+        bool runContainerBaselinePass(bool delta_only = false, const ContainerTables& refresh = {});
 
         /// @brief Delete the rows of every container in the DB but absent from
         /// `keep`, emitting DELETED events. `keep` is the set that still
@@ -441,9 +443,9 @@ class EXPORTED Syscollector final
         /// @return Whether the scan ran: false when stopping or paused.
         bool scan();
         /// Takes the refresh requests for a pass about to run.
-        std::vector<std::string> takeRefreshPending();
+        ContainerTables takeRefreshPending();
         /// Puts back requests a pass that did not run was handed.
-        void restoreRefreshPending(const std::vector<std::string>& containerIds);
+        void restoreRefreshPending(const ContainerTables& containers);
         /// Hands the containers that are due to the scan thread.
         void freshnessTick();
         /// Runs freshnessTick() every m_freshnessBusyTick while a lock has
@@ -1026,9 +1028,10 @@ class EXPORTED Syscollector final
         // branches of syncLoop consult it; the coupled branch, which is the
         // default, once did not, so the watcher ran and changed nothing.
         std::atomic<bool>                                                        m_containerScanRequested;
-        // Containers requestContainerRefresh() asked to re-scan and no pass has
-        // served yet. Guarded by m_refreshMutex, taken inside m_scan_mutex.
-        std::set<std::string>                                                    m_refreshPending;
+        // Containers requestContainerRefresh() asked to re-scan, and their
+        // tables, that no pass has served yet. Guarded by m_refreshMutex, taken
+        // inside m_scan_mutex.
+        ContainerTables                                                          m_refreshPending;
         std::mutex                                                               m_refreshMutex;
         std::atomic<bool>                                                        m_refreshRequested;
         // The freshness control thread's state, all under m_freshnessMutex:

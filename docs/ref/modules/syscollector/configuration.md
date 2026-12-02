@@ -212,8 +212,9 @@ How often every container is inventoried, independent of the wodle's `interval`.
 ### Package changes inside a container
 
 When container inventory and `<packages>` are both enabled, installing,
-upgrading or removing a package inside a container refreshes that container's
-inventory without waiting for the `interval`. A package manager locks its
+upgrading or removing a package inside a container re-reads that container's
+packages, OS record and services without waiting for the `interval`; its other
+tables are not read again. A package manager locks its
 database while it writes it (dpkg and apt, apk, and rpm with dnf, yum and
 microdnf), and the container is refreshed as soon as the process that took the
 lock exits: for apt, `apt-get` itself rather than the `dpkg` runs it starts.

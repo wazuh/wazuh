@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -17,6 +18,17 @@ using wazuh::container_baseline::MonitoredPath;
 using wazuh::container_baseline::RunFimDbsyncBaseline;
 using wazuh::container_baseline::RunFimDbsyncBaselineForContainer;
 using wazuh::container_baseline::RunSyscollectorDbsyncBaseline;
+using wazuh::container_baseline::RunSyscollectorDbsyncBaselineForContainers;
+
+static_assert(CB_CLASS_PROCESSES == wazuh::container_baseline::SCAN_PROCESSES, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_PORTS == wazuh::container_baseline::SCAN_PORTS, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_ACCOUNTS == wazuh::container_baseline::SCAN_ACCOUNTS, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_PACKAGES == wazuh::container_baseline::SCAN_PACKAGES, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_OS == wazuh::container_baseline::SCAN_OS, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_NETWORK == wazuh::container_baseline::SCAN_NETWORK, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_SERVICES == wazuh::container_baseline::SCAN_SERVICES, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_HARDWARE == wazuh::container_baseline::SCAN_HARDWARE, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_CLASS_ALL == wazuh::container_baseline::SCAN_ALL, "CB_CLASS_* mirror SCAN_*");
 
 namespace {
 
@@ -177,6 +189,7 @@ extern "C" int cbaseline_run_syscollector_dbsync(const char*                conn
 
 extern "C" int cbaseline_run_syscollector_dbsync_for(const char*                connector_socket_path,
                                                      const char* const*         container_ids,
+                                                     const unsigned int*        classes,
                                                      int                        container_count,
                                                      cb_dbsync_row_sink_t       sink,
                                                      cb_container_context_sink_t context_sink,
@@ -191,21 +204,23 @@ extern "C" int cbaseline_run_syscollector_dbsync_for(const char*                
     // about the connector. Nothing was baselined either way.
     if (container_ids == nullptr || container_count <= 0) return 0;
 
-    std::vector<std::string> ids;
-    ids.reserve(static_cast<std::size_t>(container_count));
+    // Masks are taken in the same pass that drops unusable ids, so they stay
+    // with their container.
+    std::map<std::string, unsigned> wanted;
 
     for (int i = 0; i < container_count; ++i)
     {
         if (container_ids[i] != nullptr && container_ids[i][0] != '\0')
         {
-            ids.emplace_back(container_ids[i]);
+            const unsigned mask = wazuh::container_baseline::NormalizeScanClasses(classes ? classes[i] : 0u);
+            wanted[container_ids[i]] |= mask;
         }
     }
 
-    if (ids.empty()) return 0;
+    if (wanted.empty()) return 0;
 
     return RunSyscollectorDbsyncBaselineForContainers(
-        connector_socket_path, ids, MakeRowSink(sink, user_data), MakeStatusSink(status_sink, user_data),
+        connector_socket_path, wanted, MakeRowSink(sink, user_data), MakeStatusSink(status_sink, user_data),
         MakeContextSink(context_sink, user_data));
 }
 

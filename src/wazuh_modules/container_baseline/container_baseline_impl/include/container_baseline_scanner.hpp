@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -151,6 +152,24 @@ int RunFimDbsyncBaseline(const std::string&                connector_socket_path
                           const std::function<void()>&      rate_limit = {},
                           const ContainerContextSink&      context_sink = {});
 
+/// @brief The tables a Syscollector walk reads, as a bitmask. Mirrors
+/// CB_CLASS_* in container_baseline.h (checked where both are visible).
+inline constexpr unsigned SCAN_PROCESSES = 1u << 0;
+inline constexpr unsigned SCAN_PORTS     = 1u << 1;
+inline constexpr unsigned SCAN_ACCOUNTS  = 1u << 2;
+inline constexpr unsigned SCAN_PACKAGES  = 1u << 3;
+inline constexpr unsigned SCAN_OS        = 1u << 4;
+inline constexpr unsigned SCAN_NETWORK   = 1u << 5;
+inline constexpr unsigned SCAN_SERVICES  = 1u << 6;
+inline constexpr unsigned SCAN_HARDWARE  = 1u << 7;
+inline constexpr unsigned SCAN_ALL       = (1u << 8) - 1u;
+
+/// @brief 0, or a bit this build has no name for, means everything.
+[[nodiscard]] inline unsigned NormalizeScanClasses(unsigned classes)
+{
+    return (classes == 0 || (classes & ~SCAN_ALL) != 0) ? SCAN_ALL : classes;
+}
+
 /// @brief Run the Syscollector inventory baseline (processes, ports, users,
 /// groups, packages, os, interfaces, addresses, routes, services, hardware) for
 /// every container currently known to container_instances, emitting raw dbsync
@@ -251,11 +270,15 @@ int RunFimDbsyncBaselineForContainerFrom(const ContainerDiscoverer&        disco
 
 /// @brief Syscollector inventory baseline over an explicit container list and
 /// PID index. See RunFimDbsyncBaselineFrom().
+///
+/// `classes_for` names the tables to read for each container (SCAN_*); empty
+/// reads all of them. A table outside a container's mask gets no rows.
 int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                        const PidIndex&            pids,
                                        const DbsyncRowSink&       sink,
                                        const ContainerStatusSink& status_sink = {},
-                                       const ContainerContextSink&      context_sink = {});
+                                       const ContainerContextSink&      context_sink = {},
+                                       const std::function<unsigned(const std::string&)>& classes_for = {});
 
 /// @brief Syscollector inventory baseline for ONLY the named containers.
 ///
@@ -268,15 +291,15 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
 /// is an ordinary race, not an error, and its removal arrives through the delta
 /// in its own right.
 ///
+/// `container_classes` maps each id to the tables to read for it (SCAN_*).
 /// Row contiguity and one-status-per-container hold exactly as for the
-/// whole-node variant: this selects which containers are visited and changes
-/// nothing about how each is walked.
+/// whole-node variant.
 ///
 /// @return Number of containers baselined, or **-1 when the connector could not
 ///         be reached** — which callers MUST NOT read as "none of those
 ///         containers exist any more".
-int RunSyscollectorDbsyncBaselineForContainers(const std::string&              connector_socket_path,
-                                                const std::vector<std::string>& container_ids,
+int RunSyscollectorDbsyncBaselineForContainers(const std::string&                     connector_socket_path,
+                                                const std::map<std::string, unsigned>& container_classes,
                                                 const DbsyncRowSink&            sink,
                                                 const ContainerStatusSink&      status_sink = {},
                                                 const ContainerContextSink&      context_sink = {});
