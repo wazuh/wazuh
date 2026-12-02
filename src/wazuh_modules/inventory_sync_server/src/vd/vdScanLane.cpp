@@ -469,6 +469,11 @@ namespace invsync::vd
             const auto unchanged =
                 m_scanner->feedReady() ? indexer::UnchangedDocument::Write : indexer::UnchangedDocument::Skip;
             sync::ProcessOutcome staging;
+            // Documents the indexer rejected (a mapping error, say) do not stop the scan: it reads the
+            // session, not the indexer, and the same documents would be rejected on every re-send, so
+            // stopping here would leave the agent without findings until they change. The session still
+            // gets the failure answer, after the scan, as when the inventory was indexed after it.
+            bool documentsRejected {false};
             try
             {
                 staging =
@@ -481,10 +486,6 @@ namespace invsync::vd
             }
             catch (const std::exception& e)
             {
-                LOGFN_WARN(logFn(),
-                           "Indexing the inventory of agent %s failed: %s. Nothing was scanned; the agent will retry.",
-                           item.session.agentId.c_str(),
-                           e.what());
                 try
                 {
                     connector.flush(); // drain any partial staging; the re-POST overwrites it
@@ -492,17 +493,32 @@ namespace invsync::vd
                 catch (...)
                 {
                 }
-                respondConnectorFailure(item, connector);
-                // Same contract as respondFeedNotReady(): the reset keeps finish(0, "") from counting
-                // a bogus sync.requests.total.other / duplicate lane-time sample.
-                item.responder.reset();
-                finish(0, "");
-                continue;
+                const auto* typed = dynamic_cast<const indexer::ConnectorError*>(&e);
+                documentsRejected = typed && typed->cause() == indexer::ConnectorError::Cause::DocumentRejected;
+                if (!documentsRejected)
+                {
+                    LOGFN_WARN(logFn(),
+                               "Indexing the inventory of agent %s failed: %s. Nothing was scanned; the agent will "
+                               "retry.",
+                               item.session.agentId.c_str(),
+                               e.what());
+                    respondConnectorFailure(item, connector);
+                    // Same contract as respondFeedNotReady(): the reset keeps finish(0, "") from counting
+                    // a bogus sync.requests.total.other / duplicate lane-time sample.
+                    item.responder.reset();
+                    finish(0, "");
+                    continue;
+                }
+                LOGFN_WARN(logFn(),
+                           "The indexer rejected part of the inventory of agent %s: %s. The vulnerability scan still "
+                           "runs; the session is answered as failed and the agent will retry.",
+                           item.session.agentId.c_str(),
+                           e.what());
             }
 
             // A protocol error (an operation outside the enum) staged nothing and is final: the
             // re-sent session would be refused the same way, so there is nothing to scan for.
-            if (staging.status != 200)
+            if (!documentsRejected && staging.status != 200)
             {
                 finish(staging.status, staging.body);
                 continue;
@@ -617,6 +633,14 @@ namespace invsync::vd
             else
             {
                 m_scansOk->add();
+            }
+
+            if (documentsRejected)
+            {
+                respondConnectorFailure(item, connector);
+                item.responder.reset();
+                finish(0, "");
+                continue;
             }
 
             finish(staging.status, staging.body);
