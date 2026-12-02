@@ -48,7 +48,7 @@ TEST(IndexerSyncSeamTest, EverySeamMethodIsObservableThroughTheInterface)
     IIndexerConnectorSync& seam = fake;
 
     seam.bulkIndex("id-1", "idx-a", R"({"k":1})");
-    seam.bulkIndex("id-2", "idx-a", "{}", "7");
+    seam.bulkIndex("id-2", "idx-a", "{}", "7", invsync::indexer::UnchangedDocument::Skip);
     seam.bulkDelete("id-3", "idx-b");
     seam.deleteByQuery("idx-b", "001", "cluster01");
     seam.executeUpdateByQuery({"idx-a", "idx-b"}, nlohmann::json {{"query", "q"}});
@@ -160,7 +160,7 @@ namespace
             run();
         }
 
-        void bulkIndex(std::string_view, std::string_view, std::string_view, std::string_view)
+        void bulkIndex(std::string_view, std::string_view, std::string_view, std::string_view, ::UnchangedDocument)
         {
             run();
         }
@@ -343,7 +343,8 @@ TEST(IndexerConnectorSyncAdapterTest, WriteFailuresKeepTheirCategoryCause)
         ASSERT_TRUE(indexCause.has_value());
         EXPECT_EQ(row.expected, *indexCause) << "bulkIndex";
 
-        const auto versionedCause = causeOfFailure([&] { seam.bulkIndex("id", "idx", "{}", "1"); });
+        const auto versionedCause =
+            causeOfFailure([&] { seam.bulkIndex("id", "idx", "{}", "1", invsync::indexer::UnchangedDocument::Write); });
         ASSERT_TRUE(versionedCause.has_value());
         EXPECT_EQ(row.expected, *versionedCause) << "bulkIndex with a version";
 

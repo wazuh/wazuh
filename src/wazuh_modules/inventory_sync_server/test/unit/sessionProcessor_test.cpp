@@ -144,7 +144,33 @@ TEST_F(SessionProcessorTest, StagesUpsertsAndDeletesWithTheHistoricalIdAndOverla
     EXPECT_EQ("bulkDelete", std::get<0>(ops[2]));
     EXPECT_EQ("test-cluster_001_doc-3", std::get<1>(ops[2]));
 
+    // Without an explicit choice, the versioned write stores identical documents again.
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              events->unchangedModes());
+
     EXPECT_EQ(0, events->m_syncFlushes.load()) << "staging must not flush; the batch owns the flush";
+}
+
+TEST_F(SessionProcessorTest, TheUnchangedDocumentChoiceReachesEveryVersionedWrite)
+{
+    ValueSpec first;
+    first.id = "doc-1";
+    first.version = 3;
+    ValueSpec second = first;
+    second.id = "doc-2";
+    ValueSpec unversioned;
+    unversioned.id = "doc-3";
+
+    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {first, second, unversioned}));
+    const auto outcome = processor.stageBulk(
+        prepared.session, connector, SessionProcessor::Staging::First, invsync::indexer::UnchangedDocument::Skip);
+
+    EXPECT_EQ(200, outcome.status);
+    ASSERT_EQ(3U, events->syncOps().size());
+    // The unversioned value is a plain index operation, which has no choice to make.
+    EXPECT_EQ((std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Skip,
+                                                                 invsync::indexer::UnchangedDocument::Skip}),
+              events->unchangedModes());
 }
 
 TEST_F(SessionProcessorTest, PerDocumentProblemsAreSkippedNotFailed)

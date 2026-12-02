@@ -220,7 +220,9 @@ TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyIsIndexedThenAnswered503W
 
     SessionSpec spec;
     spec.option = invsync::test::fb::Option_VDFirst;
-    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}})), responder);
+    invsync::test::ValueSpec value;
+    value.version = 2;
+    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {value})), responder);
 
     const auto response = responder->await();
     EXPECT_EQ(503, response.status);
@@ -239,6 +241,9 @@ TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyIsIndexedThenAnswered503W
     const auto ops = fixture.events->syncOps();
     ASSERT_EQ(1U, ops.size()) << "the inventory is indexed, the scan is not run";
     EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
+    // The agent re-sends this session unchanged until the feed loads: identical documents are skipped.
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Skip},
+              fixture.events->unchangedModes());
 }
 
 TEST(SyncEndpointTest, AVDSessionWithTheFeedReadyRidesTheScanLane)
@@ -248,7 +253,9 @@ TEST(SyncEndpointTest, AVDSessionWithTheFeedReadyRidesTheScanLane)
 
     SessionSpec spec;
     spec.option = invsync::test::fb::Option_VDSync;
-    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}})), responder);
+    invsync::test::ValueSpec value;
+    value.version = 2;
+    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {value})), responder);
 
     const auto response = responder->await();
     EXPECT_EQ(200, response.status);
@@ -256,6 +263,9 @@ TEST(SyncEndpointTest, AVDSessionWithTheFeedReadyRidesTheScanLane)
     ASSERT_EQ(2U, ops.size());
     EXPECT_EQ("bulkIndex", std::get<0>(ops[0])) << "the inventory is indexed before the scan";
     EXPECT_EQ("scan", std::get<0>(ops[1]));
+    // With the feed ready the session is written like any other: no document comparison.
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              fixture.events->unchangedModes());
 }
 
 TEST(SyncEndpointTest, AVDSessionAgainstAFullLaneGets503ScanCapacity)
