@@ -4,7 +4,7 @@ The harness deliberately does not start the vulnerability scanner facade; the
 server's scanner seam then reports the feed ready and answers every scan as a
 legitimate skip -- so a VD session still rides the scan lane and MUST index its
 inventory and answer 200 (the same thing production does when the scanner is
-disabled). The scan-gating rows (failed scan -> 500 and nothing indexed) are
+disabled). The scan-gating rows (failed scan -> 500 with the inventory indexed) are
 pinned by the unit suite with an injectable scanner; the feed-download 503 +
 Retry-After path is exercised by the vulnerability-detection integration
 workflow, which runs this same server WITH the real scanner.

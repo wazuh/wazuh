@@ -76,7 +76,7 @@ namespace
         return std::nullopt;
     }
 
-    // The one 503 told apart from the rest (syncEndpoint.cpp, vdScanLane.cpp): the manager's
+    // The one 503 told apart from the rest (vdScanLane.cpp): the manager's
     // vulnerability feed is still loading, which every new manager answers for a while.
     bool isFeedNotReadyBody(std::string_view body)
     {

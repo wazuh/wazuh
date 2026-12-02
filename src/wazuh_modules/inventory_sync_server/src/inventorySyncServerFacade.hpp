@@ -1380,7 +1380,7 @@ namespace invsync
         std::shared_ptr<invsync::vd::AgentInFlightRegistry> m_agentRegistry;
         /// The scan lane's seam over the vulnerability scanner; the endpoint's feed gate reads it.
         std::shared_ptr<invsync::vd::IVdScanner> m_vdScanner;
-        /// The D22 scan lane for VD sessions: scan -> (ok) -> index -> respond.
+        /// The D22 scan lane for VD sessions: index -> feed and offset checks -> scan -> respond.
         std::shared_ptr<invsync::vd::VdScanLane> m_vdScanLane;
         /// This server's registration in the scanner's neutral coordination registry.
         std::shared_ptr<invsync::vd::ServerScanCoordinator> m_scanCoordinator;
