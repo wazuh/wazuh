@@ -4749,8 +4749,18 @@ bool w_win_reparse_tag_is_plain(DWORD tag) {
 }
 
 bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd) {
+    if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return false;
+    }
+
+    // A directory is walked only through the Microsoft tags that hold their own content, as cldir_ex_ignore()
+    // does: a third-party filter could redirect one without setting the name surrogate bit.
+    if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return !w_win_reparse_tag_is_plain(fd->dwReserved0);
+    }
+
     // The name surrogate bit is what marks a tag as standing for another named entity.
-    return (fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && IsReparseTagNameSurrogate(fd->dwReserved0);
+    return IsReparseTagNameSurrogate(fd->dwReserved0);
 }
 
 // Lookup errors after which nothing is behind the name: missing, a file where a directory is expected, or a name
@@ -4818,8 +4828,8 @@ int w_win_path_has_link(const char * path, size_t skip) {
             if (!w_win_lookup_missing(error)) {
                 errno = w_win32_to_errno(error);
                 result = -1;
-            } else if (path[strspn(path + end, "\\/") + end] != '\0') {
-                // A missing directory could be created as a link before the path is opened, so the caller is told.
+            } else {
+                // A missing component could be created as a link before the path is opened, so the caller is told.
                 result = 2;
             }
 
@@ -4836,6 +4846,47 @@ int w_win_path_has_link(const char * path, size_t skip) {
 
     os_free(prefix);
     return result;
+}
+
+int w_win_dir_id(const char * path, bool follow, w_win_file_id_t * id) {
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD error;
+    HANDLE hDir;
+    wchar_t * wide;
+
+    if (wide = auto_to_wide(path), !wide) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Attribute access only, shared in full: nobody else is kept from renaming or deleting the directory.
+    hDir = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | (follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT), NULL);
+    os_free(wide);
+
+    if (hDir == INVALID_HANDLE_VALUE) {
+        errno = w_win32_to_errno(GetLastError());
+        return -1;
+    }
+
+    if (!GetFileInformationByHandle(hDir, &info)) {
+        error = GetLastError();
+        CloseHandle(hDir);
+        errno = w_win32_to_errno(error);
+        return -1;
+    }
+
+    CloseHandle(hDir);
+
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+
+    id->volume = info.dwVolumeSerialNumber;
+    id->index_high = info.nFileIndexHigh;
+    id->index_low = info.nFileIndexLow;
+    return 0;
 }
 
 /**

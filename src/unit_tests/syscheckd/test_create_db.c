@@ -3602,9 +3602,12 @@ static void test_fim_directory_checked(void **state) {
     directory_t configuration = { .path = "c:\\mon" };
     int ret;
 
-    // Once the listing is open, the path below the monitored directory is checked again, then listed.
+    // Once the listing is open, the path below the monitored directory is checked again and the identity of the
+    // directory itself is taken, then it is listed. "." and ".." are not checked against it.
     expect_listing(L"c:\\mon\\a\\sub\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
     expect_w_win_path_has_link("c:\\mon\\a\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\a\\sub", false, 7);
+    expect_find_next_entry("..", FILE_ATTRIBUTE_DIRECTORY, 0);
     expect_listing_end();
 
     ret = fim_directory("c:\\mon\\a\\sub", &evt_data, &configuration, NULL, NULL);
@@ -3625,6 +3628,105 @@ static void test_fim_directory_became_link(void **state) {
                   "(6382): Skipping 'c:\\mon\\sub': junctions and symbolic links are not followed.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_moved(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // A directory above it is gone, and could be created again as a link: the listing is dropped before any entry
+    // is read, and its stored entries are not kept.
+    expect_listing(L"c:\\mon\\a\\sub\\*", "secret.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\a\\sub", strlen("c:\\mon"), 2);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6383): Directory 'c:\\mon\\a\\sub' was moved or replaced while it was being listed: the rest of "
+                  "its entries are not checked.");
+
+    ret = fim_directory("c:\\mon\\a\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+}
+
+static void test_fim_directory_moved_before_id(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Gone between the check and the lookup of its identity.
+    expect_listing(L"c:\\mon\\sub\\*", "secret.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id_error("c:\\mon\\sub", false, ENOENT);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced while it was being listed: the rest of "
+                  "its entries are not checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_id_failed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Its identity cannot be taken: skipped as one that cannot be checked, with its stored entries kept.
+    expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id_error("c:\\mon\\sub", false, EACCES);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "symbolic links (13): 'Permission denied'. The entries stored for it are kept.");
+    expect_fim_db_file_pattern_search("c:\\mon\\sub\\%", FIMDB_OK);
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_replaced_while_listed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Before each entry, the path must still lead to the directory being listed. Here it does for the first entry,
+    // and not for the second one (renamed, with a junction created at its path): the listing stops there.
+    expect_listing(L"c:\\mon\\sub\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\sub", false, 7);
+    expect_find_next_entry("j", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+    expect_w_win_dir_id("c:\\mon\\sub", true, 7);
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6382): Skipping 'c:\\mon\\sub\\j': junctions and symbolic links are not followed.");
+    expect_find_next_entry("secret.txt", FILE_ATTRIBUTE_NORMAL, 0);
+    expect_w_win_dir_id("c:\\mon\\sub", true, 8);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced while it was being listed: the rest of "
+                  "its entries are not checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_third_party_dir_tag(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // A directory with a third-party reparse tag is not walked into, even without the name surrogate bit.
+    expect_listing(L"c:\\mon\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
+    expect_find_next_entry("filter", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, 0x00001234);
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6382): Skipping 'c:\\mon\\filter': junctions and symbolic links are not followed.");
+    expect_listing_end();
+
+    ret = fim_directory("c:\\mon", &evt_data, &configuration, NULL, NULL);
     assert_int_equal(ret, 0);
 }
 
@@ -4361,8 +4463,9 @@ static void test_fim_db_remove_link_entry_similar_name(void **state) {
     directory_t mon = { .path = "c:\\mon" };
     get_data_ctx ctx = { .event = &evt_data, .config = &mon, .path = "c:\\mon\\my_dir" };
 
-    // '_' in the LIKE pattern matches 'x': the entry is not below the link, so nothing is looked up or reported.
-    fim_db_remove_link_entry("c:\\mon\\myxdir\\file.txt", &ctx);
+    // A name that only starts with the link's one is not below it. The search does not return it; the callback
+    // does not report it either.
+    fim_db_remove_link_entry("c:\\mon\\my_dirx\\file.txt", &ctx);
 }
 
 static void test_fim_db_collect_kept_path(void **state) {
@@ -5311,6 +5414,11 @@ int main(void) {
         cmocka_unit_test(test_fim_directory_link_not_followed),
         cmocka_unit_test(test_fim_directory_checked),
         cmocka_unit_test(test_fim_directory_became_link),
+        cmocka_unit_test(test_fim_directory_moved),
+        cmocka_unit_test(test_fim_directory_moved_before_id),
+        cmocka_unit_test(test_fim_directory_id_failed),
+        cmocka_unit_test(test_fim_directory_replaced_while_listed),
+        cmocka_unit_test(test_fim_directory_third_party_dir_tag),
         cmocka_unit_test(test_fim_directory_check_failed),
         cmocka_unit_test(test_fim_directory_check_failed_scan),
         cmocka_unit_test(test_fim_directory_root_not_checked),

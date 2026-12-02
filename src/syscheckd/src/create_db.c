@@ -711,8 +711,9 @@ void fim_db_remove_link_entry(void * data, void * ctx) {
     get_data_ctx *ctx_data = (get_data_ctx *)ctx;
     const size_t len = strlen(ctx_data->path);
 
-    // Only entries below the link: the link itself is reported by the caller.
-    if (strncmp(path, ctx_data->path, len) != 0 || path[len] != PATH_SEP) {
+    // Only entries below the link: the link itself is reported by the caller. The search already returns only
+    // those; this guards the delete events.
+    if (strncasecmp(path, ctx_data->path, len) != 0 || path[len] != PATH_SEP) {
         return;
     }
 
@@ -739,7 +740,11 @@ void fim_db_collect_kept_path(void * data, void * ctx) {
         return;
     }
 
-    os_realloc(kept->paths, (kept->count + 1) * sizeof(char *), kept->paths);
+    if (kept->count == kept->capacity) {
+        kept->capacity = kept->capacity ? kept->capacity * 2 : 16;
+        os_realloc(kept->paths, kept->capacity * sizeof(char *), kept->paths);
+    }
+
     os_strdup(path, kept->paths[kept->count]);
     kept->count++;
 }
@@ -769,7 +774,7 @@ void fim_db_keep_entry(void * data, void * ctx) {
  * @param dbsync_txn Scan transaction.
  */
 static void fim_db_keep_entries_below(const char *dir, const directory_t *configuration, TXN_HANDLE dbsync_txn) {
-    fim_kept_paths_t kept = { .config = configuration, .paths = NULL, .count = 0 };
+    fim_kept_paths_t kept = { .config = configuration, .paths = NULL, .count = 0, .capacity = 0 };
     callback_context_t collect = { .callback = fim_db_collect_kept_path, .context = &kept };
     fim_keep_ctx_t keep_ctx = { .txn = dbsync_txn, .path = NULL };
     callback_context_t keep = { .callback = fim_db_keep_entry, .context = &keep_ctx };
@@ -790,21 +795,28 @@ static void fim_db_keep_entries_below(const char *dir, const directory_t *config
 }
 
 /**
- * @brief Skips a directory below a monitored one that is a link, or that could not be checked for one.
+ * @brief Skips a directory below a monitored one that is a link, that is no longer at its path, or that could not
+ * be checked.
  *
  * During a scan, the entries stored below a directory that could not be checked are kept, so the scan does not
- * report them as deleted.
+ * report them as deleted. Those of a directory that is no longer at its path are reported as deleted.
  *
  * @param dir Directory to skip.
- * @param link 1 if the directory is a link, -1 if it could not be checked (errno set).
+ * @param link 1 if the directory is a link, 2 if it or a directory above it is gone, -1 if it could not be checked
+ *             (errno set).
  * @param configuration Configuration of the monitored directory that holds @p dir.
  * @param dbsync_txn Scan transaction, NULL outside a scan.
  * @return 0 for a link, OS_INVALID otherwise.
  */
 static int fim_directory_skip(const char *dir, int link, const directory_t *configuration, TXN_HANDLE dbsync_txn) {
-    if (link > 0) {
+    if (link == 1) {
         mdebug2(FIM_LINK_SKIPPED, dir);
         return 0;
+    }
+
+    if (link == 2) {
+        mdebug1(FIM_DIR_CHANGED, dir);
+        return OS_INVALID;
     }
 
     mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
@@ -817,13 +829,32 @@ static int fim_directory_skip(const char *dir, int link, const directory_t *conf
 }
 
 /**
+ * @brief Tells whether a directory path still leads to the directory that is being listed.
+ *
+ * @param dir Path of the directory.
+ * @param dir_id Identity of the directory when its listing was checked.
+ * @return true if it does, false otherwise (the directory, or one above it, was moved or replaced).
+ */
+static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_id) {
+    w_win_file_id_t now;
+
+    if (w_win_dir_id(dir, true, &now) == 0 && now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
+        now.index_low == dir_id->index_low) {
+        return true;
+    }
+
+    mdebug1(FIM_DIR_CHANGED, dir);
+    return false;
+}
+
+/**
  * @brief Checks whether a path goes through a junction or a symbolic link below its monitored directory, which
  * scans do not walk into. The monitored directory itself may be a link.
  *
  * Entries stored for the path, or below it, were reached before it went through a link (a directory replaced by a
- * junction, for instance), so they are reported as deleted now instead of on the next scan. A path with a missing
- * directory on the way is processed as missing here, without being looked up. A path that cannot be checked is
- * skipped with a warning.
+ * junction, for instance), so they are reported as deleted now instead of on the next scan. A missing path, or one
+ * with a missing directory on the way, is processed as missing here, without being looked up. A path that cannot
+ * be checked is skipped with a warning.
  *
  * @param path Path to check.
  * @param evt_data Event the path comes from.
@@ -844,8 +875,8 @@ static bool fim_path_through_link(const char *path, event_data_t *evt_data, cons
     }
 
     if (result == 2) {
-        // A directory on the way is missing, so the path is too. It is not looked up: the directory could be
-        // created as a link meanwhile.
+        // The path, or a directory on the way, is missing. It is not looked up: it could be created as a link
+        // meanwhile.
         fim_process_missing(path, evt_data, configuration);
         return true;
     }
@@ -865,7 +896,6 @@ static bool fim_path_through_link(const char *path, event_data_t *evt_data, cons
     return true;
 }
 #endif
-
 
 void fim_checker(const char *path,
                  event_data_t *evt_data,
@@ -989,7 +1019,6 @@ void fim_checker(const char *path,
 }
 
 
-
 static void fim_process_dir_entry(const char *dir,
                                   const char *name,
                                   bool is_link,
@@ -1078,15 +1107,26 @@ int fim_directory(const char *dir,
 
     // A directory below the monitored one was checked when its parent was listed, but it, or a directory above it,
     // may have been replaced by a link since. Its entries are opened by path, so the path is checked again once the
-    // listing is open: a listing taken through a link is dropped before any entry is read.
-    if (configuration != NULL && strlen(dir) > strlen(configuration->path)) {
-        const int link = w_win_path_has_link(dir, strlen(configuration->path));
+    // listing is open: a listing taken through a link is dropped before any entry is read. The identity of the
+    // directory is kept to check, before each entry, that the path still leads to it.
+    w_win_file_id_t dir_id = { 0 };
+    bool anchored = false;
 
-        if (link == 1 || link < 0) {
+    if (configuration != NULL && strlen(dir) > strlen(configuration->path)) {
+        int link = w_win_path_has_link(dir, strlen(configuration->path));
+
+        // The directory itself, not what a link set at its path afterwards would lead to.
+        if (link == 0 && w_win_dir_id(dir, false, &dir_id) < 0) {
+            link = (errno == ENOENT) ? 2 : -1;
+        }
+
+        if (link != 0) {
             FindClose(hFind);
             os_free(f_name);
             return fim_directory_skip(dir, link, configuration, dbsync_txn);
         }
+
+        anchored = true;
     }
 
     do {
@@ -1103,6 +1143,12 @@ int fim_directory(const char *dir,
             if (*p >= 'A' && *p <= 'Z') {
                 *p += 'a' - 'A';
             }
+        }
+
+        // A directory renamed, with a link created at its old path, would send the rest of the entries elsewhere.
+        if (anchored && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && !fim_directory_unchanged(dir, &dir_id)) {
+            os_free(name);
+            break;
         }
 
         fim_process_dir_entry(dir, name, w_win_entry_is_link(&fd), f_name, evt_data, configuration, dbsync_txn, ctx);

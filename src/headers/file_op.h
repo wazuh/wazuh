@@ -788,8 +788,9 @@ bool is_network_path(const char *path);
  * @brief Tells whether a directory entry is a junction, a symbolic link or another reparse point that sends its
  * name somewhere else.
  *
- * A link is a reparse point whose tag has the name surrogate bit set. Other reparse points, such as cloud file
- * placeholders, deduplicated files or third-party archive stubs, hold their own content and are not links.
+ * A file is a link when its reparse tag has the name surrogate bit set; other files with a reparse point, such as
+ * cloud file placeholders, deduplicated files or third-party archive stubs, hold their own content. A directory is
+ * a link unless its tag is a Microsoft one that holds its own content, such as a cloud file placeholder.
  *
  * @param fd Entry as returned by FindFirstFileW() or FindNextFileW().
  * @return true if the entry must not be followed, false otherwise.
@@ -804,11 +805,30 @@ bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd);
  *
  * @param path Path to check.
  * @param skip Length of the leading part of @p path that is not checked, such as a monitored directory.
- * @return 1 if a component is a link, 0 if none is (the last one may not exist), 2 if a directory before the last
- *         component does not exist, -1 if a component cannot be checked (sets errno).
+ * @return 1 if a component is a link, 0 if every component exists and none is a link, 2 if a component does not
+ *         exist, -1 if a component cannot be checked (sets errno).
  */
 int w_win_path_has_link(const char * path, size_t skip);
 
+/**
+ * @brief Identity of a file on its volume.
+ */
+typedef struct w_win_file_id_t {
+    DWORD volume;
+    DWORD index_high;
+    DWORD index_low;
+} w_win_file_id_t;
+
+/**
+ * @brief Gets the identity of a directory, so that a later lookup of the same path can tell whether it still leads
+ * to it.
+ *
+ * @param path Path of the directory.
+ * @param follow false for the directory at the path itself, true for the one a link at the path leads to.
+ * @param id Identity of the directory.
+ * @return 0 on success, -1 on error (sets errno; ENOTDIR if the path is not a directory).
+ */
+int w_win_dir_id(const char * path, bool follow, w_win_file_id_t * id);
 
 #endif // Windows
 

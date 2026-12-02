@@ -125,6 +125,7 @@ typedef struct fim_kept_paths_t {
     const directory_t *config;
     char **paths;
     size_t count;
+    size_t capacity;
 } fim_kept_paths_t;
 
 /**

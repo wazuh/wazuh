@@ -95,6 +95,15 @@ void expect_w_win_path_has_link(const char *path, size_t skip, int ret);
 
 void expect_w_win_path_has_link_error(const char *path, size_t skip, int error);
 
+struct w_win_file_id_t;
+
+int __wrap_w_win_dir_id(const char *path, bool follow, struct w_win_file_id_t *id);
+
+/* Succeeds with the given file index, on the same volume for every call. */
+void expect_w_win_dir_id(const char *path, bool follow, DWORD index);
+
+void expect_w_win_dir_id_error(const char *path, bool follow, int error);
+
 #endif
 
 char *__wrap_GetRandomNoise();

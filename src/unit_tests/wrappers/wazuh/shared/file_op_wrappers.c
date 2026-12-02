@@ -284,6 +284,37 @@ void expect_w_win_path_has_link_error(const char *path, size_t skip, int error) 
     will_return(__wrap_w_win_path_has_link, error);
 }
 
+int __wrap_w_win_dir_id(const char *path, bool follow, struct w_win_file_id_t *id) {
+    int ret;
+
+    check_expected(path);
+    check_expected(follow);
+
+    if (ret = mock_type(int), ret < 0) {
+        errno = mock_type(int);
+    } else {
+        id->volume = 1;
+        id->index_high = 0;
+        id->index_low = mock_type(DWORD);
+    }
+
+    return ret;
+}
+
+void expect_w_win_dir_id(const char *path, bool follow, DWORD index) {
+    expect_string(__wrap_w_win_dir_id, path, path);
+    expect_value(__wrap_w_win_dir_id, follow, follow);
+    will_return(__wrap_w_win_dir_id, 0);
+    will_return(__wrap_w_win_dir_id, index);
+}
+
+void expect_w_win_dir_id_error(const char *path, bool follow, int error) {
+    expect_string(__wrap_w_win_dir_id, path, path);
+    expect_value(__wrap_w_win_dir_id, follow, follow);
+    will_return(__wrap_w_win_dir_id, -1);
+    will_return(__wrap_w_win_dir_id, error);
+}
+
 #endif
 
 int64_t __wrap_w_ftell (FILE *x) {
