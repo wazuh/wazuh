@@ -23,19 +23,26 @@
 /* The ar.conf every 4.x manager wrote on start before appending its own active responses. */
 extern const char LEGACY_AR_CONF_DEFAULT[];
 
+/* What legacy_ar_conf_load() used. */
+#define LEGACY_AR_CONF_STAGED   1   ///< the operator's copy at the given path
+#define LEGACY_AR_CONF_ABSENT   0   ///< the built-in default: no file at the path
+#define LEGACY_AR_CONF_UNUSABLE (-1) ///< the built-in default: a file is there but cannot be used
+
 /**
  * @brief Load the ar.conf a 4.x manager put in every merged.mg.
  *
  * Reads @p path when it is a regular file no larger than LEGACY_AR_CONF_MAX_SIZE, and falls back to
- * LEGACY_AR_CONF_DEFAULT otherwise (absent, unreadable or too large).
+ * LEGACY_AR_CONF_DEFAULT otherwise.
  *
  * @param path Staged ar.conf path.
  * @param[out] content Newly allocated, NUL-terminated content (the caller frees it).
  * @param[out] length Content length in bytes.
  * @param[out] sum MD5 of the content.
- * @return 1 when the staged file was loaded, 0 when the built-in default was used.
+ * @param[out] reason Why a file at @p path was not used; empty unless LEGACY_AR_CONF_UNUSABLE is returned.
+ * @param reason_size Size of @p reason.
+ * @return LEGACY_AR_CONF_STAGED, LEGACY_AR_CONF_ABSENT or LEGACY_AR_CONF_UNUSABLE.
  */
-int legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum);
+int legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum, char *reason, size_t reason_size);
 
 /**
  * @brief Hash a merged.mg as it is, and as a 4.x manager would have built it.

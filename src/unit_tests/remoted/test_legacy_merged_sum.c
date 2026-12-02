@@ -170,12 +170,14 @@ void test_legacy_merged_sum_empty_file(void **state) {
 void test_legacy_ar_conf_load_absent(void **state) {
     char path[PATH_MAX];
     char *content = NULL;
+    char reason[OS_SIZE_256] = "x";
     size_t length = 0;
     os_md5 sum = {0}, expected = {0};
     path_in_dir(path, sizeof(path), "absent.conf");
 
-    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum), 0);
+    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum, reason, sizeof(reason)), LEGACY_AR_CONF_ABSENT);
 
+    assert_string_equal(reason, "");
     assert_string_equal(content, LEGACY_AR_CONF_DEFAULT);
     assert_int_equal(length, strlen(LEGACY_AR_CONF_DEFAULT));
     OS_MD5_Str(LEGACY_AR_CONF_DEFAULT, -1, expected);
@@ -188,12 +190,14 @@ void test_legacy_ar_conf_load_staged(void **state) {
     static const char staged[] = "firewall-drop0 - firewall-drop - 0\n";
     char path[PATH_MAX];
     char *content = NULL;
+    char reason[OS_SIZE_256] = "x";
     size_t length = 0;
     os_md5 sum = {0}, expected = {0};
     path_in_dir(path, sizeof(path), "ar.conf");
     write_file(path, staged, strlen(staged));
 
-    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum), 1);
+    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum, reason, sizeof(reason)), LEGACY_AR_CONF_STAGED);
+    assert_string_equal(reason, "");
 
     assert_string_equal(content, staged);
     assert_int_equal(length, strlen(staged));
@@ -206,12 +210,14 @@ void test_legacy_ar_conf_load_staged(void **state) {
 void test_legacy_ar_conf_load_staged_empty(void **state) {
     char path[PATH_MAX];
     char *content = NULL;
+    char reason[OS_SIZE_256] = "x";
     size_t length = 1;
     os_md5 sum = {0};
     path_in_dir(path, sizeof(path), "ar.conf");
     write_file(path, "", 0);
 
-    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum), 1);
+    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum, reason, sizeof(reason)), LEGACY_AR_CONF_STAGED);
+    assert_string_equal(reason, "");
 
     assert_string_equal(content, "");
     assert_int_equal(length, 0);
@@ -221,17 +227,15 @@ void test_legacy_ar_conf_load_staged_empty(void **state) {
 
 void test_legacy_ar_conf_load_directory(void **state) {
     char path[PATH_MAX];
-    char message[PATH_MAX + 64];
     char *content = NULL;
+    char reason[OS_SIZE_256] = "x";
     size_t length = 0;
     os_md5 sum = {0};
     path_in_dir(path, sizeof(path), "ar.conf");
     assert_int_equal(mkdir(path, 0700), 0);
 
-    snprintf(message, sizeof(message), "'%s' is not a regular file; using the default 4.x ar.conf.", path);
-    expect_string(__wrap__mdebug1, formatted_msg, message);
-
-    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum), 0);
+    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum, reason, sizeof(reason)), LEGACY_AR_CONF_UNUSABLE);
+    assert_string_equal(reason, "it is not a regular file");
     assert_string_equal(content, LEGACY_AR_CONF_DEFAULT);
 
     os_free(content);
@@ -239,8 +243,9 @@ void test_legacy_ar_conf_load_directory(void **state) {
 
 void test_legacy_ar_conf_load_too_large(void **state) {
     char path[PATH_MAX];
-    char message[PATH_MAX + 64];
+    char message[64];
     char *content = NULL;
+    char reason[OS_SIZE_256] = "x";
     size_t length = 0;
     os_md5 sum = {0};
     path_in_dir(path, sizeof(path), "ar.conf");
@@ -251,10 +256,10 @@ void test_legacy_ar_conf_load_too_large(void **state) {
     fputc('\n', fp);
     fclose(fp);
 
-    snprintf(message, sizeof(message), "'%s' is larger than %d bytes; using the default 4.x ar.conf.", path, LEGACY_AR_CONF_MAX_SIZE);
-    expect_string(__wrap__mdebug1, formatted_msg, message);
+    snprintf(message, sizeof(message), "it is larger than %d bytes", LEGACY_AR_CONF_MAX_SIZE);
 
-    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum), 0);
+    assert_int_equal(legacy_ar_conf_load(path, &content, &length, sum, reason, sizeof(reason)), LEGACY_AR_CONF_UNUSABLE);
+    assert_string_equal(reason, message);
     assert_string_equal(content, LEGACY_AR_CONF_DEFAULT);
 
     os_free(content);

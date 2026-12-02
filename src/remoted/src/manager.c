@@ -227,7 +227,9 @@ static int poll_interval_time = 0;
 static char *legacy_ar_conf;
 static size_t legacy_ar_conf_len;
 static os_md5 legacy_ar_conf_sum;
-static int legacy_ar_conf_staged = -1;
+#define LEGACY_AR_CONF_NOT_LOADED (-2)
+static int legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+static char legacy_ar_conf_reason[OS_SIZE_256];
 
 /* This variable is used to prevent flooding when group files exceed the maximum size */
 static int reported_path_size_exceeded = 0;
@@ -805,16 +807,25 @@ STATIC void refresh_legacy_ar_conf(void) {
     char *content = NULL;
     size_t length = 0;
     os_md5 sum = {0};
-    int staged = legacy_ar_conf_load(LEGACY_AR_CONF_FILE, &content, &length, sum);
+    char reason[OS_SIZE_256] = "";
+    int state = legacy_ar_conf_load(LEGACY_AR_CONF_FILE, &content, &length, sum, reason, sizeof(reason));
 
     if (content == NULL) {
         return;
     }
 
-    if (staged != legacy_ar_conf_staged || strcmp(sum, legacy_ar_conf_sum) != 0) {
-        if (staged) {
+    /* Logged when what is used changes, never on every scan */
+    if (state != legacy_ar_conf_state || strcmp(sum, legacy_ar_conf_sum) != 0 ||
+        strcmp(reason, legacy_ar_conf_reason) != 0) {
+        switch (state) {
+        case LEGACY_AR_CONF_STAGED:
             minfo("4.x agents' shared configuration is compared using '%s'.", LEGACY_AR_CONF_FILE);
-        } else {
+            break;
+        case LEGACY_AR_CONF_UNUSABLE:
+            mwarn("Cannot use '%s': %s. 4.x agents' shared configuration is compared using the default 4.x ar.conf.",
+                  LEGACY_AR_CONF_FILE, reason);
+            break;
+        default:
             mdebug1("4.x agents' shared configuration is compared using the default 4.x ar.conf.");
         }
     }
@@ -822,8 +833,9 @@ STATIC void refresh_legacy_ar_conf(void) {
     os_free(legacy_ar_conf);
     legacy_ar_conf = content;
     legacy_ar_conf_len = length;
-    legacy_ar_conf_staged = staged;
+    legacy_ar_conf_state = state;
     memcpy(legacy_ar_conf_sum, sum, sizeof(os_md5));
+    snprintf(legacy_ar_conf_reason, sizeof(legacy_ar_conf_reason), "%s", reason);
 }
 
 STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name) {

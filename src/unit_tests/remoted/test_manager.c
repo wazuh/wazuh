@@ -50,11 +50,13 @@ char* __wrap_get_node_name(void) {
  * sums are computed) unless a test sets mock_legacy_ar_conf_load. */
 static bool mock_legacy_ar_conf_load = false;
 
-int __wrap_legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum) {
+int __wrap_legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum, char *reason,
+                               size_t reason_size) {
     if (!mock_legacy_ar_conf_load) {
         *content = NULL;
         *length = 0;
-        return 0;
+        reason[0] = '\0';
+        return LEGACY_AR_CONF_ABSENT;
     }
 
     check_expected(path);
@@ -63,8 +65,18 @@ int __wrap_legacy_ar_conf_load(const char *path, char **content, size_t *length,
     *content = mocked ? strdup(mocked) : NULL;
     *length = mocked ? strlen(mocked) : 0;
     snprintf(sum, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+    snprintf(reason, reason_size, "%s", mock_ptr_type(const char *));
 
     return mock_type(int);
+}
+
+/* One mocked legacy_ar_conf_load() answer */
+static void will_load_ar_conf(const char *content, const char *sum, const char *reason, int state) {
+    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
+    will_return(__wrap_legacy_ar_conf_load, content);
+    will_return(__wrap_legacy_ar_conf_load, sum);
+    will_return(__wrap_legacy_ar_conf_load, reason);
+    will_return(__wrap_legacy_ar_conf_load, state);
 }
 
 int __wrap_legacy_merged_sum(const char *merged_path, __attribute__((unused)) const char *ar_conf,
@@ -81,7 +93,8 @@ static void reset_legacy_ar_conf(void) {
     os_free(legacy_ar_conf);
     legacy_ar_conf_len = 0;
     memset(legacy_ar_conf_sum, 0, sizeof(os_md5));
-    legacy_ar_conf_staged = -1;
+    legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+    legacy_ar_conf_reason[0] = '\0';
     mock_legacy_ar_conf_load = false;
 }
 
@@ -4864,11 +4877,7 @@ void test_refresh_legacy_ar_conf_default(void **state)
 {
     mock_legacy_ar_conf_load = true;
 
-    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
-    will_return(__wrap_legacy_ar_conf_load, "default ar.conf\n");
-    will_return(__wrap_legacy_ar_conf_load, "aaaa");
-    will_return(__wrap_legacy_ar_conf_load, 0);
-
+    will_load_ar_conf("default ar.conf\n", "aaaa", "", LEGACY_AR_CONF_ABSENT);
     expect_string(__wrap__mdebug1, formatted_msg, "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
 
     refresh_legacy_ar_conf();
@@ -4876,13 +4885,10 @@ void test_refresh_legacy_ar_conf_default(void **state)
     assert_string_equal(legacy_ar_conf, "default ar.conf\n");
     assert_int_equal(legacy_ar_conf_len, strlen("default ar.conf\n"));
     assert_string_equal(legacy_ar_conf_sum, "aaaa");
-    assert_int_equal(legacy_ar_conf_staged, 0);
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_ABSENT);
 
     /* Same content on the next scan: nothing is logged */
-    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
-    will_return(__wrap_legacy_ar_conf_load, "default ar.conf\n");
-    will_return(__wrap_legacy_ar_conf_load, "aaaa");
-    will_return(__wrap_legacy_ar_conf_load, 0);
+    will_load_ar_conf("default ar.conf\n", "aaaa", "", LEGACY_AR_CONF_ABSENT);
 
     refresh_legacy_ar_conf();
 
@@ -4895,20 +4901,58 @@ void test_refresh_legacy_ar_conf_staged(void **state)
 {
     mock_legacy_ar_conf_load = true;
     set_legacy_ar_conf("default ar.conf\n", "aaaa");
-    legacy_ar_conf_staged = 0;
+    legacy_ar_conf_state = LEGACY_AR_CONF_ABSENT;
 
-    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
-    will_return(__wrap_legacy_ar_conf_load, "staged ar.conf\n");
-    will_return(__wrap_legacy_ar_conf_load, "bbbb");
-    will_return(__wrap_legacy_ar_conf_load, 1);
-
+    will_load_ar_conf("staged ar.conf\n", "bbbb", "", LEGACY_AR_CONF_STAGED);
     expect_string(__wrap__minfo, formatted_msg, "4.x agents' shared configuration is compared using '" LEGACY_AR_CONF_FILE "'.");
 
     refresh_legacy_ar_conf();
 
     assert_string_equal(legacy_ar_conf, "staged ar.conf\n");
     assert_string_equal(legacy_ar_conf_sum, "bbbb");
-    assert_int_equal(legacy_ar_conf_staged, 1);
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_STAGED);
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_unusable_warns_once(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("staged ar.conf\n", "bbbb");
+    legacy_ar_conf_state = LEGACY_AR_CONF_STAGED;
+
+    /* The staged file becomes unreadable: one warning naming the reason */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "cannot open it: Permission denied (13)", LEGACY_AR_CONF_UNUSABLE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot use '" LEGACY_AR_CONF_FILE "': cannot open it: Permission denied (13). "
+                  "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_UNUSABLE);
+
+    /* Same reason on the next scan: nothing is logged */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "cannot open it: Permission denied (13)", LEGACY_AR_CONF_UNUSABLE);
+
+    refresh_legacy_ar_conf();
+
+    /* Another reason: warned again */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "it is not a regular file", LEGACY_AR_CONF_UNUSABLE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot use '" LEGACY_AR_CONF_FILE "': it is not a regular file. "
+                  "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    /* Fixed: back to the staged file, with the info line */
+    will_load_ar_conf("staged ar.conf\n", "bbbb", "", LEGACY_AR_CONF_STAGED);
+    expect_string(__wrap__minfo, formatted_msg, "4.x agents' shared configuration is compared using '" LEGACY_AR_CONF_FILE "'.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "staged ar.conf\n");
+    assert_string_equal(legacy_ar_conf_reason, "");
 
     reset_legacy_ar_conf();
 }
@@ -4918,10 +4962,7 @@ void test_refresh_legacy_ar_conf_no_content_keeps_previous(void **state)
     mock_legacy_ar_conf_load = true;
     set_legacy_ar_conf("default ar.conf\n", "aaaa");
 
-    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
-    will_return(__wrap_legacy_ar_conf_load, NULL);
-    will_return(__wrap_legacy_ar_conf_load, "");
-    will_return(__wrap_legacy_ar_conf_load, 0);
+    will_load_ar_conf(NULL, "", "", LEGACY_AR_CONF_ABSENT);
 
     refresh_legacy_ar_conf();
 
@@ -5331,6 +5372,7 @@ int main(void)
         // Tests refresh_legacy_ar_conf
         cmocka_unit_test(test_refresh_legacy_ar_conf_default),
         cmocka_unit_test(test_refresh_legacy_ar_conf_staged),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_unusable_warns_once),
         cmocka_unit_test(test_refresh_legacy_ar_conf_no_content_keeps_previous),
         // Tests refresh_legacy_merged_sum
         cmocka_unit_test(test_refresh_legacy_merged_sum_no_ar_conf),

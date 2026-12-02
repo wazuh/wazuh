@@ -41,28 +41,31 @@ static void md5_hex(EVP_MD_CTX *ctx, os_md5 output) {
     }
 }
 
-/* Read a regular file of at most LEGACY_AR_CONF_MAX_SIZE bytes. Returns NULL on any failure. */
-static char *read_staged_ar_conf(const char *path, size_t *length) {
+/* Read a regular file of at most LEGACY_AR_CONF_MAX_SIZE bytes. Returns NULL when it is absent (reason left
+ * empty) or cannot be used (reason filled). */
+static char *read_staged_ar_conf(const char *path, size_t *length, char *reason, size_t reason_size) {
     struct stat attrib;
     FILE *fp = NULL;
     char *content = NULL;
     size_t size;
 
+    reason[0] = '\0';
+
     if (fp = wfopen(path, "rb"), fp == NULL) {
         if (errno != ENOENT) {
-            mdebug1("Cannot open '%s' due to [(%d)-(%s)]; using the default 4.x ar.conf.", path, errno, strerror(errno));
+            snprintf(reason, reason_size, "cannot open it: %s (%d)", strerror(errno), errno);
         }
         return NULL;
     }
 
     if (fstat(fileno(fp), &attrib) != 0 || !S_ISREG(attrib.st_mode)) {
-        mdebug1("'%s' is not a regular file; using the default 4.x ar.conf.", path);
+        snprintf(reason, reason_size, "it is not a regular file");
         fclose(fp);
         return NULL;
     }
 
     if (attrib.st_size > LEGACY_AR_CONF_MAX_SIZE) {
-        mdebug1("'%s' is larger than %d bytes; using the default 4.x ar.conf.", path, LEGACY_AR_CONF_MAX_SIZE);
+        snprintf(reason, reason_size, "it is larger than %d bytes", LEGACY_AR_CONF_MAX_SIZE);
         fclose(fp);
         return NULL;
     }
@@ -71,7 +74,7 @@ static char *read_staged_ar_conf(const char *path, size_t *length) {
     os_calloc(size + 1, sizeof(char), content);
 
     if (size > 0 && fread(content, 1, size, fp) != size) {
-        mdebug1("Cannot read '%s'; using the default 4.x ar.conf.", path);
+        snprintf(reason, reason_size, "cannot read it");
         os_free(content);
         fclose(fp);
         return NULL;
@@ -82,19 +85,19 @@ static char *read_staged_ar_conf(const char *path, size_t *length) {
     return content;
 }
 
-int legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum) {
-    int staged = 1;
+int legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum, char *reason, size_t reason_size) {
+    int result = LEGACY_AR_CONF_STAGED;
 
-    *content = read_staged_ar_conf(path, length);
+    *content = read_staged_ar_conf(path, length, reason, reason_size);
 
     if (*content == NULL) {
-        staged = 0;
+        result = reason[0] ? LEGACY_AR_CONF_UNUSABLE : LEGACY_AR_CONF_ABSENT;
         os_strdup(LEGACY_AR_CONF_DEFAULT, *content);
         *length = strlen(LEGACY_AR_CONF_DEFAULT);
     }
 
     OS_MD5_Str(*content, (ssize_t)*length, sum);
-    return staged;
+    return result;
 }
 
 int legacy_merged_sum(const char *merged_path, const char *ar_conf, size_t ar_conf_length, os_md5 current, os_md5 legacy) {
