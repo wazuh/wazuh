@@ -2,13 +2,16 @@
 #ifndef IOCKVDB_DBINSTANCE_HPP
 #define IOCKVDB_DBINSTANCE_HPP
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
+#include <rocksdb/table.h>
 
 #include <base/error.hpp>
 #include <base/json.hpp>
@@ -82,6 +85,32 @@ public:
     const std::string& path() const noexcept { return m_path; }
 
     std::string getPath() const { return m_path; }
+
+    /**
+     * @brief Block cache this instance's tables were opened with (diagnostics).
+     * @return The cache of the block-based table options, or nullptr if there is none (no_block_cache included).
+     */
+    std::shared_ptr<rocksdb::Cache> blockCache() const
+    {
+        const auto factory = m_db->GetOptions().table_factory;
+        const auto* table = factory ? factory->GetOptions<rocksdb::BlockBasedTableOptions>() : nullptr;
+        return table ? table->block_cache : nullptr;
+    }
+
+    /**
+     * @brief Block cache capacity RocksDB reports for this instance (diagnostics).
+     * @return The rocksdb.block-cache-capacity property, or std::nullopt when RocksDB does not report it
+     *         (the tables have no block cache).
+     */
+    std::optional<std::uint64_t> blockCacheCapacity() const
+    {
+        std::uint64_t value = 0;
+        if (!m_db->GetIntProperty(rocksdb::DB::Properties::kBlockCacheCapacity, &value))
+        {
+            return std::nullopt;
+        }
+        return value;
+    }
 
     // Mark this instance for deletion when destroyed (called by manager for retired instances)
     void markForDeletion() { m_shouldDeleteOnDestroy = true; }

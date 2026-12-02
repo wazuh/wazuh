@@ -4,19 +4,24 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include <rocksdb/cache.h>
 #include <rocksdb/db.h>
 
 #include <iockvdb/iManager.hpp>
+#include <iockvdb/types.hpp>
 
 namespace store
 {
@@ -47,7 +52,18 @@ class DbInstance;
 class KVDBManager final : public IKVDBManager
 {
 public:
-    KVDBManager(std::filesystem::path rootDir, std::shared_ptr<store::IStore> storePtr);
+    /**
+     * @brief Build the manager over rootDir and reopen the stores persisted in storePtr.
+     *
+     * @param rootDir Directory holding one subdirectory per store.
+     * @param storePtr Store that persists the registry state; must not be null.
+     * @param blockCacheBytes Capacity of the single LRU block cache shared by every store this manager opens.
+     *        0 disables block caching for all of them.
+     * @throw std::runtime_error if storePtr is null, rootDir cannot be created or the persisted state is corrupted.
+     */
+    KVDBManager(std::filesystem::path rootDir,
+                std::shared_ptr<store::IStore> storePtr,
+                std::size_t blockCacheBytes = kDefaultBlockCacheBytes);
     ~KVDBManager() = default;
 
     void add(std::string_view dbName) override;
@@ -65,7 +81,36 @@ public:
 
     void remove(std::string_view dbName) override;
 
+    // === Diagnostics (not part of IKVDBManager) ===
+
+    /**
+     * @brief Block cache shared by every store of this manager.
+     * @return The shared cache, or nullptr when the manager was built with a capacity of 0.
+     */
+    std::shared_ptr<rocksdb::Cache> blockCache() const noexcept { return m_blockCache; }
+
+    /**
+     * @brief Block cache the live instance of a store was opened with.
+     * @return The cache in the instance's table options, or nullptr if it has none.
+     * @throw std::runtime_error if the store does not exist or has no instance.
+     */
+    std::shared_ptr<rocksdb::Cache> blockCacheOf(std::string_view dbName) const;
+
+    /**
+     * @brief Block cache capacity RocksDB reports for the live instance of a store.
+     * @return The rocksdb.block-cache-capacity property, or std::nullopt if RocksDB does not report one
+     *         (block caching disabled).
+     * @throw std::runtime_error if the store does not exist or has no instance.
+     */
+    std::optional<std::uint64_t> blockCacheCapacityOf(std::string_view dbName) const;
+
 private:
+    /**
+     * @brief Live instance of a store.
+     * @throw std::runtime_error if the store does not exist or has no instance.
+     */
+    std::shared_ptr<DbInstance> liveInstance(std::string_view dbName) const;
+
     /**
      * @brief Generate next version path for DB instance.
      */
@@ -109,6 +154,11 @@ private:
 
     std::filesystem::path m_root;
     std::shared_ptr<store::IStore> m_store;
+
+    // One LRU cache for the data blocks of every store this manager opens (nullptr = no block cache).
+    // Declared before the registry and the retired queue so it outlives every DbInstance they own,
+    // although the instances' options also hold a reference to it.
+    std::shared_ptr<rocksdb::Cache> m_blockCache;
 
     // Registry: name → DbHandle
     mutable std::shared_mutex m_registryMutex; // Allows concurrent readers

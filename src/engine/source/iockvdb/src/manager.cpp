@@ -8,6 +8,7 @@
 #include <utility>
 
 #include <fmt/format.h>
+#include <rocksdb/cache.h>
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
 #include <rocksdb/filter_policy.h>
@@ -44,14 +45,24 @@ constexpr std::string_view LOG_MODULE_NAME = "IOC::KVDB"; ///< Log module name f
  * whole-key bloom filter at 10 bits per key (~1% false positives, ~1.25 bytes per key held with the
  * open table): a miss is answered by the filter instead of reading a data block. Only tables written
  * with these options carry a filter; tables already on disk get one from addBloomFilterToExistingTables().
+ *
+ * Every store of a manager reads its data blocks through the same block cache. Left unset, RocksDB gives
+ * each table factory its own 32 MiB LRU, so N stores (live ones, the temporary ones a load writes before a
+ * hot swap, and the ones reopened at start-up) could pin N x 32 MiB. A null cache disables block caching
+ * explicitly: an unset block_cache would make RocksDB create the per-store default again.
  */
-void applyIocStoreTuning(rocksdb::Options& options)
+void applyIocStoreTuning(rocksdb::Options& options, const std::shared_ptr<rocksdb::Cache>& blockCache)
 {
     options.write_buffer_size = 8ULL * 1024 * 1024;
     options.manifest_preallocation_size = 64ULL * 1024;
 
     rocksdb::BlockBasedTableOptions table;
     table.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+    table.block_cache = blockCache;
+    if (!blockCache)
+    {
+        table.no_block_cache = true;
+    }
     options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table));
 }
 
@@ -236,13 +247,26 @@ public:
 namespace ioc::kvdb
 {
 
-KVDBManager::KVDBManager(std::filesystem::path rootDir, std::shared_ptr<store::IStore> storePtr)
+KVDBManager::KVDBManager(std::filesystem::path rootDir,
+                         std::shared_ptr<store::IStore> storePtr,
+                         std::size_t blockCacheBytes)
     : m_root(std::move(rootDir))
     , m_store(std::move(storePtr))
+    , m_blockCache(blockCacheBytes == 0 ? nullptr : rocksdb::NewLRUCache(blockCacheBytes))
 {
     if (!m_store)
     {
         throw std::runtime_error("KVDBManager: store pointer cannot be null");
+    }
+
+    // Logged before any early return so a first start, with no persisted state, reports it too.
+    if (m_blockCache)
+    {
+        LOG_INFO("[{}] block cache: {} bytes shared by all IoC stores", LOG_MODULE_NAME, blockCacheBytes);
+    }
+    else
+    {
+        LOG_INFO("[{}] block cache: disabled (capacity 0)", LOG_MODULE_NAME);
     }
 
     // Create root directory if it doesn't exist
@@ -338,7 +362,7 @@ void KVDBManager::add(std::string_view name)
     options.create_if_missing = true;
     options.error_if_exists = true;
 
-    applyIocStoreTuning(options);
+    applyIocStoreTuning(options, m_blockCache);
 
     rocksdb::DB* rawDb = nullptr;
     auto status = rocksdb::DB::Open(options, instancePath.string(), &rawDb);
@@ -367,6 +391,39 @@ void KVDBManager::add(std::string_view name)
 
     // Opportunistic cleanup of retired instances
     tryCleanRetired();
+}
+
+std::shared_ptr<DbInstance> KVDBManager::liveInstance(std::string_view dbName) const
+{
+    const std::string db(dbName);
+
+    std::shared_ptr<DbHandle> handle;
+    {
+        std::shared_lock<std::shared_mutex> lk(m_registryMutex);
+        auto it = m_handles.find(db);
+        if (it == m_handles.end())
+        {
+            throw std::runtime_error(fmt::format("KVDB '{}': not found", db));
+        }
+        handle = it->second;
+    }
+
+    auto instance = handle->load();
+    if (!instance)
+    {
+        throw std::runtime_error(fmt::format("KVDB '{}': has no instance", db));
+    }
+    return instance;
+}
+
+std::shared_ptr<rocksdb::Cache> KVDBManager::blockCacheOf(std::string_view dbName) const
+{
+    return liveInstance(dbName)->blockCache();
+}
+
+std::optional<std::uint64_t> KVDBManager::blockCacheCapacityOf(std::string_view dbName) const
+{
+    return liveInstance(dbName)->blockCacheCapacity();
 }
 
 bool KVDBManager::exists(std::string_view dbName) const noexcept
@@ -701,7 +758,7 @@ void KVDBManager::loadStateFromStore()
                 {
                     // Open DB in READ/WRITE mode
                     rocksdb::Options loadOptions;
-                    applyIocStoreTuning(loadOptions);
+                    applyIocStoreTuning(loadOptions, m_blockCache);
 
                     rocksdb::DB* rawDb = nullptr;
                     auto status = rocksdb::DB::Open(loadOptions, absPath.string(), &rawDb);
