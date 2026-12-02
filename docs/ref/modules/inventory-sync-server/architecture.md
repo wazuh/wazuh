@@ -231,11 +231,13 @@ The gates, in order:
 
 **Known limitation.** Because the inventory is indexed before the scan, packages in the indexer no
 longer prove that the agent's first vulnerability scan happened. An agent whose inventory was indexed
-without a successful scan (feed still loading, `feed_offset` mismatch, scan failure) and that
-disconnects before its next session is picked up by the master's disconnected-agent sweep on the next
+without a successful scan (feed still loading, scanner starting, baseline pending, `feed_offset`
+mismatch, scan failure) and that disconnects before its next session is picked up by the master's disconnected-agent sweep on the next
 feed update that brings new data, and that sweep scans it **with** alerts: one per vulnerability the
 agent already had. An on-demand scan of such an agent alerts as well. Agents that stay connected are
-not affected: their re-sent session carries the first scan, which raises no alerts.
+not affected: their re-sent session carries the first scan, which raises no alerts. The vulnerability
+scanner's [architecture](../vulnerability-scanner/architecture.md) describes the same limitation from
+the sweep's and the on-demand scan's side; there is no protection for it yet.
 
 Two pieces coordinate the lane with the rest of the system:
 
