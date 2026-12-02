@@ -111,8 +111,9 @@ agent's documents). The situations an operator will recognize:
   option matches which gate. Sheds are expected backpressure: agents retry on their own.
 - **What does `Retry-After` mean?** Two `503`s carry it. One is the CVE feed still downloading, or
   the vulnerability scanner enabled here but still starting up: the vulnerability-detection session's
-  inventory is indexed, its scan is deferred, and the agent re-sends the same session on its next
-  synchronization cycle (the header is advisory; tools such as the testtool wait the given seconds). The other is a by-query that ran out of its version-conflict allowance against a
+  inventory is indexed, its scan is deferred, and the agent sends the same session again: between the
+  attempts of one synchronization it waits the larger of `Retry-After` and its own backoff, and once those
+  attempts are spent it sends the session on its next synchronization cycle. The other is a by-query that ran out of its version-conflict allowance against a
   competing writer. No other `503` carries it, including the one for a checksum read the indexer
   answered `5xx`: the agent's own backoff schedules that retry.
 - **Why did an agent full-resync out of nowhere?** Its `ModuleCheck` answered `409` on every

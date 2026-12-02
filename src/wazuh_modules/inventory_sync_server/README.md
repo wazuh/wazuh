@@ -958,9 +958,9 @@ target); and `Item::enqueuedAt` is stamped by the endpoint, so a default (epoch)
   admission gate fired (budget, queue, indexer, shutdown) is an operator concern — visible in
   logs and `GET /metrics` — and the agent's reaction is identical: retry later. The two VD gates
   differ because the AGENT reacts differently: the feed-not-ready body is an expected deferral it
-  keeps out of its failure streak (it re-sends on its next synchronization cycle; `Retry-After` is
-  advisory, honoured by tools such as the testtool), and "scan capacity exhausted" is a normal-cycle
-  retry.
+  keeps out of its failure streak (between the attempts of one synchronization it waits the larger of
+  `Retry-After` and its backoff, then re-sends on its next synchronization cycle), and "scan capacity
+  exhausted" is a normal-cycle retry.
 - **Why one connector per worker + group commit?** A shared connector is a shared staging buffer,
   which is a lock, which is REQ-SYNC-2's root cause (HTTP under the staging mutex — the legacy's
   deadlock family). Private connectors make ordering topological, and the group commit amortizes
