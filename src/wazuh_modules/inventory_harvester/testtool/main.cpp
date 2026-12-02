@@ -31,8 +31,8 @@ std::mutex G_MUTEX;
 auto constexpr MAX_LEN {65536};
 
 // Answers the ID query the harvester sends to wazuh-db before an index sync
-// ("agent <id> sql SELECT ... FROM <table> [WHERE ... > '<last>'] ORDER BY 1 LIMIT <n>") with the IDs the stub holds
-// for that agent and table, in key order, honouring the cursor and the page size.
+// ("agent <id> sql SELECT rowid, ... FROM <table> [WHERE rowid > <last>] ORDER BY rowid LIMIT <n>") with the IDs the
+// stub holds for that agent and table, numbered from rowid 1 in list order, honouring the cursor and the page size.
 static std::string wdbStubAnswer(const nlohmann::json& stub, const std::string& query)
 {
     static const std::regex pattern(

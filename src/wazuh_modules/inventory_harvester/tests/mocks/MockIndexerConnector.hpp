@@ -13,6 +13,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -48,6 +49,13 @@ public:
      * @note This method is intended for testing purposes and does not perform any real action.
      */
     MOCK_METHOD(void, sync, (const std::string& agentId), (const));
+
+    /**
+     * @brief Mock method for syncing with a guard the sync worker runs before the reconciliation.
+     *
+     * @note This method is intended for testing purposes and does not perform any real action.
+     */
+    MOCK_METHOD(void, sync, (const std::string& agentId, std::function<bool(const std::string&)> guard), (const));
 
     /**
      * @brief Mock method for the local mirror document IDs of an agent.
