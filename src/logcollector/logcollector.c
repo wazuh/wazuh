@@ -43,7 +43,10 @@ static void check_pattern_expand_excluded();
 static void set_can_read(int value);
 #ifndef WIN32
 static int remove_expanded_file_if_gone(int i, int j);
+STATIC void w_logcollector_reject_open_file(logreader * lf, int err);
 #endif
+STATIC FILE * w_logcollector_fopen(const char * file, const char * mode);
+STATIC void w_logcollector_warn_open(const char * file, int err);
 
 /**
  * @brief Releases the data structure stored in the hash table 'files_status'.
@@ -625,7 +628,15 @@ void LogCollectorStart()
                         }
 
                         if (reloaded == -1) {
+#ifndef WIN32
+                            if (errno == EINVAL) {
+                                mwarn(NOT_REGULAR_FILE, current->file);
+                            } else {
+                                minfo(FORGET_FILE, current->file);
+                            }
+#else
                             minfo(FORGET_FILE, current->file);
+#endif
                             os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
                             free_files_status_data(old_file_status);
                             w_logcollector_state_delete_file(current->file);
@@ -696,7 +707,7 @@ void LogCollectorStart()
                      * ensure it's fresh when hardlinks are used (like alerts.log).
                      */
                     FILE *tf;
-                    tf = w_fopen_vetted_follow(current->file, "r");
+                    tf = w_logcollector_fopen(current->file, "r");
                     if(tf == NULL) {
                         if (errno == ENOENT) {
                             if(current->exists==1){
@@ -726,18 +737,8 @@ void LogCollectorStart()
                             // Transient race, not a rejection: keep the open fp and re-check next pass.
                             mdebug1("File '%s' changed while being checked. Trying again later.", current->file);
                         } else if (errno == EPERM || errno == EINVAL) {
-                            // Rejected by the file-type or trust check: warn once, and stop reading the file
-                            // previously opened, retrying the path next time like one that cannot be opened.
-                            if (current->exists == 1) {
-                                mwarn(FOPEN_ERROR, current->file, errno, strerror(errno));
-                                os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
-                                free_files_status_data(old_file_status);
-                                w_logcollector_state_delete_file(current->file);
-                                current->exists = 0;
-                            }
-                            fclose(current->fp);
-                            current->fp = NULL;
-                            current->ign++;
+                            // Rejected by the file-type or trust check: stop reading the file previously opened.
+                            w_logcollector_reject_open_file(current, errno);
                             continue;
                         } else {
                             merror(FOPEN_ERROR, current->file, errno, strerror(errno));
@@ -1119,6 +1120,68 @@ static int remove_expanded_file_if_gone(int i, int j) {
 }
 #endif
 
+/* Open a file to be read: only a regular file can be, since a FIFO or a device blocks reads and cannot be seeked */
+STATIC FILE * w_logcollector_fopen(const char * file, const char * mode)
+{
+    FILE * fp = w_fopen_vetted_follow(file, mode);
+
+#ifndef WIN32
+    struct stat stat_fd = { .st_mode = 0 };
+    int saved_errno;
+
+    if (fp == NULL) {
+        return NULL;
+    }
+
+    if (fstat(fileno(fp), &stat_fd) != 0) {
+        saved_errno = errno;
+        fclose(fp);
+        errno = saved_errno;
+        return NULL;
+    }
+
+    if (!S_ISREG(stat_fd.st_mode)) {
+        fclose(fp);
+        errno = EINVAL;
+        return NULL;
+    }
+#endif
+
+    return fp;
+}
+
+/* Warn that a file was rejected when opened by the file-type or trust check */
+STATIC void w_logcollector_warn_open(const char * file, int err)
+{
+#ifndef WIN32
+    // Windows returns EINVAL for open failures that are not about the file type
+    if (err == EINVAL) {
+        mwarn(NOT_REGULAR_FILE, file);
+        return;
+    }
+#endif
+
+    mwarn(FOPEN_ERROR, file, err, strerror(err));
+}
+
+#ifndef WIN32
+/* Stop reading a file that was rejected when reopened to check for a rollover. Warn once and retry the path next time */
+STATIC void w_logcollector_reject_open_file(logreader * lf, int err)
+{
+    if (lf->exists == 1) {
+        w_logcollector_warn_open(lf->file, err);
+        os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, lf->file);
+        free_files_status_data(old_file_status);
+        w_logcollector_state_delete_file(lf->file);
+        lf->exists = 0;
+    }
+
+    fclose(lf->fp);
+    lf->fp = NULL;
+    lf->ign++;
+}
+#endif
+
 /* Open, get the fileno, seek to the end and update mtime */
 int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
 {
@@ -1135,14 +1198,14 @@ int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
      */
 
     /* TODO: Support text mode on Windows */
-    lf->fp = w_fopen_vetted_follow(lf->file, "rb");
+    lf->fp = w_logcollector_fopen(lf->file, "rb");
     if (!lf->fp) {
         if (errno == EAGAIN) {
             mdebug1("File '%s' changed while being checked. Trying again later.", lf->file);
         } else if (do_log == 1 && lf->exists == 1) {
             // Rejected by the file-type or trust check: a warning, as in the rollover check.
             if (errno == EPERM || errno == EINVAL) {
-                mwarn(FOPEN_ERROR, lf->file, errno, strerror(errno));
+                w_logcollector_warn_open(lf->file, errno);
             } else {
                 merror(FOPEN_ERROR, lf->file, errno, strerror(errno));
             }
@@ -1231,7 +1294,7 @@ error:
 int reload_file(logreader * lf) {
 
     /* TODO: Support text mode on Windows */
-    lf->fp = w_fopen_vetted_follow(lf->file, "rb");
+    lf->fp = w_logcollector_fopen(lf->file, "rb");
 
     if (!lf->fp) {
         return -1;
@@ -2505,6 +2568,14 @@ static void check_text_only() {
         if(current->file && !current->command && current->filter_binary) {
             snprintf(file_name, PATH_MAX, "%s", current->file);
 
+#ifndef WIN32
+            // Reading a FIFO or a device to detect the encoding could block
+            struct stat stat_fd;
+            if (w_stat(current->file, &stat_fd) == 0 && (S_ISFIFO(stat_fd.st_mode) || S_ISCHR(stat_fd.st_mode))) {
+                continue;
+            }
+#endif
+
             char *file_excluded = OSHash_Get(excluded_files,file_name);
 
             if(is_ascii_utf8(current->file,MAX_ASCII_LINES,MAX_UTF8_CHARS)) {
@@ -2860,6 +2931,14 @@ STATIC void w_load_files_status(cJSON * global_json) {
         if (w_stat(path_str, &stat_fd) == -1) {
             continue;
         }
+
+#ifndef WIN32
+        // Hashing a FIFO or a device would block, and it is not read as a file
+        if (!S_ISREG(stat_fd.st_mode)) {
+            mdebug1("Skipping the saved status of '%s': it is not a regular file.", path_str);
+            continue;
+        }
+#endif
 
         cJSON * hash = cJSON_GetObjectItem(localfile_item, OS_LOGCOLLECTOR_JSON_HASH);
         if (hash == NULL) {

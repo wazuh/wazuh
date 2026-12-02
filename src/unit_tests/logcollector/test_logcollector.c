@@ -44,6 +44,7 @@ int w_update_hash_node(char * path, int64_t pos);
 int w_set_to_last_line_read(logreader *lf);
 void free_files_status_data(os_file_status_t *data);
 bool host_ip_in_formats();
+void w_logcollector_reject_open_file(logreader * lf, int err);
 
 // Auxiliar structs
 typedef struct test_logcollector_s {
@@ -1417,7 +1418,7 @@ void test_w_load_files_status_no_file(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1460,7 +1461,7 @@ void test_w_load_files_status_hash_NULL(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1506,7 +1507,7 @@ void test_w_load_files_status_hash_str_NULL(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1554,7 +1555,7 @@ void test_w_load_files_status_offset_NULL(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1605,7 +1606,7 @@ void test_w_load_files_status_offset_str_NULL(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1657,7 +1658,7 @@ void test_w_load_files_status_invalid_offset(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1712,7 +1713,7 @@ void test_w_load_files_status_update_add_fail(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     int mode = OS_BINARY;
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1781,7 +1782,7 @@ void test_w_load_files_status_update_hash_fail (void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     int mode = OS_BINARY;
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1881,7 +1882,7 @@ void test_w_load_files_status_update_fail(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     int mode = OS_BINARY;
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
     strcpy(macos_log_vault.timestamp,"hi 123");
     macos_log_vault.settings = "my settings";
 
@@ -1954,7 +1955,7 @@ void test_w_load_files_status_OK(void ** state) {
     cJSON *global_json = (cJSON*)1;
 
     int mode = OS_BINARY;
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
 
     will_return(__wrap_cJSON_GetObjectItem, NULL);
 
@@ -2420,7 +2421,7 @@ static void cjson_tracked_release(void) {
 void test_w_initialize_file_status_OK(void ** state) {
     int mode = OS_BINARY;
     char * file = "test";
-    struct stat stat_buf = { .st_mode = 0040000 };
+    struct stat stat_buf = { .st_mode = S_IFREG };
 
     expect_function_call(__wrap_pthread_rwlock_wrlock);
     expect_function_call(__wrap_pthread_rwlock_unlock);
@@ -3462,6 +3463,269 @@ void test_w_create_output_threads_empty_table(void ** state) {
     w_create_output_threads();
 }
 
+/* Rejection of non-regular files */
+
+#define TEST_OPEN_FILE "/var/log/test_fifo.log"
+#define NOT_REGULAR_MSG "(1977): '" TEST_OPEN_FILE "' is not a regular file, it will not be read."
+
+static logreader open_reader;
+static logreader * open_reader_logff_bak;
+static logreader_glob * open_reader_globs_bak;
+static int open_reader_attempts_bak;
+
+static int setup_open_reader(void ** state) {
+    memset(&open_reader, 0, sizeof(open_reader));
+    open_reader.file = TEST_OPEN_FILE;
+    open_reader_logff_bak = logff;
+    open_reader_globs_bak = globs;
+    open_reader_attempts_bak = open_file_attempts;
+    logff = &open_reader;
+    globs = NULL;
+    open_file_attempts = 0;
+    errno = 0;
+    return 0;
+}
+
+static int teardown_open_reader(void ** state) {
+    logff = open_reader_logff_bak;
+    globs = open_reader_globs_bak;
+    open_file_attempts = open_reader_attempts_bak;
+    return 0;
+}
+
+/* The open is mocked to return the stream 'fp', which fstat() describes with 'mode' */
+static int setup_local_hashmap_open_reader(void ** state) {
+    if (setup_local_hashmap(state) != 0) {
+        return 1;
+    }
+    return setup_open_reader(state);
+}
+
+static int teardown_local_hashmap_open_reader(void ** state) {
+    teardown_open_reader(state);
+    return teardown_local_hashmap(state);
+}
+
+static void expect_open_file(FILE * fp, int mode) {
+    expect_w_fopen_vetted_follow(TEST_OPEN_FILE, "rb", fp);
+    expect_value(__wrap_fileno, __stream, fp);
+    will_return(__wrap_fileno, 3);
+    expect_value(__wrap_fstat, __fd, 3);
+    will_return(__wrap_fstat, mode);
+    will_return(__wrap_fstat, 0);
+    will_return(__wrap_fstat, 0);
+}
+
+static void expect_open_unable(void) {
+    expect_string(__wrap__mdebug1, formatted_msg, "(1963): Unable to open file '" TEST_OPEN_FILE "'.");
+}
+
+static void test_handle_file_non_regular_rejected(int mode) {
+    FILE * fp = (FILE *)1;
+
+    open_reader.exists = 1;
+
+    expect_open_file(fp, mode);
+    expect_fclose(fp, 0);
+    expect_string(__wrap__mwarn, formatted_msg, NOT_REGULAR_MSG);
+    expect_open_unable();
+
+    assert_int_equal(handle_file(0, -1, 0, 1), -1);
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+    assert_int_equal(open_reader.ign, 1);
+}
+
+void test_handle_file_fifo_rejected(void ** state) {
+    test_handle_file_non_regular_rejected(S_IFIFO);
+}
+
+void test_handle_file_char_device_rejected(void ** state) {
+    test_handle_file_non_regular_rejected(S_IFCHR);
+}
+
+void test_handle_file_fifo_not_reported_again(void ** state) {
+    FILE * fp = (FILE *)1;
+
+    open_reader.exists = 0;
+
+    expect_open_file(fp, S_IFIFO);
+    expect_fclose(fp, 0);
+    expect_open_unable();
+
+    assert_int_equal(handle_file(0, -1, 0, 1), -1);
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+    assert_int_equal(open_reader.ign, 1);
+}
+
+void test_handle_file_regular_file_opened(void ** state) {
+    FILE * fp = (FILE *)1;
+
+    open_reader.exists = 1;
+
+    expect_open_file(fp, S_IFREG);
+    // handle_file() describes the stream again
+    expect_value(__wrap_fileno, __stream, fp);
+    will_return(__wrap_fileno, 3);
+    expect_value(__wrap_fstat, __fd, 3);
+    will_return(__wrap_fstat, S_IFREG);
+    will_return(__wrap_fstat, 100);
+    will_return(__wrap_fstat, 0);
+
+    assert_int_equal(handle_file(0, -1, 0, 1), 0);
+    assert_ptr_equal(open_reader.fp, fp);
+    assert_int_equal(open_reader.exists, 1);
+    assert_int_equal(open_reader.ign, 0);
+    assert_int_equal(open_reader.size, 100);
+}
+
+void test_handle_file_regular_file_after_rejection(void ** state) {
+    FILE * fp = (FILE *)1;
+
+    // State left by a rejection
+    open_reader.exists = 0;
+    open_reader.ign = 3;
+
+    expect_open_file(fp, S_IFREG);
+    expect_value(__wrap_fileno, __stream, fp);
+    will_return(__wrap_fileno, 3);
+    expect_value(__wrap_fstat, __fd, 3);
+    will_return(__wrap_fstat, S_IFREG);
+    will_return(__wrap_fstat, 100);
+    will_return(__wrap_fstat, 0);
+
+    assert_int_equal(handle_file(0, -1, 0, 1), 0);
+    assert_ptr_equal(open_reader.fp, fp);
+    assert_int_equal(open_reader.exists, 1);
+    assert_int_equal(open_reader.ign, 0);
+}
+
+void test_handle_file_fstat_fails_keeps_errno(void ** state) {
+    FILE * fp = (FILE *)1;
+
+    open_reader.exists = 1;
+
+    expect_w_fopen_vetted_follow(TEST_OPEN_FILE, "rb", fp);
+    expect_value(__wrap_fileno, __stream, fp);
+    will_return(__wrap_fileno, 3);
+    expect_value(__wrap_fstat, __fd, 3);
+    will_return(__wrap_fstat, 0);
+    will_return(__wrap_fstat, 0);
+    will_return(__wrap_fstat, -1);
+    expect_fclose(fp, 0);
+
+    // errno is whatever fstat() left; the helper must keep it across a fclose() that changes it
+    set_fclose_errno(EBADF);
+    errno = EIO;
+    expect_string(__wrap__merror, formatted_msg, "(1103): Could not open file '" TEST_OPEN_FILE "' due to [(5)-(Input/output error)].");
+    expect_open_unable();
+
+    assert_int_equal(handle_file(0, -1, 0, 1), -1);
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+}
+
+void test_reload_file_fifo_rejected(void ** state) {
+    FILE * fp = (FILE *)1;
+
+    expect_open_file(fp, S_IFIFO);
+    expect_fclose(fp, 0);
+
+    assert_int_equal(reload_file(&open_reader), -1);
+    assert_int_equal(errno, EINVAL);
+    assert_null(open_reader.fp);
+}
+
+static void expect_reject_cleanup(void) {
+    expect_value(__wrap_OSHash_Delete_ex, self, files_status);
+    expect_string(__wrap_OSHash_Delete_ex, key, TEST_OPEN_FILE);
+    will_return(__wrap_OSHash_Delete_ex, NULL);
+}
+
+void test_reject_open_file_not_regular(void ** state) {
+    open_reader.fp = (FILE *)1;
+    open_reader.exists = 1;
+
+    expect_string(__wrap__mwarn, formatted_msg, NOT_REGULAR_MSG);
+    expect_reject_cleanup();
+    expect_fclose((FILE *)1, 0);
+
+    w_logcollector_reject_open_file(&open_reader, EINVAL);
+
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+    assert_int_equal(open_reader.ign, 1);
+}
+
+void test_reject_open_file_not_trusted(void ** state) {
+    open_reader.fp = (FILE *)1;
+    open_reader.exists = 1;
+
+    expect_string(__wrap__mwarn, formatted_msg, "(1103): Could not open file '" TEST_OPEN_FILE "' due to [(1)-(Operation not permitted)].");
+    expect_reject_cleanup();
+    expect_fclose((FILE *)1, 0);
+
+    w_logcollector_reject_open_file(&open_reader, EPERM);
+
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+    assert_int_equal(open_reader.ign, 1);
+}
+
+void test_reject_open_file_already_reported(void ** state) {
+    open_reader.fp = (FILE *)1;
+    open_reader.exists = 0;
+
+    expect_fclose((FILE *)1, 0);
+
+    w_logcollector_reject_open_file(&open_reader, EINVAL);
+
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+    assert_int_equal(open_reader.ign, 1);
+}
+
+void test_w_load_files_status_not_regular_file(void ** state) {
+    cJSON *global_json = (cJSON*)1;
+
+    char * file = "test";
+    struct stat stat_buf = { .st_mode = S_IFIFO };
+    strcpy(macos_log_vault.timestamp,"hi 123");
+    macos_log_vault.settings = "my settings";
+
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
+    will_return(__wrap_cJSON_GetArraySize, 1);
+
+    will_return(__wrap_cJSON_GetArrayItem, NULL);
+
+    //Path
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+
+    will_return(__wrap_cJSON_GetStringValue, "test");
+
+    expect_string(__wrap_stat, __file, file);
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    // The hash is not computed: OS_SHA1_File_Nbytes() has no expectation, so a call would fail the test
+    expect_string(__wrap__mdebug1, formatted_msg, "Skipping the saved status of 'test': it is not a regular file.");
+
+    // << w_macos_set_status_from_JSON
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+    // >> w_journald_set_status_from_JSON
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+
+    w_load_files_status(global_json);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         // Test w_get_hash_context
@@ -3597,7 +3861,20 @@ int main(void) {
 
         // Test w_create_output_threads
         cmocka_unit_test_setup_teardown(test_w_create_output_threads_chained_targets, setup_output_threads, teardown_output_threads),
-        cmocka_unit_test_setup_teardown(test_w_create_output_threads_empty_table, setup_output_threads, teardown_output_threads)
+        cmocka_unit_test_setup_teardown(test_w_create_output_threads_empty_table, setup_output_threads, teardown_output_threads),
+
+        // Test the rejection of FIFOs and devices
+        cmocka_unit_test_setup_teardown(test_handle_file_fifo_rejected, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_char_device_rejected, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_fifo_not_reported_again, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_regular_file_opened, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_regular_file_after_rejection, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_fstat_fails_keeps_errno, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_reload_file_fifo_rejected, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_reject_open_file_not_regular, setup_local_hashmap_open_reader, teardown_local_hashmap_open_reader),
+        cmocka_unit_test_setup_teardown(test_reject_open_file_not_trusted, setup_local_hashmap_open_reader, teardown_local_hashmap_open_reader),
+        cmocka_unit_test_setup_teardown(test_reject_open_file_already_reported, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test(test_w_load_files_status_not_regular_file)
 
     };
 

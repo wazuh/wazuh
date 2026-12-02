@@ -11,6 +11,7 @@
 #include <stdarg.h>
 #include <setjmp.h>
 #include <cmocka.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,10 +20,20 @@
 
 fpos_t * test_position = NULL;
 
+static int fclose_errno = 0;
+
+void set_fclose_errno(int err) {
+    fclose_errno = err;
+}
+
 extern int __real_fclose(FILE *_File);
 int __wrap_fclose(FILE *_File) {
     if(test_mode) {
         check_expected(_File);
+        if (fclose_errno) {
+            errno = fclose_errno;
+            fclose_errno = 0;
+        }
         return mock();
     } else {
         return __real_fclose(_File);

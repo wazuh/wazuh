@@ -17,6 +17,8 @@ extern fpos_t * test_position;
 
 int __wrap_fclose(FILE *_File);
 void expect_fclose(FILE *_File, int ret);
+/* The next mocked fclose() sets errno to err, as a real one may do */
+void set_fclose_errno(int err);
 
 int __wrap_fflush(FILE *__stream);
 
