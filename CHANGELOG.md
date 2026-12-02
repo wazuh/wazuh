@@ -44,6 +44,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42036](https://github.com/wazuh/wazuh/pull/42036) | Hardened the FIM startup cleanup of the `report_changes` diff folders. |
 
 ## Prior versions
 
