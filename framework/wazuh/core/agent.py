@@ -399,6 +399,7 @@ class WazuhDBQueryAgents(WazuhDBQuery):
                 }
             ]
 
+        legacy_filters_as_list = self._drop_passed_values(legacy_filters_as_list)
         self.query_filters += [
             {
                 "value": None if subvalue == "null" else subvalue,
@@ -409,7 +410,6 @@ class WazuhDBQueryAgents(WazuhDBQuery):
             }
             for name, value in legacy_filters_as_list.items()
             for i, subvalue in enumerate(value)
-            if not self._pass_filter(name, subvalue)
         ]
         if self.query_filters:
             # if only traditional filters have been defined, remove last AND from the query.
@@ -623,6 +623,7 @@ class WazuhDBQueryGroup(WazuhDBQuery):
                 }
             ]
 
+        legacy_filters_as_list = self._drop_passed_values(legacy_filters_as_list)
         self.query_filters += [
             {
                 "value": None if subvalue == "null" else subvalue,
@@ -633,7 +634,6 @@ class WazuhDBQueryGroup(WazuhDBQuery):
             }
             for name, value in legacy_filters_as_list.items()
             for i, subvalue in enumerate(value)
-            if not self._pass_filter(name, subvalue)
         ]
 
         if self.query_filters:

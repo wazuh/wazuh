@@ -31,7 +31,10 @@ class LocalServerHandler(server.AbstractServerHandler):
         transport : asyncio.Transport
             Socket to write data on.
         """
+        # The id routes the answers of this client's requests: draw another one while it is taken.
         self.name = str(random.SystemRandom().randint(0, 2 ** 20 - 1))
+        while self.name in self.server.clients:
+            self.name = str(random.SystemRandom().randint(0, 2 ** 20 - 1))
         self.transport = transport
         self.server.clients[self.name] = self
         self.tag = "Local " + self.name

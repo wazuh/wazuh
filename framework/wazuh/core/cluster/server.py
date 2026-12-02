@@ -173,6 +173,11 @@ class AbstractServerHandler(c_common.Handler):
         self.last_keepalive = utils.get_utc_now().timestamp()
         return b'ok-m ', data
 
+    def close_refused_connection(self):
+        """Close a connection whose peer was refused, if it is still open."""
+        if self.transport is not None and not self.transport.is_closing():
+            self.close()
+
     def hello(self, data: bytes) -> Tuple[bytes, bytes]:
         """Add a client's data to global clients dictionary.
 
@@ -187,7 +192,25 @@ class AbstractServerHandler(c_common.Handler):
             Result.
         bytes
             Response message.
+
+        Raises
+        ------
+        WazuhClusterError(3063)
+            The connection already has a name. It is closed once the refusal is sent.
+        WazuhClusterError(3060)
+            The name has characters a node name cannot have.
+        WazuhClusterError(3028)
+            Another connection has that name.
+        WazuhClusterError(3029)
+            The name is this node's own.
         """
+        # A connection is named once. Naming it again would leave its first name registered, pointing at this
+        # handler, after the connection is gone.
+        if self.name is not None:
+            # The refusal is answered first: the close is queued behind the reply this request is about to push.
+            self.loop.call_soon(self.close_refused_connection)
+            raise exception.WazuhClusterError(3063, extra_message='hello request on a connection that has a name')
+
         node_name = data.decode()
         if not re.fullmatch(r'[A-Za-z0-9_-]+', node_name):
             raise exception.WazuhClusterError(3060, extra_message=node_name)

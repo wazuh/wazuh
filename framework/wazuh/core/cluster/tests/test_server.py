@@ -274,6 +274,20 @@ def test_AbstractServerHandler_hello(event_loop):
         assert mock_contextvar.get() == abstract_server_handler.tag
         event_loop.create_task.assert_called_once()
 
+    # A connection that has a name is not named again, whatever the name it asks for.
+    event_loop.call_soon = Mock()
+    for name in (b"another_name", b"else_test", b"elif_test", b"../../etc"):
+        with pytest.raises(WazuhClusterError, match=".* 3063 .*"):
+            abstract_server_handler.hello(name)
+    # Each refusal queues the close of the connection behind its answer.
+    assert event_loop.call_soon.call_args_list == [call(abstract_server_handler.close_refused_connection)] * 4
+    assert abstract_server_handler.name == "else_test"
+    assert abstract_server_handler.server.clients == {"else_test": abstract_server_handler}
+    event_loop.create_task.assert_called_once()
+
+    # The refusals of a connection that has no name yet leave it open.
+    event_loop.call_soon.reset_mock()
+    abstract_server_handler.name = None
     with pytest.raises(WazuhClusterError, match=".* 3029 .*"):
         abstract_server_handler.hello(b"elif_test")
 
@@ -295,6 +309,25 @@ def test_AbstractServerHandler_hello(event_loop):
 
     with pytest.raises(WazuhClusterError, match=".* 3060 .*"):
         abstract_server_handler.hello(b"..")
+
+    event_loop.call_soon.assert_not_called()
+
+
+def test_AbstractServerHandler_close_refused_connection(event_loop):
+    """Check a refused connection is closed once, and only while it has an open transport."""
+    handler = AbstractServerHandler(server="Test", loop=event_loop, fernet_key=fernet_key,
+                                    cluster_items={"test": "server"})
+    handler.transport = None
+    handler.close_refused_connection()
+
+    handler.transport = Mock()
+    handler.transport.is_closing.return_value = True
+    handler.close_refused_connection()
+    handler.transport.close.assert_not_called()
+
+    handler.transport.is_closing.return_value = False
+    handler.close_refused_connection()
+    handler.transport.close.assert_called_once_with()
 
 
 @pytest.mark.asyncio

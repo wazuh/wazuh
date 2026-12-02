@@ -794,6 +794,51 @@ async def test_check_rate_limits_middleware_charges_on_auth_failure(mock_req):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('charged, expected_code', [(0, 6006), (6005, 6005)])
+async def test_check_rate_limits_middleware_charges_a_login_refused_by_the_queue(mock_req, charged, expected_code):
+    """A login refused because the password checks are queued up (6006) is charged to the unauthenticated bucket
+       like a failed one: the refusal stands while the bucket has room, and becomes the bucket's own once it is
+       spent. The limit that refused it is recorded for the access log."""
+    dispatch_mock = AsyncMock(side_effect=MaxRequestsException(code=6006))
+    middleware = CheckRateLimitsMiddleware(AsyncApp(__name__))
+    mock_req.scope = {'extensions': {}}
+    max_unauth = 10
+    api_conf = {'access': {'max_unauthenticated_request_per_minute': max_unauth, 'max_request_per_minute': 300}}
+
+    with TestContext(operation=MagicMock(name="operation")), \
+        patch('api.middlewares.is_authenticated_bucket_exhausted', new=AsyncMock(return_value=False)), \
+        patch('api.middlewares.charge_unauthenticated_request',
+              new=AsyncMock(return_value=charged)) as mock_charge, \
+        patch('api.middlewares.configuration.api_conf', new=api_conf), \
+        pytest.raises(ProblemException) as exc_info:
+        await middleware.dispatch(request=mock_req, call_next=dispatch_mock)
+
+    mock_charge.assert_awaited_once_with(mock_req, max_unauth, 6005)
+    assert exc_info.value.status == 429
+    assert exc_info.value.ext.get('code') == expected_code
+    assert mock_req.scope['extensions'] == {RATE_LIMIT_CODE_KEY: expected_code}
+
+
+@pytest.mark.asyncio
+async def test_check_rate_limits_middleware_leaves_other_rate_refusals_alone(mock_req):
+    """A 429 raised further in for any other limit is passed on as it is, without a charge here."""
+    refusal = MaxRequestsException(code=6001)
+    dispatch_mock = AsyncMock(side_effect=refusal)
+    middleware = CheckRateLimitsMiddleware(AsyncApp(__name__))
+    api_conf = {'access': {'max_unauthenticated_request_per_minute': 10, 'max_request_per_minute': 300}}
+
+    with TestContext(operation=MagicMock(name="operation")), \
+        patch('api.middlewares.is_authenticated_bucket_exhausted', new=AsyncMock(return_value=False)), \
+        patch('api.middlewares.charge_unauthenticated_request', new=AsyncMock(return_value=0)) as mock_charge, \
+        patch('api.middlewares.configuration.api_conf', new=api_conf), \
+        pytest.raises(ProblemException) as exc_info:
+        await middleware.dispatch(request=mock_req, call_next=dispatch_mock)
+
+    assert exc_info.value is refusal
+    mock_charge.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_check_rate_limits_middleware_ko(mock_req):
     """Test that `CheckRateLimitsMiddleware` raises `MaxRequestsException(code=6005)` instead of
        the original `Unauthorized` once `charge_unauthenticated_request` reports the ceiling
@@ -2284,6 +2329,29 @@ async def test_access_log_unauthenticated_429_is_keyed_by_client(mock_req):
 
     mock_warning.assert_called_once_with(
         f'Maximum number of unauthenticated requests per minute reached. IP: {mock_req.client.host}.')
+
+
+@pytest.mark.asyncio
+async def test_access_log_names_a_login_refused_by_the_queue(mock_req):
+    """A 429 for a full login queue is logged as that, once per client and interval, not as a request rate."""
+    response = MagicMock()
+    response.status_code = 429
+    mock_req.query_params = {}
+    mock_req.method = 'POST'
+    mock_req.context = {}
+    mock_req.scope = {'path': '/security/user/authenticate', 'extensions': {RATE_LIMIT_CODE_KEY: 6006}}
+    mock_req.headers = {'content-type': 'None'}
+
+    with TestContext(operation=MagicMock()), \
+            patch('api.middlewares.custom_logging'), \
+            patch('api.middlewares.rate_limit_warnings', new={}), \
+            patch('api.middlewares.AbstractSecurityHandler.get_auth_header_value') as mock_auth, \
+            patch('api.middlewares.logger.warning') as mock_warning:
+        for name in ('alice', 'bob'):
+            mock_auth.return_value = ('basic', base64.b64encode(f'{name}:x'.encode()).decode())
+            await access_log(request=mock_req, response=response, prev_time=time.time())
+
+    mock_warning.assert_called_once_with(f'Too many login attempts are being processed. IP: {mock_req.client.host}.')
 
 
 @pytest.mark.asyncio

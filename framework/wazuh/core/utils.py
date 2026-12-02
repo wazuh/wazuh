@@ -817,6 +817,40 @@ def plain_dict_to_nested_dict(data, nested=None, non_nested=None, force_fields=[
     return nested_dict
 
 
+def _sanitize_xml_comments(data: str) -> str:
+    """Replace every '--' inside the body of a terminated XML comment with '..'.
+
+    The text is walked once with ``str.find``. A comment that is never closed ends the walk: a lazy regular
+    expression would scan to the end of the text again for each such opening.
+
+    Parameters
+    ----------
+    data : str
+        XML text.
+
+    Returns
+    -------
+    str
+        The text with its comment bodies rewritten. Anything from an unterminated comment on is left as it is.
+    """
+    chunks = []
+    position = 0
+    while True:
+        start = data.find('<!--', position)
+        if start == -1:
+            break
+        end = data.find('-->', start + 4)
+        if end == -1:
+            break
+        chunks.append(data[position:start + 4])
+        chunks.append(data[start + 4:end].replace('--', '..'))
+        chunks.append('-->')
+        position = end + 3
+
+    chunks.append(data[position:])
+    return ''.join(chunks)
+
+
 def load_wazuh_xml(xml_path, data=None):
     if not data:
         with open(xml_path) as f:
@@ -828,8 +862,7 @@ def load_wazuh_xml(xml_path, data=None):
     # -- characters are not allowed in XML comments. Rewrite each comment in place in a single pass:
     # replacing every comment body over the whole document is quadratic in the number of comments,
     # and also rewrites any text outside a comment that happens to match a comment body.
-    data = re.sub(r"<!--(.*?)-->", lambda comment: f"<!--{comment.group(1).replace('--', '..')}-->", data,
-                  flags=re.DOTALL)
+    data = _sanitize_xml_comments(data)
 
     # Replace &lt; and &gt; currently present in the config
     data = data.replace('&lt;', '_custom_amp_lt_').replace('&gt;', '_custom_amp_gt_')
@@ -1619,12 +1652,34 @@ class WazuhDBQuery(object):
             if close_level:
                 level -= len(close_level)
 
-            if not self._pass_filter(field, value):
-                op_index = len(list(filter(lambda x: field in x['field'], self.query_filters)))
-                self.query_filters.append({'value': None if value == "null" else value,
-                                           'operator': self.query_operators[operator],
-                                           'field': '{}${}'.format(field, op_index),
-                                           'separator': self.query_separators[separator], 'level': level})
+            # A term that filters nothing (value `all`) keeps its place in the expression as a condition that is
+            # always true: the parentheses it opens or closes and its separator are still part of the query.
+            op_index = len(list(filter(lambda x: field in x['field'], self.query_filters)))
+            self.query_filters.append({'value': None if value == "null" else value,
+                                       'operator': self.query_operators[operator],
+                                       'field': '{}${}'.format(field, op_index),
+                                       'separator': self.query_separators[separator], 'level': level})
+            if self._pass_filter(field, value):
+                self.query_filters[-1]['always_true'] = True
+
+    def _drop_passed_values(self, legacy_filters_as_list: dict) -> dict:
+        """Remove from every legacy filter the values that filter nothing (see `_pass_filter`), and the filters left
+        with no value. The separator and level of each value are worked out from the list it is in, so the values
+        are dropped before they are numbered, not after.
+
+        Parameters
+        ----------
+        legacy_filters_as_list : dict
+            {filter name: list of values}.
+
+        Returns
+        -------
+        dict
+            The same filters with only the values to filter by.
+        """
+        kept = {name: [subvalue for subvalue in value if not self._pass_filter(name, subvalue)]
+                for name, value in legacy_filters_as_list.items()}
+        return {name: value for name, value in kept.items() if value}
 
     def _parse_legacy_filters(self):
         """Parse legacy filters."""
@@ -1643,13 +1698,14 @@ class WazuhDBQuery(object):
         #                  multiple times.
         #   * Level     -> The level defines the number of parenthesis the query has. In legacy filters, no
         #                  parenthesis are used except when filtering over the same field.
+        legacy_filters_as_list = self._drop_passed_values(legacy_filters_as_list)
         self.query_filters += [{'value': None if subvalue == "null" else subvalue,
                                 'field': '{}${}'.format(name, i),
                                 'operator': '=',
                                 'separator': 'AND' if len(value) <= 1 or len(value) == i + 1 else 'OR',
                                 'level': 0 if i == len(value) - 1 else 1}
                                for name, value in legacy_filters_as_list.items()
-                               for i, subvalue in enumerate(value) if not self._pass_filter(name, subvalue)]
+                               for i, subvalue in enumerate(value)]
 
         if self.query_filters:
             # if only traditional filters have been defined, remove last AND from the query.
@@ -1709,7 +1765,10 @@ class WazuhDBQuery(object):
 
             self.query += '(' * repeat_open
 
-            self._process_filter(field_name, field_filter, q_filter)
+            if q_filter.get('always_true'):
+                self.query += '1=1'
+            else:
+                self._process_filter(field_name, field_filter, q_filter)
 
             repeat_close = 1
             if curr_level > level:

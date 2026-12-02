@@ -37,7 +37,7 @@ with patch('wazuh.common.wazuh_uid'):
         from wazuh.core.exception import WazuhClusterError, WazuhException, WazuhResourceNotFound
         from api.util import raise_if_exc
         from wazuh.core.cluster import local_client
-        from wazuh.core.cluster.common import WazuhJSONEncoder
+        from wazuh.core.cluster.common import WazuhJSONEncoder, as_wazuh_object
 
 logger = logging.getLogger('wazuh')
 loop = asyncio.new_event_loop()
@@ -259,6 +259,77 @@ def test_DistributedAPI_local_request_errors():
         with patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status'):
             dapi_kwargs = {'f': cluster.get_nodes_info, 'logger': logger, 'is_async': True}
             raise_if_exc_routine(dapi_kwargs=dapi_kwargs, expected_error=3036)
+
+
+def test_redact_secrets():
+    """Check the parameters that carry a secret or a whole file are hidden at every level, and nothing else is."""
+    from wazuh.core.cluster.dapi.dapi import redact_secrets
+
+    kwargs = {'group_list': ['default'], 'file_data': '<agent_config/>', 'new_conf': '<wazuh_config/>',
+              'user': 'wazuh', 'password': 'secret', 'nested': [{'token': 'abc', 'name': 'x'}]}
+
+    assert redact_secrets(kwargs) == {'group_list': ['default'], 'file_data': '****', 'new_conf': '****',
+                                      'user': 'wazuh', 'password': '****',
+                                      'nested': [{'token': '****', 'name': 'x'}]}
+    assert kwargs['file_data'] == '<agent_config/>'
+
+
+def test_replace_broken_pool():
+    """Check a broken pool is replaced once, only where it is registered and only when it can be built again."""
+    from wazuh.core.cluster.dapi import dapi as dapi_module
+
+    broken, other, created = MagicMock(), MagicMock(), MagicMock()
+    factory = MagicMock(return_value=created)
+
+    with patch.dict(dapi_module.pools, {'process_pool': broken, 'authentication_pool': other}, clear=True), \
+            patch.dict(common.mp_pool_factories, {'process_pool': factory}, clear=True):
+        assert dapi_module.replace_broken_pool(broken) is True
+        assert dapi_module.pools == {'process_pool': created, 'authentication_pool': other}
+        broken.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+
+        # A second request that failed on the same pool finds the new one registered.
+        assert dapi_module.replace_broken_pool(broken) is False
+        factory.assert_called_once_with()
+
+        # A pool nobody registered a way to build again stays.
+        assert dapi_module.replace_broken_pool(other) is False
+        assert dapi_module.pools['authentication_pool'] is other
+        other.shutdown.assert_not_called()
+
+        # A pool that cannot be built keeps the broken one registered.
+        factory.side_effect = PermissionError
+        assert dapi_module.replace_broken_pool(created) is False
+        assert dapi_module.pools['process_pool'] is created
+        created.shutdown.assert_not_called()
+
+
+@pytest.mark.parametrize('raised_by, expected_error', [
+    ('asyncio.wait_for', 901),
+    ('asyncio.get_running_loop', 900),
+])
+@patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status', side_effect=None)
+def test_DistributedAPI_local_request_replaces_a_broken_pool(mock_status, raised_by, expected_error):
+    """Check a request that finds its pool broken fails and leaves a new pool for the next one."""
+    from concurrent.futures.process import BrokenProcessPool
+    from wazuh.core.cluster.dapi import dapi as dapi_module
+
+    broken, created = MagicMock(), MagicMock()
+    # The pool is found broken either when the request is handed to it or while its result is awaited.
+    submit = MagicMock(side_effect=BrokenProcessPool if raised_by == 'asyncio.get_running_loop' else None)
+    wait = AsyncMock(side_effect=BrokenProcessPool if raised_by == 'asyncio.wait_for' else None)
+
+    logger_ = MagicMock()
+    with patch.dict(dapi_module.pools, {'process_pool': broken}, clear=True), \
+            patch.dict(common.mp_pool_factories, {'process_pool': MagicMock(return_value=created)}, clear=True), \
+            patch('asyncio.get_running_loop', return_value=MagicMock(run_in_executor=submit)), \
+            patch('asyncio.wait_for', new=wait):
+        dapi = DistributedAPI(f=manager.status, logger=logger_)
+        result = json.loads(loop.run_until_complete(dapi.execute_local_request()), object_hook=as_wazuh_object)
+
+        assert isinstance(result, WazuhInternalError) and result.code == expected_error
+        assert dapi_module.pools == {'process_pool': created}
+        broken.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
+        logger_.warning.assert_called_once()
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status', side_effect=None)

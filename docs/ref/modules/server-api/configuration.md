@@ -195,6 +195,12 @@ configured pair before every start and refuses a path outside that directory
 
 ### logs
 
+At start, as root, the API creates each log file that is missing and gives it to `wazuh-manager` with mode `0660`
+when it belongs to root or already to `wazuh-manager`. A log file that is a symbolic link, is not a regular file, has
+more than one link or belongs to any other user is not taken over and the start is refused, `Error when trying to
+start the Wazuh API. ... Refusing a log file ...: <path>` on the standard output (the journal under systemd). A log tree
+restored from a host where `wazuh-manager` has another uid needs `chown wazuh-manager:wazuh-manager` on those files.
+
 | Option | Default | Description |
 |--------|---------|-------------|
 | `level` | `info` | (`-t` does not check the value against this list: any string passes it, and an unknown one fails the start with a Python traceback) `debug2`, `debug`, `info`, `warning`, `error` or `critical`. It applies to the framework's messages too (the `wazuh` logger: the restart fallback, upgrade exclusions, indexer warnings), which the API writes to the same files. `debug2` also writes each request's headers, with credential values (`Authorization`, `Proxy-Authorization`, `Cookie`, API keys) masked |

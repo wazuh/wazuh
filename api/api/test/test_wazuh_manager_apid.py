@@ -1064,6 +1064,36 @@ def test_prepare_log_file_chowns_through_the_descriptor(log_apid, tmp_path):
     lchown.assert_not_called()
 
 
+def test_prepare_log_file_refuses_a_file_of_another_user(log_apid, tmp_path):
+    """A file that belongs neither to this user nor to the service user is not taken over: owner and mode stay."""
+    path = tmp_path / 'api.log'
+    path.touch()
+    path.chmod(0o600)
+    log_apid.common.wazuh_uid.return_value = os.getuid() + 1
+    with patch('os.geteuid', return_value=os.getuid() + 2), patch('os.fchown') as fchown, \
+            patch('os.fchmod') as fchmod:
+        with pytest.raises(OSError) as exc_info:
+            log_apid.prepare_log_file(str(path))
+
+    assert exc_info.value.errno == errno.EPERM
+    assert exc_info.value.filename == str(path)
+    fchown.assert_not_called()
+    fchmod.assert_not_called()
+    assert os.lstat(path).st_mode & 0o7777 == 0o600
+
+
+def test_prepare_log_file_takes_a_file_of_the_service_user(log_apid, tmp_path):
+    """A file the service user already owns keeps its owner and gets the mode, whoever runs the launcher."""
+    path = tmp_path / 'api.log'
+    path.touch()
+    path.chmod(0o600)
+    with patch('os.geteuid', return_value=os.getuid() + 2), patch('os.fchown') as fchown:
+        log_apid.prepare_log_file(str(path))
+
+    fchown.assert_not_called()
+    assert os.lstat(path).st_mode & 0o7777 == 0o660
+
+
 @pytest.mark.parametrize('target_exists', [True, False], ids=['existing-target', 'dangling'])
 def test_prepare_log_file_refuses_a_symbolic_link(log_apid, tmp_path, target_exists):
     """A symbolic link is refused: its target is neither created nor changed."""
