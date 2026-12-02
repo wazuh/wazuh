@@ -1302,7 +1302,7 @@ void wm_remove_sid(pid_t sid) {
 // Terminate every child process group. Doesn't wait for them!
 
 void wm_kill_children() {
-    // This function may be called from a signal handler
+    // Called from wm_cleanup() at exit, on the thread that runs the shutdown
 
     int timeout;
     pid_t sid;
