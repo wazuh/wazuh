@@ -85,6 +85,20 @@ Verify the group folders were restored:
 ls /etc/wazuh-manager/shared/
 ```
 
+#### 4.x agents keep their configuration when their group is unchanged
+
+A 4.x agent reloads every time the manager sends it a `merged.mg`, and the reload drops the events it kept while the manager was unreachable. The 4.x manager added its `shared/ar.conf` to every `merged.mg`; the 5.0 manager does not, but it recognizes the checksum a 4.x agent reports for the same group files with that `ar.conf` in place. A 4.x agent whose group folder was restored unchanged is therefore not sent a new file on its first connection, and it does not reload. Once the group's files change, the agent gets the new `merged.mg` and reloads, as it does on any configuration change.
+
+- **Default active responses.** Nothing to do: the manager uses the `ar.conf` that every 4.x manager wrote when no active response was configured.
+- **Custom active responses.** Copy the 4.x `ar.conf` before the agents connect, so the checksums match:
+
+  ```bash
+  install -o root -g wazuh-manager -m 0640 /tmp/ar.conf /etc/wazuh-manager/shared/ar.conf
+  ```
+
+  where `/tmp/ar.conf` is a copy of the 4.x manager's `/var/ossec/etc/shared/ar.conf`. The manager reads it on every group scan; on a cluster, the master's copy reaches the workers with the rest of `shared/`. It is used only for this comparison and is never sent to agents.
+- **The `default` group.** The 5.0 package ships its own `default/agent.conf`, which differs from the 4.x one, so 4.x agents in `default` receive the 5.0 file and reload once on their first connection.
+
 > [!WARNING]
 > **Configuration validity:** The restored `agent.conf` files must be valid for the agents that receive them. The manager distributes the file as it is; a 5.0 agent tests what it downloads and, when a section fails, keeps its current configuration and logs `The shared configuration the manager provides (hash=<hash>) is invalid; the agent keeps its current configuration until the manager provides a valid one.` Review each group's `agent.conf` against [Centralized configuration](../../ref/modules/agent-management/centralized-configuration.md#supported-configuration-sections) and remove or update any incompatible settings before proceeding.
 
