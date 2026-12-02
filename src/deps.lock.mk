@@ -17,7 +17,6 @@ DEP_REF_expected-lite := expected-lite/0.10.0-17a87bd157ee
 DEP_REF_fast_float := fast_float/6.1.4-d8d7c98155a7
 DEP_REF_flatbuffers := flatbuffers/23.5.26-364ae46ab32a
 DEP_REF_fmt := fmt/8.1.1-40958b7e001d
-DEP_REF_geo_db := geo_db/2026-02-02-21956e569eea
 DEP_REF_googletest := googletest/1.11.0-9f4ca667abe1
 DEP_REF_jemalloc := jemalloc/5.2.1-b0c4b534fd0e
 DEP_REF_jwt-cpp := jwt-cpp/0.7.2-2e67b298f0ce

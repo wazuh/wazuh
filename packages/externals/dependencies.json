@@ -472,32 +472,6 @@
       "homepage": "https://github.com/fmtlib/fmt"
     },
     {
-      "name": "geo_db",
-      "version": "2026-02-02",
-      "revision": "1770030728",
-      "source": "snapshot",
-      "url": "https://packages.wazuh.com/deps/99-37702/libraries/sources/geo_db.tar.gz",
-      "snapshot_sha256": "ce5fe5d7fa743a16d04ec3472b48eb9c36304dbd17f91a15ab3bacd91bdec423",
-      "format": "tar.gz",
-      "strip": 1,
-      "patches": [],
-      "targets": [
-        "manager"
-      ],
-      "platforms": [
-        "linux"
-      ],
-      "built": false,
-      "cpe": null,
-      "purl": "pkg:generic/geo_db@2026-02-02",
-      "scan": false,
-      "reason": "data, not a library",
-      "license": "CC-BY-SA-4.0",
-      "author": "MaxMind Inc.",
-      "homepage": "https://www.maxmind.com/",
-      "notes": "MaxMind GeoLite2 databases from the CTI export 1770030728 (ASN built 2026-02-02, City 2026-01-30)."
-    },
-    {
       "name": "googletest",
       "version": "1.11.0",
       "revision": "release-1.11.0",
