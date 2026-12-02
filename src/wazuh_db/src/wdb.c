@@ -966,6 +966,17 @@ cJSON* wdb_exec(sqlite3* db, const char * sql) {
     return result;
 }
 
+cJSON* wdb_exec_restricted(sqlite3* db, const char * sql) {
+    // With no database allowed beside the main one, SQLite refuses ATTACH, and VACUUM with it
+    // (it attaches its target). The statement can read and write this database and no other file.
+    // The limit is put back for the daemon's own statements, which run on the same handle.
+    const int attached = sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    cJSON * result = wdb_exec(db, sql);
+
+    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, attached);
+    return result;
+}
+
 int wdb_close(wdb_t * wdb, bool commit) {
     int result;
 

@@ -400,6 +400,16 @@ cJSON* wdb_exec_stmt(sqlite3_stmt* stmt);
  */
 cJSON* wdb_exec(sqlite3* db, const char * sql);
 
+/**
+ * @brief Like wdb_exec(), for a statement received from a client: it can read and write the
+ *        database of the handle and no other file. ATTACH and VACUUM are refused.
+ *
+ * @param [in] db The SQL database to be queried.
+ * @param [in] sql The SQL query.
+ * @return JSON array with the query results. NULL On error.
+ */
+cJSON* wdb_exec_restricted(sqlite3* db, const char * sql);
+
 // Execute SQL script into an database
 int wdb_sql_exec(wdb_t *wdb, const char *sql_exec);
 

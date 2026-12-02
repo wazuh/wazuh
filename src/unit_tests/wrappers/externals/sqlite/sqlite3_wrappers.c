@@ -212,6 +212,12 @@ int __wrap_sqlite3_changes(__attribute__((unused)) sqlite3 * db){
     return mock();
 }
 
+int __wrap_sqlite3_limit(__attribute__((unused)) sqlite3 * db, int id, int newVal){
+    check_expected(id);
+    check_expected(newVal);
+    return mock();
+}
+
 const char*  __wrap_sqlite3_sql(__attribute__((unused)) sqlite3_stmt *pStmt){
     return mock_ptr_type(char*);
 }

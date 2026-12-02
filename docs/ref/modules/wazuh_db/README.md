@@ -100,7 +100,9 @@ execute Global database query; <SQLite error>`. It is the framework's main read 
 SELECT …`. Unlike `mitre sql`, nothing restricts it to reads: an `UPDATE`, `DELETE` or `DROP` sent
 this way is executed on the live registry, outside the validation every dedicated command applies
 (and inside the daemon's open deferred transaction, if there is one, so it commits on the same clock
-as other writes). Only the first statement of the text is run. Whoever can write to `wdb.sock` — mode
+as other writes). Only the first statement of the text is run, and it works on `global.db` alone:
+`ATTACH`, and `VACUUM` with or without `INTO`, are refused with `err Cannot execute Global database
+query; too many attached databases - max 0`. The same holds for `mitre sql`. Whoever can write to `wdb.sock` — mode
 `0660`, owned by `wazuh-manager`, so root and the `wazuh-manager` user and group — can therefore
 change any row; the socket's permissions are the whole access control.
 
@@ -146,6 +148,10 @@ global backup restore {"snapshot":"global.db-backup-2026-09-30-03:00:00.gz","sav
 > the wrong type is refused, never read as omitted: a `snapshot` that is not a string answers
 > `err Invalid JSON data, 'snapshot' must be a string`, and a `save_pre_restore_state` that is not a
 > boolean answers `err Invalid JSON data, 'save_pre_restore_state' must be a boolean`; nothing is restored.
+> The snapshot is decompressed beside `global.db` and renamed over it in one step. When that fails the
+> database in use is kept and the answer is an error: `err Failed during backup decompression`,
+> `err Cannot close Global database` or `err Cannot replace Global database`. A pre-restore backup
+> taken before the failure stays in `backup/db/`.
 
 > **Note on `insert-agent`:** `id` (number), `name` (string) and `date_add` (number) are required; `ip`,
 > `register_ip`, `internal_key`, `reenroll_secret` and `group` are optional strings. A missing required

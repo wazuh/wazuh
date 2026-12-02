@@ -37,6 +37,24 @@ static const char *global_db_commands[] = {
     [WDB_COMMIT] = "global commit"
 };
 
+/**
+ * @brief Whether a command was written whole into its buffer.
+ *
+ * A command that does not fit is never sent: cut, it would be another command (a group name that
+ * loses its end names another group) or text wazuh-db cannot parse.
+ *
+ * @param written Result of the snprintf() that built the command.
+ * @param size Size of the buffer it was built in.
+ * @param command Name of the command, for the log.
+ */
+static bool wdb_query_fits(int written, size_t size, const char *command) {
+    if (written >= 0 && (size_t)written < size) {
+        return true;
+    }
+    mdebug1("Global DB query '%s' is too long to be sent.", command);
+    return false;
+}
+
 int wdb_insert_agent(int id,
                      const char *name,
                      const char *ip,
@@ -81,8 +99,19 @@ int wdb_insert_agent(int id,
 
     data_in_str = cJSON_PrintUnformatted(data_in);
     cJSON_Delete(data_in);
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT], data_in_str);
+    if (!data_in_str) {
+        mdebug1("Error creating data JSON for Wazuh DB.");
+        return OS_INVALID;
+    }
+    const bool fits = wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT], data_in_str),
+                                     sizeof(wdbquery), "insert-agent");
+    // The key and the secret went through these buffers: wiped, not just freed.
+    OPENSSL_cleanse(data_in_str, strlen(data_in_str));
     os_free(data_in_str);
+    if (!fits) {
+        OPENSSL_cleanse(wdbquery, sizeof(wdbquery));
+        return OS_INVALID;
+    }
 
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
@@ -119,7 +148,10 @@ int wdb_insert_group(const char *name, int *sock) {
     char *payload = NULL;
     int aux_sock = -1;
 
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT_GROUP], name);
+    if (!wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT_GROUP], name),
+                        sizeof(wdbquery), "insert-agent-group")) {
+        return OS_INVALID;
+    }
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
     if (!sock) {
@@ -190,7 +222,12 @@ int wdb_update_agent_data(agent_info_data *agent_data, int *sock) {
     data_in_str = cJSON_PrintUnformatted(data_in);
 
     os_malloc(WDBQUERY_SIZE, wdbquery);
-    snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_UPDATE_AGENT_DATA], data_in_str);
+    if (!data_in_str ||
+        !wdb_query_fits(snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_UPDATE_AGENT_DATA], data_in_str),
+                        WDBQUERY_SIZE, "update-agent-data")) {
+        result = OS_INVALID;
+        goto end;
+    }
 
     os_malloc(WDBOUTPUT_SIZE, wdboutput);
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, WDBOUTPUT_SIZE);
@@ -212,6 +249,7 @@ int wdb_update_agent_data(agent_info_data *agent_data, int *sock) {
             result = OS_INVALID;
     }
 
+end:
     if (!sock) {
         wdbc_close(&aux_sock);
     }
@@ -304,7 +342,12 @@ int wdb_set_agent_credentials(int id, const char *name, const char *register_ip,
     data_in_str = cJSON_PrintUnformatted(data_in);
 
     os_malloc(WDBQUERY_SIZE, wdbquery);
-    snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_SET_AGENT_CREDENTIALS], data_in_str);
+    if (!data_in_str ||
+        !wdb_query_fits(snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_SET_AGENT_CREDENTIALS], data_in_str),
+                        WDBQUERY_SIZE, "set-agent-credentials")) {
+        result = OS_INVALID;
+        goto end;
+    }
 
     os_malloc(WDBOUTPUT_SIZE, wdboutput);
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, WDBOUTPUT_SIZE);
@@ -327,6 +370,7 @@ int wdb_set_agent_credentials(int id, const char *name, const char *register_ip,
             result = OS_INVALID;
     }
 
+end:
     if (!sock) {
         wdbc_close(&aux_sock);
     }
@@ -589,7 +633,10 @@ int wdb_find_group(const char *name, int *sock) {
     cJSON *json_group = NULL;
     int aux_sock = -1;
 
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_FIND_GROUP], name);
+    if (!wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_FIND_GROUP], name),
+                        sizeof(wdbquery), "find-group")) {
+        return OS_INVALID;
+    }
     root = wdbc_query_parse_json(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
     if (!sock) {
@@ -732,7 +779,10 @@ int wdb_remove_group_db(const char *name, int *sock) {
     char *payload = NULL;
     int aux_sock = -1;
 
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_DELETE_GROUP], name);
+    if (!wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_DELETE_GROUP], name),
+                        sizeof(wdbquery), "delete-group")) {
+        return OS_INVALID;
+    }
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
     if (!sock) {
@@ -794,10 +844,18 @@ int wdb_set_agent_groups(int id, char** groups_array, char* mode, char* sync_sta
 
     char* data_in_str = cJSON_PrintUnformatted(j_data_in);
     cJSON_Delete(j_data_in);
+    if (!data_in_str) {
+        mdebug1("Error creating data JSON for Wazuh DB.");
+        return OS_INVALID;
+    }
     char wdbquery[WDBQUERY_SIZE] = "";
     char wdboutput[WDBOUTPUT_SIZE] = "";
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_SET_AGENT_GROUPS], data_in_str);
+    const bool fits = wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_SET_AGENT_GROUPS], data_in_str),
+                                     sizeof(wdbquery), "set-agent-groups");
     os_free(data_in_str);
+    if (!fits) {
+        return OS_INVALID;
+    }
 
     int result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
     if (!sock) {

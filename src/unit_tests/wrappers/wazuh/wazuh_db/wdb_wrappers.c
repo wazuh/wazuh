@@ -140,6 +140,12 @@ cJSON* __wrap_wdb_exec(__attribute__((unused)) sqlite3 *db, const char *sql) {
     return mock_ptr_type(cJSON*);
 }
 
+// The restriction is the real function's and has its own test; a caller's test sets the same
+// expectations as for wdb_exec().
+cJSON* __wrap_wdb_exec_restricted(sqlite3 *db, const char *sql) {
+    return __wrap_wdb_exec(db, sql);
+}
+
 void __wrap_wdb_leave(__attribute__((unused)) wdb_t *wdb){;}
 
 int __wrap_wdb_sql_exec(__attribute__((unused)) wdb_t *wdb,
