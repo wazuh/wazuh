@@ -2744,6 +2744,15 @@ STATIC void w_initialize_file_status() {
     fclose(fd);
 }
 
+/**
+ * @brief Remove the temporary status file, reporting a failure to do so
+ */
+static void w_remove_file_status_tmp() {
+    if (remove(LOCALFILE_STATUS_TMP) != 0) {
+        mwarn(DELETE_ERROR, LOCALFILE_STATUS_TMP, errno, strerror(errno));
+    }
+}
+
 STATIC void w_save_file_status() {
 
     char * str = w_save_files_status_to_cJSON();
@@ -2774,13 +2783,13 @@ STATIC void w_save_file_status() {
     }
 
     if (!written) {
-        remove(LOCALFILE_STATUS_TMP);
+        w_remove_file_status_tmp();
     } else if (rename_ex(LOCALFILE_STATUS_TMP, LOCALFILE_STATUS) != 0) {
 #ifdef WIN32
         DWORD error = GetLastError();
         merror(RENAME_ERROR, LOCALFILE_STATUS_TMP, LOCALFILE_STATUS, (int) error, win_strerror(error));
 #endif
-        remove(LOCALFILE_STATUS_TMP);
+        w_remove_file_status_tmp();
     }
 
     os_free(str);
