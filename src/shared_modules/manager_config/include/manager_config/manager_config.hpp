@@ -1,5 +1,5 @@
 /*
- * Wazuh manager configuration loader (/etc/wazuh-manager/wazuh-manager.conf, strict XML).
+ * Wazuh manager configuration loader (/etc/wazuh-manager/wazuh-manager.conf, strict XML; or a YAML text).
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it and/or modify it
@@ -32,20 +32,30 @@ namespace manager_config
         std::string what() const;
     };
 
+    /// Language of a configuration text. Both produce the same canonical document; only the parsing step differs.
+    enum class Format
+    {
+        Xml,
+        Yaml
+    };
+
     struct LoadOptions
     {
         /// Check that the certificate/key files named in the document exist (relative paths resolve against `home`).
         bool checkFiles {true};
         /// Manager home used to resolve relative paths; empty = current working directory.
         std::filesystem::path home {};
+        /// Language of the text or file to load.
+        Format format {Format::Xml};
     };
 
-    /// Effective configuration: parsed XML, validated against the embedded schema, defaults filled, semantics checked.
+    /// Effective configuration: parsed text, validated against the embedded schema, defaults filled, semantics checked.
     class Document
     {
     public:
         static std::variant<Document, Error> load(const std::filesystem::path& file, const LoadOptions& options = {});
-        static std::variant<Document, Error> parse(std::string_view xmlText, const LoadOptions& options = {});
+        /// Parse a configuration text in `options.format`.
+        static std::variant<Document, Error> parse(std::string_view text, const LoadOptions& options = {});
 
         Document(Document&&) noexcept;
         Document& operator=(Document&&) noexcept;
@@ -68,11 +78,12 @@ namespace manager_config
     /// Validate a file without keeping the document (bin/<daemon> -t); the first problem only, as `load()`.
     std::optional<Error> validateFile(const std::filesystem::path& file, const LoadOptions& options = {});
 
-    /// Every problem of a configuration text in one pass (wazuh-manager-conf validate), in the order of the
-    /// file: element-level XML problems (duplicates, stray text...), then every schema violation of the rest
-    /// of the document, then the cross-field rules. Malformed XML or a wrong root stops at that one error.
-    /// Empty exactly when `Document::parse()` succeeds with the same options.
-    std::vector<Error> validateAll(std::string_view xmlText, const LoadOptions& options = {});
+    /// Every problem of a configuration text in `options.format` in one pass (wazuh-manager-conf validate), in the
+    /// order of the file: element-level problems (duplicates, stray text...), then every schema violation of the
+    /// rest of the document, then the cross-field rules. A document-level error (malformed text, a wrong root, a
+    /// rejected YAML construct) stops at that one error. Empty exactly when `Document::parse()` succeeds with the
+    /// same options.
+    std::vector<Error> validateAll(std::string_view text, const LoadOptions& options = {});
 
     /// validateAll() over a file; a missing, unreadable or oversized file is its single error.
     std::vector<Error> validateFileAll(const std::filesystem::path& file, const LoadOptions& options = {});
