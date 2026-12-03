@@ -54,6 +54,8 @@ namespace
     /// Same variable w_homedir() honours for the manager (defs.h WAZUH_HOME_ENV).
     constexpr const char* HOME_ENV = "WAZUH_MANAGER_HOME";
     constexpr const char* DEFAULT_FILE_NAME = "wazuh-manager.conf";
+    /// What migrate-to-yml --replace writes beside the converted file.
+    constexpr const char* YAML_FILE_NAME = "wazuh-manager.yml";
 
     void usage(std::FILE* out)
     {
@@ -75,6 +77,10 @@ namespace
                    "  -o <file>           migrate-to-yml: write a new file instead (never an existing one), with\n"
                    "                      the permissions of the source, and its owner when run as root.\n"
                    "  --check             migrate-to-yml: convert in memory and report only the exit status.\n"
+                   "  --replace           migrate-to-yml, upgrade mode: write wazuh-manager.yml beside the file,\n"
+                   "                      with its owner and mode, and keep the file as <file>.deprecated_backup.\n"
+                   "                      Nothing is done when wazuh-manager.yml exists or the file does not;\n"
+                   "                      nothing changes when the conversion fails.\n"
                    "  -H <home>           Manager home used to resolve relative paths (default: $WAZUH_MANAGER_HOME,\n"
                    "                      else the parent of the bin/ directory holding this program).\n"
                    "  --skip-file-checks  Do not require the certificate/key files named in the file to exist.\n"
@@ -189,17 +195,13 @@ namespace
         return EXIT_INVALID;
     }
 
-    /// Write `text` to `output`, which must not exist yet: created 0600 so it is never readable by more than the
-    /// source is, synced, then given the source's owner when running as root (only root may give a file away) and
-    /// the source's permission bits. Any failure removes the file. Returns the reason of a failure.
+    /// Write `text` through `fd`, a new file at `output` created 0600 so it is never readable by more than the
+    /// source is, sync it, then give it the source's owner when running as root (only root may give a file away)
+    /// and the source's permission bits, and close it. Any failure removes the file. Returns the reason of a
+    /// failure.
     std::optional<std::string>
-    writeNewFile(const std::filesystem::path& output, const std::string& text, const struct stat& source)
+    writeContent(int fd, const std::filesystem::path& output, const std::string& text, const struct stat& source)
     {
-        const int fd = ::open(output.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (fd < 0)
-        {
-            return output.string() + ": " + std::strerror(errno);
-        }
         const auto failed = [&](const char* step)
         {
             const int error = errno;
@@ -240,6 +242,165 @@ namespace
             return output.string() + ": close: " + std::strerror(error);
         }
         return std::nullopt;
+    }
+
+    /// writeContent() into `output`, which must not exist yet.
+    std::optional<std::string>
+    writeNewFile(const std::filesystem::path& output, const std::string& text, const struct stat& source)
+    {
+        const int fd = ::open(output.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0)
+        {
+            return output.string() + ": " + std::strerror(errno);
+        }
+        return writeContent(fd, output, text, source);
+    }
+
+    void warn(const std::string& message)
+    {
+        std::fprintf(stderr, "wazuh-manager-conf: WARNING: %s\n", message.c_str());
+    }
+
+    /// Whether `path` names anything, a dangling link included; std::nullopt (errno set) when that cannot be told.
+    std::optional<bool> present(const std::filesystem::path& path)
+    {
+        struct stat st {};
+        if (::lstat(path.c_str(), &st) == 0)
+        {
+            return true;
+        }
+        if (errno == ENOENT || errno == ENOTDIR)
+        {
+            return false;
+        }
+        return std::nullopt;
+    }
+
+    /// migrate-to-yml --replace, the upgrade step: `conf` becomes wazuh-manager.yml in its directory, with its owner
+    /// and mode, and is then kept as `<conf>.deprecated_backup`. An existing wazuh-manager.yml or backup is never
+    /// overwritten, and a conversion that fails leaves every file as it was.
+    int replace(const std::filesystem::path& conf, const manager_config::LoadOptions& options)
+    {
+        const std::filesystem::path dir = conf.has_parent_path() ? conf.parent_path() : std::filesystem::path(".");
+        const std::filesystem::path yml = dir / YAML_FILE_NAME;
+        const std::filesystem::path backup = conf.string() + ".deprecated_backup";
+
+        const auto ymlPresent = present(yml);
+        if (!ymlPresent)
+        {
+            return reportFailure(yml.string() + ": " + std::strerror(errno));
+        }
+        const auto confPresent = present(conf);
+        if (!confPresent)
+        {
+            return reportFailure(conf.string() + ": " + std::strerror(errno));
+        }
+        const auto ignored = [&]()
+        {
+            warn(conf.string() + " is ignored: " + yml.string() + " is the active configuration.");
+        };
+        if (*ymlPresent)
+        {
+            // Already migrated (or a YAML written by hand): the active file is never touched.
+            if (*confPresent)
+            {
+                ignored();
+            }
+            return 0;
+        }
+        if (!*confPresent)
+        {
+            // A fresh installation, or a migration already completed.
+            return 0;
+        }
+        struct stat source {};
+        if (::stat(conf.c_str(), &source) != 0)
+        {
+            return reportInvalid(
+                {"", "configuration file cannot be read: " + conf.string() + ": " + std::strerror(errno)});
+        }
+        if (!S_ISREG(source.st_mode))
+        {
+            return reportInvalid({"", "configuration file cannot be read: " + conf.string() + ": not a regular file"});
+        }
+
+        auto converted = manager_config::convertFileToYaml(conf, options);
+        if (const auto* errors = std::get_if<std::vector<manager_config::Error>>(&converted))
+        {
+            for (const auto& error : *errors)
+            {
+                reportInvalid(error);
+            }
+            return EXIT_INVALID;
+        }
+
+        // Written beside the target so that publishing it is a link within one file system.
+        std::string tempName = (dir / ("." + std::string {YAML_FILE_NAME} + ".XXXXXX")).string();
+        const int fd = ::mkostemp(tempName.data(), O_CLOEXEC);
+        if (fd < 0)
+        {
+            return reportFailure(dir.string() + ": cannot create a temporary file: " + std::strerror(errno));
+        }
+        const std::filesystem::path temp = tempName;
+        if (auto failure = writeContent(fd, temp, std::get<std::string>(converted), source))
+        {
+            return reportFailure(*failure);
+        }
+        // What landed on disk must load as the configuration it replaces.
+        auto yamlOptions = options;
+        yamlOptions.format = manager_config::Format::Yaml;
+        if (auto error = manager_config::validateFile(temp, yamlOptions))
+        {
+            ::unlink(temp.c_str());
+            return reportInvalid(*error);
+        }
+
+        // link() publishes the file under its name without ever replacing one that appeared meanwhile.
+        if (::link(temp.c_str(), yml.c_str()) != 0)
+        {
+            const int error = errno;
+            ::unlink(temp.c_str());
+            if (error == EEXIST)
+            {
+                ignored();
+                return 0;
+            }
+            return reportFailure(yml.string() + ": " + std::strerror(error));
+        }
+        ::unlink(temp.c_str());
+
+        // The YAML is active from here on: a backup that cannot be made leaves the original where it is, which the
+        // next run treats as an ignored leftover.
+        std::string original = conf.string() + " left in place";
+        if (::link(conf.c_str(), backup.c_str()) == 0)
+        {
+            if (::unlink(conf.c_str()) == 0)
+            {
+                original = "original kept as " + backup.string();
+            }
+            else
+            {
+                warn(conf.string() + ": cannot remove it after the backup: " + std::strerror(errno));
+            }
+        }
+        else if (errno == EEXIST)
+        {
+            warn(backup.string() + " already exists: " + conf.string() + " was left in place.");
+        }
+        else
+        {
+            warn(backup.string() + ": " + std::strerror(errno) + ": " + conf.string() + " was left in place.");
+        }
+        if (const int dirFd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); dirFd >= 0)
+        {
+            if (::fsync(dirFd) != 0)
+            {
+                warn(dir.string() + ": fsync: " + std::strerror(errno));
+            }
+            ::close(dirFd);
+        }
+        std::printf("%s converted to %s; %s.\n", conf.c_str(), yml.c_str(), original.c_str());
+        return 0;
     }
 
     /// migrate-to-yml: the YAML on standard output, in a new file (-o), or only the exit status (--check). No
@@ -297,6 +458,7 @@ namespace
         std::optional<std::string> output;
         bool skipFileChecks = false;
         bool check = false;
+        bool replaceMode = false;
         std::vector<std::string> positional;
 
         for (int i = 1; i < argc; ++i)
@@ -319,6 +481,10 @@ namespace
             else if (arg == "--check")
             {
                 check = true;
+            }
+            else if (arg == "--replace")
+            {
+                replaceMode = true;
             }
             else if (arg == "-f" || arg == "-H" || arg == "-o")
             {
@@ -371,13 +537,13 @@ namespace
         {
             return usageError("unknown command '" + command + "'");
         }
-        if ((output || check) && command != "migrate-to-yml")
+        if ((output || check || replaceMode) && command != "migrate-to-yml")
         {
-            return usageError("-o and --check apply only to 'migrate-to-yml'");
+            return usageError("-o, --check and --replace apply only to 'migrate-to-yml'");
         }
-        if (output && check)
+        if (static_cast<int>(output.has_value()) + static_cast<int>(check) + static_cast<int>(replaceMode) > 1)
         {
-            return usageError("-o and --check cannot be used together");
+            return usageError("-o, --check and --replace cannot be used together");
         }
 
         const std::filesystem::path homePath = resolveHome(home);
@@ -386,6 +552,17 @@ namespace
         const std::filesystem::path filePath = file.empty()
                                                    ? std::filesystem::path(Utils::MANAGER_CONF_DIR) / DEFAULT_FILE_NAME
                                                    : std::filesystem::path(file);
+        manager_config::LoadOptions options;
+        options.checkFiles = !skipFileChecks;
+        options.home = homePath;
+
+        // The upgrade mode decides for itself what a missing file means (nothing to migrate), so it runs before
+        // the existence checks of the other commands.
+        if (replaceMode)
+        {
+            return replace(filePath, options);
+        }
+
         std::error_code ec;
         const auto fileStatus = std::filesystem::status(filePath, ec);
         if (!std::filesystem::exists(fileStatus))
@@ -404,10 +581,6 @@ namespace
             return reportInvalid(
                 {"", "configuration file cannot be read: " + filePath.string() + ": not a regular file"});
         }
-
-        manager_config::LoadOptions options;
-        options.checkFiles = !skipFileChecks;
-        options.home = homePath;
 
         if (command == "migrate-to-yml")
         {
