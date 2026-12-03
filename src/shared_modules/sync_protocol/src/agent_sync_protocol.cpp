@@ -126,8 +126,8 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
             break;
 
         case SyncResult::FEED_NOT_READY:
-            failureReason = "The manager stored the packages, OS and hotfixes inventory; its vulnerability feed is "
-                            "not ready yet, so the vulnerability scan will run on a later synchronization.";
+            failureReason = "The manager's vulnerability feed is not ready yet; this synchronization will complete "
+                            "on a later cycle, once it is.";
             break;
 
         // Reached by synchronizeModule()/synchronizeMetadataOrGroups() themselves, never by the
