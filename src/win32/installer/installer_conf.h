@@ -131,7 +131,7 @@ const wchar_t *installer_pending_conflict(const wchar_t *entries, size_t len, co
 int installer_is_drive_root(const wchar_t *dir);
 
 /**
- * @brief Keep the configuration and keys as .save copies and delete everything else in the install folder.
+ * @brief Keep installer.log as installer.log.save and delete everything else in the install folder.
  *
  * The backup and upgrade folders are kept. Links found while deleting are removed, never followed.
  * Nothing is deleted if home is a drive root.
@@ -152,5 +152,11 @@ void installer_remove_fleet_password(const wchar_t *home);
  * @param home Install folder, with a trailing backslash.
  */
 void installer_cleanup_legacy_databases(const wchar_t *home);
+
+/**
+ * @brief Wait up to timeout_ms for the other processes named name to exit.
+ * @return How many are still running or cannot be waited for, or -1 if the processes cannot be listed.
+ */
+int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms);
 
 #endif

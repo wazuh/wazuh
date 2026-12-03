@@ -37,10 +37,10 @@ RECLAIM="${LOCK}.reclaim"
 RECLAIM_PID="${RECLAIM}/pid"
 
 # Seconds the lock wait may take, and then again the whole start sequence once the lock is held
-# (start_service() sets its deadline after lock()). Each is below the unit's TimeoutSec (45,
-# templates/wazuh-agent.service), or systemd reports a timeout instead of the daemon that did not
-# come up, but a start that first waits long for the lock can still run past it. The start's
-# budget is cumulative: a per-daemon counter adds up past that limit.
+# (start_service() sets its deadline after lock()). Each is below the unit's TimeoutSec (45, the stop
+# bound; start and reload get TimeoutStartSec=180, templates/wazuh-agent.service), or systemd reports
+# a timeout instead of the daemon that did not come up. The start's budget is cumulative: a
+# per-daemon counter adds up past that limit.
 MAX_ITERATION="40"
 
 MAX_KILL_TRIES=30
@@ -52,9 +52,9 @@ SYSTEMD_RUNTIME_DIR="/run/systemd/system"
 SELF_CGROUP="/proc/$$/cgroup"
 
 # Seconds to wait for wazuh-agent.service to finish starting or reloading before handing it an
-# action. Longer than a start can take: ExecStartPre and ExecStart each get the unit's TimeoutSec
-# (45), after which systemd itself leaves those states.
-SYSTEMD_SETTLE_TIMEOUT="95"
+# action. Longer than a start can take: ExecStartPre and ExecStart each get the unit's
+# TimeoutStartSec (180, which also bounds ExecReload), after which systemd itself leaves those states.
+SYSTEMD_SETTLE_TIMEOUT="365"
 
 # Whether pid $1 runs daemon $2. The pid file of an agent that did not stop cleanly (a crash, a power
 # loss) can name a pid that another process took since, for instance after a reboot: it must be
@@ -116,6 +116,66 @@ checkpid()
     done
 }
 
+# Print, one per line, the PIDs of the processes that run this installation's daemon $1 as start_service
+# starts it (${DIR}/bin/$1, no arguments), before or after going to the background, but not the helpers
+# wazuh-modulesd forks on exit to kill its children. Only where the mount namespace tells this
+# installation apart (Linux 3.8 and later): elsewhere, a Solaris global zone, an AIX system with WPARs or
+# a host with containers would list the agents they run under the same path.
+daemon_processes()
+{
+    dpr_mnt=`readlink /proc/$$/ns/mnt 2>/dev/null`
+    [ -n "${dpr_mnt}" ] || return 0
+    # The kernel gives the path of the executable with symbolic links resolved
+    dpr_exe="`cd "${DIR}/bin" 2>/dev/null && pwd -P`/$1"
+    ps -A -o pid= -o args= 2>/dev/null | while read dpr_pid dpr_args; do
+        [ "${dpr_args}" = "${DIR}/bin/$1" ] || continue
+        # Any user can set a command line, but only root and the wazuh group can run the binaries in bin/
+        [ "`readlink /proc/${dpr_pid}/exe 2>/dev/null`" = "${dpr_exe}" ] || continue
+        [ "`readlink /proc/${dpr_pid}/ns/mnt 2>/dev/null`" = "${dpr_mnt}" ] || continue
+        # In stat, after the command name: the session (4th field) and the flags (7th), where PF_FORKNOEXEC
+        # (0x40) marks a process that forked and did not exec
+        dpr_stat=`sed 's/^.*) //' /proc/${dpr_pid}/stat 2>/dev/null`
+        dpr_sid=`echo "${dpr_stat}" | cut -d ' ' -f 4`
+        dpr_flags=`echo "${dpr_stat}" | cut -d ' ' -f 7`
+        case "${dpr_sid}:${dpr_flags}" in
+            :*|*:|*[!0-9:]*) continue ;;
+        esac
+        # A forked one must be alone in its session: a daemon goes to the background in a new session and
+        # starts no other process before its PID file, while a helper shares the session of the children
+        # it waits for
+        if [ $((dpr_flags & 64)) != 0 ]; then
+            [ "`sed 's/^.*) //' /proc/[0-9]*/stat 2>/dev/null | cut -d ' ' -f 4 | grep -cx "${dpr_sid}"`" = 1 ] || continue
+        fi
+        echo "${dpr_pid}"
+    done
+}
+
+# Print the daemon_processes of $1 that no PID file names: a run killed after starting the daemon but
+# before it wrote its PID file (for instance a reload cut short by a restart) leaves it untracked, and
+# the next start would run a second instance.
+untracked_pids()
+{
+    up_listed=" `daemon_pids $1 quiet | tr '\n' ' '` "
+    for up_pid in `daemon_processes $1`; do
+        case "${up_listed}" in
+            *" ${up_pid} "*) ;;
+            *) echo "${up_pid}" ;;
+        esac
+    done
+}
+
+# Stop the untracked instances of daemon $1 (see untracked_pids), so that starting it leaves only one.
+stop_untracked()
+{
+    for su_pid in `untracked_pids $1`; do
+        echo "Killing ${1} started without a PID file (${su_pid})..."
+        kill ${su_pid} 2>/dev/null
+        if ! wait_pid ${su_pid} && pid_runs_daemon ${su_pid} $1; then
+            kill -9 ${su_pid}
+        fi
+    done
+}
+
 # Writes this run's pid into the file $1 unless it is there already: of two runs that both believe they
 # made its directory, only the one that writes the pid owns it. Readable by every user: on the manager,
 # the API, which runs as another user, checks who holds the lock.
@@ -132,10 +192,23 @@ take_dir()
     ( umask 022; mkdir "$1" ) > /dev/null 2>&1 && write_pid "$1/pid" && [ "$(cat "$1/pid" 2>/dev/null)" = "$$" ]
 }
 
-# True when the pid file $1 names no live process, or names none at all.
+# True when the pid file $1 names no run of this script other than this one, or names none at all. The lock
+# outlives a reboot, so a live process with its pid is not enough: it must be a wazuh-control,
+# wazuh-manager-control (or older ossec-control) run. If ps cannot tell, it counts as one.
 pid_gone()
 {
-    ! kill -0 $(cat "$1" 2>/dev/null) > /dev/null 2>&1
+    _pg_pid=$(cat "$1" 2>/dev/null)
+    [ "${_pg_pid}" = "$$" ] && return 0
+    kill -0 ${_pg_pid} > /dev/null 2>&1 || return 0
+    _pg_args=`UNIX95= ps -p ${_pg_pid} -o args= 2>/dev/null`
+    case " ${_pg_args} " in
+        "  "|*/wazuh-control\ *|*\ wazuh-control\ *|*/wazuh-manager-control\ *|*\ wazuh-manager-control\ *|*/ossec-control\ *|*\ ossec-control\ *) return 1 ;;
+    esac
+    # Solaris and HP-UX cut the command line (80 and 64 characters), which can hide the script name
+    case `uname -s` in
+        SunOS|HP-UX) [ ${#_pg_args} -ge 63 ] && return 1 ;;
+    esac
+    return 0
 }
 
 # True when this run holds the lock.
@@ -506,7 +579,14 @@ start_service()
     # We actually start them now.
     for i in ${SDAEMONS}; do
         pstatus ${i};
-        if [ $? = 0 ]; then
+        ss_status=$?
+        if [ ${ss_status} = 0 ]; then
+            stop_untracked ${i}
+            # An untracked instance may have written its PID file before it could be stopped
+            pstatus ${i};
+            ss_status=$?
+        fi
+        if [ ${ss_status} = 0 ]; then
             failed=false
 
             if [ ! -z "$LEGACY_SYSTEMD_VERSION" ]; then
@@ -619,7 +699,7 @@ stop_service()
 
     # First pass: send kill signal to all running daemons
     for i in ${DAEMONS}; do
-        pids=`daemon_pids ${i}`
+        pids=`{ daemon_pids ${i}; daemon_processes ${i}; } | sort -u`
         if [ -n "${pids}" ]; then
             echo "Killing ${i}... ";
             for pid in ${pids}; do
@@ -632,7 +712,7 @@ stop_service()
 
     # Second pass: wait for all processes that are still alive
     for i in ${DAEMONS}; do
-        for pid in `daemon_pids ${i} quiet`; do
+        for pid in `{ daemon_pids ${i} quiet; daemon_processes ${i}; } | sort -u`; do
             if ! wait_pid ${pid}
             then
                 # Check the process again, not its file: a PID taken over by another program

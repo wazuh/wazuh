@@ -78,8 +78,12 @@ def free_lock():
 
 @pytest.fixture()
 def live_owner():
-    """A process standing in for a control script that holds, or is acquiring, the lock."""
-    owner = subprocess.Popen(['sleep', '300'])
+    """A process standing in for a control script that holds, or is acquiring, the lock.
+
+    It runs under the control script's name: lock() takes a pid that runs anything else, as after a
+    reboot that gave the pid to another program, for a holder that is gone.
+    """
+    owner = subprocess.Popen(['wazuh-control', '300'], executable=shutil.which('sleep'))
     yield owner
     owner.kill()
     owner.wait()
@@ -220,6 +224,40 @@ def test_marker_of_a_live_reclaimer_is_kept(free_lock, live_owner):
         _status(timeout=STEAL_WINDOW_SECONDS)
 
     assert RECLAIM_PID.read_text().strip() == str(live_owner.pid)
+
+
+def test_lock_of_another_program_is_reclaimed(free_lock):
+    '''
+    description:
+        The lock outlives a reboot, and the pid it records may then belong to another program. A
+        lock whose pid runs something other than a control script is reclaimed like one whose pid
+        is dead, instead of making every caller wait and fail.
+
+    test_phases:
+        - setup:
+            - Create the lock directory with the pid of a live process that is not a control script.
+        - test:
+            - Run the control script's 'status'.
+        - teardown:
+            - Stop the process and remove any lock state.
+
+    assertions:
+        - 'status' does not fail on the lock and finishes within the reclaim budget.
+        - The lock does not survive the call.
+    '''
+    other = subprocess.Popen(['sleep', '300'])
+    try:
+        LOCK.mkdir()
+        LOCK_PID.write_text(f'{other.pid}\n')
+
+        result, elapsed = _status(timeout=RECLAIM_BUDGET_SECONDS + 30)
+
+        assert LOCK_ERROR not in result.stdout
+        assert elapsed < RECLAIM_BUDGET_SECONDS
+        assert not LOCK.exists()
+    finally:
+        other.kill()
+        other.wait()
 
 
 def test_marker_of_a_dead_reclaimer_is_removed(free_lock):
