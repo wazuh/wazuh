@@ -137,6 +137,7 @@ public:
      * @param useSeekDelete If true, the connector will index the seek method to delete operation.
      * @param logFunction Callback function to be called when trying to log a message.
      * @param timeout Server selector time interval.
+     * @param compression Compression of the local database and of the queue of pending documents. Default: none.
      */
     explicit IndexerConnector(
         const nlohmann::json& config,
@@ -145,7 +146,8 @@ public:
         bool useSeekDelete = true,
         const std::function<void(const int, const char*, const char*, const int, const char*, const char*, va_list)>&
             logFunction = {},
-        const uint32_t& timeout = DEFAULT_INTERVAL);
+        const uint32_t& timeout = DEFAULT_INTERVAL,
+        Utils::RocksDBCompression compression = Utils::RocksDBCompression::NONE);
 
     /**
      * @brief Class constructor that initializes the publisher in a simplified state that neither indexes the data nor
@@ -155,12 +157,14 @@ public:
      * @param config Indexer configuration, including database_path and servers.
      * @param useSeekDelete Unused: no operation is applied in this state.
      * @param logFunction Callback function to be called when trying to log a message.
+     * @param compression Compression of the queue of pending documents. Default: none.
      */
     explicit IndexerConnector(
         const nlohmann::json& config,
         bool useSeekDelete = true,
         const std::function<void(const int, const char*, const char*, const int, const char*, const char*, va_list)>&
-            logFunction = {});
+            logFunction = {},
+        Utils::RocksDBCompression compression = Utils::RocksDBCompression::NONE);
 
     /**
      * @brief Class destructor.

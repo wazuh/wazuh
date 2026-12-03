@@ -25,6 +25,10 @@ All notable changes to this project will be documented in this file.
 - Fixed a manager restart from the API (`PUT /manager/restart`, `PUT /cluster/restart`) leaving the manager stopped under systemd when a daemon other than analysisd rejected the configuration. The restart now tests the configuration of every daemon with the new `wazuh-control check` action before stopping anything, and is refused if a test fails. ([#41894](https://github.com/wazuh/wazuh/issues/41894))
 - Fixed the cluster master keeping, until the agent reconnected, the node name of a worker that no longer served the agent, so API requests for that agent were sent to the old worker and failed with `Action only available for active agents`. This happened when the master applied the full agent information sent by the old worker after the one sent by the new worker, or when the batch with the full information of the new worker was lost after the worker had marked it as synchronized. A full block that is not active no longer replaces the node of an active agent reported by another node, and the worker sends the full block again when the master does not apply it. ([#41968](https://github.com/wazuh/wazuh/issues/41968))
 
+#### Changed
+
+- Enabled lz4 and zstd compression for the vulnerability detection feed database, which is now compacted once after it is unpacked, and for the local database and queue that the vulnerability detection uses to index its states, and made that queue give back the disk space of documents already sent. ([#41581](https://github.com/wazuh/wazuh/pull/41581))
+
 ### Agent
 
 #### Changed

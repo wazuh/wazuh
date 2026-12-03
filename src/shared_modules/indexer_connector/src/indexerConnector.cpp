@@ -1180,12 +1180,13 @@ IndexerConnector::IndexerConnector(
     const bool useSeekDelete,
     const std::function<void(const int, const char*, const char*, const int, const char*, const char*, va_list)>&
         logFunction,
-    const uint32_t& timeout)
+    const uint32_t& timeout,
+    const Utils::RocksDBCompression compression)
     : m_useSeekDelete(useSeekDelete)
 {
     preInitialization(logFunction, config);
 
-    m_db = std::make_unique<Utils::RocksDBWrapper>(MIRROR_BASE_PATH + m_indexName, true, true, true);
+    m_db = std::make_unique<Utils::RocksDBWrapper>(MIRROR_BASE_PATH + m_indexName, true, true, true, compression);
 
     auto secureCommunication = SecureCommunication::builder();
     initConfiguration(secureCommunication, config);
@@ -1580,7 +1581,10 @@ IndexerConnector::IndexerConnector(
         DATABASE_BASE_PATH + m_indexName,
         ELEMENTS_PER_BULK,
         UNLIMITED_QUEUE_SIZE,
-        true);
+        true,
+        std::function<void(const std::string&)> {},
+        compression,
+        compression != Utils::RocksDBCompression::NONE);
 
     m_syncQueue = std::make_unique<ThreadSyncQueue>(
         // coverity[missing_lock]
@@ -1689,7 +1693,8 @@ IndexerConnector::IndexerConnector(
     const nlohmann::json& config,
     const bool useSeekDelete,
     const std::function<void(const int, const char*, const char*, const int, const char*, const char*, va_list)>&
-        logFunction)
+        logFunction,
+    const Utils::RocksDBCompression compression)
     : m_useSeekDelete(useSeekDelete)
 {
     preInitialization(logFunction, config);
@@ -1715,7 +1720,10 @@ IndexerConnector::IndexerConnector(
         DATABASE_BASE_PATH + m_indexName,
         ELEMENTS_PER_BULK,
         UNLIMITED_QUEUE_SIZE,
-        true);
+        true,
+        std::function<void(const std::string&)> {},
+        compression,
+        compression != Utils::RocksDBCompression::NONE);
 
     m_syncQueue = std::make_unique<ThreadSyncQueue>(
         [](const std::string& agentId)
