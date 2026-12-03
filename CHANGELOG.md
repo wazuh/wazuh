@@ -47,6 +47,12 @@ All notable changes to this project will be documented in this file.
 - Fixed the indexer refusing Amazon Security Lake alerts whose null OCSF fields were decoded as the text `"null"`. These fields are now left out of the alert, and the CloudTrail successful-operation rules no longer depend on that text. ([#40522](https://github.com/wazuh/wazuh/pull/40522))
 - Fixed the MongoDB decoders never matching the legacy text log format of MongoDB 3.0 to 4.2, so no MongoDB rule raised an alert. Failed authentications, which fell into the generic rule 2501, now raise rule 85759 at the same level 5, and rule 85760 now detects 8 failures from the same address within 2 minutes. Successful authentications (85758, level 3, except the internal `__system` logins of cluster members, rule 85764, level 0) and commands without the necessary privileges (85761, level 5) also raise alerts. Rule 85755, which groups every MongoDB message, and rules 85756 and 85757 (connection accepted and end connection) are level 0, so they raise no alert and are available for local rules with `if_sid`. The severity of MongoDB messages does not reach the rules, so the severity rules 85751 to 85754 were removed. New rules 85762 (file system full) and 85763 (error message) keep the alerts that the generic rules 1007 and 1002 raised for these messages before they were decoded. MongoDB 4.4 and later write JSON logs, which these decoders do not cover. ([#41903](https://github.com/wazuh/wazuh/pull/41903))
 
+### RESTful API
+
+#### Fixed
+
+- Fixed `GET /manager/configuration` returning only the last `allowed-ips` and `denied-ips` entry of each `remote` block. These options are now returned as lists with every entry, also when there is only one. ([#11643](https://github.com/wazuh/wazuh/issues/11643))
+
 ### Other
 
 #### Changed

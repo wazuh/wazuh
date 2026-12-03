@@ -38,7 +38,10 @@ def get_real_configuration(test_configuration):
 
     for I in config_data:
         for key in I:
-            real_config[key] = I[key]
+            if key in ('allowed-ips', 'denied-ips'):
+                real_config.setdefault(key, {'value': []})['value'].append(I[key]['value'])
+            else:
+                real_config[key] = I[key]
 
     if real_config.get("protocol"):
         real_config["protocol"]["value"] = real_config["protocol"]["value"].split(",")
