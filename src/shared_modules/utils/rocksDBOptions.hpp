@@ -14,6 +14,7 @@
 
 #include "loggerHelper.h"
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
@@ -29,6 +30,7 @@ namespace Utils
     constexpr auto ROCKSDB_NUM_LEVELS = 4;
     constexpr auto ROCKSDB_BLOCK_CACHE_SIZE = 16 * 1024 * 1024;
     constexpr auto ROCKSDB_ZSTD_COMPRESSION_LEVEL = 3;
+    constexpr uint64_t ROCKSDB_QUEUE_RECLAIM_MIN_BYTES = 64 * 1024 * 1024; // One queue write buffer.
 
     /// Compression applied to the SST files a database writes.
     enum class RocksDBCompression
