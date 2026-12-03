@@ -165,6 +165,12 @@ runtime in use. Rows are written to the same tables as the host's own,
 distinguished by `container_id`, through one scoped DBSync transaction per
 container — so change detection and deletion are per container, not per node.
 
+A container's users and groups are read from its own `/etc/passwd` and
+`/etc/group`, and their membership is reported as on the host: a group's users
+include those whose primary group it is, and a user's groups start with its
+primary group. Accounts from a directory service (LDAP, SSSD) configured inside
+the container are not included.
+
 A container is inventoried on the `interval` below, and as soon as the Container
 Instances module reports it added, changed or removed.
 
