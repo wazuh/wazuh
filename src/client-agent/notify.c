@@ -17,6 +17,16 @@
 static char *g_shared_mg_file_hash = NULL;
 /* Keeps the timestamp of the last notification. */
 static time_t g_saved_time = 0;
+/* True until this process first attempts a keep-alive. The attempt uses up
+ * the slot even if it fails, as any later attempt does. g_saved_time holds
+ * monotonic time, which counts from boot, so no value of it can stand for
+ * "never attempted": right after a reboot the uptime itself is below
+ * notify_time. */
+static bool g_first_notification = true;
+/* True until the agent IP has been read once; same reason as above. It is a
+ * separate flag because run_notify() can return after clearing
+ * g_first_notification and before reading the IP. */
+static bool g_first_ip_update = true;
 
 /* Return the names of the files in a directory */
 char *getsharedfiles()
@@ -86,8 +96,10 @@ void clear_merged_hash_cache() {
 }
 
 #ifdef WAZUH_UNIT_TESTING
-void notify_reset_saved_time(void) {
+void notify_reset_state(void) {
     g_saved_time = 0;
+    g_first_notification = true;
+    g_first_ip_update = true;
 }
 #endif
 
@@ -107,10 +119,6 @@ void run_notify()
     time_t mono_now = w_get_monotonic_time();
     curr_time = time(0);
 
-    if (g_saved_time == 0) {
-        g_saved_time = mono_now;
-    }
-
 #ifndef ONEWAY_ENABLED
     /* Check if the server has responded */
     if ((curr_time - available_server) > agt->max_time_reconnect_try) {
@@ -128,10 +136,14 @@ void run_notify()
         reconnect_to_server();
     }
 
-    /* Check if time has elapsed (monotonic — immune to clock changes) */
-    if ((mono_now - g_saved_time) < agt->notify_time) {
+    /* Send the first keep-alive as soon as the agent starts, so the manager
+     * gets its labels, IP and version and marks it active right away. After
+     * that, wait notify_time between keep-alives, measured with the monotonic
+     * clock so that changes to the system clock don't affect it. */
+    if (!g_first_notification && (mono_now - g_saved_time) < agt->notify_time) {
         return;
     }
+    g_first_notification = false;
     g_saved_time = mono_now;
 
     mdebug1("Sending agent notification.");
@@ -168,7 +180,11 @@ void run_notify()
         clear_merged_hash_cache();
     }
 
-    if ((mono_now - last_update) >= agt->main_ip_update_interval) {
+    /* Read the IP for the first keep-alive too: comparing against the initial
+     * last_update of 0 would skip it while the uptime is below
+     * main_ip_update_interval. */
+    if (g_first_ip_update || (mono_now - last_update) >= agt->main_ip_update_interval) {
+        g_first_ip_update = false;
         last_update = mono_now;
         char *tmp_agent_ip = get_agent_ip();
 
