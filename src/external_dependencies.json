@@ -210,6 +210,16 @@
       "homepage": "https://github.com/lua/lua"
     },
     {
+      "name": "lz4",
+      "version": "1.10.0",
+      "revision": "v1.10.0",
+      "cpe": "cpe:2.3:a:lz4_project:lz4:*:*:*:*:*:*:*:*",
+      "purl": "pkg:github/lz4/lz4@v1.10.0",
+      "license": "2-Clause \"Simplified\" BSD License",
+      "author": "Yann Collet",
+      "homepage": "https://github.com/lz4/lz4"
+    },
+    {
       "name": "lzma",
       "version": "5.4.2",
       "revision": "v5.4.2",
@@ -332,6 +342,16 @@
       "license": "zlib/libpng License",
       "author": "Jean-loup Gailly & Mark Adler",
       "homepage": "https://github.com/madler/zlib"
+    },
+    {
+      "name": "zstd",
+      "version": "1.5.7",
+      "revision": "v1.5.7",
+      "cpe": "cpe:2.3:a:facebook:zstandard:*:*:*:*:*:*:*:*",
+      "purl": "pkg:github/facebook/zstd@v1.5.7",
+      "license": "BSD License",
+      "author": "Meta Platforms, Inc.",
+      "homepage": "https://github.com/facebook/zstd"
     }
   ]
 }
