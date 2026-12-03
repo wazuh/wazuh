@@ -3506,7 +3506,18 @@ static int teardown_local_hashmap_open_reader(void ** state) {
     return teardown_local_hashmap(state);
 }
 
+/* stat() describes the path with 'mode' before it is opened */
+static struct stat open_path_stat;
+
+static void expect_stat_path(int mode) {
+    open_path_stat.st_mode = mode;
+    expect_string(__wrap_stat, __file, TEST_OPEN_FILE);
+    will_return(__wrap_stat, &open_path_stat);
+    will_return(__wrap_stat, 0);
+}
+
 static void expect_open_file(FILE * fp, int mode) {
+    expect_stat_path(S_IFREG);
     expect_w_fopen_vetted_follow(TEST_OPEN_FILE, "rb", fp);
     expect_value(__wrap_fileno, __stream, fp);
     will_return(__wrap_fileno, 3);
@@ -3516,18 +3527,23 @@ static void expect_open_file(FILE * fp, int mode) {
     will_return(__wrap_fstat, 0);
 }
 
+static void expect_reject_cleanup(void) {
+    expect_value(__wrap_OSHash_Delete_ex, self, files_status);
+    expect_string(__wrap_OSHash_Delete_ex, key, TEST_OPEN_FILE);
+    will_return(__wrap_OSHash_Delete_ex, NULL);
+}
+
 static void expect_open_unable(void) {
     expect_string(__wrap__mdebug1, formatted_msg, "(1963): Unable to open file '" TEST_OPEN_FILE "'.");
 }
 
+/* The path is a FIFO or a device: it is rejected before being opened, so no open nor close is expected */
 static void test_handle_file_non_regular_rejected(int mode) {
-    FILE * fp = (FILE *)1;
-
     open_reader.exists = 1;
 
-    expect_open_file(fp, mode);
-    expect_fclose(fp, 0);
+    expect_stat_path(mode);
     expect_string(__wrap__mwarn, formatted_msg, NOT_REGULAR_MSG);
+    expect_reject_cleanup();
     expect_open_unable();
 
     assert_int_equal(handle_file(0, -1, 0, 1), -1);
@@ -3544,19 +3560,52 @@ void test_handle_file_char_device_rejected(void ** state) {
     test_handle_file_non_regular_rejected(S_IFCHR);
 }
 
-void test_handle_file_fifo_not_reported_again(void ** state) {
+/* The path was a regular file when stat() ran and a FIFO when it was opened */
+void test_handle_file_fifo_after_stat_rejected(void ** state) {
     FILE * fp = (FILE *)1;
 
-    open_reader.exists = 0;
+    open_reader.exists = 1;
 
     expect_open_file(fp, S_IFIFO);
     expect_fclose(fp, 0);
+    expect_string(__wrap__mwarn, formatted_msg, NOT_REGULAR_MSG);
+    expect_reject_cleanup();
     expect_open_unable();
 
     assert_int_equal(handle_file(0, -1, 0, 1), -1);
     assert_null(open_reader.fp);
     assert_int_equal(open_reader.exists, 0);
     assert_int_equal(open_reader.ign, 1);
+}
+
+void test_handle_file_fifo_not_reported_again(void ** state) {
+    open_reader.exists = 0;
+
+    expect_stat_path(S_IFIFO);
+    expect_open_unable();
+
+    assert_int_equal(handle_file(0, -1, 0, 1), -1);
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
+    assert_int_equal(open_reader.ign, 1);
+}
+
+/* If stat() fails the vetted open runs, and its errno is what the caller sees */
+void test_handle_file_stat_fails_open_errno(void ** state) {
+    open_reader.exists = 1;
+
+    expect_string(__wrap_stat, __file, TEST_OPEN_FILE);
+    will_return(__wrap_stat, NULL);
+    will_return(__wrap_stat, -1);
+    expect_w_fopen_vetted_follow(TEST_OPEN_FILE, "rb", NULL);
+
+    errno = ENOENT;
+    expect_string(__wrap__merror, formatted_msg, "(1103): Could not open file '" TEST_OPEN_FILE "' due to [(2)-(No such file or directory)].");
+    expect_open_unable();
+
+    assert_int_equal(handle_file(0, -1, 0, 1), -1);
+    assert_null(open_reader.fp);
+    assert_int_equal(open_reader.exists, 0);
 }
 
 void test_handle_file_regular_file_opened(void ** state) {
@@ -3601,11 +3650,13 @@ void test_handle_file_regular_file_after_rejection(void ** state) {
     assert_int_equal(open_reader.ign, 0);
 }
 
-void test_handle_file_fstat_fails_keeps_errno(void ** state) {
+/* A failed fstat() on the opened stream is not an open failure: handle_file() reports it as an fstat error */
+void test_handle_file_fstat_fails_reports_fstat_error(void ** state) {
     FILE * fp = (FILE *)1;
 
     open_reader.exists = 1;
 
+    expect_stat_path(S_IFREG);
     expect_w_fopen_vetted_follow(TEST_OPEN_FILE, "rb", fp);
     expect_value(__wrap_fileno, __stream, fp);
     will_return(__wrap_fileno, 3);
@@ -3613,20 +3664,32 @@ void test_handle_file_fstat_fails_keeps_errno(void ** state) {
     will_return(__wrap_fstat, 0);
     will_return(__wrap_fstat, 0);
     will_return(__wrap_fstat, -1);
-    expect_fclose(fp, 0);
+    // handle_file() describes the stream again
+    expect_value(__wrap_fileno, __stream, fp);
+    will_return(__wrap_fileno, 3);
+    expect_value(__wrap_fstat, __fd, 3);
+    will_return(__wrap_fstat, 0);
+    will_return(__wrap_fstat, 0);
+    will_return(__wrap_fstat, -1);
 
-    // errno is whatever fstat() left; the helper must keep it across a fclose() that changes it
-    set_fclose_errno(EBADF);
     errno = EIO;
-    expect_string(__wrap__merror, formatted_msg, "(1103): Could not open file '" TEST_OPEN_FILE "' due to [(5)-(Input/output error)].");
+    expect_string(__wrap__merror, formatted_msg, "(1118): Could not retrieve information of file '" TEST_OPEN_FILE "' due to [(5)-(Input/output error)].");
+    expect_fclose(fp, 0);
     expect_open_unable();
 
     assert_int_equal(handle_file(0, -1, 0, 1), -1);
     assert_null(open_reader.fp);
-    assert_int_equal(open_reader.exists, 0);
 }
 
 void test_reload_file_fifo_rejected(void ** state) {
+    expect_stat_path(S_IFIFO);
+
+    assert_int_equal(reload_file(&open_reader), -1);
+    assert_int_equal(errno, EINVAL);
+    assert_null(open_reader.fp);
+}
+
+void test_reload_file_fifo_after_stat_rejected(void ** state) {
     FILE * fp = (FILE *)1;
 
     expect_open_file(fp, S_IFIFO);
@@ -3635,12 +3698,6 @@ void test_reload_file_fifo_rejected(void ** state) {
     assert_int_equal(reload_file(&open_reader), -1);
     assert_int_equal(errno, EINVAL);
     assert_null(open_reader.fp);
-}
-
-static void expect_reject_cleanup(void) {
-    expect_value(__wrap_OSHash_Delete_ex, self, files_status);
-    expect_string(__wrap_OSHash_Delete_ex, key, TEST_OPEN_FILE);
-    will_return(__wrap_OSHash_Delete_ex, NULL);
 }
 
 void test_reject_open_file_not_regular(void ** state) {
@@ -3866,11 +3923,14 @@ int main(void) {
         // Test the rejection of FIFOs and devices
         cmocka_unit_test_setup_teardown(test_handle_file_fifo_rejected, setup_open_reader, teardown_open_reader),
         cmocka_unit_test_setup_teardown(test_handle_file_char_device_rejected, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_fifo_after_stat_rejected, setup_open_reader, teardown_open_reader),
         cmocka_unit_test_setup_teardown(test_handle_file_fifo_not_reported_again, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_stat_fails_open_errno, setup_open_reader, teardown_open_reader),
         cmocka_unit_test_setup_teardown(test_handle_file_regular_file_opened, setup_open_reader, teardown_open_reader),
         cmocka_unit_test_setup_teardown(test_handle_file_regular_file_after_rejection, setup_open_reader, teardown_open_reader),
-        cmocka_unit_test_setup_teardown(test_handle_file_fstat_fails_keeps_errno, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_handle_file_fstat_fails_reports_fstat_error, setup_open_reader, teardown_open_reader),
         cmocka_unit_test_setup_teardown(test_reload_file_fifo_rejected, setup_open_reader, teardown_open_reader),
+        cmocka_unit_test_setup_teardown(test_reload_file_fifo_after_stat_rejected, setup_open_reader, teardown_open_reader),
         cmocka_unit_test_setup_teardown(test_reject_open_file_not_regular, setup_local_hashmap_open_reader, teardown_local_hashmap_open_reader),
         cmocka_unit_test_setup_teardown(test_reject_open_file_not_trusted, setup_local_hashmap_open_reader, teardown_local_hashmap_open_reader),
         cmocka_unit_test_setup_teardown(test_reject_open_file_already_reported, setup_open_reader, teardown_open_reader),

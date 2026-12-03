@@ -628,9 +628,13 @@ void LogCollectorStart()
                         }
 
                         if (reloaded == -1) {
+                            int rejected = 0;
 #ifndef WIN32
-                            if (errno == EINVAL) {
-                                mwarn(NOT_REGULAR_FILE, current->file);
+                            // Rejected by the file-type or trust check: warn, and keep the entry so it is not re-added
+                            rejected = (errno == EPERM || errno == EINVAL);
+
+                            if (rejected) {
+                                w_logcollector_warn_open(current->file, errno);
                             } else {
                                 minfo(FORGET_FILE, current->file);
                             }
@@ -645,7 +649,7 @@ void LogCollectorStart()
 
                             // Only expanded files that have been deleted will be forgotten
 
-                            if (j >= 0) {
+                            if (j >= 0 && !rejected) {
                                 if (Remove_Localfile(&(globs[j].gfiles), i, 1, 0,&globs[j])) {
                                     merror(REM_ERROR, current->file);
                                 } else {
@@ -1123,24 +1127,27 @@ static int remove_expanded_file_if_gone(int i, int j) {
 /* Open a file to be read: only a regular file can be, since a FIFO or a device blocks reads and cannot be seeked */
 STATIC FILE * w_logcollector_fopen(const char * file, const char * mode)
 {
-    FILE * fp = w_fopen_vetted_follow(file, mode);
+    FILE * fp;
 
 #ifndef WIN32
-    struct stat stat_fd = { .st_mode = 0 };
-    int saved_errno;
+    struct stat stat_file = { .st_mode = 0 };
 
+    // Reject before opening: opening a FIFO or a device has side effects. If stat() fails, the open reports why.
+    if (w_stat(file, &stat_file) == 0 && !S_ISREG(stat_file.st_mode)) {
+        errno = EINVAL;
+        return NULL;
+    }
+#endif
+
+    fp = w_fopen_vetted_follow(file, mode);
+
+#ifndef WIN32
     if (fp == NULL) {
         return NULL;
     }
 
-    if (fstat(fileno(fp), &stat_fd) != 0) {
-        saved_errno = errno;
-        fclose(fp);
-        errno = saved_errno;
-        return NULL;
-    }
-
-    if (!S_ISREG(stat_fd.st_mode)) {
+    // The path may have changed since stat(). If fstat() fails, the stream is kept: handle_file() and the rollover check report it with their own fstat().
+    if (fstat(fileno(fp), &stat_file) == 0 && !S_ISREG(stat_file.st_mode)) {
         fclose(fp);
         errno = EINVAL;
         return NULL;
@@ -1206,6 +1213,11 @@ int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
             // Rejected by the file-type or trust check: a warning, as in the rollover check.
             if (errno == EPERM || errno == EINVAL) {
                 w_logcollector_warn_open(lf->file, errno);
+#ifndef WIN32
+                os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, lf->file);
+                free_files_status_data(old_file_status);
+                w_logcollector_state_delete_file(lf->file);
+#endif
             } else {
                 merror(FOPEN_ERROR, lf->file, errno, strerror(errno));
             }
