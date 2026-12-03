@@ -3106,7 +3106,7 @@ static void test_fim_checker_event_link_check_failed(void **state) {
     snprintf(path, sizeof(path), "%s\\private", root);
     snprintf(warn_msg, sizeof(warn_msg),
              "(6992): The change to '%s' was not processed: it could not be checked for junctions or symbolic links "
-             "(13): 'Permission denied'. The next scheduled scan checks it.",
+             "(13): 'Permission denied'.",
              path);
 
     // A path that cannot be checked is skipped, with a warning, without touching what is stored for it.
@@ -3702,7 +3702,7 @@ static void test_fim_directory_id_failed(void **state) {
     expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
     expect_w_win_dir_id_error("c:\\mon\\sub", EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
-                  "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "(6990): Directory 'c:\\mon\\sub' was not scanned, or only in part: it could not be checked for junctions or "
                   "symbolic links (13): 'Permission denied'.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
@@ -3771,6 +3771,39 @@ static void test_fim_directory_third_party_dir_tag(void **state) {
     assert_int_equal(ret, 0);
 }
 
+static void test_fim_directory_check_failed_while_listed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Gone while it is listed: the listing stops, as for a directory moved or replaced.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
+    expect_w_win_dir_id_error("c:\\mon\\sub", ENOENT);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6383): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+
+    // Its identity cannot be taken again for another reason: the listing stops too, with the warning given when it
+    // cannot be checked before the listing, so the entries reported as deleted are not left to a debug line.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
+    expect_w_win_dir_id_error("c:\\mon\\sub", EMFILE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6990): Directory 'c:\\mon\\sub' was not scanned, or only in part: it could not be checked for junctions or "
+                  "symbolic links (24): 'Too many open files'.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+    errno = 0;
+}
+
 static void test_fim_directory_check_failed(void **state) {
     (void) state;
     event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
@@ -3780,7 +3813,7 @@ static void test_fim_directory_check_failed(void **state) {
     expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link_error("c:\\mon\\sub", strlen("c:\\mon"), EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
-                  "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "(6990): Directory 'c:\\mon\\sub' was not scanned, or only in part: it could not be checked for junctions or "
                   "symbolic links (13): 'Permission denied'.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, NULL, NULL);
@@ -3799,7 +3832,7 @@ static void test_fim_directory_check_failed_scan(void **state) {
     expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
     expect_w_win_path_has_link_error("c:\\mon\\sub", strlen("c:\\mon"), EACCES);
     expect_string(__wrap__mwarn, formatted_msg,
-                  "(6990): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "(6990): Directory 'c:\\mon\\sub' was not scanned, or only in part: it could not be checked for junctions or "
                   "symbolic links (13): 'Permission denied'.");
 
     ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
@@ -5426,6 +5459,7 @@ int main(void) {
         cmocka_unit_test(test_fim_directory_replaced_while_listed),
         cmocka_unit_test(test_fim_directory_converted_while_listed),
         cmocka_unit_test(test_fim_directory_third_party_dir_tag),
+        cmocka_unit_test(test_fim_directory_check_failed_while_listed),
         cmocka_unit_test(test_fim_directory_check_failed),
         cmocka_unit_test(test_fim_directory_check_failed_scan),
         cmocka_unit_test(test_fim_directory_root_not_checked),

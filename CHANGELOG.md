@@ -31,7 +31,7 @@ All notable changes to this project will be documented in this file.
 
 #### Changed
 
-- Windows FIM `report_changes` no longer keeps a copy of a file the agent would not read as a monitored log file, such as a hard-linked file in a folder that other users can write to. Its changes are still reported, without their content. ([#42022](https://github.com/wazuh/wazuh/pull/42022))
+- Windows FIM `report_changes` now reads files with the same checks as monitored log files. Changes to a file those checks refuse, such as one on a network share, are still reported, without their content. ([#42022](https://github.com/wazuh/wazuh/pull/42022))
 
 #### Fixed
 

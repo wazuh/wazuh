@@ -755,13 +755,26 @@ static int fim_directory_skip(const char *dir, int link) {
  *
  * @param dir Path of the directory.
  * @param dir_id Identity of the directory when its listing was checked.
- * @return true if it does, false otherwise (the directory, or one above it, was moved or replaced).
+ * @return true if it does, false otherwise (the directory, or one above it, was moved or replaced, or it could not
+ *         be checked).
  */
 static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_id) {
     w_win_file_id_t now;
 
+    if (w_win_dir_id(dir, &now) < 0) {
+        // Gone, or replaced by a file. Any other error is warned about as before the listing: the entries not
+        // checked yet are reported as deleted.
+        if (errno == ENOENT || errno == ENOTDIR) {
+            mdebug1(FIM_DIR_CHANGED, dir);
+        } else {
+            mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
+        }
+
+        return false;
+    }
+
     // A link set at the path is another object, and a directory turned into one in place gains the reparse point.
-    if (w_win_dir_id(dir, &now) == 0 && now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
+    if (now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
         now.index_low == dir_id->index_low && now.reparse == dir_id->reparse) {
         return true;
     }
@@ -769,6 +782,9 @@ static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_
     mdebug1(FIM_DIR_CHANGED, dir);
     return false;
 }
+
+static pthread_mutex_t fim_event_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static time_t fim_event_warn_last = 0;
 
 /**
  * @brief Logs that an event path could not be checked for links.
@@ -778,9 +794,6 @@ static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_
  *
  * @param path Path of the event.
  */
-static pthread_mutex_t fim_event_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
-static time_t fim_event_warn_last = 0;
-
 static void fim_warn_event_not_checked(const char *path) {
     const int error = errno;
     const time_t now = time(NULL);
