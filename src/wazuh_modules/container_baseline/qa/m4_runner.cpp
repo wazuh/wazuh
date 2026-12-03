@@ -58,8 +58,12 @@ int main(int argc, char** argv)
 
     size_t users = 0, groups = 0, packages = 0;
 
+    auto userRows = ScanContainerUsers(pid);
+    auto groupRows = ScanContainerGroups(pid);
+    ResolveAccountMemberships(userRows, groupRows);
+
     if (what == "all" || what == "users") {
-        for (auto row : ScanContainerUsers(pid)) {
+        for (auto row : userRows) {
             ApplyIdentity(row, identity);
             const auto [id, json] = BuildUserJson(row);
             std::printf("%s | wazuh-states-inventory-users | %s\n", id.c_str(), json.c_str());
@@ -67,7 +71,7 @@ int main(int argc, char** argv)
         }
     }
     if (what == "all" || what == "groups") {
-        for (auto row : ScanContainerGroups(pid)) {
+        for (auto row : groupRows) {
             ApplyIdentity(row, identity);
             const auto [id, json] = BuildGroupJson(row);
             std::printf("%s | wazuh-states-inventory-groups | %s\n", id.c_str(), json.c_str());
