@@ -443,9 +443,10 @@ async def test_worker_handler_connection_lost(clean_up_mock, connection_lost_moc
             pass
 
     worker_handler.sync_tasks = {"key": PendingTaskMock()}
+    worker_handler.agent_info_sync_status['date_start'] = 1700000000.7
     with patch.object(worker_handler, "restore_agent_info_syncreq") as restore_mock:
         worker_handler.connection_lost(Exception())
-        restore_mock.assert_called_once_with()
+        restore_mock.assert_called_once_with(heard_since=1700000000)
 
     connection_lost_mock.assert_called_once()
     clean_up_mock.assert_called_once_with(node_name=worker_handler.name)
@@ -478,6 +479,19 @@ async def test_worker_handler_restore_agent_info_syncreq(wdb_conn_mock, event_lo
     assert sent[1] == "global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN (1001,1002)"
     wdb_conn_mock.return_value.close.assert_called_once()
     info_mock.assert_called_once_with("1002 agents not confirmed by the master will be sent again.")
+    assert worker_handler.agent_info_unconfirmed == []
+
+    # Only the agents that are not active or were heard from since the given time.
+    wdb_conn_mock.reset_mock()
+    worker_handler.agent_info_unconfirmed = [3, 4]
+    with patch.object(worker_handler.task_loggers['Agent-info sync'], "info") as info_mock:
+        worker_handler.restore_agent_info_syncreq(heard_since=1700000000)
+
+    wdb_conn_mock.return_value.send.assert_called_once_with(
+        "global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN (3,4) "
+        "AND (connection_status <> 'active' OR last_keepalive >= 1700000000)", raw=True)
+    info_mock.assert_called_once_with(
+        "2 agents not confirmed by the master will be sent again if this node still serves them.")
     assert worker_handler.agent_info_unconfirmed == []
 
 

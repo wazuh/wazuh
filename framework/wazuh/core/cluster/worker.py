@@ -248,32 +248,42 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         # Clean cluster files from previous executions.
         cluster.clean_up(node_name=self.name)
 
-        # The handler of the next connection starts with no unconfirmed agents.
+        # The handler of the next connection starts with no unconfirmed agents. An agent still active here but not
+        # heard from since its block was read may have moved to another worker without a shutdown message during
+        # the outage: sending its block again would bring this node's name back on the master.
         try:
-            self.restore_agent_info_syncreq()
+            self.restore_agent_info_syncreq(heard_since=int(self.agent_info_sync_status['date_start']))
         except Exception as e:
             self.task_loggers['Agent-info sync'].error(f"Error marking agents to be synchronized again: {e}")
 
-    def restore_agent_info_syncreq(self):
+    def restore_agent_info_syncreq(self, heard_since: int = 0):
         """Mark the agents whose full block the master has not reported as applied to be sent again.
 
         Their sync_status is set back to 'syncreq', so the next agent-info synchronization sends their full block
         with the current values of the local database.
+
+        Parameters
+        ----------
+        heard_since : int
+            If set, only the agents that are not active or sent a keepalive to this node at or after this timestamp
+            are marked.
         """
         ids = self.agent_info_unconfirmed
         if not ids:
             return
 
+        condition = f" AND (connection_status <> 'active' OR last_keepalive >= {heard_since})" if heard_since else ''
         wdb_conn = WazuhDBConnection()
         try:
             # Keep each query far below the size limit of a wazuh-db socket message.
             for i in range(0, len(ids), 1000):
                 wdb_conn.send(f"global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN "
-                              f"({','.join(str(agent_id) for agent_id in ids[i:i + 1000])})", raw=True)
+                              f"({','.join(str(agent_id) for agent_id in ids[i:i + 1000])}){condition}", raw=True)
         finally:
             wdb_conn.close()
 
-        self.task_loggers['Agent-info sync'].info(f"{len(ids)} agents not confirmed by the master will be sent again.")
+        self.task_loggers['Agent-info sync'].info(f"{len(ids)} agents not confirmed by the master will be sent again"
+                                                  f"{' if this node still serves them' if heard_since else ''}.")
         self.agent_info_unconfirmed = []
 
     def process_request(self, command: bytes, data: bytes) -> Union[bytes, Tuple[bytes, bytes]]:
