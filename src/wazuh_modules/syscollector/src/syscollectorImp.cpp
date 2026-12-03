@@ -88,6 +88,10 @@ constexpr auto UNKNOWN_VALUE {" "};
 // any.
 constexpr std::chrono::milliseconds FRESHNESS_BUSY_TICK {250};
 
+// A watched file's event arrives before its change is final; its tables are
+// read this long after the first one.
+constexpr std::chrono::seconds FRESHNESS_FILE_WAIT {2};
+
 // RAII guard to ensure scanning flag is always cleaned up
 class ScanGuard
 {
@@ -631,6 +635,7 @@ Syscollector::Syscollector()
     , m_freshnessEnabled { false }
     , m_freshnessWake { false }
     , m_freshnessBusyTick { FRESHNESS_BUSY_TICK }
+    , m_freshnessFileWait { FRESHNESS_FILE_WAIT }
     , m_processStartTime { processStartTime }
     , m_freshnessListRefresh { false }
     , m_freshnessPollerEnabled { true }
@@ -1190,13 +1195,13 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
 
     {
         std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
-        // Packages only for now; users, groups and the OS record follow.
-        m_freshnessEnabled = containerBaseline && packages;
+        m_freshnessEnabled = containerBaseline && (packages || users || groups || os);
         m_lockHolders.clear();
 #if defined(__linux__)
-        // A package also ships the OS release file and systemd units.
-        m_lockHolders.setHolderClasses(CB_CLASS_PACKAGES | CB_CLASS_OS | CB_CLASS_SERVICES);
+        // A package also ships systemd units.
+        m_lockHolders.setHolderClasses(CB_CLASS_PACKAGES | CB_CLASS_SERVICES);
 #endif
+        m_lockHolders.setFileWait(m_freshnessFileWait);
         m_freshnessAdmission.reset();
         m_freshnessWake = false;
     }
@@ -1355,7 +1360,10 @@ void Syscollector::start()
         ContainerFreshnessPoller::Config config;
         config.bpfObjectPath = std::filesystem::absolute("lib/rt_file.bpf.o").string();
         config.libbpfPath = std::filesystem::absolute("lib/libbpf.so").string();
-        config.fileNames = packageLockNames();
+        config.fileNames = freshnessFileNames(m_packages, m_users || m_groups, m_os);
+        // A lock is taken by opening it; account files and os-release can be
+        // replaced by a rename.
+        config.allFileEvents = m_users || m_groups || m_os;
         config.log = [this](ContainerFreshnessPoller::LogLevel level, const std::string & message)
         {
             switch (level)
@@ -4458,6 +4466,31 @@ void Syscollector::setFreshnessAdmission(std::set<std::string> admitted)
 void Syscollector::noteContainerFileEvent(const std::string& containerId, const std::string& path, int pid,
                                           std::uint64_t timestampNs)
 {
+    unsigned fileClasses = 0;
+
+    if (isAccountFilePath(path))
+    {
+        fileClasses = CB_CLASS_ACCOUNTS;
+    }
+    else if (isOsReleaseFilePath(path))
+    {
+        fileClasses = CB_CLASS_OS;
+    }
+
+    if (fileClasses != 0)
+    {
+        std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
+
+        if (m_freshnessEnabled)
+        {
+            m_lockHolders.fileChanged(containerId, fileClasses, LockHolders::Clock::now());
+            m_freshnessWake = true;
+            m_freshnessCv.notify_all();
+        }
+
+        return;
+    }
+
     if (!isPackageLockPath(path))
     {
         return;
@@ -4528,10 +4561,17 @@ void Syscollector::freshnessLoop()
             return m_stopping.load() || m_freshnessWake;
         };
 
-        // With no holders there is nothing to check until an event arrives.
+        // With no holders there is nothing to check until an event arrives or
+        // an account wait ends.
+        const auto deadline = m_lockHolders.nextDeadline();
+
         if (m_lockHolders.hasHolders())
         {
             m_freshnessCv.wait_for(freshnessLock, m_freshnessBusyTick, woken);
+        }
+        else if (deadline)
+        {
+            m_freshnessCv.wait_until(freshnessLock, *deadline, woken);
         }
         else
         {
