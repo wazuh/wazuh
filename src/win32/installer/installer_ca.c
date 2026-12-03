@@ -110,6 +110,13 @@ static int set_permissions(const wchar_t *home)
         {1, L"*.save", L" /remove *S-1-5-11 /q"},
         {1, L"tmp", L" /remove:g *S-1-5-11 /q"},
         {1, L"shared", L" /remove:g *S-1-5-11 /t /c /q"},
+        {1, L"queue", L" /remove:g *S-1-5-11 /t /c /q"},
+        {1, L"logs", L" /remove:g *S-1-5-11 /t /c /q"},
+        {1, L"rids", L" /remove:g *S-1-5-11 /t /c /q"},
+        {1, L"bookmarks", L" /remove:g *S-1-5-11 /t /c /q"},
+        {1, L"active-response", L" /remove:g *S-1-5-11 /t /c /q"},
+        {1, L"ossec.log", L" /remove *S-1-5-11 /q"},
+        {1, L"ossec.json", L" /remove *S-1-5-11 /q"},
     };
     OSVERSIONINFOW version;
     size_t len = wcslen(home);
