@@ -95,12 +95,32 @@ void test_read_fullcommand_keeps_trailing_blank_line(void **state) {
     read_fullcommand(&lf, &rc, 0);
 }
 
+void test_read_fullcommand_cut_output_drops_partial_line(void **state) {
+    FILE *fp = (FILE *) 1;
+    logreader lf = { .command = "seq 1 20000", .alias = "full-cut" };
+    int rc = 0;
+    const size_t max_read = OS_MAXSTR - OS_LOG_HEADER - 256;
+    static char output[OS_MAXSTR - OS_LOG_HEADER - 256 + 1];
+
+    memset(output, 'a', max_read);
+    output[9] = '\n';
+
+    expect_popen(lf.command, "r", fp);
+    expect_fread(output, max_read);
+    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-cut':\naaaaaaaaa");
+    expect_value(__wrap_pclose, __stream, fp);
+    will_return(__wrap_pclose, 0);
+
+    read_fullcommand(&lf, &rc, 0);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_read_fullcommand_multiline_without_trailing_newline),
         cmocka_unit_test(test_read_fullcommand_single_line_without_trailing_newline),
         cmocka_unit_test(test_read_fullcommand_trims_trailing_newline),
         cmocka_unit_test(test_read_fullcommand_keeps_trailing_blank_line),
+        cmocka_unit_test(test_read_fullcommand_cut_output_drops_partial_line),
     };
     return cmocka_run_group_tests(tests, group_setup, group_teardown);
 }
