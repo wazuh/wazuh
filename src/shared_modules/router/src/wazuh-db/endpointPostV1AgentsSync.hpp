@@ -123,7 +123,8 @@ public:
                     {
                         logMessage(modules_log_level_t::LOG_DEBUG,
                                    "Agent-info block of agent " + std::to_string(idAgent) + " from node '" +
-                                       std::string(value<std::string_view>(agent, "node_name")) + "' not applied.");
+                                       std::string(value<std::string_view>(agent, "node_name")) +
+                                       "' not applied: stale block or agent unknown to the master.");
                         continue;
                     }
 
