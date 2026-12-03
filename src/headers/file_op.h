@@ -612,8 +612,8 @@ FILE * w_fopen_vetted_follow(const char * path, const char * mode);
 /**
  * @brief Compress a file in GZIP.
  *
- * On POSIX the source is opened as w_fopen_vetted_follow() does, except a symlink as its last entry is not
- * followed, and it must be a regular file.
+ * The source is opened as w_fopen_vetted_follow() does, except that on POSIX a symlink as its last entry is not
+ * followed and the source must be a regular file.
  *
  * @param filesrc Source file.
  * @param filedst Compressed file path.
@@ -783,6 +783,55 @@ char **expand_win32_wildcards(const char *path);
  * @see https://github.com/wazuh/wazuh/pull/30060
  */
 bool is_network_path(const char *path);
+
+/**
+ * @brief Tells whether a directory entry is a junction, a symbolic link or another reparse point that sends its
+ * name somewhere else.
+ *
+ * A file is a link when its reparse tag has the name surrogate bit set; other files with a reparse point, such as
+ * cloud file placeholders, deduplicated files or third-party archive stubs, hold their own content. A directory is
+ * a link unless its tag is a Microsoft one that holds its own content, such as a cloud file placeholder.
+ *
+ * @param fd Entry as returned by FindFirstFileW() or FindNextFileW().
+ * @return true if the entry must not be followed, false otherwise.
+ */
+bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd);
+
+/**
+ * @brief Checks whether a path goes through a junction or a symbolic link after a given prefix.
+ *
+ * Each component after the first @p skip characters, the last one included, is looked up in its parent
+ * directory without being followed, and checked with w_win_entry_is_link().
+ *
+ * @param path Path to check.
+ * @param skip Length of the leading part of @p path that is not checked, such as a monitored directory.
+ * @return 1 if a component is a link, 0 if every component exists and none is a link, 2 if a component does not
+ *         exist, -1 if a component cannot be checked (sets errno).
+ */
+int w_win_path_has_link(const char * path, size_t skip);
+
+/**
+ * @brief Identity of a file on its volume.
+ */
+typedef struct w_win_file_id_t {
+    DWORD volume;
+    DWORD index_high;
+    DWORD index_low;
+    bool reparse;
+} w_win_file_id_t;
+
+/**
+ * @brief Gets the identity of the directory at a path, without following a reparse point at it, so that a later
+ * lookup of the same path can tell whether it still names that directory.
+ *
+ * A link set at the path later is another object, and a directory turned into a link in place gains a reparse
+ * point, so either one changes the identity.
+ *
+ * @param path Path of the directory.
+ * @param id Identity of the directory, and whether it has a reparse point.
+ * @return 0 on success, -1 on error (sets errno; ENOTDIR if the path is not a directory).
+ */
+int w_win_dir_id(const char * path, w_win_file_id_t * id);
 
 #endif // Windows
 

@@ -88,6 +88,9 @@
 #define FIM_WARN_AUDIT_SOCKET_STALE             "(6986): Audit socket (%s) has no listener. You need to remove it and restart Auditd. Who-data will be disabled."
 #define FIM_WARN_AUDIT_STOP_FAILED              "(6987): Could not stop Auditd to remove the stale Audit socket (%s). Who-data will be disabled."
 #define FIM_WARN_AUDIT_SOCKET_NOLISTENER        "(6988): Audit socket (%s) still has no listener after restarting Auditd. Who-data will be disabled."
+#define FIM_WARN_DIR_NOT_CHECKED                "(6990): Directory '%s' was not scanned: it could not be checked for junctions or symbolic links (%d): '%s'."
+#define FIM_WARN_DIFF_SOURCE_REFUSED            "(6991): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its content changes are not reported."
+#define FIM_WARN_EVENT_NOT_CHECKED              "(6992): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'. The next scheduled scan checks it."
 
 /* Monitord warning messages */
 #define ROTATE_LOG_LONG_PATH                    "(7500): The path of the rotated log is too long."
