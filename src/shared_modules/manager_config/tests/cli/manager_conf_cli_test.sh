@@ -166,6 +166,129 @@ else
     fail cli_default_file_is_fixed "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
+# --------------------------------------------------------- migrate-to-yml ------------------------------------
+# abspath <file>: the absolute path with `.` and `..` resolved by name, as the converter's header prints it.
+abspath() { echo "$(cd "$(dirname "$1")" && pwd -L)/$(basename "$1")"; }
+
+MINIMAL="$VALID/minimal-valid.conf"
+KEY=0123456789abcdef0123456789abcdef
+expected=$(printf '%s\n' \
+    "# Converted from $(abspath "$MINIMAL") by wazuh-manager-conf migrate-to-yml." \
+    "# Comments in the original file are not carried over." \
+    "cluster:" "  key: \"$KEY\"" "indexer:" "  hosts:" '    - "https://127.0.0.1:9200"')
+rc=$(run "$CLI" -f "$MINIMAL" migrate-to-yml)
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$expected" ] && [ ! -s "$TMP/err" ]; then
+    pass cli_migrate_stdout
+else
+    fail cli_migrate_stdout "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+failed=""
+for vector in "$VALID"/*.conf; do
+    rc=$(run "$CLI" --skip-file-checks -f "$vector" migrate-to-yml --check)
+    if [ "$rc" != 0 ] || [ -s "$TMP/out" ] || [ -s "$TMP/err" ]; then
+        failed="$failed $(basename "$vector")"
+    fi
+done
+if [ -z "$failed" ]; then
+    pass cli_migrate_every_valid_vector
+else
+    fail cli_migrate_every_valid_vector "failed:$failed"
+fi
+
+failed=""
+for vector in "$INVALID/true-false-boolean.conf" "$INVALID/raw-ampersand.conf"; do
+    rc=$(run "$CLI" --skip-file-checks -f "$vector" migrate-to-yml)
+    if [ "$rc" != 1 ] || [ -s "$TMP/out" ] || ! grep -q '^(1244): ' "$TMP/err"; then
+        failed="$failed $(basename "$vector")"
+    fi
+done
+if [ -z "$failed" ]; then
+    pass cli_migrate_invalid
+else
+    fail cli_migrate_invalid "failed:$failed"
+fi
+
+rc=$(run "$CLI" -f "$TMP/no-such.conf" migrate-to-yml)
+if [ "$rc" = 1 ] && grep -q '^(1239): ' "$TMP/err" && [ ! -s "$TMP/out" ]; then
+    pass cli_migrate_missing_file
+else
+    fail cli_migrate_missing_file "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
+# -o: a new file with the source's permissions, and its owner when run as root (only root can give a file away).
+cp "$MINIMAL" "$TMP/source.conf"
+chmod 640 "$TMP/source.conf"
+owner="$(id -u):$(id -g)"
+if [ "$(id -u)" = 0 ]; then
+    chown 65534:65534 "$TMP/source.conf"
+    owner="65534:65534"
+fi
+"$CLI" -f "$TMP/source.conf" migrate-to-yml > "$TMP/printed.yml" 2> /dev/null
+rc=$(run "$CLI" -f "$TMP/source.conf" -o "$TMP/written.yml" migrate-to-yml)
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && cmp -s "$TMP/written.yml" "$TMP/printed.yml" \
+    && [ "$(stat -c %a "$TMP/written.yml")" = 640 ] && [ "$(stat -c %u:%g "$TMP/written.yml")" = "$owner" ]; then
+    pass cli_migrate_output_file
+else
+    fail cli_migrate_output_file "exit $rc; err='$(cat "$TMP/err")' mode/owner: $(stat -c '%a %u:%g' "$TMP/written.yml" 2> /dev/null)"
+fi
+
+echo keep > "$TMP/exists.yml"
+rc=$(run "$CLI" -f "$MINIMAL" -o "$TMP/exists.yml" migrate-to-yml)
+if [ "$rc" = 1 ] && [ "$(cat "$TMP/exists.yml")" = keep ] && grep -q 'already exists' "$TMP/err"; then
+    pass cli_migrate_output_exists
+else
+    fail cli_migrate_output_exists "exit $rc; err='$(cat "$TMP/err")' file='$(cat "$TMP/exists.yml")'"
+fi
+
+rc=$(run "$CLI" --skip-file-checks -f "$INVALID/true-false-boolean.conf" -o "$TMP/never.yml" migrate-to-yml)
+if [ "$rc" = 1 ] && [ ! -e "$TMP/never.yml" ]; then
+    pass cli_migrate_output_on_failure
+else
+    fail cli_migrate_output_on_failure "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
+rc=$(run "$CLI" -f "$MINIMAL" migrate-to-yml --check)
+rc_invalid=$(run "$CLI" --skip-file-checks -f "$INVALID/true-false-boolean.conf" migrate-to-yml --check)
+rc_both=$(run "$CLI" -f "$MINIMAL" -o "$TMP/check.yml" --check migrate-to-yml)
+if [ "$rc" = 0 ] && [ "$rc_invalid" = 1 ] && [ "$rc_both" = 1 ] && grep -q 'cannot be used together' "$TMP/err" \
+    && [ ! -e "$TMP/check.yml" ]; then
+    pass cli_migrate_check
+else
+    fail cli_migrate_check "exit $rc / $rc_invalid / $rc_both; err='$(cat "$TMP/err")'"
+fi
+
+failed=""
+rc=$(run "$CLI" -f "$MINIMAL" migrate-to-yml extra)
+grep -q 'takes no arguments' "$TMP/err" && [ "$rc" = 1 ] || failed="$failed extra-argument"
+rc=$(run "$CLI" -f "$MINIMAL" -o "$TMP/o.yml" validate)
+grep -q "apply only to 'migrate-to-yml'" "$TMP/err" && [ "$rc" = 1 ] || failed="$failed -o-with-validate"
+rc=$(run "$CLI" -f "$MINIMAL" --check dump)
+grep -q "apply only to 'migrate-to-yml'" "$TMP/err" && [ "$rc" = 1 ] || failed="$failed --check-with-dump"
+"$CLI" --help | grep -q '^  migrate-to-yml ' || failed="$failed help"
+if [ -z "$failed" ] && [ ! -e "$TMP/o.yml" ]; then
+    pass cli_migrate_usage
+else
+    fail cli_migrate_usage "failed:$failed"
+fi
+
+# No message prints an option value: the cluster key of an invalid file stays out of every stream.
+SECRET_VECTOR="$INVALID/cluster-key-length.conf"
+secret=$(sed -n 's/.*<key>\([^<]*\)<\/key>.*/\1/p' "$SECRET_VECTOR")
+leaks=""
+for mode in --check "-o $TMP/secret.yml"; do
+    # $mode unquoted on purpose: one option, or an option and its argument.
+    "$CLI" --skip-file-checks -f "$SECRET_VECTOR" $mode migrate-to-yml > "$TMP/out" 2> "$TMP/err"
+    if [ -n "$secret" ] && grep -qF "$secret" "$TMP/out" "$TMP/err"; then
+        leaks="$leaks $mode"
+    fi
+done
+if [ -n "$secret" ] && [ -z "$leaks" ] && [ ! -e "$TMP/secret.yml" ]; then
+    pass cli_migrate_no_secret
+else
+    fail cli_migrate_no_secret "secret='${secret:+set}' leaked in:$leaks"
+fi
+
 # ------------------------------------------------------- installer output ------------------------------------
 # The file the installer generates must pass the strict loader untouched (deviation matrix §1: no
 # installer input can produce non-well-formed XML). Scratch mirror: gen_wazuh.sh resolves ./etc relative
@@ -198,6 +321,13 @@ if gen "$TMP/w.conf" \
     pass gen_conf_validates_strict
 else
     fail gen_conf_validates_strict "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' key='${key:-}'"
+fi
+
+# The file the installer generates converts to YAML as it is.
+if [ -s "$TMP/w.conf" ] && "$CLI" --skip-file-checks -f "$TMP/w.conf" migrate-to-yml --check 2> "$TMP/err"; then
+    pass gen_conf_migrates
+else
+    fail gen_conf_migrates "err='$(cat "$TMP/err" 2> /dev/null)'"
 fi
 
 if gen "$TMP/v.conf" \
