@@ -364,12 +364,34 @@ extern int LINUX_KERNEL_VERSION __kconfig;
  * (measured above) -- but that family defaults to cgroup v1, which uses the
  * masked read below instead, so reaching this needs RHEL 8 booted with
  * systemd.unified_cgroup_hierarchy=1. Closing it is a one-token change here;
- * what it costs is a rebuild of both prebuilt objects, which cannot be
+ * what it costs is a rebuild of the shipped object, which cannot be
  * load-tested from this tree. Measure that configuration before making it. */
 statfunc __u64 kernfs_node_ino(__u64 raw)
 {
     return raw & 0xFFFFFFFFULL;
 }
+
+/* Only the fields read below. A trimmed vmlinux.h leaves these types
+ * incomplete; CO-RE matches them to the running kernel by name. */
+struct cgroup___local
+{
+    struct kernfs_node* kn;
+};
+
+struct cgroup_subsys_state___local
+{
+    struct cgroup___local* cgroup;
+};
+
+struct css_set___local
+{
+    struct cgroup_subsys_state___local* subsys[RT_V1_SUBSYS_MAX];
+};
+
+struct task_struct___cgroups
+{
+    struct css_set___local* cgroups;
+};
 
 statfunc __u64 current_container_cgroup_id(void)
 {
@@ -389,8 +411,8 @@ statfunc __u64 current_container_cgroup_id(void)
         return 0;
     }
 
-    struct task_struct* task = (struct task_struct*)bpf_get_current_task();
-    struct css_set* cset = BPF_CORE_READ(task, cgroups);
+    struct task_struct___cgroups* task = (struct task_struct___cgroups*)bpf_get_current_task();
+    struct css_set___local* cset = BPF_CORE_READ(task, cgroups);
     if (!cset)
     {
         return 0;
@@ -400,14 +422,14 @@ statfunc __u64 current_container_cgroup_id(void)
      * it resolves a field offset at load time and needs a constant. CO-RE
      * supplies the array's offset instead and the index is applied by hand;
      * the bound above is what lets the verifier accept the read. */
-    struct cgroup_subsys_state* css = NULL;
-    const __u64 offset = (__u64)bpf_core_field_offset(struct css_set, subsys) + (__u64)index * sizeof(void*);
+    struct cgroup_subsys_state___local* css = NULL;
+    const __u64 offset = (__u64)bpf_core_field_offset(struct css_set___local, subsys) + (__u64)index * sizeof(void*);
     if (bpf_probe_read_kernel(&css, sizeof(css), (void*)cset + offset) != 0 || !css)
     {
         return 0;
     }
 
-    struct cgroup* cgrp = BPF_CORE_READ(css, cgroup);
+    struct cgroup___local* cgrp = BPF_CORE_READ(css, cgroup);
     if (!cgrp)
     {
         return 0;

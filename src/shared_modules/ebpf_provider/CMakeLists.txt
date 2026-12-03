@@ -65,8 +65,9 @@ set_target_properties(rt_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # The BPF object — built when it can be, skipped when it cannot.
 # ------------------------------------------------------------------------------
 #
-# Three-way gate: prefer a prebuilt object, else compile it if the toolchain AND a
-# vmlinux.h are both available, else skip with a diagnostic.
+# Three-way gate: prefer the object shipped in the libbpf-bootstrap dependency,
+# else compile it if the toolchain AND a vmlinux.h are both available, else skip
+# with a diagnostic.
 #
 # `find_program(... REQUIRED)` is deliberately NOT used. A hard requirement here
 # fails at configure time, which breaks the build of the whole agent — including
@@ -92,58 +93,17 @@ endif()
 
 set(RT_BPF_OBJ ${CMAKE_BINARY_DIR}/lib/rt_file.bpf.o)
 
-# PER-ARCHITECTURE, and this is not cosmetic. A BPF object is compiled against
-# one architecture's vmlinux.h with -D__TARGET_ARCH_<arch>, so an x86 object is
-# not loadable on arm64 — the CO-RE relocations and the pt_regs field offsets
-# are both wrong. A single arch-blind prebuilt/rt_file.bpf.o would be copied
-# into place on every build host and fail to load on half of them, and the
-# runtime failure looks exactly like "no eBPF here", which is the one thing
-# this path degrades to silently.
-#
-# To refresh one, see prebuilt/README.md. Note that NO arch toolchain is needed
-# for the other architecture: a BPF object is architecture-independent ELF, and
-# the only arch-dependent inputs are -D__TARGET_ARCH_<arch> and which vmlinux.h
-# is on the include path. What is needed is that architecture's vmlinux.h, and
-# the vendored one cannot supply it -- it defines no cgroup types at all, so
-# rt_file.bpf.c does not compile against it on either arch. Dump a real host's
-# BTF instead (`bpftool btf dump file /sys/kernel/btf/vmlinux format c`), which
-# needs no root and can even be done on a host of the *other* architecture,
-# since BTF parsing is itself arch-independent.
-set(RT_BPF_PREBUILT ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${RT_BPF_ARCH}/rt_file.bpf.o)
-
-# The portable, per-architecture vmlinux.h the existing pipeline already uses
-# (fetched by external/libbpf-bootstrap's vmlinux.h ExternalProject). Preferred
-# over dumping the build host's own BTF, which yields an object most reliable
-# only on the kernel it was built against. The packaged libbpf dependency does
-# not supply this header, so it is normally absent.
-set(RT_VMLINUX_VENDORED
-    ${SRC_FOLDER}/external/libbpf-bootstrap/vmlinux.h/include/${RT_BPF_ARCH}/vmlinux.h)
-
-# Existing is not the same as usable. The vendored header is a REDUCED dump: it
-# defines no cgroup types at all -- no struct cgroup, no css_set, no
-# cgroup_subsys_state -- and its task_struct has no `cgroups` member, on x86 and
-# arm64 alike. rt_file.bpf.c cannot compile against it, so preferring it merely
-# because it is present guarantees a failed build on every host that has it.
-# (Beware a misleading grep: `css_set *cgroups` does appear in that file, but
-# inside struct task_struct__safe_rcu, not task_struct.)
-#
-# Probe for one type the program actually needs, so this corrects itself if the
-# vendored header is ever fixed, rather than staying hardcoded to today's fault.
-set(RT_VMLINUX_VENDORED_USABLE FALSE)
-if(RT_BPF_ARCH AND EXISTS ${RT_VMLINUX_VENDORED})
-  file(STRINGS ${RT_VMLINUX_VENDORED} RT_VMLINUX_CSS_SET
-       REGEX "^struct css_set \\{" LIMIT_COUNT 1)
-  if(RT_VMLINUX_CSS_SET)
-    set(RT_VMLINUX_VENDORED_USABLE TRUE)
-  endif()
-endif()
+# PER-ARCHITECTURE: -D__TARGET_ARCH_<arch> decides the pt_regs layout, so an
+# x86 object does not load on arm64. Each architecture's libbpf-bootstrap
+# tarball carries the object built for it (packages/externals/ebpf/build_ebpf.sh).
+set(RT_BPF_SHIPPED ${SRC_FOLDER}/external/libbpf-bootstrap/build/rt_file.bpf.o)
 
 find_program(BPFTOOL_EXECUTABLE bpftool)
 find_program(CLANG_EXECUTABLE clang)
 
 # rt_file.bpf.c includes <bpf/bpf_helpers.h> and friends, which come from a
 # libbpf development package rather than from this tree (the deps tarball ships
-# libbpf.so/.a only). Without them clang cannot compile the object.
+# no headers). Without them clang cannot compile the object.
 find_path(RT_LIBBPF_HEADER_DIR bpf/bpf_helpers.h)
 
 # find_program() finding "bpftool" is not the same as having a working bpftool:
@@ -162,112 +122,52 @@ if(BPFTOOL_EXECUTABLE AND EXISTS /sys/kernel/btf/vmlinux)
   endif()
 endif()
 
-if(RT_BPF_ARCH AND EXISTS ${RT_BPF_PREBUILT})
-
-  # Nothing detects an object left behind by an earlier version of the source,
-  # and the prebuilt is PREFERRED over compiling -- so without this a developer
-  # editing rt_file.bpf.c would keep shipping the old binary and never be told.
-  # The digest covers the two files the object is built from.
+# The shipped object is used only if it was built from this tree's sources. An
+# extracted external/ is not re-fetched when its ref changes, so after an edit to
+# rt_file.bpf.c it would otherwise keep loading the old object.
+set(RT_BPF_SHIPPED_CURRENT FALSE)
+if(RT_BPF_ARCH AND EXISTS ${RT_BPF_SHIPPED})
   file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/bpf/rt_file.bpf.c RT_BPF_SRC_HASH)
   file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/include/rt_event_contract.h RT_BPF_ABI_HASH)
-  set(RT_BPF_SOURCES_DIGEST "${RT_BPF_SRC_HASH} ${RT_BPF_ABI_HASH}")
-  set(RT_BPF_DIGEST_FILE ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${RT_BPF_ARCH}/rt_file.bpf.o.sources.sha256)
-
   set(RT_BPF_RECORDED_DIGEST "")
-  if(EXISTS ${RT_BPF_DIGEST_FILE})
-    file(READ ${RT_BPF_DIGEST_FILE} RT_BPF_RECORDED_DIGEST)
+  if(EXISTS ${RT_BPF_SHIPPED}.sources.sha256)
+    file(READ ${RT_BPF_SHIPPED}.sources.sha256 RT_BPF_RECORDED_DIGEST)
     string(STRIP "${RT_BPF_RECORDED_DIGEST}" RT_BPF_RECORDED_DIGEST)
   endif()
-
-  # A stale prebuilt is a WARNING for a developer and an ERROR for anything that
-  # produces artifacts other people run. The warning alone kept the build green,
-  # and a package build would then ship an object that does not correspond to
-  # rt_file.bpf.c at all -- the one outcome this guard exists to prevent.
-  #
-  # ON by default, and deliberately NOT keyed off the environment.
-  #
-  # It was keyed off CI, on the reasoning that a pipeline sets it and a
-  # developer does not. That reached the wrong builds. The .deb and .rpm are
-  # produced inside a container started by packages/generate_package.sh, which
-  # forwards a fixed list of variables -- SYSTEM, BUILD_TARGET,
-  # ARCHITECTURE_TARGET, INSTALLATION_PATH, IS_STAGE, WAZUH_BRANCH,
-  # WAZUH_VERBOSE -- and CI is not among them. So the runner's CI reached the
-  # jobs whose output is thrown away and not the one whose output ships, which
-  # is the exact inverse of the intent.
-  #
-  # Defaulting ON removes the plumbing from the question: there is no
-  # environment to forward and no build script to remember. A stale object now
-  # fails everywhere unless someone says otherwise, which is the right default
-  # for a binary that is PREFERRED over compiling -- left to a warning, an edit
-  # to rt_file.bpf.c silently ships the old object.
-  #
-  # -DRT_BPF_STRICT_PREBUILT=OFF is the opt-out, for a developer mid-edit who
-  # has not refreshed the digest yet.
-  option(RT_BPF_STRICT_PREBUILT
-         "Fail the build when prebuilt rt_file.bpf.o does not match its sources" ON)
-
-  if(NOT RT_BPF_RECORDED_DIGEST STREQUAL RT_BPF_SOURCES_DIGEST)
-    set(RT_BPF_STALE_MESSAGE
-        "eBPF Module: prebuilt/${RT_BPF_ARCH}/rt_file.bpf.o is STALE -- it was built from a "
-        "different bpf/rt_file.bpf.c or include/rt_event_contract.h than the one in this tree, "
-        "and it is preferred over compiling, so that is the object that will ship. "
-        "Rebuild it and refresh the digest: see prebuilt/README.md.")
-    if(RT_BPF_STRICT_PREBUILT)
-      message(FATAL_ERROR ${RT_BPF_STALE_MESSAGE})
-    else()
-      message(WARNING ${RT_BPF_STALE_MESSAGE})
-    endif()
-  endif()
-
-  # What the object was built with. NOT part of the digest above: these are
-  # properties of whichever host produced the binary, so comparing them would
-  # make the check fail on every machine but that one. Recorded and printed so a
-  # rebuild can be reproduced, which is the actual need.
-  set(RT_BPF_PROVENANCE_FILE
-      ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt/${RT_BPF_ARCH}/rt_file.bpf.o.provenance)
-  if(EXISTS ${RT_BPF_PROVENANCE_FILE})
-    file(READ ${RT_BPF_PROVENANCE_FILE} RT_BPF_PROVENANCE)
-    string(STRIP "${RT_BPF_PROVENANCE}" RT_BPF_PROVENANCE)
-    message(STATUS "eBPF Module: prebuilt ${RT_BPF_ARCH} rt_file.bpf.o provenance: ${RT_BPF_PROVENANCE}")
+  if(RT_BPF_RECORDED_DIGEST STREQUAL "${RT_BPF_SRC_HASH} ${RT_BPF_ABI_HASH}")
+    set(RT_BPF_SHIPPED_CURRENT TRUE)
   else()
     message(WARNING
-            "eBPF Module: prebuilt/${RT_BPF_ARCH}/rt_file.bpf.o has no .provenance file, so the "
-            "clang version and kernel BTF it was built from are unrecorded and the object cannot "
-            "be reproduced. See prebuilt/README.md.")
+            "eBPF Module: ${RT_BPF_SHIPPED} was built from a different bpf/rt_file.bpf.c or "
+            "include/rt_event_contract.h than this tree, so it is not used.")
   endif()
+endif()
 
-  message(STATUS "eBPF Module: using prebuilt ${RT_BPF_ARCH} rt_file.bpf.o")
+if(RT_BPF_SHIPPED_CURRENT)
+
+  message(STATUS "eBPF Module: using the rt_file.bpf.o shipped in libbpf-bootstrap")
   add_custom_command(
     OUTPUT ${RT_BPF_OBJ}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RT_BPF_PREBUILT} ${RT_BPF_OBJ}
-    # The prebuilt is the object that actually ships, so it is the one that has
-    # to hold the .text invariant. Checking only the compiled branch left the
-    # shipped binary as the single unchecked path.
-    COMMAND ${CMAKE_COMMAND} -E env RT_BPF_SYMBOLS_REQUIRED=$<IF:$<BOOL:${RT_BPF_STRICT_PREBUILT}>,1,0>
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${RT_BPF_SHIPPED} ${RT_BPF_OBJ}
+    COMMAND ${CMAKE_COMMAND} -E env RT_BPF_SYMBOLS_REQUIRED=1
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_bpf_symbols.sh ${RT_BPF_OBJ}
-    DEPENDS ${RT_BPF_PREBUILT}
+    DEPENDS ${RT_BPF_SHIPPED}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_bpf_symbols.sh
-    COMMENT "Installing prebuilt rt_file.bpf.o")
+    COMMENT "Installing the shipped rt_file.bpf.o")
   add_custom_target(rt_file_bpf_object ALL DEPENDS ${RT_BPF_OBJ})
 
-elseif(RT_BPF_ARCH AND CLANG_EXECUTABLE AND RT_LIBBPF_HEADER_DIR AND (RT_VMLINUX_VENDORED_USABLE OR RT_BPFTOOL_USABLE))
+elseif(RT_BPF_ARCH AND CLANG_EXECUTABLE AND RT_LIBBPF_HEADER_DIR AND RT_BPFTOOL_USABLE)
 
-  if(RT_VMLINUX_VENDORED_USABLE)
-    set(RT_VMLINUX_INCLUDE_DIR ${SRC_FOLDER}/external/libbpf-bootstrap/vmlinux.h/include/${RT_BPF_ARCH})
-    set(RT_VMLINUX_H ${RT_VMLINUX_VENDORED})
-    message(STATUS "eBPF Module: compiling rt_file.bpf.o against the vendored ${RT_BPF_ARCH} vmlinux.h")
-  else()
-    # Fallback: dump the BUILD machine's own running-kernel BTF. Works, but the
-    # resulting object is most reliable on that same kernel — cross-kernel CO-RE
-    # portability of a host-generated header is a real, separate concern.
-    set(RT_VMLINUX_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR})
-    set(RT_VMLINUX_H ${CMAKE_CURRENT_BINARY_DIR}/vmlinux.h)
-    message(STATUS "eBPF Module: no usable vendored vmlinux.h; generating one from this host's kernel BTF")
-    add_custom_command(
-      OUTPUT ${RT_VMLINUX_H}
-      COMMAND ${BPFTOOL_EXECUTABLE} btf dump file /sys/kernel/btf/vmlinux format c > ${RT_VMLINUX_H}
-      COMMENT "Generating vmlinux.h from the build host's kernel BTF")
-  endif()
+  # Dumps the BUILD machine's own running-kernel BTF. Works, but the resulting
+  # object is most reliable on that same kernel — cross-kernel CO-RE portability
+  # of a host-generated header is a real, separate concern.
+  set(RT_VMLINUX_INCLUDE_DIR ${CMAKE_CURRENT_BINARY_DIR})
+  set(RT_VMLINUX_H ${CMAKE_CURRENT_BINARY_DIR}/vmlinux.h)
+  message(STATUS "eBPF Module: compiling rt_file.bpf.o against this host's kernel BTF")
+  add_custom_command(
+    OUTPUT ${RT_VMLINUX_H}
+    COMMAND ${BPFTOOL_EXECUTABLE} btf dump file /sys/kernel/btf/vmlinux format c > ${RT_VMLINUX_H}
+    COMMENT "Generating vmlinux.h from the build host's kernel BTF")
 
   add_custom_command(
     OUTPUT ${RT_BPF_OBJ}
@@ -306,12 +206,16 @@ else()
   if(NOT RT_LIBBPF_HEADER_DIR)
     string(APPEND RT_BPF_SKIP_REASON " bpf/bpf_helpers.h not found (no libbpf headers);")
   endif()
-  if(NOT RT_VMLINUX_VENDORED_USABLE AND NOT RT_BPFTOOL_USABLE)
-    string(APPEND RT_BPF_SKIP_REASON " no usable vendored vmlinux.h (it defines no cgroup types) and no usable bpftool;")
+  if(NOT RT_BPFTOOL_USABLE)
+    string(APPEND RT_BPF_SKIP_REASON " no usable bpftool or no /sys/kernel/btf/vmlinux;")
   endif()
-  string(APPEND RT_BPF_SKIP_REASON " no prebuilt at ${RT_BPF_PREBUILT};")
+  if(NOT RT_BPF_SHIPPED_CURRENT)
+    string(APPEND RT_BPF_SKIP_REASON " no current object at ${RT_BPF_SHIPPED};")
+  endif()
   message(STATUS "eBPF Module: skipping rt_file.bpf.o —${RT_BPF_SKIP_REASON} "
                  "librt_engine still builds, rt_open() will report eBPF unavailable at runtime.")
+  # An object left by an earlier configure would otherwise still be installed.
+  file(REMOVE ${RT_BPF_OBJ})
   add_custom_target(rt_file_bpf_object)
 
 endif()
