@@ -274,15 +274,20 @@ class WazuhDBHTTPClient:
 
 
 @asynccontextmanager
-async def get_wdb_http_client() -> AsyncIterator[WazuhDBHTTPClient]:
+async def get_wdb_http_client(timeout: float = 10) -> AsyncIterator[WazuhDBHTTPClient]:
     """Create and return the engine client.
+
+    Parameters
+    ----------
+    timeout : float
+        Maximum number of seconds to wait for each request.
 
     Returns
     -------
     AsyncIterator[WazuhDBHTTP]
         Wazuh DB HTTP client iterator.
     """
-    client = WazuhDBHTTPClient()
+    client = WazuhDBHTTPClient(timeout=timeout)
 
     try:
         yield client
