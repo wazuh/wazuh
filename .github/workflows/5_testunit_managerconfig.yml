@@ -8,11 +8,13 @@ on:
       # Library, schema (embedded at configure time, MANAGER_CONFIG_SCHEMA_FILE in CMakeLists.txt), CLI, GTest, vectors,
       # tests/cli/manager_conf_cli_test.sh and tests/parity.py.
       - "src/shared_modules/manager_config/**"
-      # The one header outside the module that the library and the CLI compile: managerConfDir.hpp
-      # (src/semantics.cpp:12, cli/manager-conf.cpp:31; include dirs at CMakeLists.txt:43 and :52).
+      # The two headers outside the module that the library and the CLI compile: managerConfDir.hpp
+      # (included by src/semantics.cpp and cli/manager-conf.cpp) and systemCaBundle.hpp (included by
+      # src/semantics.cpp, whose system CA bundle rule the GTest exercises).
       - "src/shared_modules/utils/managerConfDir.hpp"
+      - "src/shared_modules/utils/systemCaBundle.hpp"
       # Not listed on purpose: src/shared/include/error_messages/error_messages.h. Nothing built or
-      # run here reads it -- the CLI defines its own NO_CONFIG/CONFIG_INVALID (cli/manager-conf.cpp:35-36)
+      # run here reads it -- the CLI defines its own NO_CONFIG/CONFIG_INVALID (cli/manager-conf.cpp)
       # and manager_config_cli asserts those strings, so a change there cannot change this lane's result.
       # The end-to-end suite (manager_config_cli) runs the real generator and asserts that the
       # configuration the installer writes is accepted by the strict loader. Exactly what it executes:

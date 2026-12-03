@@ -50,7 +50,9 @@ Interval between cleanup passes. Each pass expires pending agent tasks older tha
 `expired` agent tasks created more than 24 h ago and `delivered` ones delivered more than 24 h ago,
 applies the [manager-task retention rules](manager-tasks.md#retention), returns the space those
 deletions freed to the filesystem in 1 MiB steps, and checkpoints the database WAL. There is no
-separate daily `VACUUM`.
+separate daily `VACUUM`. Agent tasks are expired and deleted 500 at a time, and the Task Manager
+answers other requests between those batches and between the 1 MiB steps, so a pass with a large
+backlog takes longer but does not stall agent task polls.
 
 - **Default value:** `300` (5 minutes)
 - **Allowed values:** integer 0–2147483647 (seconds). `0` means "use default".
@@ -366,7 +368,7 @@ one `remote_upgrade` agent task per agent.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `<upgrade_enabled>` | `yes` | `no` refuses every upgrade request, per agent, with *Upgrade procedure could not start* (Server API error 1827); modulesd says so once at start, at INFO: `Agent upgrades are disabled by configuration; the upgrade routes will refuse every request.` |
-| `<wpk_repository>` | none | Non-empty string (an empty element fails validation). Repository to fetch WPKs from, `host/path` with or without a scheme; with no scheme, `https://` is prepended (`http://` when the request sets `use_http`). A request's own `wpk_repo` must name this same repository (another one is refused, Server API error 1829), so set the same value on every node of a cluster. Unset, the repository is derived from the target version: `packages.wazuh.com/<major>.x/wpk/`, or `packages.wazuh.com/wpk/` for a target below v4.0.0 |
+| `<wpk_repository>` | none | Non-empty string (an empty element fails validation). Repository to fetch WPKs from, `host/path` with or without a scheme; with no scheme, `https://` is prepended; plain HTTP is used only when this value is an `http://` URL. A request's own `wpk_repo` must name this same repository, and its `use_http` is accepted only when this is an `http://` URL (otherwise refused, Server API error 1829), so set the same value on every node of a cluster. Unset, the repository is derived from the target version: `packages.wazuh.com/<major>.x/wpk/`, or `packages.wazuh.com/wpk/` for a target below v4.0.0 |
 
 ```xml,fragment
 <task-manager>

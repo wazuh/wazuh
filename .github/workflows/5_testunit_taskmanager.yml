@@ -5,18 +5,19 @@ on:
     types: [synchronize, opened, reopened, ready_for_review]
     paths:
       - ".github/workflows/5_testunit_taskmanager.yml"
-      # task_manager_utest (test/CMakeLists.txt:11,28) links the task_manager library built from
-      # src/ and include/ (CMakeLists.txt:19). Every CMakeLists.txt of the module is on the
-      # configure path (CMakeLists.txt:81,86). Not testtool/main.cpp or qa/ (the integration lane's).
+      # task_manager_utest (test/CMakeLists.txt) links the task_manager library built from src/ and
+      # include/ (`add_library(task_manager)` in CMakeLists.txt). Every CMakeLists.txt of the module
+      # is on the configure path (add_subdirectory calls in CMakeLists.txt). Not testtool/main.cpp
+      # or qa/ (the integration lane's).
       - "src/wazuh_modules/task_manager/**/CMakeLists.txt"
       - "src/wazuh_modules/task_manager/include/**"
       - "src/wazuh_modules/task_manager/src/**"
       - "src/wazuh_modules/task_manager/test/**"
-      # Compiled in, not linked: shared/src/os_cert_bundle.c (task_manager/CMakeLists.txt:17,19) and
-      # its header (src/upgrade/httpWpkRepository.cpp:14).
+      # Compiled in, not linked: shared/src/os_cert_bundle.c (TASK_MANAGER_C_SRC in task_manager/CMakeLists.txt) and
+      # its header (included by src/upgrade/httpWpkRepository.cpp).
       - "src/shared/src/os_cert_bundle.c"
       - "src/shared/include/os_cert_bundle.h"
-      # Linked: wazuh_metrics, wazuh_uds_http_server, urlrequest (task_manager/CMakeLists.txt:75-76).
+      # Linked: wazuh_metrics, wazuh_uds_http_server, urlrequest (target_link_libraries in task_manager/CMakeLists.txt).
       # Their README.md and own test sources are not in this closure.
       - "src/shared_modules/metrics/**/CMakeLists.txt"
       - "src/shared_modules/metrics/include/**"
@@ -25,7 +26,7 @@ on:
       - "src/shared_modules/uds_http_server/include/**"
       - "src/shared_modules/uds_http_server/src/**"
       # Headers from shared_modules/utils and common/commonDefs.h (included by
-      # utils/loggerHelper.h:15). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
       # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
       # the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
@@ -40,7 +41,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"

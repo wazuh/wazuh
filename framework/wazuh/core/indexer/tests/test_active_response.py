@@ -25,6 +25,7 @@ from wazuh.core.indexer.active_response import (
     ActiveResponseBookmarkFile,
     ActiveResponseBuilder,
     ActiveResponseHelpers,
+    validate_ar_document,
 )
 
 #: `event.index` values outside the allow-list: other indices the manager's credentials can read,
@@ -452,7 +453,7 @@ class TestActiveResponseHelpers:
             bookmark.to_search_after.return_value = [1]
 
             with patch(
-                "wazuh.core.indexer.active_response.jsonschema.validate"
+                "wazuh.core.indexer.active_response.validate_ar_document"
             ) as mock_validate:
                 from jsonschema import ValidationError
 
@@ -1689,6 +1690,21 @@ class TestArSchema:
             jsonschema.validate(instance=document, schema=AR_SCHEMA)
 
         assert rejected_with in excinfo.value.message
+
+    @pytest.mark.parametrize("document,rejected_with", SCHEMA_TABLE)
+    def test_poller_validator_agrees_with_jsonschema_validate(self, document, rejected_with):
+        """The poller's prebuilt validator accepts and rejects exactly as jsonschema.validate()."""
+        if rejected_with is None:
+            validate_ar_document(document)
+            return
+
+        with pytest.raises(jsonschema.ValidationError) as expected:
+            jsonschema.validate(instance=document, schema=AR_SCHEMA)
+        with pytest.raises(jsonschema.ValidationError) as actual:
+            validate_ar_document(document)
+
+        assert actual.value.message == expected.value.message
+        assert actual.value.json_path == expected.value.json_path
 
 
 class TestSettingsReachTheCycle:

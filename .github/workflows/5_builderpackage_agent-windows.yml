@@ -7,14 +7,15 @@ on:
     paths:
       # ---- Sources of the agent package -------------------------------------------------------------
       # `src/**` is the base because TARGET=agent/winagent compiles most of the tree
-      # (src/CMakeLists.txt:304-343). Every `!` below is a tree the agent configure never enters, or a
+      # (the unconditional add_subdirectory calls and the `if(IS_AGENT)` block of src/CMakeLists.txt).
+      # Every `!` below is a tree the agent configure never enters, or a
       # file no step of this workflow builds, installs or runs. Ordered: the last matching pattern wins,
       # so each re-include follows the negation it narrows. The http-request submodule is the gitlink
       # src/shared_modules/http-request, which `src/**` matches.
       - "src/**"
-      # Server-only subtrees: add_subdirectory under `if(NOT IS_AGENT)` (src/CMakeLists.txt:346-362) and
-      # the server branch of src/wazuh_modules/CMakeLists.txt:99-104. uds_http_server is registered only
-      # by those server consumers (src/CMakeLists.txt:316-323).
+      # Server-only subtrees: add_subdirectory under `if(NOT IS_AGENT)` in src/CMakeLists.txt and
+      # the server branch of src/wazuh_modules/CMakeLists.txt. uds_http_server is registered only by
+      # those server consumers (the NOTE above its add_subdirectory in src/CMakeLists.txt).
       - "!src/engine/**"
       - "!src/remoted/**"
       - "!src/util/**"
@@ -25,14 +26,15 @@ on:
       - "!src/shared_modules/manager_config/**"
       - "!src/shared_modules/metrics/**"
       - "!src/shared_modules/uds_http_server/**"
-      # wm_task_manager.c is wholly `#ifndef CLIENT` (line 25), so the agent never sees task_manager.h.
+      # wm_task_manager.c is wholly inside `#ifndef CLIENT`, so the agent never sees task_manager.h.
       - "!src/wazuh_modules/task_manager/**"
       # Server-only subtrees whose public headers the agent still compiles against -- keep `include/`:
-      #   os_auth/include/auth.h             <- src/shared/src/agent_op.c:17
-      #   wazuh_db/include/wdb.h             <- src/shared/src/agent_validate_op.c:14, shared/include/wazuhdb_queries_op.h:14
+      #   os_auth/include/auth.h             <- src/shared/src/agent_op.c
+      #   wazuh_db/include/wdb.h             <- src/shared/src/agent_validate_op.c, shared/include/wazuhdb_queries_op.h
       #   content_manager.h, inventory_sync_server.h, keystore_server.h, vulnerability_scanner.h
       #                                      <- the wm_*.c shims of the same name: the agent branch globs every
-      #                                         src/wazuh_modules/src/*.c (src/wazuh_modules/CMakeLists.txt:112-116)
+      #                                         src/wazuh_modules/src/*.c (the WAZUH_MODULES_SRC glob in
+      #                                         src/wazuh_modules/CMakeLists.txt)
       - "!src/os_auth/**"
       - "src/os_auth/include/**"
       - "!src/wazuh_db/**"
@@ -47,9 +49,10 @@ on:
       - "src/wazuh_modules/vulnerability_scanner/include/**"
       # Test trees and developer tooling. The package build passes no TEST flag, so UNIT_TEST is off:
       # every add_subdirectory(tests) of an agent tree sits under if(UNIT_TEST), the cmocka wrappers are
-      # globbed under it too (src/shared/CMakeLists.txt:111-113) and included only under
+      # globbed under it too (`if(UNIT_TEST)` in src/shared/CMakeLists.txt) and included only under
       # WAZUH_UNIT_TESTING. testtool/ and example/ are NOT excluded: several are built unconditionally
-      # (e.g. src/data_provider/CMakeLists.txt:264, src/shared_modules/dbsync/CMakeLists.txt:82-86).
+      # (e.g. add_subdirectory(testtool) in src/data_provider/CMakeLists.txt, add_subdirectory(example)
+      # and add_subdirectory(testtool) in src/shared_modules/dbsync/CMakeLists.txt).
       # build.py and ci/ drive only the -rtr component lanes.
       - "!src/unit_tests/**"
       - "!src/**/tests/**"
@@ -59,12 +62,12 @@ on:
       - "!src/build.py"
       - "!src/Doxyfile"
       # Unix-only: the Windows package is `make TARGET=winagent` plus the MSI built in src/win32; no step
-      # runs install.sh or reads src/init (src/Makefile:371-378), and SELinux needs USE_SELINUX=yes
-      # (src/Makefile:350-364).
+      # runs install.sh or reads src/init (the `winagent` rule in src/Makefile), and SELinux needs
+      # USE_SELINUX=yes (the `selinux` rule in src/Makefile).
       - "!src/init/**"
       - "!src/selinux/**"
       # What the winagent rule and wazuh-installer.wxs read outside src/: etc/internal_options.conf,
-      # etc/local_internal_options-win.conf, LICENSE, VERSION.json (src/Makefile:375-378), etc/templates,
+      # etc/local_internal_options-win.conf, LICENSE, VERSION.json (the `winagent` rule in src/Makefile), etc/templates,
       # etc/wpk_root.pem and ruleset/sca (src/win32/wazuh-installer.wxs). etc/ is also staged for the
       # integration tests (5_testintegration_windows-integration-tests.yml, "Copy integration tests").
       - "etc/**"
@@ -74,7 +77,7 @@ on:
       - "ruleset/sca/**"
       - "LICENSE"
       - "VERSION.json"
-      # `make deps` resolves the indexer-template ref with it (src/Makefile:729).
+      # `make deps` resolves the indexer-template ref with it (`GIT_REFS_LIST` in src/Makefile).
       - "tools/get_git_refs.sh"
       # ---- Packaging: the "Copy generation script" step ---------------------------------------------
       - "packages/windows/generate_wazuh_msi.ps1"
@@ -96,12 +99,14 @@ on:
       - ".github/workflows/5_builderpackage_agent-windows.yml"
       - ".github/workflows/5_testintegration_agent-start.yml"
       - ".github/workflows/5_testintegration_windows-integration-tests.yml"
+      # Run by the build job on the compiled binaries.
+      - ".github/scripts/check_windows_agent_hardening.sh"
       # Run by 5_testintegration_agent-start.yml (run-test/action.yml). Its Linux-only steps also call
       # .github/actions/ghcr-pull-and-push/pull_image_from_ghcr.sh and .github/scripts/run_with_retry.sh;
       # they are skipped for platform=windows, so neither is listed here (5_builderpackage_agent-linux.yml lists both).
       - ".github/actions/5_testintegration_agent-start/**"
       - ".github/actions/reinstall_cmake/**"
-      # ...which runs this script (reinstall_cmake/action.yml:26-29).
+      # ...which runs this script (the run step of reinstall_cmake/action.yml).
       - "tools/devContainer/reinstall-cmake.sh"
       # check_files: this lane runs check_files.py against windows_agent_base.csv only.
       - ".github/actions/check_files/**"
@@ -219,6 +224,11 @@ jobs:
       - name: Build Windows agent
         run: |
           make -C src TARGET=winagent -j$(nproc)
+
+      - name: Check the hardening of the Windows agent binaries
+        run: |
+          .github/scripts/check_windows_agent_hardening.sh --self-test
+          .github/scripts/check_windows_agent_hardening.sh src
 
       - name: Upload compiled binaries as artifact
         uses: ./.github/actions/upload_s3_artifact

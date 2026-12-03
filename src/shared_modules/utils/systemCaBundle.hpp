@@ -27,7 +27,8 @@ namespace Utils
      * For a TLS client that was given no certificate authority of its own. The HTTP client library
      * looks for a bundle itself when it gets none and, finding none, switches peer verification off:
      * a caller that names the bundle it wants, and refuses to connect when this returns nothing,
-     * never reaches that fallback.
+     * never reaches that fallback. The list is kept identical (same paths, same order) to
+     * os_ca_bundle_candidates in src/shared/src/os_cert_bundle.c, which the C downloads use.
      */
     inline std::string systemCaBundle()
     {

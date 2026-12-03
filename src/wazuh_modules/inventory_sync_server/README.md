@@ -17,7 +17,7 @@ Three documentation layers cover this module, each with its own job:
 
 - **This README** — the developer's map: how the pieces fit, which invariants are load-bearing,
   where to touch what, and WHY it is built this way ([requirements](#requirements),
-  [design decisions](#design-decisions-d1d38), [developer FAQ](#developer-faq)).
+  [design decisions](#design-decisions-d1d39), [developer FAQ](#developer-faq)).
 - **[`docs/ref/modules/inventory-sync-server/`](../../../docs/ref/modules/inventory-sync-server/README.md)**
   — the operator- and integrator-facing reference:
   [architecture](../../../docs/ref/modules/inventory-sync-server/architecture.md),
@@ -38,7 +38,7 @@ purge means for enrollment.
 
 Distilled (and translated) from the migration's design corpus, where they were extracted from the
 legacy module's observable behavior before this rewrite. They are inlined here because the corpus
-is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d38)
+is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d39)
 below. Status: **kept** = the module provides it; **superseded by D-n** = deliberately replaced.
 
 ### Functional (RF)
@@ -105,7 +105,9 @@ pipeline satisfies it structurally rather than by discipline:
 | REQ-VDQ-9 | No RocksDB in the VD path (or at all) | kept (D9 — the module has NO local store) |
 | REQ-VDQ-10 | Queue observability: depth, ages, outcomes, durations | kept (`vd.lane.*`, `vd.scans.*` metrics — see [Statistics](#statistics-d18)) |
 
-## Design decisions (D1–D38)
+<a id="design-decisions-d1d31"></a>
+
+## Design decisions (D1–D39)
 
 The numbered decisions the requirements above refer to, in their original numbering. The
 [official architecture page](../../../docs/ref/modules/inventory-sync-server/architecture.md)
@@ -151,6 +153,7 @@ carries the narrative version of the load-bearing ones; this is the complete cat
 | D36 | A document id that is not valid UTF-8 is skipped with a WARN, like any other bad document (D27's family). The id is written into the bulk action line escaped but not validated, and the indexer refuses a request whose JSON is not UTF-8: one such id failed the whole group commit. D35 would now confine that to its session, but a request the indexer cannot parse is refused whole, so the owner's valid documents would be lost with it. The predicate is strict RFC 3629 (no overlong forms, no surrogates, nothing above U+10FFFF) and works on a length, because a FlatBuffers string may hold a NUL. Only the agent's part of the `_id` is asked: the cluster name and the agent id are the manager's | `common/utf8.hpp`, `sessionProcessor.cpp` |
 | D37 | `/stats` and `/config` store the agent's `modules` as they arrive, by design: no allow-list of module names and no check of the keys inside a module. A module, metric or option the agent adds reaches the index with no change here and none in the index template, which is the property the two routes were built for. What judges the content is the template (`wazuh-agent-stats`, `wazuh-agent-config`, maintained in wazuh-indexer-plugins): `dynamic: strict_allow_templates`, a dynamic template under the module subtree only, and the index's field limit. The consequences are accepted and documented in the operator reference: the type of an undeclared key is set by its first writer, every new key counts against the field limit all agents share, and a document the indexer refuses is logged by the connector while the agent keeps its `200`. Mirroring the template here would be a second copy of the mapping to keep in step, the same reason D27 gives for the state indices | `configEndpoint.cpp`, `statsEndpoint.cpp` |
 | D38 | Two limits on D35's retries. First, the cause of a failure raised while staging is now typed in production: the adapter translates the connector's exception in `bulkIndex()` and `bulkDelete()` as it does in `flush()`, because staging flushes when the connector's buffer is full. Untranslated, a spent retry budget arrived as an untyped cause and was retried session by session, each retry opening a budget of its own. Second, an untyped refusal may belong to one session (an operation over the indexer's payload limit) or to none (an indexer that answers the health check and refuses every write), and the retry cannot tell which. Two sessions in a row refused that way on their own are read as the second case: the remaining sessions get the batch's answer without being staged. A success, or a refusal tied to a document, resets the count. The cost of a batch refused for no document is two extra requests whatever its size; the price is that two such sessions arriving next to each other fail the sessions behind them in that batch, as all of them did before D35. A cause of its own for the payload limit was the alternative; it belongs to the connector's exception categories, shared with the other consumers, and was left for a change there | `indexerConnectorSyncAdapter.hpp`, `syncPipeline.cpp` (`retryOneByOne`) |
+| D39 | Each `Start` string copied into every document of the session (`agentname`, `agentversion`, `architecture`, `hostname`, `osname`, `osplatform`, `ostype`, `osversion`) carries at most 255 bytes (`MAX_START_STRING_BYTES`, the `MAX_AGENT_HOST_FIELD_BYTES` that `/stats` and `/config` already apply to the same fields). The agent keeps each host string in a 256-byte buffer, and names and versions are far shorter. Anything over is `400` with the reason `Start.<field> exceeds 255 bytes`, for every payload type, checked right before D26's list caps and so before any copy. This completes D26, which bounded the two lists only. The eight fields are listed once in the validator (`stampedStrings()`), and both this cap and D29's UTF-8 check walk that list |
 
 ## Layout
 
@@ -166,7 +169,7 @@ inventory_sync_server/
 │   ├── inventorySyncServerTestHooks.cpp # the factory-override hooks declared in include/
 │   ├── schema/syncSchema.hpp          # THE binding to the generated FlatBuffers code (alias fb::)
 │   ├── common/                        # agentId (canonical id), clusterIdentity, metricNames (D18),
-│   │                                  #   jsonNestingDepth (D24), agentMetadataLimits (D26 + /stats, /config),
+│   │                                  #   jsonNestingDepth (D24), agentMetadataLimits (D26, D39 + /stats, /config),
 │   │                                  #   utf8 (D36)
 │   ├── http_server/                   # udsHttpServerConfig: C-ABI config -> the shared transport's config
 │   ├── endpoints/                     # route policies: syncEndpoint (POST /stateful),
@@ -372,10 +375,10 @@ every rejection is deterministic: FlatBuffers verifier → root must be `FullSes
 header value — both must be canonical, `400` otherwise; cluster name byte-equal to the manager's →
 `403`) → mode × payload matrix →
 per-payload rules (`SyncData` needs ≥ 1 value, `Cleans` ≥ 1 item, `ChecksumModule` an allowlisted
-index and a checksum) → `Start` list caps (D26) → reachable-bytes budget (D25: the whole message
+index and a checksum) → `Start` string caps (D39) and list caps (D26) → reachable-bytes budget (D25: the whole message
 may not reach more bytes than the body holds, which is how an aliased offset is caught) → the
 `Start` strings stamped into every document must be valid UTF-8 (D29) → the metadata budget (D34:
-that metadata times the upserts that will carry it, `413` over it). The D26 and D25 `400`s come
+that metadata times the upserts that will carry it, `413` over it). The D39, D26 and D25 `400`s come
 before the first `str()` copy, so a rejected message has cost one pass over its
 offsets and nothing else. The output is a `ValidatedSession`: small `Start` fields are OWNED copies,
 while the payload stays a pointer into the request body — whoever carries it across threads must
@@ -890,8 +893,10 @@ What it pins about THIS module (scenario map in
 [SCENARIOS.md](../../../tools/manager_benchmark/SCENARIOS.md)):
 
 - The **response contracts under pressure**: `contract_invalid_bodies` (the `400` paths),
-  `contract_oversized_413` (the budget `413`), `contract_ramp_503` (the `sync_queue_bytes` shed,
-  calibrated to trip on any hardware), `contract_feed_not_ready_retry` (the `503 + Retry-After`
+  `contract_oversized_413` (~13 MB sessions aimed at the `413`; a default manager accepts them,
+  since `wazuh_modules.inventory_sync_server_max_body_size=0` leaves no cap below the 256 MiB
+  in-flight budget, so the `413` appears only with a smaller configured cap), `contract_ramp_503`
+  (the `sync_queue_bytes` shed, calibrated to trip on any hardware), `contract_feed_not_ready_retry` (the `503 + Retry-After`
   loop), `contract_vd_saturation` (the lane's capacity `503`), `contract_vd_version_mismatch` (the
   `feed_offset` gate's `409 version_mismatch`), `contract_delete_under_load`.
 - **`feed_offset` for VDFirst/VDSync sessions**: `agent` mode learns it live from remoted's
@@ -899,7 +904,8 @@ What it pins about THIS module (scenario map in
   learn it from, so pass `--vd-feed-offset` explicitly against a target whose feed offset is not 0
   — see [SCENARIOS.md](../../../tools/manager_benchmark/SCENARIOS.md) for which scenarios need it.
 - **Real captured payloads** (`real_*` scenarios) for production-shaped sessions, including a full
-  first connection at fidelity (the 27,726-document Windows FIM registry corpus in one session).
+  first connection at fidelity (the 27,726-document Windows FIM first sync in one session: 21,091
+  registry values, 6,625 registry keys and 10 files).
 - Every run scrapes [`GET /metrics`](#statistics-d18) alongside the client-side counters, so
   client-observed behavior correlates with shard depths, sheds and lane timings — when touching
   the pipeline or the lane, `run_matrix.sh` regenerates the module's load report on your machine.

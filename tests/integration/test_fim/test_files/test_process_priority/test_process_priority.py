@@ -93,7 +93,8 @@ local_internal_options = {SYSCHECK_DEBUG: 2, AGENTD_DEBUG: 2 }
 
 @pytest.mark.parametrize('test_configuration, test_metadata', zip(test_configuration, test_metadata), ids=cases_ids)
 def test_process_priority(test_configuration, test_metadata, configure_local_internal_options,
-                             truncate_monitored_files, set_wazuh_configuration, folder_to_monitor, daemons_handler):
+                             truncate_monitored_files, set_wazuh_configuration, folder_to_monitor, daemons_handler,
+                             detect_end_scan):
     '''
     description: Check if the process priority of the 'wazuh-syscheckd' daemon set in the 'process_priority' tag
                  is updated correctly. For this purpose, the test will monitor a testing folder and, once FIM starts,
@@ -127,6 +128,10 @@ def test_process_priority(test_configuration, test_metadata, configure_local_int
         - daemons_handler:
             type: fixture
             brief: Handler of Wazuh daemons.
+        - detect_end_scan:
+            type: fixture
+            brief: Wait for the baseline scan to end, which wazuh-syscheckd starts only after applying its
+                   priority, and, in whodata mode, for the whodata engine to start.
 
     assertions:
         - Verify that the 'wazuh-syscheckd' daemon is running.

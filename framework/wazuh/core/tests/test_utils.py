@@ -4,6 +4,7 @@
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import datetime
+import multiprocessing
 import os
 import time
 import re
@@ -360,7 +361,7 @@ def test_process_array_ops_order(mock_sort_array, mock_search_array, mock_filter
     assert manager_mock.mock_calls == [
         call.mock_sort_array([{'item': 'value_1'}], sort_by=['item'], sort_ascending=True, allowed_sort_fields=None),
         call.mock_search_array(ANY, search_text='e_1', complementary_search=False, search_in_fields=None),
-        call.mock_filter_array_by_query('item~value', ANY),
+        call.mock_filter_array_by_query('item~value', ANY, boolean_fields=(), nullable_fields=()),
         call.mock_select_array(ANY, select=['item'], required_fields=None, allowed_select_fields=None),
         call.mock_cut_array(ANY, offset=0, limit=1)
     ]
@@ -2192,6 +2193,126 @@ def test_filter_array_by_query_typed_fields_offset_literal(q, expected_ids):
     assert [item['id'] for item in result] == expected_ids
 
 
+# Array shaped like the MITRE objects: `deprecated` is a boolean SQLite returns as 0 or 1, and `revoked_by`
+# has no value unless the object is revoked. wazuh-db leaves a NULL column out of the row, so the key is
+# missing in `current` and explicitly None in `deprecated`.
+mitre_like_input_array = [
+    {'id': 'current', 'deprecated': 0, 'refs': {}, 'tactics': [], 'links': []},
+    {'id': 'deprecated', 'deprecated': 1, 'revoked_by': None, 'refs': {'parent': None}, 'tactics': ['t1'],
+     'links': [{'source': 'a', 'url': 'http://x'}, {'source': 'b'}]},
+    {'id': 'revoked', 'deprecated': 0, 'revoked_by': 'attack-pattern--new', 'refs': {'parent': 'y'},
+     'tactics': ['t1', 't2'], 'links': [{'source': 'a', 'url': 'http://y'}]},
+]
+
+
+@pytest.mark.parametrize('q, expected_ids', [
+    ('deprecated=false', ['current', 'revoked']),
+    ('deprecated=False', ['current', 'revoked']),
+    ('deprecated=0', ['current', 'revoked']),
+    ('deprecated=true', ['deprecated']),
+    ('deprecated=1', ['deprecated']),
+    ('deprecated!=true', ['current', 'revoked']),
+    ('deprecated<2', ['current', 'deprecated', 'revoked']),
+    ('deprecated>-1', ['current', 'deprecated', 'revoked']),
+    ('deprecated>0', ['deprecated']),
+    ('deprecated=2', []),
+    ('revoked_by=null', ['current', 'deprecated']),
+    ('revoked_by!=null', ['revoked']),
+    ('revoked_by=attack-pattern--new', ['revoked']),
+    ('deprecated=false;revoked_by=null', ['current']),
+    ('deprecated=true,revoked_by!=null', ['deprecated', 'revoked']),
+    ('revoked_by=NULL', ['current', 'deprecated']),
+    ('deprecated=False;revoked_by!=Null', ['revoked']),
+    ('refs.parent=null', ['current', 'deprecated']),
+    ('refs.parent!=null', ['revoked']),
+    ('tactics=null', ['current']),
+    ('tactics!=null', ['deprecated', 'revoked']),
+    ('missing=null', ['current', 'deprecated', 'revoked']),
+    ('missing!=null', []),
+    # One candidate is enough, as with every other operator: a list item without the sub-field is a null
+    # candidate, so a list holding both kinds of item matches `=null` and `!=null` alike.
+    ('links.url=null', ['current', 'deprecated']),
+    ('links.url!=null', ['deprecated', 'revoked']),
+    ('links.url=http://x', ['deprecated']),
+    ('links.source=null', ['current']),
+    ('links=null', ['current']),
+    # A scalar has no sub-fields: the sub-field holds no value, and no other clause matches it.
+    ('deprecated.x=null', ['current', 'deprecated', 'revoked']),
+    ('deprecated.x!=null', []),
+    ('id.x=null', ['current', 'deprecated', 'revoked']),
+])
+def test_filter_array_by_query_boolean_and_null(q, expected_ids):
+    """Test that boolean fields stored as integers accept true/false and that `null` matches a None value."""
+    result = utils.filter_array_by_query(q, mitre_like_input_array, boolean_fields={'deprecated'},
+                                         nullable_fields={'id', 'deprecated', 'revoked_by', 'refs', 'tactics', 'links',
+                                                          'missing'})
+
+    assert [item['id'] for item in result] == expected_ids
+
+
+@pytest.mark.parametrize('q, expected_names', [
+    ('name=null', ['null']),
+    ('name!=null', ['default']),
+    ('name=NULL', []),
+    ('owner=null', []),
+    ('owner!=null', ['null', 'default']),
+])
+def test_filter_array_by_query_null_is_text_unless_nullable(q, expected_names):
+    """Test that `null` stays plain text for a field the caller did not declare nullable."""
+    array = [{'name': 'null', 'owner': None}, {'name': 'default', 'owner': None}]
+    result = utils.filter_array_by_query(q, array)
+
+    assert [item['name'] for item in result] == expected_names
+
+
+@pytest.mark.parametrize('q', ['deprecated=false', 'deprecated=yes', 'deprecated<true', 'deprecated>false'])
+def test_filter_array_by_query_boolean_literal_needs_boolean_field(q):
+    """Test that a word literal is refused against an integer field not declared boolean, when it is not a
+    boolean word, and with an ordering operator."""
+    with pytest.raises(exception.WazuhError, match='.* 1407 .*'):
+        utils.filter_array_by_query(q, mitre_like_input_array,
+                                    boolean_fields=() if q == 'deprecated=false' else {'deprecated'})
+
+
+@pytest.mark.parametrize('q', ['deprecated.x=0', 'deprecated.x=false', 'id.x=current', 'id.d~current'])
+def test_filter_array_by_query_subfield_of_scalar_matches_nothing(q):
+    """Test that a clause on a sub-field of a scalar field matches nothing instead of failing."""
+    assert utils.filter_array_by_query(q, mitre_like_input_array, boolean_fields={'deprecated'}) == []
+
+
+@pytest.mark.parametrize('q', ['roles.x=1', 'roles.x!=2', 'roles.x<5', 'refs.nosuch!=x', 'refs.nosuch~url',
+                               'refs.nosuch=http://a', 'ref.nosuch!=x', 'ref.nosuch~url'])
+def test_filter_array_by_query_missing_subfield_is_not_judged_against_parent(q):
+    """Test that a clause on a sub-field no item of a list or dict has matches nothing, instead of being
+    judged against the list or dict itself."""
+    array = [{'id': 'a', 'roles': [1, 2], 'refs': [{'url': 'http://a'}, {'url': 'http://b'}], 'ref': {'url': 'u'}},
+             {'id': 'b', 'roles': [1], 'refs': [{'url': 'http://a'}], 'ref': {'url': 'u'}}]
+
+    assert utils.filter_array_by_query(q, array) == []
+
+
+def test_filter_array_by_query_existing_subfield_still_matches():
+    """Test that a sub-field some items have is still matched on those items."""
+    array = [{'id': 'a', 'refs': [{'url': 'http://a'}, {'source': 's'}]}, {'id': 'b', 'refs': [{'source': 's'}]}]
+
+    assert [item['id'] for item in utils.filter_array_by_query('refs.url=http://a', array)] == ['a']
+    assert [item['id'] for item in utils.filter_array_by_query('refs.source=s', array)] == ['a', 'b']
+
+
+@pytest.mark.parametrize('q, expected_ids', [
+    ('flags=true', ['mixed', 'set']),
+    ('flags=false', ['mixed', 'unset']),
+    ('flags!=true', ['mixed', 'unset']),
+    ('flags=1', ['mixed', 'set']),
+])
+def test_filter_array_by_query_boolean_list(q, expected_ids):
+    """Test that every item of a list in a boolean field is compared against the same literal."""
+    array = [{'id': 'mixed', 'flags': [0, 1]}, {'id': 'set', 'flags': [1, 1]}, {'id': 'unset', 'flags': [0, 0]}]
+    result = utils.filter_array_by_query(q, array, boolean_fields={'flags'})
+
+    assert [item['id'] for item in result] == expected_ids
+
+
 def test_filter_array_by_query_offset_literal_against_string_dates():
     """Test that offset-bearing literals and stored strings in either form compare as the same instant."""
     array = [{'id': 'first', 'created': '2026-01-01T00:00:00Z'},
@@ -2536,6 +2657,73 @@ def test_filter_array_by_query_parses_each_clause_once():
 
     assert result == []
     assert sum(regex.fullmatch.call_count for regex in compiled) == 3
+
+
+def refuse_query(q):
+    """Exit 0 when filter_array_by_query refuses q with the error 1407."""
+    try:
+        utils.filter_array_by_query(q, [{'name': 'a'}])
+    except exception.WazuhError as e:
+        os._exit(0 if e.code == 1407 else 1)
+    os._exit(1)
+
+
+@pytest.mark.parametrize('q', [
+    'a=' + 'a' * 1021 + '!',
+    'a' * 1024,
+    'a.' * 512,
+    'a=' + '(a)' * 340 + '!',
+    'a=' + '[a]' * 340 + '!',
+    'a=' + 'a(' * 511,
+    'a' + '=' * 1022 + '!',
+], ids=['value', 'field', 'subfields', 'groups', 'brackets', 'open_groups', 'operators'])
+def test_filter_array_by_query_refuses_a_long_clause_in_bounded_time(q):
+    """A clause of the longest q the API accepts that is not a term is refused without backtracking."""
+    # In a process of its own: a match that backtracks holds the GIL, and could not be timed out from here.
+    process = multiprocessing.get_context('fork').Process(target=refuse_query, args=(q,))
+    process.start()
+    process.join(10)
+    timed_out = process.is_alive()
+    if timed_out:
+        process.kill()
+        process.join()
+
+    assert not timed_out
+    assert process.exitcode == 0
+
+
+@pytest.mark.parametrize('q, expected_names', [
+    ('name=fire(wall)', ['fire(wall)']),
+    ('name=(fire)wall', ['(fire)wall']),
+    ('name=(fire)(wall)x', ['(fire)(wall)x']),
+    ('name=a()', ['a()']),
+    ('name=[dmz]', ['[dmz]']),
+    ('(name=[dmz])', ['[dmz]']),
+    ('name==', ['=']),
+    ('name=fire(wall),name=[dmz]', ['fire(wall)', '[dmz]']),
+])
+def test_filter_array_by_query_group_values(q, expected_names):
+    """Values with parenthesised groups and brackets are still terms."""
+    names = ['fire(wall)', '(fire)wall', '(fire)(wall)x', 'a()', '[dmz]', '=']
+
+    result = utils.filter_array_by_query(q, [{'name': name} for name in names])
+
+    assert [item['name'] for item in result] == expected_names
+
+
+@pytest.mark.parametrize('q', [
+    'name=(fire)',
+    'name=fire(wa(ll))',
+    'name=fire(wall',
+    'name=fire)wall',
+    'name=fire!',
+    'name.=',
+    '.name=a',
+])
+def test_filter_array_by_query_refuses_what_is_not_a_term(q):
+    """A value needs a character outside its groups, groups do not nest and must be closed."""
+    with pytest.raises(exception.WazuhError, match='.* 1407 .*'):
+        utils.filter_array_by_query(q, [{'name': 'a'}])
 
 
 def test_to_relative_path():

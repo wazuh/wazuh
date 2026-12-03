@@ -53,11 +53,16 @@ Both return a tuple `(error, response)`: `error` is `None` on success, and other
 error, an unparsable response, or the `error` field of a response whose `status` is not `OK`), with an empty
 dictionary as `response`.
 
+- `send_recv(request)` returns the response JSON without checking its `status` (the caller parses it); `error`
+  covers only a request that cannot be serialized or mapped to an endpoint, a transport error (20-second
+  timeout), an answer the server gives before any endpoint handler runs (below), and a body that is not JSON.
+
 Answers the API server gives before any endpoint handler runs are errors too, in both `send()`/`jsend()` and
 `send_recv()`: a JSON `{"error": "<message>", "code": <status>}` (unknown path `404`, wrong method `405`, busy or
 stopping `503`, no answer in time `504`) becomes `Error <status>: <message>`, the plain-text `413` its own text,
 and any other non-JSON error `Error <status>: <body>`. `send_recv()` still returns an endpoint handler's own error
 answer (a JSON with `status`) as the response, for the caller to read.
+
 
 For example, to get a resource from a namespace:
 

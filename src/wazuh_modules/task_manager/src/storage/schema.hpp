@@ -27,7 +27,8 @@ namespace task_manager::storage
      * statement could rely on a line break as a token separator. None of that applies here. The
      * tables, the CHECK list and all six MANAGER_TASKS indexes are otherwise unchanged; every one
      * of those indexes was measured with EXPLAIN QUERY PLAN against a realistic steady state and
-     * found to be used.
+     * found to be used. The TASKS indexes were reworked since, for the cleanup pass; the plans
+     * they give are pinned by store_test.cpp.
      */
     constexpr auto SCHEMA_DDL = R"SQL(
 -- ---------------------------------------------------------------------------------------------
@@ -43,9 +44,15 @@ CREATE TABLE IF NOT EXISTS TASKS (
     STATUS        TEXT    NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_agent_status ON TASKS (AGENT_ID, STATUS);
-CREATE INDEX IF NOT EXISTS idx_create_time  ON TASKS (CREATE_TIME);
-CREATE INDEX IF NOT EXISTS idx_status       ON TASKS (STATUS);
+-- The pending poll SEEKS on this, and reads it already in CREATE_TIME order.
+CREATE INDEX IF NOT EXISTS idx_agent_status ON TASKS (AGENT_ID, STATUS, CREATE_TIME);
+
+-- The cleanup pass, one per age rule: pending and expired rows age by CREATE_TIME, delivered rows
+-- by DELIVERY_TIME. Each statement of the pass is then a range seek that reads only the rows it
+-- changes. With an index on STATUS alone, the delivered rule had to read every delivered row to
+-- compare its DELIVERY_TIME -- a day of Active Response, hundreds of MB, under the store mutex.
+CREATE INDEX IF NOT EXISTS idx_status_create   ON TASKS (STATUS, CREATE_TIME);
+CREATE INDEX IF NOT EXISTS idx_status_delivery ON TASKS (STATUS, DELIVERY_TIME);
 
 -- ---------------------------------------------------------------------------------------------
 -- Manager tasks: work the manager owes ITSELF. Unlike TASKS, whose STATUS means "handed to a

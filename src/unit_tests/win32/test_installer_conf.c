@@ -584,6 +584,8 @@ static void test_remove_all(void **state)
     (void)state;
     make_home("", 0, PLACEHOLDER_CONF);
     write_all("client.keys", "001 a any k");
+    write_all("client.keys.save", "001 a any old");
+    write_all("installer.log", "installer.log");
     snprintf(dir, sizeof(dir), "%sbackup", home);
     CreateDirectoryA(dir, NULL);
     snprintf(dir, sizeof(dir), "%slogs", home);
@@ -591,13 +593,44 @@ static void test_remove_all(void **state)
     write_all("logs\\ossec.log", "x");
     MultiByteToWideChar(CP_ACP, 0, home, -1, whome, MAX_PATH);
     assert_int_equal(installer_remove_all(whome), 0);
-    assert_true(exists("ossec.conf.save"));
-    assert_true(exists("client.keys.save"));
+    assert_true(has("installer.log.save", "installer.log"));
     assert_true(exists("backup"));
+    assert_false(exists("installer.log"));
     assert_false(exists("ossec.conf"));
+    assert_false(exists("ossec.conf.save"));
+    assert_false(exists("client.keys"));
+    assert_false(exists("client.keys.save"));
     assert_false(exists("wazuh-agent.exe"));
     assert_false(exists("logs"));
     remove_home();
+}
+
+static void test_wait_exit(void **state)
+{
+    wchar_t self[MAX_PATH];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    const wchar_t *name;
+    int running;
+    int gone;
+    DWORD n = GetModuleFileNameW(NULL, self, MAX_PATH);
+
+    (void)state;
+    assert_true(n > 0 && n < MAX_PATH);
+    name = wcsrchr(self, L'\\') ? wcsrchr(self, L'\\') + 1 : self;
+    assert_int_equal(installer_wait_exit(name, 0), 0);
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    assert_true(CreateProcessW(self, NULL, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi));
+    running = installer_wait_exit(name, 200);
+    TerminateProcess(pi.hProcess, 0);
+    gone = installer_wait_exit(name, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+
+    assert_int_equal(running, 1);
+    assert_int_equal(gone, 0);
 }
 
 int main(int argc, char **argv)
@@ -626,6 +659,7 @@ int main(int argc, char **argv)
         cmocka_unit_test(test_pending_conflict),
         cmocka_unit_test(test_is_drive_root),
         cmocka_unit_test(test_remove_all),
+        cmocka_unit_test(test_wait_exit),
     };
 
     run_as_agent_stub(argc, argv);

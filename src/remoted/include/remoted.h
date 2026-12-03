@@ -62,6 +62,7 @@ typedef struct pending_data_t
     char* message;
     char* group;
     os_md5 merged_sum;
+    os_md5 legacy_merged_sum;  ///< merged_sum in the 4.x layout, accepted from 4.x agents
     os_md5 last_reported_merged_sum;
     int changed;
 } pending_data_t;
@@ -110,6 +111,10 @@ void HandleSecure() __attribute__((noreturn));
 
 /* Warn when remoted.unauthenticated_max is above half the file descriptor limit in force (nofile_effective) */
 void rem_check_unauthenticated_cap(void);
+
+/* Keep a descriptor reserve below effective_limit: legacy TCP connections and message counter files
+ * are not kept open from the resulting ceiling on. A negative limit (unknown) keeps no reserve. */
+void rem_set_descriptor_reserve(long effective_limit);
 
 /* Exit with one deterministic message when a TLS file of the HTTPS agent listener is unreadable by the
  * service user. Called from HandleRemote() after the privilege drop and before CreatePID(), so

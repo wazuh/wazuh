@@ -50,20 +50,7 @@ curl -k -X <METHOD> "https://localhost:55000/<ENDPOINT>" \
   -H "Authorization: Bearer <YOUR_JWT_TOKEN>"
 ```
 
-The token expires after `auth_token_exp_timeout` seconds (900 by default). `DELETE /security/user/authenticate` logs out, invalidating every token of the current user; called with a `run_as` token it invalidates only the tokens granted for the same authorization context, since the account that logged in is shared by every end user it logs in.
-
-### Update token expiration
-
-`auth_token_exp_timeout` takes an integer from `30` to `2147483647` through this endpoint; any other value is `400`.
-
-```bash
-curl -k -X PUT "https://localhost:55000/security/config" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"auth_token_exp_timeout": 1800}'
-```
-
-> **Note:** Changing (`PUT`) or resetting (`DELETE`) the security configuration revokes all existing tokens.
+The token expires after [`auth_token_exp_timeout`](configuration.md#auth_token_exp_timeout) seconds (900 by default), set with `PUT /security/config`. `DELETE /security/user/authenticate` logs out, invalidating every token of the current user; called with a `run_as` token it invalidates only the tokens granted for the same authorization context, since the account that logged in is shared by every end user it logs in.
 
 ---
 
@@ -128,6 +115,8 @@ by (`select=node_name` is refused with `1724`, `sort` with `1403`, `q` with `140
 #### Add agent
 
 **`POST /agents`** — Create a new agent (`name` required; `ip` takes an address, a network in CIDR form or `any`, and defaults to `any`, so the agent may connect from any address). Returns the agent ID and registration key.
+
+The request needs `agent:create`. A `force` object with `enabled: true` (on `POST /agents` and `POST /agents/insert`) removes the agent that holds the requested name or IP, so it also needs `agent:delete` over every agent: an allow on `agent:id:*` and no deny on any agent. Without it the request answers `403` (`4000`) and nothing is added or removed. `POST /agents/insert` sent without `force` follows the node's `auth.force` policy only for a caller with that same permission; for any other caller it replaces no agent, and a duplicate name or IP is refused (`1705`/`1706`).
 
 ```bash
 curl -k -X POST "https://localhost:55000/agents?pretty=true" \
@@ -270,7 +259,7 @@ curl -k -X PUT "https://localhost:55000/agents/002/group/web-servers?pretty=true
 
 #### Cluster status
 
-**`GET /cluster/status`** — Check if the cluster is enabled and running.
+**`GET /cluster/status`** — Whether `wazuh-manager-clusterd` is running on the master (`running`: `yes` or `no`).
 
 ```bash
 curl -k -X GET "https://localhost:55000/cluster/status?pretty=true" \
@@ -293,7 +282,7 @@ curl -k -X GET "https://localhost:55000/cluster/nodes?type=worker&pretty=true" \
 
 #### Restart cluster
 
-**`PUT /cluster/restart`** — Restart all cluster nodes.
+**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`.
 
 ```bash
 curl -k -X PUT "https://localhost:55000/cluster/restart?pretty=true" \
@@ -326,7 +315,7 @@ curl -k -X PUT "https://localhost:55000/security/user/revoke" \
 
 ### MITRE ATT&CK
 
-The bundled dataset is MITRE ATT&CK Enterprise **v19.2** (STIX 2.0 bundle from github.com/mitre/cti), loaded into `var/db/mitre.db` at installation time.
+The bundled dataset is MITRE ATT&CK Enterprise **v20.1** (STIX 2.0 bundle from github.com/mitre/cti), loaded into `var/db/mitre.db` at installation time.
 `GET /mitre/metadata` does not report that release: its `mitre_version` is the bundle's STIX
 `spec_version` (`2.0`), and `db_version` the version of the database layout.
 
@@ -343,6 +332,15 @@ curl -k -X GET "https://localhost:55000/mitre/techniques?q=external_id%3DT1566&p
 ```
 
 Other MITRE endpoints: `/mitre/tactics`, `/mitre/groups`, `/mitre/software`, `/mitre/mitigations`, `/mitre/references`, `/mitre/metadata`.
+
+Techniques, mitigations, groups and software include the objects MITRE has deprecated or revoked, next to the
+current ones. A deprecated object has `deprecated` set to `1`. A revoked object has `revoked_by` set to the ID of
+the object that replaces it. The two fields are independent, so to get only current objects filter on both:
+
+```bash
+curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3Brevoked_by%3Dnull&pretty=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
 
 ---
 
@@ -362,7 +360,7 @@ Other MITRE endpoints: `/mitre/tactics`, `/mitre/groups`, `/mitre/software`, `/m
 | GET | `/agents` | List agents |
 | POST | `/agents` | Create agent. authd issues and stores a re-enrollment secret for it, but the response carries only `id` and `key` and the secret is never returned, so an agent registered this way (or through the two `insert` routes below) cannot rotate its key by re-enrolling under its id |
 | DELETE | `/agents` | Delete agents |
-| POST | `/agents/insert` | Insert agent with key |
+| POST | `/agents/insert` | Insert agent with key (`force` replacement also needs `agent:delete` over every agent) |
 | POST | `/agents/insert/quick` | Quick insertion |
 | POST | `/agents/enrollment-tokens` | Mint an enrollment token (the `token` is returned once) |
 | GET | `/agents/enrollment-tokens` | List enrollment tokens (never their credential) |
@@ -412,7 +410,7 @@ Other MITRE endpoints: `/mitre/tactics`, `/mitre/groups`, `/mitre/software`, `/m
 | GET | `/cluster/local/info` | Local node info |
 | GET | `/cluster/local/config` | Local node config. The cluster key comes back masked unless the caller holds `cluster:read_secrets` over this node |
 | GET | `/cluster/api/config` | API config |
-| PUT | `/cluster/restart` | Restart cluster |
+| PUT | `/cluster/restart` | Restart all nodes, or a given list |
 | PUT | `/cluster/reload` | Restart manager daemons on all nodes, or a given list, keeping active agent connections |
 | GET | `/cluster/configuration/validation` | Validate config |
 | GET | `/cluster/{node_id}/status` | Node status |
@@ -554,6 +552,23 @@ evaluate the clause at all. A field that no record has is not an error here: `q=
 rendered value, so `search=true` also finds records
 whose boolean field is set. `~` is case-sensitive on a boolean field, unlike `=`/`!=`/`search`: it
 matches the exact rendered value (`q=revoked~True`, `q=revoked~False`), not `true`/`false`.
+
+The MITRE fields `deprecated`, `network_requirements` and `remote_support` are booleans returned as `0` or `1`.
+`=` and `!=` also take `true` and `false` for them, in any case (`q=deprecated=false`); `<` and `>` refuse
+those words with error `1407`. A numeric literal compares as a number with every operator.
+
+On the MITRE endpoints, the literal `null` (in any case) with `=` and `!=` matches a field that has no value:
+`q=revoked_by=null` returns the objects that are not revoked, and `q=revoked_by!=null` the revoked ones. An
+empty list has no value either, nor does a nested field that is missing. On a list, each item counts on its
+own and one is enough, as with every other operator: `q=references.url=null` returns the objects with at least
+one reference that has no URL, and `q=references.url!=null` those with at least one that has it, so an object
+with both kinds of reference is returned by both. A MITRE field that holds the text `null` is not matched by it.
+On the other collections filtered in memory `null` is plain text. The collections filtered in SQL, such as
+agents, read the lowercase `null` as "no value" (`q=version=null` returns the agents with no version) and any
+other case as text.
+
+With any other literal or operator, a clause on a nested field that no item has matches nothing
+(`q=references.nosuch!=x` returns no objects).
 
 ### Examples
 

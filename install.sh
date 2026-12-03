@@ -1022,7 +1022,7 @@ resolveExistingInstallAction()
 
 validateUpgradeCompatibility()
 {
-    if [ -z "$USER_OLD_VERSION" ]; then
+    if [ -z "$USER_OLD_VERSION" ] && [ "$USER_INSTALL_TYPE" = "agent" ]; then
         return 0
     fi
 
@@ -1059,8 +1059,24 @@ Upgrade to Wazuh 5.0.0 is only supported from version 4.14.0 or later."
             fi
         fi
     else
-        # Manager upgrades from versions prior to 5.x are blocked.
-        if [ -n "$OLD_MAJOR" ] && [ "$OLD_MAJOR" -lt 5 ]; then
+        # Manager upgrades from versions prior to 5.x are blocked, and so is one whose installed version
+        # cannot be read: the packages refuse that case too (DEB preinst, RPM %pre).
+        case "$OLD_MAJOR" in
+            ''|*[!0-9]*)
+                cat <<EOF
+==============================================================
+ERROR: Cannot determine the version of the installed Wazuh manager.
+
+Detected installed version: ${USER_OLD_VERSION:-unknown}
+
+A clean installation is required (USER_CLEANINSTALL=y and USER_DELETE_DIR=y,
+which delete the installed manager and /etc/wazuh-manager).
+==============================================================
+EOF
+                exit 1
+                ;;
+        esac
+        if [ "$OLD_MAJOR" -lt 5 ]; then
             UPGRADE_BLOCKED="yes"
         fi
     fi
@@ -1298,12 +1314,14 @@ main()
         echo "   MISSING, INVALID or UNSAFE entry reported above is resolved."
         if [ "X${CREDENTIALS_NEEDS_CA_KEY}" = "Xyes" ]; then
             echo "   The CA in $(InstalledEtcDir)/ca was staged without its key, so no server certificate was issued here."
-            echo "   Place this node's certificate pairs it reports missing in $(InstalledEtcDir)/certs, then start the"
-            echo "   manager: no new --install is needed. This node does not need the root CA private key: do not copy it here."
+            echo "   Place this node's certificate pairs it reports missing in $(InstalledEtcDir)/certs (for example from"
+            echo "   wazuh-certificates.tar), then start the manager: no new --install is needed."
+            echo "   This node does not need the root CA private key: do not copy it here."
         elif [ "X${CREDENTIALS_NEEDS_INSTALL}" = "Xyes" ]; then
             echo "   Fix them, then run: $INSTALLDIR/bin/wazuh-manager-resolve-credentials --install -H $INSTALLDIR"
         else
-            echo "   Supply them as each entry above says, then start the manager."
+            echo "   Supply them as each entry above says, then start the manager: the start completes them, no new"
+            echo "   --install is needed."
         fi
     else
         echo " - ${configurationdone}."

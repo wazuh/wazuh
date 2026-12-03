@@ -191,7 +191,7 @@ global backup restore {"snapshot":"global.db-backup-2026-09-30-03:00:00.gz","sav
 | Database | Path | Purpose |
 |----------|------|---------|
 | `global.db` | `queue/db/global.db` | Agent registry, groups, connection status. Created by the daemon on first use from `schemas/schema_global.sql`, owned by `wazuh-manager`, mode `0640` |
-| `mitre.db` | `var/db/mitre.db` | MITRE ATT&CK Enterprise reference data (ATT&CK v19.2), generated at install time from `ruleset/mitre/enterprise-attack.json` by `tools/mitre/mitredb.py`. The daemon opens it read-only |
+| `mitre.db` | `var/db/mitre.db` | MITRE ATT&CK Enterprise reference data (ATT&CK v20.1), generated at install time from `ruleset/mitre/enterprise-attack.json` by `tools/mitre/mitredb.py`. The daemon opens it read-only |
 
 Only these two databases exist; the daemon accepts no other `<database>` target.
 

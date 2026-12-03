@@ -5,7 +5,7 @@ on:
       - 5.0.0
     paths:
       - ".github/workflows/5_builderprecompiled_vdscanner-testtools.yml"
-      # The bundle is inventory_sync_server_testtool (testtool/CMakeLists.txt:12,33) plus the
+      # The bundle is inventory_sync_server_testtool (testtool/CMakeLists.txt) plus the
       # libraries it links -- inventory_sync_server, vulnerability_scanner, indexer_connector,
       # content_manager, schema_validator, wazuhext -- the VD flatbuffer schemas and
       # vulnerability_scanner/testtool/scanner/vd_reduced_feed.json ("Prepare vdscanner tools").
@@ -21,8 +21,8 @@ on:
       - "src/wazuh_modules/vulnerability_scanner/schemas/**"
       - "src/wazuh_modules/vulnerability_scanner/testtool/scanner/vd_reduced_feed.json"
       # vulnerability_scanner links content_manager, indexer_connector, urlrequest, schema_validator,
-      # wazuh_uds_http_server, wazuh_metrics (vulnerability_scanner/CMakeLists.txt:156-167).
-      # schema_validator embeds the indexer templates `make deps` downloads (its CMakeLists.txt:25-27),
+      # wazuh_uds_http_server, wazuh_metrics (target_link_libraries in vulnerability_scanner/CMakeLists.txt).
+      # schema_validator embeds the indexer templates `make deps` downloads (SCHEMA_FILES in its CMakeLists.txt),
       # covered by src/Makefile and tools/get_git_refs.sh below.
       - "src/shared_modules/content_manager/**/CMakeLists.txt"
       - "src/shared_modules/content_manager/include/**"
@@ -53,7 +53,7 @@ on:
       - "src/shared/include/defs.h"
       - "src/shared/include/logging_helper.h"
       # Headers from shared_modules/utils and common/commonDefs.h (included by
-      # utils/loggerHelper.h:15). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
       # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
       # the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
@@ -65,7 +65,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"

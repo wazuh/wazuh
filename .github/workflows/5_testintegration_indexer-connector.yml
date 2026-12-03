@@ -5,9 +5,10 @@ on:
     paths:
       - ".github/workflows/5_testintegration_indexer-connector.yml"
       # The suite (qa/test_efficacy_log.py) runs build/bin/indexer_connector_tool
-      # (testtool/CMakeLists.txt:17-23), which links the indexer_connector library built from src/
-      # and include/ (CMakeLists.txt:45-53); the suite generates its configurations and events per
-      # test. Every CMakeLists.txt of the module is on the configure path (CMakeLists.txt:61,64).
+      # (indexer_connector_tool in testtool/CMakeLists.txt), which links the indexer_connector library
+      # built from src/ and include/ (`add_library(indexer_connector)` in CMakeLists.txt); the suite
+      # generates its configurations and events per test. Every CMakeLists.txt of the module is on
+      # the configure path (add_subdirectory calls in CMakeLists.txt).
       # Not the unit or component tests, nor the testtool's README.md, docker-compose.yml or
       # sample input/ (neither main.cpp nor the suite reads it).
       - "src/shared_modules/indexer_connector/**/CMakeLists.txt"
@@ -16,7 +17,7 @@ on:
       - "src/shared_modules/indexer_connector/testtool/*.cpp"
       - "src/shared_modules/indexer_connector/testtool/*.hpp"
       - "src/shared_modules/indexer_connector/qa/**"
-      # Linked: keystore (CMakeLists.txt:52-53; the testtool seeds the indexer credentials into it,
+      # Linked: keystore (target_link_libraries in CMakeLists.txt; the testtool seeds the indexer credentials into it,
       # testtool/main.cpp) and urlrequest from the http-request submodule (gitlink below).
       # keystore: built standalone with everything in it by build_external_deps, step "Build keystore"
       # (wazuh-manager-keystore, testtool) -- not its qa/ suite.
@@ -27,11 +28,11 @@ on:
       # configure path (keystore/CMakeLists.txt, if(UNIT_TEST)).
       - "!src/shared_modules/keystore/tests/**"
       - "src/shared_modules/keystore/tests/**/CMakeLists.txt"
-      # The testtool includes shared/include/logging_helper.h (testtool/main.cpp:3, include dir at
-      # testtool/CMakeLists.txt:7).
+      # The testtool includes shared/include/logging_helper.h (testtool/main.cpp, include dir from
+      # include_directories in testtool/CMakeLists.txt).
       - "src/shared/include/logging_helper.h"
       # Headers from shared_modules/utils and common/commonDefs.h (included by
-      # utils/loggerHelper.h:15). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
       # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
       # the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
@@ -46,7 +47,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"

@@ -182,6 +182,31 @@ AR_SCHEMA = {
     ],
 }
 
+#: Built once: ``jsonschema.validate()`` checks the schema against its metaschema and builds a new
+#: validator on every call, which over a full page of documents holds the event loop far longer than
+#: the validation itself.
+_AR_VALIDATOR_CLASS = jsonschema.validators.validator_for(AR_SCHEMA)
+_AR_VALIDATOR_CLASS.check_schema(AR_SCHEMA)
+_AR_VALIDATOR = _AR_VALIDATOR_CLASS(AR_SCHEMA)
+
+
+def validate_ar_document(document: Any) -> None:
+    """Validate an active response document against ``AR_SCHEMA``.
+
+    Parameters
+    ----------
+    document : Any
+        The ``_source`` of an active response document.
+
+    Raises
+    ------
+    jsonschema.ValidationError
+        The error ``jsonschema.validate()`` would raise for the same document.
+    """
+    error = jsonschema.exceptions.best_match(_AR_VALIDATOR.iter_errors(document))
+    if error is not None:
+        raise error
+
 
 def _usable_event_ref(index: Any, doc_id: Any) -> bool:
     """Whether an `event` reference may be looked up: a permitted index and a non-empty id.
@@ -571,7 +596,7 @@ class ActiveResponseHelpers:
         for doc in hits:
             try:
                 if validate:
-                    jsonschema.validate(instance=doc["_source"], schema=AR_SCHEMA)
+                    validate_ar_document(doc["_source"])
                 docs.append(doc)
             except jsonschema.ValidationError as e:
                 if discards is not None:
