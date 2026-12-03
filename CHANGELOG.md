@@ -61,6 +61,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the `report_changes` snapshot following directory symbolic links in the monitored path on UNIX systems. ([#42007](https://github.com/wazuh/wazuh/pull/42007))
 - Fixed an out-of-bounds read and write in the `report_changes` diff of `wazuh-syscheckd`. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
 - Fixed the Windows agent installer failing on hosts without VBScript. ([#41924](https://github.com/wazuh/wazuh/pull/41924))
+- Hardened the permissions of the Windows agent data and log directories. ([#42047](https://github.com/wazuh/wazuh/pull/42047))
 - Fixed Syscollector reporting no network inventory on Linux while an IPv4 address carries a label other than `<interface>` or `<interface>:<suffix>`, such as keepalived's `label vip`, and reporting the address under the wrong interface when its label is another interface's name. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
 - Fixed active responses acting on source IPs written in non-standard notation. ([#41935](https://github.com/wazuh/wazuh/pull/41935))
 - Fixed active responses on AIX and Windows blocking or unblocking more addresses than the source IP. ([#41935](https://github.com/wazuh/wazuh/pull/41935))
