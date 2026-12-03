@@ -88,7 +88,7 @@ All build artifacts are written to `./output/` with the following naming convent
 
 - CPython source and build tree (`src/external/cpython`): `cpython_x86_64.tar.gz` or `cpython_arm64.tar.gz`
 - Ready-to-use interpreter with its dependencies (`/var/wazuh-manager/framework/python`): `cpython.tar.gz`
-- The toolchain the container used (gcc, python3, pip and piprepo versions): `toolchain.txt`
+- The toolchain the container used (gcc, python3 and pip versions): `toolchain.txt`
 
 ## Common Errors
 
