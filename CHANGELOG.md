@@ -59,7 +59,7 @@
 
 | Issue | Comment |
 |-------|---------|
-| [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it now says the manager stored the packages, OS and hotfixes inventory and that the vulnerability scan will run on a later synchronization. |
+| [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it no longer says that the packages and OS inventory will be synchronized later, and only states that the synchronization will complete on a later cycle, so the message stays accurate whichever manager version answers. |
 
 #### Removed
 
