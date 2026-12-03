@@ -56,6 +56,8 @@ on:
       - "src/deps.lock.mk"
       - "src/external/CMakeLists.txt"
       - "src/cmake/WazuhExternalFlags.cmake"
+      - "src/shared_modules/ebpf_provider/bpf/rt_file.bpf.c"
+      - "src/shared_modules/ebpf_provider/include/rt_event_contract.h"
       - ".github/workflows/5_builderpackage_externals.yml"
   workflow_dispatch:
 

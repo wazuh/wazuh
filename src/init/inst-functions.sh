@@ -1098,7 +1098,7 @@ InstallCommon()
           # the container event drain, built by shared_modules/ebpf_provider
           # into build/lib/. Both consumers resolve lib/rt_file.bpf.o relative
           # to the install directory, independent of the daemon's CWD.
-          # CMake copies an architecture-specific prebuilt object or compiles
+          # CMake copies the object shipped in libbpf-bootstrap or compiles
           # it when the toolchain is available; guard builds without an object.
           if [ -f build/lib/rt_file.bpf.o ]
               then

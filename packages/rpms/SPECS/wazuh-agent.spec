@@ -181,7 +181,7 @@ install -m 0640 src/init/*.sh ${RPM_BUILD_ROOT}%{_localstatedir}/packages_files/
 
 # rt_file.bpf.o is moved out of the way of find-debuginfo.sh, which cannot
 # process a BPF ELF, then copied back afterwards. Guarded because some builds
-# produce no object (neither a prebuilt object nor a working BPF toolchain).
+# produce no object (neither a shipped object nor a working BPF toolchain).
 if [ -f ${RPM_BUILD_ROOT}%{_localstatedir}/lib/rt_file.bpf.o ]; then
     rm ${RPM_BUILD_ROOT}%{_localstatedir}/lib/rt_file.bpf.o
 fi
