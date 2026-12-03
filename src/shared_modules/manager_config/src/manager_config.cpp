@@ -22,6 +22,7 @@
 
 #include "defaults.hpp"
 #include "embeddedSchema.hpp"
+#include "jsonToYaml.hpp"
 #include "schemaValidate.hpp"
 #include "semantics.hpp"
 #include "xmlToJson.hpp"
@@ -104,35 +105,53 @@ namespace manager_config
                                           : detail::xmlToJson(text, out, problems);
         }
 
+        /// The whole pipeline into `effective`, stopping at the first error. When `rawOut` is given and the text
+        /// is valid, it receives the validated document as the text wrote it, before the defaults are filled.
+        std::optional<Error> parseText(std::string_view text,
+                                       const LoadOptions& options,
+                                       rapidjson::Document& effective,
+                                       rapidjson::Document* rawOut)
+        {
+            std::vector<Error> problems;
+            if (auto error = textToJson(options.format, text, effective, problems))
+            {
+                return error;
+            }
+            // Each stage collects in document order, so the first problem is the one the file shows first.
+            if (!problems.empty())
+            {
+                return problems.front();
+            }
+            if (auto error = detail::validateAgainstSchema(effective, options.format))
+            {
+                return error;
+            }
+            // The paired-option rules need to see what the operator actually wrote: both halves of every
+            // certificate/key pair carry non-empty schema defaults, so once fillDefaults() runs they are
+            // always "set". Keep a copy of the validated raw document for checkSemantics().
+            rapidjson::Document raw;
+            raw.CopyFrom(effective, raw.GetAllocator());
+            detail::fillDefaults(
+                detail::schemaDocument(), detail::schemaDocument(), effective, effective.GetAllocator());
+            if (auto errors = detail::checkSemantics(effective, raw, options); !errors.empty())
+            {
+                return errors.front();
+            }
+            if (rawOut != nullptr)
+            {
+                rawOut->Swap(raw);
+            }
+            return std::nullopt;
+        }
+
     } // namespace
 
     std::variant<Document, Error> Document::parse(std::string_view text, const LoadOptions& options)
     {
         auto impl = std::make_unique<Impl>();
-        std::vector<Error> problems;
-        if (auto error = textToJson(options.format, text, impl->effective, problems))
+        if (auto error = parseText(text, options, impl->effective, nullptr))
         {
             return *error;
-        }
-        // Each stage collects in document order, so the first problem is the one the file shows first.
-        if (!problems.empty())
-        {
-            return problems.front();
-        }
-        if (auto error = detail::validateAgainstSchema(impl->effective, options.format))
-        {
-            return *error;
-        }
-        // The paired-option rules need to see what the operator actually wrote: both halves of every
-        // certificate/key pair carry non-empty schema defaults, so once fillDefaults() runs they are
-        // always "set". Keep a copy of the validated raw document for checkSemantics().
-        rapidjson::Document raw;
-        raw.CopyFrom(impl->effective, raw.GetAllocator());
-        detail::fillDefaults(
-            detail::schemaDocument(), detail::schemaDocument(), impl->effective, impl->effective.GetAllocator());
-        if (auto errors = detail::checkSemantics(impl->effective, raw, options); !errors.empty())
-        {
-            return errors.front();
         }
         return Document(std::move(impl));
     }
@@ -219,6 +238,69 @@ namespace manager_config
             return {*error};
         }
         return validateAll(std::get<std::string>(content), options);
+    }
+
+    std::variant<std::string, std::vector<Error>>
+    convertToYaml(std::string_view xmlText, std::string_view sourceName, const LoadOptions& options)
+    {
+        LoadOptions xml = options;
+        xml.format = Format::Xml;
+        rapidjson::Document effective;
+        rapidjson::Document raw;
+        if (auto error = parseText(xmlText, xml, effective, &raw))
+        {
+            auto errors = validateAll(xmlText, xml);
+            if (errors.empty())
+            {
+                errors.push_back(std::move(*error));
+            }
+            return errors;
+        }
+
+        auto emitted = detail::jsonToYaml(raw, sourceName);
+        if (auto* error = std::get_if<Error>(&emitted))
+        {
+            return std::vector<Error> {std::move(*error)};
+        }
+        auto& yaml = std::get<std::string>(emitted);
+
+        // The writer and the reader check each other on every conversion: the text must read back to the very
+        // document it was written from, or nothing is returned.
+        rapidjson::Document reread;
+        std::vector<Error> problems;
+        const auto readError = detail::yamlToJson(yaml, reread, problems);
+        std::optional<std::string> pointer;
+        if (readError)
+        {
+            pointer = "";
+        }
+        else if (!problems.empty())
+        {
+            pointer = problems.front().pointer;
+        }
+        else
+        {
+            pointer = detail::firstDifference(raw, reread);
+        }
+        if (pointer)
+        {
+            return std::vector<Error> {
+                {*pointer, "internal error: the converted text does not read back as the same configuration"}};
+        }
+        return std::move(yaml);
+    }
+
+    std::variant<std::string, std::vector<Error>> convertFileToYaml(const std::filesystem::path& file,
+                                                                    const LoadOptions& options)
+    {
+        auto content = readFile(file);
+        if (auto* error = std::get_if<Error>(&content))
+        {
+            return std::vector<Error> {std::move(*error)};
+        }
+        std::error_code ec;
+        const auto absolute = std::filesystem::absolute(file, ec).lexically_normal();
+        return convertToYaml(std::get<std::string>(content), (ec ? file : absolute).string(), options);
     }
 
     std::string_view schemaJson()

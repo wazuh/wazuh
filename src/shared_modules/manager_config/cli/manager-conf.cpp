@@ -18,10 +18,17 @@
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -58,10 +65,16 @@ namespace
                    "  get <key.path>      Print one option of the effective configuration (defaults applied):\n"
                    "                      scalars as plain text, objects and lists as JSON.\n"
                    "  dump                Print the whole effective configuration as JSON.\n"
+                   "  migrate-to-yml      Convert the file to YAML: only the options it sets, every string quoted.\n"
+                   "                      The result is read back and must give the same configuration before it\n"
+                   "                      is printed (or written with -o); an invalid file prints its problems.\n"
                    "\n"
                    "Options:\n"
                    "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.conf,\n"
                    "                      whatever the home).\n"
+                   "  -o <file>           migrate-to-yml: write a new file instead (never an existing one), with\n"
+                   "                      the permissions of the source, and its owner when run as root.\n"
+                   "  --check             migrate-to-yml: convert in memory and report only the exit status.\n"
                    "  -H <home>           Manager home used to resolve relative paths (default: $WAZUH_MANAGER_HOME,\n"
                    "                      else the parent of the bin/ directory holding this program).\n"
                    "  --skip-file-checks  Do not require the certificate/key files named in the file to exist.\n"
@@ -170,11 +183,120 @@ namespace
         return EXIT_INVALID;
     }
 
+    int reportFailure(const std::string& message)
+    {
+        std::fprintf(stderr, "wazuh-manager-conf: %s\n", message.c_str());
+        return EXIT_INVALID;
+    }
+
+    /// Write `text` to `output`, which must not exist yet: created 0600 so it is never readable by more than the
+    /// source is, synced, then given the source's owner when running as root (only root may give a file away) and
+    /// the source's permission bits. Any failure removes the file. Returns the reason of a failure.
+    std::optional<std::string>
+    writeNewFile(const std::filesystem::path& output, const std::string& text, const struct stat& source)
+    {
+        const int fd = ::open(output.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0)
+        {
+            return output.string() + ": " + std::strerror(errno);
+        }
+        const auto failed = [&](const char* step)
+        {
+            const int error = errno;
+            ::close(fd);
+            ::unlink(output.c_str());
+            return output.string() + ": " + step + ": " + std::strerror(error);
+        };
+        for (std::size_t written = 0; written < text.size();)
+        {
+            const auto n = ::write(fd, text.data() + written, text.size() - written);
+            if (n < 0 && errno == EINTR)
+            {
+                continue;
+            }
+            if (n <= 0)
+            {
+                return failed("write");
+            }
+            written += static_cast<std::size_t>(n);
+        }
+        if (::fsync(fd) != 0)
+        {
+            return failed("fsync");
+        }
+        // The owner first: a change of owner may clear the set-id bits that the mode then restores.
+        if (::geteuid() == 0 && ::fchown(fd, source.st_uid, source.st_gid) != 0)
+        {
+            return failed("cannot give it the owner of the source");
+        }
+        if (::fchmod(fd, source.st_mode & 07777) != 0)
+        {
+            return failed("cannot give it the permissions of the source");
+        }
+        if (::close(fd) != 0)
+        {
+            const int error = errno;
+            ::unlink(output.c_str());
+            return output.string() + ": close: " + std::strerror(error);
+        }
+        return std::nullopt;
+    }
+
+    /// migrate-to-yml: the YAML on standard output, in a new file (-o), or only the exit status (--check). No
+    /// message prints an option value: errors name pointers and files only.
+    int migrate(const std::filesystem::path& filePath,
+                const manager_config::LoadOptions& options,
+                const std::optional<std::string>& output,
+                bool check)
+    {
+        std::error_code ec;
+        if (output && std::filesystem::exists(std::filesystem::symlink_status(*output, ec)))
+        {
+            return reportFailure(*output + ": the output file already exists");
+        }
+
+        auto converted = manager_config::convertFileToYaml(filePath, options);
+        if (const auto* errors = std::get_if<std::vector<manager_config::Error>>(&converted))
+        {
+            for (const auto& error : *errors)
+            {
+                reportInvalid(error);
+            }
+            return EXIT_INVALID;
+        }
+        const auto& yaml = std::get<std::string>(converted);
+
+        if (check)
+        {
+            return 0;
+        }
+        if (!output)
+        {
+            if (std::fwrite(yaml.data(), 1, yaml.size(), stdout) != yaml.size() || std::fflush(stdout) != 0)
+            {
+                return reportFailure(std::string {"cannot write the standard output: "} + std::strerror(errno));
+            }
+            return 0;
+        }
+        struct stat source {};
+        if (::stat(filePath.c_str(), &source) != 0)
+        {
+            return reportFailure(filePath.string() + ": " + std::strerror(errno));
+        }
+        if (auto failure = writeNewFile(*output, yaml, source))
+        {
+            return reportFailure(*failure);
+        }
+        return 0;
+    }
+
     int run(int argc, char** argv)
     {
         std::string file;
         std::string home;
+        std::optional<std::string> output;
         bool skipFileChecks = false;
+        bool check = false;
         std::vector<std::string> positional;
 
         for (int i = 1; i < argc; ++i)
@@ -194,13 +316,25 @@ namespace
             {
                 skipFileChecks = true;
             }
-            else if (arg == "-f" || arg == "-H")
+            else if (arg == "--check")
+            {
+                check = true;
+            }
+            else if (arg == "-f" || arg == "-H" || arg == "-o")
             {
                 if (i + 1 >= argc)
                 {
                     return usageError(std::string(arg) + " needs an argument");
                 }
-                (arg == "-f" ? file : home) = argv[++i];
+                const char* value = argv[++i];
+                if (arg == "-o")
+                {
+                    output = value;
+                }
+                else
+                {
+                    (arg == "-f" ? file : home) = value;
+                }
             }
             else if (arg.size() > 1 && arg[0] == '-')
             {
@@ -226,7 +360,7 @@ namespace
             }
             key = positional[1];
         }
-        else if (command == "validate" || command == "dump")
+        else if (command == "validate" || command == "dump" || command == "migrate-to-yml")
         {
             if (positional.size() != 1)
             {
@@ -236,6 +370,14 @@ namespace
         else
         {
             return usageError("unknown command '" + command + "'");
+        }
+        if ((output || check) && command != "migrate-to-yml")
+        {
+            return usageError("-o and --check apply only to 'migrate-to-yml'");
+        }
+        if (output && check)
+        {
+            return usageError("-o and --check cannot be used together");
         }
 
         const std::filesystem::path homePath = resolveHome(home);
@@ -266,6 +408,11 @@ namespace
         manager_config::LoadOptions options;
         options.checkFiles = !skipFileChecks;
         options.home = homePath;
+
+        if (command == "migrate-to-yml")
+        {
+            return migrate(filePath, options, output, check);
+        }
 
         if (command == "validate")
         {

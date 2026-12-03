@@ -88,6 +88,24 @@ namespace manager_config
     /// validateAll() over a file; a missing, unreadable or oversized file is its single error.
     std::vector<Error> validateFileAll(const std::filesystem::path& file, const LoadOptions& options = {});
 
+    /**
+     * Convert an XML configuration text to YAML (wazuh-manager-conf migrate-to-yml). The result holds only the
+     * values the text sets (no defaults), in the order of the text, every string double-quoted, under a two-line
+     * comment header naming `sourceName`; it is read back before it is returned and must give the same document,
+     * value for value and type for type.
+     *
+     * The text is always read as XML, whatever `options.format` says; `checkFiles` and `home` apply as when
+     * loading. A text that is not a valid configuration returns validateAll()'s errors, every one, in the order
+     * of the file. No error carries an option value.
+     */
+    std::variant<std::string, std::vector<Error>>
+    convertToYaml(std::string_view xmlText, std::string_view sourceName, const LoadOptions& options = {});
+
+    /// convertToYaml() over a file, whose absolute path (`.` and `..` resolved by name) the header names; a missing,
+    /// unreadable or oversized file is its single error.
+    std::variant<std::string, std::vector<Error>> convertFileToYaml(const std::filesystem::path& file,
+                                                                    const LoadOptions& options = {});
+
     /// The embedded JSON Schema (draft-04) text.
     std::string_view schemaJson();
 
