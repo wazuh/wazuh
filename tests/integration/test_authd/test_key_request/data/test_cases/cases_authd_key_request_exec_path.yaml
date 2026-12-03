@@ -25,7 +25,7 @@
   metadata:
     input: "id:005"
     log:
-      - "Invalid command: '(null) id 005': (0) Success"
+      - "Invalid command: '(null) id 005'"
       - "Cannot run key request integration ((null)): path is invalid or file has insufficient permissions."
 
 - name: 'Key request Error 3' # With a bad exec_path conf
