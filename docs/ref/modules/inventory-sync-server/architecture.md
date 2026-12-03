@@ -256,8 +256,10 @@ Two pieces coordinate the lane with the rest of the system:
   [vulnerability-scanner's architecture.md](../vulnerability-scanner/architecture.md#feed-update-rescan-scanvd--rescandisconnectedagents))
   and a session scan for the SAME agent never race: the scanner can pause new dispatches for an
   agent and wait (up to 30 s) for what is already running to drain before it rescans that agent.
-  Only the disconnected-agent sweep can actually wait here, for a session of that agent the
-  pipeline is applying. An on-demand rescan runs on the scan lane, which already holds the agent;
+  The disconnected-agent sweep and the baseline scan after VD is enabled again can actually wait
+  here, for a session of that agent the pipeline is applying; if the wait runs out, the agent is not
+  scanned and gets one more turn at the end of the pass, and if that wait runs out too it is left
+  for the next pass. An on-demand rescan runs on the scan lane, which already holds the agent;
   that hold is the caller's own and is not waited for, so the scan starts at once. There is no
   fleet-wide coordination — each feed-update rescan fences only the one agent it is about to scan.
 
