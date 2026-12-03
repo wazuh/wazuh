@@ -191,19 +191,9 @@ _Atomic (time_t) current_ts;
  * claim anyone can make. current_ts (refreshed every second) is the clock, so no time() call is
  * added to the receive path. REM_REJECT_KEY_IN_USE and REM_REJECT_STALE are the reasons raised after a
  * frame authenticated (two hosts sharing one key keep producing the first at their send rate, a replay
- * the second at the attacker's), so their lines may name the agent. */
-typedef enum {
-    REM_REJECT_FORMAT,  /* "!<id>!" header not terminated */
-    REM_REJECT_ID,      /* the claimed ID is not registered for the source address */
-    REM_REJECT_SOURCE,  /* no ID in the frame, and the source address is no agent's */
-    REM_REJECT_EMPTY,   /* nothing after the header */
-    REM_REJECT_DECRYPT, /* did not decrypt with the key it claims */
-    REM_REJECT_SIZE,    /* TCP length prefix above the maximum message size */
-    REM_REJECT_KEY_IN_USE, /* authenticated, but the agent already has a live session elsewhere */
-    REM_REJECT_STALE,   /* authenticated, not ahead of the stored counters, on a connection that is not the session's */
-    REM_REJECT_REASONS
-} rem_reject_reason_t;
-
+ * the second at the attacker's), so their lines may name the agent; so may the ones about what an
+ * authenticated frame carries (REM_REJECT_LENGTH and the control ones), which an agent repeats at its own
+ * send rate. The reasons are declared in remoted.h. */
 #define REM_REJECT_LOG_WINDOW 90
 #define REM_REJECT_LOG_NEVER ((time_t)-1)
 
@@ -225,9 +215,7 @@ void rem_reject_log_reset(void) {
 }
 #endif
 
-STATIC void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) __attribute__((format(printf, 2, 3)));
-
-STATIC void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) {
+void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) {
     char message[OS_SIZE_1024];
     rem_reject_log_t *slot = &rem_reject_log[reason];
     va_list args;
@@ -354,6 +342,18 @@ int _close_sock(keystore * keys, int sock);
 
 /* ACK a control message. Call with no lock held: closes the connection of an agent that does not read. */
 STATIC void send_control_ack(const char * agent_id);
+
+/**
+ * @brief Disconnect a TCP connection of an agent, from a worker, by a socket number read earlier.
+ *
+ * The number came from the agent's entry (the session a frame took over, or the one a reply could not
+ * be queued on) and the key lock was released since, so it may have been closed and handed to another
+ * connection. It is shut down only while the keystore still binds it to that agent.
+ *
+ * @param agent_id ID of the agent the socket belonged to when it was read.
+ * @param sock Socket number.
+ */
+STATIC void close_agent_sock(const char * agent_id, int sock);
 
 /* Get current timestamp */
 STATIC void *current_timestamp(void *none);
@@ -1054,14 +1054,15 @@ void HandleSecure()
         /* It waits for a socket event */
         n_events = wnotify_wait(notify, (protocol & REMOTED_NET_PROTOCOL_TCP) ? SECURE_EVENT_WAIT_MILLIS : EPOLL_MILLIS);
 
-        if (protocol & REMOTED_NET_PROTOCOL_TCP) {
-            reap_unauthenticated_connections(time(NULL));
-        }
-
         if (n_events < 0) {
             if (errno != EINTR) {
                 merror("Waiting for connection: %s (%d)", strerror(errno), errno);
                 sleep(1);
+            }
+
+            // No event is pending, so the sweep can run here too
+            if (protocol & REMOTED_NET_PROTOCOL_TCP) {
+                reap_unauthenticated_connections(time(NULL));
             }
 
             continue;
@@ -1093,6 +1094,13 @@ void HandleSecure()
             else if ((protocol & REMOTED_NET_PROTOCOL_TCP) && (event & WE_WRITE)) {
                 handle_outgoing_data_to_tcp_socket(fd);
             }
+        }
+
+        // The sweep closes descriptors, so it runs once every event of this wait has been handled:
+        // an event still pending for a descriptor it closed would be handled on a number that no
+        // longer names that connection.
+        if (protocol & REMOTED_NET_PROTOCOL_TCP) {
+            reap_unauthenticated_connections(time(NULL));
         }
     }
 
@@ -1314,6 +1322,11 @@ STATIC void handle_incoming_data_from_tcp_socket(int sock_client)
     int recv_b = nb_recv(&netbuffer_recv, sock_client);
 
     switch (recv_b) {
+    case -3:
+        // The connection this event was for is already closed: nothing to read and nothing to close.
+        mdebug2("TCP peer [%d] was closed before its pending event was handled.", sock_client);
+        return;
+
     case -2: {
         /* The length prefix comes before any authentication: a throttled line naming the peer. */
         char srcip[IPSIZE + 1] = {0};
@@ -1530,6 +1543,78 @@ static bool rem_resolve_session_conflict(int agentid, const message_t *message, 
     return accept;
 }
 
+/**
+ * @brief Make the connection of an authenticated TCP frame the agent's session.
+ *
+ * Called with the key lock held for reading, once rem_resolve_session_conflict() accepted the frame.
+ * A frame queued by a previous connection on the same descriptor number (its counter is not past the
+ * fence the close left) binds nothing, unless it has just taken the agent's session over.
+ *
+ * @param agentid Index of the agent in the keystore.
+ * @param message Frame being handled.
+ * @param stale Whether ReadSecMSG() reported the frame as stale (KS_STALE).
+ * @param taken_over Whether the frame took over the agent's previous connection.
+ * @param control Whether it is a control frame: those refresh the binding even when it has not changed.
+ */
+static void rem_bind_session(int agentid, const message_t *message, bool stale, bool taken_over, bool control) {
+    keyentry *entry = keys.keyentries[agentid];
+    bool bound = false;
+
+    w_mutex_lock(&entry->mutex);
+
+    // Every later event frame of a bound session ends here, without a look at the fence
+    if ((control || entry->sock != message->sock) &&
+        (taken_over || message->counter > rem_getCounter(message->sock))) {
+        /* A stale frame may open a session while the agent has none (an agent whose counter was
+         * reset must still connect), but a replay looks the same: the session stays unproven, and
+         * the first frame ahead of the counters from another connection takes it over at once. */
+        if (stale && entry->sock != message->sock) {
+            entry->session_stale = true;
+        }
+
+        entry->sock = message->sock;
+        entry->net_protocol = REMOTED_NET_PROTOCOL_TCP;
+        bound = true;
+    }
+
+    w_mutex_unlock(&entry->mutex);
+
+    // After the entry's mutex: the socket map's one is taken before it. A shutdown frame is bound like
+    // any other, so that the close that follows it finds the socket and clears the entry.
+    if (bound) {
+        switch (OS_AddSocket(&keys, agentid, message->sock)) {
+        case OS_ADDSOCKET_ERROR:
+            merror("Couldn't add TCP socket to keystore.");
+            break;
+        case OS_ADDSOCKET_KEY_UPDATED:
+            mdebug2("TCP socket %d already in keystore. Updating...", message->sock);
+            break;
+        case OS_ADDSOCKET_KEY_ADDED:
+            mdebug2("TCP socket %d added to keystore.", message->sock);
+            break;
+        default:
+            ;
+        }
+    }
+}
+
+// The agent's connection is still the one behind this number: shut it down, the listener thread closes it
+static void shutdown_agent_sock(int sock) {
+    if (nb_shutdown_socket(&netbuffer_recv, sock)) {
+        mdebug1("TCP peer [%d] is being disconnected.", sock);
+    }
+}
+
+STATIC void close_agent_sock(const char * agent_id, int sock) {
+    key_lock_read();
+    const int owned = OS_DeleteSocketOwnedBy(&keys, sock, agent_id, shutdown_agent_sock);
+    key_unlock();
+
+    if (owned < 0) {
+        mdebug2("TCP peer [%d] is no longer the connection of agent ID '%s'. Leaving it.", sock, agent_id);
+    }
+}
+
 STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * control_msg_queue, w_rr_queue_t * batch_queue) {
     int agentid;
     const int protocol = (message->sock == USING_UDP_NO_CLIENT_SOCKET) ? REMOTED_NET_PROTOCOL_UDP : REMOTED_NET_PROTOCOL_TCP;
@@ -1713,10 +1798,12 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
 
     if (msg_length > OS_MAXSTR)
     {
-        mwarn("Message length (%zu) exceeds maximum allowed size (%d) from agent '%s'",
-              msg_length,
-              OS_MAXSTR,
-              keys.keyentries[agentid]->id);
+        rem_log_rejected_frame(REM_REJECT_LENGTH,
+                               "Message length (%zu) exceeds maximum allowed size (%d) from agent '%s'",
+                               msg_length,
+                               OS_MAXSTR,
+                               keys.keyentries[agentid]->id);
+        os_strdup(keys.keyentries[agentid]->id, agentid_str);
         key_unlock();
 
         if (message->sock >= 0)
@@ -1726,8 +1813,10 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
 
         if (sock_idle >= 0)
         {
-            _close_sock(&keys, sock_idle);
+            close_agent_sock(agentid_str, sock_idle);
         }
+
+        os_free(agentid_str);
 
         rem_inc_recv_unknown();
         return;
@@ -1741,8 +1830,18 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
     /* Recieved valid message timestamp updated. */
     keys.keyentries[agentid]->rcvd = current_ts;
 
+    /* The agent's session is this connection from its first authenticated frame, whatever the frame
+     * carries: an agent that has only sent events is bound like one that sent a keep-alive, so a second
+     * connection with its key meets the conflict rule, and what is sent to the agent has where to go. */
+    /* IsValidHeader() moves tmp_msg past the header it finds: evaluate it once. */
+    const bool control = IsValidHeader(tmp_msg);
+
+    if (protocol == REMOTED_NET_PROTOCOL_TCP) {
+        rem_bind_session(agentid, message, r == KS_STALE, sock_idle >= 0, control);
+    }
+
     /* Check if it is a control message */
-    if (IsValidHeader(tmp_msg)) {
+    if (control) {
 
         /* let through new and shutdown messages */
         if (message->sock == USING_UDP_NO_CLIENT_SOCKET || message->counter > rem_getCounter(message->sock) || (strncmp(tmp_msg, HC_SHUTDOWN, strlen(HC_SHUTDOWN)) == 0)) {
@@ -1752,43 +1851,13 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
             keys.keyentries[agentid]->net_protocol = protocol;
             memcpy(&keys.keyentries[agentid]->peer_info, &message->addr, logr.peer_size);
 
+            if (protocol != REMOTED_NET_PROTOCOL_TCP) {
+                keys.keyentries[agentid]->sock = USING_UDP_NO_CLIENT_SOCKET;
+            }
+
             keyentry * key = OS_DupKeyEntry(keys.keyentries[agentid]);
 
-            if (protocol == REMOTED_NET_PROTOCOL_TCP) {
-                if (sock_idle >= 0 || message->counter > rem_getCounter(message->sock)) {
-                    /* A stale frame may open a session while the agent has none (an agent whose counter was
-                     * reset must still connect), but a replay looks the same: the session stays unproven, and
-                     * the first frame ahead of the counters from another connection takes it over at once. */
-                    if (r == KS_STALE && keys.keyentries[agentid]->sock != message->sock) {
-                        keys.keyentries[agentid]->session_stale = true;
-                    }
-
-                    keys.keyentries[agentid]->sock = message->sock;
-                }
-
-                w_mutex_unlock(&keys.keyentries[agentid]->mutex);
-
-                if ((strncmp(tmp_msg, HC_SHUTDOWN, strlen(HC_SHUTDOWN)) != 0)) {
-                    r = OS_AddSocket(&keys, agentid, message->sock);
-
-                    switch (r) {
-                    case OS_ADDSOCKET_ERROR:
-                        merror("Couldn't add TCP socket to keystore.");
-                        break;
-                    case OS_ADDSOCKET_KEY_UPDATED:
-                        mdebug2("TCP socket %d already in keystore. Updating...", message->sock);
-                        break;
-                    case OS_ADDSOCKET_KEY_ADDED:
-                        mdebug2("TCP socket %d added to keystore.", message->sock);
-                        break;
-                    default:
-                        ;
-                    }
-                }
-            } else {
-                keys.keyentries[agentid]->sock = USING_UDP_NO_CLIENT_SOCKET;
-                w_mutex_unlock(&keys.keyentries[agentid]->mutex);
-            }
+            w_mutex_unlock(&keys.keyentries[agentid]->mutex);
 
             // Validate control message before unlocking to update startup status safely
             char *cleaned_msg = NULL;
@@ -1812,7 +1881,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
             }
 
             if (sock_idle >= 0) {
-                _close_sock(&keys, sock_idle);
+                close_agent_sock(key->id, sock_idle);
             }
 
             rem_inc_recv_ctrl();
@@ -1881,7 +1950,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
                 OS_FreeKey(key);
             } else {
                 // Error in validation
-                mwarn("Error validating control message from agent ID '%s'.", key->id);
+                rem_log_rejected_frame(REM_REJECT_CONTROL, "Error validating control message from agent ID '%s'.", key->id);
                 OS_FreeKey(key);
             }
 
@@ -1902,7 +1971,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
     key_unlock();
 
     if (sock_idle >= 0) {
-        _close_sock(&keys, sock_idle);
+        close_agent_sock(agentid_str, sock_idle);
     }
 
     // Discard DBSYNC messages from 4.x agents (not supported in 5.0)
@@ -1986,7 +2055,7 @@ STATIC void send_control_ack(const char * agent_id) {
     case SEND_MSG_QUEUE_FULL:
         rem_inc_send_discarded();
         mdebug1("Agent '%s' is not reading the messages sent to it on TCP peer [%d]. Closing.", agent_id, full_sock);
-        _close_sock(&keys, full_sock);
+        close_agent_sock(agent_id, full_sock);
         break;
     default:
         // send_msg_nowait() already logged why

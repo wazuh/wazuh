@@ -875,6 +875,8 @@ void test_HandleSecureMessage_invalid_HC_req_message(void** state)
 {
     char buffer[OS_MAXSTR + 1] = "#!-req witouthCounter";
     message_t message = {.buffer = buffer, .size = 21, .sock = 1, .counter = 11};
+
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     struct sockaddr_in peer_info;
     w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
     w_rr_queue_t * events_queue = batch_queue_init(10);
@@ -1117,6 +1119,9 @@ void test_HandleSecureMessage_OldMessage_NoShutdownMessage(void** state)
     will_return(__wrap_ReadSecMSG, KS_VALID);
     expect_value(__wrap_nb_set_authenticated, sock, 1);
 
+    // Read once to bind the session and once to let the frame through: neither happens
+    expect_value(__wrap_rem_getCounter, fd, 1);
+    will_return(__wrap_rem_getCounter, 10);
     expect_value(__wrap_rem_getCounter, fd, 1);
     will_return(__wrap_rem_getCounter, 10);
 
@@ -1762,23 +1767,23 @@ static void fresh_frame_takes_over(time_t last_received, bool session_stale, con
     will_return(__wrap_ReadSecMSG, KS_VALID);
     expect_value(__wrap_nb_set_authenticated, sock, 1);
 
+    // An event frame binds the connection too: the session is the agent's from its first frame
+    expect_value(__wrap_OS_AddSocket, keys, &keys);
+    expect_value(__wrap_OS_AddSocket, i, 1);
+    expect_value(__wrap_OS_AddSocket, sock, message.sock);
+    will_return(__wrap_OS_AddSocket, OS_ADDSOCKET_KEY_ADDED);
+    expect_string(__wrap__mdebug2, formatted_msg, "TCP socket 1 added to keystore.");
+
     expect_function_call(__wrap_key_unlock);
 
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
+    // The connection taken over is shut down only while the keystore still binds it to the agent
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, key->id);
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
 
     expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
     expect_string(__wrap__mdebug1, formatted_msg, "Stripped 1 trailing null byte(s) from event payload of agent '001'");
 
     /* enqueue */
@@ -1871,22 +1876,22 @@ void test_HandleSecureMessage_close_idle_sock_2(void** state)
     will_return(__wrap_ReadSecMSG, KS_VALID);
     expect_value(__wrap_nb_set_authenticated, sock, 1);
 
+    // An event frame binds the connection too: the session is the agent's from its first frame
+    expect_value(__wrap_OS_AddSocket, keys, &keys);
+    expect_value(__wrap_OS_AddSocket, i, 1);
+    expect_value(__wrap_OS_AddSocket, sock, message.sock);
+    will_return(__wrap_OS_AddSocket, OS_ADDSOCKET_KEY_ADDED);
+    expect_string(__wrap__mdebug2, formatted_msg, "TCP socket 1 added to keystore.");
+
     expect_function_call(__wrap_key_unlock);
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
+    // The connection taken over is shut down only while the keystore still binds it to the agent
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, key->id);
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
 
     expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
     /* enqueue */
     expect_value(__wrap_batch_queue_enqueue_ex, sched, events_queue);
@@ -2496,19 +2501,12 @@ void test_HandleSecureMessage_close_idle_sock_control_msg_succes(void** state)
     // Close idle socket
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
+    // The connection taken over is shut down only while the keystore still binds it to the agent
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, key->id);
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
 
     expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
 
     expect_function_call(__wrap_rem_inc_recv_ctrl);
@@ -2555,6 +2553,142 @@ void test_HandleSecureMessage_close_idle_sock_control_msg_succes(void** state)
     batch_queue_free(events_queue);
     agent_meta_clear(mocked_meta_ptr);
     agent_meta_free(mocked_meta_ptr);
+}
+
+/* An event frame on a connection the agent is not bound to yet: bound when the frame belongs to the
+ * live connection (its counter is past the fence the last close left on the descriptor), not otherwise. */
+static void run_event_frame_binding_test(size_t counter, size_t fence, bool binds)
+{
+    char buffer[OS_MAXSTR + 1] = "12!";
+    message_t message = {.buffer = buffer, .size = 4, .sock = 1, .counter = counter};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+    w_rr_queue_t * events_queue = batch_queue_init(10);
+    batch_queue_set_dispose(events_queue, (void (*)(void *))dispose_evt_item);
+
+    current_ts = 61;
+
+    logr.connection_overtake_time = 60;
+
+    keyentry** keyentries;
+    os_calloc(2, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    os_calloc(1, sizeof(os_ip), key->ip);
+
+    key->id = strdup("001");
+    key->sock = -1;
+    key->keyid = 1;
+    key->rcvd = 0;
+    key->ip->ip = "127.0.0.1";
+    key->name = strdup("name");
+
+    keys.keyentries[1] = key;
+
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+
+    // OS_IsAllowedDynamicID
+    expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedIP, 1);
+
+    // ReadSecMSG
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, buffer);
+    expect_value(__wrap_ReadSecMSG, id, 1);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, message.size);
+    will_return(__wrap_ReadSecMSG, buffer);
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+    expect_value(__wrap_nb_set_authenticated, sock, 1);
+
+    expect_value(__wrap_rem_getCounter, fd, 1);
+    will_return(__wrap_rem_getCounter, fence);
+
+    if (binds) {
+        expect_value(__wrap_OS_AddSocket, keys, &keys);
+        expect_value(__wrap_OS_AddSocket, i, 1);
+        expect_value(__wrap_OS_AddSocket, sock, message.sock);
+        will_return(__wrap_OS_AddSocket, OS_ADDSOCKET_KEY_ADDED);
+        expect_string(__wrap__mdebug2, formatted_msg, "TCP socket 1 added to keystore.");
+    }
+
+    expect_function_call(__wrap_key_unlock);
+    expect_string(__wrap__mdebug1, formatted_msg, "Stripped 1 trailing null byte(s) from event payload of agent '001'");
+
+    /* enqueue */
+    expect_value(__wrap_batch_queue_enqueue_ex, sched, events_queue);
+    expect_string(__wrap_batch_queue_enqueue_ex, agent_key, "001");
+    expect_any(__wrap_batch_queue_enqueue_ex, data);
+    will_return(__wrap_batch_queue_enqueue_ex, -1);
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 0);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    assert_int_equal(key->sock, binds ? 1 : -1);
+
+    if (binds) {
+        assert_int_equal(key->net_protocol, REMOTED_NET_PROTOCOL_TCP);
+    }
+
+    os_free(key->id);
+    os_free(key->ip);
+    os_free(key->name);
+    os_free(key);
+    os_free(keyentries);
+    indexed_queue_free(control_msg_queue);
+    batch_queue_free(events_queue);
+}
+
+void test_HandleSecureMessage_event_frame_binds_the_session(void** state)
+{
+    run_event_frame_binding_test(11, 10, true);
+}
+
+void test_HandleSecureMessage_event_frame_of_a_closed_connection_binds_nothing(void** state)
+{
+    // Queued by the connection that had this descriptor number before the last close
+    run_event_frame_binding_test(10, 10, false);
+}
+
+void test_close_agent_sock_leaves_a_socket_that_changed_hands(void** state)
+{
+    expect_function_call(__wrap_key_lock_read);
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, "001");
+    will_return(__wrap_OS_DeleteSocketOwnedBy, -1);
+    expect_function_call(__wrap_key_unlock);
+
+    expect_string(__wrap__mdebug2,
+                  formatted_msg,
+                  "TCP peer [4] is no longer the connection of agent ID '001'. Leaving it.");
+
+    close_agent_sock("001", 4);
+}
+
+void test_handle_incoming_data_from_tcp_socket_already_closed(void** state)
+{
+    int sock_client = 7;
+
+    // The event was fetched before the connection was closed: nothing is read and nothing is closed
+    expect_value(__wrap_nb_recv, sock, sock_client);
+    will_return(__wrap_nb_recv, -3);
+
+    expect_string(__wrap__mdebug2,
+                  formatted_msg,
+                  "TCP peer [7] was closed before its pending event was handled.");
+
+    handle_incoming_data_from_tcp_socket(sock_client);
 }
 
 void test_HandleSecureMessage_close_same_sock(void** state)
@@ -4068,7 +4202,11 @@ void test_send_control_ack_agent_not_reading(void** state)
     expect_string(__wrap__mdebug1,
                   formatted_msg,
                   "Agent '001' is not reading the messages sent to it on TCP peer [4]. Closing.");
-    expect_close_sock(4, "TCP peer disconnected [4]");
+    expect_function_call(__wrap_key_lock_read);
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, "001");
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
+    expect_function_call(__wrap_key_unlock);
 
     send_control_ack("001");
 }
@@ -5938,6 +6076,10 @@ int main(void)
         cmocka_unit_test(test_HandleSecureMessage_udp_decrypt_fail),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_control_msg_succes),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock),
+        cmocka_unit_test(test_HandleSecureMessage_event_frame_binds_the_session),
+        cmocka_unit_test(test_HandleSecureMessage_event_frame_of_a_closed_connection_binds_nothing),
+        cmocka_unit_test(test_close_agent_sock_leaves_a_socket_that_changed_hands),
+        cmocka_unit_test(test_handle_incoming_data_from_tcp_socket_already_closed),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock_2),
         cmocka_unit_test(test_HandleSecureMessage_upgrade_ack_success_forwarded),
         cmocka_unit_test(test_HandleSecureMessage_upgrade_ack_missing_dependency_forwarded),

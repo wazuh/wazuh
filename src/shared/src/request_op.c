@@ -20,6 +20,7 @@ req_node_t * req_create(int sock, const char * counter, const char * target, con
     node->sock = sock;
     os_strdup(counter, node->counter);
     os_strdup(target, node->target);
+    node->agent_id = NULL;
     os_malloc(length + 1, node->buffer);
     memcpy(node->buffer, buffer, length);
     node->buffer[length] = '\0';
@@ -51,6 +52,7 @@ void req_free(req_node_t * node) {
         }
 #endif
         os_free(node->target);
+        os_free(node->agent_id);
         os_free(node->buffer);
         os_free(node->counter);
         w_mutex_destroy(&node->mutex);

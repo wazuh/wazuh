@@ -219,6 +219,11 @@ connection from the same agent may take it over.
 
 - **Default value:** `60`
 - **Allowed values:** Integer from `0` to `3600` (seconds)
+- **Note:** An agent's session is the connection of its first message that decrypts, whatever that
+  message carries: an event binds the connection like a keep-alive, a startup or a shutdown does. So
+  an agent has one TCP session per key from its first message, and what the manager sends to that
+  agent (a request, an upgrade step) goes to that connection even if no keep-alive arrived on it yet.
+  When the connection closes the agent has no session until its next message.
 - **Note:** Only a message that decrypts with the agent's key counts as "from the same agent". A
   message that merely claims the agent's ID and fails to decrypt is rejected like any other bad frame
   (its connection closed, the throttled `Decrypt the message fail` line logged) and never touches the
@@ -840,6 +845,14 @@ time are closed. Authenticated connections are never subject to it.
   which names the ID the message claims and is therefore logged at debug level only. A message whose
   checksum matches has proved the agent's key, so a malformed counter field after it is still an
   `ERROR` `(1403)` naming that agent
+- **Note:** Four lines about what an authenticated message carries are throttled the same way, each on
+  its own, since an agent repeats them at its own sending rate; they name the agent: `Message length
+  (<n>) exceeds maximum allowed size (<max>) from agent '<id>'`, `Error validating control message
+  from agent ID '<id>'.`, `Request control format error from agent ID '<id>'.` (an answer to a manager
+  request with no payload) and `Invalid message from agent: '<name>' (<id>)` (a keep-alive with no
+  line break)
+- **Note:** The check runs at most once a second, after the messages already received in that pass of
+  the listener have been handled
 - **Note:** Over TCP, each of those rejections also closes the connection at once (`TCP peer
   disconnected [<socket>]` at debug level): a peer that sent one never waits for this timeout
 

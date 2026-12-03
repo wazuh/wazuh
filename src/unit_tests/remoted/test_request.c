@@ -83,8 +83,74 @@ void test_req_dispatch_request_without_agent_id_is_answered(void ** state) {
     req_dispatch(node);
 }
 
+static req_node_t * add_request_sent_to(const char * counter, const char * agent_id) {
+    req_node_t * node = add_request(counter, "");
+
+    os_strdup(agent_id, node->agent_id);
+    return node;
+}
+
+static void remove_request(const char * counter) {
+    req_free(OSHash_Delete(req_table, counter));
+}
+
+void test_req_save_takes_the_answer_of_the_agent_it_was_sent_to(void ** state) {
+    (void) state;
+    req_node_t * node = add_request_sent_to("b1", "001");
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Saving 'b1:ok'");
+
+    assert_int_equal(req_save("001", "b1", "ok", 2), 0);
+    assert_string_equal(node->buffer, "ok");
+
+    remove_request("b1");
+}
+
+void test_req_save_ignores_the_answer_of_another_agent(void ** state) {
+    (void) state;
+    req_node_t * node = add_request_sent_to("b2", "001");
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Saving 'b2:forged'");
+    expect_string(__wrap__mdebug1,
+                  formatted_msg,
+                  "Request counter (b2) was not sent to agent '002'. Ignoring its answer.");
+
+    assert_int_equal(req_save("002", "b2", "forged", 6), -1);
+    assert_string_equal(node->buffer, "");
+
+    remove_request("b2");
+}
+
+void test_req_save_ignores_an_answer_before_the_request_has_a_target(void ** state) {
+    (void) state;
+    req_node_t * node = add_request("b3", "");
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Saving 'b3:early'");
+    expect_string(__wrap__mdebug1,
+                  formatted_msg,
+                  "Request counter (b3) was not sent to agent '001'. Ignoring its answer.");
+
+    assert_int_equal(req_save("001", "b3", "early", 5), -1);
+    assert_string_equal(node->buffer, "");
+
+    remove_request("b3");
+}
+
+void test_req_save_unknown_counter(void ** state) {
+    (void) state;
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Saving 'b4:ok'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Request counter (b4) not found. Duplicated message?");
+
+    assert_int_equal(req_save("001", "b4", "ok", 2), -1);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
+        cmocka_unit_test(test_req_save_takes_the_answer_of_the_agent_it_was_sent_to),
+        cmocka_unit_test(test_req_save_ignores_the_answer_of_another_agent),
+        cmocka_unit_test(test_req_save_ignores_an_answer_before_the_request_has_a_target),
+        cmocka_unit_test(test_req_save_unknown_counter),
         cmocka_unit_test(test_req_dispatch_unknown_agent_is_answered),
         cmocka_unit_test(test_req_dispatch_request_without_agent_id_is_answered),
     };

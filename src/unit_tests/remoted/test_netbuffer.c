@@ -391,6 +391,22 @@ void test_nb_send_err(void ** state) {
     assert_int_equal(retval, -1);
 }
 
+void test_nb_recv_closed_slot_is_not_read(void ** state) {
+    netbuffer_t *netbuffer = *state;
+
+    // An event fetched before its connection was closed: no recv() on the number, which may be
+    // another descriptor by now, and a code that tells the caller not to close it either
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_recv(netbuffer, sock - 1), -3);
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_recv(netbuffer, sock + 100), -3);
+}
+
 void test_nb_recv_incomplete_first_message(void ** state) {
     netbuffer_t *netbuffer = *state;
     char buffer_data[14] = {0xFB,0x03,0x00,0x00,0x21,0x31,0x36,0x30,0x37,0x21,0x23,0x41,0x45,0x53};
@@ -793,6 +809,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_nb_send_err, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_shutdown_socket_leaves_the_close_to_the_reader, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_shutdown_socket_closed_slot, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_recv_closed_slot_is_not_read, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_recv_incomplete_first_message, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_recv_incomplete_second_message, test_setup, test_teardown),
     };

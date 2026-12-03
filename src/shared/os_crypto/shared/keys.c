@@ -808,6 +808,38 @@ int OS_DeleteSocket(keystore * keys, int sock) {
     return retval;
 }
 
+// Delete socket number from keystore, only while it is bound to the given agent
+int OS_DeleteSocketOwnedBy(keystore * keys, int sock, const char * id, void (*owned)(int sock)) {
+    char strsock[16] = "";
+    keyentry * entry;
+    int retval = -1;
+
+    snprintf(strsock, sizeof(strsock), "%d", sock);
+    w_mutex_lock(&keys->keytree_sock_mutex);
+
+    if (entry = rbtree_get(keys->keytree_sock, strsock), entry && entry->id && id && strcmp(entry->id, id) == 0) {
+        // The binding is removed before its descriptor is closed, so while it is seen under this
+        // mutex the number still names the agent's connection.
+        if (owned) {
+            owned(sock);
+        }
+
+        w_mutex_lock(&entry->mutex);
+
+        if (sock == entry->sock) {
+            entry->sock = -1;
+            entry->conflict_ts = 0;
+        }
+
+        w_mutex_unlock(&entry->mutex);
+        rbtree_delete(keys->keytree_sock, strsock);
+        retval = 0;
+    }
+
+    w_mutex_unlock(&keys->keytree_sock_mutex);
+    return retval;
+}
+
 int w_get_agent_net_protocol_from_keystore(keystore * keys, const char * agent_id) {
 
     if (!keys->keytree_id) {

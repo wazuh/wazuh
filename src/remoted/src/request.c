@@ -124,6 +124,7 @@ void * req_dispatch(req_node_t * node) {
     _payload++;
 
     os_strdup(node->buffer, agentid);
+    os_strdup(agentid, node->agent_id);
     ldata = strlen(CONTROL_HEADER) + strlen(HC_REQUEST) + strlen(node->counter) + 1 + node->length - (_payload - node->buffer);
     os_malloc(ldata + 1, payload);
     ploff = snprintf(payload, ldata, CONTROL_HEADER HC_REQUEST "%s ", node->counter);
@@ -257,6 +258,7 @@ int req_send_and_wait(const char * agent_id, const char * payload, size_t length
 
     // No local peer to reply to: sock = -1, req_free() won't try to close it.
     node = req_create(-1, counter_s, "legacy_task_delivery", payload, length);
+    os_strdup(agent_id, node->agent_id);
 
     // The outgoing payload has already been handed to send_msg() below; drop it so the buffer
     // field is free to receive the agent's asynchronous response, exactly like req_dispatch()
@@ -312,8 +314,8 @@ int req_send_and_wait(const char * agent_id, const char * payload, size_t length
     return retval;
 }
 
-// Save request data (ack or response). Return 0 on success or -1 on error.
-int req_save(const char * counter, const char * buffer, size_t length) {
+// Save request data (ack or response) sent by an agent. Return 0 on success or -1 on error.
+int req_save(const char * agent_id, const char * counter, const char * buffer, size_t length) {
     req_node_t * node;
     int retval = 0;
 
@@ -322,7 +324,18 @@ int req_save(const char * counter, const char * buffer, size_t length) {
     w_mutex_lock(&mutex_table);
 
     if (node = OSHash_Get(req_table, counter), node) {
-        req_update(node, buffer, length);
+        // A request is answered by the agent it was sent to. The counter alone names the request,
+        // and every agent can send any counter.
+        w_mutex_lock(&node->mutex);
+        const bool from_target = node->agent_id && agent_id && strcmp(node->agent_id, agent_id) == 0;
+        w_mutex_unlock(&node->mutex);
+
+        if (from_target) {
+            req_update(node, buffer, length);
+        } else {
+            mdebug1("Request counter (%s) was not sent to agent '%s'. Ignoring its answer.", counter, agent_id ? agent_id : "");
+            retval = -1;
+        }
     } else {
         mdebug1("Request counter (%s) not found. Duplicated message?", counter);
         retval = -1;

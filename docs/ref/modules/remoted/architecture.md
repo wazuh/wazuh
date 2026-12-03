@@ -168,6 +168,12 @@ Accepts agent connections over TCP (port `1514` by default) or UDP.
 
 Control messages carry the `#!-` header: keep-alive, startup, shutdown, and `req` requests.
 
+Over TCP, the connection of an agent's first message that decrypts becomes that agent's session,
+whether the message is a control message or an event
+(see [`legacy.connection_overtake_time`](configuration.md#legacyconnection_overtake_time)). The answer
+to a `req` request is taken only from the agent the request was sent to: the same counter from
+another agent is ignored.
+
 Two 4.x message types are **discarded** rather than processed, because their 5.0 replacements are
 HTTPS-only; a third keeps working:
 
