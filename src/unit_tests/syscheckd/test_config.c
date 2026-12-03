@@ -351,11 +351,11 @@ void test_Test_Syscheck_registry_wildcards(void **state)
 {
     (void) state;
 
-    // Free_Syscheck() cleans the directories list
-    expect_function_call(__wrap_pthread_rwlock_wrlock);
-    expect_function_call(__wrap_pthread_mutex_lock);
-    expect_function_call(__wrap_pthread_mutex_unlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
+    // Free_Syscheck() cleans the directories and container_directories lists
+    expect_function_calls(__wrap_pthread_rwlock_wrlock, 2);
+    expect_function_calls(__wrap_pthread_mutex_lock, 2);
+    expect_function_calls(__wrap_pthread_mutex_unlock, 2);
+    expect_function_calls(__wrap_pthread_rwlock_unlock, 2);
 
     // Initializes and frees a configuration on the stack, as for a shared configuration pushed by the manager
     assert_int_equal(Test_Syscheck("test_syscheck_registry_wildcards.conf"), 0);
