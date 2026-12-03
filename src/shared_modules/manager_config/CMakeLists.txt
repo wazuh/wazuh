@@ -3,9 +3,9 @@ cmake_minimum_required(VERSION 3.12.4)
 
 project(manager_config)
 
-# Manager-only module (X9): loads etc/wazuh-manager.conf (strict XML, X7), validates it against the
-# embedded JSON Schema (draft-04), fills defaults, applies cross-field semantics and exposes the
-# effective document as JSON to C (manager_config_c.h) and C++ (manager_config.hpp) consumers.
+# Manager-only module: loads etc/wazuh-manager.conf (strict XML) or a YAML configuration text,
+# validates it against the embedded JSON Schema (draft-04), fills defaults, applies cross-field semantics and
+# exposes the effective document as JSON to C (manager_config_c.h) and C++ (manager_config.hpp) consumers.
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC")
@@ -32,6 +32,7 @@ add_library(manager_config STATIC
   src/manager_config.cpp
   src/manager_config_c.cpp
   src/xmlToJson.cpp
+  src/yamlToJson.cpp
   src/schemaValidate.cpp
   src/defaults.cpp
   src/semantics.cpp)
@@ -41,10 +42,12 @@ target_include_directories(manager_config
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
           ${CMAKE_CURRENT_BINARY_DIR}/generated
           ${SRC_FOLDER}/shared_modules/utils # managerConfDir.hpp
-          ${SRC_FOLDER}/external/pugixml/src)
+          ${SRC_FOLDER}/external/pugixml/src
+          ${SRC_FOLDER}/external/libyaml/include)
 
-# pugixml: imported target from src/external (server only, like this module); rapidjson: header-only INTERFACE target.
-target_link_libraries(manager_config PRIVATE ext_pugixml ext_rapidjson)
+# pugixml: imported target from src/external (server only, like this module); libyaml: imported static archive
+# without include directories of its own (hence the include path above); rapidjson: header-only INTERFACE target.
+target_link_libraries(manager_config PRIVATE ext_pugixml ext_libyaml ext_rapidjson)
 
 # bin/wazuh-manager-conf: validate / get / dump over the effective document (installed by InstallLocal()).
 # Built in every mode (also UNIT_TEST) so the CLI end-to-end test can run from the test tree.

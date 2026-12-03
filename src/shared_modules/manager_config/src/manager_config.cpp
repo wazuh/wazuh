@@ -25,6 +25,7 @@
 #include "schemaValidate.hpp"
 #include "semantics.hpp"
 #include "xmlToJson.hpp"
+#include "yamlToJson.hpp"
 
 namespace manager_config
 {
@@ -95,13 +96,21 @@ namespace manager_config
             return buffer.str();
         }
 
+        /// The parsing step of `format`: text -> canonical JSON, with the same two failure kinds.
+        std::optional<Error>
+        textToJson(Format format, std::string_view text, rapidjson::Document& out, std::vector<Error>& problems)
+        {
+            return format == Format::Yaml ? detail::yamlToJson(text, out, problems)
+                                          : detail::xmlToJson(text, out, problems);
+        }
+
     } // namespace
 
-    std::variant<Document, Error> Document::parse(std::string_view xmlText, const LoadOptions& options)
+    std::variant<Document, Error> Document::parse(std::string_view text, const LoadOptions& options)
     {
         auto impl = std::make_unique<Impl>();
         std::vector<Error> problems;
-        if (auto error = detail::xmlToJson(xmlText, impl->effective, problems))
+        if (auto error = textToJson(options.format, text, impl->effective, problems))
         {
             return *error;
         }
@@ -110,7 +119,7 @@ namespace manager_config
         {
             return problems.front();
         }
-        if (auto error = detail::validateAgainstSchema(impl->effective))
+        if (auto error = detail::validateAgainstSchema(impl->effective, options.format))
         {
             return *error;
         }
@@ -169,18 +178,19 @@ namespace manager_config
         return std::nullopt;
     }
 
-    std::vector<Error> validateAll(std::string_view xmlText, const LoadOptions& options)
+    std::vector<Error> validateAll(std::string_view text, const LoadOptions& options)
     {
         rapidjson::Document document;
         std::vector<Error> errors;
-        if (auto error = detail::xmlToJson(xmlText, document, errors))
+        if (auto error = textToJson(options.format, text, document, errors))
         {
-            // Malformed XML or a wrong root: there is no document to judge any further.
+            // A document-level error (malformed text, a wrong root, a rejected YAML construct): there is no
+            // document to judge any further.
             return {*error};
         }
         // The elements the conversion left out (duplicates, stray text...) are absent from the document, so the
         // schema judges what remains and every violation comes out of one run.
-        auto schemaErrors = detail::validateAgainstSchemaAll(document);
+        auto schemaErrors = detail::validateAgainstSchemaAll(document, options.format);
         errors.insert(
             errors.end(), std::make_move_iterator(schemaErrors.begin()), std::make_move_iterator(schemaErrors.end()));
 
