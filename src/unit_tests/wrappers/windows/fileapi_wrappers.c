@@ -125,6 +125,26 @@ HANDLE wrap_FindFirstFile(LPCSTR lpFileName,  LPWIN32_FIND_DATA lpFindFileData) 
     return mock_type(HANDLE);
 }
 
+HANDLE wrap_FindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindFileData) {
+    char *file_name;
+    check_expected(lpFileName);
+
+    file_name = mock_type(char *);
+    if (file_name != NULL) {
+        MultiByteToWideChar(CP_UTF8, 0, file_name, -1, lpFindFileData->cFileName, MAX_PATH);
+        lpFindFileData->dwFileAttributes = mock_type(DWORD);
+        lpFindFileData->dwReserved0 = lpFindFileData->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT ? mock_type(DWORD) : 0;
+    }
+
+    HANDLE ret = mock_type(HANDLE);
+
+    // A failed call also takes its last error
+    if (ret == INVALID_HANDLE_VALUE) {
+        SetLastError(mock_type(DWORD));
+    }
+    return ret;
+}
+
 BOOL wrap_FindNextFile(HANDLE hFindFile, LPWIN32_FIND_DATA lpFindFileData) {
     char *file_name;
     check_expected(hFindFile);

@@ -4261,6 +4261,149 @@ bool w_win_reparse_tag_is_plain(DWORD tag) {
     return IsReparseTagMicrosoft(tag) && !IsReparseTagNameSurrogate(tag);
 }
 
+bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd) {
+    if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return false;
+    }
+
+    // A directory is walked only through the Microsoft tags that hold their own content, as cldir_ex_ignore()
+    // does: a third-party filter could redirect one without setting the name surrogate bit.
+    if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return !w_win_reparse_tag_is_plain(fd->dwReserved0);
+    }
+
+    // The name surrogate bit is what marks a tag as standing for another named entity.
+    return IsReparseTagNameSurrogate(fd->dwReserved0);
+}
+
+// Lookup errors after which nothing is behind the name: missing, a file where a directory is expected, or a name
+// the file system refuses (an alternate data stream, a path past MAX_PATH).
+static bool w_win_lookup_missing(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY ||
+           error == ERROR_BAD_PATHNAME || error == ERROR_INVALID_NAME || error == ERROR_FILENAME_EXCED_RANGE;
+}
+
+int w_win_path_has_link(const char * path, size_t skip) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+    DWORD error;
+    wchar_t * wide;
+    char * prefix;
+    const size_t len = strlen(path);
+    size_t start;
+    size_t end = skip;
+    int result = 0;
+
+    if (skip > len) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    os_strdup(path, prefix);
+
+    while (end < len) {
+        while (end < len && (path[end] == '\\' || path[end] == '/')) {
+            end++;
+        }
+
+        start = end;
+
+        while (end < len && path[end] != '\\' && path[end] != '/') {
+            end++;
+        }
+
+        if (start == end) {
+            break;
+        }
+
+        prefix[end] = '\0';
+
+        // FindFirstFileW() takes these as wildcards and could report another entry.
+        if (strpbrk(prefix + start, "*?<>\"")) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        if (wide = w_win_ansi_to_wide(prefix), !wide) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        // Without wildcards it returns the entry itself, as its parent lists it, without following it.
+        hFind = FindFirstFileW(wide, &fd);
+        error = GetLastError();
+        os_free(wide);
+        prefix[end] = path[end];
+
+        if (hFind == INVALID_HANDLE_VALUE) {
+            if (!w_win_lookup_missing(error)) {
+                errno = w_win32_to_errno(error);
+                result = -1;
+            } else {
+                // A missing component could be created as a link before the path is opened, so the caller is told.
+                result = 2;
+            }
+
+            break;
+        }
+
+        FindClose(hFind);
+
+        if (w_win_entry_is_link(&fd)) {
+            result = 1;
+            break;
+        }
+    }
+
+    os_free(prefix);
+    return result;
+}
+
+int w_win_dir_id(const char * path, w_win_file_id_t * id) {
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD error;
+    HANDLE hDir;
+    wchar_t * wide;
+
+    if (wide = w_win_ansi_to_wide(path), !wide) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Attribute access only, shared in full: nobody else is kept from renaming or deleting the directory. A reparse
+    // point at the path is opened itself, not followed.
+    hDir = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    os_free(wide);
+
+    if (hDir == INVALID_HANDLE_VALUE) {
+        errno = w_win32_to_errno(GetLastError());
+        return -1;
+    }
+
+    if (!GetFileInformationByHandle(hDir, &info)) {
+        error = GetLastError();
+        CloseHandle(hDir);
+        errno = w_win32_to_errno(error);
+        return -1;
+    }
+
+    CloseHandle(hDir);
+
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+
+    id->volume = info.dwVolumeSerialNumber;
+    id->index_high = info.nFileIndexHigh;
+    id->index_low = info.nFileIndexLow;
+    id->reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    return 0;
+}
+
 /**
  * Length of the volume root at the start of a prefix-less path: 3 for "X:\", 45 for "Volume{GUID}\", or 0
  * for anything else. The second form is how a mounted-folder junction names its target.
@@ -4925,7 +5068,8 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
     PSECURITY_DESCRIPTOR sd = NULL;
     w_win_admins_t admins;
     BY_HANDLE_FILE_INFORMATION info;
-    BY_HANDLE_FILE_INFORMATION info_again;
+    // Every path that compares it fills it first; zeroed so the static analyzer can tell.
+    BY_HANDLE_FILE_INFORMATION info_again = { 0 };
     PSID file_owner = NULL;
     wchar_t * converted;
     HANDLE hFile;
@@ -5174,15 +5318,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
 
     /* Read file */
 #ifdef WIN32
-    fd = wfopen(filesrc, "rb");
-
-    if (!fd) {
-        merror("in w_compress_gzfile(): cannot open %s (%d):'%s'",
-                filesrc,
-                errno,
-                strerror(errno));
-        return -1;
-    }
+    fd = w_fopen_vetted_follow(filesrc, "rb");
 #else
     struct stat statbuf;
     int saved_errno;
@@ -5205,6 +5341,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
             errno = saved_errno;
         }
     }
+#endif
 
     if (!fd) {
         if (errno == ELOOP || errno == EINVAL || errno == ENXIO || errno == EMLINK || errno == EPERM
@@ -5222,7 +5359,6 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
                 strerror(errno));
         return -1;
     }
-#endif
 
     /* Open compressed file */
     gz_fd = gzopen(filedst, "w");

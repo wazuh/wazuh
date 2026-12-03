@@ -27,6 +27,7 @@
 #define FindFirstFile wrap_FindFirstFile
 #undef FindNextFile
 #define FindNextFile wrap_FindNextFile
+#define FindFirstFileW wrap_FindFirstFileW
 
 HANDLE wrap_CreateFile(LPCSTR lpFileName,
                        DWORD dwDesiredAccess,
@@ -66,5 +67,7 @@ BOOL wrap_GetFileTime(HANDLE     hFile,
 HANDLE wrap_FindFirstFile(LPCSTR lpFileName,  LPWIN32_FIND_DATAA lpFindFileData);
 
 BOOL wrap_FindNextFile(HANDLE hFindFile, LPWIN32_FIND_DATAA lpFindFileData);
+
+HANDLE wrap_FindFirstFileW(LPCWSTR lpFileName, LPWIN32_FIND_DATAW lpFindFileData);
 
 #endif

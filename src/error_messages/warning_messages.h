@@ -74,6 +74,9 @@
 #define FIM_INVALID_FILE_NAME                   "(6955): Ignoring file '%s' due to unsupported name (non-UTF8)."
 #define FIM_FULL_AUDIT_QUEUE                    "(6956): Internal audit queue is full. Some events may be lost. Next scheduled scan will recover lost data."
 #define FIM_REALTIME_FILE_NOT_SUPPORTED         "(6957): Realtime mode only supports directories, not files. Switching to scheduled mode. File: '%s'"
+#define FIM_WARN_DIR_NOT_CHECKED                "(6990): Directory '%s' was not scanned, or only in part: it could not be checked for junctions or symbolic links (%d): '%s'."
+#define FIM_WARN_DIFF_SOURCE_REFUSED            "(6991): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its content changes are not reported."
+#define FIM_WARN_EVENT_NOT_CHECKED              "(6992): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'."
 
 /* Monitord warning messages */
 #define ROTATE_LOG_LONG_PATH                    "(7500): The path of the rotated log is too long."
