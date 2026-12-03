@@ -814,6 +814,35 @@ TEST(VdScanLaneTest, StopAnswers503ToQueuedSessions)
                   makeItem(vdDeltaBody("doc-3", invsync::test::fb::Option_VDFirst, "003"), late, "003")));
 }
 
+/// A stop that arrives while the inventory is being flushed is seen after the flush: the session gets
+/// the shutdown 503 and is not scanned, since a scan cannot be cancelled and stop() waits for it.
+TEST(VdScanLaneTest, StopDuringTheInventoryFlushAnswers503WithoutScanning)
+{
+    LaneUnderTest fixture;
+    fixture.events->closeFlushGate();
+
+    auto inFlight = std::make_shared<FutureResponder>();
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), inFlight)));
+    ASSERT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+
+    std::thread stopper {[&fixture] { fixture.lane->stop(); }};
+    // The lane refuses new work once the stop flag is set: only then is the flush released.
+    ASSERT_TRUE(waitFor(
+        [&]
+        {
+            return fixture.lane->tryEnqueue(makeItem(vdDeltaBody("doc-2", invsync::test::fb::Option_VDFirst, "002"),
+                                                     std::make_shared<FutureResponder>(),
+                                                     "002")) == VdScanLane::Admission::Stopping;
+        }));
+    fixture.events->openFlushGate();
+    stopper.join();
+
+    const auto response = inFlight->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("Service unavailable"));
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events)) << "the inventory is stored, no scan";
+}
+
 /**
  * The offset gate (mirrors /scan/vd's REST version check, see vdScanLane.cpp's comment right
  * above the check): a VDFirst/VDSync session built against a feed offset this node doesn't
