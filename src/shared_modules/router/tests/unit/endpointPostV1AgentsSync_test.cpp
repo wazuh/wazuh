@@ -67,14 +67,22 @@ public:
     /**
      * @brief Set up the test fixture.
      */
+    void SetUp() override
+    {
+        ON_CALL(db, changes).WillByDefault(Return(1));
+    }
+
+    /**
+     * @brief Tear down the test fixture.
+     */
     void TearDown() override
     {
         TrampolineSQLiteStatement::inject(nullptr, nullptr);
     }
 
-    MockSQLiteConnection db; ///< SQLite connection mock
-    httplib::Request req;    ///< HTTP request mock
-    httplib::Response res;   ///< HTTP response mock
+    NiceMock<MockSQLiteConnection> db; ///< SQLite connection mock
+    httplib::Request req;              ///< HTTP request mock
+    httplib::Response res;             ///< HTTP response mock
     std::shared_ptr<std::vector<std::string>> qdump =
         std::make_shared<std::vector<std::string>>(); ///< SQLite queries mock
 };
@@ -83,7 +91,7 @@ TEST_F(EndpointPostV1AgentsSyncTest, SyncReqTwoAgents)
 {
     auto stmt = mockStmt(qdump);
 
-    EXPECT_CALL(*stmt, bindStringView).Times(18 * 2 + 2); // 18 fields * 2 agents + 2 ids
+    EXPECT_CALL(*stmt, bindStringView).Times(20 * 2 + 2); // 20 fields * 2 agents + 2 for labels
     EXPECT_CALL(*stmt, bindInt64).Times(4 * 2 + 2 + 1);   // 18 fields + 2 ids + 1 for labels
     EXPECT_CALL(*stmt, step()).Times(5);                  // 2 updates + 1 delete + 2 inserts
     EXPECT_CALL(*stmt, reset()).Times(5);                 // 2 updates + 1 delete + 2 inserts
@@ -121,9 +129,47 @@ TEST_F(EndpointPostV1AgentsSyncTest, SyncReqTwoAgents)
               "UPDATE agent SET config_sum = ?, ip = ?, manager_host = ?, merged_sum = ?, name = ?, node_name = ?, "
               "os_arch = ?, os_build = ?, os_codename = ?, os_major = ?, os_minor = ?, os_name = ?, os_platform = ?, "
               "os_uname = ?, os_version = ?, version = ?, last_keepalive = ?, connection_status = ?, "
-              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ?;");
+              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ? "
+              "AND (? = 'active' OR connection_status <> 'active' OR node_name IS NULL OR node_name = '' OR "
+              "node_name = ?);");
     EXPECT_EQ((*qdump)[1], "DELETE FROM labels WHERE id = ?;");
     EXPECT_EQ((*qdump)[2], "INSERT INTO labels (id, key, value) VALUES (?, ?, ?);");
+}
+
+TEST_F(EndpointPostV1AgentsSyncTest, SyncReqNotAppliedKeepsLabels)
+{
+    auto stmt = mockStmt(qdump);
+
+    EXPECT_CALL(*stmt, bindStringView).Times(testing::AnyNumber());
+    EXPECT_CALL(*stmt, bindStringView(23, std::string_view("disconnected"))).Times(1);
+    EXPECT_CALL(*stmt, bindStringView(24, std::string_view("worker2"))).Times(1);
+    EXPECT_CALL(*stmt, bindInt64).Times(4); // last_keepalive + disconnection_time + status_code + id
+    EXPECT_CALL(*stmt, step()).Times(1);    // UPDATE only, labels are not touched
+    EXPECT_CALL(*stmt, reset()).Times(1);
+    EXPECT_CALL(db, changes()).WillOnce(Return(0));
+
+    req.body = R"(
+    {
+        "syncreq": [
+            {
+            "id": 1,
+            "name": "Alice",
+            "node_name": "worker2",
+            "connection_status": "disconnected",
+            "last_keepalive": 1000,
+            "labels": [
+                {
+                "key": "_node_name",
+                "value": "worker2"
+                }
+            ]
+            }
+        ]
+    })";
+
+    TEndpointPostV1AgentsSync<MockSQLiteConnection, TrampolineSQLiteStatement>::call(db, req, res);
+
+    ASSERT_EQ(qdump->size(), 3);
 }
 
 TEST_F(EndpointPostV1AgentsSyncTest, KeepAliveThreeAgents)
@@ -218,7 +264,9 @@ TEST_F(EndpointPostV1AgentsSyncTest, LabelsSynchronizationError)
               "UPDATE agent SET config_sum = ?, ip = ?, manager_host = ?, merged_sum = ?, name = ?, node_name = ?, "
               "os_arch = ?, os_build = ?, os_codename = ?, os_major = ?, os_minor = ?, os_name = ?, os_platform = ?, "
               "os_uname = ?, os_version = ?, version = ?, last_keepalive = ?, connection_status = ?, "
-              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ?;");
+              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ? "
+              "AND (? = 'active' OR connection_status <> 'active' OR node_name IS NULL OR node_name = '' OR "
+              "node_name = ?);");
     EXPECT_EQ((*qdump)[1], "DELETE FROM labels WHERE id = ?;");
     EXPECT_EQ((*qdump)[2], "INSERT INTO labels (id, key, value) VALUES (?, ?, ?);");
 }
@@ -277,7 +325,9 @@ TEST_F(EndpointPostV1AgentsSyncTest, MultipleLabelsWithErrorBreaksLoop)
               "UPDATE agent SET config_sum = ?, ip = ?, manager_host = ?, merged_sum = ?, name = ?, node_name = ?, "
               "os_arch = ?, os_build = ?, os_codename = ?, os_major = ?, os_minor = ?, os_name = ?, os_platform = ?, "
               "os_uname = ?, os_version = ?, version = ?, last_keepalive = ?, connection_status = ?, "
-              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ?;");
+              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ? "
+              "AND (? = 'active' OR connection_status <> 'active' OR node_name IS NULL OR node_name = '' OR "
+              "node_name = ?);");
     EXPECT_EQ((*qdump)[1], "DELETE FROM labels WHERE id = ?;");
     EXPECT_EQ((*qdump)[2], "INSERT INTO labels (id, key, value) VALUES (?, ?, ?);");
 }
@@ -319,7 +369,9 @@ TEST_F(EndpointPostV1AgentsSyncTest, LabelsSynchronizationSuccess)
               "UPDATE agent SET config_sum = ?, ip = ?, manager_host = ?, merged_sum = ?, name = ?, node_name = ?, "
               "os_arch = ?, os_build = ?, os_codename = ?, os_major = ?, os_minor = ?, os_name = ?, os_platform = ?, "
               "os_uname = ?, os_version = ?, version = ?, last_keepalive = ?, connection_status = ?, "
-              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ?;");
+              "disconnection_time = ?, group_config_status = ?, status_code= ?, sync_status = 'synced' WHERE id = ? "
+              "AND (? = 'active' OR connection_status <> 'active' OR node_name IS NULL OR node_name = '' OR "
+              "node_name = ?);");
     EXPECT_EQ((*qdump)[1], "DELETE FROM labels WHERE id = ?;");
     EXPECT_EQ((*qdump)[2], "INSERT INTO labels (id, key, value) VALUES (?, ?, ?);");
 }

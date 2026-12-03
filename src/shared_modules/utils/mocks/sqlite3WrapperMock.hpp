@@ -20,6 +20,7 @@ public:
     ~MockSQLiteConnection() = default;
 
     // Mock methods for SQLite connection
+    MOCK_METHOD(int64_t, changes, (), (const));
 };
 
 class MockSQLiteStatement
