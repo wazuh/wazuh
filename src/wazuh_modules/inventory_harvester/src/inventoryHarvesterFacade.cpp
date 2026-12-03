@@ -359,7 +359,8 @@ void InventoryHarvesterFacade::stop()
     // m_fimDeltasSubscription.reset(); // DISABLED: FIM events are no longer processed.
     m_wdbAgentEventsSubscription.reset();
 
-    // Released before the dispatcher joins its worker, which may be waiting for a wazuh-db answer.
+    // Released before the connectors join their sync workers (destroyed with the dispatcher below), which may be
+    // waiting for a wazuh-db answer.
     if (m_wdb)
     {
         m_wdb->teardown();

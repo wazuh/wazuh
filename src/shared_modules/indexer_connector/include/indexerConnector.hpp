@@ -221,7 +221,9 @@ public:
     /**
      * @brief Published events applied to the local mirror since the connector started.
      *
-     * A progress indicator: it only grows, by one batch at a time, when the queue advances.
+     * A progress indicator: it only grows, by one batch at a time, when a batch's indexer requests complete. A
+     * batch that produces no request, or one whose request is still being retried, is already in the mirror but
+     * not counted yet.
      *
      * @return Applied events.
      */
