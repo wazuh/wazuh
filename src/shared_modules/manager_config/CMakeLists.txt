@@ -33,6 +33,7 @@ add_library(manager_config STATIC
   src/manager_config_c.cpp
   src/xmlToJson.cpp
   src/yamlToJson.cpp
+  src/jsonToYaml.cpp
   src/schemaValidate.cpp
   src/defaults.cpp
   src/semantics.cpp)
