@@ -219,7 +219,8 @@ class EXPORTED Syscollector final
         /// A file event inside a container, by process `pid` at `timestampNs`
         /// since boot. On a package lock, the process becomes a holder: the
         /// control thread hands the container to the scan thread once it
-        /// exits. Never waits on a scan.
+        /// exits. On an account or os-release file, the container is handed
+        /// over once the file wait ends. Never waits on a scan.
         void noteContainerFileEvent(const std::string& containerId, const std::string& path, int pid,
                                     std::uint64_t timestampNs);
 
@@ -449,8 +450,8 @@ class EXPORTED Syscollector final
         /// Hands the containers that are due to the scan thread.
         void freshnessTick();
         /// Runs freshnessTick() every m_freshnessBusyTick while a lock has
-        /// holders, and on each lock event or change mark otherwise, until
-        /// m_stopping.
+        /// holders, otherwise when the earliest file wait ends and on each
+        /// event or change mark, until m_stopping.
         void freshnessLoop();
         void syncLoop(std::unique_lock<std::mutex>& scan_lock);
         bool pause();
@@ -1035,9 +1036,9 @@ class EXPORTED Syscollector final
         std::mutex                                                               m_refreshMutex;
         std::atomic<bool>                                                        m_refreshRequested;
         // The freshness control thread's state, all under m_freshnessMutex:
-        // whether package changes are detected, each container's lock holders,
-        // which containers may report (unset: all of them), and a wake-up for
-        // a new holder or mark.
+        // whether container changes are detected, each container's lock holders
+        // and file waits, which containers may report (unset: all of them),
+        // and a wake-up for a new holder or mark.
         std::mutex                                                               m_freshnessMutex;
         std::condition_variable                                                  m_freshnessCv;
         bool                                                                     m_freshnessEnabled;
@@ -1045,6 +1046,7 @@ class EXPORTED Syscollector final
         std::optional<std::set<std::string>>                                     m_freshnessAdmission;
         bool                                                                     m_freshnessWake;
         LockHolders::Clock::duration                                             m_freshnessBusyTick;
+        LockHolders::Clock::duration                                             m_freshnessFileWait;
         // Reads a process's start time from /proc; unit tests replace it.
         std::function<std::optional<std::uint64_t>(int)>                         m_processStartTime;
         std::thread                                                              m_freshnessThread;
