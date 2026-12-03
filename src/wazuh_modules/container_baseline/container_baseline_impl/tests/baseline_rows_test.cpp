@@ -348,3 +348,34 @@ TEST(ContainerContextShape, AnUnresolvedContextStillCarriesTheIdOnBothRoutes)
     // Not Kubernetes-origin, so no orchestrator block is invented for it.
     EXPECT_FALSE(storedBlock.contains("kubernetes"));
 }
+
+TEST(BuildUserDbsyncRow, FillsTheHostsMembershipAndSignedFields)
+{
+    UserBaselineRow row;
+    row.container_id = "cid1";
+    row.name         = "nobody";
+    row.uid          = 4294967294;
+    row.gid          = 65534;
+    row.groups       = {"nogroup", "users"};
+
+    const auto data = nlohmann::json::parse(BuildUserDbsyncRow(row));
+    EXPECT_EQ(data.at("user_uid_signed"), -2);
+    EXPECT_EQ(data.at("user_group_id_signed"), 65534);
+    EXPECT_EQ(data.at("user_groups"), "nogroup,users");
+    EXPECT_EQ(data.at("user_is_hidden"), 0);
+    EXPECT_EQ(data.at("user_is_remote"), 0);
+}
+
+TEST(BuildGroupDbsyncRow, FillsTheHostsSignedAndHiddenFields)
+{
+    GroupBaselineRow row;
+    row.container_id = "cid1";
+    row.name         = "nogroup";
+    row.gid          = 4294967294;
+    row.members      = {"a", "b"};
+
+    const auto data = nlohmann::json::parse(BuildGroupDbsyncRow(row));
+    EXPECT_EQ(data.at("group_id_signed"), -2);
+    EXPECT_EQ(data.at("group_is_hidden"), 0);
+    EXPECT_EQ(data.at("group_users"), "a,b");
+}

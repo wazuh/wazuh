@@ -33,6 +33,7 @@ struct UserBaselineRow : ContainerScoped
     std::string description; ///< GECOS field.
     std::string home;
     std::string shell;
+    std::vector<std::string> groups; ///< Filled by ResolveAccountMemberships().
 };
 
 /// @brief One group read from a container's own /etc/group. Same userns
@@ -64,5 +65,15 @@ struct GroupBaselineRow : ContainerScoped
 
 /// @brief Read /proc/<pid>/root/etc/group. Same absent-file semantics.
 [[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid);
+
+/// @brief Give the rows the membership syscollector reports for the host,
+/// which reads it through NSS and cannot be pointed at a container's files:
+/// - one group per gid: the first entry names it and later ones are dropped;
+/// - a group's members are those of every entry with its gid plus the users
+///   whose primary group it is, sorted and without repeats;
+/// - a user's groups are its primary group, then the other groups listing it
+///   by ascending gid, each named after its first entry; a gid with no group
+///   is left out.
+void ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups);
 
 } // namespace wazuh::container_baseline

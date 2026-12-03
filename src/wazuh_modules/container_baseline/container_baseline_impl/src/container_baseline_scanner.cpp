@@ -567,6 +567,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                                       [pid](ImageContentCache::Entry& entry) {
                                                           entry.users  = ScanContainerUsers(pid);
                                                           entry.groups = ScanContainerGroups(pid);
+                                                          ResolveAccountMemberships(entry.users, entry.groups);
                                                       });
 
             for (auto row : accounts->users) {

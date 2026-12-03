@@ -206,6 +206,7 @@ std::pair<std::string, std::string> BuildUserJson(const UserBaselineRow& row)
     user["full_name"]   = row.description;          // schema has no user.description; GECOS -> full_name
     user["home"]        = row.home;
     user["shell"]        = row.shell;
+    user["groups"]      = row.groups;
     data["user"]     = user;
     data["baseline"] = true;
 
@@ -474,29 +475,51 @@ std::string BuildPortDbsyncRow(const PortBaselineRow& row)
     return data.dump();
 }
 
+namespace {
+
+std::string JoinNames(const std::vector<std::string>& names)
+{
+    std::string joined;
+    for (const auto& name : names) {
+        if (!joined.empty()) joined += ',';
+        joined += name;
+    }
+    return joined;
+}
+
+/// The host's signed id: the 32-bit uid_t/gid_t read as int32_t.
+int32_t SignedId(int64_t id)
+{
+    return static_cast<int32_t>(static_cast<uint32_t>(id));
+}
+
+} // namespace
+
 std::string BuildUserDbsyncRow(const UserBaselineRow& row)
 {
     auto data = DbsyncRowBase(row.container_id);
-    data["user_name"]      = row.name;
-    data["user_id"]        = row.uid;
-    data["user_group_id"]  = row.gid;
-    data["user_full_name"] = row.description;
-    data["user_home"]      = row.home;
-    data["user_shell"]     = row.shell;
+    data["user_name"]            = row.name;
+    data["user_id"]              = row.uid;
+    data["user_uid_signed"]      = SignedId(row.uid);
+    data["user_group_id"]        = row.gid;
+    data["user_group_id_signed"] = SignedId(row.gid);
+    data["user_groups"]          = JoinNames(row.groups);
+    data["user_full_name"]       = row.description;
+    data["user_home"]            = row.home;
+    data["user_shell"]           = row.shell;
+    data["user_is_hidden"]       = 0;
+    data["user_is_remote"]       = 0;
     return data.dump();
 }
 
 std::string BuildGroupDbsyncRow(const GroupBaselineRow& row)
 {
     auto data = DbsyncRowBase(row.container_id);
-    data["group_name"] = row.name;
-    data["group_id"]   = row.gid;
-    std::string users;
-    for (const auto& member : row.members) {
-        if (!users.empty()) users += ',';
-        users += member;
-    }
-    data["group_users"] = users;
+    data["group_name"]      = row.name;
+    data["group_id"]        = row.gid;
+    data["group_id_signed"] = SignedId(row.gid);
+    data["group_is_hidden"] = 0;
+    data["group_users"]     = JoinNames(row.members);
     return data.dump();
 }
 
