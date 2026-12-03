@@ -32,6 +32,8 @@ typedef struct callback_ctx
 
     // Pending sync flag updates (applied after transaction commit)
     OSList* pending_sync_updates;  // List of pending_sync_item_t items for sync flag updates
+
+    const char* path;  // Path the callback was started for (event path, or the link a search runs below)
 } callback_ctx;
 
 /**

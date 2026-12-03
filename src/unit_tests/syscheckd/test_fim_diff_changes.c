@@ -1515,7 +1515,7 @@ void test_fim_registry_value_diff_wrong_too_big_file(void **state) {
     char *diff_str = fim_registry_value_diff(key_name, value_name, value_data, data_type, configuration);
 
     assert_string_equal(diff_str, "Unable to calculate diff due to 'file_size' limit has been reached.");
-    
+
     free(diff_str);
 }
 
@@ -1539,7 +1539,7 @@ void test_fim_registry_value_diff_wrong_quota_reached(void **state) {
     char *diff_str = fim_registry_value_diff(key_name, value_name, value_data, data_type, configuration);
 
     assert_string_equal(diff_str, "Unable to calculate diff due to 'disk_quota' limit has been reached.");
-    
+
     free(diff_str);
 }
 
@@ -1567,7 +1567,7 @@ void test_fim_registry_value_diff_uncompress_fail(void **state) {
     char *diff_str = fim_registry_value_diff(key_name, value_name, value_data, data_type, configuration);
 
     assert_string_equal(diff_str, "Unable to calculate diff due to no previous data stored for this registry value.");
-    
+
     free(diff_str);
 }
 
@@ -1591,6 +1591,34 @@ void test_fim_registry_value_diff_create_compress_fail(void **state) {
     expect_fim_diff_create_compress_file("queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED, "queue/diff/tmp/2345-1/tmp-entry.gz", -1);
 
     expect_string(__wrap__mwarn, formatted_msg, "(6914): Cannot create a snapshot of file 'queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED "'");
+
+    expect_tmp_folder_removal();
+
+    char *diff_str = fim_registry_value_diff(key_name, value_name, value_data, data_type, configuration);
+
+    assert_ptr_equal(diff_str, NULL);
+}
+
+void test_fim_registry_value_diff_create_compress_refused(void **state) {
+    const char *key_name = "HKEY_LOCAL_MACHINE\\Software\\Classes\\batfile";
+    const char *value_name = "valuename";
+    const char *value_data = "value_data";
+    DWORD data_type = REG_EXPAND_SZ;
+    registry_t *configuration = &syscheck.registry[0];
+
+    expect_fim_diff_registry_tmp("queue/diff/tmp/2345-1", "queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED, (FILE *)1234, value_data);
+
+    expect_fim_diff_check_limits("queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED, COMPRESS_FOLDER_REG, 0);
+
+    expect_w_uncompress_gzfile("queue/diff/registry/[x64] " KEY_NAME_HASHED "/" VALUE_NAME_HASHED "/last-entry.gz", "queue/diff/tmp/2345-1/tmp-entry", NULL);
+
+    expect_FileSize("queue/diff/registry/[x64] " KEY_NAME_HASHED "/" VALUE_NAME_HASHED "/last-entry.gz", 1024 * 1024);
+    expect_quota_update();
+    expect_quota_update();
+
+    // The source was refused: the stored snapshot is dropped, as for a file, instead of being diffed later.
+    expect_fim_diff_create_compress_file("queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED, "queue/diff/tmp/2345-1/tmp-entry.gz", -2);
+    expect_fim_diff_delete_compress_folder(COMPRESS_FOLDER_REG, 0, 0, 0);
 
     expect_tmp_folder_removal();
 
@@ -1629,7 +1657,7 @@ void test_fim_registry_value_diff_compare_fail(void **state) {
     char *diff_str = fim_registry_value_diff(key_name, value_name, value_data, data_type, configuration);
 
     assert_string_equal(diff_str, "No content changes were found for this registry value.");
-    
+
     free(diff_str);
 }
 
@@ -1782,7 +1810,7 @@ void test_fim_registry_value_diff_utf16_REG_MULTI_SZ(void **state) {
     const char value_data_utf16_multi[] = "o\0n\0e\0\0\0t\0w\0o\0\0\0\0\0";
 
     // It is expected to stop at the first double null byte for REG_MULTI_SZ registries.
-    const char *expected_canonical = "o\n" "n\n" "e\n"; 
+    const char *expected_canonical = "o\n" "n\n" "e\n";
     DWORD data_type = REG_MULTI_SZ;
     registry_t *configuration = &syscheck.registry[0];
 
@@ -1844,7 +1872,7 @@ void test_fim_file_diff_wrong_too_big_file(void **state) {
     char *diff_str = fim_file_diff(filename, &configuration);
 
     assert_string_equal(diff_str, "Unable to calculate diff due to 'file_size' limit has been reached.");
-    
+
     free(diff_str);
 }
 
@@ -1871,7 +1899,7 @@ void test_fim_file_diff_wrong_quota_reached(void **state) {
     char *diff_str = fim_file_diff(filename, &configuration);
 
     assert_string_equal(diff_str, "Unable to calculate diff due to 'disk_quota' limit has been reached.");
-    
+
     free(diff_str);
 }
 
@@ -1901,7 +1929,7 @@ void test_fim_file_diff_uncompress_fail(void **state) {
     char *diff_str = fim_file_diff(filename, &configuration);
 
     assert_string_equal(diff_str, "Unable to calculate diff due to no previous data stored for this file.");
-    
+
     free(diff_str);
 }
 
@@ -1958,6 +1986,15 @@ void test_fim_file_diff_create_compress_rejected(void **state) {
     expect_quota_update();
 
     expect_fim_diff_create_compress_file(GENERIC_PATH, COMPRESS_TMP_FILE, -2);
+
+#ifdef TEST_WINAGENT
+    // The stored copy is about to go: said once, at warning level.
+    char warn_msg[OS_SIZE_1024];
+    snprintf(warn_msg, sizeof(warn_msg),
+             "(6987): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its "
+             "content changes are not reported.", GENERIC_PATH);
+    expect_string(__wrap__mwarn, formatted_msg, warn_msg);
+#endif
 
     expect_fim_diff_delete_compress_folder(COMPRESS_FOLDER, 0, 0, 0);
 
@@ -2075,7 +2112,7 @@ void test_fim_file_diff_compare_fail(void **state) {
     char *diff_str = fim_file_diff(filename, &configuration);
 
     assert_string_equal(diff_str, "No content changes were found for this file.");
-    
+
     free(diff_str);
 }
 
@@ -2113,7 +2150,7 @@ void test_fim_file_diff_nodiff(void **state) {
     char *diff_str = fim_file_diff(filename, &configuration);
 
     assert_string_equal(diff_str, "Diff truncated due to 'nodiff' configuration detected for this file.");
-    
+
     free(diff_str);
 }
 #else
@@ -2775,6 +2812,7 @@ int main(void) {
         cmocka_unit_test(test_fim_registry_value_diff_wrong_quota_reached),
         cmocka_unit_test(test_fim_registry_value_diff_uncompress_fail),
         cmocka_unit_test(test_fim_registry_value_diff_create_compress_fail),
+        cmocka_unit_test(test_fim_registry_value_diff_create_compress_refused),
         cmocka_unit_test(test_fim_registry_value_diff_compare_fail),
         cmocka_unit_test(test_fim_registry_value_diff_nodiff),
         cmocka_unit_test_setup_teardown(test_fim_registry_value_diff_generate_fail, setup_full_diff_functionality, teardown_full_diff_functionality),
