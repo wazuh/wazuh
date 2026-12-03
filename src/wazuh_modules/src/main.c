@@ -15,6 +15,7 @@
 
 #include "wmodules.h"
 #include <sys/types.h>
+#include <poll.h>
 #include "startup_gate_op.h"
 #ifdef CLIENT
 #include "agent_sync_protocol_c_interface.h"
@@ -28,6 +29,8 @@ static void wm_setup();                 // Setup function. Exits on error.
 static void wm_cleanup();               // Cleanup function, called on exiting.
 static void wm_handler(int signum);     // Action on signal.
 static void wm_signals_configure();     // Configure signal handling.
+static int wm_wait_shutdown_signal();   // Wait until a shutdown signal arrives.
+static void wm_shutdown(int signum);    // Stop the modules and exit.
 #ifdef WAZUH_RUNTIME_USER
 static void wm_drop_privileges(const char *user); // Drop manager privileges permanently.
 #endif
@@ -35,7 +38,15 @@ static void wm_drop_privileges(const char *user); // Drop manager privileges per
 static int flag_foreground = 0;         // Running in foreground.
 static int flag_test_config = 0;        // -t: test the configuration and exit.
 
-static pthread_mutex_t sig_lock = PTHREAD_MUTEX_INITIALIZER;
+/*
+ * Self-pipe between wm_handler() and the main thread. The handler may run on any thread, including one that holds a
+ * lock the shutdown needs (the children list, the logger), so it only records the signal and writes one byte here.
+ * The main thread reads it in wm_wait_shutdown_signal() and runs the shutdown in wm_shutdown(). Both ends are
+ * non-blocking: the handler never blocks on a full pipe, and the reader drains it.
+ */
+static int wm_shutdown_pipe[2] = {-1, -1};
+static volatile sig_atomic_t wm_shutdown_signum = 0;   // First shutdown signal received.
+static bool wm_shutdown_returned = false;               // The signal is handed out once; later waits keep waiting.
 
 // Main function
 
@@ -172,7 +183,8 @@ int main(int argc, char **argv)
     mdebug1("Available processors: %d", get_nproc());
 
     // Configure signal handling before startup gate wait so SIGTERM
-    // triggers graceful cleanup even when modules are blocked.
+    // triggers graceful cleanup even when modules are blocked. Before any thread starts, so that a
+    // command forked by a module never inherits the shutdown pipe without its close-on-exec flag.
     wm_signals_configure();
 
     // wm_control provides the control socket used by agentd to trigger
@@ -207,13 +219,11 @@ int main(int argc, char **argv)
     // Start com request thread
     w_create_thread(wmcom_main, NULL);
 
-    // Modules run until a shutdown signal arrives. The SIGTERM/SIGINT handler
-    // performs the orderly stop + timed-join + exit, so the main thread must NOT
-    // also join the module threads: two concurrent joins of the same thread
-    // return EINVAL/ESRCH, which were misreported as shutdown timeouts. Idle here
-    // until the handler exits the process.
+    // Modules run until a shutdown signal arrives. The handler only wakes this thread, which then
+    // stops the modules, joins their threads and exits. wm_shutdown() returns only for an unknown
+    // signal.
     for (;;) {
-        pause();
+        wm_shutdown(wm_wait_shutdown_signal());
     }
 
     return EXIT_SUCCESS;
@@ -379,7 +389,26 @@ void wm_cleanup()
 
 void wm_signals_configure()
 {
-    struct sigaction action = { .sa_handler = wm_handler };
+    // The self-pipe exists before any handler is installed, so wm_handler() always has a valid write end. pipe() and
+    // fcntl() rather than pipe2(), which not every supported platform has.
+    if (pipe(wm_shutdown_pipe) < 0) {
+        merror_exit("Couldn't create the shutdown pipe: %s (%d)", strerror(errno), errno);
+    }
+
+    for (int i = 0; i < 2; i++) {
+        const int fl = fcntl(wm_shutdown_pipe[i], F_GETFL);
+        const int fd = fcntl(wm_shutdown_pipe[i], F_GETFD);
+
+        if (fl < 0 || fcntl(wm_shutdown_pipe[i], F_SETFL, fl | O_NONBLOCK) < 0
+            || fd < 0 || fcntl(wm_shutdown_pipe[i], F_SETFD, fd | FD_CLOEXEC) < 0) {
+            merror_exit("Couldn't configure the shutdown pipe: %s (%d)", strerror(errno), errno);
+        }
+    }
+
+    // The interrupted thread now resumes after the handler, so restart the calls it was blocked in (such as the
+    // waitpid() of a running command) instead of failing them with EINTR.
+    struct sigaction action = { .sa_handler = wm_handler, .sa_flags = SA_RESTART };
+    sigemptyset(&action.sa_mask);
 
     sigaction(SIGTERM, &action, NULL);
 
@@ -392,71 +421,150 @@ void wm_signals_configure()
     sigaction(SIGPIPE, &action, NULL);
 }
 
+/*
+ * Async-signal-safe: it only stores into sig_atomic_t variables and write()s one byte to the non-blocking self-pipe.
+ * No mutex, logging, sleep, stop() or exit here: the shutdown runs on the main thread (wm_shutdown()).
+ */
 void wm_handler(int signum)
 {
-    static bool wm_sig_processing = false;
+    const int saved_errno = errno;
 
-    // Raised first and before the wait below: wazuh-control signals every daemon in the same
-    // pass, so syscheckd can already be gone during the wait. wm_fim_query_json() and
+    // Raised here, before the grace wait of the shutdown: wazuh-control signals every daemon in the
+    // same pass, so syscheckd can already be gone during the wait. wm_fim_query_json() and
     // modulesSync() read this flag to log that as part of the shutdown instead of an ERROR,
     // and agent-info aborts its coordination on it. Module loops blocked in
     // wm_sleep_interruptible / wm_select_interruptible leave on it, and the modules that check
-    // it while still starting up abort their start. A second, ignored signal sets it again.
+    // it while still starting up abort their start.
     wm_shutdown_requested = 1;
 
-    w_mutex_lock(&sig_lock);
-    if (wm_sig_processing) {
-        mdebug2("Signal received: %d, but another one is being processed. Ignoring.", signum);
-        w_mutex_unlock(&sig_lock);
-        return;
-    } else {
-        wm_sig_processing = true;
-        mdebug2("Signal received: %d, handling.", signum);
+    if (!wm_shutdown_signum) {
+        wm_shutdown_signum = signum;
     }
-    w_mutex_unlock(&sig_lock);
 
-    // Grace time before the stop() callbacks, so the modules that don't read the flag can
-    // finish starting.
-    sleep(1);
+    // A full pipe (EAGAIN) already holds a wake-up for the main thread.
+    ssize_t r;
+    do {
+        r = write(wm_shutdown_pipe[1], "s", 1);
+    } while (r < 0 && errno == EINTR);
 
+    errno = saved_errno;
+}
+
+// Block until a shutdown signal has been received and return it. The signal is handed out once.
+
+int wm_wait_shutdown_signal()
+{
+    bool pipe_ok = wm_shutdown_pipe[0] >= 0;
+
+    while (pipe_ok) {
+        struct pollfd pfd = { .fd = wm_shutdown_pipe[0], .events = POLLIN };
+        const int rc = poll(&pfd, 1, -1);
+
+        if (rc < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            merror("Couldn't wait on the shutdown pipe: %s (%d)", strerror(errno), errno);
+            break;
+        }
+
+        if (rc == 0) {
+            continue;
+        }
+
+        if (!(pfd.revents & POLLIN)) {
+            merror("Couldn't wait on the shutdown pipe: unexpected poll events (0x%x)", (unsigned int)pfd.revents);
+            break;
+        }
+
+        // Drain every pending wake-up, so later signals only find an empty pipe.
+        for (;;) {
+            char buf[64];
+            const ssize_t n = read(wm_shutdown_pipe[0], buf, sizeof(buf));
+
+            if (n > 0) {
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                merror("Couldn't read the shutdown pipe: %s (%d)", strerror(errno), errno);
+                pipe_ok = false;
+            }
+            break;
+        }
+
+        if (pipe_ok && wm_shutdown_signum && !wm_shutdown_returned) {
+            wm_shutdown_returned = true;
+            return wm_shutdown_signum;
+        }
+    }
+
+    // Fallback without the pipe: poll the flag once per second.
+    for (;;) {
+        if (wm_shutdown_signum && !wm_shutdown_returned) {
+            wm_shutdown_returned = true;
+            return wm_shutdown_signum;
+        }
+        sleep(1);
+    }
+}
+
+// Stop the modules and exit. Runs on the main thread, which holds no lock here. Returns only for an unknown signal.
+
+void wm_shutdown(int signum)
+{
     wmodule * cur_module;
+
     switch (signum) {
     case SIGHUP:
     case SIGINT:
     case SIGTERM:
-        mdebug1("Shutting down Wazuh modules.");
-
-        for (cur_module = wmodules; cur_module && cur_module->context && cur_module->context->name; cur_module = cur_module->next) {
-            if (cur_module->context->stop) {
-                cur_module->context->stop(cur_module->data);
-            }
-        }
-
-        // Wait for all module threads to finish cleanly, with a shared 30-second
-        // total budget. This prevents RocksDB lock leaks and other resource
-        // corruption caused by abrupt thread termination.
-        {
-            struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_sec += 30;
-
-            for (cur_module = wmodules; cur_module && cur_module->context && cur_module->context->name; cur_module = cur_module->next) {
-                if (cur_module->thread == (pthread_t)0) continue;
-                if (cur_module->thread == pthread_self()) continue;
-#ifdef __linux__
-                int join_rc = pthread_timedjoin_np(cur_module->thread, NULL, &deadline);
-                if (join_rc != 0) {
-                    mwarn("Module '%s' did not stop within the shutdown timeout. (rc=%d: %s)",
-                          cur_module->context->name, join_rc, strerror(join_rc));
-                }
-#else
-                pthread_join(cur_module->thread, NULL);
-#endif
-            }
-        }
-
-        exit(EXIT_SUCCESS);
+        break;
     default:
         merror("unknown signal (%d)", signum);
+        return;
     }
+
+    mdebug2("Signal received: %d, handling.", signum);
+
+    // Grace time before the stop() callbacks, so the modules that don't read the flag can
+    // finish starting. Another shutdown signal can interrupt the wait on this thread: resume it
+    // with the time left.
+    struct timespec grace = { 1, 0 };
+    while (nanosleep(&grace, &grace) < 0 && errno == EINTR) {}
+
+    mdebug1("Shutting down Wazuh modules.");
+
+    for (cur_module = wmodules; cur_module && cur_module->context && cur_module->context->name; cur_module = cur_module->next) {
+        if (cur_module->context->stop) {
+            cur_module->context->stop(cur_module->data);
+        }
+    }
+
+    // Wait for all module threads to finish cleanly, with a shared 30-second
+    // total budget. This prevents RocksDB lock leaks and other resource
+    // corruption caused by abrupt thread termination.
+    {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += 30;
+
+        for (cur_module = wmodules; cur_module && cur_module->context && cur_module->context->name; cur_module = cur_module->next) {
+            if (cur_module->thread == (pthread_t)0) continue;
+            if (cur_module->thread == pthread_self()) continue;
+#ifdef __linux__
+            int join_rc = pthread_timedjoin_np(cur_module->thread, NULL, &deadline);
+            if (join_rc != 0) {
+                mwarn("Module '%s' did not stop within the shutdown timeout. (rc=%d: %s)",
+                      cur_module->context->name, join_rc, strerror(join_rc));
+            }
+#else
+            pthread_join(cur_module->thread, NULL);
+#endif
+        }
+    }
+
+    exit(EXIT_SUCCESS);
 }
