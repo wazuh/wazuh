@@ -181,6 +181,23 @@
 #define LEGACY_TASK_RETRY_LIST_MAX_SIZE 100
 #define LEGACY_TASK_RETRY_MAX_AGE_SEC 3600
 
+/* How long one task's delivery to one agent may take in total, every attempt included. Each step
+ * waits at most response_timeout, but a package is thousands of 'write' steps and each of them only
+ * has to be answered inside that timeout: without a total, one slow agent holds this single poller
+ * thread, and every other agent's upgrade, for as long as it likes. A delivery that is over it is
+ * handled like an agent that stopped answering: the task goes to legacy_task_retry_list.
+ *
+ * Half an hour is over fifty times what a package takes on a slow link. Not a setting: a variable
+ * only so the unit tests can shrink it. */
+#define LEGACY_TASK_DELIVERY_MAX_SEC 1800
+STATIC long legacy_task_delivery_max_sec = LEGACY_TASK_DELIVERY_MAX_SEC;
+
+/* A WPK name as a task may carry it: a bare file name, never a path. Same rule as
+ * isValidWpkFilename() in remoted_module/src/endpoints/downloadEndpoint.cpp, which serves the same
+ * directory to 5.x agents -- keep the two in step. */
+#define LEGACY_TASK_WPK_NAME_MAX 255
+#define LEGACY_TASK_WPK_EXTENSION ".wpk"
+
 /* The agent's own wm_agent_upgrade_com.c rejects the 'open' step with exactly this text
  * (ERROR_UPGRADES_NOT_ALLOWED) when its agent_upgrade module hasn't finished starting up yet --
  * a transient readiness race right after the agent (re)connects, not a wire/network failure or a
@@ -295,7 +312,7 @@ static size_t legacy_task_retry_list_count = 0;
 STATIC bool legacy_task_agent_is_pre_v5(const char *agent_id, char **out_version) __attribute__((nonnull(1)));
 STATIC char *legacy_task_manager_request(const char *route, const char *request_str) __attribute__((nonnull));
 STATIC cJSON *legacy_task_get_pending(const char *agent_id) __attribute__((nonnull));
-STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response) __attribute__((nonnull(1, 2, 3, 5)));
+STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response, const struct timespec *started) __attribute__((nonnull(1, 2, 3, 5, 6)));
 STATIC legacy_task_push_result_t legacy_task_attempt_delivery(const char *agent_id, const char *task_id, const cJSON *payload_json, bool *out_no_response) __attribute__((nonnull));
 STATIC bool legacy_task_send_step(const char *agent_id, const char *target, const char *rest, char **out_message, bool *out_malformed, bool *out_no_response, bool is_last_attempt, int timeout_sec) __attribute__((nonnull(1, 2, 3)));
 STATIC bool legacy_task_send_upgrade_step(const char *agent_id, const char *command_name, cJSON *params, char **out_data, bool *out_malformed, bool *out_no_response, bool is_last_attempt) __attribute__((nonnull(1, 2, 3)));
@@ -1034,7 +1051,38 @@ STATIC void legacy_task_deliver_ca(const char *agent_id, const char *task_id, co
  * @return LEGACY_TASK_PUSH_SUCCESS if all six steps succeeded and the reported sha1 matched,
  * otherwise LEGACY_TASK_PUSH_RETRYABLE or LEGACY_TASK_PUSH_PERMANENT depending on the failure.
  */
-STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response) {
+/**
+ * @brief Whether a task's `wpk_file` is a bare WPK file name.
+ *
+ * Letters, digits, '.', '_' and '-' only, ending in ".wpk", not starting with a dot and at most
+ * LEGACY_TASK_WPK_NAME_MAX characters: nothing that could leave LEGACY_TASK_WPK_DEFAULT_PATH, on
+ * this host or in the agent's upgrade directory, where the same name is used.
+ */
+STATIC bool legacy_task_valid_wpk_name(const char *name) {
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-";
+    const size_t extension = sizeof(LEGACY_TASK_WPK_EXTENSION) - 1;
+    size_t length = name ? strlen(name) : 0;
+
+    if (length <= extension || length > LEGACY_TASK_WPK_NAME_MAX || name[0] == '.') {
+        return false;
+    }
+
+    return strspn(name, allowed) == length && strcmp(name + length - extension, LEGACY_TASK_WPK_EXTENSION) == 0;
+}
+
+/**
+ * @brief Whether a delivery that began at @p start has used up legacy_task_delivery_max_sec.
+ *
+ * On the monotonic clock: a step of the calendar time neither ends a delivery nor extends it.
+ */
+STATIC bool legacy_task_delivery_overdue(const struct timespec *start) {
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (long)(now.tv_sec - start->tv_sec) >= legacy_task_delivery_max_sec;
+}
+
+STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response, const struct timespec *started) {
     cJSON *wpk_file_obj = cJSON_GetObjectItem(payload_obj, "wpk_file");
     cJSON *wpk_sha1_obj = cJSON_GetObjectItem(payload_obj, "wpk_sha1");
     cJSON *installer_obj = cJSON_GetObjectItem(payload_obj, "installer");
@@ -1054,6 +1102,13 @@ STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *
      * than a malformed payload. The task manager leaves it empty on the custom-WPK path by design,
      * and a task written before this field existed simply has none. */
     const char *wpk_version = cJSON_IsString(wpk_version_obj) ? wpk_version_obj->valuestring : NULL;
+
+    if (!legacy_task_valid_wpk_name(wpk_file)) {
+        merror("legacy_task_delivery: agent '%s': the WPK of task '%s' is not a file name ending in '%s', not delivered",
+               agent_id, task_id, LEGACY_TASK_WPK_EXTENSION);
+        // What the task carries does not change on a retry.
+        return LEGACY_TASK_PUSH_PERMANENT;
+    }
 
     // wpk_file is always a bare filename (both the repo-resolved and custom-WPK task-creation
     // paths in wm_agent_upgrade_commands.c only ever emit a basename), so the wire "file" field to
@@ -1138,6 +1193,20 @@ STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *
         bool write_ok = true;
 
         while ((bytes_read = fread(chunk, 1, sizeof(chunk), file)) > 0) {
+            if (legacy_task_delivery_overdue(started)) {
+                // The clock is the delivery's, not this attempt's: an earlier attempt that was
+                // rejected after a long transfer has already spent part of it. Every step so far
+                // was answered, each inside its timeout, and the package is still not through: treated as an agent that stopped answering, so the caller defers the
+                // task instead of holding the other agents back.
+                mwarn("legacy_task_delivery: agent '%s': the transfer of '%s' took over %ld seconds, deferring it",
+                      agent_id, wpk_file, legacy_task_delivery_max_sec);
+                fclose(file);
+                if (out_no_response) {
+                    *out_no_response = true;
+                }
+                return LEGACY_TASK_PUSH_RETRYABLE;
+            }
+
             char *base64 = encode_base64((int)bytes_read, chunk);
 
             if (!base64) {
@@ -1307,7 +1376,9 @@ STATIC legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *
 STATIC legacy_task_push_result_t legacy_task_attempt_delivery(const char *agent_id, const char *task_id, const cJSON *payload_json, bool *out_no_response) {
     legacy_task_push_result_t push_result = LEGACY_TASK_PUSH_RETRYABLE;
     int attempt;
+    struct timespec started;
 
+    clock_gettime(CLOCK_MONOTONIC, &started);
     *out_no_response = false;
 
     for (attempt = 1;
@@ -1316,9 +1387,17 @@ STATIC legacy_task_push_result_t legacy_task_attempt_delivery(const char *agent_
         bool is_last_attempt = (attempt == LEGACY_TASK_MAX_PUSH_ATTEMPTS);
         bool no_response = false;
 
-        push_result = legacy_task_deliver_remote_upgrade(agent_id, task_id, payload_json, is_last_attempt, &no_response);
+        push_result = legacy_task_deliver_remote_upgrade(agent_id, task_id, payload_json, is_last_attempt, &no_response, &started);
 
         if (no_response) {
+            *out_no_response = true;
+            break;
+        }
+
+        if (push_result == LEGACY_TASK_PUSH_RETRYABLE && !is_last_attempt && legacy_task_delivery_overdue(&started)) {
+            // The total covers every attempt: no new one starts once it is spent.
+            mwarn("legacy_task_delivery: agent '%s': task '%s' took over %ld seconds, deferring it",
+                  agent_id, task_id, legacy_task_delivery_max_sec);
             *out_no_response = true;
             break;
         }

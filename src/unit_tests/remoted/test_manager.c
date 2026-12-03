@@ -1311,6 +1311,79 @@ void test_c_multi_group_open_directory_fail(void **state)
     os_free(multi_group);
 }
 
+/* A group of a multigroup that cannot be a directory name is left out; the others are copied. */
+void test_c_multi_group_invalid_group_is_skipped(void **state)
+{
+    char *multi_group = NULL;
+    OSHash *_f_time = (OSHash *)10;
+    os_md5 sum;
+    char *hash_multigroup = NULL;
+
+    os_strdup("..,multi_group_test", multi_group);
+    os_strdup("multi_group_hash", hash_multigroup);
+
+    expect_string(__wrap_cldir_ex_ignore, name, "var/multigroups/multi_group_hash");
+    will_return(__wrap_cldir_ex_ignore, 0);
+
+    rem_reject_log_reset();
+    expect_string(__wrap__mwarn, formatted_msg, "Invalid group name in a multigroup. Skipping it.");
+
+    will_return(__wrap_opendir, 1);
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
+    will_return(__wrap_wreaddir, NULL);
+    will_return(__wrap_closedir, 0);
+
+    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/multi_group_test'. Group folder was deleted.");
+
+    /* Open the multi-group files and generate merged */
+    will_return(__wrap_opendir, 0);
+    will_return(__wrap_strerror, "No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'var/multigroups': No such file or directory");
+
+    c_multi_group(multi_group, &_f_time, &sum, hash_multigroup, true);
+
+    os_free(hash_multigroup);
+    os_free(multi_group);
+}
+
+void test_rem_valid_group_names(void **state)
+{
+    char long_group[MAX_GROUP_NAME + 2];
+    memset(long_group, 'g', MAX_GROUP_NAME + 1);
+    long_group[MAX_GROUP_NAME + 1] = '\0';
+
+    assert_true(rem_valid_group_token("default", 7));
+    assert_true(rem_valid_group_token("Group_1.test-2", 14));
+    assert_true(rem_valid_group_token("...", 3));
+    assert_true(rem_valid_group_token(long_group, MAX_GROUP_NAME));
+    assert_false(rem_valid_group_token(long_group, MAX_GROUP_NAME + 1));
+    assert_false(rem_valid_group_token(NULL, 0));
+    assert_false(rem_valid_group_token("", 0));
+    assert_false(rem_valid_group_token(".", 1));
+    assert_false(rem_valid_group_token("..", 2));
+    assert_false(rem_valid_group_token("a/b", 3));
+    assert_false(rem_valid_group_token("a b", 3));
+    assert_false(rem_valid_group_token("a\nb", 3));
+
+    assert_true(rem_valid_group_list("group1,group2"));
+    assert_true(rem_valid_group_list("group1"));
+    assert_false(rem_valid_group_list(NULL));
+    assert_false(rem_valid_group_list("group1,"));
+    assert_false(rem_valid_group_list(",group1"));
+    assert_false(rem_valid_group_list("group1,,group2"));
+    assert_false(rem_valid_group_list("group1,../../etc"));
+    assert_false(rem_valid_group_list("group1,.."));
+
+    assert_true(rem_valid_group_hash("ef48b4cd"));
+    assert_true(rem_valid_group_hash("0123456789abcdefABCDEF0123456789"));
+    assert_false(rem_valid_group_hash("0123456789abcdefABCDEF01234567890"));
+    assert_false(rem_valid_group_hash(NULL));
+    assert_false(rem_valid_group_hash(""));
+    assert_false(rem_valid_group_hash("../ef48"));
+    assert_false(rem_valid_group_hash("ef48b4cg"));
+}
+
 void test_c_multi_group_call_copy_directory(void **state)
 {
     char *multi_group = NULL;
@@ -2364,6 +2437,25 @@ void test_process_multi_groups_single_group(void **state)
     cJSON* j_agent_info = cJSON_Parse("[{\"group\":\"group1\",\"group_hash\":\"ec282560\"}]");
 
     will_return(__wrap_wdb_get_distinct_agent_groups, j_agent_info);
+
+    expect_value(__wrap_OSHash_Begin, self, m_hash);
+    will_return(__wrap_OSHash_Begin, NULL);
+
+    process_multi_groups();
+}
+
+/* A multigroup whose hash or whose groups cannot be directory names is not taken: nothing is added
+ * to m_hash (no OSHash_Add_ex is expected), so no directory is made for it. */
+void test_process_multi_groups_invalid_values_are_skipped(void **state)
+{
+    cJSON* j_agent_info = cJSON_Parse("[[{\"group\":\"group1,group2\",\"group_hash\":\"../../tmp\"},"
+                                      "{\"group\":\"group1,../../etc\",\"group_hash\":\"ef48b4cd\"}]]");
+
+    will_return(__wrap_wdb_get_distinct_agent_groups, j_agent_info);
+
+    rem_reject_log_reset();
+    expect_string(__wrap__mwarn, formatted_msg, "Invalid multigroup or multigroup hash. Skipping it.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Invalid multigroup or multigroup hash. Skipping it.");
 
     expect_value(__wrap_OSHash_Begin, self, m_hash);
     will_return(__wrap_OSHash_Begin, NULL);
@@ -4843,6 +4935,8 @@ int main(void)
         cmocka_unit_test(test_c_multi_group_hash_multigroup_null),
         cmocka_unit_test(test_c_multi_group_open_directory_fail),
         cmocka_unit_test(test_c_multi_group_call_copy_directory),
+        cmocka_unit_test(test_c_multi_group_invalid_group_is_skipped),
+        cmocka_unit_test(test_rem_valid_group_names),
         cmocka_unit_test(test_c_multi_group_read_dir_fail_no_entry),
         cmocka_unit_test(test_c_multi_group_Ignore_hidden_files),
         cmocka_unit_test(test_c_multi_group_subdir_fail),
@@ -4878,6 +4972,7 @@ int main(void)
         // Test process_multi_groups
         cmocka_unit_test(test_process_multi_groups_no_groups),
         cmocka_unit_test(test_process_multi_groups_single_group),
+        cmocka_unit_test(test_process_multi_groups_invalid_values_are_skipped),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail_multi_chunk_empty_first),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail_multi_chunk_empty_second),

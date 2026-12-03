@@ -431,7 +431,8 @@ void test_nb_recv_incomplete_first_message(void ** state) {
     assert_int_equal(retval, 14);
 }
 
-void test_nb_recv_incomplete_second_message(void ** state) {
+/* The frame nb_recv() pushes carries whether its connection has authenticated. */
+static void nb_recv_incomplete_second_message(void ** state, bool authenticated) {
     netbuffer_t *netbuffer = *state;
     char buffer_data[26] = {0x08,0x00,0x00,0x00,0x21,0x31,0x36,0x30,0x37,0x37,0x31,0x36,0xFB,0x03,0x00,0x00,0x21,0x31,0x36,0x30,0x37,0x21,0x23,0x41,0x45,0x53};
 
@@ -440,6 +441,7 @@ void test_nb_recv_incomplete_second_message(void ** state) {
     memcpy((char*)netbuffer->buffers[sock].data, (char*)buffer, 26);
 
     netbuffer->buffers[sock].data_len = 0;
+    netbuffer->buffers[sock].authenticated = authenticated;
 
     expect_function_call(__wrap_pthread_mutex_lock);
 
@@ -451,6 +453,7 @@ void test_nb_recv_incomplete_second_message(void ** state) {
     expect_value(__wrap_rem_msgpush, size, 8);
     expect_value(__wrap_rem_msgpush, addr, (struct sockaddr_storage *)&netbuffer->buffers[sock].peer_info);
     expect_value(__wrap_rem_msgpush, sock, 15);
+    expect_value(__wrap_rem_msgpush, authenticated, authenticated);
     will_return(__wrap_rem_msgpush, 0);
 
     expect_value(__wrap_wnet_order, value, 1019);
@@ -463,6 +466,14 @@ void test_nb_recv_incomplete_second_message(void ** state) {
     assert_int_equal(retval, 26);
     assert_int_equal(*(uint32_t *)netbuffer->buffers[sock].data, 1019);
     assert_int_equal(netbuffer->buffers[sock].data_len, 14);
+}
+
+void test_nb_recv_incomplete_second_message(void ** state) {
+    nb_recv_incomplete_second_message(state, false);
+}
+
+void test_nb_recv_frame_of_an_authenticated_connection(void ** state) {
+    nb_recv_incomplete_second_message(state, true);
 }
 
 void test_nb_queue_nowait_ok(void ** state) {
@@ -812,6 +823,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_nb_recv_closed_slot_is_not_read, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_recv_incomplete_first_message, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_recv_incomplete_second_message, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_recv_frame_of_an_authenticated_connection, test_setup, test_teardown),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

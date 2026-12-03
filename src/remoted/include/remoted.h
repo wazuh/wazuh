@@ -73,6 +73,7 @@ typedef struct message_t
     struct sockaddr_storage addr;
     int sock;
     size_t counter;
+    bool unproven; ///< Pushed by a TCP connection that had not authenticated: counts against their share of the queue
 } message_t;
 
 /* Network buffer structure */
@@ -169,6 +170,8 @@ typedef enum {
     REM_REJECT_CONTROL,    /* authenticated control frame that did not validate */
     REM_REJECT_REQUEST,    /* authenticated request answer with no payload separator */
     REM_REJECT_KEEPALIVE,  /* authenticated keep-alive with no line break */
+    REM_REJECT_GROUP,      /* not a frame: an agent's group whose name cannot name a directory */
+    REM_REJECT_MULTIGROUP, /* not a frame: a multigroup with a group name or a hash that cannot name a directory */
     REM_REJECT_REASONS
 } rem_reject_reason_t;
 
@@ -248,8 +251,9 @@ void rem_msginit(size_t size);
 // Free the message queue (unit tests only)
 void rem_msgdestroy(void);
 
-// Push message into queue
-int rem_msgpush(const char* buffer, unsigned long size, struct sockaddr_storage* addr, int sock);
+/* Push message into queue. A frame pushed with `authenticated` false (a TCP connection no message of
+ * which has decrypted yet) is also held to a quarter of the queue, in items and in bytes. */
+int rem_msgpush(const char* buffer, unsigned long size, struct sockaddr_storage* addr, int sock, bool authenticated);
 
 // Pop message from queue
 message_t* rem_msgpop();
@@ -455,6 +459,7 @@ extern size_t batch_events_capacity;
 extern size_t batch_events_per_agent_capacity;
 extern size_t queue_max_bytes;
 extern size_t batch_events_max_bytes;
+extern size_t batch_events_per_agent_max_bytes;
 extern int enrich_cache_expire_time;
 extern int legacy_task_polling_interval;
 extern int unauthenticated_timeout;
