@@ -49,6 +49,7 @@ All notable changes to this project will be documented in this file.
 #### Changed
 
 - Changed the agent to report the RHEL base release as the operating system version on Red Hat Enterprise Linux CoreOS nodes of OpenShift 4.19 and earlier, instead of the OpenShift build. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
+- Windows FIM `report_changes` now reads files with the same checks as monitored log files. Changes to a file those checks refuse, such as one on a network share, are still reported, without their content. ([#42064](https://github.com/wazuh/wazuh/pull/42064))
 
 #### Fixed
 
@@ -59,6 +60,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the rootcheck hidden-process check taking hours and filling the agent's memory limit on Linux hosts with many threads. ([#41934](https://github.com/wazuh/wazuh/pull/41934))
 - Fixed the `report_changes` snapshot following symbolic links and accepting non-regular files on UNIX systems. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
 - Fixed the `report_changes` snapshot following directory symbolic links in the monitored path on UNIX systems. ([#42007](https://github.com/wazuh/wazuh/pull/42007))
+- Fixed Windows FIM following junctions, symbolic links and volume mount points found below a monitored directory. ([#42064](https://github.com/wazuh/wazuh/pull/42064))
 - Fixed an out-of-bounds read and write in the `report_changes` diff of `wazuh-syscheckd`. ([#41937](https://github.com/wazuh/wazuh/pull/41937))
 - Fixed the Windows agent installer failing on hosts without VBScript. ([#41924](https://github.com/wazuh/wazuh/pull/41924))
 - Fixed Syscollector reporting no network inventory on Linux while an IPv4 address carries a label other than `<interface>` or `<interface>:<suffix>`, such as keepalived's `label vip`, and reporting the address under the wrong interface when its label is another interface's name. ([#41934](https://github.com/wazuh/wazuh/pull/41934))

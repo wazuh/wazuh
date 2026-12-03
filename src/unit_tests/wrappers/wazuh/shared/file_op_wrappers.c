@@ -228,6 +228,61 @@ long long __wrap_get_UTC_modification_time(const char *file_path) {
     check_expected(file_path);
     return mock();
 }
+
+int __wrap_w_win_path_has_link(const char *path, size_t skip) {
+    int ret;
+
+    check_expected(path);
+    check_expected(skip);
+
+    if (ret = mock_type(int), ret < 0) {
+        errno = mock_type(int);
+    }
+
+    return ret;
+}
+
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret) {
+    expect_string(__wrap_w_win_path_has_link, path, path);
+    expect_value(__wrap_w_win_path_has_link, skip, skip);
+    will_return(__wrap_w_win_path_has_link, ret);
+}
+
+void expect_w_win_path_has_link_error(const char *path, size_t skip, int error) {
+    expect_w_win_path_has_link(path, skip, -1);
+    will_return(__wrap_w_win_path_has_link, error);
+}
+
+int __wrap_w_win_dir_id(const char *path, struct w_win_file_id_t *id) {
+    int ret;
+
+    check_expected(path);
+
+    if (ret = mock_type(int), ret < 0) {
+        errno = mock_type(int);
+    } else {
+        id->volume = 1;
+        id->index_high = 0;
+        id->index_low = mock_type(DWORD);
+        id->reparse = mock_type(bool);
+    }
+
+    return ret;
+}
+
+void expect_w_win_dir_id(const char *path, DWORD index, bool reparse) {
+    expect_string(__wrap_w_win_dir_id, path, path);
+    will_return(__wrap_w_win_dir_id, 0);
+    will_return(__wrap_w_win_dir_id, index);
+    will_return(__wrap_w_win_dir_id, reparse);
+}
+
+void expect_w_win_dir_id_error(const char *path, int error) {
+    expect_string(__wrap_w_win_dir_id, path, path);
+    will_return(__wrap_w_win_dir_id, -1);
+    will_return(__wrap_w_win_dir_id, error);
+}
+
 #endif
 
 int64_t __wrap_w_ftell (FILE *x) {
