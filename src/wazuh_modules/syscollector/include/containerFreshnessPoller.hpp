@@ -51,6 +51,9 @@ class ContainerFreshnessPoller
             std::string libbpfPath;
             /// The kernel's name filter: the file names to report.
             std::vector<std::string> fileNames;
+            /// Also report truncation, rename and removal, not only opens: a file
+            /// replaced by renaming another over it is never opened for writing.
+            bool allFileEvents {false};
             std::chrono::milliseconds listInterval {15000};
             int pollTimeoutMs {200};
             std::chrono::milliseconds resolveBudget {250};
