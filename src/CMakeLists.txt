@@ -264,8 +264,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
   add_definitions(-D_WIN32_WINNT=0x600)
 endif()
 
-# Compiler hardening of the manager's own binaries and shared libraries, the engine included: stack protector,
-# _FORTIFY_SOURCE=2, PIE and full RELRO (the protections #38571 gave the 4.x Makefile build).
+# Compiler hardening of the own binaries and shared libraries of the Linux manager, the engine included, and of the
+# Linux agent: stack protector, _FORTIFY_SOURCE=2, PIE and full RELRO (the protections #38571 gave the 4.x Makefile
+# build).
 #
 # - After add_subdirectory(external) and outside the deps-recipe blocks, so the external dependencies (and
 #   libwazuhext, a pool artifact) build as before and no pool key changes.
@@ -278,7 +279,6 @@ endif()
 #   external build does not compile as position-independent code.
 # - No PIE on 32-bit x86, as in 4.x.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND NOT IS_AGENT
    AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug"
    AND NOT UNIT_TEST
    AND NOT WAZUH_ENGINE_TEST
