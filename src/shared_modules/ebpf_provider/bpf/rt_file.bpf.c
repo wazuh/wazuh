@@ -29,7 +29,7 @@
 #define MAX_PATH_COMPONENTS  320
 #define PERCPU_BUF_SIZE      (1 << 15)
 #define HALF_BUF_SIZE        (PERCPU_BUF_SIZE >> 1)
-#define LIMIT_HALF(x)        ((x) & (HALF_BUF_SIZE - 1))
+#define LIMIT_HALF(x)        rt_limit_half(x)
 
 /* Every helper is force-inlined, and exactly ONE function in this object is
  * allowed to be a BPF-to-BPF subprogram: rt_walk_dentry, marked subprogfunc.
@@ -54,6 +54,20 @@
  * integer. See the WHICH-HELPERS note above it. */
 #define statfunc    static __always_inline
 #define subprogfunc __attribute__((noinline))
+
+/* The verifier needs these masks even where clang can prove them redundant
+ * and would drop them; barrier_var() hides the value's range from clang. */
+statfunc __u64 rt_limit_half(__u64 x)
+{
+    barrier_var(x);
+    return x & (HALF_BUF_SIZE - 1);
+}
+
+statfunc __u64 rt_limit_buf(__u64 x)
+{
+    barrier_var(x);
+    return x & (PERCPU_BUF_SIZE - 1);
+}
 
 /* Minimal CO-RE shadow of struct task_struct, used only to read loginuid.
  * Some vmlinux.h snapshots are generated from kernels built without
@@ -572,9 +586,14 @@ subprogfunc long rt_walk_dentry(__u64 dentry_addr, __u64 vfsmnt_addr, __u32 slot
 
     size_t buf_off = HALF_BUF_SIZE;
 
-#pragma unroll
+    /* An explicit count: with the barrier in the body clang may unroll only
+     * partially, and a 4.18 verifier rejects any backward jump. */
+#pragma unroll MAX_PATH_COMPONENTS
     for (int i = 0; i < MAX_PATH_COMPONENTS; i++)
     {
+        /* Every path reaches the next iteration with the same range here, so
+         * the verifier can prune it whatever branch order clang chose. */
+        buf_off = rt_limit_buf(buf_off);
         dentry_mnt = BPF_CORE_READ(vfsmnt, mnt_root);
         dentry_parent = BPF_CORE_READ(dentry, d_parent);
 
