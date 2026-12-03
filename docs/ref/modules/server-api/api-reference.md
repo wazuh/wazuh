@@ -333,6 +333,15 @@ curl -k -X GET "https://localhost:55000/mitre/techniques?q=external_id%3DT1566&p
 
 Other MITRE endpoints: `/mitre/tactics`, `/mitre/groups`, `/mitre/software`, `/mitre/mitigations`, `/mitre/references`, `/mitre/metadata`.
 
+Techniques, mitigations, groups and software include the objects MITRE has deprecated or revoked, next to the
+current ones. A deprecated object has `deprecated` set to `1`. A revoked object has `revoked_by` set to the ID of
+the object that replaces it. The two fields are independent, so to get only current objects filter on both:
+
+```bash
+curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3Brevoked_by%3Dnull&pretty=true" \
+  -H "Authorization: Bearer $TOKEN"
+```
+
 ---
 
 ## Full Endpoint Index
@@ -541,6 +550,23 @@ evaluate the clause at all. A field that no record has is not an error here: `q=
 rendered value, so `search=true` also finds records
 whose boolean field is set. `~` is case-sensitive on a boolean field, unlike `=`/`!=`/`search`: it
 matches the exact rendered value (`q=revoked~True`, `q=revoked~False`), not `true`/`false`.
+
+The MITRE fields `deprecated`, `network_requirements` and `remote_support` are booleans returned as `0` or `1`.
+`=` and `!=` also take `true` and `false` for them, in any case (`q=deprecated=false`); `<` and `>` refuse
+those words with error `1407`. A numeric literal compares as a number with every operator.
+
+On the MITRE endpoints, the literal `null` (in any case) with `=` and `!=` matches a field that has no value:
+`q=revoked_by=null` returns the objects that are not revoked, and `q=revoked_by!=null` the revoked ones. An
+empty list has no value either, nor does a nested field that is missing. On a list, each item counts on its
+own and one is enough, as with every other operator: `q=references.url=null` returns the objects with at least
+one reference that has no URL, and `q=references.url!=null` those with at least one that has it, so an object
+with both kinds of reference is returned by both. A MITRE field that holds the text `null` is not matched by it.
+On the other collections filtered in memory `null` is plain text. The collections filtered in SQL, such as
+agents, read the lowercase `null` as "no value" (`q=version=null` returns the agents with no version) and any
+other case as text.
+
+With any other literal or operator, a clause on a nested field that no item has matches nothing
+(`q=references.nosuch!=x` returns no objects).
 
 ### Examples
 
