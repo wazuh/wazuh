@@ -43,13 +43,20 @@ list(APPEND wmodules_names "test_wmcom")
 list(APPEND wmodules_flags "-Wl,--wrap,getModulesConfig -Wl,--wrap,getModulesInternalOptions \
                             -Wl,--wrap,w_query_agentd -Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
 
-# wm_handler() and wm_setup() live in main.c, which WMODULES_O leaves out: the test includes it.
+# The signal handler, the shutdown wait, the shutdown sequence and wm_setup() live in main.c, which
+# WMODULES_O leaves out: the tests include it.
 if(${TARGET} STREQUAL "agent")
     list(APPEND wmodules_names "test_wm_main")
-    list(APPEND wmodules_flags "-Wl,--wrap,sleep -Wl,--wrap,exit -Wl,--wrap,wm_config -Wl,--wrap,wm_check \
+    list(APPEND wmodules_flags "-Wl,--wrap,nanosleep -Wl,--wrap,exit -Wl,--wrap,wm_config -Wl,--wrap,wm_check \
                                 -Wl,--wrap,w_read_agent_batch -Wl,--wrap,getDefine_Int_default \
                                 -Wl,--wrap,Privsep_GetGroup -Wl,--wrap,Privsep_SetGroup -Wl,--wrap,CreatePID \
-                                -Wl,--wrap,wm_children_pool_init")
+                                -Wl,--wrap,wm_children_pool_init -Wl,--wrap,_merror -Wl,--wrap,_mdebug1 \
+                                -Wl,--wrap,_mdebug2")
+
+    # A real SIGTERM on a thread that holds the child process list lock, with the real exit() and
+    # sleep(), in its own binary.
+    list(APPEND wmodules_names "test_wm_main_signal")
+    list(APPEND wmodules_flags "-Wl,--wrap,OSList_AddData")
 endif()
 
 # The task manager's reader of the sections it borrows (`global`, `remote`): a refusal is reported to
@@ -93,7 +100,10 @@ foreach(counter RANGE ${count})
     add_test(NAME ${test_name} COMMAND ${test_name})
 endforeach()
 
+# main.c has to be built as CLIENT, like the agent's WMODULES_O objects.
 if(TARGET test_wm_main)
-    # main.c has to be built as CLIENT, like the agent's WMODULES_O objects.
     target_compile_definitions(test_wm_main PRIVATE CLIENT)
+endif()
+if(TARGET test_wm_main_signal)
+    target_compile_definitions(test_wm_main_signal PRIVATE CLIENT)
 endif()
