@@ -189,14 +189,11 @@ target_link_libraries(
           -Wl,--end-group
           ${WIN_SYSTEM_LIBS})
 
-# The three setup tools share one manifest: it makes Windows load cryptbase.dll from System32. The stack
-# protector runtime asks for random bytes when the program starts, which loads that DLL by name, and without
-# the manifest a copy next to the program would be taken first.
 # --- setup-windows.exe ---
 add_executable(
   setup-windows
   $<TARGET_OBJECTS:win32_service_rk> $<TARGET_OBJECTS:win32_setup>
-  ${CMAKE_CURRENT_SOURCE_DIR}/setup-win.c ${CMAKE_CURRENT_SOURCE_DIR}/setup-tools.rc)
+  ${CMAKE_CURRENT_SOURCE_DIR}/setup-win.c)
 target_compile_definitions(setup-windows PRIVATE ARGV0="setup-windows"
                                                  _WIN32_WINNT=0x600)
 set_target_properties(
@@ -208,7 +205,7 @@ target_link_libraries(setup-windows PRIVATE wazuh ${WIN_SYSTEM_LIBS})
 add_executable(
   setup-syscheck
   $<TARGET_OBJECTS:win32_service_rk> $<TARGET_OBJECTS:win32_setup>
-  ${CMAKE_CURRENT_SOURCE_DIR}/setup-syscheck.c ${CMAKE_CURRENT_SOURCE_DIR}/setup-tools.rc)
+  ${CMAKE_CURRENT_SOURCE_DIR}/setup-syscheck.c)
 target_compile_definitions(setup-syscheck PRIVATE ARGV0="setup-syscheck"
                                                   _WIN32_WINNT=0x600)
 set_target_properties(
@@ -218,7 +215,7 @@ target_link_libraries(setup-syscheck PRIVATE wazuh ${WIN_SYSTEM_LIBS})
 
 # --- setup-iis.exe ---
 add_executable(setup-iis $<TARGET_OBJECTS:win32_service_rk>
-                         ${CMAKE_CURRENT_SOURCE_DIR}/setup-iis.c ${CMAKE_CURRENT_SOURCE_DIR}/setup-tools.rc)
+                         ${CMAKE_CURRENT_SOURCE_DIR}/setup-iis.c)
 target_compile_definitions(setup-iis PRIVATE ARGV0="setup-iis"
                                              _WIN32_WINNT=0x600)
 set_target_properties(
