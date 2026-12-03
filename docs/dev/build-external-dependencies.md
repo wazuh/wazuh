@@ -138,7 +138,7 @@ The key is the first 12 hex digits of a sha256 over everything that decides the 
 | A `# deps-entry <name>` block of those scripts | that library and the ones that link it |
 | The macOS runners and Xcode version in `builder-images.json` | every library built on macOS |
 | `framework/cpython/compile.sh`, `framework/cpython/custom/**`, `framework/requirements.txt`, `framework/.python-version`, the `# cpython-recipe` block of `src/Makefile` | cpython |
-| `ebpf/build_ebpf.sh` | libbpf-bootstrap |
+| `ebpf/build_ebpf.sh`, `src/shared_modules/ebpf_provider/bpf/rt_file.bpf.c`, `src/shared_modules/ebpf_provider/include/rt_event_contract.h` | libbpf-bootstrap |
 | `KEY_EPOCH` in `deps.py` | everything |
 
 Whole-line `#` comments of those files are ignored, so a comment or header edit gives no new ref (`#!` lines, patches, overlays and C sources count as they are). The `# deps-recipe` blocks wrap only what reaches the external build; product settings around them (Wazuh include directories, SELinux, audit, jemalloc options) are left out, and so are the test, Debug and sanitizer options (`TEST`, `ENGINE_TEST`, `DEBUG`, `FSANITIZE`, `TSANITIZE`, `EXTERNAL_SANITIZE`, the Debug flags and the Debug branch of `WazuhExternalFlags.cmake`), since the pool is never built with them: `build_external.sh` clears them and fails if the configured cache has any of them. Header-only targets in `src/external/CMakeLists.txt` sit in the `# deps-entry` block of their `built: false` entry, which goes into no key. The plumbing of the pipeline scripts (logging, leg selection, argument handling, toolchain records, guards that only abort) is left out too. What one library needs from the pipeline scripts (the expat workaround of `dbus`, the Perl modules of `openssl`, the autotools of `libplist`, the `sqlite`, `cJSON` and `procps` fixes) goes in a `# deps-entry <name>` block there, whose name must be an inventory entry not built by its own script. Nothing checks where a new setting goes: one that changes how the dependencies compile must go inside a block. Linking is declared in `links` and must match the `DEPENDS` of the library's `ExternalProject_Add`; `deps.py check` fails when a block uses a library its `links` do not reach.
@@ -157,7 +157,7 @@ check ─► build-externals (7 legs) ─┐                                    
 |-----|--------------|
 | `check` | `lock --check` and `plan`: which refs are missing. Nothing else runs if none is. |
 | `build-externals` | One leg per system, arch and target, in the builder image `builder-images.json` names, with the tag of the `VERSION.json` version (macOS natively). Builds the missing libraries; the rest come from the pool. |
-| `build-ebpf` | Builds `libbpf-bootstrap` for every Linux arch with clang 20 and Zig. |
+| `build-ebpf` | Builds `libbpf-bootstrap` for every Linux arch with clang 20 and Zig: `libbpf.so` everywhere, and the agent's `rt_file.bpf.o` for amd64 and aarch64. |
 | `consolidate` | Merges the legs into one pool tree and writes the manifests. |
 | `cpython` | Builds the interpreter and its wheels against the other refs, for amd64 and arm64 (manager only). |
 | `pool` | Packs every new ref into `pool-new`; later jobs check its sha256. |
