@@ -96,7 +96,8 @@ int AntiTamperingConf(const char *cfgfile)
     anti_tampering cfg = { .package_uninstallation = false };
 
     int ret = ReadConfig(ATAMPERING, cfgfile, &cfg, NULL);
-    ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, &cfg, NULL);
+    // The shared agent.conf is optional, so its read result is not checked
+    (void)ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, &cfg, NULL);
     atc->package_uninstallation = cfg.package_uninstallation;
     return ret < 0 ? OS_INVALID : 0;
 }

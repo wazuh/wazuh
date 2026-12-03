@@ -69,7 +69,15 @@ ssize_t __wrap_sendto(__attribute__((unused)) int __fd, __attribute__((unused)) 
     return mock();
 }
 
+const char *wrap_recv_payload = NULL;
+
 ssize_t __wrap_recv(__attribute__((unused))int __fd, __attribute__((unused))void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags) {
+
+    if (wrap_recv_payload) {
+        size_t length = strlen(wrap_recv_payload);
+        memcpy(__buf, wrap_recv_payload, length < __n ? length : __n);
+        return mock();
+    }
 
     if(__fd == -1) {
         return mock();

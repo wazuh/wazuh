@@ -346,9 +346,14 @@ int log_builder_update_host_ip(log_builder_t * builder) {
             g_host_ip_last_update = 0;
         } else {
             if (send(sock, REQUEST, strlen(REQUEST), 0) > 0) {
-                if (recv(sock, g_host_ip, IPSIZE - 1, 0) < 0) {
+                ssize_t length = recv(sock, g_host_ip, IPSIZE - 1, 0);
+
+                if (length < 0) {
                     mdebug1("The control module did not respond: %s (%d).", strerror(errno), errno);
                     *g_host_ip = '\0';
+                } else {
+                    // An empty reply clears the cached IP
+                    g_host_ip[length] = '\0';
                 }
             }
 

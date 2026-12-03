@@ -23,6 +23,9 @@ extern int g_ip_update_interval;
 extern char g_host_ip[IPSIZE];
 extern time_t g_host_ip_last_update;
 int log_builder_update_host_ip(log_builder_t * builder);
+#ifndef WIN32
+extern const char *wrap_recv_payload;
+#endif
 
 // Size of the result, with its terminator, that the tests give to log_builder_build()
 #define LOG_SIZE (OS_MAX_LOG_SIZE)
@@ -32,6 +35,9 @@ int log_builder_update_host_ip(log_builder_t * builder);
 static int reset_host_ip_state(void **state) {
     *g_host_ip = '\0';
     g_host_ip_last_update = 0;
+#ifndef WIN32
+    wrap_recv_payload = NULL;
+#endif
     return 0;
 }
 
@@ -168,6 +174,71 @@ void test_log_builder_host_ip_retries_until_control_available(void **state) {
 
     expect_host_ip_request();
     assert_int_equal(log_builder_update_host_ip(builder), 0);
+
+    log_builder_destroy(builder);
+}
+
+// A shorter reply does not keep the end of the previous one.
+void test_log_builder_host_ip_terminated_at_received_length(void **state) {
+    log_builder_t * builder = init_builder(60, true);
+
+    strcpy(g_host_ip, "255.255.255.255");
+    wrap_recv_payload = "10.0.0.1";
+    will_return(__wrap_control_check_connection, 16);
+    will_return(__wrap_send, 7);
+    will_return(__wrap_recv, strlen("10.0.0.1"));
+
+    assert_int_equal(log_builder_update_host_ip(builder), 0);
+    assert_string_equal(builder->host_ip, "10.0.0.1");
+
+    wrap_recv_payload = NULL;
+    log_builder_destroy(builder);
+}
+
+// An empty reply clears the previous IP.
+void test_log_builder_host_ip_empty_reply(void **state) {
+    log_builder_t * builder = init_builder(60, true);
+
+    strcpy(g_host_ip, "255.255.255.255");
+    will_return(__wrap_control_check_connection, 16);
+    will_return(__wrap_send, 7);
+    will_return(__wrap_recv, 0);
+
+    assert_int_equal(log_builder_update_host_ip(builder), 0);
+    assert_string_equal(builder->host_ip, "0.0.0.0");
+
+    log_builder_destroy(builder);
+}
+
+// An error reply after a longer IP is not used as the IP.
+void test_log_builder_host_ip_error_reply(void **state) {
+    log_builder_t * builder = init_builder(60, true);
+
+    strcpy(g_host_ip, "255.255.255.255");
+    wrap_recv_payload = "Err";
+    will_return(__wrap_control_check_connection, 16);
+    will_return(__wrap_send, 7);
+    will_return(__wrap_recv, strlen("Err"));
+
+    assert_int_equal(log_builder_update_host_ip(builder), 0);
+    assert_string_equal(builder->host_ip, "0.0.0.0");
+
+    wrap_recv_payload = NULL;
+    log_builder_destroy(builder);
+}
+
+// A failed read clears the previous IP.
+void test_log_builder_host_ip_recv_error(void **state) {
+    log_builder_t * builder = init_builder(60, true);
+
+    strcpy(g_host_ip, "255.255.255.255");
+    will_return(__wrap_control_check_connection, 16);
+    will_return(__wrap_send, 7);
+    will_return(__wrap_recv, -1);
+    expect_any(__wrap__mdebug1, formatted_msg);
+
+    assert_int_equal(log_builder_update_host_ip(builder), 0);
+    assert_string_equal(builder->host_ip, "0.0.0.0");
 
     log_builder_destroy(builder);
 }
@@ -454,6 +525,10 @@ int main(void) {
             cmocka_unit_test_setup(test_log_builder_host_ip_used_waits_for_interval, reset_host_ip_state),
 #ifndef WIN32
             cmocka_unit_test_setup(test_log_builder_host_ip_retries_until_control_available, reset_host_ip_state),
+            cmocka_unit_test_setup(test_log_builder_host_ip_terminated_at_received_length, reset_host_ip_state),
+            cmocka_unit_test_setup(test_log_builder_host_ip_empty_reply, reset_host_ip_state),
+            cmocka_unit_test_setup(test_log_builder_host_ip_error_reply, reset_host_ip_state),
+            cmocka_unit_test_setup(test_log_builder_host_ip_recv_error, reset_host_ip_state),
 #endif
             cmocka_unit_test(test_log_builder_uses_host_ip),
             cmocka_unit_test_setup(test_log_builder_too_long_json_escaped_log_keeps_format, reset_host_ip_state),
