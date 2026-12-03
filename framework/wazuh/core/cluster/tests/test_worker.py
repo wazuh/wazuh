@@ -258,6 +258,7 @@ async def test_worker_handler_init(event_loop):
     assert "Integrity sync" in worker_handler.task_loggers
     assert isinstance(worker_handler.task_loggers["Integrity sync"], logging.Logger)
     assert worker_handler.agent_info_sync_status == {'date_start': 0.0}
+    assert worker_handler.agent_info_unconfirmed == []
     assert worker_handler.integrity_check_status == {'date_start': 0.0}
     assert worker_handler.integrity_sync_status == {'date_start': 0.0}
 
@@ -350,12 +351,22 @@ async def test_worker_handler_process_request_ok(logger_mock, event_loop):
                                               datetime.datetime(1970, 1, 1, 0, 0, tzinfo=datetime.timezone.utc),
                                               b'{"updated_chunks": 4, "error_messages": []}'.decode())
             logger_mock.assert_called_with("Command received: 'b'syn_m_a_e''")
+            # A batch not applied by the master keeps its agents unconfirmed; an applied one confirms them.
+            worker_handler.agent_info_unconfirmed = [1, 2]
+            assert worker_handler.process_request(
+                command=b"syn_m_a_e", data=b'{"updated_chunks": 0, "error_messages": []}') == b"ok"
+            assert worker_handler.agent_info_unconfirmed == [1, 2]
+            assert worker_handler.process_request(
+                command=b"syn_m_a_e", data=b'{"updated_chunks": 3, "error_messages": []}') == b"ok"
+            assert worker_handler.agent_info_unconfirmed == []
     # Test the seventh condition
     with patch("wazuh.core.cluster.worker.c_common.error_receiving_agent_information",
                return_value=b"ok") as error_mock:
+        worker_handler.agent_info_unconfirmed = [1]
         assert worker_handler.process_request(command=b"syn_m_a_err", data=b"data") == b"ok"
         error_mock.assert_called_once_with(
             worker_handler.task_loggers['Agent-info sync'], b"data".decode(), info_type='agent-info')
+        assert worker_handler.agent_info_unconfirmed == [1]
         logger_mock.assert_called_with("Command received: 'b'syn_m_a_err''")
     # Test the eighth condition
     with patch("wazuh.core.cluster.worker.WorkerHandler.forward_dapi_response",
@@ -432,10 +443,57 @@ async def test_worker_handler_connection_lost(clean_up_mock, connection_lost_moc
             pass
 
     worker_handler.sync_tasks = {"key": PendingTaskMock()}
-    worker_handler.connection_lost(Exception())
+    with patch.object(worker_handler, "restore_agent_info_syncreq") as restore_mock:
+        worker_handler.connection_lost(Exception())
+        restore_mock.assert_called_once_with()
 
     connection_lost_mock.assert_called_once()
     clean_up_mock.assert_called_once_with(node_name=worker_handler.name)
+
+    # An error marking the agents again does not break the connection cleanup.
+    with patch.object(worker_handler, "restore_agent_info_syncreq", side_effect=Exception("wdb down")), \
+            patch.object(worker_handler.task_loggers['Agent-info sync'], "error") as error_mock:
+        worker_handler.connection_lost(Exception())
+        error_mock.assert_called_once_with("Error marking agents to be synchronized again: wdb down")
+
+
+@pytest.mark.asyncio
+@patch("wazuh.core.cluster.worker.WazuhDBConnection")
+async def test_worker_handler_restore_agent_info_syncreq(wdb_conn_mock, event_loop):
+    """Check that the unconfirmed agents are set back to 'syncreq' in the local wazuh-db, in chunks."""
+    worker_handler = get_worker_handler(event_loop)
+
+    # Nothing to restore.
+    worker_handler.restore_agent_info_syncreq()
+    wdb_conn_mock.assert_not_called()
+
+    worker_handler.agent_info_unconfirmed = list(range(1, 1003))
+    with patch.object(worker_handler.task_loggers['Agent-info sync'], "info") as info_mock:
+        worker_handler.restore_agent_info_syncreq()
+
+    sent = [c.args[0] for c in wdb_conn_mock.return_value.send.call_args_list]
+    assert len(sent) == 2
+    assert sent[0] == "global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN (" + \
+        ','.join(str(i) for i in range(1, 1001)) + ")"
+    assert sent[1] == "global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN (1001,1002)"
+    wdb_conn_mock.return_value.close.assert_called_once()
+    info_mock.assert_called_once_with("1002 agents not confirmed by the master will be sent again.")
+    assert worker_handler.agent_info_unconfirmed == []
+
+
+@pytest.mark.asyncio
+@patch("wazuh.core.cluster.worker.WazuhDBConnection")
+async def test_worker_handler_restore_agent_info_syncreq_ko(wdb_conn_mock, event_loop):
+    """Check that the agents stay unconfirmed if wazuh-db cannot set them back to 'syncreq'."""
+    worker_handler = get_worker_handler(event_loop)
+    worker_handler.agent_info_unconfirmed = [5, 6]
+    wdb_conn_mock.return_value.send.side_effect = exception.WazuhError(2003)
+
+    with pytest.raises(exception.WazuhError, match=r".* 2003 .*"):
+        worker_handler.restore_agent_info_syncreq()
+
+    wdb_conn_mock.return_value.close.assert_called_once()
+    assert worker_handler.agent_info_unconfirmed == [5, 6]
 
 
 @pytest.mark.asyncio
@@ -840,7 +898,59 @@ async def test_worker_handler_sync_agent_info(SyncWazuhdb_mock, AsyncWazuhDBConn
     SyncWazuhdb_mock.return_value.retrieve_agents_information.assert_called_once()
     SyncWazuhdb_mock.return_value.sync.assert_called_once_with(start_time=ANY, chunks=agents_sync)
     assert w_handler.agent_info_sync_status == {'date_start': 0.0}
+    assert w_handler.agent_info_unconfirmed == [1]
     assert logger._info == ['Starting.']
+
+
+@pytest.mark.asyncio
+@patch('asyncio.sleep', side_effect=Exception())
+@patch('wazuh.core.cluster.common.SyncWazuhdb')
+async def test_worker_handler_sync_agent_info_restores_unconfirmed(SyncWazuhdb_mock, sleep_mock, event_loop):
+    """Check that the agents of a batch not confirmed by the master are marked again before reading the next one."""
+    w_handler = get_worker_handler(event_loop)
+    w_handler.connected = True
+    w_handler.agent_info_unconfirmed = [7, 8]
+    calls = []
+
+    def restore():
+        calls.append(('restore', list(w_handler.agent_info_unconfirmed)))
+        w_handler.agent_info_unconfirmed = []
+
+    async def retrieve():
+        calls.append(('retrieve', list(w_handler.agent_info_unconfirmed)))
+        return {'syncreq': [{'id': 7}, {'id': 8}, {'id': 9}], 'syncreq_keepalive': [], 'syncreq_status': []}
+
+    SyncWazuhdb_mock.return_value.request_permission = AsyncMock(return_value=True)
+    SyncWazuhdb_mock.return_value.retrieve_agents_information = retrieve
+    SyncWazuhdb_mock.return_value.sync = AsyncMock()
+
+    with patch.object(w_handler, 'restore_agent_info_syncreq', side_effect=restore):
+        with pytest.raises(Exception):
+            await w_handler.sync_agent_info()
+
+    assert calls == [('restore', [7, 8]), ('retrieve', [])]
+    assert w_handler.agent_info_unconfirmed == [7, 8, 9]
+    SyncWazuhdb_mock.return_value.sync.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch('asyncio.sleep', side_effect=Exception())
+@patch('wazuh.core.cluster.common.SyncWazuhdb')
+async def test_worker_handler_sync_agent_info_send_error_keeps_unconfirmed(SyncWazuhdb_mock, sleep_mock, event_loop):
+    """Check that the agents of a batch that could not be sent stay unconfirmed for the next cycle."""
+    w_handler = get_worker_handler(event_loop)
+    w_handler.connected = True
+    SyncWazuhdb_mock.return_value.request_permission = AsyncMock(return_value=True)
+    SyncWazuhdb_mock.return_value.retrieve_agents_information = AsyncMock(
+        return_value={'syncreq': [{'id': 3}], 'syncreq_keepalive': [{'id': 4}], 'syncreq_status': []})
+    SyncWazuhdb_mock.return_value.sync = AsyncMock(side_effect=exception.WazuhClusterError(3016))
+
+    with patch.object(w_handler.task_loggers['Agent-info sync'], 'error') as error_mock:
+        with pytest.raises(Exception):
+            await w_handler.sync_agent_info()
+
+    error_mock.assert_called_once()
+    assert w_handler.agent_info_unconfirmed == [3]
 
 
 @pytest.mark.asyncio

@@ -71,6 +71,8 @@ public:
         {
             if (jsonBody.contains("syncreq"))
             {
+                // A block that is not active, from a node other than the one of an active agent, was read before
+                // the agent moved to that node: applying it would bring back the old node_name.
                 DBStatement stmt(db,
                                  "UPDATE agent SET config_sum = ?, ip = ?, manager_host = ?, merged_sum = "
                                  "?, name = ?, node_name = ?, os_arch = ?, os_build = ?, "
@@ -78,7 +80,8 @@ public:
                                  "os_platform = ?, os_uname = ?, os_version = ?, version = ?, "
                                  "last_keepalive = ?, connection_status = ?, disconnection_time = "
                                  "?, group_config_status = ?, status_code= ?, "
-                                 "sync_status = 'synced' WHERE id = ?;");
+                                 "sync_status = 'synced' WHERE id = ? AND (? = 'active' OR connection_status <> "
+                                 "'active' OR node_name IS NULL OR node_name = '' OR node_name = ?);");
 
                 DBStatement stmtDeleteLabels(db, "DELETE FROM labels WHERE id = ?;");
 
@@ -110,8 +113,19 @@ public:
                     stmt.bind(20, value<std::string_view>(agent, "group_config_status"));
                     stmt.bind(21, value<int64_t>(agent, "status_code"));
                     stmt.bind(22, idAgent);
+                    stmt.bind(23, value<std::string_view>(agent, "connection_status"));
+                    stmt.bind(24, value<std::string_view>(agent, "node_name"));
                     stmt.step();
+                    const auto applied = db.changes() > 0;
                     stmt.reset();
+
+                    if (!applied)
+                    {
+                        logMessage(modules_log_level_t::LOG_DEBUG,
+                                   "Agent-info block of agent " + std::to_string(idAgent) + " from node '" +
+                                       std::string(value<std::string_view>(agent, "node_name")) + "' not applied.");
+                        continue;
+                    }
 
                     stmtDeleteLabels.bind(1, idAgent);
                     stmtDeleteLabels.step();

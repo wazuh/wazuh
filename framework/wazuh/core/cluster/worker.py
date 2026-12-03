@@ -21,7 +21,7 @@ from wazuh.core.cluster.utils import log_subprocess_execution, safe_join
 from wazuh.core.cluster.dapi import dapi
 from wazuh.core.exception import WazuhException, WazuhClusterError
 from wazuh.core.utils import safe_move, get_utc_now
-from wazuh.core.wdb import AsyncWazuhDBConnection
+from wazuh.core.wdb import AsyncWazuhDBConnection, WazuhDBConnection
 
 
 class ReceiveAgentGroupsTask(c_common.ReceiveStringTask):
@@ -207,6 +207,8 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         self.sync_agent_groups_from_master = {'date_start_worker': default_date, 'date_end_worker': default_date,
                                               'n_synced_chunks': 0}
         self.agent_info_sync_status = {'date_start': 0.0}
+        # IDs of the agents whose full block was sent and the master has not reported as applied.
+        self.agent_info_unconfirmed = []
         self.integrity_check_status = {'date_start': 0.0}
         self.integrity_sync_status = {'date_start': 0.0}
         self.agent_groups_mismatch_counter = 0
@@ -246,6 +248,34 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         # Clean cluster files from previous executions.
         cluster.clean_up(node_name=self.name)
 
+        # The handler of the next connection starts with no unconfirmed agents.
+        try:
+            self.restore_agent_info_syncreq()
+        except Exception as e:
+            self.task_loggers['Agent-info sync'].error(f"Error marking agents to be synchronized again: {e}")
+
+    def restore_agent_info_syncreq(self):
+        """Mark the agents whose full block the master has not reported as applied to be sent again.
+
+        Their sync_status is set back to 'syncreq', so the next agent-info synchronization sends their full block
+        with the current values of the local database.
+        """
+        ids = self.agent_info_unconfirmed
+        if not ids:
+            return
+
+        wdb_conn = WazuhDBConnection()
+        try:
+            # Keep each query far below the size limit of a wazuh-db socket message.
+            for i in range(0, len(ids), 1000):
+                wdb_conn.send(f"global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN "
+                              f"({','.join(str(agent_id) for agent_id in ids[i:i + 1000])})", raw=True)
+        finally:
+            wdb_conn.close()
+
+        self.task_loggers['Agent-info sync'].info(f"{len(ids)} agents not confirmed by the master will be sent again.")
+        self.agent_info_unconfirmed = []
+
     def process_request(self, command: bytes, data: bytes) -> Union[bytes, Tuple[bytes, bytes]]:
         """Define all commands that a worker can receive from the master.
 
@@ -278,7 +308,11 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         elif command == b'syn_m_a_e':
             logger = self.task_loggers['Agent-info sync']
             start_time = datetime.fromtimestamp(self.agent_info_sync_status['date_start'], tz=timezone.utc)
-            return c_common.end_sending_agent_information(logger, start_time, data.decode())
+            result = c_common.end_sending_agent_information(logger, start_time, data.decode())
+            # The master reports 0 updated chunks when its wazuh-db did not apply the batch.
+            if json.loads(data)['updated_chunks']:
+                self.agent_info_unconfirmed = []
+            return result
         elif command == b'syn_m_a_err':
             logger = self.task_loggers['Agent-info sync']
             return c_common.error_receiving_agent_information(logger, data.decode(), info_type='agent-info')
@@ -626,9 +660,14 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
                         start_time = get_utc_now().timestamp()
                         self.agent_info_sync_status['date_start'] = start_time
 
+                        # The master denies permission while it processes the previous batch, so the agents still
+                        # unconfirmed here were not applied.
+                        self.restore_agent_info_syncreq()
+
                         agents_sync = await agent_info.retrieve_agents_information()
                         if agents_sync is None:
                             raise WazuhException(code=2017)
+                        self.agent_info_unconfirmed = [int(agent['id']) for agent in agents_sync.get('syncreq', [])]
 
                         sync_sum = len(agents_sync.get('syncreq', [])) + \
                             len(agents_sync.get('syncreq_keepalive', [])) + \
