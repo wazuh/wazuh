@@ -189,7 +189,18 @@ public:
 
         if (!m_dbSocket)
         {
-            throw std::runtime_error("Socket DB Wrapper not initialized");
+            if (m_socketPath.empty())
+            {
+                throw std::runtime_error("Socket DB Wrapper not initialized");
+            }
+            // A reconnection after a timeout failed to build its client: try again now rather than fail every
+            // query until the module restarts.
+            std::scoped_lock lockSocket {m_mutexSocket};
+            if (m_teardown)
+            {
+                return;
+            }
+            connect();
         }
 
         // The state is cleared under the response lock, but the send happens outside it: the client's reader
