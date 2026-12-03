@@ -206,8 +206,9 @@ namespace invsync::endpoints::sync
                         {
                             LOGFN_WARN(logFn(),
                                        "Rejected %llu vulnerability-detection session(s) with 503 %s: "
-                                       "the scan lane queue is full (scans are slow; the agents retry next cycle). "
-                                       "Consider raising 'inventory_sync_server_vd_scan_queue_slots'.",
+                                       "the scan lane queue is full (sessions arrive faster than the VD workers "
+                                       "complete them; the agents retry). If this persists, consider raising "
+                                       "'inventory_sync_server_vd_scan_queue_slots'.",
                                        static_cast<unsigned long long>(decision.total),
                                        decision.period().c_str());
                         }
