@@ -18,6 +18,7 @@
 #include "rocksDBOptions.hpp"
 #include "rocksDBSharedBuffers.hpp"
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <rocksdb/db.h>
@@ -69,13 +70,18 @@ namespace Utils
          * @param enableWal Whether to enable WAL or not.
          * @param repairIfCorrupt Whether to repair the database if it is found corrupt while opening.
          *                        WARNING: this process might not recover all data.
+         * @param useSharedBuffers Whether to use the process-wide read cache and write buffer manager.
+         * @param compression Compression of the SST files written from now on. Falls back to NONE, with a warning,
+         *                    when the loaded RocksDB library does not support it.
          */
         explicit TRocksDBWrapper(std::string dbPath,
                                  const bool enableWal = true,
                                  const bool repairIfCorrupt = true,
-                                 const bool useSharedBuffers = false)
+                                 const bool useSharedBuffers = false,
+                                 const RocksDBCompression compression = RocksDBCompression::NONE)
             : m_enableWal {enableWal}
             , m_path {std::move(dbPath)}
+            , m_compression {RocksDBOptions::effectiveCompression(compression, m_path)}
         {
 
             if (useSharedBuffers)
@@ -91,7 +97,8 @@ namespace Utils
             }
 
             rocksdb::Options options = RocksDBOptions::buildDBOptions(m_writeManager, m_readCache);
-            rocksdb::ColumnFamilyOptions columnFamilyOptions = RocksDBOptions::buildColumnFamilyOptions(m_readCache);
+            rocksdb::ColumnFamilyOptions columnFamilyOptions =
+                RocksDBOptions::buildColumnFamilyOptions(m_readCache, m_compression);
 
             T* dbRawPtr;
             std::vector<rocksdb::ColumnFamilyDescriptor> columnsDescriptors;
@@ -447,6 +454,36 @@ namespace Utils
         }
 
         /**
+         * @brief Compacts every column family so its data is rewritten with the current compression.
+         * RocksDB may leave a few small files as they were.
+         * @param canceled Optional flag that stops the compaction when set.
+         * @return false when it was stopped through @p canceled.
+         * @throws std::runtime_error when RocksDB reports an error.
+         */
+        bool compactAllColumns(std::atomic<bool>* canceled = nullptr)
+        {
+            rocksdb::CompactRangeOptions options;
+            // Without it, files already on the bottommost level are not rewritten.
+            options.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForceOptimized;
+            options.canceled = canceled;
+
+            for (const auto& column : m_columnsInstances)
+            {
+                const auto status {m_db->CompactRange(options, column.handle(), nullptr, nullptr)};
+                if (status.IsIncomplete() || (canceled && canceled->load()))
+                {
+                    return false;
+                }
+                if (!status.ok())
+                {
+                    throw std::runtime_error("Failed to compact column '" + column.handle()->GetName() +
+                                             "': " + status.ToString());
+                }
+            }
+            return true;
+        }
+
+        /**
          * @brief Initialize transaction.
          * @return RocksDBTransaction Transaction object.
          */
@@ -477,7 +514,7 @@ namespace Utils
             rocksdb::ColumnFamilyHandle* pColumnFamily;
 
             if (const auto status {m_db->CreateColumnFamily(
-                    RocksDBOptions::buildColumnFamilyOptions(m_readCache), columnName, &pColumnFamily)};
+                    RocksDBOptions::buildColumnFamilyOptions(m_readCache, m_compression), columnName, &pColumnFamily)};
                 !status.ok())
             {
                 throw std::runtime_error {"Couldn't create column family: " + std::string {status.getState()}};
@@ -703,6 +740,7 @@ namespace Utils
         std::vector<ColumnFamilyRAII> m_columnsInstances;            ///< List of column family.
         const bool m_enableWal;                                      ///< Whether to enable WAL or not.
         const std::string m_path;                                    ///< Location of the DB.
+        const RocksDBCompression m_compression;                      ///< Effective compression of the SST files.
         std::shared_ptr<rocksdb::Cache> m_readCache;                 ///< Cache for read operations.
         std::shared_ptr<rocksdb::WriteBufferManager> m_writeManager; ///< Write buffer manager.
 
