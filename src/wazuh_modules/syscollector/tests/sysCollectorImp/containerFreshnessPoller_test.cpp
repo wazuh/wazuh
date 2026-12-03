@@ -262,6 +262,7 @@ namespace
             {
                 ContainerFreshnessPoller::Config config;
                 config.fileNames = {"lock", ".rpm.lock"};
+                config.allFileEvents = allFileEvents;
                 config.listInterval = std::chrono::hours {1};
                 config.resolveBudget = std::chrono::seconds {5};
 
@@ -338,6 +339,7 @@ namespace
             std::optional<wz_container_key_kind_t> keyKind {WZ_CONTAINER_KEY_CGROUP};
             std::atomic<bool> refreshRequested {false};
             bool throwOnFileEvent {false};
+            bool allFileEvents {false};
 
             int listRequests {0};
             std::vector<std::pair<std::string, std::string>> fileEvents;
@@ -358,6 +360,15 @@ TEST_F(ContainerFreshnessPollerTest, ItOpensAnAllowlistedHandleWithTheNameListsA
     EXPECT_EQ(g_engine.openedNames, (std::vector<std::string> {"lock", ".rpm.lock"}));
     EXPECT_TRUE(g_engine.openedParents.empty());
     EXPECT_EQ(g_engine.closes, 1);
+}
+
+TEST_F(ContainerFreshnessPollerTest, AllFileEventsAlsoAskForTruncationRenameAndRemoval)
+{
+    g_engine.maxPolls = 1;
+    allFileEvents = true;
+    run();
+
+    EXPECT_EQ(g_engine.openedTypes, RT_FILE_ALL_BITS);
 }
 
 TEST_F(ContainerFreshnessPollerTest, AnEngineThatCannotServeEndsItWithoutReportingAnything)

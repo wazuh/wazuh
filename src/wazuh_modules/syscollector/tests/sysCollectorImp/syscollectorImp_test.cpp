@@ -9911,7 +9911,7 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
     static_cast<void>(module.takeRefreshPending());
 
     // What a package transaction can change.
-    constexpr unsigned PKG = CB_CLASS_PACKAGES | CB_CLASS_OS | CB_CLASS_SERVICES;
+    constexpr unsigned PKG = CB_CLASS_PACKAGES | CB_CLASS_SERVICES;
 
     auto processes = std::make_shared<FakeProcesses>();
     module.m_processStartTime = [processes](int pid)
@@ -10070,6 +10070,142 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderEx
     module.m_freshnessPollerEnabled = true;
     module.m_freshnessBusyTick = std::chrono::milliseconds{250};
     module.m_processStartTime = processStartTime;
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
+// An account file event asks for the container's users and groups once its
+// wait ends, also while a package install runs.
+TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
+{
+#if defined(__linux__)
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.m_freshnessFileWait = std::chrono::milliseconds{100};
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, true, false, false, false, false, false, true, false, false, false,
+                true, 0);
+    static_cast<void>(module.takeRefreshPending());
+
+    auto processes = std::make_shared<FakeProcesses>();
+    module.m_processStartTime = [processes](int pid)
+    {
+        return processes->startTime(pid);
+    };
+
+    module.noteContainerFileEvent("abc", "/etc/passwd", 10, LATE_EVENT_NS);
+    module.noteContainerFileEvent("def", "/home/x/passwd", 11, LATE_EVENT_NS);
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "the change may not be final yet";
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_ACCOUNTS}}))
+            << "def's file is not /etc/passwd";
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "once";
+
+    // A group added by a package's install script is read while apt runs; the
+    // install's end reads the packages.
+    processes->set(20, 2);
+    module.noteContainerFileEvent("mno", "/var/lib/dpkg/lock-frontend", 20, LATE_EVENT_NS);
+    module.noteContainerFileEvent("mno", "/etc/group", 21, LATE_EVENT_NS);
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"mno", CB_CLASS_ACCOUNTS}}));
+    processes->exit(20);
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"mno", CB_CLASS_PACKAGES | CB_CLASS_SERVICES}}));
+
+    // The system record's file, through the link /etc/os-release usually is.
+    module.noteContainerFileEvent("pqr", "/usr/lib/os-release", 30, LATE_EVENT_NS);
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"pqr", CB_CLASS_OS}}));
+
+    module.destroy();
+    module.m_processStartTime = processStartTime;
+    module.m_freshnessFileWait = std::chrono::seconds{2};
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
+TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerScanForHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+
+    std::mutex walkedMutex;
+    std::vector<std::vector<std::string>> walked;
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("abc", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+    containerScanForHook = [&](const std::vector<std::string>& ids)
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        walked.push_back(ids);
+        return static_cast<int>(ids.size());
+    };
+    containerScanHook = [](cb_dbsync_row_sink_t, cb_container_status_sink_t, void*)
+    {
+        return 0;
+    };
+
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    // With no holders the thread sleeps until the wait ends.
+    module.m_freshnessFileWait = std::chrono::milliseconds{300};
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 100,
+                false, false, false, false, false, false, false, false, false, false, true, false, false, false,
+                true, 100);
+    // No real eBPF engine in a unit test; the poller has tests of its own.
+    module.m_freshnessPollerEnabled = false;
+
+    std::thread worker {[] { Syscollector::instance().start(); }};
+    std::this_thread::sleep_for(std::chrono::seconds{1});
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        walked.clear(); // the start-up pass
+    }
+
+    module.noteContainerFileEvent("abc", "/etc/passwd", 10, LATE_EVENT_NS);
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        EXPECT_TRUE(walked.empty()) << "not before the wait ends";
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{550});
+    module.destroy();
+
+    if (worker.joinable())
+    {
+        worker.join();
+    }
+
+    std::lock_guard<std::mutex> lock(walkedMutex);
+    EXPECT_EQ(walked, (std::vector<std::vector<std::string>> {{"abc"}}));
+    module.m_freshnessPollerEnabled = true;
+    module.m_freshnessFileWait = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif

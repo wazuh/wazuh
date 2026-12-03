@@ -70,6 +70,89 @@ inline const std::vector<std::string>& packageLockNames()
     return false;
 }
 
+/// The files a container's users and groups are read from.
+inline const std::vector<std::string>& accountFilePaths()
+{
+    static const std::vector<std::string> paths {"/etc/passwd", "/etc/group"};
+    return paths;
+}
+
+/// Their file names, for the kernel's name filter.
+inline const std::vector<std::string>& accountFileNames()
+{
+    static const std::vector<std::string> names {"passwd", "group"};
+    return names;
+}
+
+/// Whether an event at `path`, inside a container, is on an account file.
+/// Exact, as for the locks.
+[[nodiscard]] inline bool isAccountFilePath(const std::string& path)
+{
+    for (const auto& file : accountFilePaths())
+    {
+        if (path == file)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/// The files a container's system record is read from. /etc/os-release is
+/// usually a link to the other, and events report the path it resolves to.
+inline const std::vector<std::string>& osReleaseFilePaths()
+{
+    static const std::vector<std::string> paths {"/etc/os-release", "/usr/lib/os-release"};
+    return paths;
+}
+
+/// Their file name, for the kernel's name filter.
+inline const std::vector<std::string>& osReleaseFileNames()
+{
+    static const std::vector<std::string> names {"os-release"};
+    return names;
+}
+
+/// Whether an event at `path`, inside a container, is on an os-release file.
+[[nodiscard]] inline bool isOsReleaseFilePath(const std::string& path)
+{
+    for (const auto& file : osReleaseFilePaths())
+    {
+        if (path == file)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+/// The names the kernel lets through: the package locks when packages are
+/// collected, the account files when users or groups are, os-release when the
+/// system record is.
+[[nodiscard]] inline std::vector<std::string> freshnessFileNames(bool packages, bool accounts, bool os)
+{
+    std::vector<std::string> names;
+
+    if (packages)
+    {
+        names = packageLockNames();
+    }
+
+    if (accounts)
+    {
+        names.insert(names.end(), accountFileNames().begin(), accountFileNames().end());
+    }
+
+    if (os)
+    {
+        names.insert(names.end(), osReleaseFileNames().begin(), osReleaseFileNames().end());
+    }
+
+    return names;
+}
+
 /// The start time, in clock ticks since boot, from a /proc/<pid>/stat line;
 /// nothing when the process has exited (zombie or dead) or the line does not
 /// parse.
@@ -143,9 +226,12 @@ inline void mergeContainerTables(ContainerTables& into, const ContainerTables& f
 
 /// Which processes hold each container's package lock, and when the container
 /// is due a refresh: when one of them exits, its transaction complete. A holder
-/// that never exits holds back no other transaction. A container reported
-/// changed without a lock event (events lost, or a container seen only after
-/// it started writing) is due at once. Liveness is passed in.
+/// that never exits holds back no other transaction. A change to a watched file
+/// is due a fixed wait after its first event, since every event comes before
+/// its change is final. A container reported changed without an event
+/// (events lost, or a container seen only after it started writing) is due at
+/// once. Each due container carries the tables to re-read. Liveness is passed
+/// in.
 class LockHolders
 {
     public:
@@ -157,6 +243,11 @@ class LockHolders
         void setHolderClasses(unsigned classes)
         {
             m_holderClasses = classes;
+        }
+
+        void setFileWait(Clock::duration wait)
+        {
+            m_fileWait = wait;
         }
 
         /// A process opened one of the container's package locks. No start
@@ -174,6 +265,20 @@ class LockHolders
             entry.holders.insert({pid, *startTime});
         }
 
+        /// A watched file behind `classes` changed or is about to. Later events
+        /// before the wait ends are read by the same refresh.
+        void fileChanged(const std::string& containerId, unsigned classes, Clock::time_point currentTime)
+        {
+            auto& entry = m_entries[containerId];
+
+            if (!entry.changeAt)
+            {
+                entry.changeAt = currentTime + m_fileWait;
+            }
+
+            entry.waiting |= classes;
+        }
+
         /// Due on the next take for `classes`, whoever holds the lock.
         void markChanged(const std::string& containerId, unsigned classes)
         {
@@ -182,7 +287,8 @@ class LockHolders
 
         /// The containers to refresh now, each with the tables to re-read. One
         /// `isAdmitted` refuses is dropped: its refresh would report nothing.
-        ContainerTables takeDue(const IsAlive& isAlive, const IsAdmitted& isAdmitted)
+        ContainerTables takeDue(const IsAlive& isAlive, const IsAdmitted& isAdmitted,
+                                Clock::time_point currentTime = Clock::now())
         {
             ContainerTables due;
 
@@ -203,6 +309,13 @@ class LockHolders
                     }
                 }
 
+                if (entry.changeAt && *entry.changeAt <= currentTime)
+                {
+                    entry.changeAt.reset();
+                    entry.pending |= entry.waiting;
+                    entry.waiting = 0;
+                }
+
                 const unsigned classes = entry.pending | (entry.due ? m_holderClasses : 0u);
                 entry.pending = 0;
                 entry.due = false;
@@ -212,7 +325,7 @@ class LockHolders
                     due[it->first] = classes;
                 }
 
-                if (entry.holders.empty())
+                if (entry.holders.empty() && !entry.changeAt)
                 {
                     it = m_entries.erase(it);
                 }
@@ -238,6 +351,24 @@ class LockHolders
             return false;
         }
 
+        /// When the earliest account wait ends, if any.
+        [[nodiscard]] std::optional<Clock::time_point> nextDeadline() const
+        {
+            std::optional<Clock::time_point> next;
+
+            for (const auto& entry : m_entries)
+            {
+                const auto& changeAt = entry.second.changeAt;
+
+                if (changeAt && (!next || *changeAt < *next))
+                {
+                    next = changeAt;
+                }
+            }
+
+            return next;
+        }
+
         void clear()
         {
             m_entries.clear();
@@ -248,6 +379,9 @@ class LockHolders
         {
             /// Every process holding the lock, by (pid, start time).
             std::set<std::pair<int, std::uint64_t>> holders;
+            /// When the changed files are read again, and their tables.
+            std::optional<Clock::time_point>        changeAt;
+            unsigned                                waiting {0};
             /// A transaction ended; its tables are due on the next take.
             bool                                    due {false};
             /// Tables due on the next take, whoever holds the lock.
@@ -256,6 +390,7 @@ class LockHolders
 
         std::map<std::string, Entry> m_entries;
         unsigned                     m_holderClasses {~0u};
+        Clock::duration              m_fileWait {std::chrono::seconds {2}};
 };
 
 #endif // _CONTAINER_FRESHNESS_HPP
