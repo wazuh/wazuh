@@ -13,6 +13,8 @@
 #include <cmocka.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
 
 #include "../analysisd/cleanevent.h"
 
@@ -36,6 +38,44 @@ static int test_teardown(void **state) {
     os_free(lf);
 
     return OS_SUCCESS;
+}
+
+/* lf->log must stay inside the copy of the line it parses: between its first byte and its terminator. */
+static void assert_log_in_bounds(const Eventinfo *lf) {
+    const size_t len = strlen(lf->full_log);
+    const char *log_begin = lf->full_log + len + 1;
+    const char *log_end = log_begin + len;
+
+    assert_non_null(lf->log);
+    assert_in_range((uintptr_t)lf->log, (uintptr_t)log_begin, (uintptr_t)log_end);
+}
+
+/* Parse a local syslog line and check the text left after the [ID ...] tag. A NULL program_name is not checked. */
+static void check_id_tag(Eventinfo *lf, const char *line, const char *program_name, const char *expected_log) {
+    char *msg;
+    os_calloc(OS_BUFFER_SIZE, sizeof(char), msg);
+    snprintf(msg, OS_BUFFER_SIZE, "1:/var/log/syslog:%s", line);
+
+    int value = OS_CleanMSG(msg, lf);
+
+    os_free(msg);
+
+    assert_int_equal(value, 0);
+    assert_string_equal(lf->full_log, line);
+    if (program_name) {
+        assert_string_equal(lf->program_name, program_name);
+    }
+    assert_log_in_bounds(lf);
+    assert_string_equal(lf->log, expected_log);
+}
+
+/* Free what OS_CleanMSG allocated in an Eventinfo created inside a test. */
+static void free_event(Eventinfo *lf) {
+    os_free(lf->full_log);
+    os_free(lf->location);
+    os_free(lf->agent_id);
+    os_free(lf->hostname);
+    os_free(lf);
 }
 
 /* Tests */
@@ -670,6 +710,254 @@ static void test_OS_CleanMSG_xferlog_timestamp(void **state){
     os_free(msg);
 }
 
+/* [ID n facility.severity] tag: the line ends at the closing bracket */
+
+static void test_OS_CleanMSG_id_tag_ends_line_program_pid(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_program(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_program_no_space(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd:[ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_program_pid_no_space(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]:[ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_program_pid_no_colon(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123] [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_no_hostname(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 sshd: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_aix_program(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host |auth:info sshd: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_aix_program_pid(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host |auth:info sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_aix_no_program(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host |auth:info [ID 123 auth.notice]", NULL, "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_empty_tag(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID ]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_year_timestamp(void **state) {
+    check_id_tag(*state, "2015 Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_proftpd_timestamp(void **state) {
+    check_id_tag(*state, "2015-04-16 21:51:02,805 host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_syslog_ng_timestamp(void **state) {
+    check_id_tag(*state, "2007-06-14T15:48:55-04:00 host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_iso8601_timestamp(void **state) {
+    check_id_tag(*state, "2021-04-06T14:54:34.255Z host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_macos_timestamp(void **state) {
+    check_id_tag(*state, "2021-04-21 10:16:09.404756-0700 host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_ends_line_umlaut_month(void **state) {
+    check_id_tag(*state, "M\xc3\xa4r 02 17:30:52 host sshd[123]: [ID 123 auth.notice]", "sshd", "");
+}
+
+/* [ID n facility.severity] tag: what follows the closing bracket */
+
+static void test_OS_CleanMSG_id_tag_no_space_after(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice]x", "sshd", "x");
+}
+
+static void test_OS_CleanMSG_id_tag_no_space_after_long(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice]LOG BODY", "sshd", "LOG BODY");
+}
+
+static void test_OS_CleanMSG_id_tag_space_after(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice] x", "sshd", "x");
+}
+
+static void test_OS_CleanMSG_id_tag_space_ends_line(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice] ", "sshd", "");
+}
+
+static void test_OS_CleanMSG_id_tag_two_spaces_after(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice]  x", "sshd", " x");
+}
+
+/* [ID n facility.severity] tag: no closing bracket */
+
+static void test_OS_CleanMSG_id_tag_not_closed(void **state) {
+    check_id_tag(*state, "Nov 19 10:00:00 host sshd[123]: [ID 123 auth.notice", "sshd", "[ID 123 auth.notice");
+}
+
+/* Lines that end right after each token OS_CleanMSG recognises */
+
+static void test_OS_CleanMSG_line_ends_after_token(void **state) {
+    const char *lines[] = {
+        /* Timestamps */
+        "Dec 29 10:00:01 ",
+        "Dec 29 10:00:01  ",
+        "M\xc3\xa4r 02 17:30:52 ",
+        "M\xc3\xa4r 02 17:30:52  ",
+        "2015 Dec 29 10:00:01 ",
+        "2015 Dec 29 10:00:01  ",
+        "2015-04-16 21:51:02,805 ",
+        "2015-04-16 21:51:02,805  ",
+        "2007-06-14T15:48:55-04:00 ",
+        "2007-06-14T15:48:55-04:00        ",
+        "2021-04-06T14:54:34.25500000000Z ",
+        "2009-05-22T09:36:46.214994-07:00 ",
+        "2009-05-22T09:36:46.214994-07:00  ",
+        "2021-04-21 10:16:09.404756-0700 ",
+        "2021-04-21 10:16:09.404756-0700  ",
+        "Mon Apr 17 18:27:14 2006 1 ",
+        "Mon Apr 17 18:27:14 2006 1 6",
+        "01/28-09:13:16.240702  ",
+        "01/28-09:13:16.240702   ",
+        "01/28/1979-09:13:16.240702 ",
+        "01/28/1979-09:13:16.240702  ",
+        "[Fri Feb 11 18:06:35 2004]",
+        "[Fri Feb 11 18:06:35 2004] ",
+        "1140804070.368                  ",
+        "1140804070.368                   ",
+        /* OSX ASL entries */
+        "[Time 2006.12.28 15:53:55 UTC]",
+        "[Time 2006.12.28 15:53:55 UTC] [",
+        "[Time 2006.12.28 15:53:55 UTC] [Sender ",
+        "[Time 2006.12.28 15:53:55 UTC] [Sender sshd",
+        "[Time 2006.12.28 15:53:55 UTC] [Sender sshd]",
+        "[Time 2006.12.28 15:53:55 UTC] [Message ",
+        "[Time 2006.12.28 15:53:55 UTC] [Message error",
+        "[Time 2006.12.28 15:53:55 UTC] [Message error]",
+        "[Time 2006.12.28 15:53:55 UTC] [Host ",
+        "[Time 2006.12.28 15:53:55 UTC] [Host hostname",
+        "[Time 2006.12.28 15:53:55 UTC] [Host hostname]",
+        /* Hostname and program name */
+        "Dec 29 10:00:01 host",
+        "Dec 29 10:00:01 host ",
+        "Dec 29 10:00:01 host sshd",
+        "Dec 29 10:00:01 host sshd:",
+        "Dec 29 10:00:01 host sshd: ",
+        "Dec 29 10:00:01 host sshd[",
+        "Dec 29 10:00:01 host sshd[1",
+        "Dec 29 10:00:01 host sshd[1]",
+        "Dec 29 10:00:01 host sshd[1]:",
+        "Dec 29 10:00:01 host sshd[1]: ",
+        "Dec 29 10:00:01 host sshd[1] ",
+        /* No hostname */
+        "Dec 29 10:00:01 sshd:",
+        "Dec 29 10:00:01 sshd: ",
+        /* AIX */
+        "Dec 29 10:00:01 host |",
+        "Dec 29 10:00:01 host |a",
+        "Dec 29 10:00:01 host |auth",
+        "Dec 29 10:00:01 host |auth:",
+        "Dec 29 10:00:01 host |auth:info",
+        "Dec 29 10:00:01 host |auth:info ",
+        "Dec 29 10:00:01 host |auth:info sshd",
+        "Dec 29 10:00:01 host |auth:info sshd:",
+        "Dec 29 10:00:01 host |auth:info sshd: ",
+        "Dec 29 10:00:01 host |auth:info sshd[",
+        "Dec 29 10:00:01 host |auth:info sshd[1",
+        "Dec 29 10:00:01 host |auth:info sshd[1]",
+        "Dec 29 10:00:01 host |auth:info sshd[1]:",
+        "Dec 29 10:00:01 host |auth:info sshd[1]: ",
+        /* Opening of the [ID ...] tag */
+        "Dec 29 10:00:01 host sshd[1]: [",
+        "Dec 29 10:00:01 host sshd[1]: [I",
+        "Dec 29 10:00:01 host sshd[1]: [ID",
+        "Dec 29 10:00:01 host sshd[1]: [ID ",
+        "Dec 29 10:00:01 host sshd[1]: [ID 123",
+        "Dec 29 10:00:01 host sshd[1]: [ID 123 ",
+        "Dec 29 10:00:01 host sshd[1]: [ID 123 auth.notice",
+        NULL
+    };
+
+    for (int i = 0; lines[i]; i++) {
+        Eventinfo *lf;
+        char *msg;
+
+        os_calloc(1, sizeof(Eventinfo), lf);
+        os_calloc(OS_BUFFER_SIZE, sizeof(char), msg);
+        snprintf(msg, OS_BUFFER_SIZE, "1:/var/log/syslog:%s", lines[i]);
+
+        int value = OS_CleanMSG(msg, lf);
+
+        os_free(msg);
+
+        if (value != 0) {
+            fail_msg("OS_CleanMSG failed for '%s'", lines[i]);
+        }
+
+        const size_t len = strlen(lines[i]);
+        const char *log_begin = lf->full_log + len + 1;
+
+        if (strcmp(lf->full_log, lines[i]) != 0 || lf->log < log_begin || lf->log > log_begin + len) {
+            fail_msg("log out of bounds for '%s'", lines[i]);
+        }
+
+        free_event(lf);
+    }
+}
+
+/* Agent locations that end right after each token OS_CleanMSG recognises */
+
+static void test_OS_CleanMSG_location_ends_after_token(void **state) {
+    const struct {
+        const char *input;
+        const char *location;
+        const char *hostname;
+    } locations[] = {
+        { "[015]", "", "" },
+        { "[015] ", "", "" },
+        { "[015] (", "(", "" },
+        { "[015] (agent", "(agent", "" },
+        { "[015] (agent)", "(agent)", "agent" },
+        { "[015] (agent) ", "(agent) ", "agent" },
+        { "[015] (agent) any", "(agent) any", "agent" },
+        { "[015] (agent) any->", "(agent) any->", "agent" },
+        { NULL, NULL, NULL }
+    };
+
+    for (int i = 0; locations[i].input; i++) {
+        Eventinfo *lf;
+        char *msg;
+
+        os_calloc(1, sizeof(Eventinfo), lf);
+        os_calloc(OS_BUFFER_SIZE, sizeof(char), msg);
+        snprintf(msg, OS_BUFFER_SIZE, "1:%s:payload", locations[i].input);
+
+        int value = OS_CleanMSG(msg, lf);
+
+        os_free(msg);
+
+        if (value != 0) {
+            fail_msg("OS_CleanMSG failed for location '%s'", locations[i].input);
+        }
+
+        assert_string_equal(lf->agent_id, "015");
+        assert_string_equal(lf->log, "payload");
+        assert_string_equal(lf->location, locations[i].location);
+        assert_string_equal(lf->hostname, locations[i].hostname);
+
+        free_event(lf);
+    }
+}
+
 void test_extract_module_from_message(void ** state) {
     char message[32] = "1:/var/log/demo.log:Hello world";
 
@@ -759,6 +1047,30 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_suricata_timestamp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_snort_timestamp, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_CleanMSG_xferlog_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_program_pid, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_program, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_program_no_space, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_program_pid_no_space, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_program_pid_no_colon, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_no_hostname, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_aix_program, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_aix_program_pid, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_aix_no_program, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_empty_tag, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_year_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_proftpd_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_syslog_ng_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_iso8601_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_macos_timestamp, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_ends_line_umlaut_month, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_no_space_after, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_no_space_after_long, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_space_after, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_space_ends_line, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_two_spaces_after, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_CleanMSG_id_tag_not_closed, test_setup, test_teardown),
+        cmocka_unit_test(test_OS_CleanMSG_line_ends_after_token),
+        cmocka_unit_test(test_OS_CleanMSG_location_ends_after_token),
 
         // Test extract_module_from_message
         cmocka_unit_test(test_extract_module_from_message),
