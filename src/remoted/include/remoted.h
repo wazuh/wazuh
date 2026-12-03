@@ -154,14 +154,44 @@ int validate_control_msg(const keyentry* key,
 /* Assign a group to an agent without group */
 cJSON* assign_group_to_agent(const char* agent_id, const char* md5);
 
+/* Why a legacy frame was refused, or what was wrong with what it carried. Each reason has its own
+ * throttle in rem_log_rejected_frame(). */
+typedef enum {
+    REM_REJECT_FORMAT,     /* "!<id>!" header not terminated */
+    REM_REJECT_ID,         /* the claimed ID is not registered for the source address */
+    REM_REJECT_SOURCE,     /* no ID in the frame, and the source address is no agent's */
+    REM_REJECT_EMPTY,      /* nothing after the header */
+    REM_REJECT_DECRYPT,    /* did not decrypt with the key it claims */
+    REM_REJECT_SIZE,       /* TCP length prefix above the maximum message size */
+    REM_REJECT_KEY_IN_USE, /* authenticated, but the agent already has a live session elsewhere */
+    REM_REJECT_STALE,      /* authenticated, not ahead of the stored counters, on a connection that is not the session's */
+    REM_REJECT_LENGTH,     /* authenticated, decrypted to more than the maximum message size */
+    REM_REJECT_CONTROL,    /* authenticated control frame that did not validate */
+    REM_REJECT_REQUEST,    /* authenticated request answer with no payload separator */
+    REM_REJECT_KEEPALIVE,  /* authenticated keep-alive with no line break */
+    REM_REJECT_REASONS
+} rem_reject_reason_t;
+
+/**
+ * @brief Log why a legacy frame was refused, at most one WARNING per reason every 90 seconds.
+ *
+ * The first occurrence of a reason is a WARNING at once. The others in the window go to debug level and
+ * are counted into the next WARNING of that reason.
+ *
+ * @param reason Which throttle the line belongs to.
+ * @param format printf-style format of the line.
+ */
+void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
 // Initialize request module
 void req_init();
 
 // Request sender
 void req_sender(int peer, char* buffer, ssize_t length);
 
-// Save request data (ack or response). Return 0 on success or -1 on error.
-int req_save(const char* counter, const char* buffer, size_t length);
+// Save request data (ack or response) sent by an agent. Return 0 on success, or -1 if no request with
+// that counter is waiting for an answer from that agent.
+int req_save(const char* agent_id, const char* counter, const char* buffer, size_t length);
 
 /**
  * @brief Send a request to an agent and synchronously wait for its ack/response.

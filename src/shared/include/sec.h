@@ -206,6 +206,22 @@ int OS_AddSocket(keystore * keys, unsigned int i, int sock);
 int OS_DeleteSocket(keystore * keys, int sock);
 
 /**
+ * @brief Delete a socket number from the keystore only while it is bound to one agent.
+ *
+ * The owner of a socket number is whoever the socket map names for it. A number read earlier from an
+ * agent's entry may have been closed and handed to another connection since: this deletes it only if
+ * the map still names that agent.
+ *
+ * @param keys Keystore.
+ * @param sock Socket number.
+ * @param id ID of the agent the socket is expected to belong to.
+ * @param owned Called with the socket number, the socket map locked, before the binding is removed.
+ *              May be NULL. It must not call back into the keystore.
+ * @return 0 if the socket was bound to that agent and was deleted, -1 otherwise.
+ */
+int OS_DeleteSocketOwnedBy(keystore * keys, int sock, const char * id, void (*owned)(int sock));
+
+/**
  * @brief Get agent's network protocol from keystore given its agent id
  *
  * @param keys Contains information related with the agents

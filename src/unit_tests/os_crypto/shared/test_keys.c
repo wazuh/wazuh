@@ -647,9 +647,115 @@ void test_move_netdata_replaced_key_keeps_rids_counters(void **state)
     assert_int_equal(reloaded.entry.sock, 7);
 }
 
+/* OS_DeleteSocketOwnedBy(): a socket number is deleted only while the map binds it to the agent */
+
+static int owned_calls = 0;
+static int owned_sock = -1;
+
+static void owned_callback(int sock)
+{
+    owned_calls++;
+    owned_sock = sock;
+}
+
+static void socket_store_init(netdata_store *store, int sock)
+{
+    netdata_store_init(store, "key", 0, 0, sock);
+    w_mutex_init(&store->keys.keytree_sock_mutex, NULL);
+    w_mutex_init(&store->entry.mutex, NULL);
+    store->entry.conflict_ts = 5;
+    assert_non_null(rbtree_insert(store->keys.keytree_sock, "7", &store->entry));
+    owned_calls = 0;
+    owned_sock = -1;
+}
+
+static void expect_socket_lookup(netdata_store *store, const char *strsock, keyentry *found)
+{
+    expect_value(__wrap_rbtree_get, tree, store->keys.keytree_sock);
+    expect_string(__wrap_rbtree_get, key, strsock);
+    will_return(__wrap_rbtree_get, found);
+}
+
+void test_OS_DeleteSocketOwnedBy_deletes_the_agents_socket(void **state)
+{
+    (void)state;
+    netdata_store store;
+
+    socket_store_init(&store, 7);
+    expect_socket_lookup(&store, "7", &store.entry);
+
+    assert_int_equal(OS_DeleteSocketOwnedBy(&store.keys, 7, "001", owned_callback), 0);
+
+    // The callback ran once, for that socket, and the entry no longer names it
+    assert_int_equal(owned_calls, 1);
+    assert_int_equal(owned_sock, 7);
+    assert_int_equal(store.entry.sock, -1);
+    assert_int_equal(store.entry.conflict_ts, 0);
+    assert_int_equal(rbtree_delete(store.keys.keytree_sock, "7"), 0);
+
+    rbtree_destroy(store.keys.keytree_sock);
+}
+
+void test_OS_DeleteSocketOwnedBy_keeps_the_entry_bound_to_another_socket(void **state)
+{
+    (void)state;
+    netdata_store store;
+
+    // The agent already moved to socket 9: socket 7 is its previous connection, still in the map
+    socket_store_init(&store, 9);
+    expect_socket_lookup(&store, "7", &store.entry);
+
+    assert_int_equal(OS_DeleteSocketOwnedBy(&store.keys, 7, "001", owned_callback), 0);
+
+    assert_int_equal(owned_calls, 1);
+    assert_int_equal(store.entry.sock, 9);
+    assert_int_equal(store.entry.conflict_ts, 5);
+
+    rbtree_destroy(store.keys.keytree_sock);
+}
+
+void test_OS_DeleteSocketOwnedBy_leaves_another_agents_socket(void **state)
+{
+    (void)state;
+    netdata_store store;
+
+    socket_store_init(&store, 7);
+    expect_socket_lookup(&store, "7", &store.entry);
+
+    // The number was closed and taken by agent 001 since it was read from agent 002's entry
+    assert_int_equal(OS_DeleteSocketOwnedBy(&store.keys, 7, "002", owned_callback), -1);
+
+    assert_int_equal(owned_calls, 0);
+    assert_int_equal(store.entry.sock, 7);
+    assert_int_equal(rbtree_delete(store.keys.keytree_sock, "7"), 1);
+
+    rbtree_destroy(store.keys.keytree_sock);
+}
+
+void test_OS_DeleteSocketOwnedBy_unknown_socket(void **state)
+{
+    (void)state;
+    netdata_store store;
+
+    socket_store_init(&store, 7);
+    expect_socket_lookup(&store, "8", NULL);
+
+    assert_int_equal(OS_DeleteSocketOwnedBy(&store.keys, 8, "001", owned_callback), -1);
+
+    assert_int_equal(owned_calls, 0);
+    assert_int_equal(store.entry.sock, 7);
+
+    rbtree_destroy(store.keys.keytree_sock);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
+        // Tests OS_DeleteSocketOwnedBy
+        cmocka_unit_test(test_OS_DeleteSocketOwnedBy_deletes_the_agents_socket),
+        cmocka_unit_test(test_OS_DeleteSocketOwnedBy_keeps_the_entry_bound_to_another_socket),
+        cmocka_unit_test(test_OS_DeleteSocketOwnedBy_leaves_another_agents_socket),
+        cmocka_unit_test(test_OS_DeleteSocketOwnedBy_unknown_socket),
         // Tests OS_IsAllowedID
         cmocka_unit_test(test_OS_IsAllowedID_id_NULL),
         cmocka_unit_test(test_OS_IsAllowedID_entry_NULL),

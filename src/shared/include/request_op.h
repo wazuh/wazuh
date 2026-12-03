@@ -21,6 +21,7 @@ typedef struct req_node_t {
     int sock;
     char *counter;
     char *target;
+    char *agent_id; ///< Who the request was sent to and may answer it; NULL until the requester sets it
     char *buffer;
     size_t length;
     pthread_mutex_t mutex;

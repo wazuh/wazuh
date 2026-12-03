@@ -243,14 +243,14 @@ int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, c
         char * payload = NULL;
 
         if (payload = strchr(counter, ' '), !payload) {
-            merror("Request control format error.");
+            rem_log_rejected_frame(REM_REJECT_REQUEST, "Request control format error from agent ID '%s'.", key->id);
             mdebug2("r_msg = \"%s\"", r_msg);
             return -1;
         }
 
         *(payload++) = '\0';
 
-        req_save(counter, payload, msg_length - (payload - r_msg));
+        req_save(key->id, counter, payload, msg_length - (payload - r_msg));
         rem_inc_recv_ctrl_request();
         return 0;  // Don't queue HC_REQUEST messages
     }
@@ -311,7 +311,7 @@ int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, c
             for (clean++; (end = strchr(clean, '\n')); clean = end + 1);
             *clean = '\0';
         } else {
-            mwarn("Invalid message from agent: '%s' (%s)", key->name, key->id);
+            rem_log_rejected_frame(REM_REJECT_KEEPALIVE, "Invalid message from agent: '%s' (%s)", key->name, key->id);
             return -1;
         }
 

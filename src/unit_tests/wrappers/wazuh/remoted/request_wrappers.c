@@ -17,7 +17,8 @@
 #include <stdint.h>
 #include "request_wrappers.h"
 
-int __wrap_req_save(const char * counter, const char * buffer, size_t length) {
+int __wrap_req_save(const char * agent_id, const char * counter, const char * buffer, size_t length) {
+    check_expected(agent_id);
     check_expected(counter);
     check_expected(buffer);
     check_expected(length);

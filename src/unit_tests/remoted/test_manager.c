@@ -35,6 +35,7 @@
 #include "manager.c"
 
 int lookfor_agent_group(const char *agent_id, char *msg, char **r_group, int* wdb_sock);
+void rem_reject_log_reset(void);
 
 /* Wrapper for get_cluster_name */
 char* __wrap_get_cluster_name(void) {
@@ -4005,6 +4006,7 @@ void test_validate_control_msg_hc_request_success(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    expect_string(__wrap_req_save, agent_id, "001");
     expect_string(__wrap_req_save, counter, "5");
     expect_string(__wrap_req_save, buffer, "test_payload");
     expect_value(__wrap_req_save, length, 12);
@@ -4035,7 +4037,8 @@ void test_validate_control_msg_hc_request_error(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
-    expect_string(__wrap__merror, formatted_msg, "Request control format error.");
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    expect_string(__wrap__mwarn, formatted_msg, "Request control format error from agent ID '001'.");
     expect_string(__wrap__mdebug2, formatted_msg, "r_msg = \"req \"");
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
@@ -4163,6 +4166,7 @@ void test_validate_control_msg_invalid_msg(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     expect_string(__wrap__mwarn, formatted_msg, "Invalid message from agent: 'agent1' (001)");
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
@@ -4188,6 +4192,7 @@ void test_validate_control_msg_invalid_msg_2(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     expect_string(__wrap__mwarn, formatted_msg, "Invalid message from agent: 'agent1' (001)");
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
