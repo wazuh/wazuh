@@ -19,6 +19,7 @@
 
 #include "manager_config/manager_config.hpp"
 #include "yamlToJson.hpp"
+#include "yamlTwins.hpp"
 
 namespace
 {
@@ -102,175 +103,6 @@ namespace
         return text + std::string(2 * static_cast<std::size_t>(keys), ' ') + "leaf: 1\n";
     }
 
-    /// The YAML twin of a valid XML vector: the same raw document, written in YAML.
-    struct Twin
-    {
-        std::string name;
-        std::string text;
-    };
-
-    std::vector<Twin> twins()
-    {
-        return {
-            {"auth-port-without-legacy-enrollment", R"(
-remote:
-  legacy:
-    port: 1514
-auth:
-  legacy_enrollment: false
-  port: 1514
-cluster:
-  key: "0123456789abcdef0123456789abcdef"
-indexer:
-  hosts:
-    - "https://127.0.0.1:9200"
-)"},
-            {"durations-as-integers", R"(
-global:
-  agents_disconnection_time: 900
-wdb:
-  backup:
-    global:
-      enabled: false
-      interval: 3600
-      max_files: 1
-task-manager:
-  task_ttl: 0
-cluster:
-  key: "0123456789abcdef0123456789abcdef"
-indexer:
-  hosts:
-    - "https://127.0.0.1:9200"
-)"},
-            {"generated-manager", R"(
-global:
-  agents_disconnection_time: "15m"
-logging:
-  log_format:
-    - "plain"
-remote:
-  https:
-    port: 1517
-    bind_addr: "0.0.0.0"
-    global_prefix: "/wazuh-manager/"
-    certificate: "/etc/wazuh-manager/certs/remoted.pem"
-    key: "/etc/wazuh-manager/certs/remoted-key.pem"
-    ca_certificate: "/etc/wazuh-manager/certs/root-ca.pem"
-  legacy:
-    enabled: true
-    port: 1514
-    protocol:
-      - "tcp"
-    local_ip: "0.0.0.0"
-    queue_size: 131072
-  agents:
-    allow_higher_versions: false
-vulnerability-detection:
-  enabled: true
-  feed-update-interval: "60m"
-indexer:
-  hosts:
-    - "https://127.0.0.1:9200"
-  ssl:
-    certificate_authorities:
-      - "/etc/wazuh-manager/certs/indexer-ca.pem"
-auth:
-  disabled: false
-  port: 1515
-  use_source_ip: false
-  purge: true
-  use_password: true
-  ciphers: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
-  ssl_verify_host: false
-  ssl_manager_cert: "/etc/wazuh-manager/certs/remoted.pem"
-  ssl_manager_key: "/etc/wazuh-manager/certs/remoted-key.pem"
-cluster:
-  name: "wazuh"
-  node_name: "node01"
-  node_type: "master"
-  key: "0123456789abcdef0123456789abcdef"
-  port: 1516
-  bind_addr: "127.0.0.1"
-  nodes:
-    - "127.0.0.1"
-  hidden: false
-)"},
-            {"hosts-and-limits", R"(
-global:
-  agents_disconnection_time: "999w"
-remote:
-  legacy:
-    rids_closing_time: 999999999
-  https:
-    max_body_size: "1G"
-wdb:
-  backup:
-    global:
-      interval: "0009999d"
-vulnerability-detection:
-  feed-update-interval: "9999999m"
-cluster:
-  key: "0123456789abcdef0123456789abcdef"
-  bind_addr: "wazuh_master.example.com"
-  nodes:
-    - "wazuh_master"
-indexer:
-  hosts:
-    - "https://indexer-1.example.com:9200"
-    - "http://10.0.0.5:9200/"
-    - "https://[fd00::5]:9200"
-)"},
-            {"https-optional-set", R"(
-remote:
-  https:
-    ca: "etc/certs/root-ca.pem"
-    verification_mode: "full"
-    ciphers: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256"
-    groups: "X25519:P-256:P-384:P-521"
-    max_body_size: "2M"
-    dual_stack: true
-    enroll_rate_limit: 500
-    cacerts_rate_limit: 0
-  legacy:
-    protocol:
-      - "tcp"
-      - "udp"
-    rids_closing_time: "2h"
-cluster:
-  key: "0123456789abcdef0123456789abcdef"
-indexer:
-  hosts:
-    - "https://127.0.0.1:9200"
-  ssl:
-    verify_certificates: false
-)"},
-            {"ip-addresses", R"(
-remote:
-  https:
-    bind_addr: "::"
-    global_prefix: "/wazuh-manager/"
-  legacy:
-    local_ip: "::ffff:10.0.0.1"
-cluster:
-  key: "0123456789abcdef0123456789abcdef"
-  bind_addr: "localhost"
-indexer:
-  hosts:
-    - "https://127.0.0.1:9200"
-)"},
-            {"minimal-valid", CLUSTER + INDEXER},
-            {"prolog-cdata-entities", R"(
-cluster:
-  name: "a&b"
-  node_name: "node01"
-  key: "0123456789abcdef0123456789abcdef"
-indexer:
-  hosts:
-    - "https://127.0.0.1:9200"
-)"},
-        };
-    }
-
     /// A text the YAML loader rejects: the pointer of its first error, and a word that error's message contains.
     /// An empty word stands for a document-level rejection ("invalid YAML: line L, column C: ...").
     struct Rejected
@@ -330,7 +162,7 @@ indexer:
 
 TEST(YamlLoad, EveryTwinMatchesItsXmlVector)
 {
-    for (const auto& [name, text] : twins())
+    for (const auto& [name, text] : yaml_twins::twins())
     {
         manager_config::LoadOptions xml;
         xml.checkFiles = false;
@@ -361,7 +193,7 @@ TEST(YamlLoad, EveryRejectedTextFailsAsExpected)
 TEST(YamlLoad, ValidateAllAgreesWithTheLoader)
 {
     std::vector<std::pair<std::string, std::string>> texts;
-    for (const auto& twin : twins())
+    for (const auto& twin : yaml_twins::twins())
     {
         texts.emplace_back(twin.name, twin.text);
     }
