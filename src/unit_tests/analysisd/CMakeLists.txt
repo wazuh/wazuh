@@ -76,6 +76,9 @@ LIST(APPEND analysisd_flags "-Wl,--wrap,_mwarn -Wl,--wrap,_merror -Wl,--wrap,_os
 LIST(APPEND analysisd_names "test_same_different_loop")
 LIST(APPEND analysisd_flags "-W")
 
+LIST(APPEND analysisd_names "test_rule_ignore")
+LIST(APPEND analysisd_flags "-W")
+
 LIST(APPEND analysisd_names "test_logtest")
 LIST(APPEND analysisd_flags "-Wl,--wrap,ReadConfig -Wl,--wrap,_merror -Wl,--wrap,OS_BindUnixDomain -Wl,--wrap,OSHash_Create \
                              -Wl,--wrap,pthread_mutex_init -Wl,--wrap,_minfo -Wl,--wrap,_w_mutex_init -Wl,--wrap,w_create_thread \
@@ -113,7 +116,8 @@ LIST(APPEND analysisd_flags "-Wl,--wrap,ReadConfig -Wl,--wrap,_merror -Wl,--wrap
                              -Wl,--wrap,pthread_mutex_trylock -Wl,--wrap,OSHash_Get -Wl,--wrap,OSHash_Add \
                              -Wl,--wrap,OSList_CleanOnlyNodes -Wl,--wrap,w_analysisd_accumulate_free \
                              -Wl,--wrap,w_get_attr_val_by_name -Wl,--wrap,OS_GetElementsbyNode -Wl,--wrap,OS_ClearNode \
-                             -Wl,--wrap,OS_ClearXML -Wl,--wrap,OS_ReadXML -Wl,--wrap,Read_Rules -Wl,--wrap,Read_Alerts")
+                             -Wl,--wrap,OS_ClearXML -Wl,--wrap,OS_ReadXML -Wl,--wrap,Read_Rules -Wl,--wrap,Read_Alerts \
+                             -Wl,--wrap,w_rule_ignore_in_window")
 
 LIST(APPEND analysisd_names "test_logtest-config")
 LIST(APPEND analysisd_flags "-Wl,--wrap,get_nproc -Wl,--wrap,cJSON_CreateObject \

@@ -8,6 +8,7 @@
  */
 
 #include "logtest.h"
+#include "rule_ignore.h"
 #include "os_xml/os_xml.h"
 
 
@@ -339,18 +340,10 @@ int w_logtest_rulesmatching_phase(Eventinfo * lf, w_logtest_session_t * session,
             break;
         }
 
-        /* Check ignore time */
-        if (ruleinformation->ignore_time) {
-
-            if (ruleinformation->time_ignored == 0) {
-                ruleinformation->time_ignored = lf->generate_time;
-            } else if ((lf->generate_time - ruleinformation->time_ignored) < ruleinformation->ignore_time) {
-                /* If the current time - the time the rule was ignored is less than the time it should be ignored,
-                   do not alert again */
-                break;
-            } else {
-                ruleinformation->time_ignored = 0;
-            }
+        /* Check ignore time: inside the ignore window, do not alert again */
+        if (ruleinformation->ignore_time
+            && w_rule_ignore_in_window(ruleinformation, lf, W_IGNORE_EXPIRE_RESET)) {
+            break;
         }
 
         /* Check if we should ignore it */
