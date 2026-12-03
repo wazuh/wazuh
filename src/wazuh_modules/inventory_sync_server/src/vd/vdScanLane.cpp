@@ -194,8 +194,9 @@ namespace invsync::vd
             m_cv.notify_all();
         }
 
-        // A worker inside a scan finishes it (no cancellation point in VD); everything else exits
-        // promptly on the stop flag.
+        // A worker inside a scan finishes it (no cancellation point in VD); one inside an inventory
+        // flush finishes the flush and answers 503 without scanning; everything else exits promptly
+        // on the stop flag.
         for (auto& worker : m_workers)
         {
             if (worker.joinable())
@@ -521,6 +522,15 @@ namespace invsync::vd
             if (!documentsRejected && staging.status != 200)
             {
                 finish(staging.status, staging.body);
+                continue;
+            }
+
+            // The flush can wait on the indexer for a long time, and stop() may have been called
+            // meanwhile. Checked again before the scan, which has no cancellation point: stop() joins
+            // this worker. The inventory is stored, and the agent sends the session again.
+            if (m_stopping.load(std::memory_order_acquire))
+            {
+                finish(503, SHUTTING_DOWN_BODY);
                 continue;
             }
 
