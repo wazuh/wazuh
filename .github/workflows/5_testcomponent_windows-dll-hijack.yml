@@ -158,6 +158,8 @@ jobs:
           cp src/build/bin/*.exe src/exe_files/ || exit 1
           rm -f src/exe_files/*_test_tool.exe || exit 1
           rm -f src/exe_files/*_example.exe || exit 1
+          # We remove the executables that aren't distributed in the signed installer
+          rm -f src/exe_files/setup-*.exe || exit 1
           cp src/build/bin/*.dll src/exe_files/ 2>/dev/null || true
           cp src/build/lib/*.dll src/exe_files/ 2>/dev/null || true
 

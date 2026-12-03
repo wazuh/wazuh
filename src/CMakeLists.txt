@@ -308,6 +308,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
   message(STATUS "Compiler hardening: stack protector, _FORTIFY_SOURCE=2, full RELRO${WAZUH_HARDENING_PIE}")
 endif()
 
+# Stack protector for the Windows agent's own binaries.
+#
+# - Compile option only. On the link line GCC adds -lssp and every binary imports libssp-0.dll, which the MSI does
+#   not ship. Without it the runtime (__stack_chk_guard, __stack_chk_fail) comes from the C runtime of mingw-w64,
+#   statically, and only mingw-w64 11 or later has it. An older toolchain stops here instead of failing at link.
+# - After add_subdirectory(external), as above: the external dependencies build as before.
+# - Not in unit test or sanitizer builds, like the Linux block.
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows"
+   AND NOT UNIT_TEST
+   AND NOT FSANITIZE
+   AND NOT TSANITIZE)
+  include(CheckFunctionExists)
+  check_function_exists(__stack_chk_fail WAZUH_CRT_HAS_STACK_PROTECTOR)
+  if(NOT WAZUH_CRT_HAS_STACK_PROTECTOR)
+    message(FATAL_ERROR "The Windows agent needs mingw-w64 >= 11: its CRT provides the stack protector runtime.")
+  endif()
+  add_compile_options(-fstack-protector-strong)
+  message(STATUS "Compiler hardening: stack protector")
+endif()
+
 # Common modules (all targets)
 add_subdirectory(config)
 add_subdirectory(shared)
