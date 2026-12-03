@@ -16,11 +16,12 @@ relayed back to the agent IS the session result — no acks, no retransmission, 
   (one indexer connector per worker, group-commit bulk flushes), so two requests of the same agent
   can never be reordered.
 - **Synchronous vulnerability scanning**: sessions with option `VDFirst`/`VDSync` run through a
-  dedicated scan lane that executes the [Vulnerability Scanner](../vulnerability-scanner/README.md)
-  BEFORE indexing — a `200` guarantees the scan ran AND the inventory was flushed (on a node that
-  runs no scanner the inventory is indexed without a scan, and still answered `200`); a failed scan
-  answers `500` with nothing indexed; a still-downloading CVE feed, or a scanner enabled here but
-  still starting up, answers `503 + Retry-After` without processing.
+  dedicated scan lane that indexes their inventory first and then executes the
+  [Vulnerability Scanner](../vulnerability-scanner/README.md) — a `200` guarantees the scan ran AND
+  the inventory was flushed (on a node that runs no scanner the inventory is indexed without a scan,
+  and still answered `200`). The inventory stays indexed whatever the scan does: a failed scan
+  answers `500`, a stale `feed_offset` `409`, and a still-downloading CVE feed, or a scanner enabled
+  here but still starting up, `503 + Retry-After`; the agent re-sends the session for the scan.
 - **Agent deletion endpoint** (`POST /_internal/agents/delete`): manager-internal and UDS-local,
   called by the Task Manager's dispatcher to execute a durable deletion task that
   `wazuh-manager-authd` created when the agent was removed. It reaches every index holding
@@ -109,9 +110,10 @@ agent's documents). The situations an operator will recognize:
   [503 troubleshooting entry](configuration.md#requests-are-answered-503-under-load) for which
   option matches which gate. Sheds are expected backpressure: agents retry on their own.
 - **What does `Retry-After` mean?** Two `503`s carry it. One is the CVE feed still downloading, or
-  the vulnerability scanner enabled here but still starting up: vulnerability-detection sessions
-  are rejected *without processing* and the agent re-sends the same session after the given
-  seconds. The other is a by-query that ran out of its version-conflict allowance against a
+  the vulnerability scanner enabled here but still starting up: the vulnerability-detection session's
+  inventory is indexed, its scan is deferred, and the agent sends the same session again: between the
+  attempts of one synchronization it waits the larger of `Retry-After` and its own backoff, and once those
+  attempts are spent it sends the session on its next synchronization cycle. The other is a by-query that ran out of its version-conflict allowance against a
   competing writer. No other `503` carries it, including the one for a checksum read the indexer
   answered `5xx`: the agent's own backoff schedules that retry.
 - **Why did an agent full-resync out of nowhere?** Its `ModuleCheck` answered `409` on every
@@ -158,7 +160,7 @@ agent's documents). The situations an operator will recognize:
 Two in-repo companions to these pages (plain paths — they live outside this book):
 
 - `src/wazuh_modules/inventory_sync_server/README.md` — the developer's map of the module: the
-  functional/non-functional requirements catalog, the full set of design decisions (D1–D31), the
+  functional/non-functional requirements catalog, the full set of design decisions (D1–D38), the
   annotated schema, the developer FAQ, and where to touch what.
 - `tools/manager_benchmark/` — the load harness: the same wire as a real fleet over UDS or
   through remoted, the `contract_*` scenarios that pin this module's `400`/`413`/`503` contracts,

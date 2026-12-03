@@ -77,6 +77,8 @@ namespace invsync::test
         /// "executeSearchQuery"); fields the operation lacks stay empty. Guarded by
         /// m_mutex.
         std::vector<std::tuple<std::string, std::string, std::string, std::string, std::string>> m_syncOps;
+        /// UnchangedDocument of every versioned bulkIndex(), in call order. Guarded by m_mutex.
+        std::vector<indexer::UnchangedDocument> m_unchanged;
         std::atomic<int> m_syncFlushes {0}; ///< Times the sync fake's flush() ran.
         /// What the sync fake hands out from takeBulkRequestStats(), once (taking resets them).
         std::atomic<std::uint64_t> m_bulkStatsRequests {0};
@@ -168,6 +170,19 @@ namespace invsync::test
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             return m_syncOps;
+        }
+
+        void recordUnchanged(indexer::UnchangedDocument unchanged)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_unchanged.push_back(unchanged);
+        }
+
+        /// What each versioned bulkIndex() asked for unchanged documents, in call order.
+        std::vector<indexer::UnchangedDocument> unchangedModes()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_unchanged;
         }
 
         nlohmann::json searchResponse()
@@ -368,8 +383,11 @@ namespace invsync::test
             }
         }
 
-        void
-        bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version) override
+        void bulkIndex(std::string_view id,
+                       std::string_view index,
+                       std::string_view data,
+                       std::string_view version,
+                       indexer::UnchangedDocument unchanged) override
         {
             if (m_events)
             {
@@ -377,6 +395,7 @@ namespace invsync::test
                 m_events->recordSyncOp(
                     "bulkIndex", std::string {id}, std::string {index}, std::string {data}, std::string {version});
                 m_staged.emplace_back(id);
+                m_events->recordUnchanged(unchanged);
             }
         }
 

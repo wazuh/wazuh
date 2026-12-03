@@ -433,16 +433,9 @@ namespace invsync
                     m_syncPipeline,
                     m_indexerConnectorSync,
                     clusterIdentity,
-                    m_config.vd_feed_retry_after_seconds > 0 ? m_config.vd_feed_retry_after_seconds
-                                                             : DEFAULT_VD_RETRY_AFTER_SECS,
                     m_vdScanLane,
                     m_vdScanner,
                     invsync::metrics::RequestCounters::make(*m_metricsManager),
-                    // The shared helper, NOT a getOrCreateCounter with its own strings: the lane
-                    // registers this counter too, and getOrCreate keeps only the first
-                    // registration's metadata -- a second copy of the strings here would be dead
-                    // text that silently drifts.
-                    invsync::metrics::makeVdRetryAfterCounter(*m_metricsManager),
                     agentSessions,
                     agentBusyTotal,
                     m_config.session_metadata_budget_mb > 0
@@ -1385,9 +1378,10 @@ namespace invsync
         /// stop() AFTER both lanes joined: the lanes' wake-up listeners capture their `this`, so a
         /// registry surviving into the next cycle would hold dangling closures.
         std::shared_ptr<invsync::vd::AgentInFlightRegistry> m_agentRegistry;
-        /// The scan lane's seam over the vulnerability scanner; the endpoint's feed gate reads it.
+        /// The scan lane's seam over the vulnerability scanner: the lane checks the feed and scans
+        /// through it; the endpoint only checks that it is still there.
         std::shared_ptr<invsync::vd::IVdScanner> m_vdScanner;
-        /// The D22 scan lane for VD sessions: scan -> (ok) -> index -> respond.
+        /// The D22 scan lane for VD sessions: index -> feed and offset checks -> scan -> respond.
         std::shared_ptr<invsync::vd::VdScanLane> m_vdScanLane;
         /// This server's registration in the scanner's neutral coordination registry.
         std::shared_ptr<invsync::vd::ServerScanCoordinator> m_scanCoordinator;

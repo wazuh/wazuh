@@ -137,8 +137,9 @@ fixed allowlist policy — no knob).
 
 ### Vulnerability-detection lane — `vd.*`
 
-VD data sessions take a dedicated lane: scan first, index only on an OK (or a legitimate
-skip). On-demand scans (`POST /_internal/vd/scan`) ride the same lane, so they share its queue,
+VD data sessions take a dedicated lane: their inventory is indexed first, then the feed and
+`feed_offset` are checked and the scan runs; only a scan that returned (or a legitimate skip)
+answers 200. On-demand scans (`POST /_internal/vd/scan`) ride the same lane, so they share its queue,
 its capacity counter and the scan counters. The scan itself is the vulnerability-scanner
 module's work — its duration and verdicts are diagnostic **from this module's side**.
 
@@ -147,11 +148,11 @@ module's work — its duration and verdicts are diagnostic **from this module's 
 | `vd.lane.depth` | gauge_int | items | VD sessions and on-demand scan requests queued in the lane | [`…vd_workers`](configuration.md#wazuh_modulesinventory_sync_server_vd_workers) (drain), [`…vd_scan_queue_slots`](configuration.md#wazuh_modulesinventory_sync_server_vd_scan_queue_slots) (cap) |
 | `vd.capacity.503.total` | counter | count | VD sessions and on-demand scans refused because the scan queue was full (the endpoint answers the 503). **Not** `remoted.scanvd.queue_full`, which remoted raises for the agent-initiated `POST /scan/vd` path on a different socket ([remoted metrics](../remoted/metrics.md#vd-scan-admission--remotedscanvd)) | [`…vd_scan_queue_slots`](configuration.md#wazuh_modulesinventory_sync_server_vd_scan_queue_slots) |
 | `vd.lane.time` | histogram | microseconds | Enqueue-to-response time of VD data sessions, **all outcomes** (including the feed-not-ready 503 and offset-mismatch 409). On-demand scans are not sampled | [`…vd_workers`](configuration.md#wazuh_modulesinventory_sync_server_vd_workers); bounded by [`…response_timeout`](configuration.md#wazuh_modulesinventory_sync_server_response_timeout) |
-| `vd.retry_after.total` | counter | count | 503s carrying a `Retry-After` header: the CVE feed was not ready, or the scanner is enabled here but still starting up (counted at both gates — strand-side admission and the dispatch-time re-check) | [`…vd_feed_retry_after_seconds`](configuration.md#wazuh_modulesinventory_sync_server_vd_feed_retry_after_seconds) sets the header **value** only — the *rate* is driven by the CVE-feed download state and the scanner's own startup time, which this module does not configure |
+| `vd.retry_after.total` | counter | count | 503s carrying a `Retry-After` header: the CVE feed was not ready, or the scanner is enabled here but still starting up (counted by the lane: a session's feed check after its inventory is indexed, an on-demand scan's feed check) | [`…vd_feed_retry_after_seconds`](configuration.md#wazuh_modulesinventory_sync_server_vd_feed_retry_after_seconds) sets the header **value** only — the *rate* is driven by the CVE-feed download state and the scanner's own startup time, which this module does not configure |
 | `vd.offset_mismatch.total` | counter | count | VD data sessions rejected (409) for a stale or ahead-of-node feed offset | diagnostic — offsets realign as feeds settle |
 | `vd.scan.duration` | histogram | microseconds | Time inside the vulnerability scanner, session and on-demand scans alike (success and failure both sampled) | diagnostic — owned by the vulnerability-scanner module |
 | `vd.scans.ok` | counter | count | Scans completed | diagnostic |
-| `vd.scans.failed` | counter | count | Scans failed; a session is answered 500 with nothing indexed, an on-demand scan 500 | diagnostic |
+| `vd.scans.failed` | counter | count | Failed session and on-demand scans; answered 500, or 503 when the indexer is unreachable. Inventory already stored is retained. | diagnostic |
 | `vd.scans.skipped` | counter | count | Scans skipped because this node runs no scanner; a session's inventory is indexed anyway, an on-demand scan is answered 503 | diagnostic |
 
 ### Transport — `server.*`

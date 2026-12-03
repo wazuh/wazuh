@@ -48,7 +48,7 @@ TEST(IndexerSyncSeamTest, EverySeamMethodIsObservableThroughTheInterface)
     IIndexerConnectorSync& seam = fake;
 
     seam.bulkIndex("id-1", "idx-a", R"({"k":1})");
-    seam.bulkIndex("id-2", "idx-a", "{}", "7");
+    seam.bulkIndex("id-2", "idx-a", "{}", "7", invsync::indexer::UnchangedDocument::Skip);
     seam.bulkDelete("id-3", "idx-b");
     seam.deleteByQuery("idx-b", "001", "cluster01");
     seam.executeUpdateByQuery({"idx-a", "idx-b"}, nlohmann::json {{"query", "q"}});
@@ -126,6 +126,7 @@ namespace
         nlohmann::json m_response = nlohmann::json::object();
         std::string m_seenIndex;
         nlohmann::json m_seenQuery;
+        std::optional<::UnchangedDocument> m_seenUnchanged;
     };
 
     /// Inner connector of the adapter under test: every failing-capable operation runs the state's
@@ -160,8 +161,10 @@ namespace
             run();
         }
 
-        void bulkIndex(std::string_view, std::string_view, std::string_view, std::string_view)
+        void
+        bulkIndex(std::string_view, std::string_view, std::string_view, std::string_view, ::UnchangedDocument unchanged)
         {
+            m_state->m_seenUnchanged = unchanged;
             run();
         }
 
@@ -281,6 +284,19 @@ TEST(IndexerConnectorSyncAdapterTest, SearchFailuresAreClassifiedByStatusThrough
     }
 }
 
+TEST(IndexerConnectorSyncAdapterTest, TheUnchangedDocumentModeReachesTheConnector)
+{
+    auto state = std::make_shared<State>();
+    Adapter adapter {state};
+    IIndexerConnectorSync& seam = adapter;
+
+    seam.bulkIndex("id", "idx", "{}", "7", invsync::indexer::UnchangedDocument::Skip);
+    EXPECT_EQ(::UnchangedDocument::Skip, state->m_seenUnchanged);
+
+    seam.bulkIndex("id", "idx", "{}", "7", invsync::indexer::UnchangedDocument::Write);
+    EXPECT_EQ(::UnchangedDocument::Write, state->m_seenUnchanged);
+}
+
 TEST(IndexerConnectorSyncAdapterTest, AnUntypedSearchFailurePassesUntranslated)
 {
     auto state = std::make_shared<State>();
@@ -343,7 +359,8 @@ TEST(IndexerConnectorSyncAdapterTest, WriteFailuresKeepTheirCategoryCause)
         ASSERT_TRUE(indexCause.has_value());
         EXPECT_EQ(row.expected, *indexCause) << "bulkIndex";
 
-        const auto versionedCause = causeOfFailure([&] { seam.bulkIndex("id", "idx", "{}", "1"); });
+        const auto versionedCause =
+            causeOfFailure([&] { seam.bulkIndex("id", "idx", "{}", "1", invsync::indexer::UnchangedDocument::Write); });
         ASSERT_TRUE(versionedCause.has_value());
         EXPECT_EQ(row.expected, *versionedCause) << "bulkIndex with a version";
 

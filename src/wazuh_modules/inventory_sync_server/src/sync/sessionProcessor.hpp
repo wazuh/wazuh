@@ -100,9 +100,11 @@ namespace invsync::sync
         };
 
         /// @brief Stages a ModuleDelta x SyncData session into the connector's bulk buffer.
+        /// @param unchanged What the versioned writes do with a document identical to the stored one.
         ProcessOutcome stageBulk(const ValidatedSession& session,
                                  indexer::IIndexerConnectorSync& connector,
-                                 Staging staging = Staging::First) const;
+                                 Staging staging = Staging::First,
+                                 indexer::UnchangedDocument unchanged = indexer::UnchangedDocument::Write) const;
 
         /// @brief Executes a self-contained session (Cleans / ModuleCheck / Metadata* / Group*),
         ///        including whatever flush IT needs; the caller must have cut the batch first.

@@ -98,6 +98,14 @@ inline void appendEscapedId(std::string& bulkData, std::string_view id)
 // Retries OpenSearch does inside a bulk `update` item on a seq_no conflict before answering 409.
 constexpr auto UPDATE_RETRY_ON_CONFLICT {5};
 
+// The 5.0.1 script: external_gte on state.document_version, every admitted document is written.
+constexpr std::string_view VERSION_GUARD_SCRIPT {
+    R"(if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= params.doc_version) { ctx._source = params.doc } else { ctx.op = 'none' })"};
+
+// The same guard, plus a no-op for an admitted document identical to the stored one.
+constexpr std::string_view SKIP_UNCHANGED_SCRIPT {
+    R"(if (ctx.op == 'create') { ctx._source = params.doc } else if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= params.doc_version) { if (ctx._source.state?.document_version != params.doc.state?.document_version || !ctx._source.equals(params.doc)) { ctx._source = params.doc } else { ctx.op = 'none' } } else { ctx.op = 'none' })"};
+
 /**
  * @brief Builds an update operation with Painless script for version checking
  * @param bulkData The string to append the update operation to
@@ -105,10 +113,25 @@ constexpr auto UPDATE_RETRY_ON_CONFLICT {5};
  * @param id Document ID (will be escaped if needed)
  * @param version Document version to check against state.document_version
  * @param data Document data (JSON string)
+ * @param unchanged Whether a document identical to the stored one is written again or skipped
  *
- * The script implements external_gte behavior on state.document_version:
- * - Updates if state.document_version is null or <= provided version
+ * Both scripts implement external_gte behavior on state.document_version:
+ * - Create the document when it does not exist yet
+ * - Replace it if state.document_version is null or <= provided version
  * - No-op if state.document_version > provided version
+ *
+ * UnchangedDocument::Skip adds one rule: an admitted document identical to the stored one is a no-op. It is meant for a
+ * caller that resends unchanged documents, such as a session the manager refused and the agent sends again in full on
+ * each synchronization cycle; without it the indexer would store a new version of every document the resend carries.
+ * Every other writer uses UnchangedDocument::Write and does not pay for the comparison.
+ *
+ * In the Skip script, creation is decided before the comparison: with `scripted_upsert` the script also runs on a
+ * missing document, with `ctx._source` already holding the upsert body, so comparing first would skip the creation
+ * itself. The whole-document comparison only runs when the stored and the sent document carry the same
+ * `state.document_version`: a differing field already means the documents differ, so the `||` writes without walking
+ * them. Both values are read from the documents themselves, not from `params.doc_version`, because the caller passes
+ * that version separately from the body and nothing makes them equal. Painless `!=` compares numbers by value, so two
+ * equal versions above the boxed-Integer cache (127) are still equal.
  *
  * The no-op is `ctx.op = 'none'`, the value the update API accepts; any other value is still skipped but
  * logged by OpenSearch as a WARN per document. `_update_by_query` scripts use `noop` instead and reject `none`.
@@ -117,8 +140,12 @@ constexpr auto UPDATE_RETRY_ON_CONFLICT {5};
  * concurrent write to the same document (a group or metadata `_update_by_query` from another node) makes the
  * item answer 409 and drop its data. With it, OpenSearch re-reads the document and re-runs the script instead.
  */
-inline void appendScriptedUpdate(
-    std::string& bulkData, std::string_view index, std::string_view id, std::string_view version, std::string_view data)
+inline void appendScriptedUpdate(std::string& bulkData,
+                                 std::string_view index,
+                                 std::string_view id,
+                                 std::string_view version,
+                                 std::string_view data,
+                                 UnchangedDocument unchanged = UnchangedDocument::Write)
 {
     // Build update operation metadata
     bulkData.append(R"({"update":{"_index":")");
@@ -132,8 +159,7 @@ inline void appendScriptedUpdate(
 
     // Build script that checks state.document_version field
     bulkData.append(R"({"script":{"source":")");
-    bulkData.append(
-        R"(if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= params.doc_version) { ctx._source = params.doc } else { ctx.op = 'none' })");
+    bulkData.append(unchanged == UnchangedDocument::Skip ? SKIP_UNCHANGED_SCRIPT : VERSION_GUARD_SCRIPT);
     bulkData.append(R"(","lang":"painless","params":{"doc_version":)");
     bulkData.append(version);
     bulkData.append(R"(,"doc":)");
@@ -2086,6 +2112,15 @@ public:
 
     void bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version)
     {
+        bulkIndex(id, index, data, version, UnchangedDocument::Write);
+    }
+
+    void bulkIndex(std::string_view id,
+                   std::string_view index,
+                   std::string_view data,
+                   std::string_view version,
+                   UnchangedDocument unchanged)
+    {
         constexpr auto FORMATTED_SIZE {FORMATTED_LENGTH};
         constexpr auto VERSION_SIZE {32};
 
@@ -2126,7 +2161,7 @@ public:
                 throw IndexerConnectorException("Id must be provided if version value is provided");
             }
 
-            appendScriptedUpdate(m_bulkData, index, id, version, data);
+            appendScriptedUpdate(m_bulkData, index, id, version, data, unchanged);
 
             LOGFN_DEBUG2(m_logFn,
                          "Using document version %.*s for document %.*s (checking state.document_version)",

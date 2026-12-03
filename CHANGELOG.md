@@ -35,6 +35,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41831](https://github.com/wazuh/wazuh/issues/41831) | Fixed the packages, operating system and hotfixes inventory staying out of the indexer while vulnerability detection could not scan an agent (CVE feed still loading, scan failure). The manager now indexes a vulnerability-detection session before scanning it, and the scan still decides the answer: while the feed is not ready the session is stored and answered `503` with `Retry-After`, and the agent sends it again until it is scanned. While the feed is not ready, a re-send identical to what the indexer stores is skipped instead of stored as a new document version. Every other inventory write stores its documents as before. |
 | [#41339](https://github.com/wazuh/wazuh/issues/41339) | Fixed `authd` rotating the credentials of a re-enrollment whose answer can no longer be delivered, which left the agent holding a secret the manager had already replaced and every later re-enrollment refused as `invalid_signature` until the agent was deleted and enrolled again. The master now checks the caller's deadline with the keystore lock held, immediately before the credential is recorded, and refuses without rotating anything, journalling anything or touching the keystore; a worker refuses a late enrollment of either shape before spending a cluster round trip on it, and logs the discard itself. A first enrollment is covered by the same check — applying one late registered an agent its caller never learned about, whose retry was then refused as a duplicate and whose single-use token had been spent; that refusal now returns the token use. |
 | [#41873](https://github.com/wazuh/wazuh/issues/41873) | Fixed the engine's recursive `Json::eraseIfKey` skipping later occurrences of a repeated object-member name, so matching members inside them were not erased. Each kept object is now descended into on its own, and below a URI-fragment path (`#/...`) member names are no longer percent-decoded or rejected as fragment text. The engine's `delete_custom_fields` helper is not recursive and is unaffected. |
 | [#40657](https://github.com/wazuh/wazuh/issues/40657) | Documented the event ingest transport's `503` error bodies and `504` response backstop, including the shared JSON error schema and the risk of duplicate events when retrying after work may have started. |
@@ -58,6 +59,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it no longer says that the packages and OS inventory will be synchronized later, and only states that the synchronization will complete on a later cycle, so the message stays accurate whichever manager version answers. |
 
 #### Removed
 
