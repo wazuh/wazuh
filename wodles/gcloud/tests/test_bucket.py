@@ -418,7 +418,7 @@ def test_WazuhGCloudBucket_load_information_from_file(mock_client):
     """Test load_information_from_file is not implemented for this base class."""
     bucket = WazuhGCloudBucket(**get_wodle_config())
     with pytest.raises(NotImplementedError):
-        bucket.load_information_from_file('')
+        bucket.load_information_from_file('', 'blob')
 
 
 @patch('buckets.access_logs.GCSAccessLogs.send_msg')
@@ -430,7 +430,7 @@ def test_WazuhGCloudBucket_process_blob(mock_client, mock_load_information, mock
     """Test process_blob sends formatted messages to the socket and request blob deletion if required."""
     num_events = 100
     events = [f"event {i}" for i in range(num_events)]
-    mock_load_information.side_effect = lambda _: iter(events)
+    mock_load_information.side_effect = lambda *_: iter(events)
     mock_send_msg.return_value = True
     bucket = GCSAccessLogs(**get_wodle_config(delete_file=delete_file))
     bucket.db_table_name = TEST_TABLE_NAME
@@ -520,7 +520,7 @@ def test_GSCAccessLogs_load_information_from_file(mock_client, file_path):
     header.append("source")
     bucket = GCSAccessLogs(**get_wodle_config())
     with open(file_path) as f:
-        events = list(bucket.load_information_from_file(f))
+        events = list(bucket.load_information_from_file(f, 'blob'))
     assert events
     for event in events:
         keys = event.keys()
@@ -536,7 +536,7 @@ def test_GSCAccessLogs_load_information_from_file_keeps_quoted_fields(mock_clien
            '"1305843306960000","192.0.2.1","","Mozilla/5.0 (KHTML, like Gecko) ""quoted""","AAANsUmaKBTw",'
            '"GET_Object","test-bucket","test-object"\n')
     bucket = GCSAccessLogs(**get_wodle_config())
-    events = list(bucket.load_information_from_file(StringIO(log)))
+    events = list(bucket.load_information_from_file(StringIO(log), 'blob'))
     assert events == [{'time_micros': '1305843306960000', 'c_ip': '192.0.2.1', 'cs_referer': '',
                        'cs_user_agent': 'Mozilla/5.0 (KHTML, like Gecko) "quoted"', 's_request_id': 'AAANsUmaKBTw',
                        'cs_operation': 'GET_Object', 'cs_bucket': 'test-bucket', 'cs_object': 'test-object',
@@ -544,27 +544,73 @@ def test_GSCAccessLogs_load_information_from_file_keeps_quoted_fields(mock_clien
     bucket.logger.warning.assert_not_called()
 
 
+@pytest.mark.parametrize('line, reason', [
+    ('"agent","spoofed-bucket","spoofed-object","test-bucket"', 'it has more fields than its header'),
+    ('"agent","test-bucket","object""', None),
+    ('"agent"","spoofed-bucket","test-bucket","test-object"', None),
+    ('"' + 'a,' * 70000 + '","test-bucket","test-object"', None)
+])
 @patch('buckets.bucket.storage.client.Client.from_service_account_json')
-def test_GSCAccessLogs_load_information_from_file_discards_extra_fields(mock_client):
-    """Test load_information_from_file discards a line with more fields than the header and keeps the others."""
-    log = ('"cs_user_agent","cs_bucket","cs_object"\n'
-           '"agent","spoofed-bucket","spoofed-object","test-bucket"\n'
+def test_GSCAccessLogs_load_information_from_file_discards_line(mock_client, line, reason):
+    """Test load_information_from_file discards a line with more fields than the header or that is not valid CSV,
+    and keeps the next one."""
+    log = ('" cs_user_agent ","cs_bucket","cs_object"\n'
+           '"agent","test-bucket","test-object"\n'
            '\n'
+           f'{line}\n'
+           '"agent","test-bucket","test-object-2"\n')
+    bucket = GCSAccessLogs(**get_wodle_config())
+    events = list(bucket.load_information_from_file(StringIO(log), 'blob'))
+    assert events == [{'cs_user_agent': 'agent', 'cs_bucket': 'test-bucket', 'cs_object': object_name,
+                       'source': 'gcp_bucket'} for object_name in ('test-object', 'test-object-2')]
+    bucket.logger.warning.assert_called_once()
+    warning = bucket.logger.warning.call_args.args[0]
+    assert warning.startswith(f'Discarding line 4 of "blob" in {bucket.bucket_name}: ')
+    if reason:
+        assert warning.endswith(reason)
+
+
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_GSCAccessLogs_load_information_from_file_invalid_header(mock_client):
+    """Test load_information_from_file discards the whole file when its header is not valid CSV."""
+    log = ('"cs_user_agent"","cs_bucket","cs_object"\n'
            '"agent","test-bucket","test-object"\n')
     bucket = GCSAccessLogs(**get_wodle_config())
-    events = list(bucket.load_information_from_file(StringIO(log)))
-    assert events == [{'cs_user_agent': 'agent', 'cs_bucket': 'test-bucket', 'cs_object': 'test-object',
-                       'source': 'gcp_bucket'}]
-    bucket.logger.warning.assert_called_once_with(
-        f'Discarding line 2 of an access log in {bucket.bucket_name}: it has more fields than its header')
+    assert list(bucket.load_information_from_file(StringIO(log), 'blob')) == []
+    bucket.logger.warning.assert_called_once()
+    assert bucket.logger.warning.call_args.args[0].startswith(
+        f'Discarding "blob" in {bucket.bucket_name}: its header is not valid: ')
 
 
 @patch('buckets.bucket.storage.client.Client.from_service_account_json')
 def test_GSCAccessLogs_load_information_from_file_empty(mock_client):
     """Test load_information_from_file returns no events for an empty file."""
     bucket = GCSAccessLogs(**get_wodle_config())
-    assert list(bucket.load_information_from_file(StringIO(''))) == []
+    assert list(bucket.load_information_from_file(StringIO(''), 'blob')) == []
     bucket.logger.warning.assert_not_called()
+
+
+@patch('buckets.access_logs.GCSAccessLogs.send_msg', return_value=True)
+@patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_GSCAccessLogs_process_blob_quoted_fields(mock_client, mock_socket, mock_send_msg):
+    """Test process_blob keeps a quoted comma and carriage return in their field, and still deletes a blob with a
+    discarded line if required."""
+    blob = create_mocked_blob("blob")
+    blob.content_type = None
+    blob.download_to_file.side_effect = lambda file: file.write(
+        b'"cs_user_agent","cs_bucket","cs_object"\r\n'
+        b'"agent (KHTML, like Gecko)\r","test-bucket","test-object"\r\n'
+        b'"agent","spoofed-bucket","spoofed-object","test-bucket"\r\n')
+    bucket = GCSAccessLogs(**get_wodle_config(delete_file=True))
+    bucket.bucket = MagicMock()
+    assert bucket.process_blob(blob) == 1
+    mock_send_msg.assert_called_once_with(bucket.format_msg(json.dumps(
+        {'cs_user_agent': 'agent (KHTML, like Gecko)\r', 'cs_bucket': 'test-bucket', 'cs_object': 'test-object',
+         'source': 'gcp_bucket'})))
+    bucket.logger.warning.assert_called_once_with(
+        f'Discarding line 3 of "blob" in {bucket.bucket_name}: it has more fields than its header')
+    bucket.bucket.delete_blob.assert_called_once_with("blob")
 
 
 # ---------------------------------------------------------------------------

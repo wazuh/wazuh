@@ -298,7 +298,7 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 self.db_connector.close()
         return processed_messages
 
-    def load_information_from_file(self, file):
+    def load_information_from_file(self, file, blob_name: str):
         raise NotImplementedError
 
     def process_blob(self, blob):
@@ -323,7 +323,9 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 content_type = Message()
                 content_type['Content-Type'] = blob.content_type or ''
                 encoding = content_type.get_content_charset('utf-8')
-                events = self.load_information_from_file(TextIOWrapper(file, encoding=encoding))
+                # Lines end only at \n, so a \r inside a value does not split its line
+                events = self.load_information_from_file(TextIOWrapper(file, encoding=encoding, newline='\n'),
+                                                         blob.name)
                 if first_event := next(events, None):
                     with self.initialize_socket():
                         for event in chain([first_event], events):
