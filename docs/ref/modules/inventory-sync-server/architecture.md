@@ -227,7 +227,7 @@ The gates, in order:
 | Scan threw | `500` `{"error":"vulnerability scan failed","code":500}` (`503` with the indexer unreachable) | The inventory stays indexed and no alerts are sent (the scanner sends them only after its findings are stored); the agent re-sends the session next cycle for the scan. |
 | Scan legitimately skipped (scanner disabled, or enabled but failed to start) | `200` | Inventory must keep flowing even with the scanner off or broken. |
 | VD session on a node running no scanner | no version check, then `200` | With no scanner there is no feed version to disagree about, and an agent still carrying an offset from before the module was disabled would otherwise be rejected on every cycle, forever. A scanner that is enabled here but still starting is answered `503` above instead. |
-| Shutdown | `503` to everything queued | The lane joins its workers; a scan in flight finishes (there is no cancellation point inside the scanner). |
+| Shutdown | `503` to everything queued, and to a session whose inventory is being flushed | The lane joins its workers; a scan in flight finishes (there is no cancellation point inside the scanner). A session still flushing its inventory finishes the flush and is answered without a scan; the agent sends it again. |
 
 **Known limitation.** Because the inventory is indexed before the scan, packages in the indexer no
 longer prove that the agent's first vulnerability scan happened. An agent whose inventory was indexed
