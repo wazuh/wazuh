@@ -32,9 +32,9 @@ sequenceDiagram
     NO->>NO: copy the event's wazuh object, add wazuh.active_response from the channel, event, @timestamp
     NO->>DS: index (op_type=create)
     loop every active_response_polling seconds, on every node
-        CD->>DS: search after the bookmark, sorted by [@timestamp, _id], bounded at now
+        CD->>DS: search from active_response_lookback seconds behind the bookmark, sorted by [@timestamp, _id], bounded at now
         DS-->>CD: page (up to active_response_page_size documents)
-        CD->>CD: validate against AR_SCHEMA, discard what fails
+        CD->>CD: leave out the documents already handled, validate the rest against AR_SCHEMA, discard what fails
         CD->>DS: mget the referenced events (event.index, event.doc_id)
         CD->>CD: merge event and response into the payload, resolve target agents
         CD->>TM: POST /v1/tasks {agent_id, task_type: active_response, payload, source_id: _id}
@@ -200,24 +200,39 @@ unusable further down.
 
 ### The read
 
-Each cycle runs one `search` on `wazuh-active-responses*`:
+Each cycle runs a `search` on `wazuh-active-responses*`:
 
-- sorted by `[@timestamp, _id]` ascending, `search_after` the bookmark, up to
-  `active_response_page_size` documents (1000 by default);
+- sorted by `[@timestamp, _id]` ascending, up to `active_response_page_size` documents (1000 by
+  default);
+- starting `active_response_lookback` seconds (120 by default) behind the bookmark's `@timestamp`,
+  not after the bookmark: a document is stamped when it is produced and becomes searchable later,
+  so one stamped before the bookmark can appear once the bookmark has moved past it. With `0`, or
+  with a bookmark that does not lead with a timestamp, the read is `search_after` the bookmark;
 - bounded above by the node's clock (`@timestamp <= now`), so a document stamped in the future is
   not read until its time comes and cannot move the cursor past everything created before it;
 - on the very first run of a node, bounded below by that instant (`only_events_after`), so a fresh
   install does not replay the stream's history;
 - excluding documents whose `wazuh.agent.version` matches `v[0-4]\..*`.
 
-Every document on the page is validated against `AR_SCHEMA`. The survivors have their events
+The window behind the bookmark is read again on every cycle, so the poller keeps, in memory, the
+`_id` of every document that reached a final outcome (its tasks created, or discarded) and leaves
+those out of the page before anything else looks at them. While a page is full and holds fewer new
+documents than `active_response_page_size`, the next page is read in the same cycle, so the window
+cannot hide what follows it. The ids are dropped once the window has moved past them, and are lost
+with the process: after a restart of `wazuh-manager-clusterd`, or a worker's reconnection to the
+master, the documents in the window are dispatched once more, which the deterministic task id
+absorbs. A document that becomes searchable more than `active_response_lookback` seconds behind the
+bookmark is not read.
+
+Every new document on the page is validated against `AR_SCHEMA`. The survivors have their events
 fetched with one `mget` per referenced index, and the payload handed to the Task Manager is the
 event merged over the response document, except under `wazuh`, where the response's keys win.
 
 ### The cursor
 
 The bookmark is a **high-water mark of what was read**, not of what was delivered. It is written
-once per page, after the page is processed, to `queue/cluster/ar_bookmark.json`:
+once per page, after the page is processed, to `queue/cluster/ar_bookmark.json`, and it only moves
+forward: a page that ends behind it (a late document inside the window) leaves it where it is.
 
 ```json
 {"sort": [1788797763932, "AbCd…"], "sort_fields": ["@timestamp", "_id"], "only_events_after": 1788790000000}
@@ -231,13 +246,22 @@ Two things follow, and both are deliberate:
   one document: it is discarded, reported at `WARNING` or `ERROR` with its `_id`, and the page still
   advances past it. A lost response is lost: delivery guarantees are the Task Manager's, not the
   cursor's.
-- **The page is held, and read again next cycle, in exactly two cases.** A Task Manager that cannot
-  be reached, because nothing was decided about any document and so nothing may be skipped; and a
+- **The page is held, and read again next cycle, in exactly three cases.** A Task Manager that
+  cannot be reached, does not answer in time or answers `5xx` (it is shedding load or failing):
+  the pass stops at that request, because the next one would wait for the same timeout, and
+  nothing was decided about the documents it did not finish. An agent list that cannot be read
+  from `wazuh-manager-db` when a response targets every agent, for the same reason. And a
   referenced event that is not visible yet: the event is written to another index by another
   pipeline, so for up to `active_response_event_grace` seconds (120 by default) after the
-  response's `@timestamp` the cursor stops short of it. Past that age the reference is taken as broken and the document is
-  discarded. While a page is held, the documents on it are dispatched again on the next cycle; the
-  deterministic task id makes that harmless.
+  response's `@timestamp` the cursor stops short of it. Past that age the reference is taken as
+  broken and the document is discarded. While a page is held, the documents on it that already
+  reached a final outcome are left out of the next read; the others are dispatched again, and a
+  task that already exists is not created twice.
+
+The tasks are created outside the event loop of `wazuh-manager-clusterd`, one request per target
+agent, so a response for every agent or a Task Manager that is slow to answer does not delay
+cluster synchronization or the API requests the daemon routes. The agent list is read only when a
+response on the page targets every agent.
 
 On load, a bookmark whose `@timestamp` is ahead of the node's clock is capped at the present and
 saved, with a `WARNING`: such a cursor would otherwise read zero hits until wall-clock time caught
@@ -246,7 +270,7 @@ up.
 **Recovery.** Deleting `ar_bookmark.json` restarts the read from the moment of deletion: on the next
 cycle `only_events_after` is stamped anew and every document older than that instant is never read.
 Documents already in the stream that must not be dispatched are removed from the stream itself. A
-`WARNING` that repeats every cycle for the same `_id` means the page is being held, one of the two
+`WARNING` that repeats every cycle for the same `_id` means the page is being held, one of the three
 cases above; an `ERROR … Error during active response processing` that repeats every cycle means an
 exception escaped the poller and the cursor is not moving. Check the message first: when it carries the
 indexer's `429` (for example a `circuit_breaking_exception` while the indexer's heap is exhausted), the
@@ -259,22 +283,25 @@ unreachable indexer is not this line: it is the `WARNING` `Cannot connect to Waz
 
 Every node runs the same poller against the same stream with its own bookmark. Nothing is owned:
 with stateless HTTPS an agent may talk to any node, so there is no agent-to-node assignment to
-filter by and no leader. The N tasks the N nodes create for one document collapse into one row
-because the Task Manager derives the task id from `source_id` (the document's `_id`), the agent,
-the type and `create_time`; see [Task Manager](../task_manager/README.md). The corollary is that
+filter by and no leader. The N tasks the N nodes create for one document carry the same task id,
+because the Task Manager derives it from `source_id` (the document's `_id`), the agent, the type
+and `create_time`. Each node keeps its own row, and the agent, which records the ids it has run,
+executes the task once whichever nodes it receives it from; see
+[Task Manager](../task_manager/README.md). The corollary is that
 every node reads every document: a document that stalls a cycle stalls it fleet-wide, at once.
 
 ### Settings
 
-All three live in `intervals.common` of `framework/wazuh/core/cluster/cluster.json`, an internal
+All four live in `intervals.common` of `framework/wazuh/core/cluster/cluster.json`, an internal
 file that is replaced on upgrade. A missing key falls back to its default with a `WARNING`, and so
 does a value out of range.
 
 | Key | Default | Meaning | Trade-off |
 |---|---|---|---|
 | `active_response_polling` | `30` | Seconds between two reads, on every node; a positive integer | Shorter means faster delivery and more searches per node |
-| `active_response_page_size` | `1000` | Documents per read; a positive integer | Larger means fewer round trips and a longer distance between two cursor writes, so more documents are dispatched again after a hold or a crash |
+| `active_response_page_size` | `1000` | Documents per page; a positive integer. A cycle that reads further pages past handled documents can dispatch up to just under twice this many | Larger means fewer round trips and a longer distance between two cursor writes, so more documents are dispatched again after a hold or a crash |
 | `active_response_event_grace` | `120` | Seconds a response may wait for its event to become visible before it is discarded; `0` disables the hold | Longer tolerates slower event ingest at the cost of delaying every response behind the held one |
+| `active_response_lookback` | `120` | Seconds behind the bookmark every read starts at; a non-negative integer, `0` reads strictly after the bookmark | Longer picks up documents that become searchable later, at the cost of a larger window read on every cycle and dispatched again after a restart |
 
 ### Messages
 
@@ -296,8 +323,8 @@ Created 1 task(s) for 1 of 5 active response(s) read. Held: 1. Discarded: event_
 ```
 
 Every response read has exactly one outcome, so `read = dispatched + held + Σ discarded` on every
-page. `dispatched` counts responses for which at least one task was created (a `location: all`
-response is one response, however many tasks it made); `held` counts responses the page was held
+page. `dispatched` counts responses whose targets were all answered, with at least one task created (a
+`location: all` response is one response, however many tasks it made); `held` counts responses the page was held
 for; the discard reasons are:
 
 | Reason | The response was | Reported by |
@@ -307,12 +334,15 @@ for; the discard reasons are:
 | `event_not_visible_expired` | waiting for an event that never became visible within the grace window | the `not found after <grace>s` WARNING |
 | `unparseable_timestamp` | missing its `@timestamp`, or carrying one that is not ISO 8601 | the `missing @timestamp` WARNING or the `Failed to parse @timestamp` ERROR |
 | `unusable_shape` | raising while its payload or targets were resolved | the `unusable shape` WARNING |
-| `zero_targets` | resolving to no agent at all (`location: all` on an empty fleet, or while the agent list could not be read) | the `targets no agent` WARNING |
+| `zero_targets` | resolving to no agent at all (`location: all` on an empty fleet) | the `targets no agent` WARNING |
 | `task_manager_refused` | refused by the Task Manager for every one of its targets | the `Task Manager refused` ERROR, one per task |
 
 A response refused for some targets and created for others counts as dispatched; the refused tasks
-are in their own ERROR lines. A response with no task created because the Task Manager could not be
-reached counts as held, together with the not-visible-yet case.
+are in their own ERROR lines. A response the pass left before every target was answered (the Task
+Manager did not take a task, or the cycle was interrupted) counts as held, whatever tasks it
+already has; `T` in the summary counts those tasks too. So do the not-visible-yet case, the
+responses the pass did not reach after it stopped, and a response whose agent list could not be
+read.
 
 | Level | Message | Meaning | What to do |
 |---|---|---|---|
@@ -325,15 +355,16 @@ reached counts as held, together with the not-visible-yet case.
 | WARNING | `AR document <id> missing @timestamp, skipping` | no `@timestamp`; terminal | the document was not written by the notification channel |
 | ERROR | `Failed to parse @timestamp '<value>' from AR <id>: <error>` | `@timestamp` is not ISO 8601; terminal | same |
 | WARNING | ``Discarding active response document `<id>`: unusable shape (<Type>: <detail>).`` | the document raised while its payload or its targets were resolved, e.g. a referenced event whose `wazuh` is not an object; terminal | look at the document `event.index` and `event.doc_id` point to; the response itself passed the schema |
-| WARNING | ``Active response `<id>` targets no agent. Discarding it.`` | `location: all` resolved to an empty agent list; terminal | register agents, or check `wazuh-manager-db` if `Error fetching agents` precedes it |
-| ERROR | ``Task Manager refused the task for agent `<agent>`: <error>`` | the Task Manager answered with a non-2xx, e.g. a payload over the size cap or a `create_time` outside its admission window; terminal for that task | read the reason; the page still advances |
-| ERROR | ``Failed to create task for agent `<agent>`: <error>`` | the Task Manager could not be reached; transient | check `wazuh-manager-modulesd`; the page is held, see the next row |
-| WARNING | `Task Manager was unreachable for at least one active response. Holding the cursor so this page is read again on the next cycle.` | hold, transport case | resolves on its own once the Task Manager answers |
+| WARNING | ``Active response `<id>` targets no agent. Discarding it.`` | `location: all` resolved to an empty agent list; terminal | register agents |
+| ERROR | ``Task Manager refused the task for agent `<agent>`: <error>`` | the Task Manager answered `4xx`, e.g. a payload over the size cap or a `create_time` outside its admission window; terminal for that task | read the reason; the page still advances |
+| ERROR | ``Failed to create task for agent `<agent>`: <error>`` | the Task Manager could not be reached, did not answer in time or answered `5xx`; transient. The pass stops at this request | check `wazuh-manager-modulesd`; the page is held, see the next row |
+| WARNING | `Task Manager did not take the task of at least one active response. Holding the cursor so this page is read again on the next cycle.` | hold, Task Manager case: no connection, no answer in time, or a `5xx`; the ERROR above it has the reason | resolves on its own once the Task Manager takes the task |
+| ERROR | ``Could not list the agents for active response `<id>`: <error>`` | `wazuh-manager-db` did not answer the agent list a `location: all` response needs; transient. The pass stops at this response | check `wazuh-manager-db`; the page is held, see the next row |
+| WARNING | `The agent list could not be read. Holding the cursor so this page is read again on the next cycle.` | hold, agent list case | resolves on its own once `wazuh-manager-db` answers |
 | WARNING | ``Active response bookmark `<path>` points at <ts>, ahead of the present instant. Capping it at <now>; …`` | the cursor was ahead of this node's clock; capped and saved | check the clocks; responses stamped between the two instants were skipped |
-| WARNING | `Missing in cluster configuration (intervals.common): <keys>. Using defaults: <key=value, …>.` | `cluster.json` lacks one of the three settings; defaults apply | restore the shipped `cluster.json`, or add the keys |
+| WARNING | `Missing in cluster configuration (intervals.common): <keys>. Using defaults: <key=value, …>.` | `cluster.json` lacks one of the four settings; defaults apply | restore the shipped `cluster.json`, or add the keys |
 | WARNING | `<key> must be <constraint>, got <value>. Using default: <n>.` | a setting is out of range; its default applies | fix the value |
 | WARNING | `Cannot connect to Wazuh Indexer` | the indexer client could not be built or connected | transient; retried after the polling interval |
-| ERROR | `Error fetching agents: <error>` | `wazuh-db` did not answer the agent list; a `location: all` response on this page is dispatched to nobody and lost | check `wazuh-manager-db` |
 | ERROR | `Error during active response processing: <error>.` | an exception escaped the cycle; the cursor did not move | a poller defect; report it with the `_id`s on the page |
 
 ## JSON protocol
