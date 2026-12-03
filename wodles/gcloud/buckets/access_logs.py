@@ -36,7 +36,8 @@ class GCSAccessLogs(WazuhGCloudBucket):
         """Load the contents of an Access Logs blob and process them.
 
         GCS Access Logs blobs will always contain the fieldnames as the first line while the remaining lines store the
-        data of the log itself.
+        data of the log itself. The CSV quoting is kept so a comma inside a field does not split it, and a line with
+        more fields than the header is discarded.
 
         Parameters
         ----------
@@ -48,10 +49,16 @@ class GCSAccessLogs(WazuhGCloudBucket):
         generator
             JSON formatted events, yielded one at a time.
         """
-        # Clean each line in the file
-        lines = (line.replace('"', '') for line in file)
+        csv_file = csv.DictReader(file, delimiter=',')
 
-        # Get the fieldnames from the first line
-        fieldnames = [field.strip() for field in next(lines, '').split(",")]
-        tsv_file = csv.DictReader(lines, fieldnames=fieldnames, delimiter=',')
-        return (dict(x, source='gcp_bucket') for x in tsv_file)
+        # The fieldnames are read from the first line
+        if csv_file.fieldnames:
+            csv_file.fieldnames = [field.strip() for field in csv_file.fieldnames]
+
+        for row in csv_file:
+            # The fields that do not fit in the header are stored under the None key
+            if None in row:
+                self.logger.warning(f'Discarding line {csv_file.line_num} of an access log in {self.bucket_name}: '
+                                    'it has more fields than its header')
+                continue
+            yield dict(row, source='gcp_bucket')

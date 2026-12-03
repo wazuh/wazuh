@@ -13,6 +13,7 @@ import os
 import sqlite3
 import sys
 from datetime import datetime
+from io import StringIO
 from logging import Logger
 from unittest.mock import MagicMock
 from unittest.mock import call, patch
@@ -526,6 +527,44 @@ def test_GSCAccessLogs_load_information_from_file(mock_client, file_path):
         assert set(header) == set(keys)
         for key in keys:
             assert event[key] == "gcp_bucket" if key == "source" else event[key] == f'{key}_value'
+
+
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_GSCAccessLogs_load_information_from_file_keeps_quoted_fields(mock_client):
+    """Test load_information_from_file does not split a quoted field that contains a comma or a quote."""
+    log = ('"time_micros","c_ip","cs_referer","cs_user_agent","s_request_id","cs_operation","cs_bucket","cs_object"\n'
+           '"1305843306960000","192.0.2.1","","Mozilla/5.0 (KHTML, like Gecko) ""quoted""","AAANsUmaKBTw",'
+           '"GET_Object","test-bucket","test-object"\n')
+    bucket = GCSAccessLogs(**get_wodle_config())
+    events = list(bucket.load_information_from_file(StringIO(log)))
+    assert events == [{'time_micros': '1305843306960000', 'c_ip': '192.0.2.1', 'cs_referer': '',
+                       'cs_user_agent': 'Mozilla/5.0 (KHTML, like Gecko) "quoted"', 's_request_id': 'AAANsUmaKBTw',
+                       'cs_operation': 'GET_Object', 'cs_bucket': 'test-bucket', 'cs_object': 'test-object',
+                       'source': 'gcp_bucket'}]
+    bucket.logger.warning.assert_not_called()
+
+
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_GSCAccessLogs_load_information_from_file_discards_extra_fields(mock_client):
+    """Test load_information_from_file discards a line with more fields than the header and keeps the others."""
+    log = ('"cs_user_agent","cs_bucket","cs_object"\n'
+           '"agent","spoofed-bucket","spoofed-object","test-bucket"\n'
+           '\n'
+           '"agent","test-bucket","test-object"\n')
+    bucket = GCSAccessLogs(**get_wodle_config())
+    events = list(bucket.load_information_from_file(StringIO(log)))
+    assert events == [{'cs_user_agent': 'agent', 'cs_bucket': 'test-bucket', 'cs_object': 'test-object',
+                       'source': 'gcp_bucket'}]
+    bucket.logger.warning.assert_called_once_with(
+        f'Discarding line 2 of an access log in {bucket.bucket_name}: it has more fields than its header')
+
+
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_GSCAccessLogs_load_information_from_file_empty(mock_client):
+    """Test load_information_from_file returns no events for an empty file."""
+    bucket = GCSAccessLogs(**get_wodle_config())
+    assert list(bucket.load_information_from_file(StringIO(''))) == []
+    bucket.logger.warning.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
