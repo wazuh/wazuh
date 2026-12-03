@@ -152,7 +152,7 @@ module's work — its duration and verdicts are diagnostic **from this module's 
 | `vd.offset_mismatch.total` | counter | count | VD data sessions rejected (409) for a stale or ahead-of-node feed offset | diagnostic — offsets realign as feeds settle |
 | `vd.scan.duration` | histogram | microseconds | Time inside the vulnerability scanner, session and on-demand scans alike (success and failure both sampled) | diagnostic — owned by the vulnerability-scanner module |
 | `vd.scans.ok` | counter | count | Scans completed | diagnostic |
-| `vd.scans.failed` | counter | count | Scans failed; a session is answered 500 with its inventory indexed, an on-demand scan 500 | diagnostic |
+| `vd.scans.failed` | counter | count | Failed session and on-demand scans; answered 500, or 503 when the indexer is unreachable. Inventory already stored is retained. | diagnostic |
 | `vd.scans.skipped` | counter | count | Scans skipped because this node runs no scanner; a session's inventory is indexed anyway, an on-demand scan is answered 503 | diagnostic |
 
 ### Transport — `server.*`

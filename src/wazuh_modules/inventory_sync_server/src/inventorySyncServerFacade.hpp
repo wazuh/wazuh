@@ -1378,7 +1378,8 @@ namespace invsync
         /// stop() AFTER both lanes joined: the lanes' wake-up listeners capture their `this`, so a
         /// registry surviving into the next cycle would hold dangling closures.
         std::shared_ptr<invsync::vd::AgentInFlightRegistry> m_agentRegistry;
-        /// The scan lane's seam over the vulnerability scanner; the endpoint's feed gate reads it.
+        /// The scan lane's seam over the vulnerability scanner: the lane checks the feed and scans
+        /// through it; the endpoint only checks that it is still there.
         std::shared_ptr<invsync::vd::IVdScanner> m_vdScanner;
         /// The D22 scan lane for VD sessions: index -> feed and offset checks -> scan -> respond.
         std::shared_ptr<invsync::vd::VdScanLane> m_vdScanLane;
