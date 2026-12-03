@@ -41,6 +41,17 @@ list(APPEND wmodules_flags "-Wl,--wrap,close -Wl,--wrap,accept -Wl,--wrap,select
                             -Wl,--wrap,OS_BindUnixDomainWithPerms -Wl,--wrap,OS_RecvSecureTCP \
                             -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
 
+# The signal handler, the shutdown wait and the shutdown sequence live in main.c, which WMODULES_O leaves out: the
+# tests include it.
+list(APPEND wmodules_names "test_wm_main")
+list(APPEND wmodules_flags "-Wl,--wrap,exit -Wl,--wrap,nanosleep -Wl,--wrap,_merror -Wl,--wrap,_mdebug2 \
+                            -Wl,--wrap,_minfo")
+
+# A real SIGTERM on a thread that holds the child process list lock, with the real exit() and sleep(), in its own
+# binary.
+list(APPEND wmodules_names "test_wm_main_signal")
+list(APPEND wmodules_flags "-Wl,--wrap,OSList_AddData -Wl,--wrap,_mdebug2 -Wl,--wrap,_minfo")
+
 # Compilig tests
 list(LENGTH wmodules_names count)
 math(EXPR count "${count} - 1")
