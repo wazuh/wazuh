@@ -35,8 +35,8 @@ If the range query returns zero documents, the completion signal carries `change
 If both `consumerStatusIndex` and `consumerStatusId` are configured (non-empty), the downloader reads the `status` field of that document before every run; otherwise the gate is skipped:
 
 - missing document, empty `status`, or `status = running`: wait 1 minute and retry (logged at info)
-- `status = failed`: wait 1 minute and retry (logged at debug for the first two, then at warning)
-- `status = ready`: start the download
+- `status = failed`: wait 1 minute and retry. A failure episode (consecutive `failed` reads, ended by any other status read; a failed query does not end it) logs a single warning, on its third failed poll; the earlier and later polls of the episode are logged at debug
+- `status = ready`: start the download (logged at info as `is ready`, or as `recovered from a failed status` when the wait logged the failed-status warning)
 - any other value: wait 1 minute and retry (logged as a warning with the received status)
 - the query itself fails (indexer unreachable): wait 1 minute and retry (debug for the first two, then warning)
 

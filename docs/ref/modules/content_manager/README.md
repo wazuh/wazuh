@@ -102,11 +102,12 @@ The Content Manager logs to `/var/wazuh-manager/logs/wazuh-manager.log` under th
 
 | Message | Meaning |
 |---|---|
-| `IndexerDownloader: Consumer '<id>' in index '<index>' is ready. Starting feed download.` | The readiness gate passed |
+| `IndexerDownloader: Consumer '<id>' in index '<index>' is ready. Starting feed download.` | The readiness gate passed (when no failure warning was logged during the wait) |
+| `IndexerDownloader: Consumer '<id>' in '<index>' recovered from a failed status. Starting feed download.` | The readiness gate passed after the wait had logged the failed-status warning; it replaces the `is ready` line and closes that warning |
 | `IndexerDownloader: Consumer '<id>' not found in '<index>'. Waiting 60s before retrying.` | The CTI consumer has not registered its status document yet (normal on a fresh indexer). `has empty status in` instead of `not found in` when the document exists without a `status` |
 | `IndexerDownloader: Consumer '<id>' is still running in '<index>'. Waiting 60s before retrying.` | The CTI consumer is still indexing the feed |
-| `IndexerDownloader: Consumer '<id>' in '<index>' reports a failed status. Waiting 60s before retrying.` | The CTI consumer reports `failed` (a warning from the third consecutive poll on; earlier polls log at debug level) |
-| `IndexerDownloader: Consumer '<id>' in '<index>' returned an unknown status '<status>'. Waiting 60s before retrying.` | The status document holds a value other than `ready`, `running` or `failed` (a warning) |
+| `IndexerDownloader: Consumer '<id>' in '<index>' reports a failed status. Waiting 60s before retrying.` | The CTI consumer reports `failed` (a warning once per failure episode, on the third failed poll of the episode; earlier and later polls of the episode log at debug level; any other status ends the episode) |
+| `IndexerDownloader: Consumer '<id>' in '<index>' returned an unknown status '<status>'. Waiting 60s before retrying.` | The status document holds a value other than `ready`, `running` or`failed` (a warning) |
 | `IndexerDownloader: Failed to query consumer '<id>' in '<index>' (<error>). Waiting 60s before retrying.` | The status document cannot be read, for example the indexer is unreachable (a warning from the third consecutive failure on; earlier failures log at debug level) |
 | `IndexerDownloader: Global-map documents not yet indexed in '<index>' (<n>/3 found). Waiting 30s before retrying.` | An initial load is waiting for the global maps |
 | `IndexerDownloader: Failed to probe global-map documents in '<index>' (<error>). Waiting 30s before retrying.` | The global-map check itself failed (a warning from the third consecutive failure on; earlier failures log at debug level) |
