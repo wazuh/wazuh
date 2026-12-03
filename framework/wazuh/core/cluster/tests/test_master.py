@@ -417,8 +417,7 @@ def test_master_handler_process_request(logger_mock):
 
         assert master_handler.process_request(command=b'syn_w_g_e', data=b"data") == b"ok"
         end_sending_agent_information_mock.assert_called_once_with(
-            logging.getLogger('Agent-groups send'), 
-            datetime.strptime(master_handler.send_agent_groups_status['date_start'], DECIMALS_DATE_FORMAT), "data")
+            logging.getLogger('Agent-groups send'), datetime(1970, 1, 1, tzinfo=timezone.utc), "data")
 
     # Test the sixth condition
     with patch("wazuh.core.cluster.common.end_sending_agent_information",
@@ -428,8 +427,7 @@ def test_master_handler_process_request(logger_mock):
 
         assert master_handler.process_request(command=b'syn_wgc_e', data=b"data") == b"ok"
         end_sending_agent_information_mock.assert_called_once_with(
-            logging.getLogger('Agent-groups send full'),
-            datetime.strptime(master_handler.send_full_agent_groups_status['date_start'], DECIMALS_DATE_FORMAT), "data")
+            logging.getLogger('Agent-groups send full'), datetime(1970, 1, 1, tzinfo=timezone.utc), "data")
 
     # Test the seventh condition
     with patch("wazuh.core.cluster.common.error_receiving_agent_information",
@@ -501,6 +499,24 @@ def test_master_handler_process_request(logger_mock):
                                   call("Command received: b'get_nodes'"),
                                   call("Command received: b'get_health'"), call("Command received: b'sendsync'"),
                                   call("Command received: b'random'")])
+
+
+@pytest.mark.parametrize('command, status, task', [
+    (b'syn_w_g_e', 'send_agent_groups_status', 'Agent-groups send'),
+    (b'syn_wgc_e', 'send_full_agent_groups_status', 'Agent-groups send full')
+])
+def test_master_handler_process_request_agent_groups_duration_non_utc(non_utc_timezone, command, status, task):
+    """Check that the logged Agent-groups send duration is not shifted by a non-UTC local time zone."""
+    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    master_handler = get_master_handler()
+    master_handler.task_loggers[task] = logging.getLogger(task)
+    getattr(master_handler, status)['date_start'] = now.strftime(DECIMALS_DATE_FORMAT)
+
+    with patch('wazuh.core.cluster.common.utils.get_utc_now', return_value=now):
+        with patch.object(master_handler.task_loggers[task], 'info') as logger_info_mock:
+            assert master_handler.process_request(
+                command=command, data=b'{"updated_chunks": 1, "error_messages": []}') == (b'ok', b'Thanks')
+            logger_info_mock.assert_called_once_with('Finished in 0.000s. Updated 1 chunks.')
 
 
 @pytest.mark.asyncio

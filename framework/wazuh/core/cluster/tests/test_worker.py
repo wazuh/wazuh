@@ -416,6 +416,19 @@ async def test_worker_handler_process_request_ok(logger_mock, event_loop):
         process_request_mock.assert_called_once_with(b"random", b"data")
 
 
+def test_worker_handler_process_request_agent_info_duration_non_utc(non_utc_timezone, event_loop):
+    """Check that the logged Agent-info sync duration is not shifted by a non-UTC local time zone."""
+    now = datetime.datetime(2026, 12, 3, 10, 0, tzinfo=datetime.timezone.utc)
+    worker_handler = get_worker_handler(event_loop)
+    worker_handler.agent_info_sync_status['date_start'] = now.timestamp()
+
+    with patch('wazuh.core.cluster.common.utils.get_utc_now', return_value=now):
+        with patch.object(worker_handler.task_loggers['Agent-info sync'], 'info') as logger_info_mock:
+            assert worker_handler.process_request(
+                command=b'syn_m_a_e', data=b'{"updated_chunks": 1, "error_messages": []}') == (b'ok', b'Thanks')
+            logger_info_mock.assert_called_once_with('Finished in 0.000s. Updated 1 chunks.')
+
+
 @pytest.mark.asyncio
 @patch.object(logging.getLogger("wazuh"), "info")
 @patch("wazuh.core.cluster.worker.client.AbstractClient.connection_lost")
