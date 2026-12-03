@@ -26,6 +26,7 @@
 #endif
 
 analysisd_state_t analysisd_state = {0};
+STATIC eps_history_t eps_history = {0};
 queue_status_t queue_status;
 static pthread_mutex_t state_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t queue_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -1464,9 +1465,324 @@ void w_set_available_credits_prev(unsigned int credits) {
     w_mutex_unlock(&state_mutex);
 }
 
+/**
+ * @brief Write the log line of a drop episode
+ * @param episode Episode to describe
+ * @param closed false if the episode is still open
+ * @param message Buffer for the line
+ * @param size Size of the buffer
+ */
+STATIC void w_eps_episode_message(const eps_episode_t *episode, bool closed, char *message, size_t size) {
+    char start[OS_SIZE_32];
+    char end[OS_SIZE_32];
+    struct tm tm_utc;
+
+    strftime(start, sizeof(start), "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&episode->start, &tm_utc));
+    strftime(end, sizeof(end), "%Y-%m-%dT%H:%M:%SZ", gmtime_r(&episode->end, &tm_utc));
+
+    snprintf(message, size,
+             "EPS drop episode%s: %" PRIu64 " events dropped from %s to %s (%u s), peak %u EPS received, maximum %u EPS (timeframe %u s).",
+             closed ? "" : " in progress", episode->dropped, start, end, episode->seconds, episode->peak_received,
+             Config.eps.maximum, Config.eps.timeframe);
+}
+
+void w_eps_sample_second(time_t now, unsigned int admitted) {
+    eps_episode_t episode = {0};
+    bool episode_closed = false;
+    bool episode_in_progress = false;
+    bool episode_warning = false;
+
+    w_mutex_lock(&state_mutex);
+
+    uint64_t dropped_total = analysisd_state.eps_state_breakdown.events_dropped + analysisd_state.eps_state_breakdown.events_dropped_not_eps;
+    unsigned int received = analysisd_state.events_received - eps_history.last_received;
+    unsigned int dropped = dropped_total - eps_history.last_dropped;
+    eps_sample_t *sample = NULL;
+    bool new_sample = true;
+
+    eps_history.last_received = analysisd_state.events_received;
+    eps_history.last_dropped = dropped_total;
+
+    // Two iterations of the loop within the same second share one sample
+    if (eps_history.count > 0) {
+        eps_sample_t *newest = &eps_history.samples[(eps_history.next + EPS_HISTORY_SECONDS - 1) % EPS_HISTORY_SECONDS];
+
+        if (newest->timestamp == now) {
+            sample = newest;
+            new_sample = false;
+        }
+    }
+
+    if (new_sample) {
+        sample = &eps_history.samples[eps_history.next];
+        memset(sample, 0, sizeof(eps_sample_t));
+        sample->timestamp = now;
+
+        eps_history.next = (eps_history.next + 1) % EPS_HISTORY_SECONDS;
+        if (eps_history.count < EPS_HISTORY_SECONDS) {
+            eps_history.count++;
+        }
+
+        // Durations and intervals are counted in samples: they do not depend on clock steps
+        if (eps_history.samples_since_warning < EPS_EPISODE_WARNING_INTERVAL) {
+            eps_history.samples_since_warning++;
+        }
+
+        if (eps_history.episode_open) {
+            eps_history.episode_samples++;
+        }
+    }
+
+    bool sample_had_drops = sample->dropped > 0;
+
+    sample->received += received;
+    sample->admitted += admitted;
+    sample->dropped += dropped;
+
+    if (dropped > 0) {
+        if (!sample_had_drops) {
+            analysisd_state.eps_state_breakdown.seconds_with_drops++;
+        }
+
+        eps_history.seconds_without_drops = 0;
+
+        if (!eps_history.episode_open) {
+            eps_history.episode_open = true;
+            eps_history.episode_samples = 1;
+            memset(&eps_history.current, 0, sizeof(eps_episode_t));
+            eps_history.current.start = now;
+        }
+
+        // The clock may have stepped back since the episode opened
+        if (now < eps_history.current.start) {
+            eps_history.current.start = now;
+        }
+
+        eps_history.current.end = now;
+        eps_history.current.dropped += dropped;
+        eps_history.current.seconds = eps_history.episode_samples;
+    } else if (eps_history.episode_open && new_sample && ++eps_history.seconds_without_drops >= EPS_EPISODE_CLOSE_SECONDS) {
+        episode = eps_history.current;
+        episode_closed = true;
+        eps_history.episode_open = false;
+        eps_history.episodes[eps_history.episodes_next] = episode;
+        eps_history.episodes_next = (eps_history.episodes_next + 1) % EPS_EPISODES_MAX;
+        eps_history.episodes_total++;
+        if (eps_history.episodes_count < EPS_EPISODES_MAX) {
+            eps_history.episodes_count++;
+        }
+
+        // Only the first closed episode of each interval is a warning, to avoid flooding the log
+        if (!eps_history.episode_warned || eps_history.samples_since_warning >= EPS_EPISODE_WARNING_INTERVAL) {
+            eps_history.episode_warned = true;
+            eps_history.samples_since_warning = 0;
+            episode_warning = true;
+        }
+    }
+
+    // The peak of an episode only looks at the seconds with drops
+    if (eps_history.episode_open && sample->dropped > 0 && sample->received > eps_history.current.peak_received) {
+        eps_history.current.peak_received = sample->received;
+    }
+
+    // An episode that does not close is reported once per interval
+    if (eps_history.episode_open && new_sample && eps_history.episode_samples % EPS_EPISODE_WARNING_INTERVAL == 0) {
+        episode = eps_history.current;
+        episode_in_progress = true;
+    }
+
+    w_mutex_unlock(&state_mutex);
+
+    if (episode_closed || episode_in_progress) {
+        char message[OS_SIZE_512];
+
+        w_eps_episode_message(&episode, episode_closed, message, sizeof(message));
+
+        if (episode_in_progress || episode_warning) {
+            mwarn("%s", message);
+        } else {
+            mdebug2("%s", message);
+        }
+    }
+}
+
+#define EPS_WINDOWS 3
+#define EPS_COUNTERS 3
+
+static const struct {
+    const char *name;
+    time_t seconds;
+} eps_windows[EPS_WINDOWS] = { {"1m", 60}, {"5m", 300}, {"1h", 3600} };
+
+static const char *eps_counters[EPS_COUNTERS] = { "admitted", "dropped", "received" };
+
+typedef struct _eps_snapshot_t {
+    struct {
+        unsigned int value;
+        time_t timestamp;
+    } peaks[EPS_WINDOWS][EPS_COUNTERS];
+    unsigned int per_second_received[EPS_PER_SECOND_SECONDS];
+    unsigned int per_second_dropped[EPS_PER_SECOND_SECONDS];
+    unsigned int per_second_count;
+    time_t per_second_start;
+    eps_episode_t episodes[EPS_EPISODES_MAX];
+    unsigned int episodes_count;
+    uint64_t episodes_total;
+    eps_episode_t current;
+    bool episode_open;
+} eps_snapshot_t;
+
+/**
+ * @brief Copy what the EPS statistics need from the history. The caller holds state_mutex
+ * @param now Time of the request
+ * @param snapshot Copy to fill
+ */
+STATIC void w_eps_history_snapshot(time_t now, eps_snapshot_t *snapshot) {
+    memset(snapshot, 0, sizeof(eps_snapshot_t));
+
+    for (unsigned int i = 0; i < eps_history.episodes_count; i++) {
+        unsigned int index = (eps_history.episodes_next + EPS_EPISODES_MAX - eps_history.episodes_count + i) % EPS_EPISODES_MAX;
+        snapshot->episodes[i] = eps_history.episodes[index];
+    }
+
+    snapshot->episodes_count = eps_history.episodes_count;
+    snapshot->episodes_total = eps_history.episodes_total;
+    snapshot->episode_open = eps_history.episode_open;
+    snapshot->current = eps_history.current;
+    snapshot->per_second_start = now;
+
+    if (eps_history.count == 0) {
+        return;
+    }
+
+    // The series ends at the newest sample and starts at the oldest one of its last seconds
+    time_t series_end = eps_history.samples[(eps_history.next + EPS_HISTORY_SECONDS - 1) % EPS_HISTORY_SECONDS].timestamp;
+    time_t series_begin = series_end - EPS_PER_SECOND_SECONDS + 1;
+    time_t series_first = series_end;
+
+    for (unsigned int i = 0; i < eps_history.count; i++) {
+        unsigned int index = (eps_history.next + EPS_HISTORY_SECONDS - eps_history.count + i) % EPS_HISTORY_SECONDS;
+        eps_sample_t *sample = &eps_history.samples[index];
+        unsigned int values[EPS_COUNTERS] = { sample->admitted, sample->dropped, sample->received };
+
+        for (unsigned int w = 0; w < EPS_WINDOWS; w++) {
+            if (sample->timestamp > now || now - sample->timestamp >= eps_windows[w].seconds) {
+                continue;
+            }
+
+            for (unsigned int c = 0; c < EPS_COUNTERS; c++) {
+                if (values[c] > snapshot->peaks[w][c].value) {
+                    snapshot->peaks[w][c].value = values[c];
+                    snapshot->peaks[w][c].timestamp = sample->timestamp;
+                }
+            }
+        }
+
+        if (sample->timestamp < series_begin || sample->timestamp > series_end) {
+            continue;
+        }
+
+        snapshot->per_second_received[sample->timestamp - series_begin] += sample->received;
+        snapshot->per_second_dropped[sample->timestamp - series_begin] += sample->dropped;
+
+        if (sample->timestamp < series_first) {
+            series_first = sample->timestamp;
+        }
+    }
+
+    // Seconds before the first sample were not observed: they are left out instead of reported as 0
+    unsigned int skipped = series_first - series_begin;
+
+    snapshot->per_second_start = series_first;
+    snapshot->per_second_count = EPS_PER_SECOND_SECONDS - skipped;
+    memmove(snapshot->per_second_received, snapshot->per_second_received + skipped, snapshot->per_second_count * sizeof(unsigned int));
+    memmove(snapshot->per_second_dropped, snapshot->per_second_dropped + skipped, snapshot->per_second_count * sizeof(unsigned int));
+}
+
+/**
+ * @brief Build the JSON object of a drop episode
+ * @param episode Episode to describe
+ * @return JSON object
+ */
+STATIC cJSON* w_eps_episode_json(const eps_episode_t *episode) {
+    cJSON *_episode = cJSON_CreateObject();
+
+    cJSON_AddNumberToObject(_episode, "dropped", episode->dropped);
+    cJSON_AddNumberToObject(_episode, "end", episode->end);
+    cJSON_AddNumberToObject(_episode, "peak_received", episode->peak_received);
+    cJSON_AddNumberToObject(_episode, "seconds", episode->seconds);
+    cJSON_AddNumberToObject(_episode, "start", episode->start);
+
+    return _episode;
+}
+
+/**
+ * @brief Build the list of closed drop episodes. It does not need state_mutex
+ * @param snapshot Copy of the history
+ * @return JSON array, oldest first
+ */
+STATIC cJSON* w_eps_episodes_json(const eps_snapshot_t *snapshot) {
+    cJSON *_episodes = cJSON_CreateArray();
+
+    for (unsigned int i = 0; i < snapshot->episodes_count; i++) {
+        cJSON_AddItemToArray(_episodes, w_eps_episode_json(&snapshot->episodes[i]));
+    }
+
+    return _episodes;
+}
+
+/**
+ * @brief Build the peaks of each window. It does not need state_mutex
+ * @param snapshot Copy of the history
+ * @return JSON object
+ */
+STATIC cJSON* w_eps_peaks_json(const eps_snapshot_t *snapshot) {
+    cJSON *_peaks = cJSON_CreateObject();
+
+    for (unsigned int w = 0; w < EPS_WINDOWS; w++) {
+        cJSON *_window = cJSON_CreateObject();
+        cJSON_AddItemToObject(_peaks, eps_windows[w].name, _window);
+
+        for (unsigned int c = 0; c < EPS_COUNTERS; c++) {
+            cJSON *_peak = cJSON_CreateObject();
+            cJSON_AddItemToObject(_window, eps_counters[c], _peak);
+            cJSON_AddNumberToObject(_peak, "timestamp", snapshot->peaks[w][c].timestamp);
+            cJSON_AddNumberToObject(_peak, "value", snapshot->peaks[w][c].value);
+        }
+    }
+
+    return _peaks;
+}
+
+/**
+ * @brief Build the series of the last seconds. It does not need state_mutex
+ * @param snapshot Copy of the history
+ * @return JSON object
+ */
+STATIC cJSON* w_eps_per_second_json(const eps_snapshot_t *snapshot) {
+    cJSON *_per_second = cJSON_CreateObject();
+    cJSON *_dropped = cJSON_CreateArray();
+    cJSON *_received = cJSON_CreateArray();
+
+    cJSON_AddItemToObject(_per_second, "dropped", _dropped);
+    cJSON_AddItemToObject(_per_second, "received", _received);
+    cJSON_AddNumberToObject(_per_second, "start", snapshot->per_second_start);
+
+    for (unsigned int i = 0; i < snapshot->per_second_count; i++) {
+        cJSON_AddItemToArray(_dropped, cJSON_CreateNumber(snapshot->per_second_dropped[i]));
+        cJSON_AddItemToArray(_received, cJSON_CreateNumber(snapshot->per_second_received[i]));
+    }
+
+    return _per_second;
+}
+
 cJSON* asys_create_state_json() {
     analysisd_state_t state_cpy;
     queue_status_t queue_cpy;
+    eps_snapshot_t eps_snapshot = {0};
+    // Read once: the snapshot is only filled, and only used, when the limit is enabled
+    bool eps_enabled = Config.eps.maximum > 0 && Config.eps.timeframe > 0;
+    time_t now = time(NULL);
 
     w_mutex_lock(&queue_mutex);
     w_get_queues_size();
@@ -1475,12 +1791,15 @@ cJSON* asys_create_state_json() {
 
     w_mutex_lock(&state_mutex);
     memcpy(&state_cpy, &analysisd_state, sizeof(analysisd_state_t));
+    if (eps_enabled) {
+        w_eps_history_snapshot(now, &eps_snapshot);
+    }
     w_mutex_unlock(&state_mutex);
 
     cJSON *asys_state_json = cJSON_CreateObject();
 
     cJSON_AddNumberToObject(asys_state_json, "uptime", state_cpy.uptime);
-    cJSON_AddNumberToObject(asys_state_json, "timestamp", time(NULL));
+    cJSON_AddNumberToObject(asys_state_json, "timestamp", now);
     cJSON_AddStringToObject(asys_state_json, "name", ARGV0);
 
     cJSON *_metrics = cJSON_CreateObject();
@@ -1493,7 +1812,7 @@ cJSON* asys_create_state_json() {
 
     cJSON_AddNumberToObject(_bytes, "received", state_cpy.received_bytes);
 
-    if (Config.eps.maximum > 0 && Config.eps.timeframe > 0) {
+    if (eps_enabled) {
         unsigned int available_credits = 0;
 
         cJSON *_eps = cJSON_CreateObject();
@@ -1503,9 +1822,19 @@ cJSON* asys_create_state_json() {
 
         cJSON_AddNumberToObject(_eps, "available_credits", available_credits);
         cJSON_AddNumberToObject(_eps, "available_credits_prev", state_cpy.eps_state_breakdown.available_credits_prev);
+        if (eps_snapshot.episode_open) {
+            cJSON_AddItemToObject(_eps, "current_episode", w_eps_episode_json(&eps_snapshot.current));
+        }
+        cJSON_AddItemToObject(_eps, "episodes", w_eps_episodes_json(&eps_snapshot));
+        cJSON_AddNumberToObject(_eps, "episodes_total", eps_snapshot.episodes_total);
         cJSON_AddNumberToObject(_eps, "events_dropped", state_cpy.eps_state_breakdown.events_dropped);
         cJSON_AddNumberToObject(_eps, "events_dropped_not_eps", state_cpy.eps_state_breakdown.events_dropped_not_eps);
+        cJSON_AddNumberToObject(_eps, "maximum", Config.eps.maximum);
+        cJSON_AddItemToObject(_eps, "peaks", w_eps_peaks_json(&eps_snapshot));
+        cJSON_AddItemToObject(_eps, "per_second", w_eps_per_second_json(&eps_snapshot));
         cJSON_AddNumberToObject(_eps, "seconds_over_limit", state_cpy.eps_state_breakdown.seconds_over_limit);
+        cJSON_AddNumberToObject(_eps, "seconds_with_drops", state_cpy.eps_state_breakdown.seconds_with_drops);
+        cJSON_AddNumberToObject(_eps, "timeframe", Config.eps.timeframe);
     }
 
     cJSON *_events = cJSON_CreateObject();
