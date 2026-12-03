@@ -100,14 +100,35 @@ void test_read_fullcommand_cut_output_drops_partial_line(void **state) {
     logreader lf = { .command = "seq 1 20000", .alias = "full-cut" };
     int rc = 0;
     const size_t max_read = OS_MAXSTR - OS_LOG_HEADER - 256;
-    static char output[OS_MAXSTR - OS_LOG_HEADER - 256 + 1];
+    static char output[OS_MAXSTR - OS_LOG_HEADER - 256 + 2];
 
-    memset(output, 'a', max_read);
+    memset(output, 'a', max_read + 1);
     output[9] = '\n';
 
     expect_popen(lf.command, "r", fp);
-    expect_fread(output, max_read);
+    expect_fread(output, max_read + 1);
     expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-cut':\naaaaaaaaa");
+    expect_value(__wrap_pclose, __stream, fp);
+    will_return(__wrap_pclose, 0);
+
+    read_fullcommand(&lf, &rc, 0);
+}
+
+void test_read_fullcommand_output_fills_buffer_without_trailing_newline(void **state) {
+    FILE *fp = (FILE *) 1;
+    logreader lf = { .command = "fill", .alias = "full-fill" };
+    int rc = 0;
+    const size_t max_read = OS_MAXSTR - OS_LOG_HEADER - 256;
+    static char output[OS_MAXSTR - OS_LOG_HEADER - 256 + 1];
+    static char expected[OS_MAXSTR];
+
+    memset(output, 'a', max_read);
+    memcpy(output + max_read - 4, "\nEND", 4);
+    snprintf(expected, sizeof(expected), "ossec: output: 'full-fill':\n%s", output);
+
+    expect_popen(lf.command, "r", fp);
+    expect_fread(output, max_read);
+    expect_string(__wrap_w_msg_hash_queues_push, str, expected);
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -121,6 +142,7 @@ int main(void) {
         cmocka_unit_test(test_read_fullcommand_trims_trailing_newline),
         cmocka_unit_test(test_read_fullcommand_keeps_trailing_blank_line),
         cmocka_unit_test(test_read_fullcommand_cut_output_drops_partial_line),
+        cmocka_unit_test(test_read_fullcommand_output_fills_buffer_without_trailing_newline),
     };
     return cmocka_run_group_tests(tests, group_setup, group_teardown);
 }

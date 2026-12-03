@@ -43,14 +43,16 @@ void *read_fullcommand(logreader *lf, int *rc, int drop_it) {
              : lf->command);
     cmd_size = strlen(str);
 
-    n = fread(str + cmd_size, 1, max_read, cmd_output);
+    /* One byte more than max_read tells a cut output from one that fills it exactly */
+    n = fread(str + cmd_size, 1, max_read + 1, cmd_output);
     if (n > 0) {
-        size_t len = cmd_size + n;
+        const bool cut = n > max_read;
+        size_t len = cmd_size + (cut ? max_read : n);
         str[len] = '\0';
 
         if (str[len - 1] == '\n') {
             str[len - 1] = '\0';
-        } else if (n == max_read && (p = strrchr(str + cmd_size, '\n')) != NULL) {
+        } else if (cut && (p = strrchr(str + cmd_size, '\n')) != NULL) {
             /* Output cut by the buffer: drop the partial last line */
             *p = '\0';
         }
