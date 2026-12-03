@@ -219,6 +219,26 @@ void test_os_remove_ruleinfo_NULL(void **state)
 
 }
 
+void test_os_remove_ruleinfo_ignored_keys(void **state)
+{
+    RuleInfo *ruleinfo;
+    char *value;
+    os_calloc(1, sizeof(RuleInfo), ruleinfo);
+
+    /* Per-key ignore windows, owned by the table as analysisd stores them */
+    ruleinfo->ignored_keys = OSHash_Create();
+    assert_non_null(ruleinfo->ignored_keys);
+    OSHash_SetFreeDataPointer(ruleinfo->ignored_keys, (void (*)(void *))free);
+
+    os_calloc(1, sizeof(time_t), value);
+    assert_int_equal(OSHash_Add(ruleinfo->ignored_keys, "3:001|8:10.0.0.1|", value), 2);
+    os_calloc(1, sizeof(time_t), value);
+    assert_int_equal(OSHash_Add(ruleinfo->ignored_keys, "3:001|8:10.0.0.2|", value), 2);
+
+    /* LeakSanitizer reports the table and its windows if they are not released */
+    os_remove_ruleinfo(ruleinfo);
+}
+
 void test_os_remove_ruleinfo_OK(void **state)
 {
     RuleInfo *ruleinfo;
@@ -676,6 +696,7 @@ int main(void)
         cmocka_unit_test(test_os_remove_rulenode_child),
         // Tests os_remove_ruleinfo
         cmocka_unit_test(test_os_remove_ruleinfo_NULL),
+        cmocka_unit_test(test_os_remove_ruleinfo_ignored_keys),
         cmocka_unit_test_setup_teardown(test_os_remove_ruleinfo_OK, setup_AR, teardown_AR),
         // Tests os_remove_rules_list
         cmocka_unit_test_setup_teardown(test_os_remove_rules_list_OK, setup_AR, teardown_AR),

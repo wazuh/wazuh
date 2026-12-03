@@ -33,6 +33,7 @@
 #include "mitre.h"
 #include "stats.h"
 #include "eventinfo.h"
+#include "rule_ignore.h"
 #include "accumulator.h"
 #include "analysisd.h"
 #include "fts.h"
@@ -2161,26 +2162,15 @@ void * w_process_event_thread(__attribute__((unused)) void * id){
                 break;
             }
 
-            /* Check ignore time */
-            if (t_currently_rule->ignore_time) {
-                if (t_currently_rule->time_ignored == 0) {
-                    t_currently_rule->time_ignored = lf->generate_time;
-                }
-                /* If the current time - the time the rule was ignored
-                    * is less than the time it should be ignored,
-                    * alert about the parent one instead
-                    */
-                else if ((lf->generate_time - t_currently_rule->time_ignored)
-                            < t_currently_rule->ignore_time) {
+            /* Check ignore time: inside the ignore window, alert about the parent one instead */
+            if (t_currently_rule->ignore_time
+                && w_rule_ignore_in_window(t_currently_rule, lf, W_IGNORE_EXPIRE_REARM)) {
 
-                    if (lf->prev_rule) {
-                        t_currently_rule = (RuleInfo*)lf->prev_rule;
-                        w_FreeArray(lf->last_events);
-                    } else {
-                        break;
-                    }
+                if (lf->prev_rule) {
+                    t_currently_rule = (RuleInfo*)lf->prev_rule;
+                    w_FreeArray(lf->last_events);
                 } else {
-                    t_currently_rule->time_ignored = lf->generate_time;
+                    break;
                 }
             }
 
