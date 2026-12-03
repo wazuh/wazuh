@@ -7151,9 +7151,8 @@ TEST_F(SyscollectorImpTest, SyncModule_VDFeedNotReadyLogsDeferredEvenPastToleran
 
     INIT_SYSCOLLECTOR_WITH_MOCKED_VD_SYNC(
         spInfoWrapper,
-        SyncModuleResult{.failureReason = "The manager stored the packages, OS and hotfixes inventory; its "
-                                          "vulnerability feed is not ready yet, so the vulnerability scan will run "
-                                          "on a later synchronization.",
+        SyncModuleResult{.failureReason = "The manager's vulnerability feed is not ready yet; this "
+                                          "synchronization will complete on a later cycle, once it is.",
                          .managerNotReady = true,
                          .consecutiveFailures = SYNC_MANAGER_NOT_READY_TOLERANCE + 1,
                          .feedNotReady = true});
@@ -7161,9 +7160,9 @@ TEST_F(SyscollectorImpTest, SyncModule_VDFeedNotReadyLogsDeferredEvenPastToleran
     Syscollector::instance().syncModule(Mode::DELTA);
 
     EXPECT_TRUE(logCapture->contains(LOG_INFO,
-                                     "Syscollector VD synchronization deferred: The manager stored the packages, "
-                                     "OS and hotfixes inventory; its vulnerability feed is not ready yet, so the "
-                                     "vulnerability scan will run on a later synchronization."));
+                                     "Syscollector VD synchronization deferred: The manager's vulnerability feed "
+                                     "is not ready yet; this synchronization will complete on a later cycle, once "
+                                     "it is."));
     EXPECT_FALSE(logCapture->contains(LOG_WARNING, "Syscollector VD synchronization failed"));
 
     Syscollector::instance().destroy();
