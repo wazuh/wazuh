@@ -289,6 +289,130 @@ else
     fail cli_migrate_no_secret "secret='${secret:+set}' leaked in:$leaks"
 fi
 
+# ---------------------------------------------------- migrate-to-yml --replace --------------------------------
+# The upgrade step, each case in a directory of its own: C = wazuh-manager.conf, Y = wazuh-manager.yml beside it,
+# B = C.deprecated_backup.
+# case_dir <name>: a new empty directory. leftovers <dir>: the temporary files a run left behind.
+case_dir() { mkdir "$TMP/replace-$1" && echo "$TMP/replace-$1"; }
+leftovers() { find "$1" -name '.wazuh-manager.yml.*'; }
+replace() { run "$CLI" --skip-file-checks -f "$1/wazuh-manager.conf" migrate-to-yml --replace; }
+
+D=$(case_dir happy)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+chmod 640 "$D/wazuh-manager.conf"
+[ "$(id -u)" = 0 ] && chown 65534:65534 "$D/wazuh-manager.conf"
+"$CLI" -f "$D/wazuh-manager.conf" migrate-to-yml > "$TMP/expected.yml" 2> /dev/null
+rc=$(replace "$D")
+line="$D/wazuh-manager.conf converted to $D/wazuh-manager.yml; original kept as $D/wazuh-manager.conf.deprecated_backup."
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$line" ] && [ ! -s "$TMP/err" ] \
+    && cmp -s "$D/wazuh-manager.yml" "$TMP/expected.yml" && cmp -s "$D/wazuh-manager.conf.deprecated_backup" "$MINIMAL" \
+    && [ ! -e "$D/wazuh-manager.conf" ] && [ -z "$(leftovers "$D")" ] \
+    && [ "$(stat -c %a "$D/wazuh-manager.yml")" = 640 ] && [ "$(stat -c %u:%g "$D/wazuh-manager.yml")" = "$owner" ] \
+    && ! grep -qF "$KEY" "$TMP/out" "$TMP/err"; then
+    pass cli_replace_happy
+else
+    fail cli_replace_happy "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' files: $(ls -lA "$D" | tr '\n' ' ')"
+fi
+
+# A second run finds the YAML and does nothing.
+before=$(ls -lA "$D")
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ "$(ls -lA "$D")" = "$before" ] \
+    && cmp -s "$D/wazuh-manager.yml" "$TMP/expected.yml"; then
+    pass cli_replace_twice
+else
+    fail cli_replace_twice "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+D=$(case_dir yaml-present)
+echo 'kept: true' > "$D/wazuh-manager.yml"
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ "$(cat "$D/wazuh-manager.yml")" = 'kept: true' ] \
+    && [ "$(ls -A "$D")" = wazuh-manager.yml ]; then
+    pass cli_replace_yaml_present
+else
+    fail cli_replace_yaml_present "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+D=$(case_dir both-present)
+echo 'kept: true' > "$D/wazuh-manager.yml"
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && grep -qF "$D/wazuh-manager.conf is ignored" "$TMP/err" \
+    && [ "$(cat "$D/wazuh-manager.yml")" = 'kept: true' ] && cmp -s "$D/wazuh-manager.conf" "$MINIMAL" \
+    && [ ! -e "$D/wazuh-manager.conf.deprecated_backup" ]; then
+    pass cli_replace_both_present
+else
+    fail cli_replace_both_present "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+D=$(case_dir backup-present)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+echo 'an older backup' > "$D/wazuh-manager.conf.deprecated_backup"
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$D/wazuh-manager.conf converted to $D/wazuh-manager.yml; $D/wazuh-manager.conf left in place." ] \
+    && grep -qF "$D/wazuh-manager.conf.deprecated_backup already exists" "$TMP/err" && [ -s "$D/wazuh-manager.yml" ] \
+    && cmp -s "$D/wazuh-manager.conf" "$MINIMAL" \
+    && [ "$(cat "$D/wazuh-manager.conf.deprecated_backup")" = 'an older backup' ] && [ -z "$(leftovers "$D")" ]; then
+    pass cli_replace_backup_present
+else
+    fail cli_replace_backup_present "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+D=$(case_dir nothing)
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ -z "$(ls -A "$D")" ]; then
+    pass cli_replace_nothing
+else
+    fail cli_replace_nothing "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+D=$(case_dir invalid)
+cp "$INVALID/true-false-boolean.conf" "$D/wazuh-manager.conf"
+rc=$(replace "$D")
+if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -q '^(1244): ' "$TMP/err" \
+    && cmp -s "$D/wazuh-manager.conf" "$INVALID/true-false-boolean.conf" && [ "$(ls -A "$D")" = wazuh-manager.conf ]; then
+    pass cli_replace_invalid
+else
+    fail cli_replace_invalid "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+# A relative -f: the YAML and the backup land beside it, nowhere else.
+D=$(case_dir relative)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+rc=$(cd "$D" && "$CLI" -f wazuh-manager.conf migrate-to-yml --replace > "$TMP/out" 2> "$TMP/err"; echo $?)
+if [ "$rc" = 0 ] && [ "$(ls -A "$D" | tr '\n' ' ')" = "wazuh-manager.conf.deprecated_backup wazuh-manager.yml " ] \
+    && [ ! -e "$TMP/wazuh-manager.yml" ]; then
+    pass cli_replace_relative_path
+else
+    fail cli_replace_relative_path "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+failed=""
+rc=$(run "$CLI" -f "$MINIMAL" -o "$TMP/r.yml" --replace migrate-to-yml)
+grep -q 'cannot be used together' "$TMP/err" && [ "$rc" = 1 ] || failed="$failed with-o"
+rc=$(run "$CLI" -f "$MINIMAL" --check --replace migrate-to-yml)
+grep -q 'cannot be used together' "$TMP/err" && [ "$rc" = 1 ] || failed="$failed with--check"
+rc=$(run "$CLI" -f "$MINIMAL" --replace validate)
+grep -q "apply only to 'migrate-to-yml'" "$TMP/err" && [ "$rc" = 1 ] || failed="$failed with-validate"
+"$CLI" --help | grep -q '^  --replace ' || failed="$failed help"
+if [ -z "$failed" ] && [ ! -e "$TMP/r.yml" ]; then
+    pass cli_replace_usage
+else
+    fail cli_replace_usage "failed:$failed"
+fi
+
+# The cluster key of a file that fails conversion stays out of every stream, and the file stays as it was.
+D=$(case_dir secret)
+cp "$SECRET_VECTOR" "$D/wazuh-manager.conf"
+rc=$(replace "$D")
+if [ "$rc" = 1 ] && [ -n "$secret" ] && ! grep -qF "$secret" "$TMP/out" "$TMP/err" \
+    && cmp -s "$D/wazuh-manager.conf" "$SECRET_VECTOR" && [ "$(ls -A "$D")" = wazuh-manager.conf ]; then
+    pass cli_replace_no_secret
+else
+    fail cli_replace_no_secret "exit $rc; files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
 # ------------------------------------------------------- installer output ------------------------------------
 # The file the installer generates must pass the strict loader untouched (deviation matrix §1: no
 # installer input can produce non-well-formed XML). Scratch mirror: gen_wazuh.sh resolves ./etc relative
