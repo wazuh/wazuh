@@ -15,6 +15,7 @@
 #include <charconv>
 #include <cstdint>
 #include <limits>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -274,6 +275,24 @@ namespace manager_config::detail
                 }
             }
 
+            /// Where a value node starts and ends, as libyaml marks them (character counts, not bytes).
+            struct NodeMarks
+            {
+                std::string pointer;
+                yaml_mark_t start;
+                yaml_mark_t end;
+                /// A block scalar or block collection: its end mark lies past the line breaks that follow it.
+                bool block;
+            };
+
+            /// Also record the marks of every value node whose pointer is in `wanted`, a duplicate key's value
+            /// included, as the walk goes.
+            void collect(const std::set<std::string>& wanted, std::vector<NodeMarks>& marks)
+            {
+                m_wanted = &wanted;
+                m_marks = &marks;
+            }
+
             std::optional<Error> stream(rapidjson::Value& out)
             {
                 if (!m_ready)
@@ -413,6 +432,12 @@ namespace manager_config::detail
                 }
                 if (event->type == YAML_SCALAR_EVENT)
                 {
+                    const auto style = event->data.scalar.style;
+                    m_lastEnd = event->end_mark;
+                    record(pointer,
+                           event->start_mark,
+                           event->end_mark,
+                           style == YAML_LITERAL_SCALAR_STYLE || style == YAML_FOLDED_SCALAR_STYLE);
                     if (isPlain(*event))
                     {
                         typedPlainScalar(scalarText(*event), out, m_allocator);
@@ -426,6 +451,8 @@ namespace manager_config::detail
                 }
                 if (event->type == YAML_SEQUENCE_START_EVENT)
                 {
+                    const yaml_mark_t start = event->start_mark;
+                    const bool flow = event->data.sequence_start.style == YAML_FLOW_SEQUENCE_STYLE;
                     out.SetArray();
                     for (rapidjson::SizeType index = 0;; ++index)
                     {
@@ -435,6 +462,7 @@ namespace manager_config::detail
                         }
                         if (event->type == YAML_SEQUENCE_END_EVENT)
                         {
+                            collectionEnd(pointer, start, flow, *event);
                             return std::nullopt;
                         }
                         rapidjson::Value item;
@@ -450,6 +478,8 @@ namespace manager_config::detail
 
             std::optional<Error> mapping(Event& event, const std::string& pointer, int depth, rapidjson::Value& out)
             {
+                const yaml_mark_t start = event->start_mark;
+                const bool flow = event->data.mapping_start.style == YAML_FLOW_MAPPING_STYLE;
                 out.SetObject();
                 std::unordered_map<std::string, std::size_t> lines; // key -> line of its first occurrence
                 while (true)
@@ -460,6 +490,7 @@ namespace manager_config::detail
                     }
                     if (event->type == YAML_MAPPING_END_EVENT)
                     {
+                        collectionEnd(pointer, start, flow, *event);
                         return std::nullopt;
                     }
                     if (auto error = plainNode(*event, depth + 1))
@@ -468,6 +499,7 @@ namespace manager_config::detail
                     }
                     const std::size_t line = event->start_mark.line + 1;
                     std::string problem;
+                    bool duplicate = false;
                     std::string key;
                     std::string keyPointer = pointer;
                     if (event->type != YAML_SCALAR_EVENT)
@@ -476,7 +508,7 @@ namespace manager_config::detail
                                   std::string {event->type == YAML_MAPPING_START_EVENT ? "mapping" : "sequence"} +
                                   " (line " + std::to_string(line) + ")";
                         rapidjson::Value ignored;
-                        if (auto error = skipped(event, depth + 1, ignored))
+                        if (auto error = skipped(event, depth + 1, ignored, nullptr))
                         {
                             return error;
                         }
@@ -505,6 +537,7 @@ namespace manager_config::detail
                             {
                                 problem = "duplicate key '" + key + "' (lines " + std::to_string(first->second) +
                                           " and " + std::to_string(line) + ")";
+                                duplicate = true;
                             }
                         }
                     }
@@ -516,7 +549,9 @@ namespace manager_config::detail
                     if (!problem.empty())
                     {
                         m_problems->push_back({keyPointer, problem});
-                        if (auto error = skipped(event, depth + 1, value))
+                        // A duplicate's value still has a pointer, and its marks are recorded under it; the value
+                        // of a key that is not a string has none.
+                        if (auto error = skipped(event, depth + 1, value, duplicate ? &keyPointer : nullptr))
                         {
                             return error;
                         }
@@ -536,13 +571,34 @@ namespace manager_config::detail
 
             /// Converts a node that is left out of the document: the document-level rules still apply to it, but
             /// what is wrong inside it is not reported, since none of it reaches the document.
-            std::optional<Error> skipped(Event& event, int depth, rapidjson::Value& out)
+            std::optional<Error> skipped(Event& event, int depth, rapidjson::Value& out, const std::string* pointer)
             {
                 std::vector<Error> ignored;
                 auto* const saved = std::exchange(m_problems, &ignored);
-                auto error = node(event, "", depth, out);
+                const bool recording = std::exchange(m_recording, pointer != nullptr);
+                auto error = node(event, pointer != nullptr ? *pointer : std::string {}, depth, out);
+                m_recording = recording;
                 m_problems = saved;
                 return error;
+            }
+
+            void record(const std::string& pointer, const yaml_mark_t& start, const yaml_mark_t& end, bool block)
+            {
+                if (m_wanted != nullptr && m_recording && m_wanted->count(pointer) != 0)
+                {
+                    m_marks->push_back({pointer, start, end, block});
+                }
+            }
+
+            /// A flow collection ends at its closing bracket; a block one has no closing token, and libyaml marks its
+            /// end on the line after it, so it ends where its last value does.
+            void collectionEnd(const std::string& pointer, const yaml_mark_t& start, bool flow, const yaml_event_t& end)
+            {
+                if (flow)
+                {
+                    m_lastEnd = end.end_mark;
+                }
+                record(pointer, start, m_lastEnd, !flow);
             }
 
             std::string_view m_text;
@@ -550,6 +606,10 @@ namespace manager_config::detail
             std::vector<Error>* m_problems;
             yaml_parser_t m_parser {};
             bool m_ready {false};
+            const std::set<std::string>* m_wanted {nullptr};
+            std::vector<NodeMarks>* m_marks {nullptr};
+            bool m_recording {true};
+            yaml_mark_t m_lastEnd {};
         };
 
     } // namespace
@@ -573,3 +633,138 @@ namespace manager_config::detail
     }
 
 } // namespace manager_config::detail
+
+namespace manager_config
+{
+
+    namespace
+    {
+
+        std::size_t utf8Length(char lead)
+        {
+            const auto byte = static_cast<unsigned char>(lead);
+            return byte < 0x80 ? 1 : (byte >> 5) == 0x6 ? 2 : (byte >> 4) == 0xE ? 3 : (byte >> 3) == 0x1E ? 4 : 1;
+        }
+
+        bool isBlank(char c)
+        {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        }
+
+        /// Byte offsets of the character indices libyaml reports (sorted, unique), found in one forward pass over the
+        /// text: libyaml counts characters, not bytes, and starts counting after a UTF-8 byte order mark.
+        std::vector<std::size_t> byteOffsets(std::string_view text, const std::vector<std::size_t>& characters)
+        {
+            std::vector<std::size_t> offsets;
+            offsets.reserve(characters.size());
+            std::size_t byte = text.substr(0, 3) == "\xEF\xBB\xBF" ? 3 : 0;
+            std::size_t character = 0;
+            for (const auto wanted : characters)
+            {
+                while (character < wanted && byte < text.size())
+                {
+                    byte += utf8Length(text[byte]);
+                    ++character;
+                }
+                offsets.push_back(std::min(byte, text.size()));
+            }
+            return offsets;
+        }
+
+    } // namespace
+
+    std::variant<std::vector<ValueRange>, Error> yamlValueRanges(std::string_view text,
+                                                                 const std::vector<std::string>& pointers)
+    {
+        if (text.size() > detail::MAX_YAML_BYTES)
+        {
+            return Error {"", "configuration file larger than " + std::to_string(detail::MAX_YAML_BYTES) + " bytes"};
+        }
+        const std::set<std::string> wanted(pointers.begin(), pointers.end());
+        std::vector<detail::Reader::NodeMarks> marks;
+        rapidjson::Document scratch;
+        std::vector<Error> problems; // element-level problems do not stop the search
+        rapidjson::Value root;
+        detail::Reader reader(text, scratch.GetAllocator(), problems);
+        reader.collect(wanted, marks);
+        if (auto error = reader.stream(root))
+        {
+            return *error;
+        }
+
+        std::vector<std::size_t> characters;
+        characters.reserve(2 * marks.size());
+        for (const auto& mark : marks)
+        {
+            characters.push_back(mark.start.index);
+            characters.push_back(mark.end.index);
+        }
+        std::sort(characters.begin(), characters.end());
+        characters.erase(std::unique(characters.begin(), characters.end()), characters.end());
+        const auto offsets = byteOffsets(text, characters);
+        const auto byteOf = [&](std::size_t character)
+        {
+            return offsets[static_cast<std::size_t>(std::lower_bound(characters.begin(), characters.end(), character) -
+                                                    characters.begin())];
+        };
+
+        std::vector<ValueRange> ranges;
+        ranges.reserve(marks.size());
+        for (const auto& mark : marks)
+        {
+            ValueRange range {mark.pointer,
+                              byteOf(mark.start.index),
+                              byteOf(mark.end.index),
+                              mark.start.line + 1,
+                              mark.start.column + 1,
+                              mark.end.line + 1,
+                              mark.end.column + 1};
+            if (mark.block)
+            {
+                // The end mark lies past the line breaks (and the next line's indentation) that close a block: the
+                // value ends at its last character, so a replaced value leaves the next key on its own line.
+                const std::size_t marked = range.end;
+                while (range.end > range.begin && isBlank(text[range.end - 1]))
+                {
+                    --range.end;
+                }
+                std::size_t breaks = 0;
+                for (std::size_t i = range.end; i < marked; ++i)
+                {
+                    breaks += text[i] == '\n' || (text[i] == '\r' && (i + 1 >= marked || text[i + 1] != '\n')) ? 1 : 0;
+                }
+                if (breaks == 0)
+                {
+                    range.endColumn -= marked - range.end; // only spaces and tabs, one byte each
+                }
+                else
+                {
+                    range.endLine -= breaks;
+                    std::size_t lineStart = range.end;
+                    while (lineStart > 0 && text[lineStart - 1] != '\n' && text[lineStart - 1] != '\r')
+                    {
+                        --lineStart;
+                    }
+                    range.endColumn = 1;
+                    for (std::size_t i = lineStart; i < range.end; ++i)
+                    {
+                        range.endColumn += (static_cast<unsigned char>(text[i]) & 0xC0) != 0x80 ? 1 : 0;
+                    }
+                    if (lineStart == 0 && text.substr(0, 3) == "\xEF\xBB\xBF")
+                    {
+                        --range.endColumn; // libyaml does not count the byte order mark
+                    }
+                }
+            }
+            ranges.push_back(std::move(range));
+        }
+        // A node is recorded when it ends, so an inner value comes before the collection that holds it: back to the
+        // order of the text, the enclosing range first where two start together.
+        std::stable_sort(ranges.begin(),
+                         ranges.end(),
+                         [](const ValueRange& a, const ValueRange& b)
+                         { return a.begin != b.begin ? a.begin < b.begin : a.end > b.end; });
+        return ranges;
+    }
+
+} // namespace manager_config
