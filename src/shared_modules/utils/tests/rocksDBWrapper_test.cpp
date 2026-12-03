@@ -10,6 +10,7 @@
  */
 
 #include "rocksDBWrapper_test.hpp"
+#include <atomic>
 #include <fstream>
 #include <map>
 #include <set>
@@ -82,6 +83,7 @@ namespace
     const std::set<std::string> LZ4 {"LZ4"};
     const std::set<std::string> ZSTD {"ZSTD"};
     constexpr auto COLUMN_A {"a"};
+    constexpr auto COLUMN_B {"b"};
 } // namespace
 
 /**
@@ -886,4 +888,103 @@ TEST_F(RocksDBWrapperTest, DeleteAllOnOldDatabase)
     }
 
     EXPECT_EQ(tableCompressions(path).at(COLUMN_A), LZ4);
+}
+
+/**
+ * @brief Creates a database with three columns written without compression.
+ */
+static void createOldDatabaseWithThreeColumns(const std::filesystem::path& path)
+{
+    createOldDatabase(path);
+    Utils::RocksDBWrapper db {path};
+    db.createColumn(COLUMN_B);
+    for (int i = 0; i < 10; ++i)
+    {
+        db.put("old" + std::to_string(i), "value_old" + std::to_string(i), COLUMN_B);
+    }
+    db.flush();
+}
+
+/**
+ * @brief Checks that every key written by createOldDatabaseWithThreeColumns() can still be read.
+ */
+static void expectOldKeysReadable(const std::filesystem::path& path)
+{
+    Utils::RocksDBWrapper db {path, true, true, false, Utils::RocksDBCompression::LZ4_ZSTD};
+    std::string value;
+    for (int i = 0; i < 10; ++i)
+    {
+        const auto key {"old" + std::to_string(i)};
+        ASSERT_TRUE(db.get(key, value));
+        EXPECT_EQ(value, "value_" + key);
+        for (const auto* column : {COLUMN_A, COLUMN_B})
+        {
+            ASSERT_TRUE(db.get(key, value, column));
+            EXPECT_EQ(value, "value_" + key);
+        }
+    }
+}
+
+TEST_F(RocksDBWrapperTest, CompactAllColumnsCompressesOldFiles)
+{
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabaseWithThreeColumns(path);
+    ASSERT_EQ(allCompressions(path), NO_COMPRESSION);
+    ASSERT_EQ(tableCompressions(path).size(), 3);
+
+    {
+        Utils::RocksDBWrapper db {path, true, true, false, Utils::RocksDBCompression::LZ4_ZSTD};
+        EXPECT_TRUE(db.compactAllColumns());
+    }
+
+    const auto compressions {tableCompressions(path)};
+    EXPECT_EQ(compressions.size(), 3);
+    for (const auto& [column, names] : compressions)
+    {
+        EXPECT_EQ(names.count("NoCompression"), 0) << column;
+    }
+    expectOldKeysReadable(path);
+}
+
+TEST_F(RocksDBWrapperTest, CompactAllColumnsCanceled)
+{
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabaseWithThreeColumns(path);
+
+    {
+        Utils::RocksDBWrapper db {path, true, true, false, Utils::RocksDBCompression::LZ4_ZSTD};
+        std::atomic<bool> canceled {true};
+        auto completed {true};
+        EXPECT_NO_THROW(completed = db.compactAllColumns(&canceled));
+        EXPECT_FALSE(completed);
+    }
+
+    EXPECT_EQ(allCompressions(path), NO_COMPRESSION);
+    expectOldKeysReadable(path);
+}
+
+TEST_F(RocksDBWrapperTest, CompactAllColumnsOnEmptyDatabase)
+{
+    Utils::RocksDBWrapper db {OUTPUT_FOLDER / "empty", true, true, false, Utils::RocksDBCompression::LZ4_ZSTD};
+    EXPECT_TRUE(db.compactAllColumns());
+}
+
+TEST_F(RocksDBWrapperTest, CompactAllColumnsThrowsOnCorruptFile)
+{
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabaseWithThreeColumns(path);
+
+    // Overwrite the start of every SST file, where its first data block is; the footer and index stay valid.
+    for (const auto& entry : std::filesystem::directory_iterator(path))
+    {
+        if (entry.path().extension() == ".sst")
+        {
+            std::fstream file {entry.path(), std::ios::in | std::ios::out | std::ios::binary};
+            file.seekp(16);
+            file << "corrupted data block";
+        }
+    }
+
+    Utils::RocksDBWrapper db {path, true, false, false, Utils::RocksDBCompression::LZ4_ZSTD};
+    EXPECT_THROW(db.compactAllColumns(), std::runtime_error);
 }

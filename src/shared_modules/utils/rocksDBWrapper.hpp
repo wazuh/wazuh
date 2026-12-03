@@ -18,6 +18,7 @@
 #include "rocksDBOptions.hpp"
 #include "rocksDBSharedBuffers.hpp"
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <rocksdb/db.h>
@@ -450,6 +451,36 @@ namespace Utils
 
             // Perform compaction for the entire key range
             m_db->CompactRange(compactOptions, nullptr, nullptr);
+        }
+
+        /**
+         * @brief Compacts every column family so its data is rewritten with the current compression.
+         * RocksDB may leave a few small files as they were.
+         * @param canceled Optional flag that stops the compaction when set.
+         * @return false when it was stopped through @p canceled.
+         * @throws std::runtime_error when RocksDB reports an error.
+         */
+        bool compactAllColumns(std::atomic<bool>* canceled = nullptr)
+        {
+            rocksdb::CompactRangeOptions options;
+            // Without it, files already on the bottommost level are not rewritten.
+            options.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForceOptimized;
+            options.canceled = canceled;
+
+            for (const auto& column : m_columnsInstances)
+            {
+                const auto status {m_db->CompactRange(options, column.handle(), nullptr, nullptr)};
+                if (status.IsIncomplete() || (canceled && canceled->load()))
+                {
+                    return false;
+                }
+                if (!status.ok())
+                {
+                    throw std::runtime_error("Failed to compact column '" + column.handle()->GetName() +
+                                             "': " + status.ToString());
+                }
+            }
+            return true;
         }
 
         /**
