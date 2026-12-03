@@ -106,6 +106,35 @@ namespace manager_config
     std::variant<std::string, std::vector<Error>> convertFileToYaml(const std::filesystem::path& file,
                                                                     const LoadOptions& options = {});
 
+    /// Where one value sits in a YAML text: `text.substr(begin, end - begin)` is the value as written.
+    struct ValueRange
+    {
+        std::string pointer;     ///< The JSON pointer asked for.
+        std::size_t begin;       ///< Byte offset of the value's first character.
+        std::size_t end;         ///< Byte offset just past its last character.
+        std::size_t beginLine;   ///< 1-based line of `begin`.
+        std::size_t beginColumn; ///< 1-based column of `begin`, in characters, as the loader's errors count them.
+        std::size_t endLine;     ///< 1-based line of `end`.
+        std::size_t endColumn;   ///< 1-based column of `end`, in characters.
+    };
+
+    /**
+     * The source range of every value that one of `pointers` names in a YAML configuration text, in the order of the
+     * text, so that a caller can replace exactly those bytes (to mask a secret) and keep the rest of the file as it
+     * is, comments and layout included.
+     *
+     * A quoted scalar's quotes and a flow collection's brackets are inside its range; a block scalar or block
+     * collection ends at its last character, before the line break that closes it; an empty value (`key:`) is a
+     * zero-width range just after its colon, where a replacement needs a separating space. Every occurrence is
+     * reported, the value of a duplicated key included; the value of a key that is not a string is not. A pointer
+     * that names nothing yields no range.
+     *
+     * Only the text's YAML rules are checked, not the schema: a document-level problem (malformed text, a tag, an
+     * anchor, a second document, too deep or too large) is the same error Document::parse() reports.
+     */
+    std::variant<std::vector<ValueRange>, Error> yamlValueRanges(std::string_view text,
+                                                                 const std::vector<std::string>& pointers);
+
     /// The embedded JSON Schema (draft-04) text.
     std::string_view schemaJson();
 
