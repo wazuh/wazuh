@@ -7,7 +7,7 @@ import logging
 import sys
 from collections import defaultdict
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Dict
 from unittest.mock import patch, MagicMock, AsyncMock, call, ANY
 
@@ -507,16 +507,17 @@ def test_master_handler_process_request(logger_mock):
 ])
 def test_master_handler_process_request_agent_groups_duration_non_utc(non_utc_timezone, command, status, task):
     """Check that the logged Agent-groups send duration is not shifted by a non-UTC local time zone."""
-    now = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    start = datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc)
+    now = start + timedelta(seconds=5)
     master_handler = get_master_handler()
     master_handler.task_loggers[task] = logging.getLogger(task)
-    getattr(master_handler, status)['date_start'] = now.strftime(DECIMALS_DATE_FORMAT)
+    getattr(master_handler, status)['date_start'] = start.strftime(DECIMALS_DATE_FORMAT)
 
     with patch('wazuh.core.cluster.common.utils.get_utc_now', return_value=now):
         with patch.object(master_handler.task_loggers[task], 'info') as logger_info_mock:
             assert master_handler.process_request(
                 command=command, data=b'{"updated_chunks": 1, "error_messages": []}') == (b'ok', b'Thanks')
-            logger_info_mock.assert_called_once_with('Finished in 0.000s. Updated 1 chunks.')
+            logger_info_mock.assert_called_once_with('Finished in 5.000s. Updated 1 chunks.')
 
 
 @pytest.mark.asyncio
