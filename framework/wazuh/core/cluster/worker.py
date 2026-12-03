@@ -275,10 +275,11 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         condition = f" AND (connection_status <> 'active' OR last_keepalive >= {heard_since})" if heard_since else ''
         wdb_conn = WazuhDBConnection()
         try:
-            # Keep each query far below the size limit of a wazuh-db socket message.
+            # Keep each query far below the size limit of a wazuh-db socket message. Only integers are interpolated.
             for i in range(0, len(ids), 1000):
-                wdb_conn.send(f"global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN "
-                              f"({','.join(str(agent_id) for agent_id in ids[i:i + 1000])}){condition}", raw=True)
+                wdb_conn.send(f"global sql UPDATE agent SET sync_status = 'syncreq' WHERE id IN "  # nosec B608
+                              f"({','.join(str(int(agent_id)) for agent_id in ids[i:i + 1000])}){condition}",
+                              raw=True)
         finally:
             wdb_conn.close()
 
