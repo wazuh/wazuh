@@ -1616,8 +1616,13 @@ void test_fim_registry_value_diff_create_compress_refused(void **state) {
     expect_quota_update();
     expect_quota_update();
 
-    // The source was refused: the stored snapshot is dropped, as for a file, instead of being diffed later.
+    // The source was refused: the stored snapshot is dropped, with a warning, as for a file, instead of being diffed
+    // later.
     expect_fim_diff_create_compress_file("queue/diff/tmp/2345-1/[x64] " KEY_NAME_HASHED VALUE_NAME_HASHED, "queue/diff/tmp/2345-1/tmp-entry.gz", -2);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6991): The stored copy of 'HKEY_LOCAL_MACHINE\\Software\\Classes\\batfile\\valuename' was "
+                  "removed: the file cannot be opened as a monitored file is, so its content changes are not "
+                  "reported.");
     expect_fim_diff_delete_compress_folder(COMPRESS_FOLDER_REG, 0, 0, 0);
 
     expect_tmp_folder_removal();
