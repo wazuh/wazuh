@@ -1,3 +1,12 @@
+/* Copyright (C) 2026, Wazuh Inc.
+ * All rights reserved.
+ *
+ * This program is free software; you can redistribute it
+ * and/or modify it under the terms of the GNU General Public
+ * License (version 2) as published by the FSF - Free Software
+ * Foundation
+ */
+
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
@@ -6,8 +15,8 @@
 #include <stdio.h>
 #include <stdbool.h>
 
-#include "logcollector.h"
-#include "shared.h"
+#include "../../logcollector/logcollector.h"
+#include "../../headers/shared.h"
 #include "../wrappers/common.h"
 #include "../wrappers/libc/stdio_wrappers.h"
 
@@ -47,7 +56,7 @@ void test_read_command_skips_empty_lines(void **state) {
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
     will_return(__wrap_fgets, "line1\n");
-    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'cmd-alias': line1");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'cmd-alias': line1");
 
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
@@ -56,7 +65,7 @@ void test_read_command_skips_empty_lines(void **state) {
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
     will_return(__wrap_fgets, "line2\n");
-    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'cmd-alias': line2");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'cmd-alias': line2");
 
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
