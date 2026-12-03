@@ -9,7 +9,7 @@
 #
 # Linux deb/rpm legs run inside the pkg_<sys>_<target>_builder_<arch> image.
 # The Windows MinGW cross-compile leg runs inside compile_windows_agent
-# (ubuntu:22.04 with the mingw toolchain pre-baked — same image the official
+# (ubuntu:24.04 with the mingw toolchain pre-baked — same image the official
 # Windows agent build uses). macOS legs run natively on the macOS runner.
 
 set -e
@@ -119,13 +119,13 @@ python3 "${CURRENT_PATH}/deps.py" flatten > "${OUTDIR}/${DEPS_ENV_FILE}"
 # image so the host glibc the build was produced against is the image's, not
 # the runner's:
 #   - deb/rpm   -> pkg_<sys>_<target>_builder_<arch>      (centos:6/7 era)
-#   - windows   -> compile_windows_agent                   (ubuntu:22.04, the
+#   - windows   -> compile_windows_agent                   (ubuntu:24.04, the
 #                                                          same image used by
 #                                                          5_builderpackage_agent-windows.yml's
 #                                                          downstream consumers)
 # Without the compile_windows_agent pin, the windows leg picked up whatever
 # glibc the wz-linux-amd64 runner happened to ship; downstream agent builds
-# that re-consumed the packed windows externals on the 22.04 image then
+# that re-consumed the packed windows externals in that image then
 # missed the newer symbols.
 if [ "${SYSTEM}" = "macos" ]; then
     echo "[generate_external] mode=native (no docker)"

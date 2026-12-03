@@ -296,9 +296,9 @@ if(IS_WINDOWS)
   # src/syscheckd/CMakeLists.txt, src/wazuh_modules/CMakeLists.txt, etc.
   # Curl ≥ 8.x's configure refuses to build for anything older. MinGW 12+
   # already defaults to 0x0A00 (Win10) and would pass the configure check
-  # implicitly, but the compile_windows_agent image (ubuntu:22.04) ships
-  # MinGW 10, which still defaults to 0x0501 (XP). Set it explicitly so the
-  # build is portable across MinGW versions.
+  # implicitly, like the one in the compile_windows_agent image
+  # (ubuntu:24.04), but MinGW 10 still defaults to an XP-era value. Set it
+  # explicitly so the build is portable across MinGW versions.
   #
   # --with-openssl=DIR searches DIR/lib, but our OpenSSL builds in-source, so
   # the archives sit at DIR/ — hence the explicit -L, same as the Linux and
