@@ -315,7 +315,7 @@ curl -k -X PUT "https://localhost:55000/security/user/revoke" \
 
 ### MITRE ATT&CK
 
-The bundled dataset is MITRE ATT&CK Enterprise **v19.2** (STIX 2.0 bundle from github.com/mitre/cti), loaded into `var/db/mitre.db` at installation time.
+The bundled dataset is MITRE ATT&CK Enterprise **v20.1** (STIX 2.0 bundle from github.com/mitre/cti), loaded into `var/db/mitre.db` at installation time.
 `GET /mitre/metadata` does not report that release: its `mitre_version` is the bundle's STIX
 `spec_version` (`2.0`), and `db_version` the version of the database layout.
 
