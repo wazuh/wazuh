@@ -28,6 +28,7 @@
 #include "semantics.hpp"
 #include "systemCaBundle.hpp"
 #include "xmlToJson.hpp"
+#include "yamlTwins.hpp"
 
 namespace
 {
@@ -42,10 +43,12 @@ namespace
         return buffer.str();
     }
 
+    // The vectors and the texts of this file are XML, the previous version's language.
     manager_config::LoadOptions noFiles()
     {
         manager_config::LoadOptions options;
         options.checkFiles = false;
+        options.format = manager_config::Format::Xml;
         return options;
     }
 
@@ -264,6 +267,110 @@ TEST(Load, UnopenableFileNamesTheReason)
     ASSERT_TRUE(error.has_value());
     EXPECT_NE(error->message.find("cannot be read: " + file.string() + ": Permission denied"), std::string::npos)
         << error->what();
+}
+
+// ---------------------------------------------------------------------------------------------------
+// The configuration file: YAML by default, and the previous version's XML file named when it is all there is
+// ---------------------------------------------------------------------------------------------------
+
+namespace
+{
+    /// A fresh directory under the system's temporary one, removed with the object.
+    struct TempDir
+    {
+        std::filesystem::path path;
+
+        explicit TempDir(const std::string& name)
+            : path(std::filesystem::temp_directory_path() /
+                   ("manager_config_" + name + "_" + std::to_string(::getpid())))
+        {
+            std::filesystem::remove_all(path);
+            std::filesystem::create_directories(path);
+        }
+        ~TempDir()
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    };
+
+    manager_config::LoadOptions defaultsWithoutFileChecks()
+    {
+        manager_config::LoadOptions options;
+        options.checkFiles = false;
+        return options;
+    }
+} // namespace
+
+TEST(FileLoad, DefaultFormatIsYaml)
+{
+    const TempDir dir("default_format");
+    const auto file = dir.path / manager_config::CONFIG_FILE_NAME;
+    for (const auto& [name, text] : yaml_twins::twins())
+    {
+        std::ofstream(file, std::ios::trunc) << text;
+        const auto expected = parseOk(slurp(VECTORS / "valid" / (name + ".conf"))).documentJson();
+
+        auto loaded = manager_config::Document::load(file, defaultsWithoutFileChecks());
+        ASSERT_TRUE(std::holds_alternative<manager_config::Document>(loaded))
+            << name << ": " << std::get<manager_config::Error>(loaded).what();
+        EXPECT_EQ(std::get<manager_config::Document>(loaded).documentJson(), expected) << name;
+        EXPECT_FALSE(manager_config::validateFile(file, defaultsWithoutFileChecks()).has_value()) << name;
+        EXPECT_TRUE(manager_config::validateFileAll(file, defaultsWithoutFileChecks()).empty()) << name;
+    }
+}
+
+TEST(FileLoad, XmlFileUnderTheDefaultsFailsOnTheWholeDocument)
+{
+    auto error = manager_config::validateFile(VECTORS / "valid" / "minimal-valid.conf", defaultsWithoutFileChecks());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->pointer, "");
+}
+
+TEST(FileLoad, MissingYamlNamesTheLegacyFileBesideIt)
+{
+    const TempDir dir("legacy_hint");
+    std::ofstream(dir.path / manager_config::LEGACY_CONFIG_FILE_NAME)
+        << slurp(VECTORS / "valid" / "minimal-valid.conf");
+    const auto yaml = dir.path / manager_config::CONFIG_FILE_NAME;
+    const auto legacy = (dir.path / manager_config::LEGACY_CONFIG_FILE_NAME).string();
+
+    const auto hint = manager_config::legacyConfigHint(yaml);
+    ASSERT_TRUE(hint.has_value());
+    EXPECT_EQ(*hint,
+              legacy + " is the previous version's configuration: convert it with 'wazuh-manager-conf migrate-to-yml "
+                       "--replace'");
+
+    // Every file loader carries it after its not-found error, so a daemon's message says it too.
+    const auto expected = "configuration file not found: " + yaml.string() + "; " + *hint;
+    auto loaded = manager_config::Document::load(yaml, defaultsWithoutFileChecks());
+    ASSERT_TRUE(std::holds_alternative<manager_config::Error>(loaded));
+    EXPECT_EQ(std::get<manager_config::Error>(loaded).message, expected);
+    const auto all = manager_config::validateFileAll(yaml, defaultsWithoutFileChecks());
+    ASSERT_EQ(all.size(), 1u);
+    EXPECT_EQ(all.front().message, expected);
+}
+
+TEST(FileLoad, MissingYamlWithoutLegacyFileHasNoHint)
+{
+    const TempDir dir("no_legacy");
+    const auto yaml = dir.path / manager_config::CONFIG_FILE_NAME;
+    EXPECT_FALSE(manager_config::legacyConfigHint(yaml).has_value());
+    auto error = manager_config::validateFile(yaml, defaultsWithoutFileChecks());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, "configuration file not found: " + yaml.string());
+}
+
+TEST(FileLoad, OnlyTheConfigurationFileNameGetsTheHint)
+{
+    // Another missing file, even beside the legacy one, is just missing: the hint is about the manager's own file.
+    const TempDir dir("other_name");
+    std::ofstream(dir.path / manager_config::LEGACY_CONFIG_FILE_NAME) << "<wazuh_config/>";
+    EXPECT_FALSE(manager_config::legacyConfigHint(dir.path / "other.yml").has_value());
+    // A legacy name that is a directory is not a file to convert.
+    const TempDir nested("legacy_is_a_directory");
+    std::filesystem::create_directory(nested.path / manager_config::LEGACY_CONFIG_FILE_NAME);
+    EXPECT_FALSE(manager_config::legacyConfigHint(nested.path / manager_config::CONFIG_FILE_NAME).has_value());
 }
 
 // ---------------------------------------------------------------------------------------------------
@@ -701,6 +808,7 @@ TEST(Semantics, CheckFilesResolvesRelativeToHome)
     }
     manager_config::LoadOptions options;
     options.home = dir;
+    options.format = manager_config::Format::Xml;
     auto ok = manager_config::Document::parse(wrap(certificates("etc/certs")), options);
     EXPECT_TRUE(std::holds_alternative<manager_config::Document>(ok)) << std::get<manager_config::Error>(ok).what();
     auto ko = manager_config::Document::parse(wrap(certificates("etc/certs", "missing.pem")), options);
@@ -708,6 +816,7 @@ TEST(Semantics, CheckFilesResolvesRelativeToHome)
     EXPECT_EQ(std::get<manager_config::Error>(ko).pointer, "/remote/https/certificate");
     // An absolute path is used as is, never joined with the home.
     manager_config::LoadOptions elsewhere;
+    elsewhere.format = manager_config::Format::Xml;
     elsewhere.home = dir / "elsewhere";
     auto absoluteOk = manager_config::Document::parse(wrap(certificates((dir / "etc" / "certs").string())), elsewhere);
     EXPECT_TRUE(std::holds_alternative<manager_config::Document>(absoluteOk))
@@ -761,6 +870,7 @@ TEST(Semantics, IndexerSslPathsMustBeDirectlyInTheCertsDirectory)
     }
     manager_config::LoadOptions options;
     options.home = dir;
+    options.format = manager_config::Format::Xml;
     const auto errors = manager_config::validateAll(indexerSsl(filebeat), options);
     EXPECT_EQ(pointersOf(errors),
               (std::vector<std::string> {
@@ -869,6 +979,7 @@ TEST(Semantics, HttpsIndexerWithoutCaNeedsTheSystemBundle)
     }
     manager_config::LoadOptions options;
     options.home = dir;
+    options.format = manager_config::Format::Xml;
 
     const auto errors = manager_config::validateAll(indexerSsl(""), options);
     if (Utils::systemCaBundle().empty())
@@ -905,6 +1016,7 @@ TEST(Semantics, CaCertificateFileValidation)
     }
     manager_config::LoadOptions options;
     options.home = dir;
+    options.format = manager_config::Format::Xml;
     auto ko =
         manager_config::Document::parse(wrap(certificates("etc/certs", "remoted.pem", "missing-ca.pem")), options);
     ASSERT_TRUE(std::holds_alternative<manager_config::Error>(ko));

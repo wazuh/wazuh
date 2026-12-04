@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
-# manager_conf_cli_test.sh — end-to-end checks of bin/wazuh-manager-conf over the vectors and over the
-# XML configuration the installer generates (src/init/gen_wazuh.sh -> WriteManager()). Runs from ctest
+# manager_conf_cli_test.sh — end-to-end checks of bin/wazuh-manager-conf over YAML files (written by its own
+# converter from the XML vectors, or inline), over the XML vectors for migrate-to-yml, and over the XML
+# configuration the installer still generates (src/init/gen_wazuh.sh -> WriteManager()). Runs from ctest
 # as `manager_config_cli`.
 #
 # Usage: manager_conf_cli_test.sh <wazuh-manager-conf> <vectors-dir> <repo-root>
@@ -38,34 +39,54 @@ run() {
 }
 # effective <file> <key>: `get` with file checks disabled.
 effective() { "$CLI" --skip-file-checks -f "$1" get "$2" 2> /dev/null; }
+# as_yaml <xml-file> <yaml-out>: what the converter writes for a valid XML file (validate, get and dump read YAML).
+as_yaml() { rm -f "$2"; "$CLI" --skip-file-checks migrate-to-yml -f "$1" -o "$2" 2> /dev/null; }
 
 # ---------------------------------------------------------------- CLI ----------------------------------------
-rc=$(run "$CLI" --skip-file-checks validate -f "$GEN")
-if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$GEN: configuration is valid (referenced files not checked)." ] \
+# validate, get and dump read YAML: the valid XML inputs are converted by the CLI itself first.
+GEN_YML="$TMP/generated-manager.yml"
+MIN_YML="$TMP/minimal-valid.yml"
+if ! as_yaml "$GEN" "$GEN_YML" || ! as_yaml "$VALID/minimal-valid.conf" "$MIN_YML"; then
+    echo "manager_conf_cli_test: cannot convert the valid vectors to YAML" >&2
+    exit 1
+fi
+
+rc=$(run "$CLI" --skip-file-checks validate -f "$GEN_YML")
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$GEN_YML: configuration is valid (referenced files not checked)." ] \
     && [ ! -s "$TMP/err" ]; then
     pass cli_validate_ok
 else
     fail cli_validate_ok "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
 fi
 
-rc=$(run "$CLI" validate -f "$INVALID/true-false-boolean.conf")
-if [ "$rc" = 1 ] && grep -q '(1244)' "$TMP/err" && grep -q '/auth/use_password' "$TMP/err"; then
+# yes/no are strings in YAML: a boolean option set to one is a type error, with the hint.
+cp "$MIN_YML" "$TMP/yes-boolean.yml"
+printf 'auth:\n  use_password: yes\n' >> "$TMP/yes-boolean.yml"
+rc=$(run "$CLI" validate -f "$TMP/yes-boolean.yml")
+if [ "$rc" = 1 ] && grep -q '(1244)' "$TMP/err" && grep -q '/auth/use_password' "$TMP/err" \
+    && grep -q 'booleans are true/false' "$TMP/err"; then
     pass cli_validate_invalid
 else
     fail cli_validate_invalid "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-# Every problem of the file in one run (#40814): one (1244) line each, in the order of the file.
-cat > "$TMP/many-errors.conf" << 'EOF'
-<wazuh_config>
-  <auth><port>1515</port><port>1516</port><use_password>true</use_password></auth>
-  <global><jsonout_output>yes</jsonout_output></global>
-  <alerts><log_alert_level>3</log_alert_level></alerts>
-  <cluster><node_type>master</node_type></cluster>
-  <indexer><hosts><host>https://127.0.0.1:9200</host></hosts></indexer>
-</wazuh_config>
+# Every problem of the file in one run: one (1244) line each, in the order of the file.
+cat > "$TMP/many-errors.yml" << 'EOF'
+auth:
+  port: 1515
+  port: 1516
+  use_password: yes
+global:
+  jsonout_output: yes
+alerts:
+  log_alert_level: 3
+cluster:
+  node_type: master
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
 EOF
-rc=$(run "$CLI" --skip-file-checks validate -f "$TMP/many-errors.conf")
+rc=$(run "$CLI" --skip-file-checks validate -f "$TMP/many-errors.yml")
 subjects=$(sed -n "s/^(1244): Invalid configuration at '\([^']*\)'.*/\1/p" "$TMP/err" | tr '\n' ' ')
 if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && [ "$(grep -c . "$TMP/err")" = 5 ] \
     && [ "$subjects" = "/auth/port /auth/use_password /global/jsonout_output /alerts /cluster " ]; then
@@ -74,33 +95,46 @@ else
     fail cli_validate_reports_every_error "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-rc=$(run "$CLI" validate -f "$INVALID/raw-ampersand.conf")
-if [ "$rc" = 1 ] && grep -q "raw '&'" "$TMP/err" && grep -q 'line' "$TMP/err"; then
-    pass cli_validate_raw_ampersand
+printf 'cluster: [unclosed\n' > "$TMP/broken.yml"
+rc=$(run "$CLI" validate -f "$TMP/broken.yml")
+if [ "$rc" = 1 ] && grep -q "^(1244): Invalid configuration at '/': invalid YAML: line 2" "$TMP/err"; then
+    pass cli_validate_invalid_yaml
 else
-    fail cli_validate_raw_ampersand "exit $rc; err='$(cat "$TMP/err")'"
+    fail cli_validate_invalid_yaml "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-rc=$(run "$CLI" validate -f "$TMP/does-not-exist.conf")
+rc=$(run "$CLI" validate -f "$TMP/does-not-exist.yml")
 if [ "$rc" = 1 ] && grep -q '(1239)' "$TMP/err"; then
     pass cli_validate_missing_file
 else
     fail cli_validate_missing_file "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-rc=$(run "$CLI" validate -f "$TMP/does-not-exist.conf")
+rc=$(run "$CLI" validate -f "$TMP/does-not-exist.yml")
 if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] \
-    && [ "$(cat "$TMP/err")" = "(1239): Configuration file not found: '$TMP/does-not-exist.conf'." ]; then
+    && [ "$(cat "$TMP/err")" = "(1239): Configuration file not found: '$TMP/does-not-exist.yml'." ]; then
     pass cli_validate_missing_file_exact
 else
     fail cli_validate_missing_file_exact "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
+# A missing wazuh-manager.yml beside the previous version's wazuh-manager.conf says how to convert it.
+mkdir -p "$TMP/legacy"
+cp "$VALID/minimal-valid.conf" "$TMP/legacy/wazuh-manager.conf"
+rc=$(run "$CLI" validate -f "$TMP/legacy/wazuh-manager.yml")
+expected="(1239): Configuration file not found: '$TMP/legacy/wazuh-manager.yml'.
+wazuh-manager-conf: $TMP/legacy/wazuh-manager.conf is the previous version's configuration: convert it with 'wazuh-manager-conf migrate-to-yml --replace'."
+if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && [ "$(cat "$TMP/err")" = "$expected" ]; then
+    pass cli_missing_yaml_names_legacy_file
+else
+    fail cli_missing_yaml_names_legacy_file "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
 # A path that exists but is not a readable file is not "not found": the reason is named instead.
-mkdir -p "$TMP/a-directory.conf"
-rc=$(run "$CLI" validate -f "$TMP/a-directory.conf")
+mkdir -p "$TMP/a-directory.yml"
+rc=$(run "$CLI" validate -f "$TMP/a-directory.yml")
 if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && ! grep -q '(1239)' "$TMP/err" \
-    && [ "$(cat "$TMP/err")" = "(1244): Invalid configuration at '/': configuration file cannot be read: $TMP/a-directory.conf: not a regular file." ]; then
+    && [ "$(cat "$TMP/err")" = "(1244): Invalid configuration at '/': configuration file cannot be read: $TMP/a-directory.yml: not a regular file." ]; then
     pass cli_validate_not_a_file
 else
     fail cli_validate_not_a_file "exit $rc; err='$(cat "$TMP/err")'"
@@ -109,26 +143,26 @@ fi
 # The installer emits absolute /etc/wazuh-manager/certs/... paths, which would make this check depend on
 # the build host; a relative copy is resolved against -H instead, which is the semantics under test.
 mkdir -p "$TMP/emptyhome"
-sed 's#/etc/wazuh-manager/certs/#etc/certs/#g' "$GEN" > "$TMP/relative-certs.conf"
-rc=$(run "$CLI" validate -H "$TMP/emptyhome" -f "$TMP/relative-certs.conf")
+sed 's#/etc/wazuh-manager/certs/#etc/certs/#g' "$GEN_YML" > "$TMP/relative-certs.yml"
+rc=$(run "$CLI" validate -H "$TMP/emptyhome" -f "$TMP/relative-certs.yml")
 if [ "$rc" = 1 ] && grep -q '(1244)' "$TMP/err" && grep -q '/remote/https/certificate' "$TMP/err"; then
     pass cli_validate_checks_files
 else
     fail cli_validate_checks_files "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-if [ "$(effective "$GEN" cluster.node_type)" = "master" ] \
-    && [ "$(effective "$GEN" auth.disabled)" = "false" ] \
-    && [ "$(effective "$GEN" remote.https.port)" = "1517" ] \
-    && [ "$(effective "$GEN" remote.legacy.protocol)" = '["tcp"]' ]; then
+if [ "$(effective "$GEN_YML" cluster.node_type)" = "master" ] \
+    && [ "$(effective "$GEN_YML" auth.disabled)" = "false" ] \
+    && [ "$(effective "$GEN_YML" remote.https.port)" = "1517" ] \
+    && [ "$(effective "$GEN_YML" remote.legacy.protocol)" = '["tcp"]' ]; then
     pass cli_get_scalar_bool_list
 else
-    fail cli_get_scalar_bool_list "node_type='$(effective "$GEN" cluster.node_type)' disabled='$(effective "$GEN" auth.disabled)' port='$(effective "$GEN" remote.https.port)' protocol='$(effective "$GEN" remote.legacy.protocol)'"
+    fail cli_get_scalar_bool_list "node_type='$(effective "$GEN_YML" cluster.node_type)' disabled='$(effective "$GEN_YML" auth.disabled)' port='$(effective "$GEN_YML" remote.https.port)' protocol='$(effective "$GEN_YML" remote.legacy.protocol)'"
 fi
 
-rc=$(run "$CLI" --skip-file-checks -f "$GEN" get wdb.backup.global)
+rc=$(run "$CLI" --skip-file-checks -f "$GEN_YML" get wdb.backup.global)
 object=$(cat "$TMP/out")
-rc_missing=$(run "$CLI" --skip-file-checks -f "$GEN" get remote.https.verification_mode)
+rc_missing=$(run "$CLI" --skip-file-checks -f "$GEN_YML" get remote.https.verification_mode)
 case "$object" in
     \{*\"interval\"*\}) object_ok=yes ;;
     *) object_ok=no ;;
@@ -139,31 +173,47 @@ else
     fail cli_get_object_and_missing "object exit $rc '$object'; missing exit $rc_missing err='$(cat "$TMP/err")'"
 fi
 
-rc=$(run "$CLI" --skip-file-checks -f "$VALID/minimal-valid.conf" dump)
+rc=$(run "$CLI" --skip-file-checks -f "$MIN_YML" dump)
 if [ "$rc" = 0 ] && grep -q '"remote"' "$TMP/out" && grep -q '"cluster"' "$TMP/out" \
-    && [ "$(effective "$VALID/minimal-valid.conf" wdb.backup.global.interval)" = "1d" ]; then
+    && [ "$(effective "$MIN_YML" wdb.backup.global.interval)" = "1d" ]; then
     pass cli_dump_defaults
 else
-    fail cli_dump_defaults "exit $rc; interval='$(effective "$VALID/minimal-valid.conf" wdb.backup.global.interval)'"
+    fail cli_dump_defaults "exit $rc; interval='$(effective "$MIN_YML" wdb.backup.global.interval)'"
 fi
 
-# The default file is the fixed /etc/wazuh-manager/wazuh-manager.conf: a home (here one that does hold
-# an etc/wazuh-manager.conf) never moves it. Asserted on the error path when this host has no installed
-# manager; on one that does, only that the home's copy was not the file read.
-DEFAULT_CONF=/etc/wazuh-manager/wazuh-manager.conf
+# The default file is the fixed /etc/wazuh-manager/wazuh-manager.yml: a home (here one that does hold
+# an etc/wazuh-manager.yml) never moves it. Asserted on the error path when this host has no such file;
+# on one that does, only that the home's copy was not the file read.
+DEFAULT_CONF=/etc/wazuh-manager/wazuh-manager.yml
 mkdir -p "$TMP/home/etc"
-cp "$INVALID/true-false-boolean.conf" "$TMP/home/etc/wazuh-manager.conf"
+cp "$TMP/yes-boolean.yml" "$TMP/home/etc/wazuh-manager.yml"
 rc=$( (export WAZUH_MANAGER_HOME="$TMP/home"; "$CLI" --skip-file-checks validate > "$TMP/out" 2> "$TMP/err"; echo $?) )
 if [ -e "$DEFAULT_CONF" ]; then
     if ! grep -q '/auth/use_password' "$TMP/err"; then
         pass cli_default_file_is_fixed
     else
-        fail cli_default_file_is_fixed "read the home's etc/wazuh-manager.conf; err='$(cat "$TMP/err")'"
+        fail cli_default_file_is_fixed "read the home's etc/wazuh-manager.yml; err='$(cat "$TMP/err")'"
     fi
 elif [ "$rc" = 1 ] && grep -q '(1239)' "$TMP/err" && grep -q "$DEFAULT_CONF" "$TMP/err"; then
     pass cli_default_file_is_fixed
 else
     fail cli_default_file_is_fixed "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
+# migrate-to-yml converts the previous version's file: its default is /etc/wazuh-manager/wazuh-manager.conf.
+# --check keeps whatever this host has there in memory; only a missing file is asserted by name.
+LEGACY_DEFAULT=/etc/wazuh-manager/wazuh-manager.conf
+rc=$(run "$CLI" --skip-file-checks migrate-to-yml --check)
+if [ -e "$LEGACY_DEFAULT" ]; then
+    if ! grep -q '(1239)' "$TMP/err"; then
+        pass cli_migrate_default_is_the_legacy_file
+    else
+        fail cli_migrate_default_is_the_legacy_file "exit $rc; err='$(cat "$TMP/err")'"
+    fi
+elif [ "$rc" = 1 ] && grep -q "(1239): Configuration file not found: '$LEGACY_DEFAULT'." "$TMP/err"; then
+    pass cli_migrate_default_is_the_legacy_file
+else
+    fail cli_migrate_default_is_the_legacy_file "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
 # --------------------------------------------------------- migrate-to-yml ------------------------------------
@@ -468,9 +518,8 @@ else
 fi
 
 # ------------------------------------------------------- installer output ------------------------------------
-# The file the installer generates must pass the strict loader untouched (deviation matrix §1: no
-# installer input can produce non-well-formed XML). Scratch mirror: gen_wazuh.sh resolves ./etc relative
-# to <script>/../..
+# The XML file the installer still generates must convert and load untouched (no installer input can produce
+# non-well-formed XML). Scratch mirror: gen_wazuh.sh resolves ./etc relative to <script>/../..
 MIRROR="$TMP/repo"
 mkdir -p "$MIRROR/src/init"
 ln -s "$REPO/etc" "$MIRROR/etc"
@@ -493,8 +542,9 @@ gen() {
 
 if gen "$TMP/w.conf" \
     && [ -s "$TMP/w.conf" ] \
-    && "$CLI" --skip-file-checks validate -f "$TMP/w.conf" 2> "$TMP/err" \
-    && key=$(effective "$TMP/w.conf" cluster.key) && [ "$(printf '%s' "$key" | wc -c)" = 32 ] \
+    && as_yaml "$TMP/w.conf" "$TMP/w.yml" \
+    && "$CLI" --skip-file-checks validate -f "$TMP/w.yml" > /dev/null 2> "$TMP/err" \
+    && key=$(effective "$TMP/w.yml" cluster.key) && [ "$(printf '%s' "$key" | wc -c)" = 32 ] \
     && [ ! -e "$MIRROR/wazuh.conf.temp" ]; then
     pass gen_conf_validates_strict
 else
@@ -511,12 +561,13 @@ fi
 if gen "$TMP/v.conf" \
     WAZUH_REMOTE_LEGACY_PROTOCOL=tcp,udp WAZUH_REMOTE_HTTPS_BIND_ADDR=0.0.0.0 WAZUH_REMOTE_HTTPS_DUAL_STACK=yes \
     WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME=10m WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE=2M \
-    && "$CLI" --skip-file-checks validate -f "$TMP/v.conf" 2> "$TMP/err" \
-    && [ "$(effective "$TMP/v.conf" remote.legacy.protocol)" = '["tcp","udp"]' ] \
-    && [ "$(effective "$TMP/v.conf" remote.https.dual_stack)" = "true" ] \
-    && [ "$(effective "$TMP/v.conf" remote.https.bind_addr)" = "0.0.0.0" ] \
-    && [ "$(effective "$TMP/v.conf" remote.legacy.rids_closing_time)" = "10m" ] \
-    && [ "$(effective "$TMP/v.conf" remote.https.max_body_size)" = "2M" ]; then
+    && as_yaml "$TMP/v.conf" "$TMP/v.yml" \
+    && "$CLI" --skip-file-checks validate -f "$TMP/v.yml" > /dev/null 2> "$TMP/err" \
+    && [ "$(effective "$TMP/v.yml" remote.legacy.protocol)" = '["tcp","udp"]' ] \
+    && [ "$(effective "$TMP/v.yml" remote.https.dual_stack)" = "true" ] \
+    && [ "$(effective "$TMP/v.yml" remote.https.bind_addr)" = "0.0.0.0" ] \
+    && [ "$(effective "$TMP/v.yml" remote.legacy.rids_closing_time)" = "10m" ] \
+    && [ "$(effective "$TMP/v.yml" remote.https.max_body_size)" = "2M" ]; then
     pass gen_remote_vars_roundtrip
 else
     fail gen_remote_vars_roundtrip "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' remote: $(sed -n '/<remote>/,/<\/remote>/p' "$TMP/v.conf" 2> /dev/null | tr '\n' ' ')"
@@ -537,11 +588,12 @@ if gen "$TMP/n.conf" "PATH=$NOTOOLS" WAZUH_REMOTE_HTTPS_CERTIFICATE=/etc/wazuh-m
     WAZUH_REMOTE_HTTPS_KEY=/etc/wazuh-manager/certs/server-key.pem \
     && ! PATH="$NOTOOLS" command -v sed > /dev/null && ! PATH="$NOTOOLS" command -v awk > /dev/null \
     && [ ! -s "$TMP/gen.err" ] \
-    && "$CLI" --skip-file-checks validate -f "$TMP/n.conf" 2> "$TMP/err" \
+    && as_yaml "$TMP/n.conf" "$TMP/n.yml" \
+    && "$CLI" --skip-file-checks validate -f "$TMP/n.yml" > /dev/null 2> "$TMP/err" \
     && [ "$(sed -n 2p "$TMP/n.conf")" = "  Wazuh - Manager - Default configuration for ubuntu 24.04" ] \
-    && [ "$(effective "$TMP/n.conf" auth.ssl_manager_cert)" = "/etc/wazuh-manager/certs/server.pem" ] \
-    && [ "$(effective "$TMP/n.conf" auth.ssl_manager_key)" = "/etc/wazuh-manager/certs/server-key.pem" ] \
-    && key=$(effective "$TMP/n.conf" cluster.key) && [ "$(printf '%s' "$key" | tr -d '0-9a-f' | wc -c)" = 0 ] \
+    && [ "$(effective "$TMP/n.yml" auth.ssl_manager_cert)" = "/etc/wazuh-manager/certs/server.pem" ] \
+    && [ "$(effective "$TMP/n.yml" auth.ssl_manager_key)" = "/etc/wazuh-manager/certs/server-key.pem" ] \
+    && key=$(effective "$TMP/n.yml" cluster.key) && [ "$(printf '%s' "$key" | tr -d '0-9a-f' | wc -c)" = 0 ] \
     && [ "$(printf '%s' "$key" | wc -c)" = 32 ]; then
     pass gen_without_text_tools
 else
