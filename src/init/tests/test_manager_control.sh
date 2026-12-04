@@ -11,9 +11,10 @@
 # throwaway install directory whose programs are stubs: each daemon starts a background sleep under
 # its own name and writes its pid file, as a daemon does once it is up, unless a fail-<daemon> file
 # asks it to exit 1 (with a deaf-<daemon> file the process it starts ignores SIGTERM, with a
-# termunlink-<daemon> file it is a process that, on SIGTERM, removes its pid file and exits a second
-# later, as clusterd does); its -t passes unless a testfail-<daemon> file holds the output it prints on
-# stderr before exiting 1;
+# termunlink-<daemon> file it is a process that, on SIGTERM, removes its pid file as clusterd does, adds a
+# line to sigterms-<daemon> and exits a second later: clusterd exits at once, the stub lingers so that
+# stop's signal still reaches it); its -t passes unless a testfail-<daemon> file holds the output it
+# prints on stderr before exiting 1;
 # wazuh-manager-conf accepts the configuration (a master, authd enabled); the bundled interpreter
 # answers the engine readiness probe; there is no credential resolver, so the credential steps are
 # skipped. Checks which daemons are left running when one of them does not start.
@@ -65,7 +66,7 @@ if [ -f "${dir}/deaf-${name}" ]; then
 elif [ -f "${dir}/termunlink-${name}" ]; then
     # A subshell: its command line is this stub, which names the daemon.
     (
-        trap "rm -f \"${dir}/var/run/${name}-\${BASHPID}.pid\"; kill \$!; sleep 1; exit 0" TERM
+        trap "echo >> \"${dir}/sigterms-${name}\"; rm -f \"${dir}/var/run/${name}-\${BASHPID}.pid\"; kill \$!; sleep 1; exit 0" TERM
         sleep 300 &
         wait $!
     ) > /dev/null 2>&1 &
@@ -520,12 +521,12 @@ check "every daemon runs after that restart" "${DAEMONS}" "$(running planted_lin
 kill "${victim}" 2>/dev/null
 wait "${victim}" 2>/dev/null
 
-# Prints gone once <pid> has exited, within 3 s, or alive. Nothing reaps a stub here, so a zombie is gone.
+# Prints gone once <pid> has exited, within 5 s, or alive. Nothing reaps a stub here, so a zombie is gone.
 gone() {
 
     local tries
 
-    for tries in 1 2 3 4 5 6; do
+    for tries in 1 2 3 4 5 6 7 8 9 10; do
         case "$(ps -o stat= -p "$1")" in
             ''|Z*) echo gone; return ;;
         esac
@@ -549,7 +550,17 @@ check "clusterd got SIGTERM between stop's lookup and its signal" "no" \
 check "stop does not run kill without a pid" "" \
     "$(grep -i 'kill: usage' "${WORK}/stop_term_unlink/out" "${WORK}/stop_term_unlink/err")"
 check "stop leaves clusterd stopped" "gone" "$(gone "${clusterd_pid}")"
+check "stop signals clusterd after the lookup's SIGTERM" "2" \
+    "$(grep -c '' "${WORK}/stop_term_unlink/sigterms-wazuh-manager-clusterd")"
 check "stop stops every daemon" "" "$(running stop_term_unlink)"
+
+# A launcher that exits 0 and never writes a pid file: the daemon is never seen running, so the last
+# look after the wait fails the start.
+new_tree start_no_pid
+printf '#!/bin/sh\nexit 0\n' > "${WORK}/start_no_pid/bin/wazuh-manager-clusterd"
+check "start fails when clusterd never writes a pid file" "1" "$(control start_no_pid start)"
+check "the daemon that was never seen running is named" "1" \
+    "$(grep -c 'wazuh-manager-clusterd did not start correctly' "${WORK}/start_no_pid/out")"
 
 # A lookup of a running daemon's pid file can come back empty once: a daemon seen running after its launch
 # is not looked up again.
@@ -558,6 +569,8 @@ touch "${WORK}/start_misread/misread-wazuh-manager-clusterd"
 check "start succeeds when a lookup misses clusterd after it was seen running" "0" \
     "$(PATH="${WORK}/shim:${PATH}" control start_misread start)"
 check "every daemon runs after that start" "${DAEMONS}" "$(running start_misread)"
+check "the lookup shim was armed for that start" "yes" \
+    "$([ -e "${WORK}/start_misread/misread-wazuh-manager-clusterd.seen" ] && echo yes || echo no)"
 
 echo
 echo "${checks} checks, ${failures} failed"
