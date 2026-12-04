@@ -309,6 +309,7 @@ credentials from the keystore (see [Configuration sources](#configuration-source
 | `analysisd.ioc_indexer_connector_max_retries` | `WAZUH_IOC_INDEXER_CONNECTOR_MAX_RETRIES` | Maximum retry attempts for IoC synchronization requests to the Wazuh Indexer. | `3` | both |
 | `analysisd.ioc_indexer_connector_retry_interval` | `WAZUH_IOC_INDEXER_CONNECTOR_RETRY_INTERVAL` | Seconds between retry attempts for IoC synchronization. | `5` | both |
 | `analysisd.ioc_indexer_connector_sync_batch_size` | `WAZUH_IOC_INDEXER_CONNECTOR_SYNC_BATCH_SIZE` | Maximum number of IoC documents streamed per Wazuh Indexer page while synchronizing IoC databases. | `1000` | both |
+| `analysisd.ioc_kvdb_block_cache_bytes` | `WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES` | Capacity in bytes of the one RocksDB block cache shared by all IoC stores; it bounds the data blocks they keep in memory, loads included (a load reads without filling the cache). `0` disables block caching: lookups then read through the operating system page cache. Allowed range: `0` to `4294967296`, else the engine fails to start. | `67108864` | both |
 
 ### Geo
 
@@ -409,6 +410,7 @@ analysisd.cm_sync_interval=120
 
 # Database updates
 analysisd.ioc_sync_interval=360
+analysisd.ioc_kvdb_block_cache_bytes=67108864
 analysisd.geo_sync_interval=86400
 ```
 

@@ -181,8 +181,9 @@ inline void updateValueInDB(const std::shared_ptr<IKVDBManager>& manager,
                             const std::string& key,
                             const json::Json& newValue)
 {
-    // Check if key exists in DB
-    auto existingValueOpt = manager->get(dbName, key);
+    // A load reads each key once, so it must not keep the blocks it reads: in the shared block cache they would
+    // only push out the blocks that serve enrichment lookups.
+    auto existingValueOpt = manager->getForLoad(dbName, key);
 
     if (!existingValueOpt.has_value())
     {
