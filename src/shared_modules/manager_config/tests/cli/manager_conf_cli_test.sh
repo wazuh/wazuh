@@ -1,8 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
 # manager_conf_cli_test.sh — end-to-end checks of bin/wazuh-manager-conf over YAML files (written by its own
-# converter from the XML vectors, or inline), over the XML vectors for migrate-to-yml, and over the XML
-# configuration the installer still generates (src/init/gen_wazuh.sh -> WriteManager()). Runs from ctest
+# converter from the XML vectors, or inline), over the XML vectors for migrate-to-yml, and over the YAML
+# configuration the installer generates (src/init/gen_wazuh.sh -> WriteManager()). Runs from ctest
 # as `manager_config_cli`.
 #
 # Usage: manager_conf_cli_test.sh <wazuh-manager-conf> <vectors-dir> <repo-root>
@@ -518,8 +518,8 @@ else
 fi
 
 # ------------------------------------------------------- installer output ------------------------------------
-# The XML file the installer still generates must convert and load untouched (no installer input can produce
-# non-well-formed XML). Scratch mirror: gen_wazuh.sh resolves ./etc relative to <script>/../..
+# The YAML file the installer generates must load as it is, whatever its variables hold. Scratch mirror:
+# gen_wazuh.sh resolves ./etc relative to <script>/../..
 MIRROR="$TMP/repo"
 mkdir -p "$MIRROR/src/init"
 ln -s "$REPO/etc" "$MIRROR/etc"
@@ -528,7 +528,7 @@ for script in "$REPO"/src/init/*.sh; do
     ln -s "$script" "$MIRROR/src/init/$(basename "$script")"
 done
 
-# gen <conf-out> [VAR=value ...]: the manager configuration goes to stdout.
+# gen <yml-out> [VAR=value ...]: the manager configuration goes to stdout.
 gen() {
     conf_out="$1"; shift
     (
@@ -539,10 +539,13 @@ gen() {
         sh src/init/gen_wazuh.sh conf manager ubuntu 24.04 /var/wazuh-manager > "$conf_out" 2> "$TMP/gen.err"
     )
 }
+# without_cluster_key <file>: the effective document with the random cluster key replaced.
+without_cluster_key() {
+    "$CLI" --skip-file-checks -f "$1" dump 2> /dev/null | sed 's/"key": "[0-9a-f]\{32\}"/"key": "<random>"/'
+}
 
-if gen "$TMP/w.conf" \
-    && [ -s "$TMP/w.conf" ] \
-    && as_yaml "$TMP/w.conf" "$TMP/w.yml" \
+if gen "$TMP/w.yml" \
+    && [ -s "$TMP/w.yml" ] \
     && "$CLI" --skip-file-checks validate -f "$TMP/w.yml" > /dev/null 2> "$TMP/err" \
     && key=$(effective "$TMP/w.yml" cluster.key) && [ "$(printf '%s' "$key" | wc -c)" = 32 ] \
     && [ ! -e "$MIRROR/wazuh.conf.temp" ]; then
@@ -551,30 +554,38 @@ else
     fail gen_conf_validates_strict "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' key='${key:-}'"
 fi
 
-# The file the installer generates converts to YAML as it is.
-if [ -s "$TMP/w.conf" ] && "$CLI" --skip-file-checks -f "$TMP/w.conf" migrate-to-yml --check 2> "$TMP/err"; then
-    pass gen_conf_migrates
+# The YAML templates describe the configuration the XML ones did: the same effective document as the vector
+# holding the previous installer output (converted), the random cluster key aside.
+if [ -s "$TMP/w.yml" ] && as_yaml "$GEN" "$TMP/previous.yml" \
+    && without_cluster_key "$TMP/w.yml" > "$TMP/now.json" \
+    && without_cluster_key "$TMP/previous.yml" > "$TMP/before.json" \
+    && grep -q '"key": "<random>"' "$TMP/now.json" && cmp -s "$TMP/now.json" "$TMP/before.json"; then
+    pass gen_conf_matches_previous_document
 else
-    fail gen_conf_migrates "err='$(cat "$TMP/err" 2> /dev/null)'"
+    fail gen_conf_matches_previous_document "$(diff "$TMP/before.json" "$TMP/now.json" 2> /dev/null | head -20 | tr '\n' ' ')"
 fi
 
-if gen "$TMP/v.conf" \
+# yes/no variables become booleans, the protocol list one item per protocol, the rest quoted strings.
+if gen "$TMP/v.yml" \
     WAZUH_REMOTE_LEGACY_PROTOCOL=tcp,udp WAZUH_REMOTE_HTTPS_BIND_ADDR=0.0.0.0 WAZUH_REMOTE_HTTPS_DUAL_STACK=yes \
-    WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME=10m WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE=2M \
-    && as_yaml "$TMP/v.conf" "$TMP/v.yml" \
+    WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME=10m WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE=2M WAZUH_REMOTE_LEGACY_ENABLED=no \
+    WAZUH_REMOTE_AGENTS_ALLOW_HIGHER_VERSIONS=yes WAZUH_REMOTE_LEGACY_QUEUE_SIZE=1000 \
     && "$CLI" --skip-file-checks validate -f "$TMP/v.yml" > /dev/null 2> "$TMP/err" \
     && [ "$(effective "$TMP/v.yml" remote.legacy.protocol)" = '["tcp","udp"]' ] \
     && [ "$(effective "$TMP/v.yml" remote.https.dual_stack)" = "true" ] \
+    && [ "$(effective "$TMP/v.yml" remote.legacy.enabled)" = "false" ] \
+    && [ "$(effective "$TMP/v.yml" remote.agents.allow_higher_versions)" = "true" ] \
+    && [ "$(effective "$TMP/v.yml" remote.legacy.queue_size)" = "1000" ] \
     && [ "$(effective "$TMP/v.yml" remote.https.bind_addr)" = "0.0.0.0" ] \
     && [ "$(effective "$TMP/v.yml" remote.legacy.rids_closing_time)" = "10m" ] \
     && [ "$(effective "$TMP/v.yml" remote.https.max_body_size)" = "2M" ]; then
     pass gen_remote_vars_roundtrip
 else
-    fail gen_remote_vars_roundtrip "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' remote: $(sed -n '/<remote>/,/<\/remote>/p' "$TMP/v.conf" 2> /dev/null | tr '\n' ' ')"
+    fail gen_remote_vars_roundtrip "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' remote: $(sed -n '/^remote:/,/^[a-z]/p' "$TMP/v.yml" 2> /dev/null | tr '\n' ' ')"
 fi
 
 # The packages run the generator on hosts that may lack sed, grep, awk, openssl, hostname and
-# lsb_release: with none of them on PATH it still writes the same valid file (header, <auth>
+# lsb_release: with none of them on PATH it still writes the same valid file (header, auth
 # certificate paths and a 32-hex-digit cluster key).
 NOTOOLS="$TMP/notools"
 mkdir -p "$NOTOOLS"
@@ -584,25 +595,24 @@ for tool in /usr/bin/* /bin/*; do
     esac
     [ -e "$NOTOOLS/$(basename "$tool")" ] || ln -s "$tool" "$NOTOOLS/$(basename "$tool")"
 done
-if gen "$TMP/n.conf" "PATH=$NOTOOLS" WAZUH_REMOTE_HTTPS_CERTIFICATE=/etc/wazuh-manager/certs/server.pem \
+if gen "$TMP/n.yml" "PATH=$NOTOOLS" WAZUH_REMOTE_HTTPS_CERTIFICATE=/etc/wazuh-manager/certs/server.pem \
     WAZUH_REMOTE_HTTPS_KEY=/etc/wazuh-manager/certs/server-key.pem \
     && ! PATH="$NOTOOLS" command -v sed > /dev/null && ! PATH="$NOTOOLS" command -v awk > /dev/null \
     && [ ! -s "$TMP/gen.err" ] \
-    && as_yaml "$TMP/n.conf" "$TMP/n.yml" \
     && "$CLI" --skip-file-checks validate -f "$TMP/n.yml" > /dev/null 2> "$TMP/err" \
-    && [ "$(sed -n 2p "$TMP/n.conf")" = "  Wazuh - Manager - Default configuration for ubuntu 24.04" ] \
+    && [ "$(sed -n 1p "$TMP/n.yml")" = "# Wazuh - Manager - Default configuration for ubuntu 24.04" ] \
     && [ "$(effective "$TMP/n.yml" auth.ssl_manager_cert)" = "/etc/wazuh-manager/certs/server.pem" ] \
     && [ "$(effective "$TMP/n.yml" auth.ssl_manager_key)" = "/etc/wazuh-manager/certs/server-key.pem" ] \
     && key=$(effective "$TMP/n.yml" cluster.key) && [ "$(printf '%s' "$key" | tr -d '0-9a-f' | wc -c)" = 0 ] \
     && [ "$(printf '%s' "$key" | wc -c)" = 32 ]; then
     pass gen_without_text_tools
 else
-    fail gen_without_text_tools "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' header='$(sed -n 2p "$TMP/n.conf" 2> /dev/null)' key='${key:-}'"
+    fail gen_without_text_tools "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' header='$(sed -n 1p "$TMP/n.yml" 2> /dev/null)' key='${key:-}'"
 fi
 
 # A certificate path outside /etc/wazuh-manager/certs would install and then never start: the
 # generator refuses it, naming the variable.
-if ! gen "$TMP/c.conf" WAZUH_REMOTE_HTTPS_CERTIFICATE=/opt/certs/server.pem \
+if ! gen "$TMP/c.yml" WAZUH_REMOTE_HTTPS_CERTIFICATE=/opt/certs/server.pem \
     WAZUH_REMOTE_HTTPS_KEY=/etc/wazuh-manager/certs/server-key.pem \
     && grep -q WAZUH_REMOTE_HTTPS_CERTIFICATE "$TMP/gen.err"; then
     pass gen_certs_path_rejected
@@ -610,15 +620,26 @@ else
     fail gen_certs_path_rejected "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)'"
 fi
 
-# An XML metacharacter in a free-text installer variable is rejected by CheckRemoteXmlSafe before any
-# file is written: the generator can never emit non-well-formed XML.
-gen "$TMP/u.conf" 'WAZUH_REMOTE_HTTPS_CIPHERS=a&b'
-rc=$?
-if [ "$rc" != 0 ] && grep -q 'WAZUH_REMOTE_HTTPS_CIPHERS' "$TMP/gen.err" \
-    && [ ! -e "$MIRROR/wazuh.conf.temp" ] && [ ! -s "$TMP/u.conf" ]; then
-    pass gen_xml_unsafe_rejected
+# Every free-text value is written quoted and escaped: quotes, backslashes and the former XML metacharacters
+# reach the file and read back byte for byte.
+ODD_CA='/etc/wazuh-manager/certs/a&b<c>"d\e'"'"'f: #g.pem'
+if gen "$TMP/q.yml" "WAZUH_REMOTE_HTTPS_CA=$ODD_CA" \
+    && "$CLI" --skip-file-checks validate -f "$TMP/q.yml" > /dev/null 2> "$TMP/err" \
+    && [ "$(effective "$TMP/q.yml" remote.https.ca)" = "$ODD_CA" ]; then
+    pass gen_quotes_escaped
 else
-    fail gen_xml_unsafe_rejected "exit $rc; gen.err='$(cat "$TMP/gen.err" 2> /dev/null)'; leftovers: $(ls "$MIRROR" 2> /dev/null | tr '\n' ' ')"
+    fail gen_quotes_escaped "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' got='$(effective "$TMP/q.yml" remote.https.ca)'"
+fi
+
+# A control character cannot reach the file as typed: refused before anything is written, naming the variable.
+gen "$TMP/u.yml" "WAZUH_REMOTE_HTTPS_CIPHERS=TLS_AES_256_GCM_SHA384
+TLS_AES_128_GCM_SHA256"
+rc=$?
+if [ "$rc" != 0 ] && grep -q 'WAZUH_REMOTE_HTTPS_CIPHERS' "$TMP/gen.err" && grep -q 'control characters' "$TMP/gen.err" \
+    && [ ! -e "$MIRROR/wazuh.conf.temp" ] && [ ! -s "$TMP/u.yml" ]; then
+    pass gen_control_char_rejected
+else
+    fail gen_control_char_rejected "exit $rc; gen.err='$(cat "$TMP/gen.err" 2> /dev/null)'; leftovers: $(ls "$MIRROR" 2> /dev/null | tr '\n' ' ')"
 fi
 
 echo "manager_conf_cli_test: $((TOTAL - FAILS))/$TOTAL passed"
