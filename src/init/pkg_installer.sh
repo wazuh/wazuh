@@ -1324,7 +1324,7 @@ if [ -f "./bin/wazuh-control" ]; then
             # A job still loaded (its launcher exited on a failed start) can't be bootstrapped
             # again: bootstrap fails with "5: Input/output error". kickstart starts it.
             if launchctl print system/com.wazuh.agent > /dev/null 2>&1; then
-                launchctl kickstart -k system/com.wazuh.agent >> ./logs/upgrade.log 2>&1
+                launchctl kickstart system/com.wazuh.agent >> ./logs/upgrade.log 2>&1
             else
                 launchctl bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist >> ./logs/upgrade.log 2>&1
             fi
