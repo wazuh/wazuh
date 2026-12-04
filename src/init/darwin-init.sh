@@ -123,9 +123,10 @@ while : ; do
             reload|restart)
                 rotate_log
                 # A configuration error leaves the running agent untouched, so
-                # give up only when the action left a daemon down.
+                # give up only when the action left a daemon down. Read from the
+                # output: status also exits 1 when it cannot take the lock.
                 if ! '${INSTALLATION_PATH}'/bin/wazuh-control "$action" &&
-                   ! '${INSTALLATION_PATH}'/bin/wazuh-control status > /dev/null 2>&1; then
+                   '${INSTALLATION_PATH}'/bin/wazuh-control status 2>/dev/null | grep -q " not running"; then
                     stop_and_exit "$action"
                 fi
                 ;;
