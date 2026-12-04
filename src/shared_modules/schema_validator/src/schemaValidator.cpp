@@ -246,6 +246,24 @@ namespace SchemaValidator
                             continue;
                         }
 
+                        const auto& nestedProperties = fieldSchema["properties"];
+
+                        if (fieldValue.is_array())
+                        {
+                            for (size_t i = 0; i < fieldValue.size(); ++i)
+                            {
+                                const auto& element = fieldValue[i];
+
+                                if (!element.is_null())
+                                {
+                                    std::string elementPath = fieldPath + "[" + std::to_string(i) + "]";
+                                    validateObject(element, nestedProperties, elementPath, result);
+                                }
+                            }
+
+                            continue;
+                        }
+
                         if (!fieldValue.is_object())
                         {
                             result.errors.push_back(fieldPath + ": Expected object, got " +
@@ -253,7 +271,7 @@ namespace SchemaValidator
                             continue;
                         }
 
-                        validateObject(fieldValue, fieldSchema["properties"], fieldPath, result);
+                        validateObject(fieldValue, nestedProperties, fieldPath, result);
                     }
                     else if (fieldSchema.contains("type"))
                     {
