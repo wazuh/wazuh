@@ -160,7 +160,7 @@ Here you can find all the automation tools maintained by the Wazuh team.
 | [libpcre2](https://github.com/PCRE2Project/pcre2)                       | 10.42      | Philip Hazel                    | BSD License                                                                  |
 | [libplist](https://github.com/libimobiledevice/libplist)                | 2.2.0      | Aaron Burghardt et al.          | GNU Lesser General Public License version 2.1                                |
 | [libstdc++](https://gcc.gnu.org/)                                       | GCC 14     | Free Software Foundation, Inc.  | GNU Public License version 3 or later with the GCC Runtime Library Exception |
-| [libYAML](https://github.com/yaml/libyaml)                              | 0.2.1      | Kirill Simonov                  | MIT License                                                                  |
+| [libYAML](https://github.com/yaml/libyaml)                              | 0.2.5      | Kirill Simonov                  | MIT License                                                                  |
 | [Linux Audit userspace](https://github.com/linux-audit/audit-userspace) | 2.8.4      | Rik Faith                       | GNU Lesser General Public License version 2.1                                |
 | [llhttp](https://github.com/nodejs/llhttp)                              | 9.4.2      | Fedor Indutny                   | MIT License                                                                  |
 | [Lua](https://github.com/lua/lua)                                       | 5.4.8      | PUC-Rio                         | MIT License                                                                  |
