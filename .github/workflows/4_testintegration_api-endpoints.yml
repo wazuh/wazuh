@@ -118,7 +118,15 @@ jobs:
     steps:
       - name: Reserve the host ports of the test environment
         # Outgoing connections take ephemeral ports from 32768-60999, which would keep docker from binding them
-        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+          # The reservation does not release the ports of the connections opened before it
+          for attempt in $(seq 1 30); do
+            busy=$(sudo ss -Htanp | awk '{print $4, $5, $NF}' | grep -E '^[^ ]*:(151[45]|5500[0-9]|55010) ' || true)
+            [ -z "${busy}" ] && break
+            echo "Waiting for the ports in use: ${busy}"
+            sleep 10
+          done
 
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -189,7 +197,15 @@ jobs:
     steps:
       - name: Reserve the host ports of the test environment
         # Outgoing connections take ephemeral ports from 32768-60999, which would keep docker from binding them
-        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+          # The reservation does not release the ports of the connections opened before it
+          for attempt in $(seq 1 30); do
+            busy=$(sudo ss -Htanp | awk '{print $4, $5, $NF}' | grep -E '^[^ ]*:(151[45]|5500[0-9]|55010) ' || true)
+            [ -z "${busy}" ] && break
+            echo "Waiting for the ports in use: ${busy}"
+            sleep 10
+          done
 
       - name: Checkout repository
         uses: actions/checkout@v4
