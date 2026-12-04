@@ -113,6 +113,24 @@ static void test_send_msg_success(void **state) {
     assert_int_equal(atomic_int_get(&agt->sock), DUMMY_VALID_SOCKET_FD);
 }
 
+/* The stop handler sends while it holds the mutex. alarm() ends the test if that send blocks on it. */
+static void test_send_msg_with_send_mutex_held(void **state) {
+    expect_create_sec_msg_ok();
+    expect_any(__wrap_OS_SendSecureTCP, sock);
+    expect_any(__wrap_OS_SendSecureTCP, size);
+    expect_any(__wrap_OS_SendSecureTCP, msg);
+    will_return(__wrap_OS_SendSecureTCP, 0);
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_MSG_SEND);
+
+    send_mutex_lock();
+    alarm(5);
+    int ret = send_msg("hello", -1);
+    alarm(0);
+    send_mutex_unlock();
+
+    assert_int_equal(ret, 0);
+}
+
 /* Socket without SO_SNDTIMEO: the send is bounded with poll() instead. */
 static void test_send_msg_poll_timeout(void **state) {
     send_set_poll_timeout(30);
@@ -278,6 +296,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_send_msg_create_sec_msg_fail, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_socket_already_invalid, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_success, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_send_msg_with_send_mutex_held, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_poll_timeout, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_epipe, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_econnreset, setup, teardown),
