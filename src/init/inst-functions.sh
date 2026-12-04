@@ -16,17 +16,20 @@
 . ./src/init/template-select.sh
 
 HEADER_TEMPLATE="./etc/templates/config/generic/header-comments.template"
-GLOBAL_TEMPLATE="./etc/templates/config/generic/global.template"
 LOGGING_TEMPLATE="./etc/templates/config/generic/logging.template"
 
 LOCALFILES_TEMPLATE="./etc/templates/config/generic/localfile-logs/*.template"
 LOCALFILES_BLOCKS="./etc/templates/config/generic/localfile-logs/*.xml"
 
-AUTH_TEMPLATE="./etc/templates/config/generic/auth.template"
-CLUSTER_TEMPLATE="./etc/templates/config/generic/cluster.template"
-
-VULN_TEMPLATE="./etc/templates/config/generic/wodle-vulnerability-detection.manager.template"
-INDEXER_TEMPLATE="./etc/templates/config/generic/wodle-indexer.manager.template"
+# The manager configuration (wazuh-manager.yml) is YAML: one fragment per section.
+MANAGER_TEMPLATES="./etc/templates/config/generic/manager"
+MANAGER_HEADER_TEMPLATE="${MANAGER_TEMPLATES}/header.yml.template"
+GLOBAL_TEMPLATE="${MANAGER_TEMPLATES}/global.yml.template"
+MANAGER_LOGGING_TEMPLATE="${MANAGER_TEMPLATES}/logging.yml.template"
+AUTH_TEMPLATE="${MANAGER_TEMPLATES}/auth.yml.template"
+CLUSTER_TEMPLATE="${MANAGER_TEMPLATES}/cluster.yml.template"
+VULN_TEMPLATE="${MANAGER_TEMPLATES}/vulnerability-detection.yml.template"
+INDEXER_TEMPLATE="${MANAGER_TEMPLATES}/indexer.yml.template"
 
 SECURITY_CONFIGURATION_ASSESSMENT_TEMPLATE="./etc/templates/config/generic/sca.template"
 
@@ -64,24 +67,23 @@ WriteSyscheck()
 ##########
 DisableAuthd()
 {
-    echo "  <!-- Configuration for wazuh-manager-authd -->" >> $NEWCONFIG
-    echo "  <auth>" >> $NEWCONFIG
-    echo "    <disabled>yes</disabled>" >> $NEWCONFIG
-    echo "    <port>1515</port>" >> $NEWCONFIG
-    echo "    <use_source_ip>no</use_source_ip>" >> $NEWCONFIG
-    echo "    <purge>yes</purge>" >> $NEWCONFIG
-    echo "    <use_password>no</use_password>" >> $NEWCONFIG
-    echo "    <ciphers>TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256</ciphers>" >> $NEWCONFIG
-    echo "    <!-- <ssl_agent_ca></ssl_agent_ca> -->" >> $NEWCONFIG
-    echo "    <ssl_verify_host>no</ssl_verify_host>" >> $NEWCONFIG
+    echo "# Configuration for wazuh-manager-authd" >> $NEWCONFIG
+    echo "auth:" >> $NEWCONFIG
+    echo "  disabled: true" >> $NEWCONFIG
+    echo "  port: 1515" >> $NEWCONFIG
+    echo "  use_source_ip: false" >> $NEWCONFIG
+    echo "  purge: true" >> $NEWCONFIG
+    echo "  use_password: false" >> $NEWCONFIG
+    echo "  ciphers: \"TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256\"" >> $NEWCONFIG
+    echo "  # ssl_agent_ca: \"\"" >> $NEWCONFIG
+    echo "  ssl_verify_host: false" >> $NEWCONFIG
     # Unified manager certificate (see SetCertsOwnership()): authd does not own a cert/key pair
-    # of its own, so even in this <disabled>yes</disabled> block these point at remoted's,
-    # keeping the value valid in the (rare) case an operator later flips <disabled> back to "no"
-    # by hand instead of regenerating the whole file. Same custom-certificate override as the
-    # enabled path (see WriteAuthd's AUTH_TEMPLATE substitution above), for the same reason.
-    echo "    <ssl_manager_cert>${WAZUH_REMOTE_HTTPS_CERTIFICATE:-${CONF_DIR}/certs/remoted.pem}</ssl_manager_cert>" >> $NEWCONFIG
-    echo "    <ssl_manager_key>${WAZUH_REMOTE_HTTPS_KEY:-${CONF_DIR}/certs/remoted-key.pem}</ssl_manager_key>" >> $NEWCONFIG
-    echo "  </auth>" >> $NEWCONFIG
+    # of its own, so even in this disabled block these point at remoted's, keeping the value
+    # valid in the (rare) case an operator later sets `disabled` back to false by hand instead of
+    # regenerating the whole file. Same custom-certificate override as the enabled path (see the
+    # AUTH_TEMPLATE substitution in WriteManager()), for the same reason.
+    YamlString "  ssl_manager_cert" "${WAZUH_REMOTE_HTTPS_CERTIFICATE:-${CONF_DIR}/certs/remoted.pem}"
+    YamlString "  ssl_manager_key" "${WAZUH_REMOTE_HTTPS_KEY:-${CONF_DIR}/certs/remoted-key.pem}"
     echo "" >> $NEWCONFIG
 }
 
@@ -360,7 +362,49 @@ SubstituteFile()
 }
 
 ##########
-# SetHeaders() 1-agent|manager
+# YamlQuote <value>
+# Sets YAML_QUOTED to <value> as a YAML double-quoted scalar: backslashes and double quotes are escaped,
+# everything else is kept. The installer refuses control characters in its variables (CheckRemoteText), so
+# nothing else needs an escape. printf, never echo, writes the result: dash's echo reads backslashes.
+##########
+YamlQuote()
+{
+    ReplaceAll "$1" '\' '\\'
+    ReplaceAll "$REPLACE_ALL_RESULT" '"' '\"'
+    YAML_QUOTED="\"${REPLACE_ALL_RESULT}\""
+}
+
+##########
+# YamlBool yes|no
+# Sets YAML_BOOL to true or false: the installer variables keep their yes/no spelling (CheckRemoteYesNo).
+##########
+YamlBool()
+{
+    if [ "$1" = "yes" ]; then
+        YAML_BOOL="true"
+    else
+        YAML_BOOL="false"
+    fi
+}
+
+##########
+# YamlString <indented key> <value>: appends `<indented key>: "<value>"` to $NEWCONFIG.
+# YamlItem <indent> <value>: appends `<indent>- "<value>"`, one list item.
+##########
+YamlString()
+{
+    YamlQuote "$2"
+    printf '%s: %s\n' "$1" "$YAML_QUOTED" >> $NEWCONFIG
+}
+
+YamlItem()
+{
+    YamlQuote "$2"
+    printf '%s- %s\n' "$1" "$YAML_QUOTED" >> $NEWCONFIG
+}
+
+##########
+# SetHeaders() $1=Agent|Manager [$2=template, default HEADER_TEMPLATE]
 ##########
 SetHeaders()
 {
@@ -371,7 +415,7 @@ SetHeaders()
     else
         HEADER_DIST_VERSION="${DIST_VER}.${DIST_SUBVER}"
     fi
-    SubstituteFile "$HEADER_TEMPLATE" TYPE "$1" DISTRIBUTION "${DIST_NAME}" VERSION "${HEADER_DIST_VERSION}"
+    SubstituteFile "${2:-$HEADER_TEMPLATE}" TYPE "$1" DISTRIBUTION "${DIST_NAME}" VERSION "${HEADER_DIST_VERSION}"
 }
 
 ##########
@@ -521,12 +565,14 @@ RemoteVarError()
     exit 1
 }
 
-CheckRemoteXmlSafe()
+# Every value is written double-quoted and escaped (YamlQuote); a control character (a line break,
+# a tab) is the one thing that cannot reach the file as typed.
+CheckRemoteText()
 {
     [ -z "$2" ] && return 0
     case "$2" in
-        *[\&\<\>\"\']*)
-            RemoteVarError "$1" "$2" "the characters & < > \" ' are not allowed";;
+        *[[:cntrl:]]*)
+            RemoteVarError "$1" "$2" "control characters are not allowed";;
     esac
 }
 
@@ -697,7 +743,7 @@ ValidateRemoteVars()
                            WAZUH_REMOTE_HTTPS_CIPHERS WAZUH_REMOTE_HTTPS_GROUPS \
                            WAZUH_REMOTE_HTTPS_GLOBAL_PREFIX; do
         eval "REMOTE_VAR_VALUE=\${${REMOTE_VAR_NAME}}"
-        CheckRemoteXmlSafe "$REMOTE_VAR_NAME" "$REMOTE_VAR_VALUE"
+        CheckRemoteText "$REMOTE_VAR_NAME" "$REMOTE_VAR_VALUE"
     done
 
     for REMOTE_VAR_NAME in WAZUH_REMOTE_HTTPS_CERTIFICATE WAZUH_REMOTE_HTTPS_KEY \
@@ -768,89 +814,93 @@ ValidateRemoteVars()
 
 ##########
 # WriteRemote()
-# Writes the <remote> block. Every value can be customized at installation
+# Writes the `remote` section. Every value can be customized at installation
 # time through the WAZUH_REMOTE_* variables; options with no built-in
-# default are only written when their variable is set.
+# default are only written when their variable is set. Strings are quoted
+# (YamlString), yes/no variables become true/false, numbers are written bare.
 ##########
 WriteRemote()
 {
     ValidateRemoteVars
 
-    echo "  <remote>" >> $NEWCONFIG
-    echo "    <https>" >> $NEWCONFIG
-    echo "      <port>${WAZUH_REMOTE_HTTPS_PORT:-1517}</port>" >> $NEWCONFIG
-    echo "      <bind_addr>${WAZUH_REMOTE_HTTPS_BIND_ADDR:-0.0.0.0}</bind_addr>" >> $NEWCONFIG
-    echo "      <global_prefix>${WAZUH_REMOTE_HTTPS_GLOBAL_PREFIX:-/wazuh-manager/}</global_prefix>" >> $NEWCONFIG
-    echo "      <certificate>${WAZUH_REMOTE_HTTPS_CERTIFICATE:-${CONF_DIR}/certs/remoted.pem}</certificate>" >> $NEWCONFIG
-    echo "      <key>${WAZUH_REMOTE_HTTPS_KEY:-${CONF_DIR}/certs/remoted-key.pem}</key>" >> $NEWCONFIG
-    echo "      <ca_certificate>${WAZUH_REMOTE_HTTPS_CA_CERTIFICATE:-${CONF_DIR}/certs/root-ca.pem}</ca_certificate>" >> $NEWCONFIG
+    echo "remote:" >> $NEWCONFIG
+    echo "  https:" >> $NEWCONFIG
+    echo "    port: ${WAZUH_REMOTE_HTTPS_PORT:-1517}" >> $NEWCONFIG
+    YamlString "    bind_addr" "${WAZUH_REMOTE_HTTPS_BIND_ADDR:-0.0.0.0}"
+    YamlString "    global_prefix" "${WAZUH_REMOTE_HTTPS_GLOBAL_PREFIX:-/wazuh-manager/}"
+    YamlString "    certificate" "${WAZUH_REMOTE_HTTPS_CERTIFICATE:-${CONF_DIR}/certs/remoted.pem}"
+    YamlString "    key" "${WAZUH_REMOTE_HTTPS_KEY:-${CONF_DIR}/certs/remoted-key.pem}"
+    YamlString "    ca_certificate" "${WAZUH_REMOTE_HTTPS_CA_CERTIFICATE:-${CONF_DIR}/certs/root-ca.pem}"
     if [ -n "${WAZUH_REMOTE_HTTPS_CA}" ]; then
-        echo "      <ca>${WAZUH_REMOTE_HTTPS_CA}</ca>" >> $NEWCONFIG
+        YamlString "    ca" "${WAZUH_REMOTE_HTTPS_CA}"
     fi
     if [ -n "${WAZUH_REMOTE_HTTPS_VERIFICATION_MODE}" ]; then
-        echo "      <verification_mode>${WAZUH_REMOTE_HTTPS_VERIFICATION_MODE}</verification_mode>" >> $NEWCONFIG
+        YamlString "    verification_mode" "${WAZUH_REMOTE_HTTPS_VERIFICATION_MODE}"
     fi
     if [ -n "${WAZUH_REMOTE_HTTPS_CIPHERS}" ]; then
-        echo "      <ciphers>${WAZUH_REMOTE_HTTPS_CIPHERS}</ciphers>" >> $NEWCONFIG
+        YamlString "    ciphers" "${WAZUH_REMOTE_HTTPS_CIPHERS}"
     fi
     if [ -n "${WAZUH_REMOTE_HTTPS_GROUPS}" ]; then
-        echo "      <groups>${WAZUH_REMOTE_HTTPS_GROUPS}</groups>" >> $NEWCONFIG
+        YamlString "    groups" "${WAZUH_REMOTE_HTTPS_GROUPS}"
     fi
     if [ -n "${WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE}" ]; then
-        echo "      <max_body_size>${WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE}</max_body_size>" >> $NEWCONFIG
+        YamlString "    max_body_size" "${WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE}"
     fi
     if [ -n "${WAZUH_REMOTE_HTTPS_DUAL_STACK}" ]; then
-        echo "      <dual_stack>${WAZUH_REMOTE_HTTPS_DUAL_STACK}</dual_stack>" >> $NEWCONFIG
+        YamlBool "${WAZUH_REMOTE_HTTPS_DUAL_STACK}"
+        echo "    dual_stack: ${YAML_BOOL}" >> $NEWCONFIG
     fi
-    echo "    </https>" >> $NEWCONFIG
-    echo "" >> $NEWCONFIG
-    echo "    <legacy>" >> $NEWCONFIG
-    echo "      <enabled>${WAZUH_REMOTE_LEGACY_ENABLED:-yes}</enabled>" >> $NEWCONFIG
-    echo "      <port>${WAZUH_REMOTE_LEGACY_PORT:-1514}</port>" >> $NEWCONFIG
-    echo "      <protocol>${WAZUH_REMOTE_LEGACY_PROTOCOL:-tcp}</protocol>" >> $NEWCONFIG
+    echo "  legacy:" >> $NEWCONFIG
+    YamlBool "${WAZUH_REMOTE_LEGACY_ENABLED:-yes}"
+    echo "    enabled: ${YAML_BOOL}" >> $NEWCONFIG
+    echo "    port: ${WAZUH_REMOTE_LEGACY_PORT:-1514}" >> $NEWCONFIG
+    # A list in the file: "tcp,udp" (checked by CheckRemoteProtocol) is one item per protocol.
+    echo "    protocol:" >> $NEWCONFIG
+    OLD_IFS="$IFS"; IFS=','
+    for PROTO_WORD in ${WAZUH_REMOTE_LEGACY_PROTOCOL:-tcp}; do
+        IFS="$OLD_IFS"
+        YamlItem "      " "$PROTO_WORD"
+        IFS=','
+    done
+    IFS="$OLD_IFS"
     if [ -n "${WAZUH_REMOTE_LEGACY_IPV6}" ]; then
-        echo "      <ipv6>${WAZUH_REMOTE_LEGACY_IPV6}</ipv6>" >> $NEWCONFIG
+        YamlBool "${WAZUH_REMOTE_LEGACY_IPV6}"
+        echo "    ipv6: ${YAML_BOOL}" >> $NEWCONFIG
     fi
     # With an IPv6 listener and no explicit address, local_ip is left out so
     # that remoted applies its own IPv6 default instead of 0.0.0.0.
     if [ -n "${WAZUH_REMOTE_LEGACY_LOCAL_IP}" ] || [ "X${WAZUH_REMOTE_LEGACY_IPV6}" != "Xyes" ]; then
-        echo "      <local_ip>${WAZUH_REMOTE_LEGACY_LOCAL_IP:-0.0.0.0}</local_ip>" >> $NEWCONFIG
+        YamlString "    local_ip" "${WAZUH_REMOTE_LEGACY_LOCAL_IP:-0.0.0.0}"
     fi
-    echo "      <queue_size>${WAZUH_REMOTE_LEGACY_QUEUE_SIZE:-131072}</queue_size>" >> $NEWCONFIG
+    echo "    queue_size: ${WAZUH_REMOTE_LEGACY_QUEUE_SIZE:-131072}" >> $NEWCONFIG
     if [ -n "${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}" ]; then
-        echo "      <rids_closing_time>${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}</rids_closing_time>" >> $NEWCONFIG
+        YamlString "    rids_closing_time" "${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}"
     fi
     if [ -n "${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}" ]; then
-        echo "      <connection_overtake_time>${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}</connection_overtake_time>" >> $NEWCONFIG
+        echo "    connection_overtake_time: ${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}" >> $NEWCONFIG
     fi
-    echo "    </legacy>" >> $NEWCONFIG
-    echo "" >> $NEWCONFIG
-    echo "    <agents>" >> $NEWCONFIG
-    echo "      <allow_higher_versions>${WAZUH_REMOTE_AGENTS_ALLOW_HIGHER_VERSIONS:-no}</allow_higher_versions>" >> $NEWCONFIG
-    echo "    </agents>" >> $NEWCONFIG
-    echo "  </remote>" >> $NEWCONFIG
+    echo "  agents:" >> $NEWCONFIG
+    YamlBool "${WAZUH_REMOTE_AGENTS_ALLOW_HIGHER_VERSIONS:-no}"
+    echo "    allow_higher_versions: ${YAML_BOOL}" >> $NEWCONFIG
 }
 
 ##########
 # WriteManager() $1="no_locafiles" or empty
+# The manager configuration in YAML: one top-level key per section, no wrapper.
 ##########
 WriteManager()
 {
     NO_LOCALFILES=$1
 
-    HEADERS=$(SetHeaders "Manager")
+    HEADERS=$(SetHeaders "Manager" "${MANAGER_HEADER_TEMPLATE}")
     echo "$HEADERS" > $NEWCONFIG
     echo "" >> $NEWCONFIG
 
-    echo "<wazuh_config>" >> $NEWCONFIG
-
-    GLOBAL_CONTENT=$(cat ${GLOBAL_TEMPLATE})
-
-    echo "$GLOBAL_CONTENT" >> $NEWCONFIG
+    cat ${GLOBAL_TEMPLATE} >> $NEWCONFIG
     echo "" >> $NEWCONFIG
 
     # Logging format
-    cat ${LOGGING_TEMPLATE} >> $NEWCONFIG
+    cat ${MANAGER_LOGGING_TEMPLATE} >> $NEWCONFIG
     echo "" >> $NEWCONFIG
 
     WriteRemote
@@ -866,15 +916,17 @@ WriteManager()
 
     # Writting auth configuration
     if [ "X${AUTHD}" = "Xyes" ]; then
-        # Same custom-certificate override WriteRemote()'s <https> block already honors (see
-        # SetCertsOwnership() above): authd's <ssl_manager_cert>/<ssl_manager_key> must point
+        # Same custom-certificate override WriteRemote()'s https block already honors (see
+        # SetCertsOwnership() above): authd's ssl_manager_cert/ssl_manager_key must point
         # at whatever file the manager's HTTPS listener actually loads, or authd fails to start
-        # (ENOENT) whenever a custom certificate is supplied -- auth.template's cert paths used
-        # to stay hardcoded to the default certs/remoted.pem regardless.
-        WAZUH_AUTHD_SSL_MANAGER_CERT="${WAZUH_REMOTE_HTTPS_CERTIFICATE:-${CONF_DIR}/certs/remoted.pem}"
-        WAZUH_AUTHD_SSL_MANAGER_KEY="${WAZUH_REMOTE_HTTPS_KEY:-${CONF_DIR}/certs/remoted-key.pem}"
+        # (ENOENT) whenever a custom certificate is supplied -- the auth template's cert paths used
+        # to stay hardcoded to the default certs/remoted.pem regardless. The template leaves the
+        # values unquoted: they are substituted already quoted.
+        YamlQuote "${WAZUH_REMOTE_HTTPS_CERTIFICATE:-${CONF_DIR}/certs/remoted.pem}"
+        WAZUH_AUTHD_SSL_MANAGER_CERT="$YAML_QUOTED"
+        YamlQuote "${WAZUH_REMOTE_HTTPS_KEY:-${CONF_DIR}/certs/remoted-key.pem}"
+        WAZUH_AUTHD_SSL_MANAGER_KEY="$YAML_QUOTED"
         SubstituteFile "${AUTH_TEMPLATE}" \
-            '${INSTALLDIR}' "$INSTALLDIR" \
             '${WAZUH_AUTHD_SSL_MANAGER_CERT}' "$WAZUH_AUTHD_SSL_MANAGER_CERT" \
             '${WAZUH_AUTHD_SSL_MANAGER_KEY}' "$WAZUH_AUTHD_SSL_MANAGER_KEY" >> $NEWCONFIG
         echo "" >> $NEWCONFIG
@@ -886,10 +938,6 @@ WriteManager()
     CLUSTER_KEY=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
     # Writting cluster configuration
     SubstituteFile "${CLUSTER_TEMPLATE}" '${CLUSTER_KEY}' "$CLUSTER_KEY" >> $NEWCONFIG
-    echo "" >> $NEWCONFIG
-
-    echo "</wazuh_config>" >> $NEWCONFIG
-
 }
 
 InstallCommon()
@@ -902,7 +950,7 @@ InstallCommon()
       WAZUH_GROUP='wazuh-manager'
       WAZUH_USER='wazuh-manager'
       WAZUH_CONTROL_SRC='./init/wazuh-server.sh'
-      WAZUH_CONF_SRC='../etc/wazuh-manager.conf'
+      WAZUH_CONF_SRC='../etc/wazuh-manager.yml'
   elif [ ${INSTYPE} = 'agent' ]; then
       WAZUH_CONTROL_SRC='./init/wazuh-client.sh'
       WAZUH_CONF_SRC='../etc/ossec-agent.conf'
@@ -917,7 +965,7 @@ InstallCommon()
   fi
 
   if [ ${INSTYPE} = 'manager' ]; then
-      WAZUH_CONF="wazuh-manager.conf"
+      WAZUH_CONF="wazuh-manager.yml"
       WAZUH_LOGFILE="wazuh-manager.log"
       WAZUH_LOGJSON="wazuh-manager.json"
   else
@@ -1286,8 +1334,8 @@ InstallCommon()
     fi
 
     if [ "X${INSTYPE}" = "Xmanager" ]; then
-        # JSON Schema of etc/wazuh-manager.conf, consumed by the Python framework. Product, not configuration:
-        # written on every run, and the upgrade restore of /etc/wazuh-manager that follows (RestoreUpgradePreserve,
+        # JSON Schema of /etc/wazuh-manager/wazuh-manager.yml, consumed by the Python framework. Product, not
+        # configuration: written on every run, and the upgrade restore of /etc/wazuh-manager that follows (RestoreUpgradePreserve,
         # DEB postinst, RPM %posttrans) skips it, so every install and upgrade leaves this release's copy.
         ${INSTALL} -m 0640 -o root -g ${WAZUH_GROUP} shared_modules/manager_config/schema/wazuh-manager.schema.json ${ETC_DIR}/wazuh-manager.schema.json
     fi
@@ -1311,7 +1359,7 @@ InstallCommon()
 
         if [ -f ../etc/wazuh.mc ]; then
             if [ "X${INSTYPE}" = "Xmanager" ]; then
-                # The generated etc/wazuh-manager.conf must validate against the embedded schema before it is
+                # The generated wazuh-manager.yml must validate against the embedded schema before it is
                 # installed (file existence is not checked: the certificates are issued later in the installation by
                 # the credential resolver, or deployed by the operator -- see SetCertsOwnership()).
                 if ! build/bin/wazuh-manager-conf --skip-file-checks validate -f ../etc/wazuh.mc > /dev/null; then

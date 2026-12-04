@@ -103,21 +103,21 @@ case "$1" in
         # Generated and validated in ${WAZUH_TMP_DIR}, then moved into place: a rejected variable
         # leaves no file behind for a retry to treat as pre-existing.
         mkdir -p ${WAZUH_TMP_DIR}
-        if ! ${SCRIPTS_DIR}/src/init/gen_wazuh.sh conf manager ${OS} ${VER} ${DIR} > ${WAZUH_TMP_DIR}/wazuh-manager.conf; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf
-            echo "ERROR: could not generate ${CONF_DIR}/wazuh-manager.conf." >&2
+        if ! ${SCRIPTS_DIR}/src/init/gen_wazuh.sh conf manager ${OS} ${VER} ${DIR} > ${WAZUH_TMP_DIR}/wazuh-manager.yml; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml
+            echo "ERROR: could not generate ${CONF_DIR}/wazuh-manager.yml." >&2
             exit 1
         fi
         # The generated file must validate against the embedded schema (file existence is not
         # checked: the certificates it references are generated later).
-        if ! ${DIR}/bin/wazuh-manager-conf --skip-file-checks validate -f ${WAZUH_TMP_DIR}/wazuh-manager.conf > /dev/null; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf
-            echo "ERROR: the generated ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration." >&2
+        if ! ${DIR}/bin/wazuh-manager-conf --skip-file-checks validate -f ${WAZUH_TMP_DIR}/wazuh-manager.yml > /dev/null; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml
+            echo "ERROR: the generated ${CONF_DIR}/wazuh-manager.yml is not a valid manager configuration." >&2
             exit 1
         fi
-        if ! install_file ${WAZUH_TMP_DIR}/wazuh-manager.conf 660 root:${GROUP} ${CONF_DIR}/wazuh-manager.conf; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf
-            echo "ERROR: could not install ${CONF_DIR}/wazuh-manager.conf." >&2
+        if ! install_file ${WAZUH_TMP_DIR}/wazuh-manager.yml 660 root:${GROUP} ${CONF_DIR}/wazuh-manager.yml; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml
+            echo "ERROR: could not install ${CONF_DIR}/wazuh-manager.yml." >&2
             exit 1
         fi
     else
