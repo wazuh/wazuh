@@ -11,6 +11,7 @@
 #include "sync/caseStash.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -37,6 +38,15 @@ namespace invsync::sync
         /// No visible entry expires before this instant: lowered by publish(), recomputed by every eviction scan.
         /// A drop may leave it lower than the real earliest expiry; the next scan corrects it. Guarded by mutex.
         TimePoint earliestExpiry {TimePoint::max()};
+        /// The number of visible entries, expired ones included until evicted; written under mutex after every change
+        /// of `visible`, read without it by empty().
+        std::atomic<std::size_t> visibleCount {0};
+
+        /// Under mutex, after every change of `visible`.
+        void countVisible() noexcept
+        {
+            visibleCount.store(visible.size(), std::memory_order_release);
+        }
 
         /// Under mutex.
         bool fits(const std::size_t charge) const noexcept
@@ -53,6 +63,7 @@ namespace invsync::sync
                 bytes -= first->second.charge;
                 first = visible.erase(first);
             }
+            countVisible();
         }
 
         /// Under mutex: an entry expires at its expiry instant. Returns at once when nothing can have expired.
@@ -78,6 +89,7 @@ namespace invsync::sync
                 }
             }
             earliestExpiry = earliest;
+            countVisible();
         }
     };
 
@@ -271,6 +283,7 @@ namespace invsync::sync
                 m_state->earliestExpiry = std::min(m_state->earliestExpiry, node.mapped().expiry);
                 m_state->visible.insert(std::move(node));
             }
+            m_state->countVisible();
         }
         walk.m_state.reset();
         walk.m_lossy = false;
@@ -299,6 +312,7 @@ namespace invsync::sync
         {
             m_state->bytes -= it->second.charge;
             m_state->visible.erase(it);
+            m_state->countVisible();
         }
     }
 
@@ -313,6 +327,7 @@ namespace invsync::sync
         {
             m_state->bytes -= it->second.charge;
             m_state->visible.erase(it);
+            m_state->countVisible();
         }
     }
 
@@ -334,6 +349,11 @@ namespace invsync::sync
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         m_state->eraseWhile(m_state->visible.begin(), [](const Key&) { return true; });
+    }
+
+    bool CaseStash::empty() const noexcept
+    {
+        return m_state->visibleCount.load(std::memory_order_acquire) == 0;
     }
 
     CaseStash::Stats CaseStash::stats() const noexcept

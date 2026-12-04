@@ -27,6 +27,16 @@
 #include <string>
 #include <string_view>
 
+namespace invsync::sync
+{
+    class CaseStash;
+} // namespace invsync::sync
+
+namespace wazuh::metrics
+{
+    class IManager;
+} // namespace wazuh::metrics
+
 namespace invsync::indexer
 {
 
@@ -168,6 +178,12 @@ namespace invsync::indexer
         /// The process runtime: settleAbandoned() takes its bound from snapshot().requestTimeout and gives up
         /// once shutdownDeadline() is set. An invalid reference (tests) means the default request timeout.
         indexer_client::RuntimeRef runtime;
+        /// The process's kept annotations: bulkIndexRestoring() looks its document up here. Null: it is bulkIndex().
+        std::shared_ptr<invsync::sync::CaseStash> caseStash;
+        /// Where the restore counters are registered; null counts nothing.
+        std::shared_ptr<wazuh::metrics::IManager> metrics;
+        /// At most one warning per interval about upserts written without their kept annotation.
+        std::chrono::milliseconds restoreWarnInterval {60000};
     };
 
     /**
@@ -207,6 +223,20 @@ namespace invsync::indexer
                        std::string_view data,
                        std::string_view version,
                        UnchangedDocument unchanged) override;
+        /**
+         * The upsert, carrying as its create value the annotation kept for (@p agentId, @p index, @p id), looked up
+         * once the same-key wait is over. Such an op that does not fit (PayloadTooLarge, or GroupTooLarge in a fresh
+         * group) is staged again without the value (as bulkIndex()); once that add returned, the kept entry is dropped
+         * and counted as skipped. A staged value is settled from its item's result: created (applied), updated or
+         * noop (settled), a 413 (skipped) drop the entry while it still has the generation that was read.
+         * @p unchanged applies to a versioned upsert only, as in bulkIndex(), with or without the value.
+         */
+        void bulkIndexRestoring(std::string_view id,
+                                std::string_view index,
+                                std::string_view data,
+                                std::string_view version,
+                                std::string_view agentId,
+                                UnchangedDocument unchanged = UnchangedDocument::Write) override;
         void bulkDelete(std::string_view id, std::string_view index) override;
         void
         deleteByQuery(const std::string& index, const std::string& agentId, const std::string& clusterName) override;
@@ -245,6 +275,13 @@ namespace invsync::indexer
         AbandonedWrite settleAbandoned() override;
         /// True while an abandoned chunk's ticket is not ready and `closing` is unset.
         bool holdsAbandonedWrite() override;
+
+        /// Tests only, changes nothing: whether a committed chunk is pending and its ticket is ready.
+        bool pendingReadyForTests() const;
+
+        /// Tests only: the lowest level this library writes to the log (its Log::setLogLevel; 0 debug, 2 warning,
+        /// 3 error). The library's log level is private to it, so a test can only set it through here.
+        static void setLogLevelForTests(int level);
 
     private:
         struct Impl;

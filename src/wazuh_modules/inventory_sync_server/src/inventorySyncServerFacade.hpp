@@ -1375,6 +1375,9 @@ namespace invsync
                                                       budgets,
                                                       inventorySpec.retry,
                                                       INDEXER_PAGE_DEADLINE};
+                // Every adapter restores from the facade's one stash and counts in its registry.
+                adapterOptions.caseStash = caseStash;
+                adapterOptions.metrics = m_metricsManager;
                 if (indexerRuntime != nullptr)
                 {
                     // settleAbandoned()'s bound (requestTimeout + 5 s) and its cut on the runtime's shutdown.

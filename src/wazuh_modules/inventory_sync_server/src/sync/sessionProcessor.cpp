@@ -656,8 +656,19 @@ namespace invsync::sync
                 stagedBytes += dataString.size();
 
                 // Both forms are scripted updates that keep the stored annotation. version > 0 also checks
-                // state.document_version (external_gte); 0/absent has no version guard.
-                if (const auto version = value->version(); version > 0)
+                // state.document_version (external_gte); 0/absent has no version guard. While the stash keeps any
+                // annotation, the connector is also given the agent so it can restore one on a create.
+                if (m_caseStash && !m_caseStash->empty())
+                {
+                    const auto version = value->version();
+                    connector.bulkIndexRestoring(elementId,
+                                                 rawIndex,
+                                                 dataString,
+                                                 version > 0 ? std::to_string(version) : std::string {},
+                                                 session.agentId,
+                                                 version > 0 ? unchanged : indexer::UnchangedDocument::Write);
+                }
+                else if (const auto version = value->version(); version > 0)
                 {
                     connector.bulkIndex(elementId, rawIndex, dataString, std::to_string(version), unchanged);
                 }

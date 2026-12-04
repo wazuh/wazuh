@@ -229,6 +229,12 @@ namespace invsync::sync
         /// Erases every visible entry. Generations are never reused and the expired count is kept.
         void clear() noexcept;
 
+        /**
+         * @brief Whether no entry is visible, without taking the mutex: entries a walk holds do not count, and an
+         *        expired entry not yet evicted does (so find() may return nothing while this is false).
+         */
+        bool empty() const noexcept;
+
         Stats stats() const noexcept;
 
         /**

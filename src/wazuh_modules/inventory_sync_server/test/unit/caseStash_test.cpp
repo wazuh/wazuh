@@ -1032,3 +1032,76 @@ TEST_F(CaseStashTest, PublishStatsRunsUnderTheLock)
     EXPECT_EQ(after.bytes, seen.bytes);
     EXPECT_EQ(0U, seen.expired);
 }
+
+TEST_F(CaseStashTest, EmptyFollowsVisibleEntries)
+{
+    auto stash = make();
+    EXPECT_TRUE(stash->empty());
+
+    // A pending walk does not count; its publish does.
+    auto walk = stash->beginCapture(AGENT, INDEX);
+    ASSERT_EQ(AddResult::Kept, walk.add("x", "vx"));
+    EXPECT_TRUE(stash->empty()) << "an entry held by a walk is not visible";
+    stash->invalidate(walk, true);
+    stash->publish(std::move(walk));
+    EXPECT_FALSE(stash->empty());
+
+    // A replacement keeps one visible entry.
+    seed(*stash, AGENT, INDEX, "x", "vx2");
+    EXPECT_FALSE(stash->empty());
+    ASSERT_EQ(1U, stash->stats().entries);
+
+    // drop
+    stash->drop(AGENT, INDEX, "x");
+    EXPECT_TRUE(stash->empty());
+
+    // dropIf: a stale generation keeps it, the current one erases it.
+    seed(*stash, AGENT, INDEX, "y", "vy");
+    const auto found = stash->find(AGENT, INDEX, "y");
+    ASSERT_TRUE(found.has_value());
+    stash->dropIf(AGENT, INDEX, "y", found->generation + 1);
+    EXPECT_FALSE(stash->empty());
+    stash->dropIf(AGENT, INDEX, "y", found->generation);
+    EXPECT_TRUE(stash->empty());
+
+    // dropIndex and dropAgent
+    seed(*stash, AGENT, INDEX, "a", "va");
+    stash->dropIndex(AGENT, OTHER_INDEX);
+    EXPECT_FALSE(stash->empty());
+    stash->dropIndex(AGENT, INDEX);
+    EXPECT_TRUE(stash->empty());
+    seed(*stash, OTHER_AGENT, INDEX, "b", "vb");
+    stash->dropAgent(AGENT);
+    EXPECT_FALSE(stash->empty());
+    stash->dropAgent(OTHER_AGENT);
+    EXPECT_TRUE(stash->empty());
+
+    // An invalidate that erases the last entry.
+    seed(*stash, AGENT, INDEX, "c", "vc");
+    {
+        auto lossy = stash->beginCapture(AGENT, INDEX);
+        EXPECT_FALSE(stash->empty()) << "a walk that holds nothing changes nothing";
+        stash->invalidate(lossy, false);
+        EXPECT_TRUE(stash->empty());
+        stash->publish(std::move(lossy));
+        EXPECT_TRUE(stash->empty()) << "a walk that held nothing publishes nothing";
+    }
+
+    // Expired and not yet evicted still counts; the eviction of the last entry empties it.
+    seed(*stash, AGENT, INDEX, "d", "vd");
+    at(t0 + TTL);
+    EXPECT_FALSE(stash->find(AGENT, INDEX, "d").has_value());
+    EXPECT_FALSE(stash->empty()) << "an expired entry counts until it is evicted";
+    {
+        auto evicting = stash->beginCapture(OTHER_AGENT, OTHER_INDEX);
+        EXPECT_TRUE(stash->empty()) << "beginCapture() evicted the last entry";
+        EXPECT_EQ(1U, stash->stats().expired);
+    }
+
+    // clear
+    seed(*stash, AGENT, INDEX, "e", "ve");
+    seed(*stash, OTHER_AGENT, INDEX, "f", "vf");
+    EXPECT_FALSE(stash->empty());
+    stash->clear();
+    EXPECT_TRUE(stash->empty());
+}

@@ -18,6 +18,8 @@
 #include "sync/caseStash.hpp"
 #include "sync/fullSessionValidator.hpp"
 #include "sync/sessionProcessor.hpp"
+#include "testIndexerConnectorFakes.hpp"
+#include "testLogRecorder.hpp"
 #include "testSessionBuilder.hpp"
 
 #include <indexer_client/chunking.hpp>
@@ -29,6 +31,7 @@
 #include "healthRules.hpp"
 
 #include <json.hpp>
+#include <wazuh_metrics/manager.hpp>
 
 #include <gtest/gtest.h>
 
@@ -3860,4 +3863,1345 @@ TEST_F(IndexerClientSyncAdapter, CleanThroughTheRealAdapter)
         }
         EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
     }
+}
+
+// ---- The annotation kept across a clean, given back by the write that creates the document ------------------------
+
+namespace
+{
+    using invsync::sync::CaseStash;
+    using invsync::test::LogRecorder;
+
+    constexpr auto AGENT_001 {"001"};
+    constexpr auto AGENT_002 {"002"};
+    constexpr auto OTHER_INDEX {"wazuh-states-inventory-system"};
+    constexpr auto KEPT {R"({"status":"open","note":"kept"})"};
+    constexpr auto RESTORE_WARNING {"not carried by the upsert of their document"};
+    /// Log::LOGLEVEL_WARNING: loggerHelper.h is private to the module's library.
+    constexpr int LEVEL_WARNING {2};
+
+    /// Frozen copies of the library's create sources (IC src/write/encoding.hpp PRESERVE_CREATE_SOURCE and
+    /// PRESERVE_CREATE_VERSIONED_SOURCE), copied, never included, as the preserving ones above.
+    constexpr auto PRESERVE_CREATE_SOURCE {
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }"};
+    constexpr auto PRESERVE_CREATE_VERSIONED_SOURCE {
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "def o = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
+        "} else { ctx.op = 'none' }"};
+
+    /// The source line of an upsert carrying `value` as its create value: the create source of its kind and
+    /// `"create":[<value>]` right after the paths, before the document.
+    std::string restoringSource(const std::string& doc, const std::string& value, const std::string& version = {})
+    {
+        return std::string {R"({"script":{"source":")"} +
+               (version.empty() ? PRESERVE_CREATE_SOURCE : PRESERVE_CREATE_VERSIONED_SOURCE) +
+               R"(","lang":"painless","params":{)" + (version.empty() ? "" : R"("doc_version":)" + version + ",") +
+               R"("paths":[["wazuh","case"]],"create":[)" + value + R"(],"doc":)" + doc +
+               R"(}},"upsert":{},"scripted_upsert":true})";
+    }
+
+    std::string restoringLines(const std::string& id,
+                               const std::string& doc,
+                               const std::string& value,
+                               const std::string& version = {})
+    {
+        return std::string {R"({"update":{"_index":")"} + INDEX + R"(","_id":")" + id + R"(","retry_on_conflict":5}})" +
+               "\n" + restoringSource(doc, value, version) + "\n";
+    }
+
+    /// Today's plain fallback of an unversioned upsert.
+    std::string plainIndexLines(const std::string& id, const std::string& doc)
+    {
+        return std::string(R"({"index":{"_index":")") + INDEX + R"(","_id":")" + id + R"("}})" + "\n" + doc + "\n";
+    }
+
+    /// A stash on a clock the test moves, a metrics registry, and the options that hand both to an adapter.
+    struct RestoreKit
+    {
+        std::shared_ptr<std::atomic<Clock::rep>> ticks {
+            std::make_shared<std::atomic<Clock::rep>>(Clock::duration {std::chrono::hours {1000}}.count())};
+        std::shared_ptr<CaseStash> stash {std::make_shared<CaseStash>(
+            CaseStash::Limits {}, [ticks = ticks] { return CaseStash::TimePoint {Clock::duration {ticks->load()}}; })};
+        std::shared_ptr<wazuh::metrics::Manager> metrics {std::make_shared<wazuh::metrics::Manager>()};
+
+        void seed(const std::string& agentId,
+                  const std::string& index,
+                  const std::string& id,
+                  const std::string& value = KEPT) const
+        {
+            auto walk = stash->beginCapture(agentId, index);
+            ASSERT_EQ(CaseStash::AddResult::Kept, walk.add(id, value));
+            stash->publish(std::move(walk));
+        }
+
+        void advance(Clock::duration by) const
+        {
+            ticks->fetch_add(by.count());
+        }
+
+        bool kept(const std::string& id, const std::string& agentId = AGENT_001, const std::string& index = INDEX) const
+        {
+            return stash->find(agentId, index, id).has_value();
+        }
+
+        std::uint64_t counter(const char* name) const
+        {
+            return metrics->getOrCreateCounter(name)->get();
+        }
+
+        std::uint64_t applied() const
+        {
+            return counter(invsync::metrics::CASE_STASH_RESTORES_APPLIED);
+        }
+
+        std::uint64_t settled() const
+        {
+            return counter(invsync::metrics::CASE_STASH_RESTORES_SETTLED);
+        }
+
+        std::uint64_t skipped() const
+        {
+            return counter(invsync::metrics::CASE_STASH_RESTORES_SKIPPED);
+        }
+
+        AdapterOptions with(AdapterOptions base, std::chrono::milliseconds warnInterval = 60000ms) const
+        {
+            base.caseStash = stash;
+            base.metrics = metrics;
+            base.restoreWarnInterval = warnInterval;
+            return base;
+        }
+    };
+
+    /// The module's log sink is assigned once per process, by the first inventory_sync_server_start(): one start and
+    /// stop on fakes makes sure this suite sees what the adapter logs, whatever ran before it.
+    void installAdapterLogRecorder()
+    {
+        static std::once_flag once;
+        std::call_once(once,
+                       []
+                       {
+                           invsync::test::installAlwaysAvailableFakeIndexers();
+                           inventory_sync_server_config_t config {};
+                           std::snprintf(config.cluster_name, sizeof(config.cluster_name), "%s", "test-cluster");
+                           const auto path = "/tmp/isadapter_" + std::to_string(::getpid()) + ".sock";
+                           std::snprintf(config.socket_path, sizeof(config.socket_path), "%s", path.c_str());
+                           config.io_threads = 1;
+                           config.drain_timeout = 1;
+                           config.sync_workers = 1;
+                           if (inventory_sync_server_start(invsync::test::testLogCallback, &config) == 0)
+                           {
+                               LogRecorder::waitForMessageContaining("listening on");
+                               inventory_sync_server_stop();
+                           }
+                           invsync::test::resetIndexerConnectorFactoriesToProduction();
+                       });
+    }
+
+    /// What the session processor stages for @p data in a session of the builder's defaults (SessionSpec {}): the
+    /// document with the authoritative `wazuh.*` overlay, built here independently of the processor.
+    std::string overlaid(const std::string& data)
+    {
+        auto document = nlohmann::json::parse(data);
+        auto& agent = document["wazuh"]["agent"];
+        agent["id"] = "001";
+        agent["name"] = "agent-one";
+        agent["version"] = "v5.0.0";
+        agent["groups"] = nlohmann::json::array({"default"});
+        agent["host"]["architecture"] = "x86_64";
+        agent["host"]["hostname"] = "host-one";
+        agent["host"]["os"] = {{"name", "Ubuntu"}, {"platform", "ubuntu"}, {"type", "linux"}, {"version", "22.04"}};
+        document["wazuh"]["cluster"]["name"] = "test-cluster";
+        return document.dump();
+    }
+
+    std::vector<std::string> restoreWarnings()
+    {
+        std::vector<std::string> lines;
+        for (const auto& [level, line] : LogRecorder::messagesContaining(RESTORE_WARNING))
+        {
+            EXPECT_EQ(LEVEL_WARNING, level) << line;
+            lines.push_back(line);
+        }
+        return lines;
+    }
+} // namespace
+
+/// The `_bulk` line pair of a restoring upsert is the library's create-value form with the kept value; with no
+/// matching entry (none, or only of another agent, index or `_id`) it is bulkIndex()'s line byte for byte.
+TEST_F(IndexerClientSyncAdapter, RestoringUpsertCarriesTheCreateValue)
+{
+    const RestoreKit kit;
+    auto node = startNode();
+    auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+    const std::string doc {R"({"package":{"name":"vim"},"state":{"document_version":7}})"};
+    kit.seed(AGENT_001, INDEX, "p");
+    kit.seed(AGENT_001, INDEX, "v", R"("second")");
+
+    adapter.bulkIndexRestoring("p", INDEX, doc, "", AGENT_001);
+    adapter.bulkIndexRestoring("v", INDEX, doc, "7", AGENT_001);
+    adapter.endSession();
+    auto outcomes = adapter.flushSessions(1);
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(1U, bodies.size());
+    EXPECT_EQ(restoringLines("p", doc, KEPT) + restoringLines("v", doc, R"("second")", "7"), bodies[0]);
+
+    // The choice for unchanged documents rides the restoring call too, for a versioned upsert only.
+    kit.seed(AGENT_001, INDEX, "s");
+    kit.seed(AGENT_001, INDEX, "u");
+    adapter.bulkIndexRestoring("s", INDEX, doc, "7", AGENT_001, UnchangedDocument::Skip);
+    adapter.bulkIndexRestoring("u", INDEX, doc, "", AGENT_001, UnchangedDocument::Skip);
+    adapter.endSession();
+    ASSERT_TRUE(adapter.flushSessions(1).at(0).ok);
+    bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(2U, bodies.size());
+    auto skipping = restoringLines("s", doc, KEPT, "7");
+    const std::string version {R"("doc_version":7)"};
+    ASSERT_NE(std::string::npos, skipping.find(version));
+    skipping.insert(skipping.find(version) + version.size(), R"(,"skip":true)");
+    EXPECT_EQ(skipping + restoringLines("u", doc, KEPT), bodies[1]);
+
+    // n1: no entry; n2: another agent's; n3: another index's; n4: the same agent and index, another _id.
+    kit.seed(AGENT_002, INDEX, "n2");
+    kit.seed(AGENT_001, OTHER_INDEX, "n3");
+    kit.seed(AGENT_001, INDEX, "n4-other");
+    const std::vector<std::string> ids {"n1", "n2", "n3", "n4"};
+    for (const auto& id : ids)
+    {
+        adapter.bulkIndexRestoring(id, INDEX, doc, "", AGENT_001);
+    }
+    adapter.endSession();
+    outcomes = adapter.flushSessions(1);
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    for (const auto& id : ids)
+    {
+        adapter.bulkIndex(id, INDEX, doc);
+    }
+    adapter.endSession();
+    outcomes = adapter.flushSessions(1);
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+
+    bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(4U, bodies.size());
+    EXPECT_EQ(bodies[3], bodies[2]) << "a restoring upsert without a matching entry is not bulkIndex()'s";
+    std::string expected;
+    for (const auto& id : ids)
+    {
+        expected += preservingLines(id, doc);
+    }
+    EXPECT_EQ(expected, bodies[2]);
+    EXPECT_TRUE(kit.kept("n2", AGENT_002));
+    EXPECT_TRUE(kit.kept("n3", AGENT_001, OTHER_INDEX));
+    EXPECT_TRUE(kit.kept("n4-other"));
+}
+
+/// Each kept value staged with an upsert is settled from its own item's result: created (applied), updated or noop
+/// (settled), a 413 of the item or of the request (skipped) drop the entry; any other result keeps it. The sessions
+/// get today's outcomes for the same results.
+TEST_F(IndexerClientSyncAdapter, RestoreSettledFromItemResults)
+{
+    const auto doc = document('r');
+    struct Expected
+    {
+        bool ok;
+        ConnectorError::Cause cause;
+        std::uint64_t applied;
+        std::uint64_t settled;
+        std::uint64_t skipped;
+        bool kept;
+    };
+    const auto runOne = [&](const char* name, BulkScript script, const Expected& expected, bool resend)
+    {
+        SCOPED_TRACE(name);
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(std::move(script));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "K");
+
+        adapter.bulkIndexRestoring("K", INDEX, doc, "", AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_EQ(expected.ok, outcomes[0].ok) << outcomes[0].reason;
+        if (!expected.ok)
+        {
+            EXPECT_EQ(expected.cause, outcomes[0].cause) << outcomes[0].reason;
+        }
+        EXPECT_EQ(expected.kept, kit.kept("K"));
+        EXPECT_EQ(expected.applied, kit.applied());
+        EXPECT_EQ(expected.settled, kit.settled());
+        EXPECT_EQ(expected.skipped, kit.skipped());
+        auto bodies = bulkBodies(*node.fake);
+        ASSERT_FALSE(bodies.empty());
+        EXPECT_EQ(restoringLines("K", doc, KEPT), bodies[0]);
+
+        if (resend)
+        {
+            adapter.bulkIndexRestoring("K", INDEX, doc, "", AGENT_001);
+            adapter.endSession();
+            const auto again = adapter.flushSessions(1);
+            ASSERT_EQ(1U, again.size());
+            EXPECT_TRUE(again[0].ok) << again[0].reason;
+            bodies = bulkBodies(*node.fake);
+            EXPECT_EQ(preservingLines("K", doc), bodies.back()) << "the resend still carries the value";
+        }
+    };
+    using S = ConnectorError::Cause;
+    runOne("created", BulkScript::items({{0, BulkItem::ok(201, "created")}}), {true, S::Other, 1, 0, 0, false}, false);
+    runOne("updated", BulkScript::items({{0, BulkItem::ok(200, "updated")}}), {true, S::Other, 0, 1, 0, false}, false);
+    runOne("noop", BulkScript::items({{0, BulkItem::ok(200, "noop")}}), {true, S::Other, 0, 1, 0, false}, false);
+    runOne("item 413",
+           BulkScript::items({{0, BulkItem::failed(413, "too_large", "the document is too large")}}),
+           {false, S::DocumentRejected, 0, 0, 1, false},
+           true);
+    runOne("request 413 of a single op", BulkScript::tooLarge(), {false, S::DocumentRejected, 0, 0, 1, false}, true);
+    {
+        // Every attempt answers 500 for the item: retried until the bucket's attempts run out.
+        SCOPED_TRACE("item 500 until the retries are exhausted");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode(BulkScript::all(BulkItem::failed(500, "internal_server_error")));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "K");
+        adapter.bulkIndexRestoring("K", INDEX, doc, "", AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_FALSE(outcomes[0].ok);
+        EXPECT_EQ(S::RetryExhausted, outcomes[0].cause) << outcomes[0].reason;
+        EXPECT_GT(sourcesOf(node, "K").size(), 1U) << "the item was never retried";
+        EXPECT_TRUE(kit.kept("K"));
+        EXPECT_EQ(0U, kit.applied() + kit.settled() + kit.skipped());
+    }
+
+    {
+        // Restoring A, plain B (no entry), restoring C and D in one chunk: created, created, a permanent failure,
+        // updated. Each record settles its own position.
+        SCOPED_TRACE("mixed chunk");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")},
+                                           {1, BulkItem::ok(201, "created")},
+                                           {2, BulkItem::failed(400, "mapper_parsing_exception", "bad field")},
+                                           {3, BulkItem::ok(200, "updated")}}));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "A");
+        kit.seed(AGENT_001, INDEX, "C");
+        kit.seed(AGENT_001, INDEX, "D");
+        for (const auto* id : {"A", "B", "C", "D"})
+        {
+            adapter.bulkIndexRestoring(id, INDEX, doc, "", AGENT_001);
+            adapter.endSession();
+        }
+        const auto outcomes = adapter.flushSessions(4);
+        ASSERT_EQ(4U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        EXPECT_TRUE(outcomes[1].ok) << outcomes[1].reason;
+        EXPECT_FALSE(outcomes[2].ok);
+        EXPECT_EQ(S::DocumentRejected, outcomes[2].cause) << outcomes[2].reason;
+        EXPECT_TRUE(outcomes[3].ok) << outcomes[3].reason;
+        const auto bodies = bulkBodies(*node.fake);
+        ASSERT_EQ(1U, bodies.size());
+        EXPECT_EQ(restoringLines("A", doc, KEPT) + preservingLines("B", doc) + restoringLines("C", doc, KEPT) +
+                      restoringLines("D", doc, KEPT),
+                  bodies[0]);
+        EXPECT_FALSE(kit.kept("A"));
+        EXPECT_TRUE(kit.kept("C")) << "a permanent failure that is not a 413 keeps the entry";
+        EXPECT_FALSE(kit.kept("D"));
+        EXPECT_EQ(1U, kit.applied());
+        EXPECT_EQ(1U, kit.settled());
+        EXPECT_EQ(0U, kit.skipped());
+    }
+
+    {
+        // The 409 parks the upsert in the retry lane past the batch: the batch cancels it there and the library
+        // resolves its item Dropped (cancelled), which settles nothing.
+        SCOPED_TRACE("an item of a cancelled chunk");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::conflict()}}));
+        auto spec = testSpec();
+        spec.retry.base = 1000ms;
+        spec.retry.cap = 1000ms;
+        spec.retry.jitter = 0;
+        auto opts = options(1 * MIB);
+        opts.budgets.stateful = 300ms;
+        opts.budgets.statefulRetry = 300ms;
+        auto& adapter = startAll(spec, kit.with(opts));
+        kit.seed(AGENT_001, INDEX, "K");
+        adapter.bulkIndexRestoring("K", INDEX, doc, "", AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_FALSE(outcomes[0].ok);
+        EXPECT_EQ(S::Unavailable, outcomes[0].cause) << outcomes[0].reason;
+        EXPECT_TRUE(waitFor(
+            [&]
+            {
+                return m_client->metrics().buckets.front().dropped[static_cast<std::size_t>(
+                           indexer_client::DropCause::Cancelled)] == 1;
+            }))
+            << "the parked upsert was never cancelled";
+        EXPECT_EQ(invsync::indexer::AbandonedWrite::Settled, adapter.settleAbandoned());
+        EXPECT_TRUE(kit.kept("K"));
+        EXPECT_EQ(0U, kit.applied() + kit.settled() + kit.skipped());
+    }
+}
+
+/// The settlement follows the chunk, not the batch: a chunk read after its batch was discarded still settles, a ready
+/// ticket at discard() is read for its records, a chunk never read settles nothing, and a late result never drops an
+/// entry recaptured meanwhile.
+TEST_F(IndexerClientSyncAdapter, RestoreSettlementSurvivesTheBatch)
+{
+    // K is committed by the add of J (it would pass the 8000-byte cap) and its reply is held.
+    const auto stageAndCommit = [this](Adapter& adapter, const Node& node)
+    {
+        adapter.bulkIndexRestoring("K", INDEX, document('A', 1000), "", AGENT_001);
+        stage(adapter, "J", document('J', 6000));
+        adapter.endSession();
+        return waitFor([&] { return !node.bulk->received().empty(); });
+    };
+
+    {
+        SCOPED_TRACE("discarded, then settled by settleAbandoned()");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}).held());
+        auto& adapter = startAll(testSpec(), kit.with(options(8000)));
+        kit.seed(AGENT_001, INDEX, "K");
+        ASSERT_TRUE(stageAndCommit(adapter, node)) << "the chunk of K was never committed";
+        adapter.discard();
+        EXPECT_TRUE(kit.kept("K"));
+        node.fake->releaseHeld();
+        EXPECT_EQ(invsync::indexer::AbandonedWrite::Settled, adapter.settleAbandoned());
+        EXPECT_FALSE(kit.kept("K"));
+        EXPECT_EQ(1U, kit.applied());
+    }
+
+    {
+        SCOPED_TRACE("a ready ticket at discard()");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}).held());
+        auto& adapter = startAll(testSpec(), kit.with(options(8000)));
+        kit.seed(AGENT_001, INDEX, "K");
+        ASSERT_TRUE(stageAndCommit(adapter, node)) << "the chunk of K was never committed";
+        node.fake->releaseHeld();
+        ASSERT_TRUE(waitFor([&] { return adapter.pendingReadyForTests(); })) << "the reply never resolved the chunk";
+        EXPECT_TRUE(kit.kept("K")) << "nothing read the ready ticket yet";
+        adapter.discard();
+        EXPECT_FALSE(kit.kept("K"));
+        EXPECT_EQ(1U, kit.applied());
+
+        stage(adapter, "Z", document('Z'));
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << "the next batch did not start clean: " << outcomes[0].reason;
+    }
+
+    {
+        SCOPED_TRACE("discarded unresolved, never read");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}).held());
+        auto& adapter = startAll(testSpec(), kit.with(options(8000)));
+        kit.seed(AGENT_001, INDEX, "K");
+        ASSERT_TRUE(stageAndCommit(adapter, node)) << "the chunk of K was never committed";
+        adapter.discard();
+        EXPECT_TRUE(kit.kept("K"));
+        EXPECT_EQ(0U, kit.applied() + kit.settled() + kit.skipped());
+        m_adapters.clear();
+        EXPECT_TRUE(kit.kept("K")) << "an adapter destroyed with its chunk unread settled it";
+        node.fake->releaseHeld();
+        std::this_thread::sleep_for(100ms);
+        EXPECT_TRUE(kit.kept("K"));
+        EXPECT_EQ(0U, kit.applied() + kit.settled() + kit.skipped());
+    }
+
+    {
+        SCOPED_TRACE("a late created after a recapture");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}).held());
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "K");
+        adapter.bulkIndexRestoring("K", INDEX, document('A'), "", AGENT_001);
+        adapter.endSession();
+        auto flushed = std::async(std::launch::async, [&adapter] { return adapter.flushSessions(1); });
+        ASSERT_TRUE(waitFor([&] { return node.fake->heldNow() == 1; })) << "the write never reached the indexer";
+        kit.seed(AGENT_001, INDEX, "K", R"("recaptured")");
+        node.fake->releaseHeld();
+        const auto outcomes = flushed.get();
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        const auto found = kit.stash->find(AGENT_001, INDEX, "K");
+        ASSERT_TRUE(found.has_value()) << "a late result dropped a newer capture";
+        EXPECT_EQ(R"("recaptured")", found->value);
+        EXPECT_EQ(1U, kit.applied()) << "the item still created its document with the value it carried";
+    }
+
+    {
+        // The batch's deadline abandons the chunk while its reply is held (expire()); the late `created` is read by
+        // settleAbandoned() and still settles the record the chunk kept.
+        SCOPED_TRACE("abandoned by the deadline, settled late");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}).held());
+        auto opts = options(1 * MIB);
+        opts.budgets.stateful = 500ms;
+        opts.budgets.statefulRetry = 300ms;
+        auto& adapter = startAll(testSpec(), kit.with(opts));
+        kit.seed(AGENT_001, INDEX, "K");
+        adapter.bulkIndexRestoring("K", INDEX, document('A'), "", AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_FALSE(outcomes[0].ok);
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, outcomes[0].cause) << outcomes[0].reason;
+        EXPECT_TRUE(adapter.holdsAbandonedWrite());
+        EXPECT_TRUE(kit.kept("K"));
+        EXPECT_EQ(0U, kit.applied());
+        node.fake->releaseHeld();
+        EXPECT_EQ(invsync::indexer::AbandonedWrite::Settled, adapter.settleAbandoned());
+        EXPECT_FALSE(kit.kept("K"));
+        EXPECT_EQ(1U, kit.applied());
+    }
+}
+
+/// The stash is read after the same-key wait: what changed during the wait decides what the second upsert carries;
+/// an entry that expires once the add was accepted is still carried and settled.
+TEST_F(IndexerClientSyncAdapter, RestoreLookupIsTheExpiryPoint)
+{
+    const auto first = document('1');
+    const auto second = document('2');
+    const auto duringTheWait = [&](const char* name, const std::function<void(const RestoreKit&)>& change)
+    {
+        SCOPED_TRACE(name);
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items().held());
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "K");
+
+        // The first upsert of K stays in the open chunk; the second stage of K commits it and waits for it.
+        stage(adapter, "K", first);
+        adapter.endSession();
+        std::thread secondStage {[&]
+                                 {
+                                     adapter.bulkIndexRestoring("K", INDEX, second, "", AGENT_001);
+                                     adapter.endSession();
+                                 }};
+        const JoinOnExit joined {secondStage, [&] { node.fake->releaseHeld(); }};
+        EXPECT_TRUE(waitFor([&] { return node.fake->heldNow() == 1; })) << "the second stage never entered its wait";
+        change(kit);
+        node.fake->releaseHeld();
+        secondStage.join();
+        const auto outcomes = adapter.flushSessions(2);
+        EXPECT_EQ(2U, outcomes.size());
+        return bulkBodies(*node.fake);
+    };
+
+    auto bodies = duringTheWait("expired", [](const RestoreKit& kit) { kit.advance(std::chrono::hours {1}); });
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(preservingLines("K", second), bodies[1]);
+
+    bodies = duringTheWait("dropped", [](const RestoreKit& kit) { kit.stash->drop(AGENT_001, INDEX, "K"); });
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(preservingLines("K", second), bodies[1]);
+
+    bodies = duringTheWait("recaptured", [](const RestoreKit& kit) { kit.seed(AGENT_001, INDEX, "K", R"("new")"); });
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(restoringLines("K", second, R"("new")"), bodies[1]);
+
+    {
+        SCOPED_TRACE("expired after the add was accepted");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "K");
+        adapter.bulkIndexRestoring("K", INDEX, first, "", AGENT_001);
+        adapter.endSession();
+        kit.advance(std::chrono::hours {2});
+        ASSERT_FALSE(kit.kept("K"));
+        ASSERT_EQ(1U, kit.stash->stats().entries) << "expired, not evicted";
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        bodies = bulkBodies(*node.fake);
+        ASSERT_EQ(1U, bodies.size());
+        EXPECT_EQ(restoringLines("K", first, KEPT), bodies[0]);
+        EXPECT_EQ(0U, kit.stash->stats().entries) << "the result's dropIf erases the expired entry";
+        EXPECT_EQ(0U, kit.stash->stats().expired);
+        EXPECT_EQ(1U, kit.applied());
+    }
+}
+
+/// An op that does not fit with its value is staged without it, through today's add path; the entry is given up once
+/// that add returned. Any other refusal is today's, and keeps the entry.
+TEST_F(IndexerClientSyncAdapter, RestoreFallsBackWithoutTheValueOnSize)
+{
+    installAdapterLogRecorder();
+    const auto doc = document('b', 4000);
+    const auto runAtCap = [&](const std::string& version, std::size_t maxBytes, const RestoreKit& kit)
+    {
+        auto spec = testSpec();
+        spec.bulk.maxBytes = maxBytes;
+        auto node = startNode();
+        auto& adapter = startAll(spec, kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "b");
+        adapter.bulkIndexRestoring("b", INDEX, doc, version, AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        EXPECT_EQ(1U, outcomes.size());
+        return std::make_pair(outcomes.empty() ? SessionOutcome {} : outcomes.front(), bulkBodies(*node.fake));
+    };
+
+    for (const std::string version : {"", "7"})
+    {
+        SCOPED_TRACE(version.empty() ? "unversioned" : "versioned");
+        const auto expectedLines = restoringLines("b", doc, KEPT, version);
+        {
+            SCOPED_TRACE("the exact wire size, probed");
+            resetAll();
+            const RestoreKit kit;
+            auto node = startNode();
+            startRuntime();
+            makeClient(testSpec());
+            auto& probe = makeAdapter(kit.with(options(1 * MIB)));
+            kit.seed(AGENT_001, INDEX, "b");
+            probe.bulkIndexRestoring("b", INDEX, doc, version, AGENT_001);
+            probe.endSession();
+            const auto probed = probe.flushSessions(1);
+            ASSERT_TRUE(probed.size() == 1 && probed[0].ok);
+            const auto bodies = bulkBodies(*node.fake);
+            ASSERT_EQ(1U, bodies.size());
+            ASSERT_EQ(expectedLines.size(), bodies[0].size()) << "the probe is not the op's NDJSON";
+        }
+        {
+            SCOPED_TRACE("exact fit");
+            resetAll();
+            const RestoreKit kit;
+            const auto [outcome, bodies] = runAtCap(version, expectedLines.size(), kit);
+            EXPECT_TRUE(outcome.ok) << outcome.reason;
+            ASSERT_EQ(1U, bodies.size());
+            EXPECT_EQ(expectedLines, bodies[0]);
+            EXPECT_EQ(0U, kit.skipped());
+        }
+        {
+            SCOPED_TRACE("one byte over");
+            resetAll();
+            LogRecorder::clear();
+            const RestoreKit kit;
+            const auto [outcome, bodies] = runAtCap(version, expectedLines.size() - 1, kit);
+            EXPECT_TRUE(outcome.ok) << outcome.reason;
+            ASSERT_EQ(1U, bodies.size());
+            EXPECT_EQ(preservingLines("b", doc, version), bodies[0]) << "sent with its value or not scripted";
+            EXPECT_FALSE(kit.kept("b"));
+            EXPECT_EQ(1U, kit.skipped());
+            EXPECT_EQ(0U, kit.applied() + kit.settled());
+            EXPECT_EQ(0U, preservingFallbacks());
+            const auto warnings = restoreWarnings();
+            ASSERT_EQ(1U, warnings.size());
+            EXPECT_NE(std::string::npos,
+                      warnings[0].find("1 kept wazuh.case annotation(s) not carried by the upsert of their document "
+                                       "since the last warning: the document does not fit with its annotation (first: "
+                                       "index 'wazuh-states-inventory-packages', _id 'b')."))
+                << warnings[0];
+        }
+    }
+
+    {
+        SCOPED_TRACE("unversioned: without the value it fits only as a plain index");
+        resetAll();
+        const RestoreKit kit;
+        const auto [outcome, bodies] = runAtCap({}, preservingLines("b", doc).size() - 1, kit);
+        EXPECT_TRUE(outcome.ok) << outcome.reason;
+        ASSERT_EQ(1U, bodies.size());
+        EXPECT_EQ(plainIndexLines("b", doc), bodies[0]);
+        EXPECT_EQ(1U, preservingFallbacks());
+        EXPECT_FALSE(kit.kept("b"));
+        EXPECT_EQ(1U, kit.skipped());
+    }
+
+    {
+        SCOPED_TRACE("versioned: refused without the value too");
+        resetAll();
+        const RestoreKit kit;
+        const auto [outcome, bodies] = runAtCap("7", preservingLines("b", doc, "7").size() - 1, kit);
+        EXPECT_FALSE(outcome.ok);
+        EXPECT_EQ(ConnectorError::Cause::DocumentRejected, outcome.cause) << outcome.reason;
+        EXPECT_TRUE(bodies.empty());
+        EXPECT_FALSE(kit.kept("b"));
+        EXPECT_EQ(1U, kit.skipped());
+    }
+
+    {
+        // Two 22000-byte upserts do not fit one group of a 48 KiB quota (each one does): the second is refused
+        // GroupTooLarge, the first is committed and the second is added again, with its value, to a fresh group.
+        SCOPED_TRACE("GroupTooLarge, then a fresh group");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items());
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}));
+        auto spec = testSpec();
+        spec.quotaBytes = 48 * 1024;
+        spec.bulk.maxBytes = 30 * 1024;
+        auto& adapter = startAll(spec, kit.with(options(1 * MIB)));
+        kit.seed(AGENT_001, INDEX, "B");
+        const auto big = document('g', 22000);
+        stage(adapter, "A", big);
+        adapter.bulkIndexRestoring("B", INDEX, big, "", AGENT_001);
+        EXPECT_EQ(1U, rejected(indexer_client::RejectCause::GroupTooLarge)) << "no GroupTooLarge was produced";
+        EXPECT_TRUE(kit.kept("B")) << "the entry is kept until the result";
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        const auto bodies = bulkBodies(*node.fake);
+        ASSERT_EQ(2U, bodies.size());
+        EXPECT_EQ(preservingLines("A", big), bodies[0]);
+        EXPECT_EQ(restoringLines("B", big, KEPT), bodies[1]);
+        EXPECT_FALSE(kit.kept("B"));
+        EXPECT_EQ(1U, kit.applied());
+        EXPECT_EQ(0U, kit.skipped());
+    }
+
+    {
+        // The block-timeout fixture (BlockTimeoutIsUnavailable): the fifth upsert, the restoring one, blocks.
+        SCOPED_TRACE("a blocked bucket");
+        resetAll();
+        const RestoreKit kit;
+        startNode(BulkScript::items().held());
+        auto spec = testSpec();
+        spec.quotaBytes = 16 * 1024;
+        spec.bulk.maxBytes = 8 * 1024;
+        spec.overflow.blockTimeout = 200ms;
+        auto opts = options(13 * 1024);
+        opts.budgets.stateful = 3000ms;
+        auto& adapter = startAll(spec, kit.with(opts));
+        kit.seed(AGENT_001, INDEX, "k4");
+        for (int i = 0; i < 8; ++i)
+        {
+            const auto id = "k" + std::to_string(i);
+            if (i == 4)
+            {
+                adapter.bulkIndexRestoring(id, INDEX, document('a', 1000), "", AGENT_001);
+            }
+            else
+            {
+                stage(adapter, id, document('a', 1000));
+            }
+        }
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_FALSE(outcomes[0].ok);
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, outcomes[0].cause) << outcomes[0].reason;
+        EXPECT_EQ(1U, rejected(indexer_client::RejectCause::SubmitTimeout));
+        EXPECT_TRUE(kit.kept("k4"));
+        EXPECT_EQ(0U, kit.applied() + kit.settled() + kit.skipped());
+    }
+
+    {
+        SCOPED_TRACE("quota held by an uncommitted group");
+        resetAll();
+        const RestoreKit kit;
+        startNode();
+        auto spec = testSpec();
+        spec.quotaBytes = 32 * 1024;
+        spec.bulk.maxBytes = 16 * 1024;
+        auto& adapter = startAll(spec, kit.with(options(1 * MIB)));
+        auto writer = m_client->writer(invsync::indexer::INVENTORY_BUCKET);
+        ASSERT_NE(nullptr, writer);
+        // Filled until it takes no more: what is left of the quota is less than one 2000-byte occupant's charge.
+        auto holder = writer->group();
+        auto filled = indexer_client::Cause::None;
+        for (int i = 0; i < 64 && filled == indexer_client::Cause::None; ++i)
+        {
+            indexer_client::Op occupant;
+            occupant.index = INDEX;
+            occupant.id = "occ-" + std::to_string(i);
+            occupant.body = document('o', 2000);
+            occupant.tag = "occ";
+            filled = holder.add(std::move(occupant));
+        }
+        ASSERT_EQ(indexer_client::Cause::GroupTooLarge, filled);
+        kit.seed(AGENT_001, INDEX, "q");
+        const auto started = Clock::now();
+        adapter.bulkIndexRestoring("q", INDEX, document('q', 3000), "", AGENT_001);
+        EXPECT_LT(millisSince(started), 1000) << "refused at once, not after the block timeout";
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_FALSE(outcomes[0].ok);
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, outcomes[0].cause) << outcomes[0].reason;
+        EXPECT_EQ(1U, rejected(indexer_client::RejectCause::QueueFull));
+        EXPECT_TRUE(kit.kept("q"));
+        EXPECT_EQ(0U, kit.applied() + kit.settled() + kit.skipped());
+    }
+
+    {
+        // The restoring form is over bulk.maxBytes; the form without the value fits it but not the quota a held request
+        // keeps, so its add blocks until that request is answered.
+        SCOPED_TRACE("the fallback's own add blocked");
+        resetAll();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items().held());
+        const auto blocked = document('f', 12000);
+        const auto maxBytes = restoringLines("f", blocked, KEPT).size() - 1;
+        auto spec = testSpec();
+        spec.bulk.maxBytes = maxBytes;
+        spec.quotaBytes = 2 * maxBytes;
+        spec.bulk.maxAge = 10ms; // The occupant is sent at once, and held.
+        spec.overflow.blockTimeout = 5000ms;
+        auto& adapter = startAll(spec, kit.with(options(1 * MIB)));
+        auto writer = m_client->writer(invsync::indexer::INVENTORY_BUCKET);
+        ASSERT_NE(nullptr, writer);
+        indexer_client::Op occupant;
+        occupant.index = INDEX;
+        occupant.id = "occ";
+        occupant.body = document('o', maxBytes - 400);
+        occupant.body.shrink_to_fit(); // A plain write is charged its body's capacity.
+        occupant.tag = "occ";
+        ASSERT_TRUE(writer->post(std::move(occupant)).accepted);
+        ASSERT_TRUE(waitFor([&] { return node.fake->heldNow() == 1; })) << "the occupant never reached the indexer";
+        kit.seed(AGENT_001, INDEX, "f");
+
+        const auto acceptedBefore = m_client->metrics().buckets.front().accepted;
+        std::atomic<bool> returned {false};
+        std::atomic<Clock::rep> returnedAt {0};
+        std::thread staging {[&]
+                             {
+                                 adapter.bulkIndexRestoring("f", INDEX, blocked, "", AGENT_001);
+                                 returnedAt.store(Clock::now().time_since_epoch().count());
+                                 returned.store(true);
+                             }};
+        const JoinOnExit joined {staging, [&] { node.fake->releaseHeld(); }};
+        // The size refusal of the restoring form is the library's own count; from then on, for as long as the quota is
+        // held (500 ms here, against a 5 s block timeout), the staging call must not return, nothing more is admitted
+        // or sent, and the entry stays.
+        ASSERT_TRUE(waitFor([&] { return rejected(indexer_client::RejectCause::PayloadTooLarge) == 1; }))
+            << "the restoring form was not refused for its size";
+        const auto watchUntil = Clock::now() + 500ms;
+        while (Clock::now() < watchUntil)
+        {
+            ASSERT_FALSE(returned.load()) << "the add without the value did not block";
+            ASSERT_TRUE(kit.kept("f")) << "the entry was dropped before the fallback's add returned";
+            ASSERT_EQ(0U, kit.skipped());
+            std::this_thread::sleep_for(20ms);
+        }
+        EXPECT_EQ(acceptedBefore, m_client->metrics().buckets.front().accepted) << "an add was admitted meanwhile";
+        EXPECT_EQ(1U, bulkBodies(*node.fake).size()) << "only the occupant reached the indexer";
+        const auto releasedAt = Clock::now();
+        node.fake->releaseHeld();
+        staging.join();
+        EXPECT_GE(Clock::time_point {Clock::duration {returnedAt.load()}}, releasedAt)
+            << "the add returned before the quota was released";
+        EXPECT_EQ(1U, rejected(indexer_client::RejectCause::PayloadTooLarge));
+        EXPECT_EQ(0U, rejected(indexer_client::RejectCause::SubmitTimeout)) << "the add gave up instead of waiting";
+        EXPECT_FALSE(kit.kept("f"));
+        EXPECT_EQ(1U, kit.skipped());
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        const auto bodies = bulkBodies(*node.fake);
+        ASSERT_FALSE(bodies.empty());
+        EXPECT_EQ(preservingLines("f", blocked), bodies.back());
+    }
+
+    {
+        // After a size fallback the open chunk is charged the estimate of the form that was admitted (without the
+        // value): a delete whose estimate fills the cap exactly with it still shares the chunk.
+        SCOPED_TRACE("the fallback's estimate is the one charged");
+        resetAll();
+        const RestoreKit kit;
+        auto withValue = upsertOp("b", doc);
+        withValue.mode.createValues = {KEPT};
+        indexer_client::Op deletion;
+        deletion.kind = indexer_client::Op::Kind::Delete;
+        deletion.index = INDEX;
+        deletion.id = "g";
+        const auto withoutEstimate =
+            indexer_client::estimateCharge(upsertOp("b", doc), invsync::indexer::RESULT_RESERVE_BYTES);
+        const auto withEstimate = indexer_client::estimateCharge(withValue, invsync::indexer::RESULT_RESERVE_BYTES);
+        const auto deleteEstimate = indexer_client::estimateCharge(deletion, invsync::indexer::RESULT_RESERVE_BYTES);
+        ASSERT_GT(withEstimate, withoutEstimate);
+        auto spec = testSpec();
+        spec.bulk.maxBytes = restoringLines("b", doc, KEPT).size() - 1;
+        auto node = startNode();
+        auto& adapter = startAll(spec, kit.with(options(withoutEstimate + deleteEstimate)));
+        kit.seed(AGENT_001, INDEX, "b");
+        adapter.bulkIndexRestoring("b", INDEX, doc, "", AGENT_001);
+        adapter.bulkDelete("g", INDEX);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        const auto requests = node.bulk->received();
+        ASSERT_EQ(1U, requests.size()) << "the delete was pushed to a chunk of its own";
+        EXPECT_EQ(2U, requests[0].size());
+        EXPECT_EQ(1U, kit.skipped());
+    }
+
+    {
+        SCOPED_TRACE("no entry, scripted form over the cap: today's plain fallback");
+        resetAll();
+        const RestoreKit kit;
+        auto spec = testSpec();
+        spec.bulk.maxBytes = preservingLines("b", doc).size() - 1;
+        auto node = startNode();
+        auto& adapter = startAll(spec, kit.with(options(1 * MIB)));
+        adapter.bulkIndexRestoring("b", INDEX, doc, "", AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        const auto bodies = bulkBodies(*node.fake);
+        ASSERT_EQ(1U, bodies.size());
+        EXPECT_EQ(plainIndexLines("b", doc), bodies[0]);
+        EXPECT_EQ(1U, preservingFallbacks());
+        EXPECT_EQ(0U, kit.skipped());
+    }
+
+    // Skips found at the settlement (item 413). Each block gets its interval: one hour (nothing after the first line
+    // can pass it), three seconds (passed by sleeping longer once the line was written) or zero.
+    const auto skipAll = [this](const RestoreKit& kit,
+                                std::chrono::milliseconds interval,
+                                const std::vector<std::vector<std::string>>& flushes)
+    {
+        resetAll();
+        LogRecorder::clear();
+        auto node = startNode(BulkScript::all(BulkItem::failed(413, "too_large")));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB), interval));
+        for (const auto& ids : flushes)
+        {
+            for (const auto& id : ids)
+            {
+                kit.seed(AGENT_001, INDEX, id);
+                adapter.bulkIndexRestoring(id, INDEX, document('s'), "", AGENT_001);
+            }
+            adapter.endSession();
+            adapter.flushSessions(1);
+        }
+        return std::ref(adapter);
+    };
+
+    {
+        SCOPED_TRACE("several skips inside one interval");
+        const RestoreKit kit;
+        skipAll(kit, std::chrono::hours {1}, {{"s1", "s2", "s3"}, {"s4"}});
+        const auto warnings = restoreWarnings();
+        ASSERT_EQ(1U, warnings.size()) << "a skip inside the interval wrote a line";
+        EXPECT_NE(std::string::npos, warnings[0].find("1 kept wazuh.case annotation(s)")) << warnings[0];
+        EXPECT_NE(std::string::npos, warnings[0].find("_id 's1'")) << warnings[0];
+        EXPECT_EQ(4U, kit.skipped());
+    }
+
+    {
+        SCOPED_TRACE("the first skip after the interval");
+        const RestoreKit kit;
+        Adapter& adapter = skipAll(kit, 3000ms, {{"s1", "s2", "s3"}});
+        ASSERT_EQ(1U, restoreWarnings().size());
+        std::this_thread::sleep_for(3100ms); // Past the interval, counted from before the flush returned.
+        kit.seed(AGENT_001, INDEX, "s4");
+        adapter.bulkIndexRestoring("s4", INDEX, document('s'), "", AGENT_001);
+        adapter.endSession();
+        adapter.flushSessions(1);
+        const auto warnings = restoreWarnings();
+        ASSERT_EQ(2U, warnings.size());
+        EXPECT_NE(std::string::npos, warnings[1].find("3 kept wazuh.case annotation(s)")) << warnings[1];
+        EXPECT_NE(std::string::npos, warnings[1].find("_id 's2'")) << warnings[1];
+    }
+
+    {
+        SCOPED_TRACE("a flush with no skip writes nothing");
+        resetAll();
+        LogRecorder::clear();
+        const RestoreKit kit;
+        auto node = startNode();
+        node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB), 0ms));
+        kit.seed(AGENT_001, INDEX, "s5");
+        adapter.bulkIndexRestoring("s5", INDEX, document('s'), "", AGENT_001);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        ASSERT_EQ(1U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        EXPECT_TRUE(restoreWarnings().empty());
+        EXPECT_EQ(1U, kit.applied());
+    }
+
+    {
+        // A line the log level filters out reports nothing: its skips go to the next line written.
+        SCOPED_TRACE("a filtered warning keeps its count");
+        struct RestoreLevel
+        {
+            ~RestoreLevel()
+            {
+                Adapter::setLogLevelForTests(0);
+            }
+        } restoreLevel;
+        const RestoreKit kit;
+        Adapter::setLogLevelForTests(3);
+        Adapter& adapter = skipAll(kit, 0ms, {{"f1"}});
+        EXPECT_TRUE(restoreWarnings().empty()) << "a filtered level wrote the line";
+        EXPECT_EQ(1U, kit.skipped());
+        Adapter::setLogLevelForTests(0);
+        kit.seed(AGENT_001, INDEX, "f2");
+        adapter.bulkIndexRestoring("f2", INDEX, document('s'), "", AGENT_001);
+        adapter.endSession();
+        adapter.flushSessions(1);
+        const auto warnings = restoreWarnings();
+        ASSERT_EQ(1U, warnings.size());
+        EXPECT_NE(std::string::npos, warnings[0].find("2 kept wazuh.case annotation(s)")) << warnings[0];
+        EXPECT_NE(std::string::npos, warnings[0].find("_id 'f1'")) << warnings[0];
+    }
+
+    {
+        SCOPED_TRACE("interval zero, an _id of 300 bytes with control characters");
+        resetAll();
+        LogRecorder::clear();
+        const RestoreKit kit;
+        auto node = startNode(BulkScript::all(BulkItem::failed(413, "too_large")));
+        auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB), 0ms));
+        const std::string longId = std::string {"\x01\n"} + std::string(298, 'y');
+        kit.seed(AGENT_001, INDEX, longId);
+        kit.seed(AGENT_001, INDEX, "z2");
+        adapter.bulkIndexRestoring(longId, INDEX, document('s'), "", AGENT_001);
+        adapter.bulkIndexRestoring("z2", INDEX, document('s'), "", AGENT_001);
+        adapter.endSession();
+        adapter.flushSessions(1);
+        const auto warnings = restoreWarnings();
+        ASSERT_EQ(2U, warnings.size()) << "one line per skip";
+        EXPECT_NE(std::string::npos, warnings[0].find("_id '\\x01\\x0a" + std::string(126, 'y') + "...'"))
+            << warnings[0];
+        EXPECT_EQ(std::string::npos, warnings[0].find('\n'));
+        EXPECT_LT(warnings[0].size(), 600U);
+        EXPECT_NE(std::string::npos, warnings[1].find("_id 'z2'")) << warnings[1];
+    }
+}
+
+/// The second upsert of a key looks the stash up again once its wait is over: the first one's `created`, settled
+/// during that wait, already dropped the entry.
+TEST_F(IndexerClientSyncAdapter, SecondUpsertOfAKeyLooksUpAgain)
+{
+    const RestoreKit kit;
+    auto node = startNode();
+    node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}));
+    auto& adapter = startAll(testSpec(), kit.with(options(1 * MIB)));
+    kit.seed(AGENT_001, INDEX, "K");
+
+    adapter.bulkIndexRestoring("K", INDEX, document('1'), "", AGENT_001);
+    adapter.endSession();
+    adapter.bulkIndexRestoring("K", INDEX, document('2'), "", AGENT_001);
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(2);
+
+    ASSERT_EQ(2U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    EXPECT_TRUE(outcomes[1].ok) << outcomes[1].reason;
+    const auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(restoringLines("K", document('1'), KEPT), bodies[0]);
+    EXPECT_EQ(preservingLines("K", document('2')), bodies[1]);
+    EXPECT_EQ(1U, kit.applied());
+}
+
+// ---- The session processor with the restoring call ------------------------------------------------------------
+
+class SessionProcessorRestore : public IndexerClientSyncAdapter
+{
+protected:
+    static constexpr const char* CLUSTER {"test-cluster"};
+
+    /// The session borrows @p body's bytes: the caller keeps it alive.
+    static invsync::sync::ValidatedSession prepare(const std::string& body)
+    {
+        auto result = invsync::sync::validateFullSession(body, AGENT_001, CLUSTER);
+        auto* session = std::get_if<invsync::sync::ValidatedSession>(&result);
+        if (session == nullptr)
+        {
+            throw std::runtime_error {"test session failed validation"};
+        }
+        return std::move(*session);
+    }
+};
+
+// A versioned restoring upsert asked to skip unchanged documents that only fits without its create value is written
+// without the value and still carries the request.
+TEST_F(IndexerClientSyncAdapter, RestoreFallbackKeepsTheSkipRequest)
+{
+    const RestoreKit kit;
+    const auto doc = document('b', 4000);
+    auto withoutValue = preservingLines("b", doc, "7");
+    const std::string version {R"("doc_version":7)"};
+    ASSERT_NE(std::string::npos, withoutValue.find(version));
+    withoutValue.insert(withoutValue.find(version) + version.size(), R"(,"skip":true)");
+
+    auto spec = testSpec();
+    spec.bulk.maxBytes = withoutValue.size();
+    auto node = startNode();
+    auto& adapter = startAll(spec, kit.with(options(1 * MIB)));
+    kit.seed(AGENT_001, INDEX, "b");
+    adapter.bulkIndexRestoring("b", INDEX, doc, "7", AGENT_001, UnchangedDocument::Skip);
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(1);
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    const auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(1U, bodies.size());
+    EXPECT_EQ(withoutValue, bodies[0]);
+    EXPECT_EQ(1U, kit.skipped());
+}
+
+/// An upsert uses the restoring call, with the session's agent and today's body and version, only while the stash
+/// keeps any entry; otherwise today's call. A staged delete drops its entry first.
+TEST_F(SessionProcessorRestore, UpsertsUseTheRestoringCallWhileTheStashHoldsEntries)
+{
+    using invsync::test::ConnectorEvents;
+    using invsync::test::FakeIndexerConnectorSync;
+    using invsync::test::ValueSpec;
+    using Ops = std::vector<std::tuple<std::string, std::string, std::string, std::string, std::string>>;
+    constexpr auto DOC1 {"test-cluster_001_doc-1"};
+    constexpr auto DOC3 {"test-cluster_001_doc-3"};
+
+    ValueSpec plain;
+    ValueSpec versioned;
+    versioned.id = "doc-2";
+    versioned.version = 7;
+    const auto upserts = invsync::test::buildSyncDataSession(invsync::test::SessionSpec {}, {plain, versioned});
+    const auto run = [](std::shared_ptr<CaseStash> stash, const std::string& body)
+    {
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync", "w0"};
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, std::move(stash)};
+        const auto session = prepare(body);
+        EXPECT_EQ(200, processor.stageBulk(session, connector).status);
+        return std::make_pair(events->syncOps(), events->restoringOps());
+    };
+
+    const auto [baseline, noRestoring] = run(nullptr, upserts);
+    ASSERT_EQ(2U, baseline.size());
+    EXPECT_TRUE(noRestoring.empty());
+
+    {
+        SCOPED_TRACE("an empty stash: today's calls");
+        const auto [ops, restoring] = run(std::make_shared<CaseStash>(), upserts);
+        EXPECT_EQ(baseline, ops);
+        EXPECT_TRUE(restoring.empty());
+    }
+
+    {
+        SCOPED_TRACE("only another agent's entry: the restoring call");
+        auto stash = std::make_shared<CaseStash>();
+        auto walk = stash->beginCapture(AGENT_002, INDEX);
+        ASSERT_EQ(CaseStash::AddResult::Kept, walk.add(DOC1, KEPT));
+        stash->publish(std::move(walk));
+        const auto [ops, restoring] = run(stash, upserts);
+        EXPECT_EQ(baseline, ops) << "the fake performs today's bulkIndex()";
+        ASSERT_EQ(2U, restoring.size());
+        for (std::size_t i = 0; i < restoring.size(); ++i)
+        {
+            EXPECT_EQ(std::get<1>(baseline[i]), restoring[i].id);
+            EXPECT_EQ(std::get<2>(baseline[i]), restoring[i].index);
+            EXPECT_EQ(std::get<3>(baseline[i]), restoring[i].data);
+            EXPECT_EQ(overlaid(ValueSpec {}.data), restoring[i].data);
+            EXPECT_EQ(std::get<4>(baseline[i]), restoring[i].version);
+            EXPECT_EQ(AGENT_001, restoring[i].agentId);
+            EXPECT_EQ("w0", restoring[i].tag);
+        }
+        EXPECT_EQ("", restoring[0].version);
+        EXPECT_EQ("7", restoring[1].version);
+        EXPECT_EQ(UnchangedDocument::Write, restoring[0].unchanged);
+        EXPECT_EQ(UnchangedDocument::Write, restoring[1].unchanged);
+    }
+
+    {
+        SCOPED_TRACE("the choice for unchanged documents reaches the versioned restoring call only");
+        auto stash = std::make_shared<CaseStash>();
+        auto walk = stash->beginCapture(AGENT_002, INDEX);
+        ASSERT_EQ(CaseStash::AddResult::Kept, walk.add(DOC1, KEPT));
+        stash->publish(std::move(walk));
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync", "w0"};
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+        const auto session = prepare(upserts);
+        EXPECT_EQ(200, processor.stageBulk(session, connector, UnchangedDocument::Skip).status);
+        const auto restoring = events->restoringOps();
+        ASSERT_EQ(2U, restoring.size());
+        EXPECT_EQ("", restoring[0].version);
+        EXPECT_EQ(UnchangedDocument::Write, restoring[0].unchanged) << "an unversioned upsert has no such choice";
+        EXPECT_EQ("7", restoring[1].version);
+        EXPECT_EQ(UnchangedDocument::Skip, restoring[1].unchanged);
+    }
+
+    ValueSpec upsert3;
+    upsert3.id = "doc-3";
+    ValueSpec delete3;
+    delete3.id = "doc-3";
+    delete3.operation = invsync::test::fb::Operation_Delete;
+
+    {
+        SCOPED_TRACE("upsert then delete of an _id with its entry");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync", "w0"};
+        const RestoreKit kit;
+        kit.seed(AGENT_001, INDEX, DOC3);
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, kit.stash};
+        std::optional<bool> goneAtDelete;
+        events->m_entryHook = [&](const std::string& op)
+        {
+            if (op == "bulkDelete" && !goneAtDelete)
+            {
+                goneAtDelete = !kit.kept(DOC3);
+            }
+        };
+        const auto body = invsync::test::buildSyncDataSession(invsync::test::SessionSpec {}, {upsert3, delete3});
+        const auto session = prepare(body);
+        EXPECT_EQ(200, processor.stageBulk(session, connector).status);
+        const auto restoring = events->restoringOps();
+        ASSERT_EQ(1U, restoring.size());
+        EXPECT_EQ(DOC3, restoring[0].id);
+        EXPECT_EQ(overlaid(upsert3.data), restoring[0].data);
+        ASSERT_TRUE(goneAtDelete.has_value());
+        EXPECT_TRUE(*goneAtDelete) << "the entry must be gone before the delete is staged";
+        const auto ops = events->syncOps();
+        ASSERT_EQ(2U, ops.size());
+        EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
+        EXPECT_EQ("bulkDelete", std::get<0>(ops[1]));
+    }
+
+    {
+        SCOPED_TRACE("delete then upsert of an _id with its entry: the stash is empty by the upsert");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync", "w0"};
+        const RestoreKit kit;
+        kit.seed(AGENT_001, INDEX, DOC3);
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, kit.stash};
+        const auto body = invsync::test::buildSyncDataSession(invsync::test::SessionSpec {}, {delete3, upsert3});
+        const auto session = prepare(body);
+        EXPECT_EQ(200, processor.stageBulk(session, connector).status);
+        EXPECT_FALSE(kit.kept(DOC3));
+        EXPECT_TRUE(events->restoringOps().empty()) << "an empty stash takes today's call";
+        const Ops expected {{"bulkDelete", DOC3, INDEX, "", ""},
+                            {"bulkIndex", DOC3, INDEX, overlaid(upsert3.data), ""}};
+        EXPECT_EQ(expected, events->syncOps());
+    }
+
+    {
+        SCOPED_TRACE("delete then upsert with another agent's entry present");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync", "w0"};
+        const RestoreKit kit;
+        kit.seed(AGENT_001, INDEX, DOC3);
+        kit.seed(AGENT_002, INDEX, DOC3);
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, kit.stash};
+        const auto body = invsync::test::buildSyncDataSession(invsync::test::SessionSpec {}, {delete3, upsert3});
+        const auto session = prepare(body);
+        EXPECT_EQ(200, processor.stageBulk(session, connector).status);
+        EXPECT_FALSE(kit.kept(DOC3));
+        EXPECT_TRUE(kit.kept(DOC3, AGENT_002));
+        const auto restoring = events->restoringOps();
+        ASSERT_EQ(1U, restoring.size());
+        EXPECT_EQ(DOC3, restoring[0].id);
+        EXPECT_EQ(overlaid(upsert3.data), restoring[0].data);
+        EXPECT_EQ(AGENT_001, restoring[0].agentId);
+    }
+}
+
+/// A restoring upsert still on the wire when a clean of its agent starts: the clean settles the write first, so the
+/// `created` drops the entry before the capture, and a point in time that does not return the document yet leaves
+/// nothing in the stash for it.
+TEST_F(SessionProcessorRestore, RestoreCreatedThenCleanSettlesBeforeCapturing)
+{
+    constexpr auto DOC1 {"test-cluster_001_doc-1"};
+    auto env = startPitNode();
+    env.node.bulk->push(BulkScript::items({{0, BulkItem::ok(201, "created")}}).held());
+    startRuntime(std::string {"wazuh_modules.indexer_client_max_response_bytes=64000\n"});
+    makeClient(testSpec());
+    const RestoreKit kit;
+    auto opts = options(1 * MIB);
+    opts.budgets.stateful = 4000ms;
+    opts.budgets.statefulRetry = 1500ms;
+    auto& adapter = makeAdapter(kit.with(opts));
+    kit.seed(AGENT_001, INDEX, DOC1);
+    std::optional<bool> keptAtOpen;
+    env.pit->intercept = [&](PitFake::Call call, std::size_t, const nlohmann::json&, Rule&)
+    {
+        if (call == PitFake::Call::Open && !keptAtOpen)
+        {
+            keptAtOpen = kit.kept(DOC1);
+        }
+    };
+    const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, kit.stash};
+
+    const auto deltaBody =
+        invsync::test::buildSyncDataSession(invsync::test::SessionSpec {}, {invsync::test::ValueSpec {}});
+    const auto delta = prepare(deltaBody);
+    EXPECT_EQ(200, processor.stageBulk(delta, adapter).status);
+    adapter.endSession();
+    const auto cleanBody = invsync::test::buildCleansSession(invsync::test::SessionSpec {}, {INDEX});
+    const auto clean = prepare(cleanBody);
+    invsync::sync::ProcessOutcome outcome;
+    std::thread cleaning {[&] { outcome = processor.executeImmediate(clean, adapter); }};
+    const JoinOnExit joined {cleaning, [&] { env.node.fake->releaseHeld(); }};
+    ASSERT_TRUE(waitFor([&] { return env.node.fake->heldNow() == 1; })) << "the upsert never reached the indexer";
+    EXPECT_TRUE(kit.kept(DOC1));
+    env.node.fake->releaseHeld();
+    cleaning.join();
+
+    EXPECT_EQ(200, outcome.status) << outcome.body;
+    ASSERT_TRUE(keptAtOpen.has_value()) << "the capture never opened its point in time";
+    EXPECT_FALSE(*keptAtOpen) << "the created reply was not settled before the capture";
+    EXPECT_EQ(1U, kit.applied());
+    EXPECT_FALSE(kit.kept(DOC1)) << "the clean carried something for a document its capture did not see";
+    EXPECT_EQ(0U, kit.stash->stats().entries);
+    EXPECT_EQ(1U, env.node.fake->hits(env.node.dbqRule)) << "the delete was not issued";
+    const auto bodies = bulkBodies(*env.node.fake);
+    ASSERT_EQ(1U, bodies.size());
+    EXPECT_NE(std::string::npos, bodies[0].find(R"("create":[)" + std::string {KEPT} + "]")) << bodies[0];
+    EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    std::lock_guard<std::mutex> lock(env.pit->mutex);
+    env.pit->intercept = {}; // It refers to this scope's locals.
 }
