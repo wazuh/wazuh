@@ -123,6 +123,9 @@ list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} \
                                 -Wl,--wrap,CreateSecMSG -Wl,--wrap,sleep -Wl,--wrap,getpid -Wl,--wrap,w_agentd_state_update \
                                 -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,OS_SendSecureTCPTimeout -Wl,--wrap,OS_SendUDPbySize -Wl,--wrap,OS_CloseSocket")
 
+list(APPEND client-agent_names "test_stop_agent")
+list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,send_mutex_lock -Wl,--wrap,try_send_agent_stopped_message")
+
 list(APPEND client-agent_names "test_request")
 list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} ${HASH_OP_WRAPPERS} -Wl,--wrap,send_msg -Wl,--wrap,getDefine_Int")
 

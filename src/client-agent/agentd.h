@@ -153,6 +153,16 @@ bool connect_server(int initial_id, bool verbose);
 /* Send agent stopped message to server */
 void send_agent_stopped_message();
 
+/* The same, returning what send_msg() returns: 0 when the message was sent */
+int try_send_agent_stopped_message(void);
+
+#ifndef WIN32
+/* Tells the manager the agent is stopping, on a termination signal. On TCP it then waits, for a limited time,
+ * until the manager has read the message and closed the connection. On UDP it doesn't wait. It returns with the
+ * send mutex held, so nothing else is sent or reconnected before the process exits. */
+void notify_server_of_agent_stop(void);
+#endif
+
 /**
  * Tries to enroll to a server indicated by server_rip
  * @return 0 on success -1 on error

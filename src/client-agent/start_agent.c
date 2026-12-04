@@ -530,13 +530,21 @@ STATIC void send_msg_on_startup(void) {
 }
 
 /**
- * @brief Send agent stopped message to server before exit
+ * @brief Send agent stopped message to server
+ * @return What send_msg() returns: 0 on success
  * */
-void send_agent_stopped_message() {
+int try_send_agent_stopped_message(void) {
     char msg[OS_SIZE_32] = { '\0' };
 
     snprintf(msg, OS_SIZE_32, "%s%s", CONTROL_HEADER, HC_SHUTDOWN);
 
     /* Send shutdown message */
-    send_msg(msg, -1);
+    return send_msg(msg, -1);
+}
+
+/**
+ * @brief Send agent stopped message to server before exit
+ * */
+void send_agent_stopped_message() {
+    try_send_agent_stopped_message();
 }
