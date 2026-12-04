@@ -687,7 +687,11 @@ namespace remoted::control
     {
         nlohmann::json params;
         params["id"] = id;
-        params["version"] = version;
+        // An empty version is left out: wazuh-db keeps the stored one when the command names none.
+        if (!version.empty())
+        {
+            params["version"] = version;
+        }
         params["connection_status"] = connectionStatus;
         params["sync_status"] = syncStatus;
 

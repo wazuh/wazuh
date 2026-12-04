@@ -1147,6 +1147,14 @@ again:
         goto fail;
     }
 
+    /* A replacement that needs an automatic ID is refused while the agents it replaces are still
+     * there: removing them does not give an ID back. */
+    if (!id && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
+        ierror = EAGLIM;
+        goto fail;
+    }
+
     /* Admitted: only now are the replaced agents removed. Removing them first also keeps the agent
      * limit below from counting the entries this request replaces. */
     if (ip_holder) {

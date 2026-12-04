@@ -806,8 +806,9 @@ manager built it, so an operator who raises one of those options sees the new va
 no change to this endpoint.
 
 **Version rejection.** `startup` validates the `version` in full. A `notify` that carries a malformed
-one is answered `400` `invalid_version` with nothing written; whether a version is too high is
-decided on `startup` only. A `startup` rejection also writes `status_code = invalid_version` to
+one, or one that is not a string, is answered `400` `invalid_version` with nothing written; a `notify`
+without a version (absent, `null` or empty) is accepted and leaves the stored version as it is. Whether
+a version is too high is decided on `startup` only. A `startup` rejection also writes `status_code = invalid_version` to
 global.db, and answers one of two statuses:
 
 | Cause | HTTP | wazuh-db `version` column |

@@ -836,7 +836,8 @@ What the handler does for each, by code path:
    row reaches this node. Pending tasks are not fetched on startup.
 2. **`notify`** (`handleNotify()`, the hot path): a version, when the request carries one, must pass
    `isValidVersion()` or the request is answered `400 invalid_version` with nothing written (whether
-   it is too new is `startup`'s question alone). The wazuh-db write is
+   it is too new is `startup`'s question alone); so is a version that is not a string. A notify
+   without one writes none: `update-agent-data` leaves `version` out and wazuh-db keeps the stored one. The wazuh-db write is
    throttled per agent by `keepaliveThrottleSec`: `updateAgentData` when the request carries host
    metadata (the first host-carrying notify bypasses the throttle), `updateKeepalive` otherwise; a
    `startup` resets the window, so the first notify after it always writes and lifts the agent to

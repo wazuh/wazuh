@@ -278,6 +278,39 @@ TEST(WazuhDBClientTest, UpdateAgentDataIncludesHostInfoFields)
     EXPECT_NE(got.find("\"agent_ip\":\"10.0.0.1\""), std::string::npos);
 }
 
+TEST(WazuhDBClientTest, UpdateAgentDataLeavesAnEmptyVersionOut)
+{
+    const auto path = remoted::test::makeUniqueSocketPath("wdb_nover");
+    std::mutex mu;
+    std::string received;
+    FakeUdsServer server(path,
+                         [&](const std::string& req) -> std::string
+                         {
+                             std::lock_guard<std::mutex> lock(mu);
+                             received = req;
+                             return "ok";
+                         });
+
+    ControlMetrics metrics;
+    WazuhDBClient client(path, 1, 1000, 100, metrics);
+
+    HostInfo host;
+    host.hostname = "web01";
+
+    Waiter<SocketError> w;
+    client.updateAgentData(9, "", "active", "synced", &host, [&](SocketError e) { w.complete(e); });
+    ASSERT_TRUE(w.wait(3000ms));
+    EXPECT_EQ(w.value, SocketError::None);
+
+    std::string got;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        got = received;
+    }
+    EXPECT_NE(got.find("global update-agent-data "), std::string::npos);
+    EXPECT_EQ(got.find("\"version\""), std::string::npos) << got;
+}
+
 TEST(WazuhDBClientTest, UpdateAgentDataParsesOsMajorAndMinorFromVersion)
 {
     const auto path = remoted::test::makeUniqueSocketPath("wdb_osver");

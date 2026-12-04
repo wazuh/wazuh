@@ -1134,6 +1134,14 @@ w_err_t w_auth_validate_data(char *response,
         }
     }
 
+    /* A replacement needs an automatic ID for the new agent, which removing the old one does not give
+     * back: with none left the request is refused here, with the agents it would replace kept. */
+    if (result == OS_SUCCESS && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", agentname, AGENT_ID_MAX);
+        snprintf(response, OS_SIZE_2048, "ERROR: No agent ID left");
+        result = OS_INVALID;
+    }
+
     /* Admitted, and only then: the replaced agents are removed. */
     if (result == OS_SUCCESS) {
         if (ip_holder) {

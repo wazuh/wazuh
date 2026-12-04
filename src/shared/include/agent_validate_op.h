@@ -25,6 +25,9 @@ typedef struct _keystore keystore;
 // The largest agent id: eight decimal digits, the width OS_IsValidID() accepts. Automatic ids stop
 // here, and an explicit id above it is refused (OS_IsValidAgentInsertID()).
 #define AGENT_ID_MAX 99999999
+// True when OS_AddNewAgent() would refuse a NULL id with OS_ADDAGENT_ID_EXHAUSTED. A caller that
+// removes agents to make way for the new one asks this first: the removal cannot give an id back.
+#define OS_AUTOMATIC_ID_EXHAUSTED(keys) ((keys)->id_counter >= AGENT_ID_MAX)
 
 // Validation and agent management functions
 // Adds an agent to the in-memory keystore. A NULL key is generated: exactly 32 CSPRNG bytes (OpenSSL

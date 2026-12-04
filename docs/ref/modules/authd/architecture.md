@@ -562,7 +562,7 @@ The re-enrollment secret is retained in `agent.reenroll_secret` in `global.db` a
 | `Shutting down with N agent deletion(s) still being recorded` | they stay in the journal and are reconciled on the next start |
 | `Agent ID 'N' still has a pending deletion, rejecting the insertion.` | the `9018` path of an explicit-id insertion |
 | `Unable to add agent: NAME. Agent limit (N) reached.` | `9013`: the keystore holds `authd.max_agents` agents |
-| `Unable to add agent: NAME. No automatic agent ID is left (the last one is 99999999).` | `9013`: the id counter reached `99999999`, so the enrollment is refused instead of handing out a ninth digit. No option raises it; an agent can still be added with an explicit id that is free (`POST /agents/insert`) |
+| `Unable to add agent: NAME. No automatic agent ID is left (the last one is 99999999).` | `9013`: the id counter reached `99999999`, so the enrollment is refused instead of handing out a ninth digit. No option raises it; an agent can still be added with an explicit id that is free (`POST /agents/insert`). An enrollment that would replace an existing agent is refused before that agent is removed |
 | `Refusing the identity transition of agent 'N': …` / `Refusing the operation: N identity transitions are still waiting…` | the identity journal is at its 5000-entry admission bound; the request was answered `9031` |
 | `Could not record the identity transition of agent 'N' in '…'` | the append itself failed (for example an unwritable `queue/authd/`); `9031` |
 | `Recovered N identity transition(s) that the previous run did not finish writing to the database.` | startup found credentials still owed; the writer applies them on its own clock |

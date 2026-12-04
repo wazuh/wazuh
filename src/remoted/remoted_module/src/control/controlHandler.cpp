@@ -329,9 +329,9 @@ namespace remoted::control
             incNotify(m_metrics);
 
             // A version is held to the rule /startup applies before it is written to wazuh-db; a
-            // notify that carries none is accepted (the stored one stays). Whether it is too new for
-            // this manager is /startup's question alone.
-            if (!data.version.empty() && !isValidVersion(data.version))
+            // notify that carries none is accepted and writes none, so the stored one stays. Whether
+            // it is too new for this manager is /startup's question alone.
+            if (data.versionMalformed || (!data.version.empty() && !isValidVersion(data.version)))
             {
                 if (const auto throttle = invalidNotifyVersionThrottle().record())
                 {
