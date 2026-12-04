@@ -69,6 +69,7 @@ class StatefulStream final
             std::string id;
             std::shared_ptr<SpoolFile> spool; ///< RAII-deletes the temp file when done.
             uint64_t size {0};
+            std::string agentId; ///< Signer identity when queued.
         };
 
         struct SendResult
@@ -95,6 +96,7 @@ class StatefulStream final
         ISpoolFileFactory& m_spoolFactory;
         IFileCompressor& m_fileCompressor;
         ICallbackSink& m_sink;
+        const ISigner& m_signer;
 
         mutable std::mutex m_mutex;
         std::deque<Session> m_queue;

@@ -212,6 +212,7 @@ struct HttpRequestSpec
     ///< another attempt.
     uint32_t timeoutMs {0};
     const std::atomic<bool>* abortFlag {nullptr}; ///< Optional cooperative abort.
+    std::string agentId; ///< When non-empty: the agent the body was built for; not signed as any other.
 };
 
 /// Result of one HTTP attempt.
