@@ -292,8 +292,8 @@ The body is a FlatBuffers `Message{FullSession}` (see [Schemas](flatbuffers.md))
 
 | `Start.mode` | Accepted payload | What it does |
 |---|---|---|
-| `ModuleDelta` | `SyncData` (values ≥ 1, contexts optional) | Upserts/deletes state documents. Each value maps to one document: `_id` = `{cluster}_{agent}_{id}`, the document is overlaid with authoritative `wazuh.*` fields (agent id/name/version, groups, cluster) so a payload can never impersonate another agent (a non-object value the payload put on one of those paths, such as `"wazuh":"x"`, is replaced), and a positive `version` becomes a versioned upsert (a `version` of 0 is an unversioned upsert). An upsert keeps the stored `wazuh.case` annotation of the document when it is written as a scripted update; an unversioned upsert too large for that form is written plain when its plain form fits, else refused (the indexer client's fallback, see indexer client's plain fallback (`src/shared_modules/indexer_client/README.md`, "Plain fallback at admission" under [Indexer Client](../indexer_client/README.md))) and replaces it, and a versioned upsert with an older version changes nothing at all. An agent must not send `wazuh.case`; if it does, it is stored whenever the stored document has no `wazuh.case` (on create or later) and the write is applied, and preserved from then on under the same rules. Documents targeting an index outside the allowlist (or writing to the clean-only `wazuh-states-vulnerabilities`), documents missing their `id` (or an upsert missing its `data`), documents whose `_id` would exceed the indexer's 512-byte limit or whose `id` is not valid UTF-8, and upserts whose `data` is not a JSON object, nests deeper than 256 levels or has a dotted member name that would expand into `wazuh.*` — a root name whose first segment is `wazuh` (`"wazuh.agent.id"`) or a dotted name inside `wazuh` (`"agent.id"`), which the indexer would store as a second value of the overlaid field, are skipped with a warning, never failing the request; if everything was skipped the answer is a no-op `200`. |
-| `ModuleDelta` | `Cleans` (items ≥ 1) | Deletes this agent's documents from each named index (deduplicated, allowlisted). A full resync is composed by the agent as two requests: a `Cleans` of the module's indices, then a `ModuleDelta` with the complete dataset. Because the clean deletes the documents, a full resync deletes their `wazuh.case` annotations as well: the resent documents start without them. |
+| `ModuleDelta` | `SyncData` (values ≥ 1, contexts optional) | Upserts/deletes state documents. Each value maps to one document: `_id` = `{cluster}_{agent}_{id}`, the document is overlaid with authoritative `wazuh.*` fields (agent id/name/version, groups, cluster) so a payload can never impersonate another agent (a non-object value the payload put on one of those paths, such as `"wazuh":"x"`, is replaced), and a positive `version` becomes a versioned upsert (a `version` of 0 is an unversioned upsert). An upsert keeps the stored `wazuh.case` annotation of the document when it is written as a scripted update; an unversioned upsert too large for that form is written plain when its plain form fits, else refused (the indexer client's fallback, see indexer client's plain fallback (`src/shared_modules/indexer_client/README.md`, "Plain fallback at admission" under [Indexer Client](../indexer_client/README.md))) and replaces it, and a versioned upsert with an older version changes nothing at all. An agent must not send `wazuh.case`; if it does, it is stored whenever the stored document has no `wazuh.case` (on create or later) and the write is applied, and preserved from then on under the same rules, with one exception: when the write creates the document and the manager still keeps an annotation for that agent, index and `_id` from a clean (see below), the kept value is the one stored. Documents targeting an index outside the allowlist (or writing to the clean-only `wazuh-states-vulnerabilities`), documents missing their `id` (or an upsert missing its `data`), documents whose `_id` would exceed the indexer's 512-byte limit or whose `id` is not valid UTF-8, and upserts whose `data` is not a JSON object, nests deeper than 256 levels or has a dotted member name that would expand into `wazuh.*` — a root name whose first segment is `wazuh` (`"wazuh.agent.id"`) or a dotted name inside `wazuh` (`"agent.id"`), which the indexer would store as a second value of the overlaid field, are skipped with a warning, never failing the request; if everything was skipped the answer is a no-op `200`. |
+| `ModuleDelta` | `Cleans` (items ≥ 1) | Deletes this agent's documents from each named index (deduplicated, allowlisted). A full resync is composed by the agent as two requests: a `Cleans` of the module's indices, then a `ModuleDelta` with the complete dataset. Before deleting an index the clean reads the `wazuh.case` annotations of the agent's documents in it and keeps them in the manager's memory; an upsert of the same document sent through this manager that creates it again gives it back its annotation, within the limits listed below. |
 | `ModuleCheck` | `ChecksumModule` | Integrity verification of one index: the server pages this agent's documents in deterministic order, aggregates their checksums (SHA-1), and compares with the declared value — `200` on match, `409` on mismatch, `503` when the indexer could not answer the read (it asks for `allow_partial_search_results=false`, so a read the indexer cannot answer over every shard is refused, or reported with failed shards and refused by the indexer client, instead of returned partial; generic body, no `Retry-After`, never `409`). No retry loop in the session (only the indexer client's own, which repeats a refused read within its retry budget before the `503`): the agent repeats a check answered `409` and full-resyncs once the mismatch is confirmed on every attempt; a `503` ends the check without a verdict, once the agent's sender has spent its attempt budget retrying the same request (one refused check is answered `503` more than once). |
 | `MetadataDelta` / `GroupDelta` | *(none)* | Reconciles agent metadata (or group membership) across the agent's already-indexed documents with one update-by-query, guarded by `global_version` so a stale update can never overwrite a newer one. |
 | `MetadataCheck` / `GroupCheck` | *(none)* | Same update, conditioned to touch only documents that differ — a cheap "repair if needed". |
@@ -331,9 +331,39 @@ whole retry contract — there are no acknowledgments and no session state to re
 
 **Where the `wazuh.case` annotation survives.** The manager keeps only what the indexer stored. The stock `wazuh-states-*`
 templates map the documents `dynamic: strict` with no `wazuh.case` field, so the indexer refuses a user update that adds one until
-the index mapping defines it. An annotation is lost with its document (a per-item delete in `SyncData`, a `Cleans`, the
-deletion of the agent) and when another writer replaces the document without keeping it, such as a manager without this
-scripted update that writes to the same indexer: upgrade every manager writing to these indices before relying on it.
+the index mapping defines it. An annotation is lost with its document (a per-item delete in `SyncData`, the deletion of the agent) and when another
+writer replaces the document without keeping it, such as a manager without this scripted update that writes to the same
+indexer: upgrade every manager writing to these indices before relying on it. A `Cleans` followed by the resend of the
+same documents (a full resync) keeps it, within these limits:
+
+- **What is kept and for how long.** `_id` → `wazuh.case`, in the memory of the manager node that ran the clean, for one
+  hour, up to 64 MiB in total and 64 KiB per value. An annotation that is an empty object is not kept.
+- **Which write gets it back.** Only an upsert sent through this manager for the same agent, the same index and the same
+  final `_id`, prepared while the kept copy is still live, and only if that write **creates** the document; a document
+  that still exists keeps what it has. The upsert's result drops the kept copy (created, updated or noop, or a refusal for
+  size); a failed or unread result leaves it until a later result or its expiry.
+- **One node, one process.** A resend that reaches another manager node is not restored, and a manager restart between
+  the clean and the resend loses what was kept.
+- **Indexer refresh.** An annotation written or edited less than one index refresh interval before the clean, or after the
+  clean read it, is not the one restored; an item deleted less than a refresh interval before the clean may still be read
+  and kept.
+- **A removed annotation can come back** only in this sequence: a clean failed and left the document in place (or the
+  result of a restore was never read), the user removes the annotation, the document is then deleted and created again
+  within the hour, and the next clean's read completes.
+- **A late delete.** A clean's delete that the manager stopped waiting for can still be applied by the indexer and remove a
+  document that was already sent again.
+- **A late write.** A write that the manager stopped waiting for can still be applied after a later clean and create the
+  document with an older annotation.
+- **Incomplete reads.** A read that hits a limit (its time, the 64 MiB cap, an oversized value or page) keeps nothing for
+  that index and gives up what was kept from an earlier clean of it; those values are not restored.
+- **Mapping and permissions.** `wazuh.case` must be indexed (a mapping that does not index it keeps nothing) and each state
+  alias must have one backing index. The manager's indexer role must allow point in time on the state indices that can
+  carry the annotation, or the clean fails (`503`) and the agent retries it; `wazuh-states-vulnerabilities` is cleaned
+  without a read.
+- **Size.** A document that does not fit the bulk limit with its annotation is retried without it (counted in
+  `sync.case_stash.restores.skipped` and warned): it stays a scripted update when it is versioned, and it can still be
+  refused. A document the indexer itself refuses for size loses the annotation on the next resend.
+- The stock state templates still reject `wazuh.case` (see above).
 
 ### Response contract
 

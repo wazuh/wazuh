@@ -303,6 +303,22 @@ Sync I/O goes through `IndexerClientSyncAdapter` (`src/indexer/indexerClientSync
   document carries one and removes the stored one otherwise. It is counted per admission
   in `indexer_client.bucket.inventory_sync_server.inventory.preserving_fallbacks` and reported by a rate-limited
   WARN. A versioned upsert never falls back: it is refused (`DocumentRejected`).
+- **Restoring upserts** (`bulkIndexRestoring`). While the case stash keeps any entry (`CaseStash::empty()`, a
+  lock-free count), the session processor stages every upsert through `bulkIndexRestoring(…, agentId)`; otherwise it
+  calls `bulkIndex` as before. The adapter (`AdapterOptions::caseStash`, set by the facade for every adapter) looks
+  the document up once, after the same-key wait; a found value goes into `WriteMode::createValues`, which the indexer
+  stores only when the write creates the document. A restore record `{position, agent, index, _id, generation}` travels
+  with the chunk (only for adds that carry a value) and is settled once, where the chunk's results are read
+  (`harvest`, whatever the session generation, and a ready ticket at `discard()`): `created` drops the entry
+  (`restores.applied`), `updated`/`noop` drop it (`restores.settled`), a failed item with HTTP 413 or
+  `PayloadTooLarge` drops it (`restores.skipped`); anything else keeps it. Every drop is `dropIf(generation)`, so a late
+  result never removes a newer capture. An op that does not fit with its value (`PayloadTooLarge`, or `GroupTooLarge`
+  that persists in a fresh group) is retried without it through the plain add path (plain fallback included; a
+  versioned op stays scripted, and the retry can itself be refused);
+  the entry is dropped and counted skipped only once that add returned. A skip is warned at most once per adapter and
+  `restoreWarnInterval` (60 s), with the count since the last line and the first index and `_id` escaped. Cost: while
+  any agent has an entry, every upsert of every agent pays one stash lookup (one lock and one clock read) in its
+  adapter.
 - **Chunks.** A worker stages adds in an open `Group`; before the add that would pass the per-worker
   cap (`chunkCap` = 0.8 * quota / (2 * (pipeline + lane workers)), defined in `indexer_client/chunking.hpp` and shared with the
   vulnerability scanner) the chunk is committed. At most one
@@ -457,7 +473,7 @@ lock: two requests of the same agent traverse the same FIFO. Sessions classify i
   invalid operations (a bad enum is a `400` BEFORE anything is staged), skipping per-document
   problems with a WARN (a bad document never fails the request), building
   `_id = {cluster}_{agent}_{id}` (skipped when that exceeds the indexer's 512-byte limit — D27 — or when the agent's part is not valid UTF-8 — D36), overlaying authoritative `wazuh.*` fields so a payload cannot
-  impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0` (a `version` of 0 is an unversioned upsert, also a scripted update). An upsert keeps the stored `wazuh.case` when it is written as a scripted update; an unversioned upsert too large for that form is written plain, when its plain form fits (else refused), by the [indexer client fallback](../../shared_modules/indexer_client/README.md#encoding-per-kind) and replaces it, and a versioned upsert with an older version changes nothing at all. An agent must not send `wazuh.case`; if it does, it is kept as sent: stored whenever the stored document has no `wazuh.case` (on create, or later for a document written before or whose annotation was removed) and the write is applied, and preserved from then on like a user annotation under the same rules.
+  impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0` (a `version` of 0 is an unversioned upsert, also a scripted update). An upsert keeps the stored `wazuh.case` when it is written as a scripted update; an unversioned upsert too large for that form is written plain, when its plain form fits (else refused), by the [indexer client fallback](../../shared_modules/indexer_client/README.md#encoding-per-kind) and replaces it, and a versioned upsert with an older version changes nothing at all. An agent must not send `wazuh.case`; if it does, it is kept as sent: stored whenever the stored document has no `wazuh.case` (on create, or later for a document written before or whose annotation was removed) and the write is applied, and preserved from then on like a user annotation under the same rules — except that when the write creates the document and an annotation is still kept for that agent, index and `_id` from a clean, the kept value is the one stored. A full resync no longer loses the annotations within the limits of [Annotations across a full resync](#annotations-across-a-full-resync); a per-item delete and the deletion of the agent still do.
   An upsert whose `data` has a dotted member name that would expand into `wazuh.*` is skipped before
   the overlay (`common/jsonMemberNames.hpp`): the overlay rewrites the nested `wazuh.agent.id` only, a
   literal `"wazuh.agent.id"` (or `"agent.id"` inside `wazuh`) is a different key to nlohmann and survives
@@ -866,7 +882,7 @@ resurrect it.
 | `Start.mode` | Payload | Semantics |
 |---|---|---|
 | `ModuleDelta` | `SyncData` | apply the delta (upserts/deletes, optional versioning; a scripted upsert keeps the stored `wazuh.case`; see the [fallback](../../shared_modules/indexer_client/README.md#encoding-per-kind) for the over-size case) |
-| `ModuleDelta` | `Cleans` | per-index cleanup — routed by PAYLOAD, the mode is non-significant here (D6) |
+| `ModuleDelta` | `Cleans` | per-index cleanup — routed by PAYLOAD, the mode is non-significant here (D6); each index's `wazuh.case` annotations are read into the case stash before its delete |
 | `ModuleCheck` | `ChecksumModule` | checksum-of-checksums verification, single attempt (D16) |
 | `MetadataDelta` / `MetadataCheck` / `GroupDelta` / `GroupCheck` | absent (`NONE`) | agent-info metadata/groups update or check-repair across the agent's documents |
 
@@ -874,7 +890,41 @@ resurrect it.
 `FullSession{ModuleDelta, Cleans{module's indices}}` then `FullSession{ModuleDelta, SyncData{full
 dataset}}`. The server has NO special case: both ride the normal pipeline, and the shard FIFO
 guarantees their order. The window between them (empty index) is equivalent to the legacy's
-internal delete-to-flush window — eventually consistent either way.
+internal delete-to-flush window — eventually consistent either way. The clean keeps the documents'
+`wazuh.case` annotations and the resend gives them back (below).
+
+### Annotations across a full resync
+
+A clean first settles the worker's writes still on the wire, then reads the `wazuh.case` of the agent's documents in
+each index (a point in time, `captureAnnotations`) into the process's `CaseStash`, then deletes the index. What is kept
+is `_id → wazuh.case`, in memory, for one hour, 64 MiB in total and 64 KiB per value (an empty-object annotation is not
+kept). It is restored only for an upsert sent through this manager for the same agent, index and final `_id`, while the
+kept copy is still live when the adapter prepares the write, and only if that write **creates** the document (the write's
+create value, see [Restoring upserts](#the-indexer-adapter-indexer_client)); its result then drops the entry (a failed or
+unread result leaves it until a later result or its expiry). Limits an operator must know:
+
+- One manager node: a resend that reaches another node is not restored; a manager restart between the clean and the
+  resend loses what was kept.
+- An annotation written or edited less than one index refresh interval before the clean, or after the capture read it,
+  is not the one restored; an item deleted less than a refresh interval before the clean may still be captured.
+- An annotation the user removes can come back only if a clean failed and left the document in place (or the result of
+  a restore was never read), the document is then deleted and created again within the hour, and the next clean's
+  capture completes.
+- A clean's delete that the manager stopped waiting for can still remove a document that was already sent again; a write
+  that the manager stopped waiting for can still be applied after a later clean and create the document with an older
+  annotation.
+- An empty `wazuh.case` object and an incomplete capture (its time, the cap, an oversized value or page — which also gives
+  up what was kept from an earlier attempt for that index) leave values unrestored.
+- `wazuh.case` must be indexed (a mapping that does not index it captures nothing) and each state alias must have one
+  backing index; the manager's indexer role must allow point in time on the annotable state indices, or the clean fails
+  and the agent retries it (`wazuh-states-vulnerabilities` is cleaned without a capture).
+- A document that does not fit with its annotation is retried without it (counted and warned): it stays a scripted
+  update when versioned and can still be refused. One the indexer itself refuses for size loses it on the next resend.
+- The stock state templates still reject `wazuh.case`.
+
+Statistics: `sync.case_stash.restores.applied` / `.settled` / `.skipped` (registered by every adapter); the occupancy
+gauges (`sync.case_stash.entries`, `.bytes`) are refreshed by cleans and agent deletions only, so entries consumed by
+restores show in them at the next refresh.
 
 **What the server deliberately does NOT validate**: declared counts (none exist); duplicate or
 out-of-order `id`s inside `values` (last-write-wins in vector order); a re-POST of the same
@@ -978,7 +1028,8 @@ server's restart retries. Everything downstream resolves its instruments from it
 total, bulk-flush counters, per-shard depth/bytes gauges, session-duration histograms), the
 session processor (docs indexed/skipped, bytes ingested; the `sync.case_stash.*` capture counters
 of a clean, its capture-duration histogram, and the stash's entries/bytes/expired gauges, set
-under the stash's lock after every clean and agent deletion), the VD lane (lane depth/time, scan
+under the stash's lock after every clean and agent deletion), every inventory adapter (the three
+`sync.case_stash.restores.*` counters, through `AdapterOptions::metrics`), the VD lane (lane depth/time, scan
 duration, scans ok/failed/skipped, capacity total, `vd.offset_mismatch.total` for the
 `feed_offset` gate above), and the endpoints — the sync endpoint's and delete endpoint's inline
 rejections count into the same request family, and `vd.retry_after.total` is incremented by the
