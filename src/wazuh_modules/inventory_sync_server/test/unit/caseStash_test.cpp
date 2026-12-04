@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -965,4 +966,69 @@ TEST_F(CaseStashTest, NonPositiveTtlIsNeverFound)
         EXPECT_EQ(0U, stash.stats().bytes);
         EXPECT_EQ(1U, stash.stats().expired);
     }
+}
+
+/// The callback of publishStats() runs under the stash's lock: while it is held inside the callback, a stats() call on
+/// another thread (started only once the callback is in) cannot complete; it does once the callback returns.
+TEST_F(CaseStashTest, PublishStatsRunsUnderTheLock)
+{
+    CaseStash stash;
+    auto walk = stash.beginCapture(AGENT, INDEX);
+    ASSERT_EQ(AddResult::Kept, walk.add("doc", R"({"k":1})"));
+    stash.publish(std::move(walk));
+
+    std::promise<void> inside;
+    std::promise<void> release;
+    auto released = release.get_future().share();
+    std::promise<CaseStash::Stats> probed;
+    auto probe = probed.get_future();
+    CaseStash::Stats seen;
+    std::thread publisher;
+    std::thread prober;
+    std::once_flag releasedOnce;
+    const auto openAndJoin = [&]
+    {
+        std::call_once(releasedOnce, [&] { release.set_value(); });
+        for (auto* thread : {&publisher, &prober})
+        {
+            if (thread->joinable())
+            {
+                thread->join();
+            }
+        }
+    };
+    // Releases the callback and joins both threads on every exit, a failed assertion included.
+    struct OnExit
+    {
+        std::function<void()> run;
+        ~OnExit()
+        {
+            run();
+        }
+    } const joined {openAndJoin};
+
+    publisher = std::thread {[&]
+                             {
+                                 stash.publishStats(
+                                     [&](const CaseStash::Stats& stats)
+                                     {
+                                         seen = stats;
+                                         inside.set_value();
+                                         released.wait();
+                                     });
+                             }};
+    ASSERT_EQ(std::future_status::ready, inside.get_future().wait_for(std::chrono::seconds {5}))
+        << "the callback never ran";
+
+    prober = std::thread {[&] { probed.set_value(stash.stats()); }};
+    EXPECT_EQ(std::future_status::timeout, probe.wait_for(std::chrono::milliseconds {200}))
+        << "stats() completed while the callback held the lock";
+
+    openAndJoin();
+    ASSERT_EQ(std::future_status::ready, probe.wait_for(std::chrono::seconds {5}))
+        << "stats() never completed after the callback returned";
+    const auto after = probe.get();
+    EXPECT_EQ(1U, seen.entries);
+    EXPECT_EQ(after.bytes, seen.bytes);
+    EXPECT_EQ(0U, seen.expired);
 }

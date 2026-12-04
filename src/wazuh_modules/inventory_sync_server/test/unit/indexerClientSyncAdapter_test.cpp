@@ -15,6 +15,10 @@
 #include "indexer/connectorFailure.hpp"
 #include "indexer/indexerClientSyncAdapter.hpp"
 #include "inventory_sync_server.h"
+#include "sync/caseStash.hpp"
+#include "sync/fullSessionValidator.hpp"
+#include "sync/sessionProcessor.hpp"
+#include "testSessionBuilder.hpp"
 
 #include <indexer_client/chunking.hpp>
 #include <indexer_client/keyValueConfigSource.hpp>
@@ -35,15 +39,20 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
+#include <variant>
 #include <vector>
 
 using invsync::indexer::AdapterOptions;
@@ -194,6 +203,332 @@ namespace
         std::shared_ptr<FakeIndexer> fake;
         std::shared_ptr<BulkResponder> bulk;
         std::size_t dbqRule {0}; ///< Index of its `_delete_by_query` rule, for FakeIndexer::hits().
+    };
+
+    /**
+     * @brief A local point-in-time server for one FakeIndexer, scripted by the test.
+     *
+     * The test owns a live corpus of hits (`_id`, `_source`); an open freezes a copy of it under a new id, and every
+     * page is served from that copy by the request's `size` and numeric `search_after`, with `sort: [k]` (k = the
+     * 1-based position) unless the hit carries its own `sort` (a null `sort` is removed). Opens, pages and DELETEs
+     * are recorded; `intercept` sees each request (its kind, 1-based ordinal per kind, parsed body) with the default
+     * answer and may rewrite any field of it.
+     */
+    struct PitFake
+    {
+        enum class Call
+        {
+            Open,
+            Search,
+            Delete
+        };
+
+        std::mutex mutex;
+        std::vector<nlohmann::json> live;
+        /// Per index: the corpus an open of that index freezes instead of `live`.
+        std::map<std::string, std::vector<nlohmann::json>> corpora;
+        std::vector<std::string> openPaths;
+        std::map<std::string, std::vector<nlohmann::json>> snapshots;
+        std::vector<std::string> openTargets;
+        std::vector<std::string> searchBodies;
+        std::vector<std::string> deletedIds;
+        std::size_t opens {0};
+        std::size_t searches {0};
+        std::size_t deletes {0};
+        std::function<void(Call, std::size_t, const nlohmann::json&, Rule&)> intercept;
+
+        static std::string okShards()
+        {
+            return R"("_shards":{"total":1,"successful":1,"skipped":0,"failed":0})";
+        }
+
+        void install(FakeIndexer& fake)
+        {
+            Rule open;
+            open.method = "POST";
+            open.pathRegex = "/[^/]+/_search/point_in_time";
+            open.dynamic = [this](const httplib::Request& request, Rule& reply)
+            {
+                std::size_t ordinal {0};
+                std::string id;
+                decltype(intercept) hook;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ordinal = ++opens;
+                    id = "pit-" + std::to_string(ordinal);
+                    const auto prefix = request.path.substr(1, request.path.find('/', 1) - 1);
+                    const auto corpus = corpora.find(prefix);
+                    snapshots[id] = corpus != corpora.end() ? corpus->second : live;
+                    openTargets.push_back(request.target);
+                    openPaths.push_back(request.path);
+                    hook = intercept;
+                }
+                reply.status = 200;
+                reply.body = R"({"pit_id":")" + id + R"(",)" + okShards() + R"(,"creation_time":1})";
+                if (hook)
+                {
+                    hook(Call::Open, ordinal, nlohmann::json(), reply);
+                }
+            };
+            fake.addRule(std::move(open));
+
+            Rule remove;
+            remove.method = "DELETE";
+            remove.pathRegex = "/_search/point_in_time";
+            remove.dynamic = [this](const httplib::Request& request, Rule& reply)
+            {
+                const auto body = nlohmann::json::parse(request.body, nullptr, false);
+                std::vector<std::string> ids;
+                if (body.is_object() && body.contains("pit_id"))
+                {
+                    const auto& value = body.at("pit_id");
+                    if (value.is_string())
+                    {
+                        ids.push_back(value.get<std::string>());
+                    }
+                    else if (value.is_array())
+                    {
+                        for (const auto& item : value)
+                        {
+                            ids.push_back(item.get<std::string>());
+                        }
+                    }
+                }
+                std::size_t ordinal {0};
+                decltype(intercept) hook;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ordinal = ++deletes;
+                    deletedIds.insert(deletedIds.end(), ids.begin(), ids.end());
+                    hook = intercept;
+                }
+                nlohmann::json pits = nlohmann::json::array();
+                for (const auto& id : ids)
+                {
+                    pits.push_back({{"successful", true}, {"pit_id", id}});
+                }
+                reply.status = 200;
+                reply.body = nlohmann::json {{"pits", pits}}.dump();
+                if (hook)
+                {
+                    hook(Call::Delete, ordinal, body, reply);
+                }
+            };
+            fake.addRule(std::move(remove));
+
+            Rule search;
+            search.method = "POST";
+            search.pathRegex = "/_search";
+            search.dynamic = [this](const httplib::Request& request, Rule& reply)
+            {
+                const auto body = nlohmann::json::parse(request.body, nullptr, false);
+                std::size_t ordinal {0};
+                std::optional<std::vector<nlohmann::json>> corpus;
+                decltype(intercept) hook;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ordinal = ++searches;
+                    searchBodies.push_back(request.body);
+                    hook = intercept;
+                    if (body.is_object() && body.contains("pit") && body["pit"].contains("id"))
+                    {
+                        if (const auto it = snapshots.find(body["pit"]["id"].get<std::string>()); it != snapshots.end())
+                        {
+                            corpus = it->second;
+                        }
+                    }
+                }
+                if (!corpus)
+                {
+                    reply.status = 404;
+                    reply.body = R"({"error":{"type":"search_context_missing_exception","reason":"no such PIT"}})";
+                }
+                else
+                {
+                    const auto size = body.value("size", std::size_t {10});
+                    std::int64_t after {0};
+                    if (body.contains("search_after") && body["search_after"].is_array() &&
+                        !body["search_after"].empty() && body["search_after"][0].is_number_integer())
+                    {
+                        after = body["search_after"][0].get<std::int64_t>();
+                    }
+                    nlohmann::json hits = nlohmann::json::array();
+                    for (std::size_t k = static_cast<std::size_t>(after) + 1; k <= corpus->size() && hits.size() < size;
+                         ++k)
+                    {
+                        auto hit = (*corpus)[k - 1];
+                        hit["_index"] = INDEX;
+                        if (!hit.contains("sort"))
+                        {
+                            hit["sort"] = nlohmann::json::array({k});
+                        }
+                        else if (hit["sort"].is_null())
+                        {
+                            hit.erase("sort");
+                        }
+                        hits.push_back(std::move(hit));
+                    }
+                    reply.status = 200;
+                    reply.body = std::string {R"({"took":1,"timed_out":false,)"} + okShards() +
+                                 R"(,"hits":{"total":{"value":)" + std::to_string(corpus->size()) +
+                                 R"(,"relation":"eq"},"hits":)" + hits.dump() + "}}";
+                }
+                if (hook)
+                {
+                    hook(Call::Search, ordinal, body, reply);
+                }
+            };
+            fake.addRule(std::move(search));
+        }
+
+        std::size_t openCount()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return opens;
+        }
+
+        std::size_t searchCount()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return searches;
+        }
+
+        std::vector<std::string> searchRequests()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return searchBodies;
+        }
+
+        std::vector<std::string> deleted()
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            return deletedIds;
+        }
+
+        bool waitDeleted(const std::string& id, std::chrono::milliseconds timeout = 5000ms)
+        {
+            return waitFor(
+                [this, &id]
+                {
+                    const auto ids = deleted();
+                    return std::find(ids.begin(), ids.end(), id) != ids.end();
+                },
+                timeout);
+        }
+
+        /// The keep_alive the open asked for, in milliseconds (from `keep_alive=<n>ms`).
+        std::int64_t openKeepAliveMs(std::size_t ordinal = 1)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            const auto& target = openTargets.at(ordinal - 1);
+            const auto start = target.find("keep_alive=") + std::string {"keep_alive="}.size();
+            return std::stoll(target.substr(start, target.find("ms", start) - start));
+        }
+    };
+
+    /**
+     * @brief Holds chosen `_bulk` replies, each on its own: the n-th `_bulk` request (1-based) waits while n is held.
+     *
+     * The fake's own hold latch is one for every rule; this one lets a test release the replies one by one.
+     */
+    struct BulkGates
+    {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::set<std::size_t> held;
+        std::set<std::size_t> waiting;
+        std::size_t arrived {0};
+
+        void hold(std::size_t ordinal)
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            held.insert(ordinal);
+        }
+
+        void release(std::size_t ordinal)
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                held.erase(ordinal);
+            }
+            cv.notify_all();
+        }
+
+        void releaseAll()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                held.clear();
+            }
+            cv.notify_all();
+        }
+
+        /// Whether the n-th `_bulk` is waiting at its gate within @p timeout.
+        bool waitHeld(std::size_t ordinal, std::chrono::milliseconds timeout = 5000ms)
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            return cv.wait_for(lock, timeout, [&] { return waiting.count(ordinal) > 0; });
+        }
+
+        /// Called by the `_bulk` rule for each request.
+        void pass()
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            const auto ordinal = ++arrived;
+            waiting.insert(ordinal);
+            cv.notify_all();
+            cv.wait_for(lock, 30s, [&] { return held.count(ordinal) == 0; });
+            waiting.erase(ordinal);
+        }
+    };
+
+    /// Joins @p thread on every exit of the scope, a failed assertion included, after @p open lets it finish.
+    class JoinOnExit final
+    {
+    public:
+        JoinOnExit(std::thread& thread, std::function<void()> open = {})
+            : m_thread {thread}
+            , m_open {std::move(open)}
+        {
+        }
+        JoinOnExit(const JoinOnExit&) = delete;
+        JoinOnExit& operator=(const JoinOnExit&) = delete;
+        ~JoinOnExit()
+        {
+            if (m_thread.joinable())
+            {
+                if (m_open)
+                {
+                    m_open();
+                }
+                m_thread.join();
+            }
+        }
+
+    private:
+        std::thread& m_thread;
+        std::function<void()> m_open;
+    };
+
+    /// A hit of the corpus: `_id` and a `_source` whose `wazuh.case` is @p value.
+    nlohmann::json caseHit(const std::string& id, const nlohmann::json& value)
+    {
+        return {{"_id", id}, {"_source", {{"wazuh", {{"case", value}}}}}};
+    }
+
+    /// What a capture handed to its sink, in order.
+    struct Sunk
+    {
+        std::vector<std::pair<std::string, std::string>> values;
+
+        invsync::indexer::CaptureSink sink()
+        {
+            return [this](std::string_view id, std::string value)
+            {
+                values.emplace_back(std::string {id}, std::move(value));
+                return true;
+            };
+        }
     };
 } // namespace
 
@@ -412,10 +747,20 @@ protected:
 
     void TearDown() override
     {
+        resetAll();
+    }
+
+    /// Everything TearDown() releases, so one test can run several independent blocks on fresh nodes and runtimes.
+    void resetAll()
+    {
         m_closing->store(true);
         for (auto& node : m_nodes)
         {
             node.fake->releaseHeld(); // Nothing may wait on a response the test never released.
+        }
+        for (auto& gates : m_bulkGates)
+        {
+            gates->releaseAll();
         }
         m_adapters.clear();
         if (m_client)
@@ -432,11 +777,71 @@ protected:
         {
             indexer_client::RuntimeOwner::beginShutdown(Clock::now() + 5s);
             indexer_client::RuntimeOwner::shutdown();
+            m_runtimeStarted = false;
         }
         m_nodes.clear(); // The fakes outlive the runtime.
+        m_pits.clear();  // And the scripts their rules call outlive the fakes.
+        m_bulkGates.clear();
+        m_closing->store(false);
+    }
+
+    /// A PitFake served by @p node, alive until resetAll().
+    PitFake& pitOn(const Node& node)
+    {
+        m_pits.push_back(std::make_shared<PitFake>());
+        m_pits.back()->install(*node.fake);
+        return *m_pits.back();
+    }
+
+    /// A green node whose health the test turns red (`red`), with a PitFake; nothing started yet.
+    struct PitNode
+    {
+        Node node;
+        PitFake* pit {nullptr};
+        std::shared_ptr<std::atomic<bool>> red;
+        std::shared_ptr<BulkGates> bulkGates; ///< Every `_bulk` passes them; none held unless the test says so.
+    };
+
+    PitNode startPitNode(std::string dbq = DBQ_OK, std::chrono::milliseconds dbqLatency = 0ms)
+    {
+        PitNode result;
+        result.red = std::make_shared<std::atomic<bool>>(false);
+        FakeIndexerOptions fakeOptions;
+        fakeOptions.recordBodies = true;
+        Node node;
+        node.fake = std::make_shared<FakeIndexer>(fakeOptions);
+        node.bulk = std::make_shared<BulkResponder>(BulkScript::items());
+        auto health = indexer_client::testing::healthRule("green");
+        health.dynamic = [red = result.red](const httplib::Request&, Rule& reply)
+        {
+            if (red->load())
+            {
+                reply.body = indexer_client::testing::healthBody("red");
+            }
+        };
+        node.fake->addRule(std::move(health));
+        result.bulkGates = std::make_shared<BulkGates>();
+        m_bulkGates.push_back(result.bulkGates);
+        auto bulk = indexer_client::testing::bulkRule(node.bulk);
+        bulk.dynamic = [inner = bulk.dynamic, gates = result.bulkGates](const httplib::Request& request, Rule& reply)
+        {
+            inner(request, reply);
+            gates->pass();
+        };
+        node.fake->addRule(std::move(bulk));
+        auto dbqRule = queryRule("_delete_by_query", std::move(dbq));
+        dbqRule.latency = dbqLatency;
+        node.dbqRule = node.fake->addRule(std::move(dbqRule));
+        node.fake->start();
+        m_nodes.push_back(node);
+        result.node = node;
+        result.pit = &pitOn(node);
+        return result;
     }
 
     std::vector<Node> m_nodes;
+    std::vector<std::shared_ptr<PitFake>> m_pits;
+    std::vector<std::shared_ptr<BulkGates>> m_bulkGates;
     indexer_client::RuntimeRef m_ref;
     bool m_runtimeStarted {false};
     std::shared_ptr<indexer_client::Client> m_client;
@@ -1801,30 +2206,33 @@ TEST_F(IndexerClientSyncAdapter, DeleteAgentUsesLongBudget)
     EXPECT_GE(millisSince(started), 2900) << "the fake answers after 3 s";
 }
 
-TEST_F(IndexerClientSyncAdapter, DeleteByQueryAllSharesOneBudget)
+TEST_F(IndexerClientSyncAdapter, DeleteByQueryUntilSharesOneDeadline)
 {
-    // The indexer takes 700 ms to answer each delete-by-query and the /stateful budget is 1 s: one index fits, and
-    // so does each of two taken alone, but a request that deletes from both must end within the one budget its
-    // caller waits for. Mutant: a budget per index (both deletes succeed after 1.4 s).
+    // The indexer takes 700 ms to answer each delete-by-query and the clean's budget is 1 s: one index fits, and
+    // so does each of two taken alone, but two deletes given the same `until` must end within it. Mutant: a budget
+    // per call (both deletes succeed after 1.4 s).
     startNode(BulkScript::items(), false, DBQ_OK, 700ms);
     auto opts = options(1 * MIB);
     opts.budgets.stateful = 1000ms;
     opts.budgets.statefulRetry = 500ms;
     auto& adapter = startAll(testSpec(), opts);
+    EXPECT_EQ(1000ms, adapter.cleanBudget());
 
-    EXPECT_NO_THROW(adapter.deleteByQueryAll({INDEX}, "007", "c1"));
+    EXPECT_NO_THROW(adapter.deleteByQueryUntil(INDEX, "007", "c1", Clock::now() + adapter.cleanBudget()));
 
     const auto started = Clock::now();
+    const auto until = started + adapter.cleanBudget();
     std::optional<ConnectorError::Cause> cause;
     try
     {
-        adapter.deleteByQueryAll({INDEX, "wazuh-states-inventory-system"}, "007", "c1");
+        adapter.deleteByQueryUntil(INDEX, "007", "c1", until);
+        adapter.deleteByQueryUntil("wazuh-states-inventory-system", "007", "c1", until);
     }
     catch (const ConnectorError& error)
     {
         cause = error.cause();
     }
-    ASSERT_TRUE(cause.has_value()) << "two indices got a budget each";
+    ASSERT_TRUE(cause.has_value()) << "two deletes got a deadline each";
     EXPECT_EQ(ConnectorError::Cause::Unavailable, *cause);
     EXPECT_LT(millisSince(started), 1350);
 }
@@ -2113,4 +2521,1343 @@ TEST_F(IndexerClientSyncAdapter, HoldsAbandonedWriteUntilItResolves)
 
     node.fake->releaseHeld();
     EXPECT_TRUE(waitFor([&] { return !adapter.holdsAbandonedWrite(); })) << "never let go once the indexer answered";
+}
+
+// ---- Capture of the annotations before a clean --------------------------------------------------
+
+namespace
+{
+    using End = invsync::indexer::CaptureResult::End;
+    using Call = PitFake::Call;
+
+    constexpr auto CASE_PATH {"wazuh.case"};
+
+    /// @p count hits `d1`..`d<count>`, each annotated `{"n":k}`.
+    void fill(PitFake& pit, std::size_t count)
+    {
+        std::lock_guard<std::mutex> lock(pit.mutex);
+        for (std::size_t k = 1; k <= count; ++k)
+        {
+            pit.live.push_back(caseHit("d" + std::to_string(k), nlohmann::json {{"n", k}}));
+        }
+    }
+
+    /// The sunk pairs of hits `d<first>`..`d<last>` as fill() annotated them.
+    std::vector<std::pair<std::string, std::string>> filled(std::size_t first, std::size_t last)
+    {
+        std::vector<std::pair<std::string, std::string>> values;
+        for (std::size_t k = first; k <= last; ++k)
+        {
+            values.emplace_back("d" + std::to_string(k), nlohmann::json {{"n", k}}.dump());
+        }
+        return values;
+    }
+
+    /// The cursor query of a capture, exactly as the oracle writes it.
+    nlohmann::json expectedCaptureQuery(const std::string& cluster)
+    {
+        return nlohmann::json::parse(
+            cluster.empty()
+                ? R"({"bool":{"filter":[{"terms":{"wazuh.agent.id":["007"]}},{"exists":{"field":"wazuh.case"}}]}})"
+                : R"({"bool":{"filter":[{"terms":{"wazuh.agent.id":["007"]}},{"term":{"wazuh.cluster.name":")" +
+                      cluster + R"("}},{"exists":{"field":"wazuh.case"}}]}})");
+    }
+
+    /// A rewrite of the PitFake's answers: status and body of one call kind from an ordinal on.
+    std::function<void(Call, std::size_t, const nlohmann::json&, Rule&)>
+    answer(Call call, std::size_t from, int status, std::string body = "{}", std::size_t times = 0)
+    {
+        return [=](Call seen, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+        {
+            if (seen == call && ordinal >= from && (times == 0 || ordinal < from + times))
+            {
+                reply.status = status;
+                reply.body = body;
+            }
+        };
+    }
+} // namespace
+
+/// The mapping of a failed open or page, without a node: one assertion per row of the table. A returned denial
+/// (401, 403, exhausted) is a failure at any time; only the library's deadline outcome with a usable node is a cut.
+TEST_F(IndexerClientSyncAdapter, CaptureFailureMapping)
+{
+    using C = indexer_client::Cause;
+    using S = ConnectorError::Cause;
+    const auto map = [](C cause, int status, bool tooLarge, bool onOpen, bool pastUntil, bool usable = true)
+    {
+        return invsync::indexer::classifyCaptureFailure(cause, status, tooLarge, "why", onOpen, pastUntil, usable);
+    };
+    const auto failedWith = [](const invsync::indexer::CaptureResult& result, S cause)
+    {
+        return result.end == End::Failed && result.cause == cause && !result.reason.empty();
+    };
+
+    EXPECT_EQ(End::Missing, map(C::NotFound, 404, false, true, false).end);
+    EXPECT_TRUE(failedWith(map(C::NotFound, 404, false, false, false), S::Other)) << "NotFound on a page";
+
+    EXPECT_EQ(End::PageTooLarge, map(C::ItemPermanent, 200, true, false, false).end);
+    EXPECT_TRUE(failedWith(map(C::ItemPermanent, 200, true, true, false), S::DocumentRejected)) << "too large open";
+    EXPECT_TRUE(failedWith(map(C::ItemPermanent, 403, true, false, false), S::DocumentRejected)) << "403 too large";
+
+    EXPECT_EQ(End::Rejected, map(C::Client4xx, 400, false, true, false).end);
+    EXPECT_EQ(End::Rejected, map(C::Client4xx, 405, false, false, false).end);
+    EXPECT_TRUE(failedWith(map(C::Client4xx, 404, false, true, false), S::DocumentRejected));
+    EXPECT_TRUE(failedWith(map(C::Client4xx, 409, false, false, false), S::DocumentRejected));
+
+    for (const int status : {401, 403, 408, 429, 500})
+    {
+        for (const bool pastUntil : {false, true})
+        {
+            EXPECT_TRUE(failedWith(map(C::RetryExhausted, status, false, true, pastUntil), S::RetryExhausted))
+                << status << " past until " << pastUntil;
+            EXPECT_TRUE(failedWith(map(C::RetryExhausted, status, false, false, pastUntil), S::RetryExhausted))
+                << status << " past until " << pastUntil;
+        }
+    }
+
+    EXPECT_TRUE(failedWith(map(C::Unavailable, 0, false, false, false), S::Unavailable)) << "a page timeout";
+    EXPECT_EQ(End::Cut, map(C::Unavailable, 0, false, false, true).end);
+    EXPECT_EQ(End::Cut, map(C::Unavailable, 0, false, true, true).end);
+    EXPECT_EQ(End::Cut, map(C::Unavailable, 403, false, true, true).end) << "an earlier attempt's 403";
+    EXPECT_TRUE(failedWith(map(C::Unavailable, 0, false, true, true, false), S::Unavailable)) << "no usable node";
+
+    EXPECT_TRUE(failedWith(map(C::QueueFull, 0, false, true, false), S::Unavailable));
+    EXPECT_TRUE(failedWith(map(C::PitExpired, 404, false, false, false), S::Other));
+    EXPECT_TRUE(failedWith(map(C::Shutdown, 0, false, true, false), S::Unavailable));
+}
+
+/// The options of every request of a capture, without a node.
+TEST_F(IndexerClientSyncAdapter, CaptureQueryOptions)
+{
+    struct Row
+    {
+        Clock::duration left;
+        std::chrono::milliseconds maxDuration;
+    };
+    for (const auto& row : {Row {9s, 4500ms}, Row {3ms, 2ms}, Row {1us, 1ms}})
+    {
+        const auto options = invsync::indexer::captureQueryOptions(row.left, 1234ms);
+        SCOPED_TRACE(std::chrono::duration_cast<std::chrono::microseconds>(row.left).count());
+        ASSERT_TRUE(options.retry.maxAttempts.has_value());
+        EXPECT_EQ(2U, *options.retry.maxAttempts);
+        EXPECT_EQ(100ms, options.retry.base);
+        EXPECT_EQ(100ms, options.retry.cap);
+        EXPECT_EQ(0.0, options.retry.jitter);
+        ASSERT_TRUE(options.retry.maxDuration.has_value());
+        EXPECT_EQ(row.maxDuration, *options.retry.maxDuration);
+        EXPECT_EQ(1234ms, options.pageDeadline);
+    }
+}
+
+/// A 70-hit snapshot in three pages, with every annotation shape, read from the point in time while the live corpus
+/// changes between pages; the bodies of the three requests are pinned for both cluster variants.
+TEST_F(IndexerClientSyncAdapter, CaptureWalksEveryPage)
+{
+    const std::vector<nlohmann::json> shapes {
+        nlohmann::json::parse(R"({"status":"open","owner":"ana","score":3,"flag":true})"),
+        nlohmann::json::parse(R"({"ticket":{"id":"T-1","links":{"tracker":"X-9"}}})"),
+        nlohmann::json::parse(R"([1,"two",{"three":3}])"),
+        nlohmann::json("plain text"),
+        nlohmann::json(42.5),
+    };
+
+    for (const std::string cluster : {"c1", ""})
+    {
+        SCOPED_TRACE(cluster.empty() ? "without a cluster" : "with a cluster");
+        resetAll();
+        auto env = startPitNode();
+        // Two indices with their own corpora: the open must reach the one asked for.
+        constexpr auto OTHER {"wazuh-states-inventory-system"};
+        std::vector<std::pair<std::string, std::string>> expected;
+        std::vector<std::pair<std::string, std::string>> expectedOther;
+        {
+            std::lock_guard<std::mutex> lock(env.pit->mutex);
+            for (std::size_t k = 0; k < 70; ++k)
+            {
+                const auto id = "doc-" + std::to_string(k);
+                env.pit->corpora[INDEX].push_back(caseHit(id, shapes[k % shapes.size()]));
+                expected.emplace_back(id, shapes[k % shapes.size()].dump());
+            }
+            for (std::size_t k = 0; k < 3; ++k)
+            {
+                const auto id = "other-" + std::to_string(k);
+                env.pit->corpora[OTHER].push_back(caseHit(id, nlohmann::json {{"other", k}}));
+                expectedOther.emplace_back(id, nlohmann::json {{"other", k}}.dump());
+            }
+        }
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+
+        std::vector<std::pair<std::string, std::string>> sunk;
+        const auto sink = [&sunk, pit = env.pit](std::string_view id, std::string value)
+        {
+            sunk.emplace_back(std::string {id}, std::move(value));
+            if (sunk.size() == invsync::indexer::CAPTURE_PAGE_SIZE)
+            {
+                // Between pages 1 and 2: the live corpus changes; the point in time does not.
+                std::lock_guard<std::mutex> lock(pit->mutex);
+                pit->corpora[INDEX].clear();
+                pit->corpora[INDEX].push_back(caseHit("late", "added after the open"));
+            }
+            return true;
+        };
+        const auto before = Clock::now();
+        const auto until = before + 3s;
+        const auto result = adapter.captureAnnotations(INDEX, "007", cluster, CASE_PATH, until, sink);
+        const auto after = Clock::now();
+
+        EXPECT_EQ(End::Complete, result.end) << result.reason;
+        EXPECT_EQ(expected, sunk);
+
+        const auto keepAlive = env.pit->openKeepAliveMs();
+        EXPECT_GE(keepAlive, std::chrono::duration_cast<std::chrono::milliseconds>(until - after).count() + 5000);
+        EXPECT_LE(keepAlive, std::chrono::duration_cast<std::chrono::milliseconds>(until - before).count() + 5000);
+
+        const auto bodies = env.pit->searchRequests();
+        ASSERT_EQ(3U, bodies.size());
+        nlohmann::json page;
+        page["size"] = 32;
+        page["query"] = expectedCaptureQuery(cluster);
+        page["sort"] = nlohmann::json::parse(R"([{"_shard_doc":"asc"}])");
+        page["_source"] = nlohmann::json::array({"wazuh.case"});
+        page["pit"] = {{"id", "pit-1"}, {"keep_alive", std::to_string(keepAlive) + "ms"}};
+        auto first = page;
+        first["track_total_hits"] = true;
+        EXPECT_EQ(first.dump(), bodies[0]);
+        auto second = page;
+        second["search_after"] = nlohmann::json::array({32});
+        EXPECT_EQ(second.dump(), bodies[1]);
+        auto third = page;
+        third["search_after"] = nlohmann::json::array({64});
+        EXPECT_EQ(third.dump(), bodies[2]);
+
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1")) << "the point in time was not deleted";
+
+        Sunk other;
+        const auto otherResult =
+            adapter.captureAnnotations(OTHER, "007", cluster, CASE_PATH, Clock::now() + 3s, other.sink());
+        EXPECT_EQ(End::Complete, otherResult.end) << otherResult.reason;
+        EXPECT_EQ(expectedOther, other.values) << "the capture read another index's corpus";
+        {
+            std::lock_guard<std::mutex> lock(env.pit->mutex);
+            ASSERT_EQ(2U, env.pit->openPaths.size());
+            EXPECT_EQ(std::string {"/"} + INDEX + "/_search/point_in_time", env.pit->openPaths[0]);
+            EXPECT_EQ(std::string {"/"} + OTHER + "/_search/point_in_time", env.pit->openPaths[1]);
+        }
+        EXPECT_TRUE(env.pit->waitDeleted("pit-2"));
+    }
+
+    {
+        SCOPED_TRACE("a window over 25 s");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        Sunk sunk;
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 26s, sunk.sink());
+        EXPECT_EQ(End::Complete, result.end) << result.reason;
+        EXPECT_EQ(30000, env.pit->openKeepAliveMs());
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
+}
+
+/// One block per row of the outcome table: the result, the exact cause of a failure, and the point in time deleted
+/// by id whenever the open returned one.
+TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
+{
+    struct Block
+    {
+        std::string name;
+        std::size_t corpus {0};
+        std::string runtime;
+        std::chrono::milliseconds window {3000};
+        std::chrono::milliseconds pageDeadline {30000};
+        std::function<void(PitNode&)> setup;
+        std::function<bool(std::string_view, std::string)> sink;
+        End end {End::Complete};
+        std::optional<ConnectorError::Cause> cause;
+        std::optional<std::vector<std::pair<std::string, std::string>>> delivered;
+        bool opened {true}; ///< The open returned a handle: pit-1 must be deleted.
+        std::function<void(PitNode&, std::int64_t elapsedMs)> check;
+    };
+
+    const auto notFoundBody =
+        std::string {R"({"error":{"root_cause":[{"type":"index_not_found_exception","reason":"no such index"}],)"
+                     R"("type":"index_not_found_exception","reason":"no such index"},"status":404})"};
+    const auto contextMissing =
+        std::string {R"({"error":{"root_cause":[{"type":"search_context_missing_exception","reason":"gone"}],)"
+                     R"("type":"search_context_missing_exception","reason":"gone"},"status":404})"};
+    const auto smallCap = std::string {"wazuh_modules.indexer_client_max_response_bytes=64000\n"};
+
+    std::vector<Block> blocks;
+    blocks.push_back({"open 404 index_not_found_exception",
+                      0,
+                      {},
+                      3000ms,
+                      30000ms,
+                      [&](PitNode& env) { env.pit->intercept = answer(Call::Open, 1, 404, notFoundBody); },
+                      {},
+                      End::Missing,
+                      {},
+                      {},
+                      false,
+                      {}});
+    for (const int status : {400, 405})
+    {
+        blocks.push_back({"open " + std::to_string(status),
+                          0,
+                          {},
+                          3000ms,
+                          30000ms,
+                          [status](PitNode& env) { env.pit->intercept = answer(Call::Open, 1, status); },
+                          {},
+                          End::Rejected,
+                          {},
+                          {},
+                          false,
+                          {}});
+    }
+    for (const int status : {401, 403, 408, 500})
+    {
+        blocks.push_back({"open " + std::to_string(status) + " on both attempts",
+                          0,
+                          {},
+                          4000ms,
+                          30000ms,
+                          [status](PitNode& env) { env.pit->intercept = answer(Call::Open, 1, status); },
+                          {},
+                          End::Failed,
+                          ConnectorError::Cause::RetryExhausted,
+                          {},
+                          false,
+                          [](PitNode& env, std::int64_t elapsed)
+                          {
+                              EXPECT_EQ(2U, env.pit->openCount());
+                              EXPECT_LT(elapsed, 1500) << "a denial must fail well before the cutoff";
+                          }});
+    }
+    blocks.push_back({"open 403, then the second attempt held past the page deadline",
+                      0,
+                      {},
+                      5000ms,
+                      400ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Open && ordinal == 1)
+                              {
+                                  reply.status = 403;
+                                  reply.body = "{}";
+                              }
+                              else if (call == Call::Open)
+                              {
+                                  reply.latency = 2000ms;
+                              }
+                          };
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::Unavailable,
+                      {},
+                      false,
+                      [](PitNode& env, std::int64_t elapsed)
+                      {
+                          EXPECT_EQ(2U, env.pit->openCount());
+                          EXPECT_LT(elapsed, 1500);
+                      }});
+    for (const auto& [status, body] : std::vector<std::pair<int, std::string>> {
+             {404, R"({"error":{"type":"something_else"},"status":404})"}, {409, "{}"}})
+    {
+        blocks.push_back({"open " + std::to_string(status),
+                          0,
+                          {},
+                          3000ms,
+                          30000ms,
+                          [status = status, body = body](PitNode& env)
+                          { env.pit->intercept = answer(Call::Open, 1, status, body); },
+                          {},
+                          End::Failed,
+                          ConnectorError::Cause::DocumentRejected,
+                          {},
+                          false,
+                          {}});
+    }
+    blocks.push_back({"open 429 on every attempt",
+                      0,
+                      {},
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env) { env.pit->intercept = answer(Call::Open, 1, 429); },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::RetryExhausted,
+                      {},
+                      false,
+                      [](PitNode& env, std::int64_t elapsed)
+                      {
+                          EXPECT_GE(env.pit->openCount(), 2U);
+                          EXPECT_LT(elapsed, 3000) << "the retry duration ends a throttled open before the cutoff";
+                      }});
+    blocks.push_back({"open cut mid-transfer, the node kept down",
+                      0,
+                      {},
+                      4000ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept =
+                              [red = env.red](Call call, std::size_t, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Open)
+                              {
+                                  red->store(true);
+                                  reply.body = R"({"pit_id":"pit-cut",)" + std::string(4096, ' ') + "}";
+                                  reply.cutAfter = 16;
+                              }
+                          };
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::RetryExhausted,
+                      {},
+                      false,
+                      [](PitNode&, std::int64_t elapsed) { EXPECT_LT(elapsed, 4000); }});
+    blocks.push_back({"open held past a short until, the node turned down before it",
+                      0,
+                      {},
+                      1500ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept =
+                              [red = env.red](Call call, std::size_t, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Open)
+                              {
+                                  red->store(true);
+                                  reply.latency = 3000ms;
+                              }
+                          };
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::Unavailable,
+                      {},
+                      false,
+                      {}});
+    blocks.push_back({"open 200 over the query cap",
+                      0,
+                      smallCap,
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept = [](Call call, std::size_t, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Open)
+                              {
+                                  reply.body = R"({"pit_id":"pit-1","pad":")" + std::string(9000, 'x') + R"("})";
+                              }
+                          };
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::DocumentRejected,
+                      {},
+                      false,
+                      {}});
+    blocks.push_back({"page 2: 403 on both attempts",
+                      40,
+                      {},
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env) { env.pit->intercept = answer(Call::Search, 2, 403); },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::RetryExhausted,
+                      filled(1, 32),
+                      true,
+                      [](PitNode& env, std::int64_t) { EXPECT_EQ(3U, env.pit->searchCount()); }});
+    blocks.push_back({"page 2: 403 over the wire cap",
+                      40,
+                      smallCap,
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Search && ordinal >= 2)
+                              {
+                                  reply.status = 403;
+                                  reply.bodySize = 70000;
+                              }
+                          };
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::DocumentRejected,
+                      filled(1, 32),
+                      true,
+                      {}});
+    blocks.push_back({"page 2: 400",
+                      40,
+                      {},
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env) { env.pit->intercept = answer(Call::Search, 2, 400); },
+                      {},
+                      End::Rejected,
+                      {},
+                      filled(1, 32),
+                      true,
+                      {}});
+    blocks.push_back({"page 2: 404 search_context_missing_exception",
+                      40,
+                      {},
+                      3000ms,
+                      30000ms,
+                      [&](PitNode& env) { env.pit->intercept = answer(Call::Search, 2, 404, contextMissing); },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::Other,
+                      filled(1, 32),
+                      true,
+                      {}});
+    blocks.push_back({"page 2: 404 padded between the query cap and the wire cap, the marker at its end",
+                      40,
+                      smallCap,
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          const auto padded =
+                              R"({"pad":")" + std::string(20000, 'x') +
+                              R"(","error":{"type":"search_context_missing_exception","reason":"gone"},"status":404})";
+                          env.pit->intercept = answer(Call::Search, 2, 404, padded);
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::Other,
+                      filled(1, 32),
+                      true,
+                      {}});
+    blocks.push_back(
+        {"page 2: 200 with a failed shard on both attempts",
+         40,
+         {},
+         3000ms,
+         30000ms,
+         [](PitNode& env)
+         {
+             env.pit->intercept =
+                 answer(Call::Search,
+                        2,
+                        200,
+                        R"({"took":1,"timed_out":false,"_shards":{"total":2,"successful":1,"skipped":0,"failed":1,)"
+                        R"("failures":[{"shard":0,"reason":{"type":"node_disconnected_exception"}}]},)"
+                        R"("hits":{"hits":[]}})");
+         },
+         {},
+         End::Failed,
+         ConnectorError::Cause::RetryExhausted,
+         filled(1, 32),
+         true,
+         [](PitNode& env, std::int64_t) { EXPECT_EQ(3U, env.pit->searchCount()); }});
+    blocks.push_back({"page 2 held past a short page deadline",
+                      40,
+                      {},
+                      5000ms,
+                      400ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Search && ordinal >= 2)
+                              {
+                                  reply.latency = 2000ms;
+                              }
+                          };
+                      },
+                      {},
+                      End::Failed,
+                      ConnectorError::Cause::Unavailable,
+                      filled(1, 32),
+                      true,
+                      [](PitNode&, std::int64_t elapsed) { EXPECT_LT(elapsed, 2000); }});
+    blocks.push_back({"page 2: 200 between the query cap and the wire cap",
+                      40,
+                      smallCap,
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+                          {
+                              if (call == Call::Search && ordinal >= 2)
+                              {
+                                  reply.bodySize = 20000;
+                              }
+                          };
+                      },
+                      {},
+                      End::PageTooLarge,
+                      {},
+                      filled(1, 32),
+                      true,
+                      {}});
+
+    auto stopCalls = std::make_shared<std::size_t>(0);
+    blocks.push_back({"the sink stops on the 5th hit",
+                      40,
+                      {},
+                      3000ms,
+                      30000ms,
+                      {},
+                      [stopCalls](std::string_view, std::string) { return ++*stopCalls < 5; },
+                      End::Stopped,
+                      {},
+                      {},
+                      true,
+                      [stopCalls](PitNode& env, std::int64_t)
+                      {
+                          EXPECT_EQ(5U, *stopCalls);
+                          std::this_thread::sleep_for(200ms);
+                          EXPECT_EQ(1U, env.pit->searchCount()) << "a request after the sink stopped";
+                      }});
+    blocks.push_back({"a full page 1 whose last hit has no sort",
+                      40,
+                      {},
+                      3000ms,
+                      30000ms,
+                      [](PitNode& env)
+                      {
+                          std::lock_guard<std::mutex> lock(env.pit->mutex);
+                          env.pit->live[31]["sort"] = nullptr;
+                      },
+                      {},
+                      End::CursorIncomplete,
+                      {},
+                      filled(1, 32),
+                      true,
+                      [](PitNode& env, std::int64_t) { EXPECT_EQ(1U, env.pit->searchCount()); }});
+
+    {
+        auto delivered = filled(1, 33);
+        blocks.push_back(
+            {"a last page of 33 hits whose tail has no sort",
+             33,
+             {},
+             3000ms,
+             30000ms,
+             [](PitNode& env)
+             {
+                 env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+                 {
+                     if (call != Call::Search || ordinal != 1)
+                     {
+                         return;
+                     }
+                     // More hits than the page size, the last without a cursor token: the library takes
+                     // it for the last page.
+                     nlohmann::json hits = nlohmann::json::array();
+                     for (std::size_t k = 1; k <= 33; ++k)
+                     {
+                         auto hit = caseHit("d" + std::to_string(k), nlohmann::json {{"n", k}});
+                         hit["_index"] = INDEX;
+                         if (k < 33)
+                         {
+                             hit["sort"] = nlohmann::json::array({k});
+                         }
+                         hits.push_back(std::move(hit));
+                     }
+                     reply.status = 200;
+                     reply.body = std::string {R"({"took":1,"timed_out":false,)"} + PitFake::okShards() +
+                                  R"(,"hits":{"total":{"value":33,"relation":"eq"},"hits":)" + hits.dump() + "}}";
+                 };
+             },
+             {},
+             End::CursorIncomplete,
+             {},
+             delivered,
+             true,
+             [](PitNode& env, std::int64_t) { EXPECT_EQ(1U, env.pit->searchCount()); }});
+    }
+
+    const std::vector<std::pair<std::string, nlohmann::json>> unusable {
+        {"no _id", nlohmann::json {{"_source", {{"wazuh", {{"case", {{"n", 3}}}}}}}}},
+        {"a numeric _id", nlohmann::json {{"_id", 3}, {"_source", {{"wazuh", {{"case", {{"n", 3}}}}}}}}},
+        {"no value at the path", nlohmann::json {{"_id", "d3"}, {"_source", {{"wazuh", {{"other", 1}}}}}}},
+        {"a null value", nlohmann::json {{"_id", "d3"}, {"_source", {{"wazuh", {{"case", nullptr}}}}}}},
+    };
+    for (const auto& [kind, hit] : unusable)
+    {
+        auto others = filled(1, 2);
+        const auto tail = filled(4, 5);
+        others.insert(others.end(), tail.begin(), tail.end());
+        blocks.push_back({"one unusable hit (" + kind + ") on a short last page",
+                          5,
+                          {},
+                          3000ms,
+                          30000ms,
+                          [hit = hit](PitNode& env)
+                          {
+                              std::lock_guard<std::mutex> lock(env.pit->mutex);
+                              env.pit->live[2] = hit;
+                          },
+                          {},
+                          End::CursorIncomplete,
+                          {},
+                          others,
+                          true,
+                          {}});
+    }
+    {
+        auto others = filled(1, 9);
+        const auto tail = filled(11, 32);
+        others.insert(others.end(), tail.begin(), tail.end());
+        blocks.push_back({"a full page 1 with one unusable hit and a valid last sort",
+                          40,
+                          {},
+                          3000ms,
+                          30000ms,
+                          [](PitNode& env)
+                          {
+                              std::lock_guard<std::mutex> lock(env.pit->mutex);
+                              env.pit->live[9]["_source"] = nlohmann::json::object();
+                          },
+                          {},
+                          End::CursorIncomplete,
+                          {},
+                          others,
+                          true,
+                          [](PitNode& env, std::int64_t)
+                          {
+                              std::this_thread::sleep_for(200ms);
+                              EXPECT_EQ(1U, env.pit->searchCount()) << "a second page was asked for";
+                          }});
+    }
+
+    for (auto& block : blocks)
+    {
+        SCOPED_TRACE(block.name);
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, block.corpus);
+        if (block.setup)
+        {
+            block.setup(env);
+        }
+        startRuntime(block.runtime);
+        makeClient(testSpec());
+        auto opts = options(1 * MIB);
+        opts.pageDeadline = block.pageDeadline;
+        auto& adapter = makeAdapter(opts);
+
+        Sunk sunk;
+        const auto started = Clock::now();
+        const auto result = adapter.captureAnnotations(
+            INDEX, "007", "c1", CASE_PATH, started + block.window, block.sink ? block.sink : sunk.sink());
+        const auto elapsed = millisSince(started);
+
+        EXPECT_EQ(block.end, result.end) << result.reason;
+        if (block.cause)
+        {
+            EXPECT_EQ(*block.cause, result.cause) << result.reason;
+            EXPECT_FALSE(result.reason.empty());
+        }
+        if (block.delivered)
+        {
+            EXPECT_EQ(*block.delivered, sunk.values);
+        }
+        if (block.check)
+        {
+            block.check(env, elapsed);
+        }
+        if (block.opened)
+        {
+            EXPECT_TRUE(env.pit->waitDeleted("pit-1")) << "the point in time was not deleted";
+        }
+        else
+        {
+            std::this_thread::sleep_for(200ms);
+            EXPECT_TRUE(env.pit->deleted().empty()) << "a DELETE without an opened point in time";
+        }
+    }
+
+    {
+        SCOPED_TRACE("the node marked down before the call");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        env.red->store(true);
+        ASSERT_TRUE(waitFor([&] { return !adapter.isAvailable(); })) << "the client never saw the node down";
+        Sunk sunk;
+        const auto started = Clock::now();
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, started + 3s, sunk.sink());
+        EXPECT_EQ(End::Failed, result.end);
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, result.cause);
+        EXPECT_FALSE(result.reason.empty());
+        EXPECT_LT(millisSince(started), 100);
+        EXPECT_EQ(0U, env.pit->openCount()) << "a request without a usable node";
+    }
+
+    {
+        SCOPED_TRACE("the runtime's point-in-time slots are all taken");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime("wazuh_modules.indexer_client_max_open_pits=1\n");
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        auto held = m_client->query()->pit({INDEX}, {}, {}, Clock::now() + 3s);
+        ASSERT_TRUE(held.ok()) << held.reason;
+        Sunk sunk;
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 3s, sunk.sink());
+        EXPECT_EQ(End::Failed, result.end);
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, result.cause) << result.reason;
+        EXPECT_FALSE(result.reason.empty());
+        EXPECT_EQ(1U, env.pit->openCount()) << "the capture's open must not reach the indexer";
+    }
+
+    {
+        SCOPED_TRACE("the sink throws on the 3rd hit");
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, 5);
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        std::size_t calls {0};
+        try
+        {
+            adapter.captureAnnotations(INDEX,
+                                       "007",
+                                       "c1",
+                                       CASE_PATH,
+                                       Clock::now() + 3s,
+                                       [&calls](std::string_view, std::string)
+                                       {
+                                           if (++calls == 3)
+                                           {
+                                               throw std::length_error {"the sink failed"};
+                                           }
+                                           return true;
+                                       });
+            ADD_FAILURE() << "the sink's exception was swallowed";
+        }
+        catch (const std::length_error& error)
+        {
+            EXPECT_STREQ("the sink failed", error.what());
+        }
+        EXPECT_EQ(3U, calls);
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1")) << "the point in time was not released on the exception";
+    }
+
+    {
+        SCOPED_TRACE("until already passed");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        Sunk sunk;
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now(), sunk.sink());
+        EXPECT_EQ(End::Cut, result.end);
+        EXPECT_EQ(0U, env.pit->openCount());
+    }
+
+    {
+        SCOPED_TRACE("closing");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        m_closing->store(true);
+        Sunk sunk;
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 3s, sunk.sink());
+        EXPECT_EQ(End::Failed, result.end);
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, result.cause);
+        EXPECT_FALSE(result.reason.empty());
+        EXPECT_EQ(0U, env.pit->openCount());
+    }
+}
+
+/// The cutoff: a page in flight at `until`, a sink that runs past it on each kind of page ending, a denied open whose
+/// retry is in flight at `until`, and an open answered after it.
+TEST_F(IndexerClientSyncAdapter, CaptureCutoff)
+{
+    {
+        SCOPED_TRACE("page 2 held across until");
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, 40);
+        env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+        {
+            if (call == Call::Search && ordinal == 2)
+            {
+                reply.latency = 3000ms;
+            }
+        };
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        Sunk sunk;
+        const auto started = Clock::now();
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, started + 1s, sunk.sink());
+        EXPECT_EQ(End::Cut, result.end) << result.reason;
+        EXPECT_EQ(filled(1, 32), sunk.values);
+        EXPECT_LT(millisSince(started), 1300) << "the cut came long after until";
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
+
+    struct Ending
+    {
+        const char* name;
+        std::size_t corpus;
+        bool lastWithoutSort;
+        std::size_t delivered;
+    };
+    for (const auto& ending : {Ending {"a full page with a sort token", 40, false, 32},
+                               Ending {"a short last page", 5, false, 5},
+                               Ending {"a full last page without sort", 32, true, 32}})
+    {
+        SCOPED_TRACE(ending.name);
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, ending.corpus);
+        if (ending.lastWithoutSort)
+        {
+            std::lock_guard<std::mutex> lock(env.pit->mutex);
+            env.pit->live[31]["sort"] = nullptr;
+        }
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        std::size_t calls {0};
+        const auto until = Clock::now() + 500ms;
+        const auto result = adapter.captureAnnotations(INDEX,
+                                                       "007",
+                                                       "c1",
+                                                       CASE_PATH,
+                                                       until,
+                                                       [&calls, until](std::string_view, std::string)
+                                                       {
+                                                           if (++calls == 1)
+                                                           {
+                                                               std::this_thread::sleep_until(until + 100ms);
+                                                           }
+                                                           return true;
+                                                       });
+        EXPECT_EQ(End::Cut, result.end) << result.reason;
+        EXPECT_EQ(ending.delivered, calls) << "every hit of the page is handed over before the cut";
+        std::this_thread::sleep_for(200ms);
+        EXPECT_EQ(1U, env.pit->searchCount()) << "a request after the cutoff";
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
+
+    {
+        SCOPED_TRACE("the sink runs past until and then stops the read");
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, 40);
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        std::size_t calls {0};
+        const auto until = Clock::now() + 500ms;
+        const auto result = adapter.captureAnnotations(INDEX,
+                                                       "007",
+                                                       "c1",
+                                                       CASE_PATH,
+                                                       until,
+                                                       [&calls, until](std::string_view, std::string)
+                                                       {
+                                                           if (++calls == 2)
+                                                           {
+                                                               std::this_thread::sleep_until(until + 100ms);
+                                                               return false;
+                                                           }
+                                                           return true;
+                                                       });
+        EXPECT_EQ(End::Stopped, result.end) << "the sink's stop wins over the clock";
+        EXPECT_EQ(2U, calls);
+        EXPECT_EQ(1U, env.pit->searchCount());
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
+
+    {
+        SCOPED_TRACE("open denied, its second attempt held across until");
+        resetAll();
+        auto env = startPitNode();
+        env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
+        {
+            if (call == Call::Open && ordinal == 1)
+            {
+                reply.status = 403;
+                reply.body = "{}";
+            }
+            else if (call == Call::Open)
+            {
+                reply.latency = 3000ms;
+            }
+        };
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        Sunk sunk;
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 1s, sunk.sink());
+        EXPECT_EQ(End::Cut, result.end) << result.reason;
+        EXPECT_EQ(2U, env.pit->openCount());
+        EXPECT_EQ(0U, env.pit->searchCount());
+    }
+
+    {
+        SCOPED_TRACE("open answered after until");
+        resetAll();
+        auto env = startPitNode();
+        env.pit->intercept = [](Call call, std::size_t, const nlohmann::json&, Rule& reply)
+        {
+            if (call == Call::Open)
+            {
+                reply.latency = 900ms;
+            }
+        };
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(1 * MIB));
+        Sunk sunk;
+        const auto result =
+            adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 500ms, sunk.sink());
+        EXPECT_EQ(End::Cut, result.end) << result.reason;
+        std::this_thread::sleep_for(800ms); // The open is answered meanwhile; the library learns no id.
+        EXPECT_EQ(0U, env.pit->searchCount());
+        EXPECT_TRUE(env.pit->deleted().empty()) << "the abandoned open has no id to delete";
+    }
+}
+
+/// The clean's barrier: a committed chunk whose `_bulk` is held and an open chunk behind it are both answered before
+/// it returns; a release after `until`, or none, fails it Unavailable. The capture runs no barrier of its own.
+TEST_F(IndexerClientSyncAdapter, SettlePendingWritesBeforeACapture)
+{
+    const auto bulkRequests = [](const Node& node)
+    {
+        std::vector<Clock::time_point> at;
+        for (const auto& request : node.fake->requests())
+        {
+            if (request.path.find("_bulk") != std::string::npos)
+            {
+                at.push_back(request.receivedAt);
+            }
+        }
+        return at;
+    };
+    // s1 committed and held on the wire, s2 open behind it (one 1000-byte upsert per chunk).
+    const auto stageTwo = [](Adapter& adapter)
+    {
+        stage(adapter, "s1", document('a', 1000));
+        adapter.endSession();
+        stage(adapter, "s2", document('b', 1000));
+        adapter.endSession();
+    };
+
+    {
+        // The barrier alone answers "settled" when nothing is pending, whatever the clock says: the deadline check
+        // after it is what refuses a budget that is already spent.
+        SCOPED_TRACE("nothing pending, the deadline already passed");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(5000));
+        try
+        {
+            adapter.settlePendingWrites(Clock::now() - 1ms);
+            ADD_FAILURE() << "a spent budget must not count as settled in time";
+        }
+        catch (const ConnectorError& e)
+        {
+            EXPECT_EQ(e.cause(), ConnectorError::Cause::Unavailable);
+        }
+        EXPECT_NO_THROW(adapter.settlePendingWrites(Clock::now() + 5s));
+    }
+
+    {
+        SCOPED_TRACE("closing, with nothing pending");
+        resetAll();
+        auto env = startPitNode();
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(5000));
+        m_closing->store(true);
+        try
+        {
+            adapter.settlePendingWrites(Clock::now() + 5s);
+            ADD_FAILURE() << "a closing module settled the clean's writes";
+        }
+        catch (const ConnectorError& e)
+        {
+            EXPECT_EQ(ConnectorError::Cause::Unavailable, e.cause());
+        }
+    }
+
+    {
+        SCOPED_TRACE("both replies held, released one by one before until");
+        resetAll();
+        auto env = startPitNode();
+        env.bulkGates->hold(1);
+        env.bulkGates->hold(2);
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(5000));
+        stageTwo(adapter);
+        ASSERT_TRUE(env.bulkGates->waitHeld(1)) << "s1 never reached the indexer";
+
+        std::atomic<bool> returned {false};
+        std::optional<ConnectorError> error;
+        std::thread settler {[&]
+                             {
+                                 try
+                                 {
+                                     adapter.settlePendingWrites(Clock::now() + 10s);
+                                 }
+                                 catch (const ConnectorError& e)
+                                 {
+                                     error = e;
+                                 }
+                                 returned.store(true);
+                             }};
+        const JoinOnExit joined {settler, [&] { env.bulkGates->releaseAll(); }};
+
+        std::this_thread::sleep_for(300ms);
+        EXPECT_FALSE(returned.load()) << "it returned while s1 was held";
+        env.bulkGates->release(1);
+        ASSERT_TRUE(env.bulkGates->waitHeld(2)) << "s2 was not sent once s1 was answered";
+        std::this_thread::sleep_for(300ms);
+        EXPECT_FALSE(returned.load()) << "it returned while s2 was held";
+        env.bulkGates->release(2);
+        EXPECT_TRUE(waitFor([&] { return returned.load(); })) << "it did not return once both were answered";
+        settler.join();
+
+        EXPECT_FALSE(error.has_value()) << (error ? error->what() : "");
+        ASSERT_EQ(2U, bulkRequests(env.node).size());
+        const auto outcomes = adapter.flushSessions(2);
+        ASSERT_EQ(2U, outcomes.size());
+        EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+        EXPECT_TRUE(outcomes[1].ok) << outcomes[1].reason;
+    }
+
+    {
+        SCOPED_TRACE("released after until");
+        resetAll();
+        auto env = startPitNode();
+        env.node.bulk->push(BulkScript::items().held());
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(5000));
+        stageTwo(adapter);
+        ASSERT_TRUE(waitFor([&] { return env.node.fake->heldNow() == 1; }));
+        const auto until = Clock::now() + 500ms;
+        std::thread releaser {[&]
+                              {
+                                  std::this_thread::sleep_until(until + 200ms);
+                                  env.node.fake->releaseHeld();
+                              }};
+        const JoinOnExit joined {releaser};
+        std::optional<ConnectorError::Cause> cause;
+        try
+        {
+            adapter.settlePendingWrites(until);
+        }
+        catch (const ConnectorError& e)
+        {
+            cause = e.cause();
+        }
+        releaser.join();
+        ASSERT_TRUE(cause.has_value()) << "a write settled after until counted as in time";
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, *cause);
+    }
+
+    {
+        SCOPED_TRACE("never answered");
+        resetAll();
+        auto env = startPitNode();
+        env.node.bulk->push(BulkScript::items().held());
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(5000));
+        stageTwo(adapter);
+        ASSERT_TRUE(waitFor([&] { return env.node.fake->heldNow() == 1; }));
+        const auto started = Clock::now();
+        std::optional<ConnectorError::Cause> cause;
+        try
+        {
+            adapter.settlePendingWrites(started + 600ms);
+        }
+        catch (const ConnectorError& e)
+        {
+            cause = e.cause();
+        }
+        const auto elapsed = millisSince(started);
+        ASSERT_TRUE(cause.has_value());
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, *cause);
+        EXPECT_GE(elapsed, 550);
+        EXPECT_LT(elapsed, 600 + 500) << "it outlived its until";
+    }
+
+    {
+        SCOPED_TRACE("the capture runs no barrier");
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, 3);
+        env.node.bulk->push(BulkScript::items().held());
+        startRuntime();
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(options(5000));
+        stageTwo(adapter);
+        ASSERT_TRUE(waitFor([&] { return env.node.fake->heldNow() == 1; }));
+        Sunk sunk;
+        const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 3s, sunk.sink());
+        EXPECT_EQ(End::Complete, result.end) << result.reason;
+        EXPECT_EQ(filled(1, 3), sunk.values);
+        EXPECT_EQ(1U, env.node.fake->heldNow()) << "s1 is still held";
+        EXPECT_EQ(1U, bulkRequests(env.node).size()) << "the open chunk was sent";
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
+}
+
+/// A SessionProcessor with a real CaseStash on the real adapter: the clean settles the adapter's writes before its
+/// capture, and a delete held past the clean's deadline fails it at that deadline with the captured values published.
+TEST_F(IndexerClientSyncAdapter, CleanThroughTheRealAdapter)
+{
+    constexpr auto CLUSTER {"test-cluster"};
+    const auto prepare = [](const std::string& body)
+    {
+        auto result = invsync::sync::validateFullSession(body, "001", CLUSTER);
+        auto* session = std::get_if<invsync::sync::ValidatedSession>(&result);
+        if (session == nullptr)
+        {
+            throw std::runtime_error {"test session failed validation"};
+        }
+        return std::move(*session);
+    };
+    const auto body = invsync::test::buildCleansSession(invsync::test::SessionSpec {}, {INDEX});
+    auto opts = options(1 * MIB);
+    // A 4 s clean: its captures stop at 2 s, which leaves the near-cap page below a wide margin.
+    opts.budgets.stateful = 4000ms;
+    opts.budgets.statefulRetry = 1500ms;
+
+    {
+        SCOPED_TRACE("a held write is settled before the capture");
+        resetAll();
+        auto env = startPitNode();
+        fill(*env.pit, 2);
+        env.node.bulk->push(BulkScript::items().held());
+        startRuntime(std::string {"wazuh_modules.indexer_client_max_response_bytes=64000\n"});
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(opts);
+        auto stash = std::make_shared<invsync::sync::CaseStash>();
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+        const auto session = prepare(body);
+
+        stage(adapter, "K", document('a'));
+        adapter.endSession();
+        invsync::sync::ProcessOutcome outcome;
+        std::thread clean {[&] { outcome = processor.executeImmediate(session, adapter); }};
+        const JoinOnExit joined {clean, [&] { env.node.fake->releaseHeld(); }};
+        ASSERT_TRUE(waitFor([&] { return env.node.fake->heldNow() == 1; })) << "the write never reached the indexer";
+        std::this_thread::sleep_for(300ms);
+        EXPECT_EQ(0U, env.pit->openCount()) << "a capture opened while a write was on the wire";
+        const auto releasedAt = Clock::now();
+        env.node.fake->releaseHeld();
+        clean.join();
+
+        EXPECT_EQ(200, outcome.status) << outcome.body;
+        ASSERT_EQ(1U, env.pit->openCount());
+        for (const auto& request : env.node.fake->requests())
+        {
+            if (request.path.find("point_in_time") != std::string::npos && request.method == "POST")
+            {
+                EXPECT_GE(request.receivedAt, releasedAt) << "the capture overtook the held write";
+            }
+        }
+        EXPECT_TRUE(stash->find("001", INDEX, "d1").has_value());
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
+
+    {
+        SCOPED_TRACE("the delete held past the clean's deadline");
+        resetAll();
+        auto env = startPitNode(DBQ_OK, 6000ms);
+        // Values that bring the single page just under the query cap (64000 / 8 bytes).
+        std::vector<std::pair<std::string, nlohmann::json>> scripted;
+        {
+            std::lock_guard<std::mutex> lock(env.pit->mutex);
+            for (int k = 1; k <= 6; ++k)
+            {
+                scripted.emplace_back("big-" + std::to_string(k),
+                                      nlohmann::json(std::string(1050, static_cast<char>('a' + k))));
+                env.pit->live.push_back(caseHit(scripted.back().first, scripted.back().second));
+            }
+        }
+        auto cleanStart = std::make_shared<std::atomic<Clock::rep>>(0);
+        auto pageBytes = std::make_shared<std::atomic<std::size_t>>(0);
+        auto pageReleasedAt = std::make_shared<std::atomic<Clock::rep>>(0);
+        env.pit->intercept =
+            [cleanStart, pageBytes, pageReleasedAt](Call call, std::size_t, const nlohmann::json&, Rule& reply)
+        {
+            if (call == Call::Search)
+            {
+                pageBytes->store(reply.body.size());
+                // Held into the late slice of the 2 s capture window (half of the 4 s budget): released with 400 ms
+                // left, inside the last quarter and still 300 ms or more before the capture instant.
+                std::this_thread::sleep_until(Clock::time_point {Clock::duration {cleanStart->load()}} + 1600ms);
+                pageReleasedAt->store(Clock::now().time_since_epoch().count());
+            }
+        };
+        startRuntime(std::string {"wazuh_modules.indexer_client_max_response_bytes=64000\n"});
+        makeClient(testSpec());
+        auto& adapter = makeAdapter(opts);
+        auto stash = std::make_shared<invsync::sync::CaseStash>();
+        const invsync::sync::SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+        const auto session = prepare(body);
+
+        const auto started = Clock::now();
+        cleanStart->store(started.time_since_epoch().count());
+        std::optional<ConnectorError::Cause> cause;
+        try
+        {
+            processor.executeImmediate(session, adapter);
+        }
+        catch (const ConnectorError& e)
+        {
+            cause = e.cause();
+        }
+        const auto elapsed = millisSince(started);
+
+        const auto captureInstant = started + 2000ms;
+        const Clock::time_point releasedAt {Clock::duration {pageReleasedAt->load()}};
+        EXPECT_GE(releasedAt, captureInstant - 500ms) << "the page was not released in the window's last quarter";
+        EXPECT_LE(releasedAt, captureInstant - 300ms) << "the page was released too close to the capture instant";
+        EXPECT_GT(pageBytes->load(), 7000U) << "the page is not near the query cap";
+        EXPECT_LT(pageBytes->load(), 8000U) << "the page is over the query cap";
+        EXPECT_EQ(1U, env.node.fake->hits(env.node.dbqRule)) << "the delete never reached the indexer";
+        ASSERT_TRUE(cause.has_value()) << "the held delete did not fail the clean";
+        EXPECT_EQ(ConnectorError::Cause::Unavailable, *cause);
+        EXPECT_GE(elapsed, 3900);
+        EXPECT_LT(elapsed, 4400) << "the delete outlived the clean's deadline";
+        for (const auto& [id, value] : scripted)
+        {
+            const auto found = stash->find("001", INDEX, id);
+            ASSERT_TRUE(found.has_value()) << id << " was not published";
+            EXPECT_EQ(value, nlohmann::json::parse(found->value)) << id;
+        }
+        EXPECT_TRUE(env.pit->waitDeleted("pit-1"));
+    }
 }

@@ -91,7 +91,8 @@ namespace invsync::sync
         /// queryBatchSize follows the module's <=0 -> default convention, so modulesd can pass the
         /// internal option through unconditionally.
         /// @param caseStash OPTIONAL annotation stash shared by every processor of the module: a staged delete
-        /// drops its entry and an agent deletion drops the agent's. Null skips both.
+        /// drops its entry, an agent deletion drops the agent's and a clean captures the annotations of what it
+        /// deletes. Null skips all three.
         explicit SessionProcessor(std::string managerClusterName,
                                   const std::shared_ptr<wazuh::metrics::IManager>& metrics = nullptr,
                                   int queryBatchSize = 0,
@@ -114,6 +115,7 @@ namespace invsync::sync
                     "count");
                 m_bytesIngested = metrics->getOrCreateCounter(
                     invsync::metrics::BYTES_INGESTED, "Serialized document bytes staged for indexing", "bytes");
+                registerCaseStashMetrics(*metrics);
             }
         }
 
@@ -149,7 +151,21 @@ namespace invsync::sync
                                           std::chrono::steady_clock::time_point until = {}) const;
 
     private:
+        /**
+         * @brief A clean: with a stash, the connector's pending writes are settled first; then per index, in set
+         *        order, the agent's annotations are captured into the stash (point in time, half the clean's budget),
+         *        invalidated as the capture's end requires, the index deleted, and the capture published -- every
+         *        delete sharing one deadline. A failed capture fails the clean before its delete; a failed delete still
+         *        publishes. Telemetry (counters, histogram, gauges, one WARN per reason) never throws.
+         */
         ProcessOutcome executeCleans(const ValidatedSession& session, indexer::IIndexerConnectorSync& connector) const;
+        void registerCaseStashMetrics(wazuh::metrics::IManager& metrics);
+        /// What one clean did to the stash, counted at its end.
+        struct CleanTally;
+        /// The clean's counters, histogram sample, gauges and log lines; never throws.
+        void finishClean(const CleanTally& tally, const std::string& agentId) const noexcept;
+        /// Sets the stash's gauges from its stats under its lock; never throws.
+        void publishStashGauges() const noexcept;
         ProcessOutcome executeChecksum(const ValidatedSession& session,
                                        indexer::IIndexerConnectorSync& connector) const;
         ProcessOutcome executeMetadataOrGroups(const ValidatedSession& session,
@@ -163,6 +179,19 @@ namespace invsync::sync
         std::shared_ptr<wazuh::metrics::ICounter> m_docsIndexed;
         std::shared_ptr<wazuh::metrics::ICounter> m_docsSkipped;
         std::shared_ptr<wazuh::metrics::ICounter> m_bytesIngested;
+        // The case stash's instruments (null when metrics are off).
+        std::shared_ptr<wazuh::metrics::ICounter> m_capturesFailed;
+        std::shared_ptr<wazuh::metrics::ICounter> m_incompleteTime;
+        std::shared_ptr<wazuh::metrics::ICounter> m_incompleteCursor;
+        std::shared_ptr<wazuh::metrics::ICounter> m_incompleteCap;
+        std::shared_ptr<wazuh::metrics::ICounter> m_incompleteSize;
+        std::shared_ptr<wazuh::metrics::ICounter> m_incompleteRejected;
+        std::shared_ptr<wazuh::metrics::ICounter> m_capturesSkipped;
+        std::shared_ptr<wazuh::metrics::ICounter> m_entriesOversize;
+        std::shared_ptr<wazuh::metrics::IHistogram> m_captureDuration;
+        std::shared_ptr<wazuh::metrics::IGaugeInt> m_stashEntries;
+        std::shared_ptr<wazuh::metrics::IGaugeInt> m_stashBytes;
+        std::shared_ptr<wazuh::metrics::IGaugeInt> m_stashExpired;
     };
 
 } // namespace invsync::sync

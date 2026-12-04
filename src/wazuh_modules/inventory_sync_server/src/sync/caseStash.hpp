@@ -231,6 +231,15 @@ namespace invsync::sync
 
         Stats stats() const noexcept;
 
+        /**
+         * @brief Calls @p fn with the current stats while the stash's mutex is held, so two callers that publish them
+         *        elsewhere (metrics) do so in the order of the stash's own changes.
+         *
+         * @p fn must not call the stash (it would deadlock). An exception from @p fn leaves as is, with the mutex
+         * released.
+         */
+        void publishStats(const std::function<void(const Stats&)>& fn) const;
+
     private:
         std::shared_ptr<State> m_state;
     };

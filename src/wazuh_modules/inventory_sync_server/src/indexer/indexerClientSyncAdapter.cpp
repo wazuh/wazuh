@@ -208,6 +208,41 @@ namespace invsync::indexer
         return ConnectorError::Cause::Other; // LCOV_EXCL_LINE -- every enumerator is handled above
     }
 
+    CaptureResult classifyCaptureFailure(const indexer_client::Cause cause,
+                                         const int httpStatus,
+                                         const bool responseTooLarge,
+                                         const std::string& reason,
+                                         const bool onOpen,
+                                         const bool pastUntil,
+                                         const bool nodeUsable)
+    {
+        using C = indexer_client::Cause;
+        using End = CaptureResult::End;
+        if (onOpen && cause == C::NotFound)
+        {
+            return {End::Missing, ConnectorError::Cause::Other, {}};
+        }
+        // Only a page the indexer delivered (2xx) is "too large": an oversized error reply is still an error.
+        if (!onOpen && responseTooLarge && httpStatus >= 200 && httpStatus < 300)
+        {
+            return {End::PageTooLarge, ConnectorError::Cause::Other, {}};
+        }
+        if (cause == C::Client4xx && (httpStatus == 400 || httpStatus == 405))
+        {
+            return {End::Rejected, ConnectorError::Cause::Other, {}};
+        }
+        // The library's own deadline outcome: the time ran out, not a refusal -- unless no node can be reached, which
+        // is a failure whatever the clock says. A returned denial (401, 403) is never a cut.
+        if (cause == C::Unavailable && pastUntil && nodeUsable)
+        {
+            return {End::Cut, ConnectorError::Cause::Other, {}};
+        }
+        return {End::Failed,
+                translateCause(cause),
+                std::string {"capture failed: "} +
+                    (reason.empty() ? std::string {indexer_client::toString(cause)} : reason)};
+    }
+
     namespace
     {
         using Clock = std::chrono::steady_clock;
@@ -846,16 +881,217 @@ namespace invsync::indexer
         m_impl->runDeleteByQuery(index, agentId, clusterName, Clock::now() + budgets.stateful, budgets.statefulRetry);
     }
 
-    void IndexerClientSyncAdapter::deleteByQueryAll(const std::set<std::string>& indices,
-                                                    const std::string& agentId,
-                                                    const std::string& clusterName)
+    std::chrono::milliseconds IndexerClientSyncAdapter::cleanBudget() const
     {
-        // One /stateful budget for the whole request: its caller's wait does not grow with the number of indices.
-        const auto& budgets = m_impl->options.budgets;
-        const auto until = Clock::now() + budgets.stateful;
-        for (const auto& index : indices)
+        return m_impl->options.budgets.stateful;
+    }
+
+    void IndexerClientSyncAdapter::settlePendingWrites(const Clock::time_point until)
+    {
+        m_impl->barrier(until, "settlePendingWrites");
+        // A ready ticket wins over the closing check inside the barrier: a module that began closing meanwhile must
+        // not let the clean go on to touch the stash.
+        if (m_impl->isClosing())
         {
-            m_impl->runDeleteByQuery(index, agentId, clusterName, until, budgets.statefulRetry);
+            throw ConnectorError("settlePendingWrites: the module is closing", ConnectorError::Cause::Unavailable);
+        }
+        // A write that resolved after the deadline did not settle in time: the caller's budget is already spent.
+        if (Clock::now() >= until)
+        {
+            throw ConnectorError("settlePendingWrites: pending writes did not resolve in time",
+                                 ConnectorError::Cause::Unavailable);
+        }
+    }
+
+    void IndexerClientSyncAdapter::deleteByQueryUntil(const std::string& index,
+                                                      const std::string& agentId,
+                                                      const std::string& clusterName,
+                                                      const Clock::time_point until)
+    {
+        m_impl->runDeleteByQuery(index, agentId, clusterName, until, m_impl->options.budgets.statefulRetry);
+    }
+
+    namespace
+    {
+        constexpr std::chrono::milliseconds CAPTURE_RETRY_DELAY {100};
+        constexpr std::uint32_t CAPTURE_ATTEMPTS {2};
+        constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MARGIN {5000};
+        constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MIN {1000};
+        constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MAX {30000};
+
+        /// The node at the dot-separated @p path of @p source, through objects only; null when there is none.
+        const nlohmann::json* valueAt(const nlohmann::json& source, std::string_view path)
+        {
+            const nlohmann::json* node = &source;
+            while (true)
+            {
+                const auto dot = path.find('.');
+                const auto segment = path.substr(0, dot);
+                if (!node->is_object())
+                {
+                    return nullptr;
+                }
+                const auto it = node->find(std::string {segment});
+                if (it == node->end())
+                {
+                    return nullptr;
+                }
+                node = &*it;
+                if (dot == std::string_view::npos)
+                {
+                    return node;
+                }
+                path.remove_prefix(dot + 1);
+            }
+        }
+
+        /// The delete's own filter (agent, cluster when set) plus the presence of @p path.
+        nlohmann::json captureQuery(const std::string& agentId, const std::string& clusterName, std::string_view path)
+        {
+            auto filter = nlohmann::json::array();
+            filter.push_back({{"terms", {{"wazuh.agent.id", nlohmann::json::array({agentId})}}}});
+            if (!clusterName.empty())
+            {
+                filter.push_back({{"term", {{"wazuh.cluster.name", clusterName}}}});
+            }
+            filter.push_back({{"exists", {{"field", std::string {path}}}}});
+            nlohmann::json query;
+            query["bool"]["filter"] = std::move(filter);
+            return query;
+        }
+    } // namespace
+
+    indexer_client::QueryOptions captureQueryOptions(const std::chrono::steady_clock::duration left,
+                                                     const std::chrono::milliseconds pageDeadline)
+    {
+        // A promptly refused read fails after one short retry, not at the cutoff.
+        indexer_client::QueryOptions options;
+        options.retry.maxAttempts = CAPTURE_ATTEMPTS;
+        options.retry.base = CAPTURE_RETRY_DELAY;
+        options.retry.cap = CAPTURE_RETRY_DELAY;
+        options.retry.jitter = 0;
+        options.retry.maxDuration =
+            std::max(std::chrono::ceil<std::chrono::milliseconds>(left / 2), std::chrono::milliseconds {1});
+        options.pageDeadline = pageDeadline;
+        return options;
+    }
+
+    CaptureResult IndexerClientSyncAdapter::captureAnnotations(const std::string& index,
+                                                               const std::string& agentId,
+                                                               const std::string& clusterName,
+                                                               const std::string_view path,
+                                                               const Clock::time_point until,
+                                                               const CaptureSink& sink)
+    {
+        using End = CaptureResult::End;
+        if (m_impl->isClosing())
+        {
+            return {End::Failed, ConnectorError::Cause::Unavailable, "capture: the module is closing"};
+        }
+        if (!isAvailable())
+        {
+            return {End::Failed, ConnectorError::Cause::Unavailable, "capture: no usable indexer node"};
+        }
+        const auto now = Clock::now();
+        if (now >= until)
+        {
+            return {End::Cut, ConnectorError::Cause::Other, {}};
+        }
+        const auto left = until - now;
+
+        const auto options = captureQueryOptions(left, m_impl->options.pageDeadline);
+
+        indexer_client::PitOptions pitOptions;
+        pitOptions.keepAlive =
+            std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(left) + CAPTURE_KEEP_ALIVE_MARGIN,
+                       CAPTURE_KEEP_ALIVE_MIN,
+                       CAPTURE_KEEP_ALIVE_MAX);
+        pitOptions.expandWildcardsAll = false;
+        pitOptions.wholeResponseCap = false;
+
+        const auto failure = [this, until](const auto& outcome, bool onOpen)
+        {
+            return classifyCaptureFailure(outcome.cause,
+                                          outcome.httpStatus,
+                                          outcome.responseTooLarge,
+                                          outcome.reason,
+                                          onOpen,
+                                          Clock::now() >= until,
+                                          isAvailable());
+        };
+
+        auto opened = m_impl->query->pit({index}, pitOptions, options, until);
+        if (!opened.ok())
+        {
+            return failure(opened, true);
+        }
+        // Both handles are locals: the point in time is released (its DELETE queued) on every return below.
+        auto pit = std::move(opened.value);
+        if (Clock::now() >= until)
+        {
+            return {End::Cut, ConnectorError::Cause::Other, {}};
+        }
+
+        indexer_client::CursorQuery cursorQuery;
+        cursorQuery.query = captureQuery(agentId, clusterName, path);
+        cursorQuery.source = nlohmann::json::array({std::string {path}});
+        cursorQuery.pageSize = CAPTURE_PAGE_SIZE;
+        auto cursor = pit.cursor(std::move(cursorQuery));
+
+        while (true)
+        {
+            auto page = cursor.next(until);
+            if (!page.ok())
+            {
+                return failure(page, false);
+            }
+            const auto& hits = page.value.hits;
+            bool unusable = false;
+            if (hits.is_array())
+            {
+                for (const auto& hit : hits)
+                {
+                    const auto id = hit.is_object() ? hit.find("_id") : hit.end();
+                    const auto source = hit.is_object() ? hit.find("_source") : hit.end();
+                    const nlohmann::json* value = nullptr;
+                    if (source != hit.end())
+                    {
+                        value = valueAt(*source, path);
+                    }
+                    if (id == hit.end() || !id->is_string() || value == nullptr || value->is_null())
+                    {
+                        unusable = true;
+                        continue;
+                    }
+                    if (!sink(id->get_ref<const std::string&>(), value->dump()))
+                    {
+                        return {End::Stopped, ConnectorError::Cause::Other, {}};
+                    }
+                }
+            }
+            if (Clock::now() >= until)
+            {
+                return {End::Cut, ConnectorError::Cause::Other, {}};
+            }
+            if (unusable)
+            {
+                return {End::CursorIncomplete, ConnectorError::Cause::Other, {}};
+            }
+            if (page.value.last)
+            {
+                // A full page whose last hit carries no cursor token ends the library's cursor without proving that
+                // the point in time held nothing more.
+                if (hits.is_array() && hits.size() >= CAPTURE_PAGE_SIZE)
+                {
+                    const auto& tail = hits.back();
+                    const auto sort = tail.is_object() ? tail.find("sort") : tail.end();
+                    if (sort == tail.end() || !sort->is_array() || sort->empty())
+                    {
+                        return {End::CursorIncomplete, ConnectorError::Cause::Other, {}};
+                    }
+                }
+                return {End::Complete, ConnectorError::Cause::Other, {}};
+            }
         }
     }
 

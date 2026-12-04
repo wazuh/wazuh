@@ -15,8 +15,13 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 /*
  * Pins the expanded IIndexerConnectorSync seam: every method the sync pipeline will use (F2) is
@@ -76,6 +81,76 @@ TEST(IndexerSyncSeamTest, EverySeamMethodIsObservableThroughTheInterface)
     EXPECT_EQ("idx-a,idx-b", std::get<2>(ops[4]));
     EXPECT_EQ("executeSearchQuery", std::get<0>(ops[5]));
     EXPECT_EQ("idx-a", std::get<2>(ops[5]));
+}
+
+/// The clean's two calls through the interface: the capture is recorded apart from the operations, with the tag of
+/// the connector it reached; the deadline delete keeps the by-query tuple of today and records its `until`.
+TEST(IndexerSyncSeamTest, CaptureAndDeadlineDeleteThroughTheInterface)
+{
+    using End = invsync::indexer::CaptureResult::End;
+    auto events = std::make_shared<ConnectorEvents>();
+    events->scriptCapture("idx-a", {End::Cut, {{"d1", R"({"s":1})"}, {"d2", "\"x\""}}, {}, {}});
+    FakeIndexerConnectorSync fake {events, "sync", "w3"};
+    IIndexerConnectorSync& seam = fake;
+
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds {7};
+    std::vector<std::pair<std::string, std::string>> sunk;
+    const auto result = seam.captureAnnotations("idx-a",
+                                                "001",
+                                                "cluster01",
+                                                "wazuh.case",
+                                                until,
+                                                [&sunk](std::string_view id, std::string value)
+                                                {
+                                                    sunk.emplace_back(std::string {id}, std::move(value));
+                                                    return true;
+                                                });
+    seam.deleteByQueryUntil("idx-b", "001", "cluster01", until);
+
+    EXPECT_EQ(End::Cut, result.end);
+    const std::vector<std::pair<std::string, std::string>> expectedSunk {{"d1", R"({"s":1})"}, {"d2", "\"x\""}};
+    EXPECT_EQ(expectedSunk, sunk);
+
+    const auto captures = events->captures();
+    ASSERT_EQ(1U, captures.size());
+    EXPECT_EQ("idx-a", captures[0].index);
+    EXPECT_EQ("001", captures[0].agentId);
+    EXPECT_EQ("cluster01", captures[0].clusterName);
+    EXPECT_EQ("wazuh.case", captures[0].path);
+    EXPECT_EQ(until, captures[0].until);
+    EXPECT_EQ("w3", captures[0].tag);
+
+    const auto ops = events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "the capture is not an operation";
+    EXPECT_EQ(std::make_tuple(std::string {"deleteByQuery"},
+                              std::string {"001"},
+                              std::string {"idx-b"},
+                              std::string {"cluster01"},
+                              std::string {}),
+              ops[0]);
+    const auto attempts = events->deleteAttempts();
+    ASSERT_EQ(1U, attempts.size());
+    ASSERT_TRUE(attempts[0].until.has_value());
+    EXPECT_EQ(until, *attempts[0].until);
+
+    // The sink stops the scripted feed whatever end was scripted.
+    const auto stopped = seam.captureAnnotations(
+        "idx-a", "001", "cluster01", "wazuh.case", until, [](std::string_view, std::string) { return false; });
+    EXPECT_EQ(End::Stopped, stopped.end);
+    // An unscripted index answers Complete with no hits.
+    bool called = false;
+    const auto unscripted = seam.captureAnnotations("idx-z",
+                                                    "001",
+                                                    "",
+                                                    "wazuh.case",
+                                                    until,
+                                                    [&called](std::string_view, std::string)
+                                                    {
+                                                        called = true;
+                                                        return true;
+                                                    });
+    EXPECT_EQ(End::Complete, unscripted.end);
+    EXPECT_FALSE(called);
 }
 
 TEST(IndexerSyncSeamTest, AvailabilityFollowsTheSharedFlag)

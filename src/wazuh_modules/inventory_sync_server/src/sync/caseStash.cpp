@@ -342,4 +342,10 @@ namespace invsync::sync
         return {m_state->visible.size(), m_state->bytes, m_state->expired};
     }
 
+    void CaseStash::publishStats(const std::function<void(const Stats&)>& fn) const
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        fn(Stats {m_state->visible.size(), m_state->bytes, m_state->expired});
+    }
+
 } // namespace invsync::sync

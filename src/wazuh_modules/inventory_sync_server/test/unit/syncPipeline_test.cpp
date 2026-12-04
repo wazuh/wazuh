@@ -17,6 +17,7 @@
 #include "testRealIndexer.hpp"
 #include "testSessionBuilder.hpp"
 
+#include <json.hpp>
 #include <wazuh_metrics/manager.hpp>
 
 #include <gtest/gtest.h>
@@ -26,8 +27,10 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -53,8 +56,18 @@ namespace
     class FutureResponder final : public IHttpResponder
     {
     public:
+        /// Runs on the answering worker thread, before the response is delivered (and before the next item).
+        void onSend(std::function<void()> check)
+        {
+            m_onSend = std::move(check);
+        }
+
         void send(HttpResponse response) override
         {
+            if (m_onSend)
+            {
+                m_onSend();
+            }
             if (!m_sent.exchange(true))
             {
                 m_promise.set_value(std::move(response));
@@ -87,6 +100,7 @@ namespace
         }
 
     private:
+        std::function<void()> m_onSend;
         std::promise<HttpResponse> m_promise;
         std::atomic<bool> m_sent {false};
         std::atomic<int> m_extraSends {0};
@@ -148,7 +162,9 @@ namespace
         std::shared_ptr<wazuh::metrics::Manager> metrics {std::make_shared<wazuh::metrics::Manager>()};
         std::unique_ptr<SyncPipeline> pipeline;
 
-        explicit PipelineUnderTest(std::size_t workers = 1, SyncPipelineConfig config = {})
+        explicit PipelineUnderTest(std::size_t workers = 1,
+                                   SyncPipelineConfig config = {},
+                                   std::shared_ptr<invsync::sync::CaseStash> stash = nullptr)
         {
             std::vector<std::shared_ptr<invsync::indexer::IIndexerConnectorSync>> connectors;
             connectors.reserve(workers);
@@ -156,7 +172,8 @@ namespace
             {
                 connectors.push_back(std::make_shared<FakeIndexerConnectorSync>(events, "sync"));
             }
-            pipeline = std::make_unique<SyncPipeline>(config, std::move(connectors), CLUSTER, nullptr, metrics);
+            pipeline = std::make_unique<SyncPipeline>(
+                config, std::move(connectors), CLUSTER, nullptr, metrics, std::move(stash));
         }
     };
 } // namespace
@@ -1304,4 +1321,106 @@ TEST(SyncPipelineTest, DeleteItemDropsStashEntry)
     EXPECT_EQ("bulkDelete", std::get<0>(ops[0]));
     EXPECT_FALSE(stash->find("001", INDEX, ELEMENT_ID).has_value());
     EXPECT_EQ(0U, stash->stats().entries);
+}
+
+/// A capture that fails answers 503 and deletes nothing more.
+TEST(SyncPipelineTest, FailedCaptureAnswers503AndDeletesNothingMore)
+{
+    PipelineUnderTest fixture {1, {}, std::make_shared<invsync::sync::CaseStash>()};
+    fixture.events->scriptCapture(
+        "wazuh-states-inventory-hotfixes",
+        {invsync::indexer::CaptureResult::End::Failed, {}, invsync::indexer::ConnectorError::Cause::Unavailable, {}});
+
+    auto responder = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(
+        makeItem(invsync::test::buildCleansSession(
+                     SessionSpec {}, {"wazuh-states-inventory-hotfixes", "wazuh-states-inventory-packages"}),
+                 responder)));
+
+    EXPECT_EQ(503, responder->get().status);
+    EXPECT_EQ(1U, fixture.events->captures().size()) << "the clean went on after its failed capture";
+    EXPECT_TRUE(fixture.events->deleteAttempts().empty());
+    EXPECT_TRUE(fixture.events->syncOps().empty());
+}
+
+/// A clean whose delete throws publishes what it captured before it answers; the agent's deletion queued behind it
+/// then drops every entry of that agent, and only of that agent.
+TEST(SyncPipelineTest, CleanPublishesBeforeAQueuedAgentDeletion)
+{
+    constexpr auto PACKAGES {"wazuh-states-inventory-packages"};
+    auto stash = std::make_shared<invsync::sync::CaseStash>();
+    {
+        auto walk = stash->beginCapture("002", PACKAGES);
+        ASSERT_EQ(invsync::sync::CaseStash::AddResult::Kept, walk.add("other", R"("b")"));
+        stash->publish(std::move(walk));
+    }
+
+    // What the worker's callbacks touch is declared before the pipeline, so it outlives the worker on every exit.
+    std::promise<void> entered;
+    std::promise<void> released;
+    auto release = released.get_future().share();
+    std::atomic<bool> heldUntilQueued {false};
+    std::optional<std::string> foundWhenAnswered;
+    std::once_flag releasedOnce;
+    const auto releaseCapture = [&]
+    {
+        std::call_once(releasedOnce, [&] { released.set_value(); });
+    };
+
+    PipelineUnderTest fixture {1, {}, stash};
+    // The held capture is let go on every exit, a failed assertion included, so the worker can stop; this guard is
+    // destroyed before the pipeline.
+    struct OnExit
+    {
+        std::function<void()> run;
+        ~OnExit()
+        {
+            run();
+        }
+    } const unblock {releaseCapture};
+    fixture.events->scriptCapture(PACKAGES,
+                                  {invsync::indexer::CaptureResult::End::Complete,
+                                   {{"captured", R"({"state":"a"})"}},
+                                   {},
+                                   [&entered, &heldUntilQueued, release]
+                                   {
+                                       entered.set_value();
+                                       heldUntilQueued.store(release.wait_for(WAIT) == std::future_status::ready);
+                                   }});
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "deleteByQuery";
+        fixture.events->m_syncThrowOnce = true;
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::Unavailable;
+    }
+
+    auto cleanResponder = std::make_shared<FutureResponder>();
+    cleanResponder->onSend(
+        [&]
+        {
+            const auto found = stash->find("001", PACKAGES, "captured");
+            foundWhenAnswered = found ? std::optional<std::string> {found->value} : std::nullopt;
+        });
+    ASSERT_TRUE(fixture.pipeline->enqueue(
+        makeItem(invsync::test::buildCleansSession(SessionSpec {}, {PACKAGES}), cleanResponder)));
+    ASSERT_EQ(std::future_status::ready, entered.get_future().wait_for(WAIT)) << "the clean never captured";
+
+    auto deletion = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(fixture.pipeline->enqueue(makeDeleteItem("001", deletion)));
+    releaseCapture();
+
+    EXPECT_EQ(503, cleanResponder->get().status);
+    EXPECT_EQ(200, deletion->get().status);
+    ASSERT_TRUE(heldUntilQueued.load()) << "the capture left before the deletion was queued";
+    ASSERT_TRUE(foundWhenAnswered.has_value()) << "the clean answered before publishing what it captured";
+    EXPECT_EQ(nlohmann::json::parse(R"({"state":"a"})"), nlohmann::json::parse(*foundWhenAnswered));
+    EXPECT_FALSE(stash->find("001", PACKAGES, "captured").has_value()) << "the deletion left an entry of the agent";
+    EXPECT_TRUE(stash->find("002", PACKAGES, "other").has_value()) << "the deletion dropped another agent's entry";
+
+    const auto attempts = fixture.events->deleteAttempts();
+    ASSERT_EQ(2U, attempts.size());
+    EXPECT_EQ("deleteByQueryUntil", attempts[0].op);
+    EXPECT_EQ(PACKAGES, attempts[0].index);
+    EXPECT_EQ("deleteByQuery", attempts[1].op);
+    EXPECT_EQ("wazuh-states-*", attempts[1].index);
 }
