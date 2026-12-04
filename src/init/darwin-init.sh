@@ -9,6 +9,7 @@
 INSTALLATION_PATH=${1}
 SERVICE=/Library/LaunchDaemons/com.wazuh.agent.plist
 LAUNCHER_SCRIPT=${INSTALLATION_PATH}/Wazuh-launcher
+LAUNCHER_LOG=${INSTALLATION_PATH}/Wazuh-launcher.log
 
 launchctl unload /Library/LaunchDaemons/com.wazuh.agent.plist 2> /dev/null
 
@@ -37,6 +38,10 @@ echo '<?xml version="1.0" encoding="UTF-8"?>
          <true/>
          <key>ExitTimeOut</key>
          <integer>60</integer>
+         <key>StandardOutPath</key>
+         <string>'$LAUNCHER_LOG'</string>
+         <key>StandardErrorPath</key>
+         <string>'$LAUNCHER_LOG'</string>
      </dict>
  </plist>' > $SERVICE
 
@@ -47,7 +52,8 @@ echo '#!/bin/sh
 
 # Wazuh-launcher: anchor process of the launchd job (com.wazuh.agent).
 # It starts the agent and then stays alive, polling for control requests
-# dropped by wazuh-modulesd. Running reload/restart from here -- a shell
+# dropped by wazuh-modulesd. If the start fails, it exits instead. launchd
+# appends its output to Wazuh-launcher.log (StandardOutPath). Running reload/restart from here -- a shell
 # launched by launchd -- preserves the same TCC "responsible process" lineage
 # as boot, so wazuh-syscheckd keeps its own Full Disk Access entry instead of
 # inheriting wazuh-modulesd as the responsible process. See
@@ -55,6 +61,14 @@ echo '#!/bin/sh
 
 CONTROL_REQUEST='${INSTALLATION_PATH}'/var/run/wazuh-control.request
 CONTROL_REQUEST_INFLIGHT="$CONTROL_REQUEST.inflight"
+LAUNCHER_LOG='${INSTALLATION_PATH}'/Wazuh-launcher.log
+
+# Keep the log bounded without losing the run that failed: past 1 MiB, the
+# previous runs move to Wazuh-launcher.log.1 and this one starts empty.
+if [ -n "`find "$LAUNCHER_LOG" -size +1048576c 2>/dev/null`" ]; then
+    cp -f "$LAUNCHER_LOG" "$LAUNCHER_LOG.1" && : > "$LAUNCHER_LOG"
+fi
+echo "`date` Starting the agent"
 
 capture_sigterm() {
     '${INSTALLATION_PATH}'/bin/wazuh-control stop
@@ -80,8 +94,12 @@ trap capture_sigterm SIGTERM
 # daemon up fresh.
 '${INSTALLATION_PATH}'/bin/wazuh-control stop > /dev/null 2>&1
 
+# On a failed start, stop what did come up and exit, so launchd shows the job
+# as not running instead of a launcher that idles with every daemon down. The
+# output above says which daemon did not start.
 if ! '${INSTALLATION_PATH}'/bin/wazuh-control start; then
     '${INSTALLATION_PATH}'/bin/wazuh-control stop
+    exit 1
 fi
 
 while : ; do
