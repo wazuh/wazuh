@@ -16,8 +16,16 @@
 #include "socketDBWrapper.hpp"
 #include "socketServer.hpp"
 #include "gtest/gtest.h"
+#include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdint>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/types.h>
 #include <thread>
+#include <unistd.h>
 
 auto constexpr TEST_SOCKET {"queue/sockets/wdb.sock"};
 
@@ -77,6 +85,125 @@ protected:
 
     void SetUp() override {};
     void TearDown() override {};
+};
+
+/**
+ * @brief Fixture for concurrency tests that run their own raw UDS server on TEST_SOCKET.
+ *
+ * Unlike SocketDBWrapperTest it does not call init() in the constructor: the test must bind and listen first, so
+ * that the wrapper connects to the test server. Helpers are used from the server thread and never call gtest.
+ */
+class SocketDBWrapperConcurrencyTest : public ::testing::Test
+{
+protected:
+    SocketDBWrapperConcurrencyTest() = default;
+    ~SocketDBWrapperConcurrencyTest() override = default;
+
+    void SetUp() override {};
+    void TearDown() override {};
+
+    /**
+     * @brief Wait until fd is readable or the stop flag is raised, polling in short slices.
+     *
+     * @return true if fd is readable (data, EOF or error), false if stop was requested or poll failed.
+     */
+    static bool waitReadable(int fd, const std::atomic<bool>& stop)
+    {
+        while (!stop.load())
+        {
+            pollfd pfd {fd, POLLIN, 0};
+            const auto ret = ::poll(&pfd, 1, 100);
+            if (ret > 0)
+            {
+                return true;
+            }
+            if (ret < 0 && errno != EINTR)
+            {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief Read exactly size bytes, tolerating partial reads.
+     *
+     * @return true on success, false on EOF, error or stop.
+     */
+    static bool readExact(int fd, char* buffer, size_t size, const std::atomic<bool>& stop)
+    {
+        size_t offset {0};
+        while (offset < size)
+        {
+            if (!waitReadable(fd, stop))
+            {
+                return false;
+            }
+            const auto ret = ::recv(fd, buffer + offset, size - offset, 0);
+            if (ret == 0)
+            {
+                return false;
+            }
+            if (ret < 0)
+            {
+                if (errno == EINTR || errno == EAGAIN)
+                {
+                    continue;
+                }
+                return false;
+            }
+            offset += static_cast<size_t>(ret);
+        }
+        return true;
+    }
+
+    /**
+     * @brief Write the whole buffer, tolerating partial writes.
+     *
+     * @return true on success, false on error.
+     */
+    static bool writeAll(int fd, const char* buffer, size_t size)
+    {
+        size_t offset {0};
+        while (offset < size)
+        {
+            const auto ret = ::send(fd, buffer + offset, size - offset, MSG_NOSIGNAL);
+            if (ret < 0)
+            {
+                if (errno == EINTR || errno == EAGAIN)
+                {
+                    continue;
+                }
+                return false;
+            }
+            offset += static_cast<size_t>(ret);
+        }
+        return true;
+    }
+
+    /**
+     * @brief Read one SizeHeaderProtocol frame: a host-order uint32_t body size followed by the body.
+     */
+    static bool readFrame(int fd, std::string& body, const std::atomic<bool>& stop)
+    {
+        uint32_t size {0};
+        if (!readExact(fd, reinterpret_cast<char*>(&size), sizeof(size), stop))
+        {
+            return false;
+        }
+        body.assign(size, '\0');
+        return size == 0 || readExact(fd, body.data(), size, stop);
+    }
+
+    /**
+     * @brief Write one SizeHeaderProtocol frame.
+     */
+    static bool writeFrame(int fd, const std::string& body)
+    {
+        const auto size = static_cast<uint32_t>(body.size());
+        return writeAll(fd, reinterpret_cast<const char*>(&size), sizeof(size)) &&
+               writeAll(fd, body.data(), body.size());
+    }
 };
 
 #endif // _SOCKET_DB_WRAPPER_TEST_HPP
