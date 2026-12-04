@@ -23,8 +23,7 @@
  * or serialise it must call this first.
  */
 
-#include <cstddef>
-#include <string_view>
+#include "jsonNestingLimit.hpp" // shared_modules/utils: the scan itself, shared with the indexer connector
 
 namespace wazuh::uds_http
 {
@@ -36,7 +35,7 @@ namespace wazuh::uds_http
      * `Json::MAX_DEPTH`, which closed the same class of crash there. Far above any real report: the
      * indexer's own mapping depth limit (20 by default) rejects a fraction of this.
      */
-    constexpr std::size_t MAX_JSON_NESTING_DEPTH {256};
+    constexpr std::size_t MAX_JSON_NESTING_DEPTH {Utils::MAX_JSON_NESTING_DEPTH};
 
     /**
      * @brief Whether @p text opens more than @p maxDepth nested objects/arrays at any point.
@@ -52,51 +51,7 @@ namespace wazuh::uds_http
      */
     inline bool exceedsNestingDepth(std::string_view text, std::size_t maxDepth = MAX_JSON_NESTING_DEPTH) noexcept
     {
-        std::size_t depth {0};
-        bool inString {false};
-        bool escaped {false};
-
-        for (const char c : text)
-        {
-            if (inString)
-            {
-                if (escaped)
-                {
-                    escaped = false;
-                }
-                else if (c == '\\')
-                {
-                    escaped = true;
-                }
-                else if (c == '"')
-                {
-                    inString = false;
-                }
-                continue;
-            }
-
-            switch (c)
-            {
-                case '"': inString = true; break;
-                case '[':
-                case '{':
-                    if (++depth > maxDepth)
-                    {
-                        return true;
-                    }
-                    break;
-                case ']':
-                case '}':
-                    if (depth > 0)
-                    {
-                        --depth;
-                    }
-                    break;
-                default: break;
-            }
-        }
-
-        return false;
+        return Utils::exceedsJsonNestingDepth(text, maxDepth);
     }
 } // namespace wazuh::uds_http
 

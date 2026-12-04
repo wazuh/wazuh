@@ -129,7 +129,7 @@ replicated on a timer, or never replicated at all.
 | remoted's in-memory agent registry | no | Nothing to align: a node that has not met an agent reads its groups from its own replicated database. See [§7](#7-what-an-agent-observes-while-the-cluster-catches-up) |
 
 The replicated set is defined in
-[`framework/wazuh/core/cluster/cluster.json`](https://github.com/wazuh/wazuh/blob/5.0.0/framework/wazuh/core/cluster/cluster.json)
+[`framework/wazuh/core/cluster/cluster.json`](https://github.com/wazuh/wazuh/blob/5.0.1/framework/wazuh/core/cluster/cluster.json)
 and listed in [What is synchronized](README.md#what-is-synchronized). Workers poll it on a
 `sync_integrity` interval of **9 seconds**.
 
@@ -232,9 +232,12 @@ This is the agent-facing order only. The node-side steps (staging the new CA in 
 reissuing the listener and Server API pairs, pulling the bundle on workers, restarting) are in the
 [CA rotation runbook](../remoted/ca-rotation.md#the-procedure).
 
-Replacing a node's certificate does **not** disconnect agents that are already connected under
-passthrough, because the connection is already established. It affects agents that connect or
-reconnect during the window.
+A replaced leaf takes effect when that node's manager restarts: remoted loads it only at start. From
+then on, under passthrough, every agent whose request lands on that node meets the new leaf, whether
+it had used the node before or not: a 5.x agent opens a new TCP and TLS connection for every request
+(see [§5](#5-tls-choose-a-model-before-issuing-certificates)), so no established connection keeps
+the old one. An agent whose bundle does not hold the new CA yet fails every request that node
+answers, which is why step 1 comes first.
 
 ---
 

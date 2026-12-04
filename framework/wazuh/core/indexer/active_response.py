@@ -8,8 +8,10 @@ import jsonschema
 import logging
 import os
 import re
+import threading
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from time import perf_counter
@@ -35,10 +37,41 @@ EVENT_VISIBILITY_GRACE_SECONDS = 120
 #: Documents read per polling cycle. Also the distance between two cursor writes.
 DEFAULT_PAGE_SIZE = 1000
 
-#: `WazuhError` code TaskManagerHTTPClient raises for a non-2xx answer -- the module received the
-#: request and refused it. Distinguished from every transport failure at the dispatch handler
-#: below, because a refusal is terminal for one document while a transport failure is not.
+#: How far behind the cursor every read starts. A document is stamped when it is produced and
+#: becomes searchable later (the write is batched, retried, and visible only after a refresh), so
+#: one stamped before the cursor can appear after the cursor moved past it. Reading this window
+#: again on every cycle picks it up; the documents already handled are recognised by id and left
+#: alone. 0 reads strictly after the cursor.
+CURSOR_LOOKBACK_SECONDS = 120
+
+#: `WazuhError` code TaskManagerHTTPClient raises for a non-2xx answer. A 4xx is the module
+#: refusing the request, terminal for one document; a 5xx is the socket shedding load or the
+#: module failing, which says nothing about the document. The dispatch handler below tells them
+#: apart by the status the exception carries.
 HTTP_REJECTED_CODE = 2019
+
+#: The pass that creates the tasks runs here, off the event loop: it is synchronous socket I/O,
+#: one request per target agent. One thread, so a pass left running by a cancelled task ends
+#: before the next one starts.
+_DISPATCH_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ar-dispatch")
+
+
+def _leading_timestamp(sort: Any) -> Optional[int]:
+    """Return the `@timestamp` a sort value leads with, or None when it does not lead with one."""
+    if not sort or isinstance(sort[0], bool) or not isinstance(sort[0], (int, float)):
+        return None
+    return int(sort[0])
+
+
+def _sorts_after(candidate: List[Any], stored: List[Any]) -> bool:
+    """Whether `candidate` is further along the stream than `stored`."""
+    if not stored:
+        return True
+    try:
+        return candidate > stored
+    except TypeError:
+        # Sort values of different shapes cannot be ordered: take the newer one, as before.
+        return True
 
 #: The indices `event.index` may name. The event is fetched with the manager's own indexer
 #: credentials and merged into a payload delivered to agents, so the name is an allow-list, not a
@@ -148,6 +181,31 @@ AR_SCHEMA = {
         }
     ],
 }
+
+#: Built once: ``jsonschema.validate()`` checks the schema against its metaschema and builds a new
+#: validator on every call, which over a full page of documents holds the event loop far longer than
+#: the validation itself.
+_AR_VALIDATOR_CLASS = jsonschema.validators.validator_for(AR_SCHEMA)
+_AR_VALIDATOR_CLASS.check_schema(AR_SCHEMA)
+_AR_VALIDATOR = _AR_VALIDATOR_CLASS(AR_SCHEMA)
+
+
+def validate_ar_document(document: Any) -> None:
+    """Validate an active response document against ``AR_SCHEMA``.
+
+    Parameters
+    ----------
+    document : Any
+        The ``_source`` of an active response document.
+
+    Raises
+    ------
+    jsonschema.ValidationError
+        The error ``jsonschema.validate()`` would raise for the same document.
+    """
+    error = jsonschema.exceptions.best_match(_AR_VALIDATOR.iter_errors(document))
+    if error is not None:
+        raise error
 
 
 def _usable_event_ref(index: Any, doc_id: Any) -> bool:
@@ -286,7 +344,7 @@ class ActiveResponseBookmarkFile(ActiveResponseBookmark):
         # this file by hand. Capping unfreezes the stream; it does not recover the responses that
         # cursor already skipped. Persisted right here, because a cycle that reads no hits writes
         # no cursor, which would leave the bad value on disk for the next restart to load again.
-        if not self.sort or isinstance(self.sort[0], bool) or not isinstance(self.sort[0], (int, float)):
+        if _leading_timestamp(self.sort) is None:
             return
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -392,24 +450,18 @@ class ActiveResponseHelpers:
         -------
         List[str]
             List of all agent IDs.
+
+        Raises
+        ------
+        WazuhException
+            The list could not be read. The caller holds the page: an empty list here would
+            discard a response for every agent because of one failed query.
         """
-
-        agents = []
-
         # HTTPS: No status or node filtering - tasks stored in DB until agent polls
-        filters = {}
+        with WazuhDBQueryAgents(limit=None, select=["id"], filters={}) as db_query:
+            data = db_query.run()
 
-        try:
-            with WazuhDBQueryAgents(
-                limit=None, select=["id"], filters=filters
-            ) as db_query:
-                data = db_query.run()
-
-            agents = [data["id"] for data in data["items"]]
-        except WazuhError as e:
-            ActiveResponseHelpers.logger.error(f"Error fetching agents: {e}")
-
-        return agents
+        return [item["id"] for item in data["items"]]
 
     @staticmethod
     async def fetch_active_response_docs(
@@ -417,6 +469,8 @@ class ActiveResponseHelpers:
         validate: bool = False,
         max: int = DEFAULT_PAGE_SIZE,
         discards: Optional[Counter] = None,
+        lookback: int = 0,
+        seen: Optional[Dict[str, int]] = None,
     ) -> List[Dict[str, Any]]:
         """Fetch active response documents incrementally from OpenSearch.
 
@@ -430,6 +484,12 @@ class ActiveResponseHelpers:
             Maximum number of documents to retrieve, by default DEFAULT_PAGE_SIZE.
         discards : Optional[Counter], optional
             Incremented under `invalid_schema` for every document validation rejects.
+        lookback : int, optional
+            Seconds behind the cursor the read starts at, by default 0 (strictly after it).
+        seen : Optional[Dict[str, int]], optional
+            Ids of the documents already handled, with their `@timestamp`. Hits found in it are
+            left out, the entries the read can no longer reach are removed, and the documents
+            validation rejects are added.
 
         Returns
         -------
@@ -466,10 +526,30 @@ class ActiveResponseHelpers:
         # on its own. That is the accepted cost of bounding the read.
         timestamp_range: Dict[str, int] = {}
 
-        if search_after:
+        cursor_timestamp = _leading_timestamp(search_after)
+
+        if search_after and lookback > 0 and cursor_timestamp is not None:
+            # Start behind the cursor instead of after it, so a document stamped before the cursor
+            # that became searchable since the last cycle is read. Never before the point the
+            # stream was first read from: a fresh install does not replay history.
+            timestamp_range["gte"] = cursor_timestamp - lookback * 1000
+            first_read = bookmark.only_events_after
+            if isinstance(first_read, int) and first_read > timestamp_range["gte"]:
+                timestamp_range["gte"] = first_read
+        elif search_after:
             query["search_after"] = search_after
         else:
             timestamp_range["gte"] = bookmark.ensure_only_events_after()
+
+        if seen is not None:
+            floor = timestamp_range.get("gte")
+            if floor is None:
+                # A cursor that does not lead with a timestamp is read strictly after itself:
+                # nothing recorded can come back.
+                seen.clear()
+            else:
+                for doc_id in [doc_id for doc_id, stamped in seen.items() if stamped < floor]:
+                    del seen[doc_id]
 
         # Read after the lower bound is resolved, never before: on the first run ever
         # ensure_only_events_after() stamps its own now(), and taking this one first would put the
@@ -480,30 +560,49 @@ class ActiveResponseHelpers:
 
         ActiveResponseHelpers.logger.debug(f"Documents retrieval query: {query}")
 
-        # Execute search
+        # Execute search. One page, unless the page is taken up by documents already handled:
+        # the window behind the cursor is read again every cycle, and it must not hide what
+        # follows it. The read goes on until a page's worth of new documents is collected or the
+        # stream ends, so the pages read are bounded by the documents in the window.
+        hits = []
+        fetched = 0
+
         async with get_indexer_client() as client:
-            resp = await client.search(index=AR_INDEX, body=query)
+            while True:
+                resp = await client.search(index=AR_INDEX, body=query)
+                page = resp["hits"]["hits"]
+                fetched += len(page)
+
+                # Recorded before anything is filtered out below: the cursor is a high-water mark
+                # of what was READ, so a document this loop discards (invalid schema) must not
+                # hold it back.
+                if page:
+                    bookmark.page_end_sort = page[-1]["sort"]
+
+                hits.extend(doc for doc in page if seen is None or doc["_id"] not in seen)
+
+                if seen is None or len(page) < max or len(hits) >= max:
+                    break
+
+                query["search_after"] = page[-1]["sort"]
 
         docs = []
-        hits = resp["hits"]["hits"]
-
-        # Recorded before anything is filtered out below: the cursor is a high-water mark of what
-        # was READ, so a document this loop discards (invalid schema) must not hold it back.
-        if hits:
-            bookmark.page_end_sort = hits[-1]["sort"]
 
         ActiveResponseHelpers.logger.debug(
-            f"{ len(hits) or  'No' } active reponse documents fetched."
+            f"{ len(hits) or  'No' } active reponse documents fetched"
+            + (f" ({fetched - len(hits)} already handled left out)." if fetched != len(hits) else ".")
         )
 
         for doc in hits:
             try:
                 if validate:
-                    jsonschema.validate(instance=doc["_source"], schema=AR_SCHEMA)
+                    validate_ar_document(doc["_source"])
                 docs.append(doc)
             except jsonschema.ValidationError as e:
                 if discards is not None:
                     discards["invalid_schema"] += 1
+                if seen is not None:
+                    seen[doc["_id"]] = _leading_timestamp(doc.get("sort")) or 0
                 # Terminal: the document will never validate, so the page moves past it and the
                 # response is lost. Above debug level because that loss is silent otherwise.
                 # One line: the exception itself carries the whole schema and instance, up to 63
@@ -621,6 +720,8 @@ class ActiveResponseBuilder:
         bookmark_file: Optional[ActiveResponseBookmarkFile] = None,
         page_size: Optional[int] = None,
         event_grace: Optional[int] = None,
+        lookback: Optional[int] = None,
+        seen: Optional[Dict[str, int]] = None,
     ):
         """Initialize the AR builder.
 
@@ -629,7 +730,7 @@ class ActiveResponseBuilder:
         logger : logging.Logger
             Logger instance for reporting.
         all_agents : Optional[List[str]], optional
-            List of all agent IDs, by default None (retrieves automatically).
+            List of all agent IDs, by default None (read when a response targets every agent).
         bookmark_file : Optional[ActiveResponseBookmarkFile], optional
             Bookmark handler, by default None (creates new).
         page_size : Optional[int], optional
@@ -637,17 +738,27 @@ class ActiveResponseBuilder:
         event_grace : Optional[int], optional
             Seconds a response may wait for its event to become visible, by default
             EVENT_VISIBILITY_GRACE_SECONDS.
+        lookback : Optional[int], optional
+            Seconds behind the cursor the read starts at, by default CURSOR_LOOKBACK_SECONDS.
+        seen : Optional[Dict[str, int]], optional
+            Ids of the documents handled by earlier cycles, with their `@timestamp`. Kept by the
+            caller across cycles; by default a new one, which only serves this cycle.
         """
         self.logger = logger
         self._page_size = page_size if page_size is not None else DEFAULT_PAGE_SIZE
         self._event_grace = (
             event_grace if event_grace is not None else EVENT_VISIBILITY_GRACE_SECONDS
         )
-        self._all_agents = (
-            all_agents
-            if all_agents is not None
-            else ActiveResponseHelpers.get_all_agents()
-        )
+        self._lookback = lookback if lookback is not None else CURSOR_LOOKBACK_SECONDS
+        #: Without a lookback nothing is read twice, so there is nothing to recognise.
+        self._seen: Optional[Dict[str, int]] = None
+        if self._lookback > 0:
+            self._seen = seen if seen is not None else {}
+        #: Read by dispatch() the first time a response targets every agent: it is a synchronous
+        #: query, and most cycles need no list at all.
+        self._all_agents = all_agents
+        #: Set by the caller when its task is cancelled while dispatch() runs in its thread.
+        self.cancelled = threading.Event()
         self._ars: List[ActiveResponse] = []
         #: Per-cycle accounting: every response read ends in exactly one of these, so
         #: read == dispatched + held + sum(discards.values()).
@@ -675,7 +786,12 @@ class ActiveResponseBuilder:
             The builder instance.
         """
         docs = await ActiveResponseHelpers.fetch_active_response_docs(
-            self._bookmark_file, validate=validate, max=self._page_size, discards=self.discards
+            self._bookmark_file,
+            validate=validate,
+            max=self._page_size,
+            discards=self.discards,
+            lookback=self._lookback,
+            seen=self._seen,
         )
         self.read = len(docs) + self.discards["invalid_schema"]
         self._ars = [
@@ -687,6 +803,17 @@ class ActiveResponseBuilder:
             for doc in docs
         ]
         return self
+
+    def _mark_handled(self, ar: ActiveResponse) -> None:
+        """Record a response that reached a final outcome, so a later read leaves it out.
+
+        Parameters
+        ----------
+        ar : ActiveResponse
+            Response whose tasks were all created, or that was discarded for good.
+        """
+        if self._seen is not None and ar.doc_id is not None:
+            self._seen[ar.doc_id] = _leading_timestamp(ar.bookmark.sort) or 0
 
     async def enrich_ar_with_events_info(
         self, allow_empty_event: bool = False
@@ -745,6 +872,7 @@ class ActiveResponseBuilder:
                     f"Discarding active response `{ar.doc_id}`: its event reference is unusable."
                 )
                 self.discards["unusable_event_reference"] += 1
+                self._mark_handled(ar)
                 continue
 
             age = _ar_age_seconds(ar.doc_source)
@@ -782,13 +910,40 @@ class ActiveResponseBuilder:
                 f"Discarding active response `{ar.doc_id}`."
             )
             self.discards["event_not_visible_expired"] += 1
+            self._mark_handled(ar)
 
         self._ars = ars_with_events
 
         return self
 
+    def _targets(self, ar: ActiveResponse) -> List[str]:
+        """Resolve the agents a response is for, reading the agent list on first need.
+
+        Parameters
+        ----------
+        ar : ActiveResponse
+            Response to resolve.
+
+        Returns
+        -------
+        List[str]
+            Target agent ids.
+
+        Raises
+        ------
+        WazuhException
+            The agent list was needed and could not be read.
+        """
+        if self._all_agents is None and ar.doc_source["wazuh"]["active_response"]["location"] == "all":
+            self._all_agents = ActiveResponseHelpers.get_all_agents()
+
+        return ar.target_agents(self._all_agents if self._all_agents is not None else [])
+
     def dispatch(self) -> "ActiveResponseBuilder":
         """Dispatch active responses to their target agents via Task Manager.
+
+        Synchronous socket I/O, one request per target agent: run it in a thread, never on the
+        event loop.
 
         Returns
         -------
@@ -796,15 +951,20 @@ class ActiveResponseBuilder:
             The builder instance.
         """
         msgs_sent = 0
-        # Set by the WazuhException handler below, and the reason the cursor write at the end is
-        # conditional: a Task Manager that cannot be reached is transient and page-wide.
-        transport_failed = False
+        # Why the cursor write at the end is conditional. Set when the pass stops early: the Task
+        # Manager or the agent list could not be reached, which is transient and page-wide.
+        hold_reason: Optional[str] = None
+        # Responses the pass handled or looked at; the rest of the page is counted as held.
+        visited = 0
 
         # One client for the whole pass. Each request still gets its own connection -- the Task
         # Manager answers one request per connection and closes it -- but the client, and the
         # transport it holds, are built once instead of once per agent.
         with TaskManagerHTTPClient() as task_client:
             for ar in self._ars:
+                if hold_reason is not None or self.cancelled.is_set():
+                    break
+                visited += 1
                 try:
                     # Extract timestamp from AR document (for deterministic task ID)
                     timestamp_str = ar.doc_source.get("@timestamp")
@@ -813,6 +973,7 @@ class ActiveResponseBuilder:
                             f"AR document {ar.doc_id} missing @timestamp, skipping"
                         )
                         self.discards["unparseable_timestamp"] += 1
+                        self._mark_handled(ar)
                         continue
 
                     # Convert ISO8601 timestamp to Unix timestamp
@@ -824,6 +985,7 @@ class ActiveResponseBuilder:
                             f"Failed to parse @timestamp '{timestamp_str}' from AR {ar.doc_id}: {e}"
                         )
                         self.discards["unparseable_timestamp"] += 1
+                        self._mark_handled(ar)
                         continue
 
                     # Build payload (merge AR source with event if available)
@@ -835,17 +997,30 @@ class ActiveResponseBuilder:
                         payload["wazuh"] = {**event_wazuh, **wazuh}
 
                     # Dispatch to each target agent
-                    targets = ar.target_agents(self._all_agents)
+                    try:
+                        targets = self._targets(ar)
+                    except WazuhException as e:
+                        # Says nothing about this response: an empty list would discard it for
+                        # every agent because of one failed query.
+                        hold_reason = "The agent list could not be read."
+                        self.logger.error(f"Could not list the agents for active response `{ar.doc_id}`: {e}")
+                        self.held += 1
+                        continue
+
                     if not targets:
                         self.logger.warning(
                             f"Active response `{ar.doc_id}` targets no agent. Discarding it."
                         )
                         self.discards["zero_targets"] += 1
+                        self._mark_handled(ar)
                         continue
 
                     created = 0
                     unreachable = False
                     for agent_id in targets:
+                        if self.cancelled.is_set():
+                            unreachable = True
+                            break
                         try:
                             self.logger.debug(
                                 f"Creating task for agent `{agent_id}` (AR {ar.doc_id})"
@@ -872,50 +1047,64 @@ class ActiveResponseBuilder:
                         # client raises both. Catching the narrow one let a dead Task Manager escape
                         # the whole loop, which aborted the cycle from that response on.
                         #
-                        # THE SPLIT BELOW IS THE CURSOR CONTRACT'S HALF OF THE WORK, and it had to be
-                        # rewritten when this stopped being a framed socket. WazuhSocketJSON with
-                        # receive(raw=True) never raised for a task the module REFUSED -- that arrived
-                        # as `status != "ok"` in the body -- so everything reaching the handler was
-                        # transport and a blanket `transport_failed = True` was right.
-                        # TaskManagerHTTPClient raises on a non-2xx instead, so a permanently invalid
+                        # THE SPLIT BELOW IS THE CURSOR CONTRACT'S HALF OF THE WORK.
+                        # TaskManagerHTTPClient raises on a non-2xx, so a permanently invalid
                         # document (a payload over the cap, a timestamp outside the admission window)
-                        # now lands here too. Holding the page for one of those would freeze the cursor
-                        # on it for as long as the document exists -- the exact failure the contract
-                        # below says was already fixed once.
+                        # lands here. Holding the page for one of those would freeze the cursor on it
+                        # for as long as the document exists.
                         #
-                        # So: 2019 is the module answering and refusing, which is terminal for THIS
-                        # document and must let the page advance past it. Everything else -- every
+                        # So: 2019 with a 4xx is the module answering and refusing, which is terminal
+                        # for THIS document and must let the page advance past it. Everything else --
+                        # a 5xx (the socket shedding load, the module failing), every
                         # WazuhInternalError (2018 construct, 2020 timeout, 2021 connect, 2022
                         # unparseable) and WazuhError 2013 (send failed) -- says nothing about this
                         # response and will resolve on its own, so the page is held and read again.
+                        # The pass stops there: the next request would wait for the same timeout,
+                        # once per remaining agent.
                         except WazuhException as e:
-                            if isinstance(e, WazuhError) and e.code == HTTP_REJECTED_CODE:
+                            status = getattr(e, "status_code", None)
+                            refused = (
+                                isinstance(e, WazuhError)
+                                and e.code == HTTP_REJECTED_CODE
+                                and not (isinstance(status, int) and status >= 500)
+                            )
+                            if refused:
                                 self.logger.error(
                                     f"Task Manager refused the task for agent `{agent_id}`: {e}"
                                 )
                             else:
-                                transport_failed = True
+                                hold_reason = "Task Manager did not take the task of at least one active response."
                                 unreachable = True
                                 self.logger.error(
                                     f"Failed to create task for agent `{agent_id}`: {e}"
                                 )
+                                break
 
                     msgs_sent += created
+                    # Final only when every target was answered: a response left half way counts
+                    # as held and is read again, and the tasks it already has are absorbed by
+                    # their ids.
+                    if unreachable:
+                        self.held += 1
+                        continue
                     if created:
                         self.dispatched += 1
-                    elif unreachable:
-                        self.held += 1
                     else:
                         self.discards["task_manager_refused"] += 1
+                    self._mark_handled(ar)
                 # Terminal: the document raised on its own shape, so it can never succeed and the
-                # page advances past it. Cannot mask transport_failed: the handler above does not
-                # re-raise, so nothing from create_task() reaches here.
+                # page advances past it. Cannot mask a hold: the handlers above do not re-raise,
+                # so nothing from create_task() or the agent list reaches here.
                 except Exception as e:
                     self.logger.warning(
                         f"Discarding active response document `{ar.doc_id}`: unusable shape "
                         f"({type(e).__name__}: {e})."
                     )
                     self.discards["unusable_shape"] += 1
+                    self._mark_handled(ar)
+
+        # What the pass did not reach, after it stopped early.
+        self.held += len(self._ars) - visited
 
         read = self.read if self.read is not None else len(self._ars)
         summary = f"Created {msgs_sent} task(s) for {self.dispatched} of {read} active response(s) read."
@@ -936,9 +1125,8 @@ class ActiveResponseBuilder:
         #    could jump (a document stamped in the future). The read is bounded at the present
         #    instant now, so a task Task Manager rejects loses exactly that document, reported by
         #    the ERROR that branch writes. A Task Manager that cannot be reached at all is not
-        #    that case: nothing was decided about any response on this page, so the page is held
-        #    and read again, and the repeated create_task calls are absorbed by the same
-        #    deterministic task id that makes one write per page safe.
+        #    that case: nothing was decided about the responses the pass did not finish, so the
+        #    page is held and read again.
         #  - Never advancing for a document that did not reach this loop (invalid schema, unusable
         #    event reference, unparseable @timestamp) froze the cursor on its page, which was then
         #    re-read every polling cycle for as long as the document existed. Those three are
@@ -948,19 +1136,27 @@ class ActiveResponseBuilder:
         # The one discard that is not terminal is an event that is not visible yet, and
         # enrich_ar_with_events_info() holds page_end_sort short of it instead of losing a response
         # that is still deliverable. That hold expires with EVENT_VISIBILITY_GRACE_SECONDS, so a
-        # reference that never resolves cannot freeze the cursor either. While it lasts, the
-        # responses after it are dispatched again each cycle, absorbed by the same deterministic
-        # task id that makes one write per page safe.
+        # reference that never resolves cannot freeze the cursor either.
         #
-        # A crash between the page and this write re-reads the page: the duplicate create_task
-        # calls are absorbed by the deterministic task id, which is what makes one write per page
-        # safe (and saves one fsync per response).
-        if transport_failed:
+        # The cursor only moves forward. Every read starts CURSOR_LOOKBACK_SECONDS behind it, so a
+        # page can end before the stored value (a late document, or a hold on one): writing that
+        # would walk the cursor back and widen the next read for nothing.
+        #
+        # What is read again -- the window behind the cursor on every cycle, a held page, the
+        # responses after a held one -- is recognised by document id and left out, for as long as
+        # this process keeps the ids. After a restart, or a crash between the page and this write,
+        # those responses are dispatched once more: the duplicate create_task calls are absorbed
+        # by the deterministic task id, which is what makes one write per page safe (and saves one
+        # fsync per response).
+        if self.cancelled.is_set():
+            self.logger.debug("Dispatch interrupted. Leaving the cursor as it is.")
+        elif hold_reason is not None:
             self.logger.warning(
-                "Task Manager was unreachable for at least one active response. Holding the "
-                "cursor so this page is read again on the next cycle."
+                f"{hold_reason} Holding the cursor so this page is read again on the next cycle."
             )
-        elif self._bookmark_file.page_end_sort is not None:
+        elif self._bookmark_file.page_end_sort is not None and _sorts_after(
+            self._bookmark_file.page_end_sort, self._bookmark_file.sort
+        ):
             self._bookmark_file.update(self._bookmark_file.page_end_sort)
 
         return self
@@ -985,6 +1181,7 @@ class ActiveResponseFetchTask:
             "active_response_polling": self.DEFAULT_POLLING_INTERVAL,
             "active_response_page_size": DEFAULT_PAGE_SIZE,
             "active_response_event_grace": EVENT_VISIBILITY_GRACE_SECONDS,
+            "active_response_lookback": CURSOR_LOOKBACK_SECONDS,
         }
         missing = [key for key in defaults if key not in common]
         if missing:
@@ -1014,6 +1211,15 @@ class ActiveResponseFetchTask:
             lambda v: isinstance(v, int) and v >= 0,
             "a non-negative integer",
         )
+        self.lookback: int = bounded(
+            "active_response_lookback",
+            lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+            "a non-negative integer",
+        )
+        #: Ids of the documents this task already handled, with their `@timestamp`: what lets every
+        #: cycle read the window behind the cursor again without dispatching it again. Bounded by
+        #: the documents in that window; lost with the process, which costs one repeated dispatch.
+        self._seen: Dict[str, int] = {}
         ActiveResponseHelpers.logger = self.logger
 
     async def active_response_processing(self) -> bool:
@@ -1031,11 +1237,24 @@ class ActiveResponseFetchTask:
         """
         try:
             builder = ActiveResponseBuilder(
-                logger=self.logger, page_size=self.page_size, event_grace=self.event_grace
+                logger=self.logger,
+                page_size=self.page_size,
+                event_grace=self.event_grace,
+                lookback=self.lookback,
+                seen=self._seen,
             )
             await builder.fetch_ars(validate=True)
             await builder.enrich_ar_with_events_info()
-            return bool(builder.dispatch().worked)
+            try:
+                dispatched = await asyncio.get_running_loop().run_in_executor(
+                    _DISPATCH_EXECUTOR, builder.dispatch
+                )
+            except asyncio.CancelledError:
+                # The thread cannot be interrupted: tell the pass to stop at its next request and
+                # to leave the cursor alone.
+                builder.cancelled.set()
+                raise
+            return bool(dispatched.worked)
         except IndexerUnavailableError:
             self.logger.warning("Cannot connect to Wazuh Indexer")
             return False

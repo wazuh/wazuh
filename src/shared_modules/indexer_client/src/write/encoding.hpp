@@ -38,6 +38,19 @@ namespace indexer_client::detail::write
     /// Upper bound of Op::tag in bytes. The tag is not part of the wire lines.
     constexpr std::size_t MAX_TAG_SIZE = 256;
 
+    /// The script of WriteMode::SkipUnchanged: the version guard of IndexVersionedScript plus a no-op for an admitted
+    /// document identical to the stored one. Creation is decided first: with scripted_upsert the script also runs on
+    /// a missing document, with ctx._source already holding the upsert, so comparing first would skip the creation.
+    /// The whole-document comparison only runs when the stored and the sent `state.document_version` are equal (both
+    /// read from the documents: nothing ties params.doc_version to the body); equal versions with different content
+    /// are still replaced. Exported for the frozen vector of writeEncoding_test.cpp and for the run against a real
+    /// OpenSearch.
+    inline constexpr std::string_view SKIP_UNCHANGED_SOURCE =
+        "if (ctx.op == 'create') { ctx._source = params.doc } else if (ctx._source?.state?.document_version == null "
+        "|| ctx._source.state.document_version <= params.doc_version) { if (ctx._source.state?.document_version != "
+        "params.doc.state?.document_version || !ctx._source.equals(params.doc)) { ctx._source = params.doc } else { "
+        "ctx.op = 'none' } } else { ctx.op = 'none' }";
+
     /// The closed scripts of WriteMode::ReplacePreserving. Constant sources: OpenSearch caches a compiled
     /// inline script per source (and rate-limits compilations), so the paths travel in `params.paths`, never in the
     /// source. Exported for the frozen vectors of writeEncoding_test.cpp and for the run against a real OpenSearch.
@@ -174,6 +187,8 @@ namespace indexer_client::detail::write
     ///   IndexVersionedScript {"update":{"_index":"<i>","_id":"<id>"<R>}}\n{"script":{"source":"<the v1 guard>","lang":
     ///                        "painless","params":{"doc_version":<version>,"doc":<body>}},"upsert":<body>,
     ///                        "scripted_upsert":true}\n   (the v1's shape, ctx.op = 'none')
+    ///   IndexVersionedScript + SkipUnchanged
+    ///                        the same line with "<SKIP_UNCHANGED_SOURCE>" as its source
     ///   Index + ReplacePreserving
     ///                        {"update":{"_index":"<i>","_id":"<id>"<R>}}\n{"script":{"source":"<PRESERVE_SOURCE>",
     ///                        "lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":<body>,
@@ -208,6 +223,7 @@ namespace indexer_client::detail::write
     ///     a non-empty body for Delete;
     ///   - `tag` longer than MAX_TAG_SIZE or with a byte below 0x20 or 0x7f ("tag: ...");
     ///   - effective Retry with retryOnConflict 0 or > MAX_RETRY_ON_CONFLICT;
+    ///   - SkipUnchanged with a kind other than IndexVersionedScript, or with preservedPaths;
     ///   - ReplacePreserving with a kind other than Index or IndexVersionedScript; preservedPaths with Replace;
     ///     with ReplacePreserving: 0 or more than 16 paths, a path of 0 or more than 8 segments, a segment empty,
     ///     longer than 64 or outside [A-Za-z0-9_@-], two equal paths or one a segment prefix of another, and with

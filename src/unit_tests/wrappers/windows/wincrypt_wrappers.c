@@ -63,12 +63,20 @@ LONG wrap_WinVerifyTrust(__UNUSED_PARAM(HWND hwnd), __UNUSED_PARAM(GUID *pgActio
 
     const wchar_t *file_path = data->pFile->pcwszFilePath;
     check_expected(file_path);
-    return mock_type(LONG);
+    LONG result = mock_type(LONG);
+    SetLastError(mock_type(DWORD));
+    return result;
 }
 
 void expect_WinVerifyTrust_call(const wchar_t *file_path, LONG result) {
+    // WinVerifyTrust also sets its result as the last error.
+    expect_WinVerifyTrust_call_last_error(file_path, result, (DWORD)result);
+}
+
+void expect_WinVerifyTrust_call_last_error(const wchar_t *file_path, LONG result, DWORD last_error) {
     expect_memory(wrap_WinVerifyTrust, file_path, file_path, (wcslen(file_path) + 1) * sizeof(wchar_t));
     will_return(wrap_WinVerifyTrust, result);
+    will_return(wrap_WinVerifyTrust, last_error);
 }
 
 DWORD wrap_GetModuleFileNameW(__UNUSED_PARAM(HMODULE hModule), LPWSTR lpFilename, DWORD nSize) {
@@ -79,4 +87,63 @@ DWORD wrap_GetModuleFileNameW(__UNUSED_PARAM(HMODULE hModule), LPWSTR lpFilename
         wcsncpy(lpFilename, path, nSize);
     }
     return length;
+}
+
+// The file hash is not relevant for the tests, so it always succeeds with a fixed-size hash.
+BOOL wrap_CryptCATAdminCalcHashFromFileHandle(__UNUSED_PARAM(HANDLE hFile),
+                                              DWORD *pcbHash,
+                                              BYTE *pbHash,
+                                              __UNUSED_PARAM(DWORD dwFlags)) {
+    const DWORD hash_size = 20;
+
+    if (pbHash) {
+        memset(pbHash, 0xAB, hash_size);
+    }
+    *pcbHash = hash_size;
+    return TRUE;
+}
+
+BOOL wrap_CryptCATAdminAcquireContext(HCATADMIN *phCatAdmin,
+                                      __UNUSED_PARAM(const GUID *pgSubsystem),
+                                      __UNUSED_PARAM(DWORD dwFlags)) {
+    DWORD error = mock_type(DWORD);
+
+    if (ERROR_SUCCESS != error) {
+        SetLastError(error);
+        return FALSE;
+    }
+    *phCatAdmin = (HCATADMIN)0x3;
+    return TRUE;
+}
+
+HCATINFO wrap_CryptCATAdminEnumCatalogFromHash(__UNUSED_PARAM(HCATADMIN hCatAdmin),
+                                               __UNUSED_PARAM(BYTE *pbHash),
+                                               __UNUSED_PARAM(DWORD cbHash),
+                                               __UNUSED_PARAM(DWORD dwFlags),
+                                               __UNUSED_PARAM(HCATINFO *phPrevCatInfo)) {
+    DWORD error = mock_type(DWORD);
+
+    if (ERROR_SUCCESS != error) {
+        SetLastError(error);
+        return NULL;
+    }
+    return (HCATINFO)0x4;
+}
+
+BOOL wrap_CryptCATAdminReleaseCatalogContext(__UNUSED_PARAM(HCATADMIN hCatAdmin),
+                                             __UNUSED_PARAM(HCATINFO hCatInfo),
+                                             __UNUSED_PARAM(DWORD dwFlags)) {
+    return TRUE;
+}
+
+BOOL wrap_CryptCATAdminReleaseContext(__UNUSED_PARAM(HCATADMIN hCatAdmin), __UNUSED_PARAM(DWORD dwFlags)) {
+    return TRUE;
+}
+
+void expect_CryptCATAdminAcquireContext_call(DWORD error) {
+    will_return(wrap_CryptCATAdminAcquireContext, error);
+}
+
+void expect_CryptCATAdminEnumCatalogFromHash_call(DWORD error) {
+    will_return(wrap_CryptCATAdminEnumCatalogFromHash, error);
 }

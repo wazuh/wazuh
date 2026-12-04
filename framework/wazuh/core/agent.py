@@ -399,6 +399,7 @@ class WazuhDBQueryAgents(WazuhDBQuery):
                 }
             ]
 
+        legacy_filters_as_list = self._drop_passed_values(legacy_filters_as_list)
         self.query_filters += [
             {
                 "value": None if subvalue == "null" else subvalue,
@@ -409,7 +410,6 @@ class WazuhDBQueryAgents(WazuhDBQuery):
             }
             for name, value in legacy_filters_as_list.items()
             for i, subvalue in enumerate(value)
-            if not self._pass_filter(name, subvalue)
         ]
         if self.query_filters:
             # if only traditional filters have been defined, remove last AND from the query.
@@ -623,6 +623,7 @@ class WazuhDBQueryGroup(WazuhDBQuery):
                 }
             ]
 
+        legacy_filters_as_list = self._drop_passed_values(legacy_filters_as_list)
         self.query_filters += [
             {
                 "value": None if subvalue == "null" else subvalue,
@@ -633,7 +634,6 @@ class WazuhDBQueryGroup(WazuhDBQuery):
             }
             for name, value in legacy_filters_as_list.items()
             for i, subvalue in enumerate(value)
-            if not self._pass_filter(name, subvalue)
         ]
 
         if self.query_filters:
@@ -1090,7 +1090,7 @@ class Agent:
         WazuhError(1763)
             If the ID's previous owner still has documents pending deletion in the indexer.
         WazuhError(1765)
-            If the ID is not a positive integer no greater than 2147483647, or is 0.
+            If the ID is not a positive integer no greater than 99999999, or is 0.
         WazuhError(1766)
             If too many agent deletions are still pending in the indexer.
         WazuhInternalError(1772)

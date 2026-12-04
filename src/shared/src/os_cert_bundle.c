@@ -19,18 +19,20 @@
 #include <sys/stat.h>
 
 /*
- * These values were taken from how libcurl looks for the paths at compilation time,
- * here it is modified to be able to support the precompiled deps.
- *
- * https://github.com/curl/curl/blob/5930cb1c465ef5f0de6f1b91a843bb6f0bed1f23/acinclude.m4#L2182
+ * The operating system bundles probed, in order. Kept identical (same paths, same order) to
+ * Utils::systemCaBundle() in src/shared_modules/utils/systemCaBundle.hpp, which the indexer connector
+ * and the configuration validator use: a host whose only bundle one list knows would otherwise pass the
+ * validator and fail here, or the reverse.
  */
 const char* os_ca_bundle_candidates[] = {
-    "/etc/ssl/certs/ca-certificates.crt",       // Debian systems
-    "/etc/pki/tls/certs/ca-bundle.crt",         // Redhat and Mandriva
-    "/usr/share/ssl/certs/ca-bundle.crt",       // RedHat
-    "/usr/local/share/certs/ca-root-nss.crt",   // FreeBSD
-    "/etc/ssl/cert.pem",                        // OpenBSD, FreeBSD, MacOS
-    "/etc/ssl/ca-bundle.pem",                   // SUSE (SLES, openSUSE)
+    "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine
+    "/etc/pki/tls/certs/ca-bundle.crt",                  // RHEL, CentOS, Fedora, Amazon Linux
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", // RHEL family, where the above is a link to it
+    "/etc/ssl/ca-bundle.pem",                            // SUSE
+    "/var/lib/ca-certificates/ca-bundle.pem",            // SUSE, where the above is a link to it
+    "/usr/share/ssl/certs/ca-bundle.crt",                // Old Red Hat
+    "/usr/local/share/certs/ca-root-nss.crt",            // FreeBSD
+    "/etc/ssl/cert.pem",                                 // OpenBSD, FreeBSD, macOS
     NULL
 };
 

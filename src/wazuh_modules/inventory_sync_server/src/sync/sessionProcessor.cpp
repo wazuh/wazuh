@@ -12,6 +12,7 @@
 
 #include "common/jsonMemberNames.hpp"
 #include "common/jsonNestingDepth.hpp"
+#include "common/utf8.hpp"
 #include "indexer/indexerClientSyncAdapter.hpp" // translateCause
 #include "sync/stateIndexAllowlist.hpp"
 #include "sync/syncQueryBuilder.hpp"
@@ -211,7 +212,8 @@ namespace invsync::sync
     }
 
     ProcessOutcome SessionProcessor::stageBulk(const ValidatedSession& session,
-                                               indexer::IIndexerConnectorSync& connector) const
+                                               indexer::IIndexerConnectorSync& connector,
+                                               indexer::UnchangedDocument unchanged) const
     {
         const auto* payload = session.session->payload_as_SyncData();
 
@@ -296,6 +298,22 @@ namespace invsync::sync
                     LOGFN_WARN(logFn(),
                                "Skipping bulk entry for agent %s: DataValue is missing the required 'id' field.",
                                session.agentId.c_str());
+                }
+                ++skipped;
+                continue;
+            }
+
+            // D36: the id goes into the bulk action line escaped but not validated, and the indexer
+            // refuses a request whose JSON is not UTF-8 -- the same shared failure D27 describes.
+            // Only the agent's part is asked: the cluster name and the agent id are the manager's.
+            if (!common::isValidUtf8(viewOf(value->id())))
+            {
+                if (skipLog.first(9))
+                {
+                    LOGFN_WARN(logFn(),
+                               "Skipping bulk entry for agent %s: its id '%s' is not valid UTF-8.",
+                               session.agentId.c_str(),
+                               forLog(viewOf(value->id())).c_str());
                 }
                 ++skipped;
                 continue;
@@ -426,7 +444,7 @@ namespace invsync::sync
                 // state.document_version); 0/absent uses plain indexing (as in the 5.0 facade).
                 if (const auto version = value->version(); version > 0)
                 {
-                    connector.bulkIndex(elementId, rawIndex, dataString, std::to_string(version));
+                    connector.bulkIndex(elementId, rawIndex, dataString, std::to_string(version), unchanged);
                 }
                 else
                 {

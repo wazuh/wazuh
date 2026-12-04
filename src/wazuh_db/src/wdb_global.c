@@ -2002,18 +2002,37 @@ int wdb_global_restore_backup(wdb_t** wdb, char* snapshot, bool save_pre_restore
         snprintf(global_tmp_path, OS_SIZE_256, "%s/%s.db.back", WDB2_DIR, WDB_GLOB_NAME);
 
         if (!w_uncompress_gzfile(backup_to_restore_path, global_tmp_path)) {
-            // Preparing DB for restoration.
+            // What was decompressed is put in use only if it is a database: a snapshot that was cut
+            // or is another kind of file decompresses without an error.
+            if (!wdb_is_global_database(global_tmp_path)) {
+                merror("Snapshot %s does not hold a Global database. Backup restore stopped.", backup_to_restore_path);
+                unlink(global_tmp_path);
+                snprintf(output, OS_MAXSTR + 1, "err Snapshot is not a Global database");
+                result = OS_INVALID;
+                goto end;
+            }
 
-            wdb_close(*wdb, true);
-            unlink(global_path);
+            // Preparing DB for restoration. The file is replaced only once the handle is closed:
+            // an open handle would keep reading and writing the database being replaced.
+            if (wdb_close(*wdb, true) != OS_SUCCESS) {
+                merror("Closing %s to restore a snapshot failed. Backup restore stopped.", global_path);
+                unlink(global_tmp_path);
+                snprintf(output, OS_MAXSTR + 1, "err Cannot close Global database");
+                result = OS_INVALID;
+                goto end;
+            }
 
-            // The cached global group hash describes the database just removed: drop it whether
+            // The cached global group hash describes the database that was open: drop it whether
             // or not the rename below succeeds, so the next request recalculates it from the file
             // that is actually opened next.
             wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_CLEAR, NULL);
 
+            // rename() replaces the database in one step. The current file is not removed first:
+            // when the rename fails it is still there, and the next request opens it again.
             if (rename(global_tmp_path, global_path) != OS_SUCCESS) {
                 merror("Renaming %s to %s: %s", global_tmp_path, global_path, strerror(errno));
+                unlink(global_tmp_path);
+                snprintf(output, OS_MAXSTR + 1, "err Cannot replace Global database");
                 result = OS_INVALID;
             }
             else {
@@ -2022,6 +2041,7 @@ int wdb_global_restore_backup(wdb_t** wdb, char* snapshot, bool save_pre_restore
             }
         } else {
             mdebug1("Failed during backup decompression");
+            unlink(global_tmp_path);
             snprintf(output, OS_MAXSTR + 1, "err Failed during backup decompression");
             result = OS_INVALID;
         }

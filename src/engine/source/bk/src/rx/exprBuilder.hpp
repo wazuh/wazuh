@@ -164,6 +164,14 @@ private:
                             fmt::format(R"([{}] -> Failure: operation throw exception.)", name);
                         *result = base::result::makeFailure(result->payload(), errorMsg);
                     }
+                    catch (...)
+                    {
+                        // Not a std::exception: left uncaught it ends the stream, and with it the process.
+                        bk::detail::logTermFailure(name, "unknown exception", result->payload());
+                        const std::string errorMsg =
+                            fmt::format(R"([{}] -> Failure: operation throw exception.)", name);
+                        *result = base::result::makeFailure(result->payload(), errorMsg);
+                    }
 
                     // TODO: should we allow to not include tracer?
                     if (tracer != nullptr)

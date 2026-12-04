@@ -192,7 +192,7 @@ Then, for every unit registered with a `Range`, `load()` resolves the effective 
 (environment variable, else file, else default) and throws `std::runtime_error` when it is outside the range:
 `Invalid value for key '<key>' from the <source>: '<value>'. Allowed range: <min> to <max>.`, `<source>` being
 `internal options file` or `environment variable '<VAR>'`. The ranges are registered once, in the `Conf`
-constructor, and are the only copy: `main.cpp` no longer checks them, and both a start and `wazuh-manager-analysisd -t`
+constructor, and are the only copy: `main.cpp` does not check them, and both a start and `wazuh-manager-analysisd -t`
 call `load()`, so `-t` (and `wazuh-manager-control check`, which runs it) refuses every value a start would refuse.
 A range is checked even when the module that reads the key is disabled.
 

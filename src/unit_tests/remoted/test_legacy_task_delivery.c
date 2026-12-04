@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "remoted.h"
 #include "legacy_task_delivery.h"
@@ -39,12 +40,27 @@ typedef enum {
 
 bool legacy_task_agent_is_pre_v5(const char *agent_id, char **out_version);
 agent_version_check_t agent_meta_check_version(const char *agent_id_str, const char *min_version, char **out_version);
-legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response);
+legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response, const struct timespec *started);
+
+/* One attempt of a delivery that starts now. */
+static legacy_task_push_result_t deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response) {
+    struct timespec started;
+
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    return legacy_task_deliver_remote_upgrade(agent_id, task_id, payload_obj, is_last_attempt, out_no_response, &started);
+}
 void legacy_upgrade_poll_cycle(void);
 void legacy_task_drain_clear_upgrade_replies(time_t deadline);
 bool legacy_task_retry_list_contains(const char *task_id);
 void legacy_task_retry_list_add(const char *agent_id, const char *task_id, const char *payload_json, time_t deferred_at);
 void legacy_task_retry_list_purge_expired(void);
+legacy_task_push_result_t legacy_task_attempt_delivery(const char *agent_id, const char *task_id, const cJSON *payload_json, bool *out_no_response);
+bool legacy_task_valid_wpk_name(const char *name);
+
+/* The total time one delivery may take: a variable in legacy_task_delivery.c so a test can make
+ * every delivery overdue (0). Must match LEGACY_TASK_DELIVERY_MAX_SEC there. */
+extern long legacy_task_delivery_max_sec;
+#define LEGACY_TASK_DELIVERY_MAX_SEC 1800
 
 /* Must match the ack-reply constants in legacy_task_delivery.c. */
 #define LEGACY_TASK_ACK_LIST_MAX_SIZE 1024
@@ -117,6 +133,7 @@ static int test_teardown(void **state) {
     keys.keysize = 0;
     logr.legacy_ca_delivery = false;
     logr.https.ca_certificate = NULL;
+    legacy_task_delivery_max_sec = LEGACY_TASK_DELIVERY_MAX_SEC;
     // Free anything a test left un-drained (checked under ASan/LeakSanitizer).
     legacy_task_delivery_teardown();
     return 0;
@@ -351,7 +368,7 @@ static void test_deliver_success(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("030", "t-030", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("030", "t-030", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     assert_false(no_response);
     cJSON_Delete(payload);
 }
@@ -397,7 +414,7 @@ static void test_deliver_write_step_chunks_large_file(void **state) {
 
     cJSON *payload = build_payload("big.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("031", "t-031", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("031", "t-031", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     assert_false(no_response);
     cJSON_Delete(payload);
 
@@ -418,7 +435,7 @@ static void test_deliver_fails_on_lock_restart_no_further_steps(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("032", "t-032", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("032", "t-032", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     // A true no-ack: must propagate so the caller can defer this task to legacy_task_retry_list
     // instead of spending its whole in-cycle attempt budget on it.
     assert_true(no_response);
@@ -452,7 +469,7 @@ static void test_deliver_fails_on_write_step_no_retry(void **state) {
     // (proven separately at the poll-cycle level) is what retries a RETRYABLE result.
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("033", "t-033", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("033", "t-033", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     assert_true(no_response);
     cJSON_Delete(payload);
 
@@ -488,7 +505,7 @@ static void test_deliver_fails_on_sha1_mismatch_no_upgrade_step(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("034", "t-034", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("034", "t-034", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     // A sha1 mismatch is a rejection (the agent answered), not a no-response.
     assert_false(no_response);
     cJSON_Delete(payload);
@@ -506,7 +523,7 @@ static void test_deliver_fails_on_open_step(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("035", "t-035", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("035", "t-035", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     assert_true(no_response);
     cJSON_Delete(payload);
 
@@ -536,7 +553,7 @@ static void test_deliver_open_step_not_ready_backs_off(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("036", "t-036", payload, false, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("036", "t-036", payload, false, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     // A structured rejection (the agent answered), not a no-response.
     assert_false(no_response);
     cJSON_Delete(payload);
@@ -557,7 +574,7 @@ static void test_deliver_open_step_malformed_response_backs_off(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("036b", "t-036b", payload, false, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("036b", "t-036b", payload, false, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     // A malformed-but-present response is not a no-response: the agent did answer, just not in JSON.
     assert_false(no_response);
     cJSON_Delete(payload);
@@ -589,7 +606,7 @@ static void test_deliver_fails_on_close_step(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("036", "t-036", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("036", "t-036", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     assert_true(no_response);
     cJSON_Delete(payload);
 
@@ -627,7 +644,7 @@ static void test_deliver_fails_on_upgrade_exit_nonzero(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("037", "t-037", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
+    assert_int_equal(deliver_remote_upgrade("037", "t-037", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
     assert_false(no_response);
     cJSON_Delete(payload);
 }
@@ -646,8 +663,142 @@ static void test_deliver_fails_on_invalid_payload_is_permanent(void **state) {
     // "installer" is intentionally omitted.
 
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("038", "t-038", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
+    assert_int_equal(deliver_remote_upgrade("038", "t-038", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
     assert_false(no_response);
+    cJSON_Delete(payload);
+}
+
+/* The WPK of a task is a bare file name ending in ".wpk": the same name is a path component on this
+ * host and on the agent. */
+static void test_valid_wpk_name(void **state) {
+    (void) state;
+
+    char name_255[256];
+    char name_256[257];
+
+    memset(name_255, 'a', 251);
+    memcpy(name_255 + 251, ".wpk", 5);
+    memset(name_256, 'a', 252);
+    memcpy(name_256 + 252, ".wpk", 5);
+
+    assert_true(legacy_task_valid_wpk_name("wazuh_agent_v5.0.0_linux_x86_64.wpk"));
+    assert_true(legacy_task_valid_wpk_name("a.wpk"));
+    assert_true(legacy_task_valid_wpk_name(name_255));
+
+    assert_false(legacy_task_valid_wpk_name(NULL));
+    assert_false(legacy_task_valid_wpk_name(""));
+    assert_false(legacy_task_valid_wpk_name(".wpk"));
+    assert_false(legacy_task_valid_wpk_name(".hidden.wpk"));
+    assert_false(legacy_task_valid_wpk_name("agent.tar"));
+    assert_false(legacy_task_valid_wpk_name("agent.wpk.sh"));
+    assert_false(legacy_task_valid_wpk_name("../agent.wpk"));
+    assert_false(legacy_task_valid_wpk_name("dir/agent.wpk"));
+    assert_false(legacy_task_valid_wpk_name("/etc/agent.wpk"));
+    assert_false(legacy_task_valid_wpk_name("agent wpk.wpk"));
+    assert_false(legacy_task_valid_wpk_name("agent\n.wpk"));
+
+    assert_false(legacy_task_valid_wpk_name(name_256));
+}
+
+/* A task whose wpk_file is not such a name is not delivered and not retried: no step is sent and no
+ * local file is opened (neither is queued, so either call would fail the test). */
+static void test_deliver_fails_on_wpk_name_that_is_a_path_is_permanent(void **state) {
+    (void) state;
+
+    const char *names[] = {"../../etc/wazuh-manager/client.keys", "dir/agent.wpk", "agent.tar"};
+
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        expect_any(__wrap__merror, formatted_msg); // "the WPK of task ... is not a file name ..."
+
+        cJSON *payload = build_payload(names[i], "abc123", "upgrade.sh");
+        bool no_response = false;
+        assert_int_equal(deliver_remote_upgrade("040", "t-040", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
+        assert_false(no_response);
+        cJSON_Delete(payload);
+    }
+}
+
+/* A transfer that is over the total time allowed stops before its next chunk and is reported like
+ * an agent that stopped answering, so the caller defers the task. */
+static void test_deliver_overdue_transfer_is_deferred(void **state) {
+    (void) state;
+
+    FILE *fake_file = tmpfile();
+    assert_non_null(fake_file);
+
+    legacy_task_delivery_max_sec = 0; // every delivery is overdue at its first check
+
+    expect_any(__wrap__minfo, formatted_msg); // "delivering remote_upgrade task..."
+
+    expect_req_step("ok ", 0);                                    // lock_restart
+    expect_req_step("{\"error\":0,\"message\":\"ok\"}", 0);       // open
+
+    expect_string(__wrap_wfopen, path, "var/upgrade/wazuh_agent.wpk");
+    expect_string(__wrap_wfopen, mode, "rb");
+    will_return(__wrap_wfopen, fake_file);
+
+    expect_fread("hello", 5);
+    expect_any(__wrap__mwarn, formatted_msg); // "the transfer of ... took over 0 seconds, deferring it"
+    expect_fclose(fake_file, 0);
+
+    // No 'write' step is queued: sending the chunk would exhaust the mock queue.
+    cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
+    bool no_response = false;
+    assert_int_equal(deliver_remote_upgrade("041", "t-041", payload, false, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_true(no_response);
+    cJSON_Delete(payload);
+}
+
+/* The time allowed is the delivery's: an attempt that begins when most of it is already spent stops
+ * at the chunk where it runs out, with the default bound. */
+static void test_deliver_later_attempt_is_held_to_the_start_of_the_delivery(void **state) {
+    (void) state;
+
+    FILE *fake_file = tmpfile();
+    assert_non_null(fake_file);
+
+    struct timespec started;
+    clock_gettime(CLOCK_MONOTONIC, &started);
+    started.tv_sec -= LEGACY_TASK_DELIVERY_MAX_SEC; // an earlier attempt used all of it
+
+    expect_any(__wrap__minfo, formatted_msg); // "delivering remote_upgrade task..."
+
+    expect_req_step("ok ", 0);                                    // lock_restart
+    expect_req_step("{\"error\":0,\"message\":\"ok\"}", 0);       // open
+
+    expect_string(__wrap_wfopen, path, "var/upgrade/wazuh_agent.wpk");
+    expect_string(__wrap_wfopen, mode, "rb");
+    will_return(__wrap_wfopen, fake_file);
+
+    expect_fread("hello", 5);
+    expect_any(__wrap__mwarn, formatted_msg); // "the transfer of ... took over 1800 seconds, deferring it"
+    expect_fclose(fake_file, 0);
+
+    // No 'write' step is queued: sending the chunk would exhaust the mock queue.
+    cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
+    bool no_response = false;
+    assert_int_equal(legacy_task_deliver_remote_upgrade("041b", "t-041b", payload, false, &no_response, &started), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_true(no_response);
+    cJSON_Delete(payload);
+}
+
+/* The total covers every attempt: after a rejection no new attempt starts once it is spent, and the
+ * task is deferred instead of given up. */
+static void test_attempt_delivery_overdue_starts_no_new_attempt(void **state) {
+    (void) state;
+
+    legacy_task_delivery_max_sec = 0;
+
+    expect_any(__wrap__minfo, formatted_msg);  // "delivering remote_upgrade task..."
+    expect_req_step("err busy", 0);            // lock_restart rejected: retryable, and answered
+    expect_any(__wrap__mdebug1, formatted_msg); // "'lock_restart' step failed, aborting push"
+    expect_any(__wrap__mwarn, formatted_msg);  // "task ... took over 0 seconds, deferring it"
+
+    // One attempt only is queued: a second would exhaust the mock queue.
+    cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
+    bool no_response = false;
+    assert_int_equal(legacy_task_attempt_delivery("042", "t-042", payload, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_true(no_response);
     cJSON_Delete(payload);
 }
 
@@ -670,7 +821,7 @@ static void test_deliver_fails_on_local_wpk_file_missing_is_permanent(void **sta
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("039", "t-039", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
+    assert_int_equal(deliver_remote_upgrade("039", "t-039", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
     assert_false(no_response);
     cJSON_Delete(payload);
 
@@ -711,7 +862,7 @@ static void test_deliver_fails_on_upgrade_step_no_ack_is_permanent_not_retryable
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("039b", "t-039b", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
+    assert_int_equal(deliver_remote_upgrade("039b", "t-039b", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
     // Critical invariant: the 'upgrade' step's lost ack must NEVER be reported as a no-response --
     // out_no_response is passed as NULL internally for this one step specifically, precisely so it
     // can never be redirected to legacy_task_retry_list (retrying risks a double install).
@@ -766,7 +917,7 @@ static void test_ca_disabled_emits_no_extra_steps(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("040", "t-040", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("040", "t-040", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -784,7 +935,7 @@ static void test_ca_skipped_when_target_below_5x(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v4.14.5");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("041", "t-041", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("041", "t-041", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -803,7 +954,7 @@ static void test_ca_sent_when_target_version_absent(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh"); // no wpk_version key
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("042", "t-042", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("042", "t-042", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -820,7 +971,7 @@ static void test_ca_sent_when_target_version_unparseable(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "nightly-build");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("043", "t-043", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("043", "t-043", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -864,7 +1015,7 @@ static void test_ca_reads_the_configured_path(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("044", "t-044", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("044", "t-044", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -892,7 +1043,7 @@ static void test_ca_file_missing_continues_the_upgrade(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("045", "t-045", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("045", "t-045", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -917,7 +1068,7 @@ static void test_ca_export_capacity_too_small_continues_the_upgrade(void **state
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("052", "t-052", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("052", "t-052", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     // The CA's own refusal must never re-classify the task: the WPK is going ahead on the next step.
     assert_false(no_response);
     cJSON_Delete(payload);
@@ -942,7 +1093,7 @@ static void test_ca_file_without_certificate_block_is_refused(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("046", "t-046", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("046", "t-046", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -965,7 +1116,7 @@ static void test_ca_file_truncated_pem_is_refused(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("047", "t-047", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("047", "t-047", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -987,7 +1138,7 @@ static void test_ca_not_sent_when_it_does_not_sign_the_leaf(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("048", "t-048", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("048", "t-048", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -1017,7 +1168,7 @@ static void test_ca_sent_when_signing_status_is_unknown(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("049", "t-049", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("049", "t-049", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -1057,7 +1208,7 @@ static void test_ca_sha1_mismatch_retries_then_truncates(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("050", "t-050", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("050", "t-050", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     // The CA's own failure must never leak into the task's result -- a RETRYABLE here would make the
     // caller re-stream the whole WPK to fix a two-kilobyte transfer.
     assert_false(no_response);
@@ -1086,7 +1237,7 @@ static void test_ca_no_response_breaks_early_and_skips_truncate(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("051", "t-051", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("051", "t-051", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     // The CA's no-response must NOT propagate: doing so would defer the task to
     // legacy_task_retry_list and re-deliver an upgrade the agent has already been told to run.
     assert_false(no_response);
@@ -2224,7 +2375,7 @@ static void test_deliver_rejection_message_newlines_are_escaped(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("060", "t-060", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("060", "t-060", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     cJSON_Delete(payload);
 }
 
@@ -2256,7 +2407,7 @@ static void test_deliver_sha1_mismatch_newlines_are_escaped(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("061", "t-061", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
+    assert_int_equal(deliver_remote_upgrade("061", "t-061", payload, true, &no_response), LEGACY_TASK_PUSH_RETRYABLE);
     cJSON_Delete(payload);
 }
 
@@ -2275,7 +2426,7 @@ static void test_deliver_exit_status_newlines_are_escaped(void **state) {
 
     cJSON *payload = build_payload("wazuh_agent.wpk", "abc123", "upgrade.sh");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("062", "t-062", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
+    assert_int_equal(deliver_remote_upgrade("062", "t-062", payload, true, &no_response), LEGACY_TASK_PUSH_PERMANENT);
     cJSON_Delete(payload);
 }
 
@@ -2313,7 +2464,7 @@ static void test_ca_sha1_mismatch_newlines_are_escaped(void **state) {
 
     cJSON *payload = build_payload_versioned("wazuh_agent.wpk", "abc123", "upgrade.sh", "v5.0.0");
     bool no_response = false;
-    assert_int_equal(legacy_task_deliver_remote_upgrade("063", "t-063", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
+    assert_int_equal(deliver_remote_upgrade("063", "t-063", payload, true, &no_response), LEGACY_TASK_PUSH_SUCCESS);
     cJSON_Delete(payload);
 }
 
@@ -2336,6 +2487,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_deliver_fails_on_upgrade_exit_nonzero, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_deliver_fails_on_invalid_payload_is_permanent, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_deliver_fails_on_local_wpk_file_missing_is_permanent, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_valid_wpk_name, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_deliver_fails_on_wpk_name_that_is_a_path_is_permanent, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_deliver_overdue_transfer_is_deferred, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_deliver_later_attempt_is_held_to_the_start_of_the_delivery, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_attempt_delivery_overdue_starts_no_new_attempt, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_deliver_fails_on_upgrade_step_no_ack_is_permanent_not_retryable, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_ca_disabled_emits_no_extra_steps, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_ca_skipped_when_target_below_5x, test_setup, test_teardown),

@@ -226,6 +226,7 @@ static void test_build_request_minimal_body(void **state) {
     assert_null(cJSON_GetObjectItem(body, "ip"));
     assert_null(cJSON_GetObjectItem(body, "key_hash"));
     assert_null(request.password);
+    assert_string_equal(request.agent_name, "test-agent");
 
     cJSON_Delete(body);
     w_enroll_request_destroy(&request);
@@ -393,7 +394,7 @@ static void test_process_response_no_http_status_is_transport_error(void **state
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment request could not be sent: transport or configuration error.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_TRANSPORT);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_TRANSPORT);
 }
 
 static void test_process_response_transport_error_names_the_cause(void **state) {
@@ -408,7 +409,7 @@ static void test_process_response_transport_error_names_the_cause(void **state) 
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment request could not be sent: (60) SSL peer certificate or SSH remote key was not OK.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_TRANSPORT);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_TRANSPORT);
 }
 
 static void test_process_response_400_is_invalid_request(void **state) {
@@ -418,7 +419,7 @@ static void test_process_response_400_is_invalid_request(void **state) {
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager: invalid request.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_INVALID_REQUEST);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_INVALID_REQUEST);
 }
 
 /* A 401 with no readable class is the fail-safe case: retry, never touch the credential
@@ -432,7 +433,7 @@ static void test_process_response_401_without_a_class_is_retryable(void **state)
                   "Enrollment rejected by the manager: invalid or missing authentication, with no "
                   "failure class named. Retrying without changing the credential.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* #39064: /enroll nests its error envelope, so the class is at error.code -- NOT the top-level
@@ -444,7 +445,7 @@ static void test_process_response_401_reads_the_class_from_the_nested_envelope(v
     set_error_body(&result, 401, "\"unknown_agent\"", "no such agent");
 
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_IDENTITY_GONE);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_IDENTITY_GONE);
 
     /* The flat shape the other endpoints use must NOT be read here: it is not what /enroll sends,
      * and accepting it would mean trusting a body this endpoint never produces. */
@@ -452,7 +453,7 @@ static void test_process_response_401_reads_the_class_from_the_nested_envelope(v
     flat.http_code = 401;
     strncpy(flat.body, "{\"error\":\"nope\",\"code\":\"unknown_agent\"}", sizeof(flat.body) - 1);
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&flat, NULL), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&flat, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* unknown_agent is the ONLY class that may cost an identity, and on /enroll it can only come from
@@ -466,7 +467,7 @@ static void test_process_response_401_unknown_agent_is_identity_gone(void **stat
                   "The manager does not know the agent this re-enrollment was signed for: agent not "
                   "found. The stored re-enrollment secret is no longer usable.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_IDENTITY_GONE);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_IDENTITY_GONE);
 }
 
 /* invalid_signature never re-enrolls -- a new identity fixes none of what it reports -- but it is
@@ -484,7 +485,7 @@ static void test_process_response_401_invalid_signature_retries_without_re_enrol
                   "signature. This will keep failing until the credential is corrected on the "
                   "manager; the agent is keeping the one it has and retrying.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* Only the 401s that refuse the token itself stop the loop; no other class does. */
@@ -515,7 +516,7 @@ static void test_process_response_no_other_401_class_is_fatal(void **state) {
         } else {
             expect_any(__wrap__minfo, formatted_msg);
         }
-        assert_int_not_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_AUTH_FATAL);
+        assert_int_not_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_FATAL);
     }
 }
 
@@ -535,7 +536,7 @@ static void test_process_response_401_other_classes_are_retryable(void **state) 
         set_error_body(&result, 401, quoted, "refused");
 
         expect_any(__wrap__minfo, formatted_msg);
-        assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_AUTH_RETRY);
+        assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
     }
 }
 
@@ -549,14 +550,14 @@ static void test_process_response_401_token_expired_or_revoked_is_fatal(void **s
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment token AAECAwQFBgcICQoLDA0ODw has expired (token_expired). A new "
                   "enrollment token is needed.");
-    assert_int_equal(w_enrollment_process_response(&result, "AAECAwQFBgcICQoLDA0ODw"),
+    assert_int_equal(w_enrollment_process_response(&result, "AAECAwQFBgcICQoLDA0ODw", NULL),
                      W_ENROLL_ERR_AUTH_FATAL);
 
     set_error_body(&result, 401, "\"token_revoked\"", "Invalid client authentication");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment token AAECAwQFBgcICQoLDA0ODw was revoked (token_revoked). A new "
                   "enrollment token is needed.");
-    assert_int_equal(w_enrollment_process_response(&result, "AAECAwQFBgcICQoLDA0ODw"),
+    assert_int_equal(w_enrollment_process_response(&result, "AAECAwQFBgcICQoLDA0ODw", NULL),
                      W_ENROLL_ERR_AUTH_FATAL);
 }
 
@@ -634,7 +635,7 @@ static void test_process_response_403_with_an_authd_code_is_fatal(void **state) 
         set_error_body(&result, 403, code, "token refused");
 
         expect_any(__wrap__merror, formatted_msg);
-        assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_AUTH_FATAL);
+        assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_FATAL);
     }
 }
 
@@ -650,7 +651,7 @@ static void test_process_response_403_names_the_refused_token(void **state) {
                   "Enrollment token AAECAwQFBgcICQoLDA0ODw has no uses left (code 9024). A new "
                   "enrollment token is needed.");
 
-    assert_int_equal(w_enrollment_process_response(&result, "AAECAwQFBgcICQoLDA0ODw"),
+    assert_int_equal(w_enrollment_process_response(&result, "AAECAwQFBgcICQoLDA0ODw", NULL),
                      W_ENROLL_ERR_AUTH_FATAL);
 }
 
@@ -665,7 +666,7 @@ static void test_process_response_403_without_a_token_id_still_reads(void **stat
                   "Enrollment token (id unknown) is unknown to the manager or was revoked (code 9022). "
                   "A new enrollment token is needed.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_AUTH_FATAL);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_FATAL);
 }
 
 /* Only a kid that IS a token id is named. A re-enrollment bearer's kid is the agent's own id, and
@@ -686,7 +687,7 @@ static void test_process_response_403_never_names_an_agent_id_as_a_token(void **
                       "Enrollment token (id unknown) has expired (code 9023). A new enrollment token "
                       "is needed.");
 
-        assert_int_equal(w_enrollment_process_response(&result, not_token_ids[i]),
+        assert_int_equal(w_enrollment_process_response(&result, not_token_ids[i], NULL),
                          W_ENROLL_ERR_AUTH_FATAL);
     }
 }
@@ -703,7 +704,7 @@ static void test_process_response_403_is_disabled_not_an_error(void **state) {
      * be able to tell this apart from a transport hiccup (#38465 R12). */
     expect_string(__wrap__minfo, formatted_msg, "Enrollment is disabled on the manager.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_DISABLED);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_DISABLED);
 }
 
 /* With <verification_mode>full</verification_mode> the HTTPS server refuses a connection whose
@@ -720,7 +721,7 @@ static void test_process_response_403_flat_certificate_mismatch_is_not_disabled(
                   "Enrollment rejected by the manager (HTTP 403): Client certificate does not "
                   "match the peer address.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_FORBIDDEN);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_FORBIDDEN);
 }
 
 /* "Disabled" needs the manager to say so. A 403 with no readable body -- a proxy in between, a
@@ -733,7 +734,7 @@ static void test_process_response_403_without_a_body_is_not_disabled(void **stat
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager (HTTP 403): no reason given.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_FORBIDDEN);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_FORBIDDEN);
 }
 
 /* A nested envelope whose code is missing is not the disabled marker either: only code 0 is. */
@@ -745,7 +746,7 @@ static void test_process_response_403_nested_without_a_code_is_not_disabled(void
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager (HTTP 403): Forbidden.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_FORBIDDEN);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_FORBIDDEN);
 }
 
 /* The flat top-level `code` is the HTTP status repeated, not an authd code: a flat body carrying
@@ -758,7 +759,7 @@ static void test_process_response_403_flat_code_is_not_an_authd_code(void **stat
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager (HTTP 403): Forbidden.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_FORBIDDEN);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_FORBIDDEN);
 }
 
 /* A nested 403 with a code this agent does not know is not "disabled" either, and the code is
@@ -771,7 +772,7 @@ static void test_process_response_403_unknown_code_is_logged_with_it(void **stat
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager (HTTP 403, code 9099): Refused.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_FORBIDDEN);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_FORBIDDEN);
 }
 
 /* A prefix mismatch is reported here or nowhere: on a fresh install the /control
@@ -786,7 +787,7 @@ static void test_process_response_404_names_the_configured_path(void **state) {
                   "configured path '/'. The path in <endpoint> must match the global prefix "
                   "the manager serves.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 /* The transport's own answer to an unknown route is a flat {"error":"not_found"}: a token, not a
@@ -802,7 +803,7 @@ static void test_process_response_404_router_body_is_not_a_reason(void **state) 
                   "configured path '/'. The path in <endpoint> must match the global prefix "
                   "the manager serves.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 /* w_enrollment_parse_error() is what wazuh-agent-auth's "The manager said:" line comes from, so
@@ -891,7 +892,7 @@ static void test_process_response_409_is_duplicate(void **state) {
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment rejected by the manager: duplicate agent.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 /* A possibly-applied earlier attempt (no answer, or 503/-2) changes how the next refusal reads. */
@@ -913,6 +914,29 @@ static void test_process_response_409_is_duplicate(void **state) {
     "An earlier attempt with this token timed out or got no answer. It most likely registered this " \
     "agent and used the token's last use. Delete the agent on the manager before enrolling again " \
     "with a new enrollment token."
+#define UNREADABLE_CLAUSE "got an answer from the manager that could not be read"
+#define UNSTORED_CLAUSE \
+    "got a credential from the manager that the agent could not store (see the earlier error in ossec.log)"
+#define LOST_ROTATION_ANSWERED_MSG(clause) \
+    "Re-enrollment was refused for this agent's own credential after an earlier attempt " clause ". The " \
+    "manager most likely applied that attempt and rotated the credential when it answered, so the stored " \
+    "one is stale. The agent keeps retrying, and every retry will be refused until this agent is deleted " \
+    "on the manager and enrolled again with a new enrollment token."
+#define LOST_TOKEN_REGISTRATION_CAUSE_MSG(clause) \
+    "Enrollment was refused as a duplicate after an earlier attempt in this start " clause ". The manager " \
+    "most likely registered this agent from that attempt. The agent keeps retrying with the same " \
+    "enrollment token; delete the agent on the manager so a retry can succeed."
+#define LOST_KEYLESS_REGISTRATION_CAUSE_MSG(clause) \
+    "Enrollment was refused as a duplicate after an earlier attempt in this start " clause ". The manager " \
+    "most likely registered this agent from that attempt, unless another agent already uses this name or " \
+    "address. The agent keeps retrying; if the agent the manager lists under this name has never " \
+    "connected, delete it so a retry can succeed."
+#define LOST_KEYLESS_REGISTRATION_MSG LOST_KEYLESS_REGISTRATION_CAUSE_MSG("timed out or got no answer")
+#define LOST_TOKEN_USE_CAUSE_MSG(clause) \
+    "An earlier attempt with this token " clause ". It most likely registered this agent and used the " \
+    "token's last use. Delete the agent on the manager before enrolling again with a new enrollment token."
+#define TOKEN_USE_EXHAUSTED_MSG \
+    "Enrollment token " TEST_TOKEN_KID " has no uses left (code 9024). A new enrollment token is needed."
 #define GENERIC_DUPLICATE_MSG "Enrollment rejected by the manager: duplicate agent. Duplicate name"
 #define GENERIC_SIGNATURE_MSG \
     "Enrollment rejected by the manager: the credential's signature was refused: Invalid client " \
@@ -921,13 +945,23 @@ static void test_process_response_409_is_duplicate(void **state) {
 #define TEST_TOKEN_KID "AAAAAAAAAAAAAAAAAAAAAA"
 #define OTHER_TOKEN_KID "BBBBBBBBBBBBBBBBBBBBBB"
 
-static void note_timed_out_attempt(const char *kid) {
+static void note_timed_out_attempt(const char *kid, const char *name) {
     hc_enroll_result_t lost = {0};
 
     lost.request_sent = true;
     strncpy(lost.transport_error, "(28) Timeout was reached", sizeof(lost.transport_error) - 1);
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&lost, kid), W_ENROLL_ERR_TRANSPORT);
+    assert_int_equal(w_enrollment_process_response(&lost, kid, name), W_ENROLL_ERR_TRANSPORT);
+}
+
+/* A 200 that is not JSON: the manager applied the attempt and the agent cannot read the result. */
+static void note_unreadable_answer(const char *kid, const char *name) {
+    hc_enroll_result_t unusable = {0};
+
+    unusable.http_code = 200;
+    strncpy(unusable.body, "not json", sizeof(unusable.body) - 1);
+    expect_string(__wrap__merror, formatted_msg, "Enrollment response is not valid JSON.");
+    assert_int_equal(w_enrollment_process_response(&unusable, kid, name), W_ENROLL_ERR_SERVER);
 }
 
 static void note_unsent_failure(const char *kid, const char *error) {
@@ -935,18 +969,18 @@ static void note_unsent_failure(const char *kid, const char *error) {
 
     strncpy(unsent.transport_error, error, sizeof(unsent.transport_error) - 1);
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&unsent, kid), W_ENROLL_ERR_TRANSPORT);
+    assert_int_equal(w_enrollment_process_response(&unsent, kid, NULL), W_ENROLL_ERR_TRANSPORT);
 }
 
 static void test_lost_answer_then_invalid_signature_explains_the_rotation(void **state) {
     (void)state;
     hc_enroll_result_t result = {0};
 
-    note_timed_out_attempt("001");
+    note_timed_out_attempt("001", NULL);
     set_error_body(&result, 401, "\"invalid_signature\"", "Invalid client authentication");
 
     expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_MSG);
-    assert_int_equal(w_enrollment_process_response(&result, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 static void test_invalid_signature_without_a_lost_answer_keeps_the_generic_advice(void **state) {
@@ -959,7 +993,7 @@ static void test_invalid_signature_without_a_lost_answer_keeps_the_generic_advic
                   "Enrollment rejected by the manager: the credential's signature was refused: Invalid "
                   "client authentication. This will keep failing until the credential is corrected on "
                   "the manager; the agent is keeping the one it has and retrying.");
-    assert_int_equal(w_enrollment_process_response(&result, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 static void test_a_request_that_never_left_the_agent_is_not_a_lost_answer(void **state) {
@@ -968,12 +1002,12 @@ static void test_a_request_that_never_left_the_agent_is_not_a_lost_answer(void *
     hc_enroll_result_t result = {0};
 
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&never_sent, NULL), W_ENROLL_ERR_TRANSPORT);
+    assert_int_equal(w_enrollment_process_response(&never_sent, NULL, NULL), W_ENROLL_ERR_TRANSPORT);
 
     set_error_body(&result, 409, "9030", "Re-enrollment already in progress");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: duplicate agent. Re-enrollment already in progress");
-    assert_int_equal(w_enrollment_process_response(&result, "001"), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 static void test_outcome_unknown_503_then_pending_rotation_is_explained(void **state) {
@@ -983,11 +1017,11 @@ static void test_outcome_unknown_503_then_pending_rotation_is_explained(void **s
 
     set_error_body(&unknown, 503, "-2", "Enrollment outcome unknown");
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&unknown, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&unknown, "001", NULL), W_ENROLL_ERR_SERVER);
 
     set_error_body(&pending, 409, "9030", "Re-enrollment already in progress");
     expect_string(__wrap__merror, formatted_msg, ROTATION_PENDING_MSG);
-    assert_int_equal(w_enrollment_process_response(&pending, "001"), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&pending, "001", NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 static void test_503_that_never_reached_authd_is_not_a_lost_answer(void **state) {
@@ -997,12 +1031,12 @@ static void test_503_that_never_reached_authd_is_not_a_lost_answer(void **state)
 
     set_error_body(&unavailable, 503, "-1", "Enrollment service temporarily unavailable");
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&unavailable, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&unavailable, "001", NULL), W_ENROLL_ERR_SERVER);
 
     set_error_body(&pending, 409, "9030", "Re-enrollment already in progress");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: duplicate agent. Re-enrollment already in progress");
-    assert_int_equal(w_enrollment_process_response(&pending, "001"), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&pending, "001", NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 static void test_lost_answer_then_duplicate_name_for_a_token_names_the_cause(void **state) {
@@ -1012,15 +1046,15 @@ static void test_lost_answer_then_duplicate_name_for_a_token_names_the_cause(voi
     size_t i;
 
     for (i = 0; i < 2; i++) {
-        note_timed_out_attempt(TEST_TOKEN_KID);
+        note_timed_out_attempt(TEST_TOKEN_KID, NULL);
         set_error_body(&result, 409, codes[i], "Duplicate name");
         expect_string(__wrap__merror, formatted_msg, LOST_REGISTRATION_MSG);
-        assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+        assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
     }
 }
 
-/* The security-relevant half: without an ambiguous predecessor, or without a token, a duplicate is
- * reported as before, and the token bootstrap's fatal exit is untouched. */
+/* The security-relevant half: without an ambiguous predecessor, or without a kid or a name to tie
+ * it to, a duplicate is reported as before. */
 static void test_duplicate_name_without_a_lost_answer_stays_generic(void **state) {
     (void)state;
     hc_enroll_result_t result = {0};
@@ -1028,25 +1062,25 @@ static void test_duplicate_name_without_a_lost_answer_stays_generic(void **state
     set_error_body(&result, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: duplicate agent. Duplicate name");
-    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 
-    note_timed_out_attempt(NULL);
+    note_timed_out_attempt(NULL, NULL);
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: duplicate agent. Duplicate name");
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 static void test_clearing_the_lost_answer_restores_the_generic_message(void **state) {
     (void)state;
     hc_enroll_result_t result = {0};
 
-    note_timed_out_attempt(TEST_TOKEN_KID);
+    note_timed_out_attempt(TEST_TOKEN_KID, NULL);
     w_enrollment_clear_outcome_unknown();
 
     set_error_body(&result, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: duplicate agent. Duplicate name");
-    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 /* Connection refused, DNS failure and a connect timeout never reached the manager, so they must
@@ -1059,12 +1093,12 @@ static void test_a_failure_before_the_request_was_sent_keeps_later_refusals_gene
     note_unsent_failure("001", "(7) Failed to connect to 192.168.1.10 port 1515: Connection refused");
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
     expect_string(__wrap__merror, formatted_msg, GENERIC_SIGNATURE_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 
     note_unsent_failure(TEST_TOKEN_KID, "(6) Could not resolve host: manager.example");
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
-    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 /* The agent's client certificate refused after the request went out (TLS 1.3 reports it on the
@@ -1078,11 +1112,11 @@ static void test_a_tls_rejection_is_not_a_lost_answer(void **state) {
     strncpy(rejected.transport_error, "error:0A00045C:SSL routines::tlsv13 alert certificate required",
             sizeof(rejected.transport_error) - 1);
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&rejected, TEST_TOKEN_KID), W_ENROLL_ERR_TRANSPORT);
+    assert_int_equal(w_enrollment_process_response(&rejected, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_TRANSPORT);
 
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
-    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 static void test_a_lost_answer_does_not_explain_another_credentials_refusal(void **state) {
@@ -1090,15 +1124,15 @@ static void test_a_lost_answer_does_not_explain_another_credentials_refusal(void
     hc_enroll_result_t duplicate = {0};
     hc_enroll_result_t signature = {0};
 
-    note_timed_out_attempt(TEST_TOKEN_KID);
+    note_timed_out_attempt(TEST_TOKEN_KID, NULL);
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
-    assert_int_equal(w_enrollment_process_response(&duplicate, OTHER_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&duplicate, OTHER_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 
-    note_timed_out_attempt("001");
+    note_timed_out_attempt("001", NULL);
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
     expect_string(__wrap__merror, formatted_msg, GENERIC_SIGNATURE_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "002"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&signature, "002", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* The retry loop goes on refusing the same stale credential: every refusal is the one incident,
@@ -1110,26 +1144,26 @@ static void test_repeated_refusals_of_the_same_credential_are_all_explained(void
     hc_enroll_result_t exhausted = {0};
     int i;
 
-    note_timed_out_attempt("001");
+    note_timed_out_attempt("001", NULL);
     set_error_body(&pending, 409, "9030", "Re-enrollment already in progress");
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
 
     expect_string(__wrap__merror, formatted_msg, ROTATION_PENDING_MSG);
-    assert_int_equal(w_enrollment_process_response(&pending, "001"), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&pending, "001", NULL), W_ENROLL_ERR_DUPLICATE);
 
     for (i = 0; i < 2; i++) {
         expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_MSG);
-        assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+        assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
     }
 
-    note_timed_out_attempt(TEST_TOKEN_KID);
+    note_timed_out_attempt(TEST_TOKEN_KID, NULL);
     set_error_body(&exhausted, 403, "9024", "Token has no uses left");
 
     for (i = 0; i < 2; i++) {
         expect_string(__wrap__merror, formatted_msg,
                       "Enrollment token " TEST_TOKEN_KID " has no uses left (code 9024). A new enrollment token is needed.");
         expect_string(__wrap__merror, formatted_msg, LOST_TOKEN_USE_MSG);
-        assert_int_equal(w_enrollment_process_response(&exhausted, TEST_TOKEN_KID), W_ENROLL_ERR_AUTH_FATAL);
+        assert_int_equal(w_enrollment_process_response(&exhausted, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_AUTH_FATAL);
     }
 }
 
@@ -1139,12 +1173,12 @@ static void test_a_lost_answer_for_another_credential_replaces_the_record(void *
     (void)state;
     hc_enroll_result_t signature = {0};
 
-    note_timed_out_attempt("001");
-    note_timed_out_attempt("002");
+    note_timed_out_attempt("001", NULL);
+    note_timed_out_attempt("002", NULL);
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
 
     expect_string(__wrap__merror, formatted_msg, GENERIC_SIGNATURE_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* A 4xx verdict settles the earlier attempt: a refusal that comes later is not its consequence. */
@@ -1153,14 +1187,14 @@ static void test_a_verdict_clears_the_lost_answer(void **state) {
     hc_enroll_result_t other = {0};
     hc_enroll_result_t signature = {0};
 
-    note_timed_out_attempt("001");
+    note_timed_out_attempt("001", NULL);
     other.http_code = 400;
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&other, "001"), W_ENROLL_ERR_INVALID_REQUEST);
+    assert_int_equal(w_enrollment_process_response(&other, "001", NULL), W_ENROLL_ERR_INVALID_REQUEST);
 
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
     expect_string(__wrap__merror, formatted_msg, GENERIC_SIGNATURE_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* A rate limit, a request timeout or a server error is not a verdict on the lost attempt, so the
@@ -1173,39 +1207,39 @@ static void test_a_rate_limit_timeout_or_server_error_keeps_the_lost_answer(void
     hc_enroll_result_t failing = {0};
     hc_enroll_result_t signature = {0};
 
-    note_timed_out_attempt("001");
+    note_timed_out_attempt("001", NULL);
 
     rate_limited.http_code = 429;
     expect_any(__wrap__minfo, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&rate_limited, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&rate_limited, "001", NULL), W_ENROLL_ERR_SERVER);
 
     timed_out.http_code = 408;
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&timed_out, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&timed_out, "001", NULL), W_ENROLL_ERR_SERVER);
 
     proxy_auth.http_code = 407;
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&proxy_auth, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&proxy_auth, "001", NULL), W_ENROLL_ERR_SERVER);
 
     failing.http_code = 500;
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&failing, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&failing, "001", NULL), W_ENROLL_ERR_SERVER);
 
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
     expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 static void test_lost_answer_then_token_use_exhausted_names_the_cause(void **state) {
     (void)state;
     hc_enroll_result_t result = {0};
 
-    note_timed_out_attempt(TEST_TOKEN_KID);
+    note_timed_out_attempt(TEST_TOKEN_KID, NULL);
     set_error_body(&result, 403, "9024", "Token has no uses left");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment token " TEST_TOKEN_KID " has no uses left (code 9024). A new enrollment token is needed.");
     expect_string(__wrap__merror, formatted_msg, LOST_TOKEN_USE_MSG);
-    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID), W_ENROLL_ERR_AUTH_FATAL);
+    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_AUTH_FATAL);
 }
 
 static void test_token_use_exhausted_without_a_lost_answer_or_for_another_token_is_generic(void **state) {
@@ -1215,12 +1249,12 @@ static void test_token_use_exhausted_without_a_lost_answer_or_for_another_token_
     set_error_body(&result, 403, "9024", "Token has no uses left");
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment token " TEST_TOKEN_KID " has no uses left (code 9024). A new enrollment token is needed.");
-    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID), W_ENROLL_ERR_AUTH_FATAL);
+    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_AUTH_FATAL);
 
-    note_timed_out_attempt(OTHER_TOKEN_KID);
+    note_timed_out_attempt(OTHER_TOKEN_KID, NULL);
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment token " TEST_TOKEN_KID " has no uses left (code 9024). A new enrollment token is needed.");
-    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID), W_ENROLL_ERR_AUTH_FATAL);
+    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_AUTH_FATAL);
 }
 
 static void test_is_token_kid_tells_a_token_id_from_a_reenrollment_one(void **state) {
@@ -1235,24 +1269,20 @@ static void test_is_token_kid_tells_a_token_id_from_a_reenrollment_one(void **st
     assert_string_equal(w_enrollment_token_id_or_unknown("001"), "(id unknown)");
 }
 
-/* A 200 the agent cannot use: the manager applied the enrollment, so the retry is refused as if
- * the answer had been lost. */
-static void test_an_unusable_200_then_invalid_signature_explains_the_rotation(void **state) {
+/* A 200 the agent cannot use: the manager applied the enrollment, so the retry is refused, and the
+ * explanation names the unreadable answer rather than a timeout. */
+static void test_an_unusable_200_then_invalid_signature_names_an_unreadable_answer(void **state) {
     (void)state;
-    hc_enroll_result_t unusable = {0};
     hc_enroll_result_t signature = {0};
 
-    unusable.http_code = 200;
-    strncpy(unusable.body, "not json", sizeof(unusable.body) - 1);
-    expect_string(__wrap__merror, formatted_msg, "Enrollment response is not valid JSON.");
-    assert_int_equal(w_enrollment_process_response(&unusable, "001"), W_ENROLL_ERR_SERVER);
+    note_unreadable_answer("001", NULL);
 
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
-    expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_ANSWERED_MSG(UNREADABLE_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
-static void test_an_invalid_200_then_duplicate_names_the_cause(void **state) {
+static void test_an_invalid_200_then_duplicate_names_an_unreadable_answer(void **state) {
     (void)state;
     hc_enroll_result_t invalid = {0};
     hc_enroll_result_t duplicate = {0};
@@ -1260,11 +1290,12 @@ static void test_an_invalid_200_then_duplicate_names_the_cause(void **state) {
     invalid.http_code = 200;
     strncpy(invalid.body, "{\"id\":\"001\"}", sizeof(invalid.body) - 1);
     expect_string(__wrap__merror, formatted_msg, "Enrollment response has a missing or invalid field.");
-    assert_int_equal(w_enrollment_process_response(&invalid, TEST_TOKEN_KID), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&invalid, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_SERVER);
 
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
-    expect_string(__wrap__merror, formatted_msg, LOST_REGISTRATION_MSG);
-    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    expect_string(__wrap__merror, formatted_msg,
+                  LOST_TOKEN_REGISTRATION_CAUSE_MSG(UNREADABLE_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
 }
 
 /* A proxy that answers 504 may have forwarded the request before it gave up. */
@@ -1275,11 +1306,11 @@ static void test_a_504_then_invalid_signature_explains_the_rotation(void **state
 
     gateway.http_code = 504;
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&gateway, "001"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&gateway, "001", NULL), W_ENROLL_ERR_SERVER);
 
     set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
     expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_MSG);
-    assert_int_equal(w_enrollment_process_response(&signature, "001"), W_ENROLL_ERR_AUTH_RETRY);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* A 502 is an intermediary's own failure, not a request it forwarded. */
@@ -1291,11 +1322,171 @@ static void test_a_502_is_not_a_lost_answer(void **state) {
     gateway.http_code = 502;
     gateway.request_sent = true;
     expect_any(__wrap__merror, formatted_msg);
-    assert_int_equal(w_enrollment_process_response(&gateway, TEST_TOKEN_KID), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&gateway, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_SERVER);
 
     set_error_body(&duplicate, 409, "9008", "Duplicate name");
     expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
-    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_DUPLICATE);
+}
+
+/* Without a kid (a token without a key, the password, open enrollment) the attempt is tied to the
+ * name it requested. 9007 comes first when the agent requests a fixed address. */
+static void test_lost_keyless_answer_then_duplicate_for_the_same_name_names_the_cause(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+    const char *codes[] = {"9007", "9008"};
+    const char *kids[] = {NULL, ""};
+    size_t i, k;
+
+    for (k = 0; k < 2; k++) {
+        for (i = 0; i < 2; i++) {
+            note_timed_out_attempt(kids[k], "test-agent");
+            set_error_body(&result, 409, codes[i], "Duplicate name");
+            expect_string(__wrap__merror, formatted_msg, LOST_KEYLESS_REGISTRATION_MSG);
+            assert_int_equal(w_enrollment_process_response(&result, kids[k], "test-agent"), W_ENROLL_ERR_DUPLICATE);
+        }
+    }
+}
+
+static void test_outcome_unknown_503_then_keyless_duplicate_keeps_the_timeout_wording(void **state) {
+    (void)state;
+    hc_enroll_result_t unknown = {0};
+    hc_enroll_result_t duplicate = {0};
+
+    set_error_body(&unknown, 503, "-2", "Enrollment outcome unknown");
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_enrollment_process_response(&unknown, NULL, "test-agent"), W_ENROLL_ERR_SERVER);
+
+    set_error_body(&duplicate, 409, "9008", "Duplicate name");
+    expect_string(__wrap__merror, formatted_msg, LOST_KEYLESS_REGISTRATION_MSG);
+    assert_int_equal(w_enrollment_process_response(&duplicate, NULL, "test-agent"), W_ENROLL_ERR_DUPLICATE);
+}
+
+static void test_a_keyless_lost_answer_does_not_explain_another_name(void **state) {
+    (void)state;
+    hc_enroll_result_t duplicate = {0};
+
+    note_timed_out_attempt(NULL, "test-agent");
+    set_error_body(&duplicate, 409, "9008", "Duplicate name");
+    expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
+    assert_int_equal(w_enrollment_process_response(&duplicate, NULL, "other-agent"), W_ENROLL_ERR_DUPLICATE);
+}
+
+/* A name and a kid never match each other, even when they read the same. */
+static void test_a_keyless_lost_answer_does_not_explain_a_keyed_refusal(void **state) {
+    (void)state;
+    hc_enroll_result_t signature = {0};
+    hc_enroll_result_t duplicate = {0};
+
+    note_timed_out_attempt(NULL, "001");
+    set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
+    expect_string(__wrap__merror, formatted_msg, GENERIC_SIGNATURE_MSG);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", "001"), W_ENROLL_ERR_AUTH_RETRY);
+
+    note_timed_out_attempt(NULL, TEST_TOKEN_KID);
+    set_error_body(&duplicate, 409, "9008", "Duplicate name");
+    expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
+    assert_int_equal(w_enrollment_process_response(&duplicate, TEST_TOKEN_KID, TEST_TOKEN_KID),
+                     W_ENROLL_ERR_DUPLICATE);
+
+    note_timed_out_attempt(TEST_TOKEN_KID, "test-agent");
+    expect_string(__wrap__merror, formatted_msg, GENERIC_DUPLICATE_MSG);
+    assert_int_equal(w_enrollment_process_response(&duplicate, NULL, TEST_TOKEN_KID), W_ENROLL_ERR_DUPLICATE);
+}
+
+static void test_a_malformed_secret_200_then_invalid_signature_names_an_unreadable_answer(void **state) {
+    (void)state;
+    hc_enroll_result_t malformed = {0};
+    hc_enroll_result_t signature = {0};
+
+    malformed.http_code = 200;
+    strncpy(malformed.body,
+            "{\"id\":\"001\",\"name\":\"agent01\",\"ip\":\"10.0.0.1\",\"key\":\"abc123\","
+            "\"reenroll_secret\":\"tooshort\"}",
+            sizeof(malformed.body) - 1);
+    expect_valid_ip("10.0.0.1");
+    expect_string(__wrap__merror, formatted_msg, "Enrollment response carries a malformed re-enrollment secret.");
+    assert_int_equal(w_enrollment_process_response(&malformed, "001", NULL), W_ENROLL_ERR_SERVER);
+
+    set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
+    expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_ANSWERED_MSG(UNREADABLE_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+static void test_an_unusable_200_then_token_use_exhausted_names_an_unreadable_answer(void **state) {
+    (void)state;
+    hc_enroll_result_t exhausted = {0};
+
+    note_unreadable_answer(TEST_TOKEN_KID, NULL);
+
+    set_error_body(&exhausted, 403, "9024", "Token has no uses left");
+    expect_string(__wrap__merror, formatted_msg, TOKEN_USE_EXHAUSTED_MSG);
+    expect_string(__wrap__merror, formatted_msg, LOST_TOKEN_USE_CAUSE_MSG(UNREADABLE_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&exhausted, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_AUTH_FATAL);
+}
+
+static void test_an_unusable_200_then_pending_rotation_names_an_unreadable_answer(void **state) {
+    (void)state;
+    hc_enroll_result_t pending = {0};
+
+    note_unreadable_answer("001", NULL);
+
+    set_error_body(&pending, 409, "9030", "Re-enrollment already in progress");
+    expect_string(__wrap__merror, formatted_msg,
+                  "A re-enrollment is already in progress on the manager after an earlier attempt of this "
+                  "agent " UNREADABLE_CLAUSE ". That attempt most likely rotated the credential. The agent "
+                  "keeps retrying; if the retries are then refused as an invalid signature, delete this "
+                  "agent on the manager and enroll it again with a new enrollment token.");
+    assert_int_equal(w_enrollment_process_response(&pending, "001", NULL), W_ENROLL_ERR_DUPLICATE);
+}
+
+/* The answer that could not be used is known to have been applied: a retry that then goes
+ * unanswered does not turn it into a timeout. */
+static void test_an_unanswered_retry_does_not_hide_an_unusable_200(void **state) {
+    (void)state;
+    hc_enroll_result_t unknown = {0};
+    hc_enroll_result_t duplicate = {0};
+
+    note_unreadable_answer(NULL, "test-agent");
+
+    set_error_body(&unknown, 503, "-2", "Enrollment outcome unknown");
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_enrollment_process_response(&unknown, NULL, "test-agent"), W_ENROLL_ERR_SERVER);
+    note_timed_out_attempt(NULL, "test-agent");
+
+    set_error_body(&duplicate, 409, "9008", "Duplicate name");
+    expect_string(__wrap__merror, formatted_msg, LOST_KEYLESS_REGISTRATION_CAUSE_MSG(UNREADABLE_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&duplicate, NULL, "test-agent"), W_ENROLL_ERR_DUPLICATE);
+}
+
+static void test_an_unusable_200_after_a_timeout_names_the_answer(void **state) {
+    (void)state;
+    hc_enroll_result_t signature = {0};
+
+    note_timed_out_attempt("001", NULL);
+    note_unreadable_answer("001", NULL);
+
+    set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
+    expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_ANSWERED_MSG(UNREADABLE_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+/* That precedence holds only for the same credential: a lost answer for another one replaces it. */
+static void test_a_timeout_for_another_credential_replaces_an_unusable_200(void **state) {
+    (void)state;
+    hc_enroll_result_t signature = {0};
+
+    note_unreadable_answer("001", NULL);
+    note_timed_out_attempt("002", NULL);
+
+    set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
+    expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_MSG);
+    assert_int_equal(w_enrollment_process_response(&signature, "002", NULL), W_ENROLL_ERR_AUTH_RETRY);
+
+    note_unreadable_answer("001", NULL);
+    note_timed_out_attempt("002", NULL);
+    expect_string(__wrap__merror, formatted_msg, GENERIC_SIGNATURE_MSG);
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
 /* A 429 is the manager's node-wide enrollment rate limit, not a verdict on this request: retryable
@@ -1308,7 +1499,7 @@ static void test_process_response_429_is_rate_limited_and_retryable(void **state
 
     expect_string(__wrap__minfo, formatted_msg, "Enrollment is being rate-limited by the manager; retrying.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 static void test_process_response_unrecognized_status_is_server_error(void **state) {
@@ -1318,7 +1509,7 @@ static void test_process_response_unrecognized_status_is_server_error(void **sta
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment failed with unexpected HTTP status 500.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 /* The HTTPS server's own 500 (an exception caught at the transport barrier) uses the flat
@@ -1332,7 +1523,7 @@ static void test_process_response_flat_500_logs_the_manager_message(void **state
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment failed with unexpected HTTP status 500. Internal server error");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 /* An authd failure that /enroll maps to 500 keeps the nested envelope; its message still shows. */
@@ -1343,7 +1534,7 @@ static void test_process_response_nested_500_logs_the_manager_message(void **sta
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment failed with unexpected HTTP status 500. authd failure");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 static void test_process_response_200_with_malformed_json_is_server_error(void **state) {
@@ -1354,7 +1545,7 @@ static void test_process_response_200_with_malformed_json_is_server_error(void *
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment response is not valid JSON.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 static void test_process_response_200_missing_field_is_server_error(void **state) {
@@ -1365,7 +1556,7 @@ static void test_process_response_200_missing_field_is_server_error(void **state
 
     expect_string(__wrap__merror, formatted_msg, "Enrollment response has a missing or invalid field.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 }
 
 /* ---- the 200 path: client.keys and the re-enrollment secret (#39064) ----
@@ -1526,7 +1717,7 @@ static void test_process_response_200_stores_the_reenroll_secret(void **state) {
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__minfo, formatted_msg, "Valid key received");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_OK);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_OK);
 
     assert_int_equal(w_reenroll_secret_load(id, sizeof(id), secret, sizeof(secret)), 1);
     assert_string_equal(id, "001");
@@ -1545,7 +1736,7 @@ static void test_process_response_200_without_a_secret_still_enrolls(void **stat
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__minfo, formatted_msg, "Valid key received");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_OK);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_OK);
     assert_int_equal(IsFile(AGENT_REENROLL_SECRET), -1);
     assert_string_equal(read_file_line(KEYS_FILE), "001 agent01 10.0.0.1 abc123\n");
 }
@@ -1563,7 +1754,7 @@ static void test_process_response_200_malformed_secret_is_server_error(void **st
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__merror, formatted_msg, "Enrollment response carries a malformed re-enrollment secret.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 
     /* And client.keys was never written: the refusal has to come BEFORE the key lands, or the
      * agent is left holding a key whose secret it rejected. */
@@ -1583,7 +1774,7 @@ static void test_process_response_200_non_string_secret_is_server_error(void **s
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__merror, formatted_msg, "Enrollment response carries a malformed re-enrollment secret.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
     assert_int_equal(IsFile(KEYS_FILE), -1);
 }
 
@@ -1605,7 +1796,7 @@ static void test_process_response_200_refusal_leaves_the_previous_secret_usable(
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__merror, formatted_msg, "Enrollment response carries a malformed re-enrollment secret.");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_SERVER);
 
     assert_int_equal(w_reenroll_secret_load(id, sizeof(id), secret, sizeof(secret)), 1);
     assert_string_equal(secret, VALID_SECRET);
@@ -1629,7 +1820,7 @@ static void test_process_response_200_rotates_the_stored_secret(void **state) {
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__minfo, formatted_msg, "Valid key received");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_OK);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_OK);
 
     assert_int_equal(w_reenroll_secret_load(id, sizeof(id), secret, sizeof(secret)), 1);
     assert_string_equal(secret, rotated);
@@ -1656,7 +1847,7 @@ static void test_process_response_200_leaves_the_fleet_password_alone(void **sta
     expect_valid_ip("10.0.0.1");
     expect_string(__wrap__minfo, formatted_msg, "Valid key received");
 
-    assert_int_equal(w_enrollment_process_response(&result, NULL), W_ENROLL_OK);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_OK);
     assert_int_equal(IsFile(AUTHD_PASS), 0);
 
     unlink(AUTHD_PASS);
@@ -1855,6 +2046,48 @@ static void test_store_key_entry_keeps_the_previous_key_when_the_write_fails(voi
     assert_string_equal(read_file_line(KEYS_FILE), PREVIOUS_KEY_LINE "\n");
     assert_int_equal(IsFile(g_staged_name), -1);
 }
+
+/* The secret is written first, so the full disk hits it and client.keys is never reached. */
+static void test_a_secret_store_failure_then_invalid_signature_names_the_local_store(void **state) {
+    (void)state;
+    ignore_debug_lines();
+    hc_enroll_result_t result = {0};
+    hc_enroll_result_t signature = {0};
+
+    g_staged_disk_full = true;
+    set_body(&result,
+             "{\"id\":\"001\",\"name\":\"agent01\",\"ip\":\"10.0.0.1\",\"key\":\"abc123\","
+             "\"reenroll_secret\":\"" VALID_SECRET "\"}");
+    expect_valid_ip("10.0.0.1");
+    expect_check(__wrap__merror, formatted_msg, log_line_contains,
+                 (LargestIntegralType)(uintptr_t)"[(28)-(No space left on device)]");
+    assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_SERVER);
+    assert_int_equal(IsFile(AGENT_REENROLL_SECRET), -1);
+    assert_int_equal(IsFile(KEYS_FILE), -1);
+
+    set_error_body(&signature, 401, "\"invalid_signature\"", "Invalid client authentication");
+    expect_string(__wrap__merror, formatted_msg, LOST_ROTATION_ANSWERED_MSG(UNSTORED_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&signature, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+static void test_a_key_store_failure_then_keyless_duplicate_names_the_local_store(void **state) {
+    (void)state;
+    ignore_debug_lines();
+    hc_enroll_result_t result = {0};
+    hc_enroll_result_t duplicate = {0};
+
+    g_staged_disk_full = true;
+    set_body(&result, "{\"id\":\"001\",\"name\":\"test-agent\",\"ip\":\"10.0.0.1\",\"key\":\"abc123\"}");
+    expect_valid_ip("10.0.0.1");
+    expect_check(__wrap__merror, formatted_msg, log_line_contains,
+                 (LargestIntegralType)(uintptr_t)"[(28)-(No space left on device)]");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, "test-agent"), W_ENROLL_ERR_SERVER);
+    assert_int_equal(IsFile(KEYS_FILE), -1);
+
+    set_error_body(&duplicate, 409, "9008", "Duplicate name");
+    expect_string(__wrap__merror, formatted_msg, LOST_KEYLESS_REGISTRATION_CAUSE_MSG(UNSTORED_CLAUSE));
+    assert_int_equal(w_enrollment_process_response(&duplicate, NULL, "test-agent"), W_ENROLL_ERR_DUPLICATE);
+}
 #endif
 
 int main(void) {
@@ -1912,10 +2145,20 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_a_lost_answer_does_not_explain_another_credentials_refusal, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_repeated_refusals_of_the_same_credential_are_all_explained, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_a_lost_answer_for_another_credential_replaces_the_record, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_an_unusable_200_then_invalid_signature_explains_the_rotation, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_an_invalid_200_then_duplicate_names_the_cause, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_an_unusable_200_then_invalid_signature_names_an_unreadable_answer, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_an_invalid_200_then_duplicate_names_an_unreadable_answer, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_a_504_then_invalid_signature_explains_the_rotation, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_a_502_is_not_a_lost_answer, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_lost_keyless_answer_then_duplicate_for_the_same_name_names_the_cause, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_outcome_unknown_503_then_keyless_duplicate_keeps_the_timeout_wording, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_a_keyless_lost_answer_does_not_explain_another_name, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_a_keyless_lost_answer_does_not_explain_a_keyed_refusal, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_a_malformed_secret_200_then_invalid_signature_names_an_unreadable_answer, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_an_unusable_200_then_token_use_exhausted_names_an_unreadable_answer, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_an_unusable_200_then_pending_rotation_names_an_unreadable_answer, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_an_unanswered_retry_does_not_hide_an_unusable_200, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_an_unusable_200_after_a_timeout_names_the_answer, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_a_timeout_for_another_credential_replaces_an_unusable_200, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_a_verdict_clears_the_lost_answer, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_a_rate_limit_timeout_or_server_error_keeps_the_lost_answer, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_lost_answer_then_token_use_exhausted_names_the_cause, setup_test, teardown_test),
@@ -1951,6 +2194,10 @@ int main(void) {
                                         setup_200_test, teardown_200_test),
 #ifdef __linux__
         cmocka_unit_test_setup_teardown(test_store_key_entry_keeps_the_previous_key_when_the_write_fails,
+                                        setup_200_test, teardown_200_test),
+        cmocka_unit_test_setup_teardown(test_a_secret_store_failure_then_invalid_signature_names_the_local_store,
+                                        setup_200_test, teardown_200_test),
+        cmocka_unit_test_setup_teardown(test_a_key_store_failure_then_keyless_duplicate_names_the_local_store,
                                         setup_200_test, teardown_200_test),
 #endif
     };

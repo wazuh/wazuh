@@ -8,9 +8,10 @@
 # Foundation.
 
 # Drives the manager's wazuh-manager-control (wazuh-server.sh) start, restart and reload against a
-# throwaway install directory whose programs are stubs: each daemon starts a background sleep and
-# writes its pid file, as a daemon does once it is up, unless a fail-<daemon> file asks it to exit 1;
-# its -t passes unless a testfail-<daemon> file holds the output it prints on stderr before exiting 1;
+# throwaway install directory whose programs are stubs: each daemon starts a background sleep under
+# its own name and writes its pid file, as a daemon does once it is up, unless a fail-<daemon> file
+# asks it to exit 1 (with a deaf-<daemon> file the process it starts ignores SIGTERM); its -t passes
+# unless a testfail-<daemon> file holds the output it prints on stderr before exiting 1;
 # wazuh-manager-conf accepts the configuration (a master, authd enabled); the bundled interpreter
 # answers the engine readiness probe; there is no credential resolver, so the credential steps are
 # skipped. Checks which daemons are left running when one of them does not start.
@@ -41,7 +42,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-DAEMON_STUB='#!/bin/sh
+# The control script signals a pid only when its command line names the daemon: the binary, or for
+# apid and clusterd the python script, whose name has underscores.
+DAEMON_STUB='#!/bin/bash
 dir=$(cd "$(dirname "$0")/.." && pwd)
 name=$(basename "$0")
 if [ "$1" = "-t" ]; then
@@ -50,7 +53,16 @@ if [ "$1" = "-t" ]; then
     exit 1
 fi
 [ -f "${dir}/fail-${name}" ] && exit 1
-sleep 300 > /dev/null 2>&1 &
+case "${name}" in
+    *-apid|*-clusterd) title="${dir}/framework/scripts/${name//-/_}.py" ;;
+    *) title="$0" ;;
+esac
+if [ -f "${dir}/deaf-${name}" ]; then
+    # A subshell of this stub, so its command line names the daemon.
+    (trap "" TERM; while :; do sleep 1; done) > /dev/null 2>&1 &
+else
+    exec -a "${title}" sleep 300 > /dev/null 2>&1 &
+fi
 echo $! > "${dir}/var/run/${name}-$!.pid"
 exit 0
 '
@@ -74,13 +86,24 @@ done
 exit 0
 '
 
+# The control script signals only processes of wazuh-manager, an account the host running this need not
+# have: id -u wazuh-manager answers the uid in the case's service-uid file, the caller's when there is none.
+ID_STUB='#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "wazuh-manager" ]; then
+    cat "$(dirname "$0")/../service-uid" 2>/dev/null || PATH="${PATH#*:}" id -u
+    exit 0
+fi
+PATH="${PATH#*:}" exec id "$@"
+'
+
 # Builds a fresh tree at ${WORK}/<case>.
 new_tree() {
 
     local dir="${WORK}/$1" daemon
 
     mkdir -p "${dir}/bin" "${dir}/var/run" "${dir}/tmp" "${dir}/logs" "${dir}/queue/sockets" \
-        "${dir}/framework/python/bin"
+        "${dir}/framework/python/bin" "${dir}/stubs"
+    printf '%s' "${ID_STUB}" > "${dir}/stubs/id"
     cp "${TARGET}" "${dir}/bin/wazuh-manager-control"
     for daemon in ${DAEMONS}; do
         printf '%s' "${DAEMON_STUB}" > "${dir}/bin/${daemon}"
@@ -90,7 +113,7 @@ new_tree() {
     # interpreter, so the markers and log lines it writes are the real snippet's.
     printf '#!/bin/sh\ncase "$5" in append|replace) exec python3 "$@" ;; esac\nexit 0\n' \
         > "${dir}/framework/python/bin/python3"
-    chmod +x "${dir}/bin/"* "${dir}/framework/python/bin/python3"
+    chmod +x "${dir}/bin/"* "${dir}/framework/python/bin/python3" "${dir}/stubs/id"
 
 }
 
@@ -99,7 +122,8 @@ control() {
 
     local case="$1"
     shift
-    "${WORK}/${case}/bin/wazuh-manager-control" "$@" > "${WORK}/${case}/out" 2> "${WORK}/${case}/err"
+    PATH="${WORK}/${case}/stubs:${PATH}" "${WORK}/${case}/bin/wazuh-manager-control" "$@" \
+        > "${WORK}/${case}/out" 2> "${WORK}/${case}/err"
     echo $?
 
 }
@@ -198,7 +222,8 @@ check "a failed reload leaves only remoted running" "wazuh-manager-remoted" "$(r
 # A restart refused by its checks has not taken the lock yet: the lock, and the start and restart markers,
 # belong to the run that holds it.
 new_tree refused_while_locked
-sleep 300 &
+# The holder runs under the control script's name: lock() takes the lock of any other program as stale.
+(exec -a wazuh-manager-control sleep 300) &
 holder=$!
 mkdir "${WORK}/refused_while_locked/var/start-script-lock"
 echo "${holder}" > "${WORK}/refused_while_locked/var/start-script-lock/pid"
@@ -334,7 +359,8 @@ check "a stopped apid fails status on a master" "1" "$(control status_master sta
 # A restart waiting for the lock has not written its marker yet, so a stop holding the lock can't drop it.
 new_tree queued_restart
 control queued_restart start > /dev/null
-sleep 300 &
+# The holder runs under the control script's name: lock() takes the lock of any other program as stale.
+(exec -a wazuh-manager-control sleep 300) &
 holder=$!
 mkdir "${WORK}/queued_restart/var/start-script-lock"
 echo "${holder}" > "${WORK}/queued_restart/var/start-script-lock/pid"
@@ -350,8 +376,6 @@ check "the queued restart leaves no marker" "no" "$(marker queued_restart)"
 
 # var/run is writable by the service account, so a pid file there is a claim: stop signals a process only
 # when its pid file is what a daemon writes, a lone regular file <daemon>-<pid>.pid holding that same pid.
-# (The owner check, a process must run as the owner of its pid file or as the service account, needs two
-# accounts and is not exercised here.)
 new_tree planted_pid
 control planted_pid start > /dev/null
 sleep 300 &
@@ -374,6 +398,38 @@ check "stop still stops every daemon" "" "$(running planted_pid)"
 kill "${victim}" 2>/dev/null
 wait "${victim}" 2>/dev/null
 
+# A well-formed pid file is still a claim: only a process that runs as wazuh-manager is signaled, whoever
+# owns the file. Here the service account is another uid than the stubs', so none of them is its process.
+new_tree foreign_pid
+control foreign_pid start > /dev/null
+foreign=$(cat "${WORK}/foreign_pid/var/run/"*.pid)
+foreign_db=$(cat "${WORK}/foreign_pid/var/run/"wazuh-manager-db-*.pid)
+echo $(($(id -u) + 1)) > "${WORK}/foreign_pid/service-uid"
+check "status does not count a process of another user" "1" "$(control foreign_pid status)"
+check "status says whose process it is not" "yes" \
+    "$(grep -qx "wazuh-manager-db: Process ${foreign_db} does not run as wazuh-manager, left running." \
+        "${WORK}/foreign_pid/out" && echo yes || echo no)"
+check "status -j does not report it on either stream" "" \
+    "$(control foreign_pid -j status > /dev/null; cat "${WORK}/foreign_pid/out" "${WORK}/foreign_pid/err" | grep 'left running')"
+check "stop succeeds with pid files of another user's processes" "0" "$(control foreign_pid stop)"
+check "stop says it left the process running, once" "1" \
+    "$(grep -cx "wazuh-manager-db: Process ${foreign_db} does not run as wazuh-manager, left running." \
+        "${WORK}/foreign_pid/out")"
+check "stop writes nothing on stderr for it" "" "$(cat "${WORK}/foreign_pid/err")"
+check "stop does not signal a process of another user" "7" \
+    "$(alive=0; for pid in ${foreign}; do kill -0 "${pid}" 2>/dev/null && alive=$((alive + 1)); done; echo "${alive}")"
+kill ${foreign} 2>/dev/null
+
+# A daemon that ignores SIGTERM is killed once the wait is over.
+new_tree deaf
+touch "${WORK}/deaf/deaf-wazuh-manager-db"
+control deaf start > /dev/null
+deaf_pid=$(cat "${WORK}/deaf/var/run/"wazuh-manager-db-*.pid)
+check "stop succeeds with a daemon that ignores SIGTERM" "0" "$(control deaf stop)"
+check "stop says it kills that daemon" "yes" \
+    "$(grep -qx "Process wazuh-manager-db couldn't be terminated. It will be killed." "${WORK}/deaf/out" && echo yes || echo no)"
+check "the daemon that ignores SIGTERM is gone" "gone" "$(kill -0 "${deaf_pid}" 2>/dev/null && echo alive || echo gone)"
+
 # The daemons append to their pid file: one a dead daemon left, whose pid the next start got again,
 # holds the pid on two lines and is still that daemon's.
 new_tree appended_pid
@@ -384,6 +440,35 @@ done
 check "status sees a daemon whose pid file holds its pid twice" "0" "$(control appended_pid status)"
 check "stop succeeds with that pid file" "0" "$(control appended_pid stop)"
 check "stop stops that daemon too" "" "$(running appended_pid)"
+
+# A well-formed pid file of the service account's can still name a process that is not the daemon: the
+# pid a dead daemon left behind, taken again by another process.
+new_tree reused_pid
+control reused_pid start > /dev/null
+sleep 300 &
+victim=$!
+echo "${victim}" > "${WORK}/reused_pid/var/run/wazuh-manager-db-${victim}.pid"
+check "stop succeeds with a pid file naming another process" "0" "$(control reused_pid stop)"
+check "stop does not signal a process that is not the daemon" "alive" \
+    "$(kill -0 "${victim}" 2>/dev/null && echo alive || echo gone)"
+check "stop still stops every daemon" "" "$(running reused_pid)"
+kill "${victim}" 2>/dev/null
+wait "${victim}" 2>/dev/null
+
+# A pid file linked to a file the service account cannot read, run through by a restart as root: the
+# linked file is never printed.
+new_tree planted_link
+control planted_link start > /dev/null
+printf 'CANARY-word1 secondword\n' > "${WORK}/planted_link/canary"
+sleep 300 &
+victim=$!
+ln -s "${WORK}/planted_link/canary" "${WORK}/planted_link/var/run/wazuh-manager-clusterd-${victim}.pid"
+check "restart succeeds with a pid file linked to another file" "0" "$(control planted_link restart)"
+check "restart does not print the linked file" "" \
+    "$(grep -h -e CANARY -e secondword "${WORK}/planted_link/out" "${WORK}/planted_link/err")"
+check "every daemon runs after that restart" "${DAEMONS}" "$(running planted_link)"
+kill "${victim}" 2>/dev/null
+wait "${victim}" 2>/dev/null
 
 echo
 echo "${checks} checks, ${failures} failed"

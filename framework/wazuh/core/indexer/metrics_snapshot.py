@@ -8,7 +8,8 @@ import logging
 import os
 from datetime import datetime, timezone
 
-from jsonschema import ValidationError, validate
+from jsonschema.exceptions import best_match
+from jsonschema.validators import validator_for
 
 from wazuh.core import common
 from wazuh.core.cluster.control import get_system_nodes
@@ -92,7 +93,7 @@ def _opensearch_template_to_jsonschema(template: dict) -> dict:
     -------
     dict
         A JSON Schema ``object`` that can be passed to
-        :func:`jsonschema.validate`.  Returns an empty dict if the
+        a :mod:`jsonschema` validator.  Returns an empty dict if the
         template does not contain a ``template.mappings.properties``
         section.
     """
@@ -641,7 +642,7 @@ class MetricsSnapshotTasks:
         Returns
         -------
         dict or None
-            Parsed JSON Schema ready for :func:`jsonschema.validate`, or
+            Parsed JSON Schema ready for a :mod:`jsonschema` validator, or
             ``None`` when the file is unavailable.
         """
         if schema_filename in self._schema_cache:
@@ -701,17 +702,29 @@ class MetricsSnapshotTasks:
         -------
         list of dict
             Subset of ``docs`` that passed validation.
+
+        Notes
+        -----
+        The validator is built once per call. ``jsonschema.validate()`` checks the schema
+        against its metaschema and builds a new validator on every call, which made one
+        document cost about 250 times more: with thousands of agents a cycle spent minutes
+        on validation alone.
         """
+        validator_class = validator_for(schema)
+        validator_class.check_schema(schema)
+        validator = validator_class(schema)
+
         valid_docs = []
         for doc in docs:
-            try:
-                validate(instance=doc, schema=schema)
+            # best_match() picks the error jsonschema.validate() would have raised.
+            error = best_match(validator.iter_errors(doc))
+            if error is None:
                 valid_docs.append(doc)
-            except ValidationError as exc:
+            else:
                 self.logger.error(
                     "Document failed schema validation for index '%s': %s",
                     index_name,
-                    exc.message,
+                    error.message,
                 )
         return valid_docs
 
@@ -734,18 +747,19 @@ class MetricsSnapshotTasks:
         comms_schema = self._load_schema("metrics-comms.json")
         normalization_schema = self._load_schema("metrics-normalization.json")
 
-        if agents_schema:
-            agent_docs = self._validate_documents(
-                agent_docs, agents_schema, AGENTS_INDEX
+        # Validation is CPU-bound and grows with the number of agents, connected or not: run on
+        # the event loop it stalls the cluster (workers, local clients, timers) until it ends.
+        def validate_all() -> tuple:
+            return tuple(
+                self._validate_documents(docs, schema, index) if schema else docs
+                for docs, schema, index in (
+                    (agent_docs, agents_schema, AGENTS_INDEX),
+                    (comms_docs, comms_schema, COMMS_INDEX),
+                    (normalization_docs, normalization_schema, NORMALIZATION_INDEX),
+                )
             )
-        if comms_schema:
-            comms_docs = self._validate_documents(
-                comms_docs, comms_schema, COMMS_INDEX
-            )
-        if normalization_schema:
-            normalization_docs = self._validate_documents(
-                normalization_docs, normalization_schema, NORMALIZATION_INDEX
-            )
+
+        agent_docs, comms_docs, normalization_docs = await asyncio.to_thread(validate_all)
         # "-" marks an index whose schema could not be loaded: its documents went to the
         # indexer unvalidated, and _load_schema() only warns about that once per process.
         validated = {

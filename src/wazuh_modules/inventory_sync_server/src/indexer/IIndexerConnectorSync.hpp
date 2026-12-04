@@ -24,6 +24,21 @@ namespace invsync::indexer
 {
 
     /**
+     * @brief What a versioned bulkIndex() does with a document identical to the stored one.
+     *
+     * `Write` stores it again, like any other admitted write; `Skip` makes the indexer compare the
+     * stored and the sent document and leave an identical one untouched (indexer_client's
+     * WriteMode::SkipUnchanged). Only the VD lane asks for
+     * `Skip`, for the sessions it stages while the CVE feed is not ready: the agent sends those
+     * again, unchanged, until the feed loads.
+     */
+    enum class UnchangedDocument
+    {
+        Write,
+        Skip
+    };
+
+    /**
      * @brief A connector failure with its coarse cause attached, for metrics.
      *
      * The seam's own mirror of the real connector's exception category, so the pipeline can count
@@ -111,9 +126,13 @@ namespace invsync::indexer
         /// @brief Stages an index (upsert) operation into the connector's bulk buffer.
         virtual void bulkIndex(std::string_view id, std::string_view index, std::string_view data) = 0;
 
-        /// @brief Same, with an explicit document version (external_gte versioning).
-        virtual void
-        bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version) = 0;
+        /// @brief Same, with an explicit document version (external_gte versioning) and what happens to a
+        ///        document identical to the stored one.
+        virtual void bulkIndex(std::string_view id,
+                               std::string_view index,
+                               std::string_view data,
+                               std::string_view version,
+                               UnchangedDocument unchanged) = 0;
 
         /// @brief Stages a delete operation into the connector's bulk buffer.
         virtual void bulkDelete(std::string_view id, std::string_view index) = 0;

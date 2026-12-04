@@ -302,6 +302,79 @@ void test_wdb_exec_row_stmt_multi_column_error(void **state) {
 
 /* Tests wdb_exec_stmt_sized */
 
+/* Tests wdb_is_global_database */
+
+void test_wdb_is_global_database_cannot_open(void **state) {
+    expect_string(__wrap_sqlite3_open_v2, filename, "queue/db/global.db.back");
+    will_return(__wrap_sqlite3_open_v2, 1);
+    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READONLY);
+    will_return(__wrap_sqlite3_open_v2, SQLITE_CANTOPEN);
+    will_return(__wrap_sqlite3_errcode, SQLITE_CANTOPEN);
+    will_return(__wrap_sqlite3_errmsg, "unable to open database file");
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "'queue/db/global.db.back' is not a Global database: unable to open database file");
+    will_return(__wrap_sqlite3_close_v2, SQLITE_OK);
+
+    assert_false(wdb_is_global_database("queue/db/global.db.back"));
+}
+
+void test_wdb_is_global_database_not_a_database(void **state) {
+    expect_string(__wrap_sqlite3_open_v2, filename, "queue/db/global.db.back");
+    will_return(__wrap_sqlite3_open_v2, 1);
+    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READONLY);
+    will_return(__wrap_sqlite3_open_v2, SQLITE_OK);
+    expect_string(__wrap_sqlite3_exec, sql, "PRAGMA quick_check(1);");
+    will_return(__wrap_sqlite3_exec, "file is not a database");
+    will_return(__wrap_sqlite3_exec, SQLITE_NOTADB);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "'queue/db/global.db.back' is not a Global database: file is not a database");
+    will_return(__wrap_sqlite3_close_v2, SQLITE_OK);
+
+    assert_false(wdb_is_global_database("queue/db/global.db.back"));
+}
+
+void test_wdb_is_global_database_check_without_ok(void **state) {
+    // The check ran and did not answer "ok": the table is not even asked for
+    expect_string(__wrap_sqlite3_open_v2, filename, "queue/db/global.db.back");
+    will_return(__wrap_sqlite3_open_v2, 1);
+    expect_value(__wrap_sqlite3_open_v2, flags, SQLITE_OPEN_READONLY);
+    will_return(__wrap_sqlite3_open_v2, SQLITE_OK);
+    expect_string(__wrap_sqlite3_exec, sql, "PRAGMA quick_check(1);");
+    will_return(__wrap_sqlite3_exec, NULL);
+    will_return(__wrap_sqlite3_exec, SQLITE_OK);
+    will_return(__wrap_sqlite3_errcode, SQLITE_OK);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "'queue/db/global.db.back' is not a Global database: its integrity check found damage");
+    will_return(__wrap_sqlite3_close_v2, SQLITE_OK);
+
+    assert_false(wdb_is_global_database("queue/db/global.db.back"));
+}
+
+/* Tests wdb_exec_restricted */
+
+void test_wdb_exec_restricted_limits_the_statement_and_restores(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+
+    // No database beside the main one while the statement runs
+    expect_value(__wrap_sqlite3_limit, id, SQLITE_LIMIT_ATTACHED);
+    expect_value(__wrap_sqlite3_limit, newVal, 0);
+    will_return(__wrap_sqlite3_limit, 10);
+
+    // wdb_exec
+    will_return(__wrap_sqlite3_prepare_v2, NULL);
+    will_return(__wrap_sqlite3_prepare_v2, SQLITE_ERROR);
+    will_return(__wrap_sqlite3_errmsg, "ERROR MESSAGE");
+    expect_string(__wrap__mdebug1, formatted_msg, "sqlite3_prepare_v2(): ERROR MESSAGE");
+    expect_string(__wrap__mdebug2, formatted_msg, "SQL: ATTACH 'file' AS other");
+
+    // The previous limit is back, whatever the statement did
+    expect_value(__wrap_sqlite3_limit, id, SQLITE_LIMIT_ATTACHED);
+    expect_value(__wrap_sqlite3_limit, newVal, 10);
+    will_return(__wrap_sqlite3_limit, 0);
+
+    assert_null(wdb_exec_restricted(data->wdb->db, "ATTACH 'file' AS other"));
+}
+
 void test_wdb_exec_stmt_sized_success_single_column_string(void **state){
     test_struct_t *data  = (test_struct_t *)*state;
     char col_text[4][16] = { 0 };
@@ -3052,6 +3125,12 @@ int main() {
         cmocka_unit_test_setup_teardown(test_wdb_exec_row_stmt_multi_column_one_text, setup_wdb, teardown_wdb),
         cmocka_unit_test_setup_teardown(test_wdb_exec_row_stmt_multi_column_done, setup_wdb, teardown_wdb),
         cmocka_unit_test_setup_teardown(test_wdb_exec_row_stmt_multi_column_error, setup_wdb, teardown_wdb),
+        // wdb_is_global_database
+        cmocka_unit_test(test_wdb_is_global_database_cannot_open),
+        cmocka_unit_test(test_wdb_is_global_database_not_a_database),
+        cmocka_unit_test(test_wdb_is_global_database_check_without_ok),
+        // wdb_exec_restricted
+        cmocka_unit_test_setup_teardown(test_wdb_exec_restricted_limits_the_statement_and_restores, setup_wdb, teardown_wdb),
         // wdb_exec_stmt
         cmocka_unit_test_setup_teardown(test_wdb_exec_stmt_success, setup_wdb, teardown_wdb),
         cmocka_unit_test_setup_teardown(test_wdb_exec_stmt_invalid_statement, setup_wdb, teardown_wdb),

@@ -470,8 +470,8 @@ INSTANTIATE_TEST_SUITE_P(
                CaseMode::Runner,
                ""),
 
-        // FAIL: E without payload -> legacy event parser should fail
-        EventT(std::string(H(HDR1) + "\nE "), FAILURE(), CaseMode::Runner, ""),
+        // OK: E without payload -> skipped, nothing reaches the legacy event parser
+        EventT(std::string(H(HDR1) + "\nE "), SUCCESS(std::vector<base::Event> {}), CaseMode::Runner, ""),
 
         // FAIL: event not compliant with OSSEC (missing ':') -> legacy event parser should fail
         EventT(makeRawNdJson(H(HDR1), E("bad-payload-without-colons")), FAILURE(), CaseMode::Runner, ""),
@@ -662,4 +662,136 @@ TEST(NdJsonParserStamp, NullHookNeverStamps)
     EventHook empty {};
     ASSERT_NO_THROW(parseNDJson(batch, "001", empty, makeAgentMetadataCache(), stamp));
     EXPECT_EQ(calls, 0);
+}
+
+// ===================== Limits of a batch =====================
+
+namespace
+{
+const std::string LIMITS_HEADER = R"(H {"wazuh":{"agent":{"id":"001"}}})";
+
+struct Collected
+{
+    std::vector<std::string> raws;
+    std::vector<uint32_t> headerBytes;
+    int stamps {0};
+};
+
+ParseStats parseWithLimits(const std::string& batch, const BatchLimits& limits, Collected& out)
+{
+    EventHook hook = [&out](IngestEvent&& ev)
+    {
+        out.raws.push_back(ev.rawEvent);
+        out.headerBytes.push_back(ev.headerBytes);
+    };
+    std::function<int64_t()> stamp = [&out]()
+    {
+        return int64_t {++out.stamps};
+    };
+    return parseNDJson(batch, "001", hook, makeAgentMetadataCache(), stamp, limits);
+}
+} // namespace
+
+TEST(NdJsonParserLimits, AnEmptyEventLineIsSkippedWithoutAStamp)
+{
+    Collected out;
+    const auto stats = parseWithLimits(LIMITS_HEADER + "\nE \nE 1:a:b\nE \n\nE 1:c:d\nE ", BatchLimits {}, out);
+
+    EXPECT_EQ(stats.queued, 2u);
+    EXPECT_EQ(stats.empty, 3u);
+    EXPECT_EQ(stats.oversized, 0u);
+    EXPECT_EQ(out.raws, (std::vector<std::string> {"1:a:b", "1:c:d"}));
+    EXPECT_EQ(out.stamps, 2);
+}
+
+TEST(NdJsonParserLimits, ABatchOfOnlyEmptyEventsQueuesNothing)
+{
+    Collected out;
+    std::string batch = LIMITS_HEADER;
+    for (int i = 0; i < 1000; ++i)
+    {
+        batch += "\nE ";
+    }
+    const auto stats = parseWithLimits(batch, BatchLimits {}, out);
+
+    EXPECT_EQ(stats.queued, 0u);
+    EXPECT_EQ(stats.empty, 1000u);
+    EXPECT_TRUE(out.raws.empty());
+}
+
+TEST(NdJsonParserLimits, ABatchAtTheEventCapIsAccepted)
+{
+    Collected out;
+    const auto stats = parseWithLimits(LIMITS_HEADER + "\nE 1:a:b\nE 1:c:d\nE 1:e:f\n", BatchLimits {3, 0}, out);
+
+    EXPECT_EQ(stats.queued, 3u);
+    EXPECT_EQ(out.raws.size(), 3u);
+}
+
+TEST(NdJsonParserLimits, ABatchOverTheEventCapQueuesNothing)
+{
+    Collected out;
+    EXPECT_THROW(parseWithLimits(LIMITS_HEADER + "\nE 1:a:b\nE 1:c:d\nE 1:e:f\n", BatchLimits {2, 0}, out),
+                 BatchTooLarge);
+
+    // Refused before the first event reached the hook.
+    EXPECT_TRUE(out.raws.empty());
+    EXPECT_EQ(out.stamps, 0);
+}
+
+TEST(NdJsonParserLimits, EmptyEventLinesCountTowardsTheEventCap)
+{
+    Collected out;
+    EXPECT_THROW(parseWithLimits(LIMITS_HEADER + "\nE \nE \nE 1:a:b\n", BatchLimits {2, 0}, out), BatchTooLarge);
+    EXPECT_TRUE(out.raws.empty());
+}
+
+TEST(NdJsonParserLimits, BlankLinesBeforeTheFirstEventDoNotCount)
+{
+    Collected out;
+    const auto stats = parseWithLimits(LIMITS_HEADER + "\n\n\nE 1:a:b\n", BatchLimits {1, 0}, out);
+
+    EXPECT_EQ(stats.queued, 1u);
+}
+
+TEST(NdJsonParserLimits, AnEventOverTheByteLimitIsSkippedAndTheRestQueued)
+{
+    Collected out;
+    const std::string big = "1:a:" + std::string(64, 'x'); // 68 bytes
+    const auto stats = parseWithLimits(LIMITS_HEADER + "\nE 1:a:b\nE " + big + "\nE 1:c:d\n", BatchLimits {0, 67}, out);
+
+    EXPECT_EQ(stats.queued, 2u);
+    EXPECT_EQ(stats.oversized, 1u);
+    EXPECT_EQ(out.raws, (std::vector<std::string> {"1:a:b", "1:c:d"}));
+}
+
+TEST(NdJsonParserLimits, AnEventOfExactlyTheByteLimitIsQueued)
+{
+    Collected out;
+    const std::string big = "1:a:" + std::string(64, 'x'); // 68 bytes
+    const auto stats = parseWithLimits(LIMITS_HEADER + "\nE " + big + "\n", BatchLimits {0, 68}, out);
+
+    EXPECT_EQ(stats.queued, 1u);
+    EXPECT_EQ(stats.oversized, 0u);
+}
+
+TEST(NdJsonParserLimits, EveryEventCarriesTheSizeOfTheHeaderText)
+{
+    Collected out;
+    parseWithLimits(LIMITS_HEADER + "\nE 1:a:b\nE 1:c:d\n", BatchLimits {}, out);
+
+    const auto headerText = LIMITS_HEADER.size() - 2; // without "H "
+    EXPECT_EQ(out.headerBytes,
+              (std::vector<uint32_t> {static_cast<uint32_t>(headerText), static_cast<uint32_t>(headerText)}));
+}
+
+TEST(IngestEventCharge, AnEventIsChargedItsTextItsHeaderAndAFixedOverhead)
+{
+    router::IngestEvent event;
+    EXPECT_EQ(router::ingestEventCharge(event), router::INGEST_EVENT_OVERHEAD_BYTES);
+    EXPECT_GT(router::INGEST_EVENT_OVERHEAD_BYTES, sizeof(router::IngestEvent));
+
+    event.rawEvent = "1:a:b";
+    event.headerBytes = 300;
+    EXPECT_EQ(router::ingestEventCharge(event), 5u + 300u + router::INGEST_EVENT_OVERHEAD_BYTES);
 }

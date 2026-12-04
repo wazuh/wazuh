@@ -47,6 +47,7 @@ size_t batch_events_capacity;
 size_t batch_events_per_agent_capacity;
 size_t queue_max_bytes;
 size_t batch_events_max_bytes;
+size_t batch_events_per_agent_max_bytes;
 int enrich_cache_expire_time;
 int legacy_task_polling_interval;
 int unauthenticated_timeout;
@@ -136,10 +137,11 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
     _s_recv_flush = (unsigned int)getDefine_Int_default("remoted", "recv_counter_flush", 10, 999999, 128);
     _s_comp_print = (unsigned int)getDefine_Int_default("remoted", "comp_average_printout", 10, 999999, 19999);
     batch_events_capacity = (size_t)getDefine_Int_default("remoted", "batch_events_capacity", 0, 0x1<<20, 131072);
-    batch_events_per_agent_capacity = (size_t)getDefine_Int_default("remoted", "batch_events_per_agent_capacity", 0, 0x1<<20, 131072);
+    batch_events_per_agent_capacity = (size_t)getDefine_Int_default("remoted", "batch_events_per_agent_capacity", 0, 0x1<<20, 32768);
     // Byte-capacity limits (0 = unlimited).  Values < 1 KiB are rejected at startup.
     queue_max_bytes = (size_t)getDefine_Int_default("remoted", "queue_max_bytes", 0, INT_MAX, 64 * 1024 * 1024);
     batch_events_max_bytes = (size_t)getDefine_Int_default("remoted", "batch_events_max_bytes", 0, INT_MAX, 32 * 1024 * 1024);
+    batch_events_per_agent_max_bytes = (size_t)getDefine_Int_default("remoted", "batch_events_per_agent_max_bytes", 0, INT_MAX, 8 * 1024 * 1024);
     enrich_cache_expire_time = getDefine_Int_default("remoted", "enrich_cache_expire_time", 60, 86400, 300);
     legacy_task_polling_interval = getDefine_Int_default("remoted", "legacy_task_polling_interval", 300, 86400, 900);
     unauthenticated_timeout = getDefine_Int_default("remoted", "unauthenticated_timeout", 10, 3600, 60);
@@ -188,6 +190,11 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
 
     if (batch_events_max_bytes > 0 && batch_events_max_bytes < 1024) {
         merror("remoted.batch_events_max_bytes (%zu) is below the minimum of 1024 bytes.", batch_events_max_bytes);
+        return OS_INVALID;
+    }
+
+    if (batch_events_per_agent_max_bytes > 0 && batch_events_per_agent_max_bytes < 1024) {
+        merror("remoted.batch_events_per_agent_max_bytes (%zu) is below the minimum of 1024 bytes.", batch_events_per_agent_max_bytes);
         return OS_INVALID;
     }
 
@@ -248,6 +255,7 @@ cJSON *getRemoteInternalConfig(void) {
     cJSON_AddNumberToObject(remoted,"batch_events_per_agent_capacity",batch_events_per_agent_capacity);
     cJSON_AddNumberToObject(remoted,"queue_max_bytes",(double)queue_max_bytes);
     cJSON_AddNumberToObject(remoted,"batch_events_max_bytes",(double)batch_events_max_bytes);
+    cJSON_AddNumberToObject(remoted,"batch_events_per_agent_max_bytes",(double)batch_events_per_agent_max_bytes);
     cJSON_AddNumberToObject(remoted,"enrich_cache_expire_time",enrich_cache_expire_time);
     cJSON_AddNumberToObject(remoted, "legacy_task_polling_interval", legacy_task_polling_interval);
     cJSON_AddNumberToObject(remoted, "unauthenticated_timeout", unauthenticated_timeout);

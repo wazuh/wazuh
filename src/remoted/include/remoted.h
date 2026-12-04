@@ -62,6 +62,7 @@ typedef struct pending_data_t
     char* message;
     char* group;
     os_md5 merged_sum;
+    os_md5 legacy_merged_sum;  ///< merged_sum in the 4.x layout, accepted from 4.x agents
     os_md5 last_reported_merged_sum;
     int changed;
 } pending_data_t;
@@ -73,6 +74,7 @@ typedef struct message_t
     struct sockaddr_storage addr;
     int sock;
     size_t counter;
+    bool unproven; ///< Pushed by a TCP connection that had not authenticated: counts against their share of the queue
 } message_t;
 
 /* Network buffer structure */
@@ -110,6 +112,10 @@ void HandleSecure() __attribute__((noreturn));
 
 /* Warn when remoted.unauthenticated_max is above half the file descriptor limit in force (nofile_effective) */
 void rem_check_unauthenticated_cap(void);
+
+/* Keep a descriptor reserve below effective_limit: legacy TCP connections and message counter files
+ * are not kept open from the resulting ceiling on. A negative limit (unknown) keeps no reserve. */
+void rem_set_descriptor_reserve(long effective_limit);
 
 /* Exit with one deterministic message when a TLS file of the HTTPS agent listener is unreadable by the
  * service user. Called from HandleRemote() after the privilege drop and before CreatePID(), so
@@ -154,14 +160,46 @@ int validate_control_msg(const keyentry* key,
 /* Assign a group to an agent without group */
 cJSON* assign_group_to_agent(const char* agent_id, const char* md5);
 
+/* Why a legacy frame was refused, or what was wrong with what it carried. Each reason has its own
+ * throttle in rem_log_rejected_frame(). */
+typedef enum {
+    REM_REJECT_FORMAT,     /* "!<id>!" header not terminated */
+    REM_REJECT_ID,         /* the claimed ID is not registered for the source address */
+    REM_REJECT_SOURCE,     /* no ID in the frame, and the source address is no agent's */
+    REM_REJECT_EMPTY,      /* nothing after the header */
+    REM_REJECT_DECRYPT,    /* did not decrypt with the key it claims */
+    REM_REJECT_SIZE,       /* TCP length prefix above the maximum message size */
+    REM_REJECT_KEY_IN_USE, /* authenticated, but the agent already has a live session elsewhere */
+    REM_REJECT_STALE,      /* authenticated, not ahead of the stored counters, on a connection that is not the session's */
+    REM_REJECT_LENGTH,     /* authenticated, decrypted to more than the maximum message size */
+    REM_REJECT_CONTROL,    /* authenticated control frame that did not validate */
+    REM_REJECT_REQUEST,    /* authenticated request answer with no payload separator */
+    REM_REJECT_KEEPALIVE,  /* authenticated keep-alive with no line break */
+    REM_REJECT_GROUP,      /* not a frame: an agent's group whose name cannot name a directory */
+    REM_REJECT_MULTIGROUP, /* not a frame: a multigroup with a group name or a hash that cannot name a directory */
+    REM_REJECT_REASONS
+} rem_reject_reason_t;
+
+/**
+ * @brief Log why a legacy frame was refused, at most one WARNING per reason every 90 seconds.
+ *
+ * The first occurrence of a reason is a WARNING at once. The others in the window go to debug level and
+ * are counted into the next WARNING of that reason.
+ *
+ * @param reason Which throttle the line belongs to.
+ * @param format printf-style format of the line.
+ */
+void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) __attribute__((format(printf, 2, 3)));
+
 // Initialize request module
 void req_init();
 
 // Request sender
 void req_sender(int peer, char* buffer, ssize_t length);
 
-// Save request data (ack or response). Return 0 on success or -1 on error.
-int req_save(const char* counter, const char* buffer, size_t length);
+// Save request data (ack or response) sent by an agent. Return 0 on success, or -1 if no request with
+// that counter is waiting for an answer from that agent.
+int req_save(const char* agent_id, const char* counter, const char* buffer, size_t length);
 
 /**
  * @brief Send a request to an agent and synchronously wait for its ack/response.
@@ -218,8 +256,9 @@ void rem_msginit(size_t size);
 // Free the message queue (unit tests only)
 void rem_msgdestroy(void);
 
-// Push message into queue
-int rem_msgpush(const char* buffer, unsigned long size, struct sockaddr_storage* addr, int sock);
+/* Push message into queue. A frame pushed with `authenticated` false (a TCP connection no message of
+ * which has decrypted yet) is also held to a quarter of the queue, in items and in bytes. */
+int rem_msgpush(const char* buffer, unsigned long size, struct sockaddr_storage* addr, int sock, bool authenticated);
 
 // Pop message from queue
 message_t* rem_msgpop();
@@ -425,6 +464,7 @@ extern size_t batch_events_capacity;
 extern size_t batch_events_per_agent_capacity;
 extern size_t queue_max_bytes;
 extern size_t batch_events_max_bytes;
+extern size_t batch_events_per_agent_max_bytes;
 extern int enrich_cache_expire_time;
 extern int legacy_task_polling_interval;
 extern int unauthenticated_timeout;

@@ -30,8 +30,9 @@ namespace indexer_client
     /// `src/write/encoding.cpp` INDEX/DELETE/UPDATE_PREFIX, ID_INFIX, ACTION_SUFFIX), with room to spare.
     constexpr std::size_t CHUNK_ACTION_FRAME_BYTES {64};
 
-    /// Upper bound of the scripted line's fixed bytes of an IndexVersionedScript (`encoding.cpp` SCRIPT_OPEN,
-    /// V1_GUARD_SOURCE, SCRIPT_PARAMS, SCRIPT_VERSION, SCRIPT_DOC, SCRIPT_UPSERT, SCRIPT_TAIL: about 260 B).
+    /// Upper bound of the scripted line's fixed bytes of an IndexVersionedScript (`encoding.cpp` SCRIPT_OPEN, the
+    /// source, SCRIPT_PARAMS, SCRIPT_VERSION, SCRIPT_DOC, SCRIPT_UPSERT, SCRIPT_TAIL: 272 B with V1_GUARD_SOURCE,
+    /// 473 B with SKIP_UNCHANGED_SOURCE).
     constexpr std::size_t CHUNK_VERSIONED_FRAME_BYTES {512};
 
     /**

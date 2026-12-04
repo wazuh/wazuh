@@ -30,7 +30,7 @@ namespace remoted::endpoints::stateful
                 case 403: // identity mismatch
                 case 409: // checksum mismatch
                 case 413: // session declares more than the total budget
-                case 500: // scan/apply failed, nothing indexed
+                case 500: // apply or scan failed (a VD session's inventory may already be indexed)
                 case 503: // not ready / capacity / shutdown
                     return true;
                 default: return false;

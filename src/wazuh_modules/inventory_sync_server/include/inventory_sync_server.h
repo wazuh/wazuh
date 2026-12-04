@@ -187,6 +187,10 @@ extern "C"
         int max_sessions_per_agent;      ///< Sessions one agent may have admitted and not yet answered,
                                          ///< across the pipeline and the scan lane; over it -> 503.
                                          ///< Range 1..1024. <=0 -> 2.
+        int session_metadata_budget_mb;  ///< MiB of Start metadata (strings and groups) one session may
+                                         ///< have copied into its documents: metadata bytes times
+                                         ///< upserted documents; over it -> 413.
+                                         ///< Range 1..1048576. <=0 -> 1024.
 
         /* ---- SYNC half tuning. These feed the indexer_client `inventory` bucket
          *      (indexer/indexerClientSyncAdapter.hpp: inventoryBucketSpec(), budgets()):

@@ -123,6 +123,8 @@ public:
               fastmetrics::manager().getOrCreateCounter(fastmetrics::names::AGENT_CACHE_BYPASS_MAX_ENTRIES))
         , m_bypassBytesCounter(
               fastmetrics::manager().getOrCreateCounter(fastmetrics::names::AGENT_CACHE_BYPASS_MAX_BYTES))
+        , m_droppedMembersCounter(
+              fastmetrics::manager().getOrCreateCounter(fastmetrics::names::AGENT_CACHE_DROPPED_MEMBERS))
     {
         if (ttl <= std::chrono::seconds(0) || ttl > std::chrono::seconds(3600 * 24)) // 1 day
         {
@@ -209,20 +211,22 @@ public:
             }
         }
 
-        auto parsed = std::make_shared<const json::Json>(json::Json::compact(headerStr));
-        std::string_view headerId;
-        if (parsed->getUniqueString(headerId, AGENT_ID_PATH) != json::RetGet::Success)
+        auto document = json::Json::compact(headerStr);
         {
-            throw IdentityError("AgentMetadataCache: missing, repeated or non-string /wazuh/agent/id in header");
-        }
-        if (headerId != trustedAgentId)
-        {
-            throw IdentityError("AgentMetadataCache: header agent ID does not match the trusted agent ID");
+            std::string_view headerId;
+            if (document.getUniqueString(headerId, AGENT_ID_PATH) != json::RetGet::Success)
+            {
+                throw IdentityError("AgentMetadataCache: missing, repeated or non-string /wazuh/agent/id in header");
+            }
+            if (headerId != trustedAgentId)
+            {
+                throw IdentityError("AgentMetadataCache: header agent ID does not match the trusted agent ID");
+            }
         }
 
         // JSON Pointer treats dots as literal bytes, but the indexer expands them into object paths.
         // Refuse alternate identity spellings even when their values agree or are null.
-        if (hasDottedIdentityAlias(*parsed))
+        if (hasDottedIdentityAlias(document))
         {
             throw IdentityError("AgentMetadataCache: dotted alias of /wazuh/agent/id in header");
         }
@@ -232,6 +236,16 @@ public:
         {
             throw IdentityError("AgentMetadataCache: dotted header member names must not reach wazuh.*");
         }
+
+        // The header is merged into every event of its batches: only what describes the agent may get there. The
+        // identity rules above judged the header as received; what is kept is what the events will carry.
+        if (const auto dropped = keepAllowedMembers(document); dropped != 0)
+        {
+            m_droppedMembersCounter->add(dropped);
+            reportDroppedMembers(dropped);
+            document = document.compact();
+        }
+        auto parsed = std::make_shared<const json::Json>(std::move(document));
 
         const auto candidateBytes = entryBytes(headerStr.size(), agentId.size(), parsed->getAllocatedMemory());
 
@@ -446,6 +460,75 @@ private:
                    [&](std::string_view name) { return name != "id" && trimTrailingDots(name) == "id"; }, agentPath);
     }
 
+    /**
+     * @brief Leaves in @p header only the members a batch header may give to the events.
+     *
+     * What stays is the object `wazuh.agent` and the object `wazuh.cluster`, whole: the fields that describe the
+     * producer. Any other member of the root or of `wazuh` goes, whatever its name or value, and so does a
+     * `cluster` that is not an object. The fields the engine sets on an event (`wazuh.protocol.*`,
+     * `wazuh.integration.*`, `event.*`, `@timestamp`...) can therefore not come from a header.
+     *
+     * The kept members are copied into a new document instead of erasing the others by name: a member name may
+     * hold any byte, and nothing here has to spell one.
+     *
+     * @pre `/wazuh/agent/id` was read from @p header, so the root, `wazuh` and `wazuh.agent` are objects.
+     * @return How many members were dropped; @p header is untouched when it is zero.
+     */
+    static std::size_t keepAllowedMembers(json::Json& header)
+    {
+        json::Json kept;
+        std::size_t keptMembers = 0;
+        for (const std::string_view path : {std::string_view {"/wazuh/agent"}, std::string_view {"/wazuh/cluster"}})
+        {
+            if (header.isObject(path))
+            {
+                kept.set(path, *header.getJson(path));
+                ++keptMembers;
+            }
+        }
+
+        // The root keeps `wazuh` alone; `wazuh` keeps the members counted above. A repeated name counts once per
+        // repetition, and only its first value was copied.
+        const auto dropped = (header.size("") - 1) + (header.size("/wazuh") - keptMembers);
+        if (dropped != 0)
+        {
+            header = std::move(kept);
+        }
+        return dropped;
+    }
+
+    /// Shortest gap between two warnings about members dropped from a header.
+    static constexpr std::chrono::seconds DROPPED_MEMBERS_REPORT_INTERVAL {90};
+
+    /**
+     * @brief Counts the members dropped from one header and, at most once per DROPPED_MEMBERS_REPORT_INTERVAL,
+     * logs how many were dropped since the previous report. Never throws: the batch is processed either way.
+     */
+    void reportDroppedMembers(std::size_t dropped) noexcept
+    {
+        m_droppedMembersSinceReport.fetch_add(dropped, std::memory_order_relaxed);
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        constexpr auto interval =
+            std::chrono::duration_cast<std::chrono::steady_clock::duration>(DROPPED_MEMBERS_REPORT_INTERVAL).count();
+        auto next = m_nextDroppedMembersReport.load(std::memory_order_relaxed);
+        while (now >= next)
+        {
+            if (m_nextDroppedMembersReport.compare_exchange_weak(next, now + interval, std::memory_order_relaxed))
+            {
+                try
+                {
+                    LOG_WARNING("[AgentMetadataCache] Dropped {} member(s) from batch headers since the previous "
+                                "report: a header may only carry 'wazuh.agent' and 'wazuh.cluster'.",
+                                m_droppedMembersSinceReport.exchange(0, std::memory_order_relaxed));
+                }
+                catch (...)
+                {
+                }
+                return;
+            }
+        }
+    }
+
     /// Shortest gap between two capacity warnings.
     static constexpr std::chrono::seconds BYPASS_REPORT_INTERVAL {90};
 
@@ -640,13 +723,17 @@ private:
     std::size_t m_accountedBytes {0};
 
     // Metric counters (process-wide singletons resolved from the fastmetrics manager).
-    std::shared_ptr<fastmetrics::ICounter> m_hitsCounter;          ///< agent.cache.hits (Retrieved).
-    std::shared_ptr<fastmetrics::ICounter> m_insertionsCounter;    ///< agent.cache.insertions (Inserted).
-    std::shared_ptr<fastmetrics::ICounter> m_updatesCounter;       ///< agent.cache.updates (Updated).
-    std::shared_ptr<fastmetrics::ICounter> m_evictionsCounter;     ///< agent.cache.evictions (evictStale).
-    std::shared_ptr<fastmetrics::ICounter> m_bypassEntriesCounter; ///< agent.cache.bypass.max_entries.
-    std::shared_ptr<fastmetrics::ICounter> m_bypassBytesCounter;   ///< agent.cache.bypass.max_bytes.
-    std::atomic<std::size_t> m_bypassesSinceReport {0};            ///< Bypasses not yet reported in a warning.
+    std::shared_ptr<fastmetrics::ICounter> m_hitsCounter;           ///< agent.cache.hits (Retrieved).
+    std::shared_ptr<fastmetrics::ICounter> m_insertionsCounter;     ///< agent.cache.insertions (Inserted).
+    std::shared_ptr<fastmetrics::ICounter> m_updatesCounter;        ///< agent.cache.updates (Updated).
+    std::shared_ptr<fastmetrics::ICounter> m_evictionsCounter;      ///< agent.cache.evictions (evictStale).
+    std::shared_ptr<fastmetrics::ICounter> m_bypassEntriesCounter;  ///< agent.cache.bypass.max_entries.
+    std::shared_ptr<fastmetrics::ICounter> m_bypassBytesCounter;    ///< agent.cache.bypass.max_bytes.
+    std::shared_ptr<fastmetrics::ICounter> m_droppedMembersCounter; ///< agent.cache.dropped.members.
+    std::atomic<std::size_t> m_droppedMembersSinceReport {0};       ///< Dropped members not yet reported in a warning.
+    std::atomic<std::chrono::steady_clock::rep> m_nextDroppedMembersReport {
+        std::numeric_limits<std::chrono::steady_clock::rep>::min()}; ///< Earliest time of the next such warning.
+    std::atomic<std::size_t> m_bypassesSinceReport {0};              ///< Bypasses not yet reported in a warning.
     std::atomic<std::chrono::steady_clock::rep> m_nextBypassReport {
         std::numeric_limits<std::chrono::steady_clock::rep>::min()}; ///< Earliest time of the next warning.
 };

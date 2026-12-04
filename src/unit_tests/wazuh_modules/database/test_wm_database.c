@@ -298,6 +298,23 @@ void test_wm_sync_shared_group_opendir_enoent(void **state) {
     assert_int_equal(wm_sync_shared_group("test_group"), OS_SUCCESS);
 }
 
+void test_wm_sync_shared_group_opendir_enotdir(void **state) {
+    errno = ENOTDIR;
+    will_return(__wrap_opendir, NULL);
+
+    expect_string(__wrap__mtdebug2, tag, "wazuh-manager-modulesd:database");
+    expect_string(__wrap__mtdebug2, formatted_msg, "'" SHAREDCFG_DIR "/ar.conf' is not a group directory, removing group 'ar.conf' from the database.");
+
+    expect_string(__wrap_wdb_remove_group_db, name, "ar.conf");
+    will_return(__wrap_wdb_remove_group_db, 0);
+
+    /* wm_sync_shared_group() also emits a final timing mtdebug2 line */
+    expect_string(__wrap__mtdebug2, tag, "wazuh-manager-modulesd:database");
+    expect_any(__wrap__mtdebug2, formatted_msg);
+
+    assert_int_equal(wm_sync_shared_group("ar.conf"), OS_SUCCESS);
+}
+
 void test_wm_sync_shared_group_opendir_eacces(void **state) {
     char expected_msg[OS_MAXSTR];
 
@@ -334,6 +351,7 @@ int main()
         cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_null, setup_keys_to_db, teardown_keys_to_db),
         // wm_sync_shared_group
         cmocka_unit_test(test_wm_sync_shared_group_opendir_enoent),
+        cmocka_unit_test(test_wm_sync_shared_group_opendir_enotdir),
         cmocka_unit_test(test_wm_sync_shared_group_opendir_eacces),
     };
 

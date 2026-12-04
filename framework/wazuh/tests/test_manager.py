@@ -7,6 +7,7 @@ import operator
 import os
 import socket
 import sys
+import time
 from unittest.mock import patch, MagicMock, mock_open
 
 import pytest
@@ -1089,6 +1090,52 @@ def test_update_manager_conf_masked_cluster_key_in_a_comment(update_mocks, new_c
 
     assert result.render()['data']['total_failed_items'] == 0
     update_mocks['write_manager_conf'].assert_called_once_with(written)
+
+
+def test_update_manager_conf_many_masked_keys_in_comments(update_mocks):
+    """Every placeholder is put back in one pass over the text: the option gets the key, the comments the mask."""
+    comments = "<!-- <key>*****</key> -->" * 20000
+    update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
+    update_mocks['load_manager_conf_text'].side_effect = _parse_conf
+
+    start = time.perf_counter()
+    result = update_manager_conf(new_conf=f"<wazuh_config><cluster>{comments}<key>*****</key></cluster></wazuh_config>")
+    elapsed = time.perf_counter() - start
+
+    assert result.render()['data']['total_failed_items'] == 0
+    update_mocks['write_manager_conf'].assert_called_once_with(
+        f"<wazuh_config><cluster>{comments}<key>{CLUSTER_KEY}</key></cluster></wazuh_config>")
+    assert elapsed < 2.0
+
+
+def test_update_manager_conf_keeps_other_hexadecimal_text(update_mocks):
+    """Hexadecimal text of the configuration that is not a placeholder is written as sent."""
+    other = f"<name>{OTHER_KEY}</name><node_name>{OTHER_KEY}{OTHER_KEY}</node_name>"
+    update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
+    update_mocks['load_manager_conf_text'].side_effect = _parse_conf
+
+    result = update_manager_conf(new_conf=f"<wazuh_config><cluster>{other}<key>*****</key></cluster></wazuh_config>")
+
+    assert result.render()['data']['total_failed_items'] == 0
+    update_mocks['write_manager_conf'].assert_called_once_with(
+        f"<wazuh_config><cluster>{other}<key>{CLUSTER_KEY}</key></cluster></wazuh_config>")
+
+
+def test_update_manager_conf_refuses_a_text_the_loader_would_not_read(update_mocks):
+    """A text over the loader's size limit is refused before anything reads or scans it."""
+    from wazuh.manager import MANAGER_CONF_MAX_BYTES
+    padding = 'a' * MANAGER_CONF_MAX_BYTES
+
+    with patch('wazuh.manager.unmask_xml_by_path') as unmask:
+        result = update_manager_conf(new_conf=f"<wazuh_config><!--{padding}--></wazuh_config>")
+
+    failed = result.render()['data']['failed_items'][0]['error']
+    assert failed['code'] == 1130
+    assert str(MANAGER_CONF_MAX_BYTES) in failed['message']
+    unmask.assert_not_called()
+    update_mocks['load_manager_conf'].assert_not_called()
+    update_mocks['load_manager_conf_text'].assert_not_called()
+    update_mocks['write_manager_conf'].assert_not_called()
 
 
 @pytest.mark.parametrize('read_secrets', [False, True])

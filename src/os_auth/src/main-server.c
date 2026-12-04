@@ -1004,7 +1004,7 @@ static void process_message(struct client *client) {
             mdebug1("Dispatching request to master node");
             // The force registration settings are ignored for workers. The master decides.
             int master_error_code = 0;
-            if (0 == w_request_agent_add_clustered(response, client->agentname, client->ip, client->centralized_group, key_hash, &client->new_id, &new_key, NULL, NULL, NULL, NULL, NULL, NULL, source, &master_error_code)) {
+            if (0 == w_request_agent_add_clustered(response, client->agentname, client->ip, client->centralized_group, key_hash, &client->new_id, &new_key, NULL, NULL, NULL, NULL, NULL, NULL, source, 0, &master_error_code)) {
                 client->enrollment_ok = TRUE;
             } else if (master_error_code > 0) {
                 /* The master's verdict, in the shape the local socket relays it ("Error <code>: <message>."),
@@ -1908,7 +1908,7 @@ void* run_writer(__attribute__((unused)) void *arg) {
             if (cur->rotate) {
                 /* A re-enrollment (#38993): the agent already has its row, so its credentials are replaced on
                  * it -- id, date_add and the rest untouched -- rather than inserted (which the duplicate id
-                 * would refuse). Its groups are only overridden when the request named some (below). */
+                 * would refuse). Its groups are kept: a rotation carries none (add_rotate()). */
                 mdebug1("[Writer] Performing credential rotation([%s] %s).", cur->id, cur->name);
 
                 gettime(&t0);
@@ -1943,7 +1943,7 @@ void* run_writer(__attribute__((unused)) void *arg) {
                 mdebug2("[Writer] wdb_insert_agent(): %d µs.", (int)(1000000. * (double)time_diff(&t0, &t1)));
             }
 
-            if (!cur->rotate || cur->group) {
+            if (!cur->rotate) {
                 gettime(&t0);
                 char *groups_to_set = cur->group ? cur->group : "default";
                 if (wdb_set_agent_groups_csv(atoi(cur->id),

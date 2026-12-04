@@ -149,8 +149,8 @@ dashboard:
 The manager's part is the poller in `wazuh-manager-clusterd`, described in
 [Manager-side ingestion](architecture.md#manager-side-ingestion). Its settings are internal, in
 `intervals.common` of `framework/wazuh/core/cluster/cluster.json`, a file that is not meant for user
-editing and is replaced on upgrade: `active_response_polling`, `active_response_page_size` and
-`active_response_event_grace`. Defaults and trade-offs are in
+editing and is replaced on upgrade: `active_response_polling`, `active_response_page_size`,
+`active_response_event_grace` and `active_response_lookback`. Defaults and trade-offs are in
 [Settings](architecture.md#settings).
 
 Manager-side log lines are in `logs/cluster.log` under the `[Active Response]` tag; the message

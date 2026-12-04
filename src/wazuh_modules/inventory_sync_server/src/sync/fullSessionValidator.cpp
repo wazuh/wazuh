@@ -13,8 +13,13 @@
 #include "common/agentId.hpp"
 #include "sync/stateIndexAllowlist.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <flatbuffers/flatbuffers.h>
 #include <json.hpp>
+
+#include <array>
+#include <utility>
 
 namespace
 {
@@ -72,6 +77,20 @@ namespace
                            { return entry == nullptr || entry->size() <= maxEntryBytes; });
     }
 
+    /// The Start strings the server stamps into every document of the session, with the name each
+    /// has on the wire. The one list D29 and D39 walk, so a field added to the overlay is added once.
+    std::array<std::pair<const char*, const flatbuffers::String*>, 8> stampedStrings(const fb::Start* start)
+    {
+        return {{{"agentname", start->agentname()},
+                 {"agentversion", start->agentversion()},
+                 {"architecture", start->architecture()},
+                 {"hostname", start->hostname()},
+                 {"osname", start->osname()},
+                 {"osplatform", start->osplatform()},
+                 {"ostype", start->ostype()},
+                 {"osversion", start->osversion()}}};
+    }
+
     /**
      * @brief D29: whether every Start string the server stamps into a document will serialize.
      *
@@ -85,16 +104,9 @@ namespace
     bool startStringsSerialize(const fb::Start* start)
     {
         nlohmann::json strings = nlohmann::json::array();
-        for (const auto* field : {start->agentname(),
-                                  start->agentversion(),
-                                  start->architecture(),
-                                  start->hostname(),
-                                  start->osname(),
-                                  start->osplatform(),
-                                  start->ostype(),
-                                  start->osversion()})
+        for (const auto& entry : stampedStrings(start))
         {
-            strings.emplace_back(std::string {viewOf(field)});
+            strings.emplace_back(std::string {viewOf(entry.second)});
         }
         if (start->groups() != nullptr)
         {
@@ -113,6 +125,52 @@ namespace
         {
             return false;
         }
+    }
+
+    /**
+     * @brief D34: bytes of Start metadata that staging writes into EACH upserted document.
+     *
+     * The same fields SessionProcessor::stageBulk() puts in its overlay: the eight Start strings, the
+     * groups, and the agent id and cluster name (bounded already, counted so the figure is the
+     * overlay's own). Text bytes only: the member names and JSON punctuation are a constant the
+     * agent does not choose.
+     */
+    std::uint64_t stampedBytesPerDocument(const fb::Start* start)
+    {
+        std::uint64_t bytes {viewOf(start->agentid()).size() + viewOf(start->cluster_name()).size()};
+        for (const auto* field : {start->agentname(),
+                                  start->agentversion(),
+                                  start->architecture(),
+                                  start->hostname(),
+                                  start->osname(),
+                                  start->osplatform(),
+                                  start->ostype(),
+                                  start->osversion()})
+        {
+            bytes += viewOf(field).size();
+        }
+        if (start->groups() != nullptr)
+        {
+            for (const auto* group : *start->groups())
+            {
+                bytes += viewOf(group).size();
+            }
+        }
+        return bytes;
+    }
+
+    /// D34: the documents of a session that receive the overlay. Deletes carry no document.
+    std::uint64_t stampedDocuments(const fb::FullSession* session)
+    {
+        if (session->payload_type() != fb::SessionPayload_SyncData)
+        {
+            return 0;
+        }
+        const auto* values = session->payload_as_SyncData()->values();
+        return static_cast<std::uint64_t>(std::count_if(values->begin(),
+                                                        values->end(),
+                                                        [](const fb::DataValue* value)
+                                                        { return value->operation() == fb::Operation_Upsert; }));
     }
 
     /**
@@ -237,7 +295,8 @@ namespace invsync::sync
 
     ValidationResult validateFullSession(std::string_view body,
                                          std::string_view authenticatedAgentId,
-                                         const std::string& managerClusterName)
+                                         const std::string& managerClusterName,
+                                         std::uint64_t metadataBudgetBytes)
     {
         // 1. Structural integrity of the whole buffer, before touching any accessor.
         flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t*>(body.data()), body.size());
@@ -358,7 +417,18 @@ namespace invsync::sync
             default: break; // NONE, already constrained by the matrix
         }
 
-        // 7. D26: Start lists. groups is copied into every staged document, so its size is bounded
+        // 7. D39: the Start strings copied into every staged document, each within the size the
+        // agent keeps it in.
+        for (const auto& [name, field] : stampedStrings(start))
+        {
+            if (viewOf(field).size() > MAX_START_STRING_BYTES)
+            {
+                return badRequest(std::string {"Start."} + name + " exceeds " + std::to_string(MAX_START_STRING_BYTES) +
+                                  " bytes");
+            }
+        }
+
+        // D26: Start lists. groups is copied into every staged document, so its size is bounded
         // even for a message that shares nothing.
         if (!withinListCaps(start->groups(), MAX_START_GROUPS, MAX_START_GROUP_NAME_BYTES))
         {
@@ -387,7 +457,28 @@ namespace invsync::sync
             return badRequest("Start holds bytes that are not valid UTF-8");
         }
 
-        // 10. Validated: copy the small Start-derived fields out; the payload stays zero-copy.
+        // 10. D34: what the session makes the server write. Every upsert receives a copy of the Start
+        // metadata, so a body of minimal documents under a large groups list becomes several hundred
+        // times its size at the indexer. Neither factor is refused alone (the groups are within the
+        // product's own limits, and a large inventory is legitimate): only their product is. Both
+        // are bounded by now (D26, D25), so the multiplication cannot overflow 64 bits.
+        if (metadataBudgetBytes != 0)
+        {
+            const auto documents = stampedDocuments(session);
+            const auto perDocument = stampedBytesPerDocument(start);
+            if (documents != 0 && perDocument > metadataBudgetBytes / documents)
+            {
+                // The figures go to the manager's log, not to the answer: the budget is the
+                // manager's configuration.
+                return ValidationFailure {413,
+                                          "Session metadata repeated in its documents exceeds the budget",
+                                          std::to_string(perDocument) + " bytes of metadata in " +
+                                              std::to_string(documents) + " documents, budget " +
+                                              std::to_string(metadataBudgetBytes) + " bytes"};
+            }
+        }
+
+        // 11. Validated: copy the small Start-derived fields out; the payload stays zero-copy.
         ValidatedSession validated;
         validated.session = session;
         validated.mode = mode;

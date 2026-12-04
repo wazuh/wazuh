@@ -172,6 +172,7 @@ static void mock_remoted_internal_option_values(int legacy_value) {
     will_return(__wrap_getDefine_Int_default, 113);    // batch_events_per_agent_capacity
     will_return(__wrap_getDefine_Int_default, 1031);   // queue_max_bytes (prime >= 1024 to pass validation)
     will_return(__wrap_getDefine_Int_default, 1033);   // batch_events_max_bytes (prime >= 1024 to pass validation)
+    will_return(__wrap_getDefine_Int_default, 2053);   // batch_events_per_agent_max_bytes (prime >= 1024 to pass validation)
     will_return(__wrap_getDefine_Int_default, 127);    // enrich_cache_expire_time
     expect_value(__wrap_getDefine_Int_default, min, 300);
     expect_value(__wrap_getDefine_Int_default, max, 86400);
@@ -266,6 +267,7 @@ static void test_remoted_internal_options_config(void **state) {
     assert_int_equal(cJSON_GetObjectItem(remoted_obj, "batch_events_per_agent_capacity")->valueint, 113);
     assert_int_equal(cJSON_GetObjectItem(remoted_obj, "queue_max_bytes")->valueint, 1031);
     assert_int_equal(cJSON_GetObjectItem(remoted_obj, "batch_events_max_bytes")->valueint, 1033);
+    assert_int_equal(cJSON_GetObjectItem(remoted_obj, "batch_events_per_agent_max_bytes")->valueint, 2053);
     assert_int_equal(cJSON_GetObjectItem(remoted_obj, "enrich_cache_expire_time")->valueint, 127);
     assert_int_equal(cJSON_GetObjectItem(remoted_obj, "legacy_task_polling_interval")->valueint, 131);
     assert_int_equal(cJSON_GetObjectItem(remoted_obj, "unauthenticated_timeout")->valueint, 137);

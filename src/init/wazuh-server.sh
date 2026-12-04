@@ -86,10 +86,23 @@ take_dir()
     ( umask 022; mkdir "$1" ) > /dev/null 2>&1 && write_pid "$1/pid" && [ "$(cat "$1/pid" 2>/dev/null)" = "$$" ]
 }
 
-# True when the pid file $1 names no live process, or names none at all.
+# True when the pid file $1 names no run of this script other than this one, or names none at all. The lock
+# outlives a reboot, so a live process with its pid is not enough: it must be a wazuh-control,
+# wazuh-manager-control (or older ossec-control) run. If ps cannot tell, it counts as one.
 pid_gone()
 {
-    ! kill -0 $(cat "$1" 2>/dev/null) > /dev/null 2>&1
+    _pg_pid=$(cat "$1" 2>/dev/null)
+    [ "${_pg_pid}" = "$$" ] && return 0
+    kill -0 ${_pg_pid} > /dev/null 2>&1 || return 0
+    _pg_args=`UNIX95= ps -p ${_pg_pid} -o args= 2>/dev/null`
+    case " ${_pg_args} " in
+        "  "|*/wazuh-control\ *|*\ wazuh-control\ *|*/wazuh-manager-control\ *|*\ wazuh-manager-control\ *|*/ossec-control\ *|*\ ossec-control\ *) return 1 ;;
+    esac
+    # Solaris and HP-UX cut the command line (80 and 64 characters), which can hide the script name
+    case `uname -s` in
+        SunOS|HP-UX) [ ${#_pg_args} -ge 63 ] && return 1 ;;
+    esac
+    return 0
 }
 
 # True when this run holds the lock.
@@ -778,7 +791,7 @@ get_wazuh_engine_pid()
     local pidfile
 
     while : ; do
-        for pidfile in $(daemon_pids wazuh-manager-analysisd); do
+        for pidfile in $(daemon_pids wazuh-manager-analysisd 2> /dev/null); do
             echo "${pidfile}"
             return 0
         done
@@ -1035,20 +1048,27 @@ pid_file_pid()
     echo "${_pf_pid}"
 }
 
-# may_signal <pid> <file>: true when the live process <pid>, named by the pid file <file>, is one this
-# script may signal: it runs as the owner of its pid file (a daemon writes its own, before or after it
-# drops privileges) or as wazuh-manager. A pid file planted by the service account can thus only name a
-# process that account could signal itself, never one of root's or of another user's.
+# may_signal <pid> <daemon>: true when the live process <pid> is one this script may signal: it runs as
+# wazuh-manager, as every daemon does by the time it writes its pid file. A pid file planted by the
+# service account, whoever owns the file, can thus only name a process that account could signal itself,
+# never one of root's or of another user's. The process must also be <daemon>, its binary or (apid,
+# clusterd) its python script, spelled with underscores, on its command line: a pid a dead daemon left
+# behind may belong to another process by now.
 may_signal()
 {
+    case "$(tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline")" in
+        *"$2"*|*"$(echo "$2" | tr - _)"*) ;;
+        *) return 1 ;;
+    esac
+
     _ms_euid=$(proc_euid "$1") || return 1
 
-    [ "${_ms_euid}" = "$(stat -c %u "$2" 2>/dev/null)" ] && return 0
     [ "${_ms_euid}" = "$(id -u wazuh-manager 2>/dev/null)" ]
 }
 
 # daemon_pids <daemon>: prints the pid of every live process of <daemon> this script may signal, one per
-# line. A pid file that names a process that is gone is removed, as before.
+# line. A pid file that names a process that is gone is removed, as before; one that names a process of
+# another user is reported on stderr.
 daemon_pids()
 {
     for _dp_file in ${DIR}/var/run/$1-*.pid; do
@@ -1062,8 +1082,13 @@ daemon_pids()
             continue
         fi
 
-        if may_signal "${_dp_pid}" "${_dp_file}" && kill -0 "${_dp_pid}" > /dev/null 2>&1; then
-            echo "${_dp_pid}"
+        if may_signal "${_dp_pid}" "$1"; then
+            if kill -0 "${_dp_pid}" > /dev/null 2>&1; then
+                echo "${_dp_pid}"
+            fi
+        elif [ $USE_JSON = false ] && [ -z "${_pstatus_quiet}" ] && [ -d "/proc/${_dp_pid}" ] &&
+                [ "$(proc_euid "${_dp_pid}")" != "$(id -u wazuh-manager 2>/dev/null)" ]; then
+            echo "$1: Process ${_dp_pid} does not run as wazuh-manager, left running." >&2
         fi
     done
 }
@@ -1117,7 +1142,7 @@ stop_service()
                 echo "Killing ${i}...";
             fi
             # Only pids daemon_pids() vouches for: digits, one per line
-            pid=`daemon_pids ${i}`
+            pid=`daemon_pids ${i} 2> /dev/null`
             kill $pid
         else
             if [ $USE_JSON != true ]
@@ -1155,7 +1180,10 @@ stop_service()
                 else
                     echo "Process ${i} couldn't be terminated. It will be killed.";
                 fi
-                kill -9 $pid
+                # Checked again: during the wait a pid may have become a process that is not the daemon's
+                for _ss_pid in $pid; do
+                    may_signal "${_ss_pid}" "${i}" && kill -9 "${_ss_pid}"
+                done
             fi
         else
             if [ $USE_JSON = true ]; then

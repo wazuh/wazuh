@@ -39,9 +39,9 @@ fi
 log() { echo "[smoke] $*"; }
 err() { echo "[smoke][ERROR] $*" >&2; }
 
-# src/Makefile builds the manager under TARGET=server (the `server` target is
-# the one that pulls in build_python and the manager-only externals). The
-# agent and winagent targets pass through unchanged — winagent is the windows
+# The build target reaches src/Makefile as the TARGET make variable, not as a
+# goal. For the manager it is `server`, which src/Makefile treats as an alias
+# of `manager`. The agent and winagent targets pass through unchanged — winagent is the windows
 # cross-compile, and we run this smoke build inside compile_windows_agent so
 # the host-side tools shipped in <ref>/windows/<dep>.tar.gz (notably
 # flatbuffers' `flatc`, which `make TARGET=winagent` invokes during schema

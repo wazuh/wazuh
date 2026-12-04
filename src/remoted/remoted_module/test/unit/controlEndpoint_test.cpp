@@ -425,6 +425,28 @@ TEST(ControlEndpointTest, SuccessResponsesAreApplicationJson)
     EXPECT_TRUE(sawJson);
 }
 
+// A version of the wrong JSON type is a malformed one, not an absent one.
+TEST(ControlEndpointTest, NotifyWithAVersionOfTheWrongTypeReturns400InvalidVersion)
+{
+    const std::vector<std::string> bodies {
+        R"({"type":"notify","agent":{"version":5}})",
+        R"({"type":"notify","agent":{"version":true}})",
+        R"({"type":"notify","agent":{"version":["v5.0.0"]}})",
+        R"({"type":"notify","agent":{"version":{"major":5}}})",
+    };
+
+    for (const auto& body : bodies)
+    {
+        DispatchFixture f;
+        auto resp = std::make_shared<CapturingResponder>();
+        f.endpointHandler(makeRequest("42", body), resp);
+
+        ASSERT_TRUE(resp->wait(3000ms)) << body;
+        EXPECT_EQ(resp->captured().status, 400) << body;
+        EXPECT_NE(resp->captured().body.find("invalid_version"), std::string::npos) << body;
+    }
+}
+
 // A host block of the wrong JSON type is a malformed notify, not an absent one: it answers
 // 400 invalid_host_info like an out-of-bounds string instead of being dropped with a 200.
 TEST(ControlEndpointTest, NotifyWithWrongHostTypesReturns400InvalidHostInfo)

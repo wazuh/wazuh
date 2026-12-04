@@ -75,6 +75,9 @@ namespace remoted::control
     struct NotifyData
     {
         std::string version;
+        /// `agent.version` was present and not a string: rejected as invalid_version like a malformed
+        /// one, instead of being read as absent.
+        bool versionMalformed {false};
         std::optional<HostInfo> host;
         /// The body carried a host block (or one of its fields) of the wrong JSON type: `host` or
         /// `host.os` not an object, or a host/os field not a string. Rejected as invalid_host_info

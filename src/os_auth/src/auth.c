@@ -473,7 +473,7 @@ void add_insert(const keyentry *entry, const char *group, const char *reenroll_s
 }
 
 // Append a rotated key to the insertion queue (re-enrollment, #38993)
-void add_rotate(const keyentry *entry, const char *group, const char *reenroll_secret, long long journal_seq) {
+void add_rotate(const keyentry *entry, const char *reenroll_secret, long long journal_seq) {
     struct keynode *node;
 
     os_calloc(1, sizeof(struct keynode), node);
@@ -481,7 +481,7 @@ void add_rotate(const keyentry *entry, const char *group, const char *reenroll_s
     node->name = strdup(entry->name);
     node->ip = keyentry_registered_ip(entry);
     node->raw_key = strdup(entry->raw_key);
-    node->group = group ? strdup(group) : NULL;
+    /* No group: a re-enrollment keeps the groups of the existing record. */
     node->reenroll_secret = strdup(reenroll_secret);
     node->journal_seq = journal_seq;
     node->rotate = 1;
@@ -1134,6 +1134,14 @@ w_err_t w_auth_validate_data(char *response,
         }
     }
 
+    /* A replacement needs an automatic ID for the new agent, which removing the old one does not give
+     * back: with none left the request is refused here, with the agents it would replace kept. */
+    if (result == OS_SUCCESS && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", agentname, AGENT_ID_MAX);
+        snprintf(response, OS_SIZE_2048, "ERROR: No agent ID left");
+        result = OS_INVALID;
+    }
+
     /* Admitted, and only then: the replaced agents are removed. */
     if (result == OS_SUCCESS) {
         if (ip_holder) {
@@ -1162,6 +1170,12 @@ w_err_t w_auth_add_agent(char *response, const char *ip, const char *agentname, 
                  OS_SIZE_2048,
                  "ERROR: Agent limit (%u) reached",
                  config.max_agents);
+        return OS_INVALID;
+    }
+
+    if (index == OS_ADDAGENT_ID_EXHAUSTED) {
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", agentname, AGENT_ID_MAX);
+        snprintf(response, OS_SIZE_2048, "ERROR: No agent ID left");
         return OS_INVALID;
     }
 

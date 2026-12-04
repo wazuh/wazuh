@@ -13,7 +13,7 @@ on:
       # python-version-file of the Windows job
       - ".github/workflows/.python-version"
       - ".github/actions/reinstall_cmake/**"
-      # Run by reinstall_cmake (reinstall_cmake/action.yml:29)
+      # Run by reinstall_cmake (the run step of reinstall_cmake/action.yml)
       - "tools/devContainer/reinstall-cmake.sh"
       # Wraps every compiler of the winagent build (setup-sccache, PATH masquerade)
       - ".github/actions/setup-sccache/**"
@@ -21,21 +21,21 @@ on:
       # download_s3_artifact are both on the result path.
       - ".github/actions/upload_s3_artifact/**"
       - ".github/actions/download_s3_artifact/**"
-      # Read by every configure (src/CMakeLists.txt:140, the VERSION define) and by `make deps`:
-      # src/Makefile:729 runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
-      # agent's indexer templates are downloaded from (src/Makefile:596-614)
+      # Read by every configure (src/CMakeLists.txt reads it into the VERSION define) and by `make deps`:
+      # `GIT_REFS_LIST` in src/Makefile runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
+      # agent's indexer templates are downloaded from (the `INDEXER_TEMPLATE_FILES` rules in src/Makefile)
       - "VERSION.json"
       - "tools/get_git_refs.sh"
-      # Converted by `make TARGET=winagent` (src/Makefile:375-376); internal_options.conf is also
+      # Converted by `make TARGET=winagent` (the `winagent` rule in src/Makefile); internal_options.conf is also
       # copied into the configuration the suite runs the agent with ("Copy configuration files")
       - "etc/internal_options.conf"
       - "etc/local_internal_options-win.conf"
-      # Manager-only trees: src/CMakeLists.txt:346-362 and src/wazuh_modules/CMakeLists.txt:97-102
-      # add them only when TARGET is not an agent. Their include/ directories stay: agent code
-      # compiles against them (shared/src/agent_op.c -> os_auth/include/auth.h,
+      # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
+      # src/wazuh_modules/CMakeLists.txt add them only when TARGET is not an agent. Their include/ directories
+      # stay: agent code compiles against them (shared/src/agent_op.c -> os_auth/include/auth.h,
       # shared/src/agent_validate_op.c -> wazuh_db/include/wdb.h, and
       # wazuh_modules/src/wm_{content_manager,inventory_sync_server,keystore_server,task_manager,
-      # vulnerability_scanner}.c, globbed for every target at wazuh_modules/CMakeLists.txt:110-119,
+      # vulnerability_scanner}.c, globbed for every target by WAZUH_MODULES_SRC in wazuh_modules/CMakeLists.txt,
       # -> each module's include/).
       - "!src/engine/**"
       - "!src/remoted/**"
@@ -60,7 +60,7 @@ on:
       - "src/wazuh_modules/task_manager/include/**"
       - "!src/wazuh_modules/vulnerability_scanner/**"
       - "src/wazuh_modules/vulnerability_scanner/include/**"
-      # Parsers src/config/CMakeLists.txt:46-55 removes from the agent's libconfig
+      # Parsers src/config/CMakeLists.txt removes from the agent's libconfig (`REMOVE_ITEM CONFIG_CORE_SRC`)
       - "!src/config/src/authd-config.c"
       - "!src/config/src/global-config.c"
       - "!src/config/src/indexer-config.c"
@@ -72,9 +72,10 @@ on:
       # Installer scripts of the Unix products (the manager's credential ladder included): neither
       # `make TARGET=winagent` nor the MSI (src/win32/wazuh-installer.wxs) reads src/init
       - "!src/init/**"
-      # Linux-only: the SELinux policy hangs off the `agent` make target (src/Makefile:351-365)
-      # and eBPF off src/syscheckd/CMakeLists.txt:124-127; the eBPF include/ is on every
-      # platform's include path (:44) and syscheckd sources include ebpf_whodata.h
+      # Linux-only: the SELinux policy hangs off the `agent` make target (`agent: selinux` in src/Makefile)
+      # and eBPF off the Linux add_subdirectory("src/ebpf") in src/syscheckd/CMakeLists.txt; the eBPF
+      # include/ is on every platform's include path (its include_directories) and syscheckd sources
+      # include ebpf_whodata.h
       - "!src/selinux/**"
       - "!src/syscheckd/src/ebpf/**"
       - "src/syscheckd/src/ebpf/include/**"
@@ -88,10 +89,9 @@ on:
       # Test-tool inputs and a docker demo no CMake file references
       - "!src/**/smokeTests/**"
       - "!src/client-agent/https_client/demo/**"
-      # MSI-only inputs (src/win32/wazuh-installer.wxs:64-71,300,726 and the upgrade scripts): no
+      # MSI-only inputs (the files src/win32/wazuh-installer.wxs packages, and the upgrade scripts): no
       # CMake or make rule reads them; 5_testcomponent_windows-installer-upgrade.yml builds the MSI
       - "!src/win32/wazuh-installer*"
-      - "!src/win32/*.vbs"
       - "!src/win32/do_upgrade.ps1"
       - "!src/win32/upgrade.bat"
       - "!src/win32/license.rtf"
@@ -157,6 +157,8 @@ jobs:
           cp src/build/bin/*.exe src/exe_files/ || exit 1
           rm -f src/exe_files/*_test_tool.exe || exit 1
           rm -f src/exe_files/*_example.exe || exit 1
+          # We remove the executables that aren't distributed in the signed installer
+          rm -f src/exe_files/setup-*.exe || exit 1
           cp src/build/bin/*.dll src/exe_files/ 2>/dev/null || true
           cp src/build/lib/*.dll src/exe_files/ 2>/dev/null || true
 

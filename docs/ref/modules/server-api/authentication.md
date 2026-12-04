@@ -48,15 +48,15 @@ A fresh installation seeds `rbac.db` from `rbac/default/*.yaml` with exactly two
 
 Only `wazuh-internal-client` can authenticate with an authorization context, because resolving one into roles is the dashboard's mechanism for mapping the indexer user who logged in onto a Wazuh role (see the rules in `rbac/default/rules.yaml`). `wazuh` has no use for it, so the flag is off: `POST /security/user/authenticate/run_as` as `wazuh` answers `403` with error `6004`. Either flag can be changed with `PUT /security/users/{user_id}/run_as`.
 
-A `run_as` token carries only the roles of the rules the context matched: the roles linked to the account
-(`administrator` for both default users) are not added to them, so a context that matches no rule logs in
-with no role at all. A plain login (`POST /security/user/authenticate`) carries the account's own roles.
+A `run_as` token carries only the roles of the rules the context matched, never the account's own
+(`administrator` for both default users); see [Model](../rbac/README.md#model). A plain login
+(`POST /security/user/authenticate`) carries the account's own roles.
 
 The flag on its own does not grant the shipped mappings, which is easy to miss. `RBAChecker.get_user_roles` evaluates a rule holding a reserved ID — the five in `rules.yaml` get IDs `1..5`, while rules created through the API start at `100` — only when the caller is user ID 2. Enabling `allow_run_as` on any other account therefore lets it resolve **custom rules only**, and a context that matches one grants that role whatever the account's own role links say.
 
 Because the account's operator chooses the context, the flag puts every role linked to such a rule within reach — the rules linked **when it logs in**, not when the flag was enabled. Any role can gain a custom rule later, `administrator` included (an SSO mapping usually does exactly that), so an account with the flag reaches every role, present or future. `PUT /security/users/{user_id}/run_as` with `allow_run_as=true` therefore asks for what linking any role directly would (`POST /security/users/{user_id}/roles`): `security:update` over **every** role, on top of `security:edit_run_as`. In `white` RBAC mode that means an allow on `role:id:*` — listing every role that exists today is not enough — and in both modes no deny on any existing role. It answers `403` with error `4000`, listing the existing roles missing, or naming `role:id:*` when only the wildcard is. Disabling the flag asks for nothing more. A password reset of another user (`PUT /security/users/{user_id}`) is held to the same standard: `security:update` over the roles linked to that user, and over every role when its flag is on; resetting your own password is exempt, but only from a regular login. A `run_as` token is never the target's own account: its `sub` is the run_as account it logged in through, shared by every end user whose context maps to a role, so resetting that account's password with it is held to the same standard (every role, since the account has the flag). The stock `users_admin` role holds no `role:id` permission, so on its own it can disable run_as but never enable it, and reset the password only of users without the flag that are linked to no role.
 
-**Neither user ships with a password.** `rbac/default/users.yaml` carries none: each is seeded with the value the credential resolver supplies (`WAZUH_MANAGER_API_PASSWORD`, `WAZUH_MANAGER_WUI_PASSWORD`), or with a freshly generated 32-character password when nothing supplies one, and the result is published in `/etc/wazuh-manager/export/credentials.env` (readable by root only; the dashboard on the same host reads its password there). Only a master seeds: the Server API runs there. Two installations therefore never share a credential. An already-seeded database is never reseeded, so both keys are ignored from that point on however they are set. See [Credentials](../../getting-started/credentials.md).
+**Neither user ships with a password.** `rbac/default/users.yaml` carries none: the credential resolver seeds `wazuh` with `WAZUH_MANAGER_API_PASSWORD` and `wazuh-internal-client` with `WAZUH_MANAGER_WUI_PASSWORD`, taking each from the process environment or `/etc/wazuh-manager/local.env`; when neither sets one, from the value already published in `/etc/wazuh-manager/export/credentials.env` (left by an earlier run whose database was never seeded or was removed); otherwise it generates a 32-character password. The result is published in `credentials.env` (readable by root only; the dashboard on the same host reads its password there). Only a master seeds: the Server API runs there. Two installations therefore never share a credential. An already-seeded database is never reseeded, so both keys are ignored from that point on however they are set. See [Credentials](../../getting-started/credentials.md).
 
 They are reserved IDs (`<= MAX_ID_RESERVED`), so only another reserved user, logged in without `run_as`, can change their password or their `allow_run_as` flag — `update_user` and `edit_run_as` need a `current_user` naming who is asking, which the API takes from the token's `sub`, and refuse a `run_as` token with `5011` whoever holds it.
 
@@ -71,7 +71,7 @@ copied across with their links. With an equal
 version nothing is re-inserted, so a default policy, role or rule added without bumping
 `CURRENT_ORM_VERSION` reaches fresh installations only.
 
-`rbac.db` is created by the credential resolver with `bin/rbac_control seed`, which reads a JSON object mapping the default usernames to their passwords from `--passwords-file` (`-` for the standard input), generates a password for any user left out, and leaves an existing, non-empty database untouched.
+`rbac.db` is created by the credential resolver, which runs `framework/scripts/rbac_control.py seed --passwords-file -` with the bundled interpreter (the subcommand `bin/rbac_control seed` runs). It reads a JSON object mapping the default usernames to their passwords from `--passwords-file` (`-` for the standard input), generates a password for any user left out, and leaves an existing, non-empty database untouched.
 
 Change them with `bin/rbac_control change-password`, which prompts for each password when run without options (an empty answer leaves that one unchanged) and can also be driven from a file so that installers and password tools can use it:
 
@@ -95,7 +95,7 @@ The policy above is enforced by `security.update_user` and `security.create_user
 
 Once a change goes through:
 
-- It is written to the **master** node's `rbac.db`. `check_user` and `update_user` are `local_master` requests, so a worker forwards every authentication and needs no action while it stays a worker. The cluster does not synchronize `rbac.db` (`cluster.json` shares `client.keys`, `authd.pass` and `enrollment_tokens.json`, `/etc/wazuh-manager/shared/` and `var/multigroups/` only), and the credential resolver seeds one only on a node configured as master. A fresh install generates every node's configuration as master, so a worker already holds the `rbac.db` it seeded at install: with the values supplied through `WAZUH_MANAGER_API_PASSWORD` / `WAZUH_MANAGER_WUI_PASSWORD` if they were set on that node before installing, and with freshly generated ones otherwise, which are not the master's. A worker promoted to master serves that database, never this change. Set those keys on every node that may take the role before installing it, and repeat this change there.
+- It is written to the **master** node's `rbac.db`. `check_user` and `update_user` are `local_master` requests, so a worker forwards every authentication and needs no action while it stays a worker. The cluster does not synchronize `rbac.db` (`cluster.json` shares `client.keys`, `authd.pass` and `enrollment_tokens.json`, `/etc/wazuh-manager/shared/` and `var/multigroups/` only), and the credential resolver seeds one only on a node configured as master. A fresh install generates every node's configuration as master, so a worker already holds the `rbac.db` it seeded at install: with the `WAZUH_MANAGER_API_PASSWORD` / `WAZUH_MANAGER_WUI_PASSWORD` values the resolver found or generated on that node (lookup order in [The keys](../../getting-started/credentials.md#the-keys)), which are not the master's unless the same values were supplied there. A worker promoted to master serves that database, never this change. Set those keys on every node that may take the role before installing it, and repeat this change there.
 - **No daemon restart** is required. The next `POST /security/user/authenticate` already uses the new password.
 - Every token held by the modified user is **revoked immediately** (`update_user` calls `invalid_users_tokens`), so a script that changes its own user's password must authenticate again before its next call. Tokens of other users are untouched; `PUT /security/user/revoke` revokes all of them at once.
 - A client left with the old password — typically a dashboard whose stored copy was not updated — is counted against `max_login_attempts` (50) and that user is then blocked from its IP, answering `403`, until `block_time` (300 seconds) has passed since the first failed attempt counted. The block is lifted when that time elapses, not when the password is corrected.
@@ -209,7 +209,7 @@ mask is not served.
 ## Rate Limiting & Brute-Force Protection
 
 - **Brute-force protection**: only logins that fail their credentials count towards the lockout. Every request to `POST /security/user/authenticate` or `POST /security/user/authenticate/run_as` is counted as a login attempt for its client IP and the user named in its Basic credentials before authentication runs, and the attempt is given back unless the request fails authentication (missing or wrong credentials, `401`). A successful login gives it back, and so does a login refused for any other reason: the login queue being full (`429`, `6006`), the authenticated rate limit (`429`, `6001`), a password check that timed out (`500`, `3021`), any other error after the credentials were accepted, or a request cancelled before it finished. Concurrent logins with the right password therefore never lock their user out. A failed login that the unauthenticated rate limit answers `429` (`6005`, ten unauthenticated requests per minute) instead of `401` still failed its credentials and stays counted: a burst of 50 or more wrong-password requests from one client reaches the lockout although only ten of them were answered `401`. The `403` message says "the current IP has been blocked", but only that user is blocked from that IP (below). When a user reaches `access.max_login_attempts` (50) failed attempts from one IP (an IPv6 client by its `/64`), its logins from that IP answer `403` with error `6000` until `access.block_time` (300 seconds) has passed since the first attempt counted. Other users logging in from the same IP are not affected until the IP reaches ten times `access.max_login_attempts` failed attempts across all users, which blocks it for every user. Failures for one account therefore do not lock the dashboard out; failures for `wazuh-internal-client` itself still do, from any client that shares its address. Keep untrusted processes off the dashboard host, and do not put a reverse proxy there that hides the client addresses from the API.
-- **Login queue**: password checks are bounded per API process by [`authentication_pool_size`](configuration.md#authentication_pool_size); a login that finds the queue full answers `429` with error `6006`, and one that waits in it longer than `intervals.request_timeout` answers `500` with error `3021`. Neither counts towards `access.max_login_attempts`.
+- **Login queue**: password checks are bounded per API process by [`authentication_pool_size`](configuration.md#authentication_pool_size); a login that finds the queue full answers `429` with error `6006`, and one that waits in it longer than `intervals.request_timeout` answers `500` with error `3021`. Neither counts towards `access.max_login_attempts`. A login refused with `6006` is charged to its client's unauthenticated request budget ([`access.max_unauthenticated_request_per_minute`](configuration.md#access)) like one that fails its credentials, so a client that keeps asking while the queue is full is answered `6005` once that budget is spent; `api.log` names the full queue (`Too many login attempts are being processed. IP: <ip>.`) at most once a minute per client.
 - **Request rate**: each client address may make `access.max_request_per_minute` (300) authenticated requests per minute, and `access.max_unauthenticated_request_per_minute` (10) unauthenticated or failed-authentication ones. Beyond them the API answers `429` with error `6001` or `6005`. A request whose path or method matches no API operation is charged like a declared route: to `access.max_request_per_minute` with a valid token, to `access.max_unauthenticated_request_per_minute` without one. See [Configuration](configuration.md#request-rate-limiting).
 - The state is kept in memory by `api/api/middlewares.py`, so it is lost when `wazuh-manager-apid` restarts.
 
@@ -217,7 +217,7 @@ mask is not served.
 
 ## Security Headers
 
-The API sets the following security headers on all responses:
+The API sets the following security headers on every final response, including the ones uvicorn writes itself (interim `1xx` responses excepted):
 
 | Header | Value |
 |--------|-------|
@@ -230,9 +230,17 @@ The API sets the following security headers on all responses:
 | `Referrer-Policy` | `no-referrer, strict-origin-when-cross-origin` |
 | `Cache-Control` | `no-store` |
 
-They are applied by `SecureHeadersMiddleware` in `api/api/middlewares.py` with the `secure` Python
-library (pinned at `0.3.0` in `framework/requirements.txt`): `Server`, `Content-Security-Policy` and
-`X-Frame-Options` are set explicitly, the others are that library's defaults.
+`secure_headers` in `api/api/middlewares.py` defines them with the `secure` Python library (pinned at
+`0.3.0` in `framework/requirements.txt`): `Server`, `Content-Security-Policy` and `X-Frame-Options` are
+set explicitly, the others are that library's defaults. `start()` in `api/scripts/wazuh_manager_apid.py`
+hands the list to uvicorn (`uvicorn.Config(headers=...)`), which prepends it to every response it writes:
+the application's and its own `500` when the application fails before answering. `SecureH11Protocol` in
+`api/api/middlewares.py` adds the same headers to the `400 Invalid HTTP request received.` that uvicorn
+writes when the HTTP parser rejects a request (for example a header line without `:` or oversized
+headers). The provisional `100 Continue` carries none; the final response does.
+
+Because uvicorn prepends these headers instead of replacing existing ones, an endpoint or middleware that
+set one of them would send it twice. None does.
 
 ---
 

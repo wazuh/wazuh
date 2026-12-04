@@ -589,6 +589,7 @@ byte-for-byte the v1's (`indexerConnectorSyncImpl.hpp` of the deleted v1 library
 | `IndexDataStream` | `{"create":{"_index":"<i>"}}` + body, or with an `id` `{"create":{"_index":"<i>","_id":"<id>"}}` + body (the line with an id is not shared and is not in the `HeadTable`) |
 | `Delete` | `{"delete":{"_index":"<i>","_id":"<id>"}}` (one line, no body) |
 | `IndexVersionedScript` | `{"update":{"_index":"<i>","_id":"<id>"<R>}}` + `{"script":{...,"params":{"doc_version":<version>,"doc":<body>}},"upsert":<body>,"scripted_upsert":true}`; the Painless source keeps the document unless `document_version` is older, then sets `ctx.op = 'none'`; the document travels twice |
+| `IndexVersionedScript` + `SkipUnchanged` | as `IndexVersionedScript`, with `SKIP_UNCHANGED_SOURCE` as the Painless source: the same version guard, and a document identical to the stored one sets `ctx.op = 'none'` too. The two documents are compared only when their `state.document_version` are equal, and a missing document is created without comparing |
 | `Index` + `ReplacePreserving` | `{"update":{"_index":"<i>","_id":"<id>"<R>}}` + `{"script":{"source":"<PRESERVE_SOURCE>","lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":<body>,"scripted_upsert":true}` |
 | `IndexVersionedScript` + `ReplacePreserving` | as above with `"<PRESERVE_VERSIONED_SOURCE>"` and `"params":{"doc_version":<version>,"paths":<P>,"doc":<body>}` |
 
@@ -623,7 +624,7 @@ field is first in the reason (`index: ...`, `id: ...`, `version: ...`, `body: ..
 | `id` | Required for `Index`, `Delete` and `IndexVersionedScript`; must be empty for `IndexAutoId`; optional for `IndexDataStream`, where, when present, it is at most 512 bytes (`id: longer than 512 bytes`) and valid UTF-8 (`id: not valid UTF-8`); the two limits apply to that kind only, `Index` and `Delete` have no bound. Escaped as the v1 does: `"`, `\`, the short escapes and any other control character below 0x20 as `\u00XX` |
 | `version` | Only for `IndexVersionedScript`, where it must be a canonical integer in [0, `INT64_MAX`] (digits only, no leading zero); empty for every other kind |
 | `body` | Required and free of `\n` for every kind but `Delete`; must be empty for `Delete`. With `BucketSpec::trustedBodies` the `\n` search is skipped (the producer vouches for compact JSON; a stray `\n` breaks the NDJSON framing: if what follows is not a valid action line the indexer answers 400 to that whole bulk; if it is one, the indexer runs the injected operation and answers 2xx with one item more than operations, the whole batch is requeued `{true, Backoff}` and every retry runs the injected operation again and duplicates each `IndexAutoId` and each `IndexDataStream` without an `id` of the batch until `Failed(RetryExhausted)`; with `maxAttempts` and `maxDuration` both unset nothing exhausts, so that batch is resent without a limit and, since `slice` fills it from the pending queue, the newer operations that join it are requeued with it. Only for producers that guarantee compact JSON — the engine escapes every `\n`) |
-| `mode` | `ReplacePreserving` only with `Index` or `IndexVersionedScript`; `preservedPaths` non-empty only with `ReplacePreserving` |
+| `mode` | `ReplacePreserving` only with `Index` or `IndexVersionedScript`; `SkipUnchanged` only with `IndexVersionedScript`; `preservedPaths` non-empty only with `ReplacePreserving` |
 | `preservedPaths` | With `ReplacePreserving`: 1 to 16 paths; each 1 to 8 segments of 1 to 64 characters from `[A-Za-z0-9_@-]` (written dot-separated); no two equal and none a segment prefix of another; with `IndexVersionedScript` none may be `state`, `state.document_version` or below it (it would defeat the guard) |
 | `onConflict` | Optional per-operation [conflict policy](#conflict-policy); `Retry` needs `retryOnConflict` in 1 to 100 (`MAX_RETRY_ON_CONFLICT`) |
 
@@ -2296,7 +2297,7 @@ Its suites:
 
 | Suite | Covers |
 |---|---|
-| `OpenSearchPreserve.*` | the real Painless of `ReplacePreserving`: nested paths, `noop` by version, `"upsert":{}` creates the same document as `"upsert":<doc>`, two conflicting clients with `Retry` without loss or duplicates |
+| `OpenSearchPreserve.*` | the real Painless of `ReplacePreserving`: nested paths, `noop` by version, `"upsert":{}` creates the same document as `"upsert":<doc>`, two conflicting clients with `Retry` without loss or duplicates; the real Painless of `SkipUnchanged`: an identical document is a `noop`, a changed or newer one is replaced, an older one is a `noop` |
 | `OpenSearchBulk.*` | per-item results with `errors:false`, deletes |
 | `OpenSearchPit.*` | real expiry yields `PitExpired` on a 404 `search_context_missing_exception`, confirmed delete, slices with the same id |
 | `OpenSearchSizes.*`, `OpenSearchLoad.*` | informative measurements |

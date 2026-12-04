@@ -40,6 +40,10 @@ wdbc_result __wrap_wdbc_query_parse(int* sock, const char* query, char* response
 
 cJSON* __wrap_wdb_exec(sqlite3* db, const char* sql);
 
+cJSON* __wrap_wdb_exec_restricted(sqlite3* db, const char* sql);
+
+bool __wrap_wdb_is_global_database(const char *path);
+
 void __wrap_wdb_leave(wdb_t* wdb);
 
 int __wrap_wdb_sql_exec(wdb_t* wdb, const char* sql_exec);

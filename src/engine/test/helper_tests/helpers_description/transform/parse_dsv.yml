@@ -19,7 +19,7 @@ metadata:
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
     - `delimiter`, `quote` or `escape` is not a single-character literal string.
-    - Fewer than 2 output names, or an output name that is not a literal string.
+    - Fewer than 2 or more than 146 output names, or an output name that is not a literal string.
     - An output name with a `~` not followed by `0` or `1`.
     - The target field is a schema field that is not an object.
 

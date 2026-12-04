@@ -42,7 +42,7 @@ static int find_duplicate_inode(logreader * lf);
 static void set_sockets();
 static void files_lock_init(void);
 static void check_text_only();
-static int check_pattern_expand(int do_seek);
+STATIC int check_pattern_expand(int do_seek);
 static void check_pattern_expand_excluded();
 static void set_can_read(int value);
 #ifndef WIN32
@@ -1418,7 +1418,7 @@ void set_read(logreader *current, int i, int j) {
 }
 
 #ifndef WIN32
-int check_pattern_expand(int do_seek) {
+STATIC int check_pattern_expand(int do_seek) {
     glob_t g;
     int err;
     int glob_offset;
@@ -1452,7 +1452,12 @@ int check_pattern_expand(int do_seek) {
 
                 struct stat statbuf;
                 if (stat(g.gl_pathv[glob_offset], &statbuf) < 0) {
-                    merror("Error on stat '%s' due to [(%d)-(%s)]", g.gl_pathv[glob_offset], errno, strerror(errno));
+                    /* A match deleted (e.g. by log rotation) after glob() listed it, or a dangling symlink */
+                    if (errno == ENOENT) {
+                        mdebug1("File '%s' not found (deleted, or a symlink to a missing target). Skipping it.", g.gl_pathv[glob_offset]);
+                    } else {
+                        merror("Error on stat '%s' due to [(%d)-(%s)]", g.gl_pathv[glob_offset], errno, strerror(errno));
+                    }
                     glob_offset++;
                     continue;
                 }
@@ -1604,7 +1609,7 @@ static void check_pattern_expand_excluded() {
 }
 
 #else
-int check_pattern_expand(int do_seek) {
+STATIC int check_pattern_expand(int do_seek) {
     int found;
     int i, j;
     int retval = 0;
@@ -2213,10 +2218,10 @@ void w_create_output_threads(){
     const OSHashNode *curr_node;
 
     for(i = 0; i <= msg_queues_table->rows; i++){
-        if(msg_queues_table->table[i]){
-            curr_node = msg_queues_table->table[i];
-
-            /* Create one thread per valid hash entry */
+        /* Targets whose names collide in the hash are chained in the same
+         * bucket, so walk the whole chain: every target queue needs its own
+         * sender thread, or nothing ever drains it. */
+        for(curr_node = msg_queues_table->table[i]; curr_node; curr_node = curr_node->next){
             if(curr_node->key){
 #ifndef WIN32
                 w_create_thread(w_output_thread, curr_node->key);

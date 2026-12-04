@@ -163,3 +163,6 @@ def spawn_process_pool_worker(process_name: str) -> None:
     create_pid(process_name, process_pid)
 
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    # A worker is forked with the handlers of the daemon, whose SIGTERM handler belongs to the daemon's own shutdown.
+    # The pool ends its workers with SIGTERM and waits for each of them, so a worker must end on it.
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)

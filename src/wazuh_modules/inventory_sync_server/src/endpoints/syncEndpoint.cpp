@@ -62,6 +62,7 @@ namespace invsync::endpoints::sync
             // condition, so a persistent one cannot mask a newly-appearing different one.
             static wazuh::uds_http::LogThrottle rejectedThrottle;
             static wazuh::uds_http::LogThrottle identityThrottle;
+            static wazuh::uds_http::LogThrottle metadataThrottle;
             static wazuh::uds_http::LogThrottle vdThrottle;
             static wazuh::uds_http::LogThrottle goneThrottle;
             static wazuh::uds_http::LogThrottle unavailableThrottle;
@@ -94,8 +95,8 @@ namespace invsync::endpoints::sync
             }
 
             // CPU-only validation (verifier + identity + shape), safe on the strand.
-            auto result =
-                invsync::sync::validateFullSession(request->body, agentIdIt->second, deps.cluster.clusterName);
+            auto result = invsync::sync::validateFullSession(
+                request->body, agentIdIt->second, deps.cluster.clusterName, deps.sessionMetadataBudgetBytes);
             if (auto* failure = std::get_if<invsync::sync::ValidationFailure>(&result))
             {
                 if (failure->status == 403)
@@ -110,6 +111,22 @@ namespace invsync::endpoints::sync
                                    static_cast<unsigned long long>(decision.total),
                                    decision.period().c_str(),
                                    agentIdIt->second.c_str());
+                    }
+                }
+                else if (failure->status == 413)
+                {
+                    // WARN: the agent retries this session every cycle and it is refused every time,
+                    // so its inventory stops updating until an operator acts (D34).
+                    if (const auto decision = metadataThrottle.record())
+                    {
+                        LOGFN_WARN(logFn(),
+                                   "Rejected %llu session(s) with 413 %s: the agent metadata repeated in every "
+                                   "document passes 'inventory_sync_server_session_metadata_budget_mb' (last: agent "
+                                   "'%s': %s).",
+                                   static_cast<unsigned long long>(decision.total),
+                                   decision.period().c_str(),
+                                   agentIdIt->second.c_str(),
+                                   failure->detail.c_str());
                     }
                 }
                 else if (const auto decision = rejectedThrottle.record())
@@ -160,9 +177,10 @@ namespace invsync::endpoints::sync
                     std::make_shared<invsync::sync::AdmittedSessionResponder>(std::move(responder), std::move(*slot));
             }
 
-            // VD DATA sessions ride the scan lane (D22: scan -> ok -> index -> 200). Only data
-            // sessions: a Cleans/Check that happens to carry a VD option has nothing to scan and
-            // follows the normal pipeline below.
+            // VD DATA sessions ride the scan lane: index -> feed/offset -> scan -> answer, so their
+            // inventory is indexed even while the CVE feed is not ready, and the scan still decides
+            // the answer. Only data sessions: a Cleans/Check that happens to carry a VD option has
+            // nothing to scan and follows the normal pipeline below.
             if (session.isVD && session.payloadType == invsync::schema::fb::SessionPayload_SyncData)
             {
                 const auto scanner = deps.scanner.lock();
@@ -171,31 +189,6 @@ namespace invsync::endpoints::sync
                 {
                     deps.requestCounters.count(503);
                     responder->send(serviceUnavailable()); // stopping (or the lane never came up)
-                    return;
-                }
-
-                // D17: while the CVE feed is downloading, or the scanner is enabled here but
-                // still starting up, VD sessions are rejected WITHOUT processing -- the re-POST
-                // applies scan and ingest together, and nobody blocks waiting for either (the
-                // lane re-checks at dispatch too).
-                if (!scanner->feedReady())
-                {
-                    if (const auto decision = vdThrottle.record())
-                    {
-                        LOGFN_DEBUG1(logFn(),
-                                     "Answered 503 + Retry-After to %llu vulnerability-detection session(s) %s: "
-                                     "the CVE feed is not ready, or the scanner is still starting up.",
-                                     static_cast<unsigned long long>(decision.total),
-                                     decision.period().c_str());
-                    }
-                    auto response = errorResponse(503, "vulnerability feed not ready");
-                    response.headers.emplace_back("Retry-After", std::to_string(deps.vdRetryAfterSeconds));
-                    if (deps.retryAfterTotal)
-                    {
-                        deps.retryAfterTotal->add();
-                    }
-                    deps.requestCounters.count(503);
-                    responder->send(std::move(response));
                     return;
                 }
 
@@ -213,8 +206,9 @@ namespace invsync::endpoints::sync
                         {
                             LOGFN_WARN(logFn(),
                                        "Rejected %llu vulnerability-detection session(s) with 503 %s: "
-                                       "the scan lane queue is full (scans are slow; the agents retry next cycle). "
-                                       "Consider raising 'inventory_sync_server_vd_scan_queue_slots'.",
+                                       "the scan lane queue is full (sessions arrive faster than the VD workers "
+                                       "complete them; the agents retry). If this persists, consider raising "
+                                       "'inventory_sync_server_vd_scan_queue_slots'.",
                                        static_cast<unsigned long long>(decision.total),
                                        decision.period().c_str());
                         }

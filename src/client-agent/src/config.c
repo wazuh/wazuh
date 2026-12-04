@@ -138,6 +138,19 @@ int ClientConf(const char *cfgfile)
     return (1);
 }
 
+#ifndef WIN32
+/* Read the anti tampering config, letting matching shared agent.conf blocks override it */
+int AntiTamperingConf(const char *cfgfile)
+{
+    anti_tampering cfg = { .package_uninstallation = false };
+
+    int ret = ReadConfig(ATAMPERING, cfgfile, &cfg, NULL);
+    ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, &cfg, NULL);
+    atc->package_uninstallation = cfg.package_uninstallation;
+    return ret < 0 ? OS_INVALID : 0;
+}
+#endif
+
 /* Settles what the agent will actually do about TLS, from two inputs: what <ssl> said, and
  * whether a usable trust anchor is on disk (#38940 requirements 4 and 13). There is no
  * single default any more -- it is a ladder, and 'none' is only its last rung:

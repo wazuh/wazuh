@@ -25,7 +25,7 @@ on:
       - "!src/shared_modules/keystore/qa/**"
       # Headers from shared_modules/utils (rocksDBWrapper.hpp, loggerHelper.h, timeHelper.h) and
       # common/commonDefs.h (included by utils/loggerHelper.h). utils/flatbuffers is built by
-      # build_external_deps/action.yml:65-73. utils' own tests and benchmark are another component's
+      # build_external_deps, step "Build flatbuffer schemas". utils' own tests and benchmark are another component's
       # tree; only their CMakeLists.txt are on the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
       - "!src/shared_modules/utils/tests/**"
@@ -39,7 +39,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"
