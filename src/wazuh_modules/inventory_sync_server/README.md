@@ -915,6 +915,10 @@ unread result leaves it until a later result or its expiry). Limits an operator 
   annotation.
 - An empty `wazuh.case` object and an incomplete capture (its time, the cap, an oversized value or page — which also gives
   up what was kept from an earlier attempt for that index) leave values unrestored.
+- The indexer must accept a point-in-time search sorted by `_shard_doc` (OpenSearch 3.3 or later; the wazuh-indexer 5.x
+  is built on such a version). A node that rejects the request (OpenSearch 2.19 answers 400; a 400 or a 405 is taken as
+  a rejection) makes the clean delete without keeping annotations and count
+  `sync.case_stash.captures.incomplete.rejected`.
 - `wazuh.case` must be indexed (a mapping that does not index it captures nothing) and each state alias must have one
   backing index; the manager's indexer role must allow point in time on the annotable state indices, or the clean fails
   and the agent retries it (`wazuh-states-vulnerabilities` is cleaned without a capture).
