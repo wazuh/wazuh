@@ -17,21 +17,33 @@ namespace
     constexpr size_t STATEFUL_MAX_QUEUE = 64;
 } // namespace
 
-StatefulStream::StatefulStream(const ModuleConfig& config, IHttpPerformer& performer,
-                               const ISigner& signer, IClock& clock, IRandom& random,
-                               ISpoolFileFactory& spoolFactory, ICallbackSink& sink,
-                               AuthGate& authGate, CompressionGate& compressionGate,
+StatefulStream::StatefulStream(const ModuleConfig& config,
+                               IHttpPerformer& performer,
+                               const ISigner& signer,
+                               IClock& clock,
+                               IRandom& random,
+                               ISpoolFileFactory& spoolFactory,
+                               ICallbackSink& sink,
+                               AuthGate& authGate,
+                               CompressionGate& compressionGate,
                                IFileCompressor& fileCompressor)
     : m_config(config)
     , m_authGate(authGate)
     , m_compressionGate(compressionGate)
     , m_backoff(config.backoffBaseMs, config.backoffCapMs, random)
-    , m_sender(performer, signer, clock, m_backoff, config.httpsCompressionEnabled, &compressionGate, &authGate,
+    , m_sender(performer,
+               signer,
+               clock,
+               m_backoff,
+               config.httpsCompressionEnabled,
+               &compressionGate,
+               &authGate,
                config.serverEndpoint,
                config.unknownAgentRetryBound)
     , m_spoolFactory(spoolFactory)
     , m_fileCompressor(fileCompressor)
     , m_sink(sink)
+    , m_signer(signer)
     , m_maxQueue(STATEFUL_MAX_QUEUE)
 {
 }
@@ -51,7 +63,7 @@ bool StatefulStream::submit(const std::string& sessionId, const uint8_t* buffer,
         return false; // Spool failure: nothing enqueued.
     }
 
-    return enqueue(Session {sessionId, std::move(spool), length});
+    return enqueue(Session {sessionId, std::move(spool), length, m_signer.agentId()});
 }
 
 bool StatefulStream::submitFile(const std::string& sessionId, const std::string& filePath,
@@ -59,7 +71,7 @@ bool StatefulStream::submitFile(const std::string& sessionId, const std::string&
 {
     // Adopt the file first: it is ours from here on, so every rejection below
     // still deletes it instead of stranding it in the spool directory.
-    Session session {sessionId, std::make_shared<SpoolFile>(filePath), size};
+    Session session {sessionId, std::make_shared<SpoolFile>(filePath), size, m_signer.agentId()};
 
     if (!acceptableId(sessionId))
     {
@@ -148,6 +160,7 @@ StatefulStream::SendResult StatefulStream::sendSession(const Session& session, W
     spec.maxResponseBytes = STATEFUL_MAX_RESPONSE_BYTES;
     spec.timeoutMs = m_config.statefulTimeoutMs;
     spec.headers.push_back("X-Session-Id: " + session.id); // Stable across retries (LRU dedup).
+    spec.agentId = session.agentId; // Start.agentid was stamped from the identity in use at submit time.
 
     // Compress once, up front -- not per retry attempt like the in-memory send
     // paths, since this body can be multi-MB and STATEFUL_MAX_ATTEMPTS allows

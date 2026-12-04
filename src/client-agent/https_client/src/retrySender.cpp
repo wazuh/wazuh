@@ -305,6 +305,17 @@ std::chrono::milliseconds RetrySender::unknownAgentStep(uint32_t step)
 
 RetrySender::Result RetrySender::attemptOnce(const HttpRequestSpec& base)
 {
+    // A re-enrollment changed the id since the body was built: the manager would answer 403.
+    if (!base.agentId.empty() && base.agentId != m_signer.agentId())
+    {
+        LOGFN_INFO(m_logFn,
+                   "https_client: not sending a %s request built for agent '%s'; the agent is now '%s'.",
+                   base.target.c_str(),
+                   base.agentId.c_str(),
+                   m_signer.agentId().c_str());
+        return {OutcomeClass::Permanent, {}};
+    }
+
     HttpRequestSpec attempt = base; // Fresh copy: the auth pair differs per attempt.
 
     // #38492/#38491: fold the configured endpoint into the target -- the

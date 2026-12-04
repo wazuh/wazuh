@@ -272,6 +272,59 @@ TEST_F(StatefulStreamTest, TransferCutAfterTheStatusLineCrossesTheSinkAsNoAnswer
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 
+TEST_F(StatefulStreamTest, SessionQueuedBeforeAnIdChangeIsNotSent)
+{
+    const std::string path = ::testing::TempDir() + "hc_stateful_old_id.tmp";
+    EXPECT_CALL(m_spoolFactory, spool(_, _)).WillOnce(Return(ByMove(makeSpoolAt(path, "body"))));
+    m_authGate.reportAuthFailure();
+    ASSERT_TRUE(submit("sess-old", "body"));
+
+    m_signer.setAgentId("002");
+    m_authGate.release();
+
+    expectNoSend();
+    EXPECT_CALL(m_sink, onSyncResponse("sess-old", 0, ""));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+    EXPECT_FALSE(m_stream.hasPending());
+    EXPECT_FALSE(fileExists(path));
+}
+
+TEST_F(StatefulStreamTest, SessionQueuedAfterAnIdChangeIsSent)
+{
+    m_signer.setAgentId("002");
+    EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-new", 200, "{}"));
+
+    ASSERT_TRUE(submit("sess-new", "body"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, SessionIsSentWhenReenrollmentKeepsTheId)
+{
+    ASSERT_TRUE(submit("sess-same", "body"));
+    m_signer.setAgentId("001");
+
+    EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-same", 200, "{}"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, RetryStopsWhenTheIdChangesBetweenAttempts)
+{
+    EXPECT_CALL(m_performer, perform(_))
+        .WillOnce(Invoke(
+            [this](const HttpRequestSpec&)
+            {
+                m_signer.setAgentId("002");
+                return response(TransportStatus::Ok, 503);
+            }));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-retry-id", 0, ""));
+    m_waiter.script({true});
+
+    ASSERT_TRUE(submit("sess-retry-id", "body"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
 TEST_F(StatefulStreamTest, QueueIsFifo)
 {
     EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Return(response(TransportStatus::Ok, 200)));
