@@ -67,6 +67,31 @@ for form in 'rhel 0 0|rhel ' 'rhel 9 0|rhel 9' 'rhel 9 4|rhel 9.4' 'ubuntu 24 04
     same "header for '${form%%|*}'" "  Wazuh - Manager - Default configuration for ${form#*|}" "$actual"
 done
 
+# The manager configuration is YAML: its header is made of comment lines, from its own template.
+yaml_header() {
+    DIST_NAME=$1 DIST_VER=$2 DIST_SUBVER=$3; . ./src/init/inst-functions.sh
+    SetHeaders Manager "$MANAGER_HEADER_TEMPLATE"
+}
+for form in 'rhel 0 0|rhel ' 'rhel 9 4|rhel 9.4' 'ubuntu 24 04|ubuntu 24.04'; do
+    # shellcheck disable=SC2086
+    actual=$(in_repo yaml_header ${form%%|*} | sed -n 1p)
+    same "YAML header for '${form%%|*}'" "# Wazuh - Manager - Default configuration for ${form#*|}" "$actual"
+done
+
+# ------------------------------------------------------------------------------ YamlQuote / YamlBool
+# No command did this before: the expected double-quoted scalars are written out by hand.
+quote() { . ./src/init/inst-functions.sh; YamlQuote "$1"; printf '%s' "$YAML_QUOTED"; }
+same "YamlQuote plain" '"/etc/wazuh-manager/certs/a.pem"' "$(in_repo quote '/etc/wazuh-manager/certs/a.pem')"
+same "YamlQuote empty" '""' "$(in_repo quote '')"
+same "YamlQuote double quote" '"a\"b"' "$(in_repo quote 'a"b')"
+same "YamlQuote backslash" '"a\\b"' "$(in_repo quote 'a\b')"
+same "YamlQuote escaped quote" '"a\\\"b"' "$(in_repo quote 'a\"b')"
+same "YamlQuote YAML and XML characters" '"&<>'"'"': #{}[]"' "$(in_repo quote "&<>': #{}[]")"
+
+boolean() { . ./src/init/inst-functions.sh; YamlBool "$1"; printf '%s' "$YAML_BOOL"; }
+same "YamlBool yes" "true" "$(in_repo boolean yes)"
+same "YamlBool no" "false" "$(in_repo boolean no)"
+
 # ---------------------------------------------------------------------------------- dist-detect.sh
 dist() { . ./src/init/dist-detect.sh; "$@"; }
 
