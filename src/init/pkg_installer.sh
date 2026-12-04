@@ -1321,7 +1321,14 @@ if [ -f "./bin/wazuh-control" ]; then
             echo "$(date +"%Y/%m/%d %H:%M:%S") - Wazuh Agent is already running (restarted by the package installer); skipping redundant restart." >> ./logs/upgrade.log
         else
             echo "$(date +"%Y/%m/%d %H:%M:%S") - Restarting Wazuh Agent." >> ./logs/upgrade.log
-            launchctl bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist >> ./logs/upgrade.log 2>&1 || true
+            # A job still loaded (its launcher exited on a failed start) can't be bootstrapped
+            # again: bootstrap fails with "5: Input/output error". kickstart starts it.
+            if launchctl print system/com.wazuh.agent > /dev/null 2>&1; then
+                launchctl kickstart -k system/com.wazuh.agent >> ./logs/upgrade.log 2>&1
+            else
+                launchctl bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist >> ./logs/upgrade.log 2>&1
+            fi
+            echo "$(date +"%Y/%m/%d %H:%M:%S") - launchctl returned $?." >> ./logs/upgrade.log
         fi
     elif [ "${PACKAGE_MANAGER_HANDLES_RESTART}" = "1" ] && [ -n "${AGENTD_AFTER_INSTALL}" ] \
         && [ "${AGENTD_AFTER_INSTALL}" != "${AGENTD_BEFORE_INSTALL}" ] \
