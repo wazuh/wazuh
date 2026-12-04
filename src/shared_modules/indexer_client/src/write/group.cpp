@@ -125,7 +125,11 @@ namespace indexer_client::detail::write
         plain = false;
         const bool trustedBody = bucket.spec().trustedBodies;
         const std::uint64_t maxWire = bucket.spec().bulk.maxBytes;
-        if (op.kind != Op::Kind::Index || op.mode.kind != WriteMode::Kind::ReplacePreserving)
+        // An op with create values never falls back: its plain form would drop the values it exists to carry. Its
+        // scripted form goes to the bucket as a versioned op's does (no size probe), and one too large is refused
+        // there.
+        if (op.kind != Op::Kind::Index || op.mode.kind != WriteMode::Kind::ReplacePreserving ||
+            !op.mode.createValues.empty())
         {
             return encode(std::move(op), effective, trustedBody, heads);
         }

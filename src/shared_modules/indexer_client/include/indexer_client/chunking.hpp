@@ -41,9 +41,11 @@ namespace indexer_client
     constexpr std::size_t CHUNK_VERSIONED_FRAME_BYTES {512};
 
     /// Upper bound of the scripted line's fixed bytes of a WriteMode::ReplacePreserving write, either kind: the
-    /// longest Painless source (`src/write/encoding.hpp` PRESERVE_VERSIONED_SOURCE) and the script frame with
-    /// `"doc_version":`, the `,` before `"paths":`, and the empty upsert `{}` (953 B). The paths, the version digits
-    /// and the skip request (CHUNK_SKIP_BYTES) are not included. Checked by a static_assert in `encoding.cpp`.
+    /// longest Painless source of a write without WriteMode::createValues (`src/write/encoding.hpp`
+    /// PRESERVE_VERSIONED_SOURCE) and the script frame with `"doc_version":`, the `,` before `"paths":`, and the
+    /// empty upsert `{}` (953 B). The paths, the version digits, the skip request (CHUNK_SKIP_BYTES) and what create
+    /// values add (CHUNK_CREATE_STATEMENT_BYTES, createValuesSize) are not included. Checked by a static_assert in
+    /// `encoding.cpp`.
     constexpr std::size_t CHUNK_PRESERVING_FRAME_BYTES {1024};
 
     /// `,"skip":true`, which a write with WriteMode::skipUnchanged carries. Checked by a static_assert in
@@ -87,6 +89,30 @@ namespace indexer_client
         return size;
     }
 
+    /// What the source of a write with WriteMode::createValues adds to the source of its kind: one statement.
+    /// Checked by a static_assert in `encoding.cpp`.
+    constexpr std::size_t CHUNK_CREATE_STATEMENT_BYTES {125};
+
+    /// The frame of `params.create` (`,"create":[` and `]`). Checked by a static_assert in `encoding.cpp`.
+    constexpr std::size_t CHUNK_CREATE_OPEN_BYTES {11};
+    constexpr std::size_t CHUNK_CREATE_CLOSE_BYTES {1};
+
+    /// `,"create":[v0,v1]` as the encoder frames WriteMode::createValues (the values verbatim, a comma between two);
+    /// 0 without values.
+    inline std::size_t createValuesSize(const std::vector<std::string>& values)
+    {
+        if (values.empty())
+        {
+            return 0;
+        }
+        std::size_t size = CHUNK_CREATE_OPEN_BYTES + (values.size() - 1) + CHUNK_CREATE_CLOSE_BYTES;
+        for (const auto& value : values)
+        {
+            size += value.size();
+        }
+        return size;
+    }
+
     /// `params.paths` as the encoder frames it (`[["a","b"],["c"]]`), bounded from above: each path escaped, its
     /// `[""]`, a comma, and every `.` turned into `","`.
     inline std::size_t preservedPathsSizeBound(const std::vector<std::string>& paths)
@@ -108,9 +134,10 @@ namespace indexer_client
      * - IndexVersionedScript with WriteMode::Replace: everything lives in the head, the version, the v1 script and
      *   the document twice (`params.doc` and the upsert).
      * - WriteMode::ReplacePreserving (Index or IndexVersionedScript): everything lives in the head, the document
-     *   once (the upsert is `{}`), the longest preserving script, the framed paths and the version.
-     *   A plain Index may instead be sent as a plain `index` line (the too-large fallback), charged as the default
-     *   below: it pays the larger of both.
+     *   once (the upsert is `{}`), the longest preserving script, the framed paths, the framed create values and
+     *   the version. A plain Index may instead be sent as a plain `index` line (the too-large fallback; never with
+     *   create values, but the estimate does not depend on it), charged as the default below: it pays the larger of
+     *   both.
      * - Any other kind: action line + body + '\n' + the body's heap slack (taken as its whole capacity).
      *
      * @param op The operation, as it will be added.
@@ -127,7 +154,9 @@ namespace indexer_client
         {
             const std::size_t scripted = CHUNK_PRESERVING_FRAME_BYTES + op.version.size() +
                                          (op.mode.skipUnchanged ? CHUNK_SKIP_BYTES : 0) +
-                                         preservedPathsSizeBound(op.mode.preservedPaths) + op.body.size();
+                                         preservedPathsSizeBound(op.mode.preservedPaths) +
+                                         (op.mode.createValues.empty() ? 0 : CHUNK_CREATE_STATEMENT_BYTES) +
+                                         createValuesSize(op.mode.createValues) + op.body.size();
             return bytes + (op.kind == Op::Kind::Index ? std::max(scripted, plain) : scripted);
         }
         switch (op.kind)

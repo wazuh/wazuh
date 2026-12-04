@@ -214,6 +214,12 @@ namespace indexer_client
     /// empty `upsert`). An unversioned Index whose scripted form does not fit `bulk.maxBytes` while its plain
     /// `index` form fits the cap and the quota is sent as a plain `index` (the preserved paths are lost on that
     /// write; counted and warned); a versioned op never falls back.
+    ///
+    /// `createValues` (ReplacePreserving only) holds, for each preserved path in the same order, a value the indexer
+    /// stores at that path only when this write creates the document; an existing document never sees it (its stored
+    /// value, or its absence, is kept as without values). Empty, or exactly one per entry of `preservedPaths`: each
+    /// one complete compact JSON value (no '\n', no blank at either end, not `null`). An op with values uses its own
+    /// constant script and never falls back to the plain `index` form: one too large for `bulk.maxBytes` is refused.
     struct WriteMode final
     {
         enum class Kind
@@ -227,9 +233,11 @@ namespace indexer_client
         };
         Kind kind {Kind::Replace};
         std::vector<std::string> preservedPaths;
+        std::vector<std::string> createValues {};
         /// ReplacePreserving on an IndexVersionedScript only: what Kind::SkipUnchanged does, for a write that also
         /// preserves paths. The stored document is left untouched (the item answers `noop`) when the sent document,
-        /// with the stored value of each preserved path put back, equals it. A missing document is always created.
+        /// with the stored value of each preserved path put back, equals it. A missing document is always created,
+        /// with its create values if any.
         bool skipUnchanged {false};
     };
 

@@ -983,6 +983,368 @@ TEST_F(WriteTest, EncodingPreservingRejects)
     expectInvariants(stats("b"));
 }
 
+// ---- ReplacePreserving with values applied only when the write creates the document (WriteMode::createValues).
+
+namespace create_vectors
+{
+    /// The two create sources written out byte for byte: the preserving sources with the create statement
+    /// inserted right after the statement that copies params.doc.
+    const std::string CREATE_SOURCE_BYTES =
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }";
+    const std::string CREATE_VERSIONED_SOURCE_BYTES =
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "def o = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
+        "} else { ctx.op = 'none' }";
+
+    /// The value restored at `wazuh.case` on create.
+    const std::string CASE_VALUE = R"({"status":"open","by":"rule"})";
+
+    /// The vectors' op (`001"x`, version 42 when versioned) preserving `wazuh.case` with CASE_VALUE.
+    ic::Op op(bool versioned)
+    {
+        auto o = preserving_vectors::op(versioned);
+        o.mode.preservedPaths = {"wazuh.case"};
+        o.mode.createValues = {CASE_VALUE};
+        return o;
+    }
+
+    /// The lines of op(versioned) with every byte a literal, the script sources included; `retry` = Retry{5}.
+    std::string wazuhCaseVector(bool versioned, bool retry)
+    {
+        return std::string(retry ? R"({"update":{"_index":"wazuh-states-a","_id":"001\"x","retry_on_conflict":5}})"
+                                 : R"({"update":{"_index":"wazuh-states-a","_id":"001\"x"}})") +
+               "\n" + R"({"script":{"source":")" + (versioned ? CREATE_VERSIONED_SOURCE_BYTES : CREATE_SOURCE_BYTES) +
+               (versioned ? R"(","lang":"painless","params":{"doc_version":42,"paths":[["wazuh","case"]],)"
+                          : R"(","lang":"painless","params":{"paths":[["wazuh","case"]],)") +
+               R"("create":[{"status":"open","by":"rule"}],)"
+               R"("doc":{"case":{"status":"open"},"a":{"b":"agent","c":1},"state":{"document_version":7}}}},)"
+               R"("upsert":{},"scripted_upsert":true})"
+               "\n";
+    }
+
+    /// The plain vector without Retry as one literal line pair.
+    const std::string WAZUH_CASE_INDEX_LINES =
+        "{\"update\":{\"_index\":\"wazuh-states-a\",\"_id\":\"001\\\"x\"}}\n"
+        "{\"script\":{\"source\":\""
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }"
+        "\",\"lang\":\"painless\",\"params\":{\"paths\":[[\"wazuh\",\"case\"]],"
+        "\"create\":[{\"status\":\"open\",\"by\":\"rule\"}],"
+        "\"doc\":{\"case\":{\"status\":\"open\"},\"a\":{\"b\":\"agent\",\"c\":1},"
+        "\"state\":{\"document_version\":7}}}},\"upsert\":{},\"scripted_upsert\":true}\n";
+} // namespace create_vectors
+
+// Index / IndexVersionedScript + ReplacePreserving{wazuh.case} with one create value ⇒ the literal line pairs: the
+// create source of the kind (691 and 958 bytes, the preserving sources with the create statement), `"create":[<value>]`
+// between `"paths"` and `"doc"`, the document once and `"upsert":{}`, with and without Retry; the charge through submit
+// is the vector's size plus the reserve. Mutants: the preserving source kept for an op with values; `create` after
+// `doc`.
+// The longest line a write can have: versioned, asked to skip unchanged documents, with a create value. The same
+// bytes as the create vector plus `,"skip":true` after the version, and never above what estimateCharge reserves.
+TEST_F(WriteTest, EncodingCreateValueWithSkipUnchanged)
+{
+    for (const bool retry : {false, true})
+    {
+        SCOPED_TRACE(retry ? "Retry{5}" : "Success");
+        auto expected = create_vectors::wazuhCaseVector(true, retry);
+        const std::string version = R"("doc_version":42)";
+        const auto at = expected.find(version);
+        ASSERT_NE(at, std::string::npos);
+        expected.insert(at + version.size(), R"(,"skip":true)");
+
+        auto op = create_vectors::op(true);
+        op.mode.skipUnchanged = true;
+        const auto estimate = ic::estimateCharge(op, 0);
+        const auto encoded = wr::encode(std::move(op), retry ? retryPolicy(5) : ic::ConflictPolicy {});
+        ASSERT_TRUE(encoded.ok()) << encoded.reason;
+        EXPECT_EQ(wireOf(encoded.value), expected);
+        EXPECT_EQ(encoded.value.wire(), expected.size());
+        EXPECT_GE(estimate, expected.size()) << "the estimate is below the wire";
+    }
+}
+
+TEST_F(WriteTest, EncodingCreateValueShapes)
+{
+    EXPECT_EQ(std::string(wr::PRESERVE_CREATE_SOURCE), create_vectors::CREATE_SOURCE_BYTES);
+    EXPECT_EQ(std::string(wr::PRESERVE_CREATE_VERSIONED_SOURCE), create_vectors::CREATE_VERSIONED_SOURCE_BYTES);
+    EXPECT_EQ(wr::PRESERVE_CREATE_SOURCE.size(), 691u);
+    EXPECT_EQ(wr::PRESERVE_CREATE_VERSIONED_SOURCE.size(), 958u);
+    EXPECT_EQ(wr::PRESERVE_CREATE_SOURCE.size(), wr::PRESERVE_SOURCE.size() + 125u);
+    EXPECT_EQ(wr::PRESERVE_CREATE_VERSIONED_SOURCE.size(), wr::PRESERVE_VERSIONED_SOURCE.size() + 125u);
+
+    for (const bool versioned : {false, true})
+    {
+        for (const bool retry : {false, true})
+        {
+            SCOPED_TRACE(std::string(versioned ? "versioned" : "index") + (retry ? " + Retry{5}" : ""));
+            const auto expected = create_vectors::wazuhCaseVector(versioned, retry);
+            auto op = create_vectors::op(versioned);
+            const auto encoded = wr::encode(std::move(op), retry ? retryPolicy(5) : ic::ConflictPolicy {});
+            ASSERT_TRUE(encoded.ok()) << encoded.reason;
+            const auto wire = wireOf(encoded.value);
+            EXPECT_EQ(wire, expected);
+            EXPECT_EQ(encoded.value.wire(), expected.size());
+            EXPECT_TRUE(encoded.value.body.empty()) << "a script kind keeps every line in head";
+            EXPECT_TRUE(op.body.empty()) << "the body is moved into the lines";
+            EXPECT_EQ(occurrences(wire, preserving_vectors::DOC), 1u) << "params.doc only";
+            EXPECT_EQ(occurrences(wire, R"("upsert":{})"), 1u);
+            const auto paths = wire.find(R"("paths":[["wazuh","case"]])");
+            const auto create = wire.find(R"(,"create":[{"status":"open","by":"rule"}],"doc":)");
+            const auto doc = wire.find(R"("doc":)");
+            ASSERT_NE(paths, std::string::npos);
+            ASSERT_NE(create, std::string::npos);
+            EXPECT_LT(paths, create);
+            EXPECT_LT(create, doc) << "create between paths and doc";
+            EXPECT_EQ(occurrences(wire, R"("create":)"), 1u);
+            if (!versioned && !retry)
+            {
+                EXPECT_EQ(wire, create_vectors::WAZUH_CASE_INDEX_LINES);
+            }
+        }
+    }
+
+    // Through submit: the sink receives the vector and the bucket charges its size plus the reserve.
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c", {bucketSpec("b", 1u << 20, ic::Overflow::Kind::Reject, 64 * 1024, 1)});
+    auto writer = c->writer("b");
+    std::size_t expectedBatches = 0;
+    for (const bool versioned : {false, true})
+    {
+        SCOPED_TRACE(versioned ? "versioned" : "index");
+        auto op = create_vectors::op(versioned);
+        op.onConflict = retryPolicy(5);
+        const auto expected = create_vectors::wazuhCaseVector(versioned, true);
+        const auto before = stats("b").charge;
+        const auto submit = writer->submit(op);
+        ASSERT_TRUE(submit.accepted) << ic::toString(submit.cause) << ": " << submit.reason;
+        ASSERT_TRUE(sink->waitDispatched(++expectedBatches));
+        auto batches = sink->take();
+        ASSERT_EQ(batches.size(), 1u);
+        ASSERT_EQ(batches[0].ops.size(), 1u);
+        EXPECT_EQ(wireOf(*batches[0].ops[0]), expected);
+        EXPECT_EQ(stats("b").charge - before, expected.size() + wr::RESULT_RESERVE);
+        m_path->resolve(bucketOf(*batches[0].ops[0]), batches[0].ops[0], TestSink::ok());
+    }
+    expectInvariants(stats("b"));
+}
+
+// Two preserved paths with two values ⇒ `"create":[v0,v1]` in the order of the paths (also reordered), the create
+// source and the paths unchanged. Mutant: the values joined in another order or without the comma.
+TEST_F(WriteTest, EncodingCreateValueTwoPaths)
+{
+    for (const bool versioned : {false, true})
+    {
+        SCOPED_TRACE(versioned ? "versioned" : "index");
+        auto op = preserving_vectors::op(versioned); // Paths case, a.b.
+        op.mode.createValues = {R"({"status":"new"})", R"("v1")"};
+        const auto encoded = wr::encode(std::move(op), ic::ConflictPolicy {});
+        ASSERT_TRUE(encoded.ok()) << encoded.reason;
+        const auto wire = wireOf(encoded.value);
+        EXPECT_NE(wire.find(std::string(R"({"script":{"source":")") +
+                            std::string(versioned ? wr::PRESERVE_CREATE_VERSIONED_SOURCE : wr::PRESERVE_CREATE_SOURCE) +
+                            R"(","lang":"painless","params":{)"),
+                  std::string::npos);
+        EXPECT_NE(wire.find(R"("paths":[["case"],["a","b"]],"create":[{"status":"new"},"v1"],"doc":{)"),
+                  std::string::npos)
+            << wire;
+
+        auto reordered = preserving_vectors::op(versioned);
+        reordered.mode.preservedPaths = {"a.b", "case"};
+        reordered.mode.createValues = {R"("v1")", R"({"status":"new"})"};
+        const auto encodedReordered = wr::encode(std::move(reordered), ic::ConflictPolicy {});
+        ASSERT_TRUE(encodedReordered.ok()) << encodedReordered.reason;
+        EXPECT_NE(wireOf(encodedReordered.value)
+                      .find(R"("paths":[["a","b"],["case"]],"create":["v1",{"status":"new"}],"doc":{)"),
+                  std::string::npos)
+            << wireOf(encodedReordered.value);
+        EXPECT_EQ(wireOf(encodedReordered.value).size(), wire.size());
+    }
+}
+
+// Every refusal of createValues is InvalidArgument with a reason `mode: createValues…` that never echoes the value,
+// on encode() and through submit (counted, nothing charged): values with Replace; a count other than 0 or one per
+// path; empty; a '\n' (also in a bucket with trustedBodies); null; a blank at either end; `tru`; `{} {}`; with Replace,
+// no paths, on IndexAutoId after a warm head cache (a cache hit still validates the mode). Mutants: the '\n' search
+// skipped with trustedBodies; values accepted without ReplacePreserving; nlohmann::json::accept replaced by a prefix
+// parse.
+TEST_F(WriteTest, EncodingCreateValueRejects)
+{
+    const std::string MARK = "Zq7mark";
+    const auto index = preserving(make(ic::Op::Kind::Index, "i", "1", "{}"), {"wazuh.case"});
+    const auto versioned = preserving(make(ic::Op::Kind::IndexVersionedScript, "i", "1", "{}", "1"), {"wazuh.case"});
+    const auto withValues = [](ic::Op op, std::vector<std::string> values)
+    {
+        op.mode.createValues = std::move(values);
+        return op;
+    };
+    auto replace = make(ic::Op::Kind::Index, "i", "1", "{}");
+    replace.mode.createValues = {"\"" + MARK + "\""};
+    auto twoPaths = preserving(make(ic::Op::Kind::Index, "i", "1", "{}"), {"wazuh.case", "wazuh.note"});
+    // Every refusal is compared whole: the rule that fired, in the order newline, blank, JSON, null.
+    const std::string COUNT = "mode: createValues must be empty or hold one value per preservedPaths entry";
+    const std::string NEWLINE = "mode: createValues[0] contains '\\n' (compact JSON expected)";
+    const std::string BLANK = "mode: createValues[0] starts or ends with a blank (compact JSON expected)";
+    const std::string NOT_JSON = "mode: createValues[0] is not one complete JSON value";
+    const std::string IS_NULL = "mode: createValues[0] is null";
+    struct Bad final
+    {
+        const char* what;
+        ic::Op op;
+        std::string reason;
+    };
+    std::vector<Bad> bad {
+        {"values with Replace", replace, "mode: createValues requires ReplacePreserving"},
+        {"1 value for 2 paths", withValues(twoPaths, {"\"" + MARK + "\""}), COUNT},
+        {"2 values for 1 path", withValues(index, {"\"" + MARK + "\"", "1"}), COUNT},
+        {"empty value", withValues(index, {""}), NOT_JSON},
+        {"a newline", withValues(index, {"{\"" + MARK + "\":\n1}"}), NEWLINE},
+        {"a newline (versioned)", withValues(versioned, {"{\"" + MARK + "\":\n1}"}), NEWLINE},
+        {"a newline at the end", withValues(index, {"1\n"}), NEWLINE},
+        {"null", withValues(index, {"null"}), IS_NULL},
+        {"null (versioned)", withValues(versioned, {"null"}), IS_NULL},
+        {"leading blank", withValues(index, {" \"" + MARK + "\""}), BLANK},
+        {"trailing blank", withValues(index, {"\"" + MARK + "\" "}), BLANK},
+        {"leading tab", withValues(index, {"\t\"" + MARK + "\""}), BLANK},
+        {"trailing tab", withValues(index, {"1\t"}), BLANK},
+        {"leading carriage return", withValues(index, {"\r1"}), BLANK},
+        {"trailing carriage return", withValues(index, {"1\r"}), BLANK},
+        {"tru", withValues(index, {"tru"}), NOT_JSON},
+        {"two values in one", withValues(index, {"{} {}"}), NOT_JSON},
+        {"trailing token", withValues(index, {"{\"" + MARK + "\":1}x"}), NOT_JSON},
+        {"a byte-order mark first",
+         withValues(index,
+                    {"\xEF\xBB\xBF"
+                     "1"}),
+         NOT_JSON},
+        {"bytes after a raw NUL", withValues(index, {std::string("{}\0x", 4)}), NOT_JSON},
+        {"second of two invalid",
+         withValues(twoPaths, {"1", "{\"" + MARK + "\""}),
+         "mode: createValues[1] is not one complete JSON value"},
+    };
+    for (auto& b : bad)
+    {
+        SCOPED_TRACE(b.what);
+        for (const bool trusted : {false, true})
+        {
+            auto copy = b.op;
+            const auto encoded = wr::encode(std::move(copy), ic::ConflictPolicy {}, trusted);
+            EXPECT_EQ(encoded.cause, ic::Cause::InvalidArgument);
+            EXPECT_EQ(encoded.reason, b.reason);
+            EXPECT_EQ(encoded.reason.find(MARK), std::string::npos) << "no consumer bytes: " << encoded.reason;
+            EXPECT_EQ(copy.body, b.op.body) << "a refused op is left untouched";
+        }
+    }
+
+    // A warm head cache for (IndexAutoId, i): an op on it with Replace, no paths and values is still refused.
+    {
+        SCOPED_TRACE("Replace on IndexAutoId after a warm head cache");
+        wr::HeadTable heads;
+        const auto warm = wr::encode(
+            make(ic::Op::Kind::IndexAutoId, "i-create-warm", "", "{}"), ic::ConflictPolicy {}, false, &heads);
+        ASSERT_TRUE(warm.ok()) << warm.reason;
+        ASSERT_NE(warm.value.cachedHead, nullptr) << "precondition: the cache holds (IndexAutoId, i-create-warm)";
+        auto op = make(ic::Op::Kind::IndexAutoId, "i-create-warm", "", "{}");
+        op.mode.createValues = {"\"" + MARK + "\""};
+        const auto refused = wr::encode(std::move(op), ic::ConflictPolicy {}, false, &heads);
+        EXPECT_EQ(refused.cause, ic::Cause::InvalidArgument);
+        EXPECT_EQ(refused.reason, "mode: createValues requires ReplacePreserving");
+        EXPECT_EQ(refused.reason.find(MARK), std::string::npos) << refused.reason;
+        EXPECT_EQ(op.body, "{}") << "on failure the op is untouched";
+    }
+
+    // Through submit, in a scanning bucket and in one with trustedBodies: refused, counted, nothing charged.
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto trustedSpec = bucketSpec("t", 1u << 20, ic::Overflow::Kind::Reject, 64 * 1024, 1);
+    trustedSpec.trustedBodies = true;
+    auto c = client("c", {bucketSpec("b", 1u << 20, ic::Overflow::Kind::Reject, 64 * 1024, 1), trustedSpec});
+    for (const char* bucket : {"b", "t"})
+    {
+        auto writer = c->writer(bucket);
+        for (auto& b : bad)
+        {
+            SCOPED_TRACE(std::string(bucket) + ": " + b.what);
+            const auto submit = writer->submit(b.op);
+            EXPECT_FALSE(submit.accepted);
+            EXPECT_EQ(submit.cause, ic::Cause::InvalidArgument);
+            EXPECT_EQ(submit.reason, b.reason);
+            EXPECT_EQ(submit.reason.find(MARK), std::string::npos) << submit.reason;
+        }
+        const auto s = stats(bucket);
+        EXPECT_EQ(s.invalidArgument, bad.size());
+        EXPECT_EQ(s.accepted, 0u);
+        EXPECT_EQ(s.charge, 0u);
+        expectInvariants(s);
+    }
+
+    // The boundaries: values of each JSON type, one per path, accepted.
+    auto writer = c->writer("b");
+    const std::vector<ic::Op> good {
+        withValues(index, {R"({"a":[1,{"b":null}]})"}),
+        withValues(index, {"\"text\""}),
+        withValues(index, {"0"}),
+        withValues(index, {"false"}),
+        withValues(index, {"[]"}),
+        withValues(versioned, {R"({"a": 1})"}),
+        withValues(twoPaths, {"1", "{}"}),
+    };
+    for (const auto& op : good)
+    {
+        // Each value reaches the wire byte for byte, in the order of the paths.
+        std::string expected = R"(,"create":[)";
+        for (std::size_t i = 0; i < op.mode.createValues.size(); ++i)
+        {
+            expected += (i > 0 ? "," : "") + op.mode.createValues[i];
+        }
+        expected += R"(],"doc":)";
+        auto copy = op;
+        const auto encoded = wr::encode(std::move(copy), ic::ConflictPolicy {});
+        ASSERT_TRUE(encoded.ok()) << encoded.reason;
+        EXPECT_NE(wireOf(encoded.value).find(expected), std::string::npos) << wireOf(encoded.value);
+    }
+    auto results = Results::create();
+    std::uint64_t key = 0;
+    for (const auto& op : good)
+    {
+        const auto submit = writer->submit(op, results->callback(key++));
+        EXPECT_TRUE(submit.accepted) << ic::toString(submit.cause) << ": " << submit.reason;
+    }
+    ASSERT_TRUE(sink->waitDispatched(good.size()));
+    EXPECT_EQ(sink->resolveHeld(), good.size());
+    ASSERT_TRUE(results->waitTotal(good.size()));
+    expectInvariants(stats("b"));
+}
+
 // Every refused submit says why. InvalidArgument names the field first (encode's reason); QueueFull and
 // PayloadTooLarge carry a non-empty reason; an accepted submit carries none. Replaces
 // PerOpConflictPolicyRefusedUntilE3c: a per-op onConflict is no longer refused (EncodingConflictRetryLine covers its
@@ -2032,6 +2394,104 @@ TEST_P(PreservingFallbackTest, MaxPathsFallbackBoundary)
     EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "nothing else dispatched";
     expectInvariants(stats("atcap"));
     expectInvariants(stats("over"));
+}
+
+namespace
+{
+    /// caseOp(false, bodyBytes) with a short create value at `wazuh.case`.
+    ic::Op caseCreateOp(std::size_t bodyBytes)
+    {
+        auto op = caseOp(false, bodyBytes);
+        op.mode.createValues = {R"({"s":"new"})"};
+        return op;
+    }
+
+    /// The fast size bound of encodeForAdmission (src/write/group.cpp), written out: it ignores the create values
+    /// and the create source.
+    std::uint64_t admissionBound(const ic::Op& op)
+    {
+        std::uint64_t bound = op.body.size() + wr::PRESERVE_SOURCE.size() + op.index.size() + 6 * op.id.size() + 512;
+        for (const auto& path : op.mode.preservedPaths)
+        {
+            bound += 3 * path.size() + 5;
+        }
+        return bound;
+    }
+} // namespace
+
+// Index + ReplacePreserving{wazuh.case} with a short create value and Retry{5}, through every admission path, while its
+// plain `index` form fits the cap and the quota and the fast size bound (which ignores the values) is already over the
+// cap: scripted wire == bulk.maxBytes ⇒ admitted as the scripted update with the create source; one byte over ⇒
+// PayloadTooLarge (payloadTooLarge + 1), never written plain: preservingFallbacks 0, invalidArgument 0, no WARN,
+// nothing dispatched. Mutant: an op with values let into the plain fallback.
+TEST_P(PreservingFallbackTest, CreateValueNeverFallsBackPlain)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto scripted = encodedWire(caseCreateOp(BODY), retryPolicy(5));
+    const auto plain = encodedWire(plainOf(caseCreateOp(BODY)), retryPolicy(5));
+    ASSERT_LT(plain, scripted - 1) << "the plain form would fit the cap one byte below";
+    ASSERT_GT(admissionBound(caseCreateOp(BODY)), scripted) << "the fast size bound is over the cap";
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c", {spec("atcap", scripted), spec("over", scripted - 1)});
+    std::size_t dispatched = 0;
+
+    {
+        SCOPED_TRACE("at the cap");
+        const auto admission = admitThrough(GetParam(), *c->writer("atcap"), caseCreateOp(BODY));
+        ASSERT_EQ(admission.cause, ic::Cause::None) << admission.reason;
+        const auto wire = takeOne(*sink, dispatched);
+        EXPECT_EQ(wire.size(), scripted);
+        EXPECT_EQ(wire.rfind(R"({"update":{"_index":"wazuh-states-a","_id":"001_x","retry_on_conflict":5}})", 0), 0u)
+            << wire.substr(0, 120);
+        EXPECT_NE(wire.find(std::string(wr::PRESERVE_CREATE_SOURCE)), std::string::npos);
+        EXPECT_NE(wire.find(R"("paths":[["wazuh","case"]],"create":[{"s":"new"}],"doc":)"), std::string::npos);
+        expectOk(admission, "atcap");
+        EXPECT_EQ(stats("atcap").preservingFallbacks, 0u);
+    }
+    {
+        SCOPED_TRACE("one byte over");
+        const auto admission = admitThrough(GetParam(), *c->writer("over"), caseCreateOp(BODY));
+        EXPECT_EQ(admission.cause, ic::Cause::PayloadTooLarge) << admission.reason;
+        const auto s = stats("over");
+        EXPECT_EQ(s.payloadTooLarge, 1u);
+        EXPECT_EQ(s.preservingFallbacks, 0u) << "an op with values is never written plain";
+        EXPECT_EQ(s.invalidArgument, 0u);
+        EXPECT_EQ(s.accepted, 0u);
+    }
+    EXPECT_EQ(fallbackWarns(), 0u) << m_logs.dump();
+    EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "nothing else dispatched";
+    expectInvariants(stats("atcap"));
+    expectInvariants(stats("over"));
+}
+
+// A bucket whose wire cap is the quota's (bulk.maxBytes = quotaBytes - RESULT_RESERVE) and an Index +
+// ReplacePreserving op with a create value whose scripted head plus the reserve exceeds the quota by one byte, through
+// every admission path ⇒ PayloadTooLarge, payloadTooLarge + 1, never written plain. Mutant: the plain fallback for an
+// op with values (its plain form fits that quota). The cap here is the one derived from the quota, not a second
+// refusal path: a valid spec keeps bulk.maxBytes plus the reserve within the quota, so the quota alone never refuses
+// one scripted op.
+TEST_P(PreservingFallbackTest, CreateValueQuotaRefusal)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto scripted = encodedWire(caseCreateOp(BODY), retryPolicy(5));
+    const auto quota = scripted - 1 + wr::RESULT_RESERVE;
+    ASSERT_GT(scripted + wr::RESULT_RESERVE, quota) << "head + reserve exceeds the quota";
+    ASSERT_LT(encodedWire(plainOf(caseCreateOp(BODY)), retryPolicy(5)) + wr::RESULT_RESERVE, quota)
+        << "the plain form would fit the quota";
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c", {spec("quota", quota - wr::RESULT_RESERVE, quota)});
+
+    const auto admission = admitThrough(GetParam(), *c->writer("quota"), caseCreateOp(BODY));
+    EXPECT_EQ(admission.cause, ic::Cause::PayloadTooLarge) << admission.reason;
+    const auto s = stats("quota");
+    EXPECT_EQ(s.payloadTooLarge, 1u);
+    EXPECT_EQ(s.preservingFallbacks, 0u);
+    EXPECT_EQ(s.invalidArgument, 0u);
+    EXPECT_EQ(fallbackWarns(), 0u) << m_logs.dump();
+    EXPECT_FALSE(sink->waitDispatched(1, 100ms)) << "nothing dispatched";
+    expectInvariants(s);
 }
 
 INSTANTIATE_TEST_SUITE_P(

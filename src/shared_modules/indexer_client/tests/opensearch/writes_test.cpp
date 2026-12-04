@@ -13,12 +13,14 @@
 // Against a real OpenSearch: the Painless of ReplacePreserving, its version guard, `"upsert":{}`,
 // retry_on_conflict under two concurrent clients, and the per-item outcomes of a bulk.
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <optional>
 #include <random>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -1181,6 +1183,368 @@ TEST_F(OpenSearchPreserve, ConflictWitness)
               << "\n";
     RecordProperty("retry_client_visible_409", std::to_string(retryConflicts));
     RecordProperty("success_client_visible_409", std::to_string(successConflicts));
+}
+
+// ---- Values applied only when the write creates the document (WriteMode::createValues).
+
+namespace
+{
+    /// caseWrite with `values` (dumped compact) as its create values, one per preserved path.
+    Op caseCreate(const std::string& index,
+                  const std::string& id,
+                  const nlohmann::json& doc,
+                  const std::vector<nlohmann::json>& values,
+                  std::uint64_t version = 0)
+    {
+        Op op = caseWrite(index, id, doc, version);
+        for (const auto& value : values)
+        {
+            op.mode.createValues.push_back(value.dump());
+        }
+        return op;
+    }
+} // namespace
+
+// A write with a create value to an `_id` that does not exist, for both kinds, with an incoming document without
+// `wazuh.case` and with one ⇒ Created, `_source` the document sent with the value at `wazuh.case` (over the incoming
+// one).
+TEST_F(OpenSearchPreserve, CreateValueOnMissingDocument)
+{
+    auto client = makeClient("os-create-missing", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const nlohmann::json value = {{"status", "open"}, {"notes", {{"by", "rule"}}}, {"tags", {"a", "b"}}};
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {5}})
+    {
+        for (const bool incomingCase : {false, true})
+        {
+            const std::string id = std::string(version == 0 ? "create-missing-plain" : "create-missing-versioned") +
+                                   (incomingCase ? "-with-case" : "");
+            SCOPED_TRACE(id);
+            auto doc = agentDoc(version == 0 ? 1 : version, "created");
+            if (incomingCase)
+            {
+                doc = withCase(doc, {{"status", "from-agent"}});
+            }
+            const auto result = submitAndWait(*writer, caseCreate(m_index, id, doc, {value}, version));
+            ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+            EXPECT_EQ(result.outcome, ItemOutcome::Created);
+            std::int64_t stored = 0;
+            const auto source = getSource(m_index, id, &stored);
+            ASSERT_TRUE(source.has_value());
+            std::cout << "IC-BODY create_missing." << id << "._source=" << source->dump() << "\n";
+            EXPECT_EQ(*source, withCase(doc, value)) << "the document sent with the value at wazuh.case";
+            EXPECT_EQ(stored, 1);
+        }
+    }
+}
+
+// For both kinds a write with a create value to an existing document never applies it: stored without `wazuh.case`
+// ⇒ still without it; stored with one ⇒ the stored one kept; created with the value, the annotation then removed by
+// the user and the same write replayed ⇒ not put back.
+// A versioned write asked to skip unchanged documents that also carries a create value: a missing document is created
+// with the value; once it exists the same write is a noop; and a value kept for an existing document that differs
+// from what the document has neither lands on it nor stops the write.
+TEST_F(OpenSearchPreserve, CreateValueWithSkipUnchanged)
+{
+    auto client = makeClient("os-create-skip", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const nlohmann::json value = {{"status", "kept"}};
+    auto make = [&](const std::string& id, const nlohmann::json& doc)
+    {
+        auto op = caseCreate(m_index, id, doc, {value}, 5);
+        op.mode.skipUnchanged = true;
+        return op;
+    };
+
+    const auto doc = agentDoc(5, "same");
+    auto created = submitAndWait(*writer, make("fresh", doc));
+    ASSERT_EQ(created.status, Status::Ok) << created.reason;
+    EXPECT_EQ(created.outcome, ItemOutcome::Created);
+    std::int64_t before = 0;
+    const auto source = getSource(m_index, "fresh", &before);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source->at("wazuh").at("case"), value);
+
+    EXPECT_EQ(submitAndWait(*writer, make("fresh", doc)).outcome, ItemOutcome::Noop);
+    std::int64_t after = 0;
+    EXPECT_EQ(getSource(m_index, "fresh", &after), source);
+    EXPECT_EQ(after, before);
+
+    // An existing document without annotation, and one whose annotation is another: the value is for creates only.
+    ASSERT_NO_FATAL_FAILURE(store(m_index, "bare", agentDoc(5, "old")));
+    EXPECT_EQ(submitAndWait(*writer, make("bare", doc)).outcome, ItemOutcome::Updated);
+    EXPECT_EQ(getSource(m_index, "bare", nullptr), std::optional<nlohmann::json>(doc));
+    const nlohmann::json other = {{"status", "theirs"}};
+    ASSERT_NO_FATAL_FAILURE(store(m_index, "noted", withCase(agentDoc(5, "old"), other)));
+    EXPECT_EQ(submitAndWait(*writer, make("noted", doc)).outcome, ItemOutcome::Updated);
+    EXPECT_EQ(getSource(m_index, "noted", nullptr), std::optional<nlohmann::json>(withCase(doc, other)));
+    EXPECT_EQ(submitAndWait(*writer, make("noted", doc)).outcome, ItemOutcome::Noop);
+}
+
+// The create source reads the stored version as the base source does: a stored `state` that is not an object, or a
+// stored version that is not a number, is no version, and the write replaces the document; the create value went in
+// when the document was created and stays as the stored annotation.
+TEST_F(OpenSearchPreserve, CreateValueOverAStoredStateOfAnotherShape)
+{
+    auto client = makeClient("os-create-state-shape", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const nlohmann::json value = {{"status", "kept"}};
+    auto make = [&](const nlohmann::json& document, bool skip)
+    {
+        auto op = caseCreate(m_index, "doc-1", document, {value}, 5);
+        op.mode.skipUnchanged = skip;
+        return op;
+    };
+    const std::vector<nlohmann::json> odds {{{"state", nlohmann::json::array()}, {"data", "a"}},
+                                            {{"state", {{"document_version", "5"}}}, {"data", "a"}}};
+
+    for (const auto& odd : odds)
+    {
+        for (const bool skip : {false, true})
+        {
+            SCOPED_TRACE(odd.dump() + (skip ? " asked to skip" : " plain"));
+            raw("DELETE", "/" + m_index + "/_doc/doc-1?refresh=true");
+            auto created = submitAndWait(*writer, make(odd, skip));
+            ASSERT_EQ(created.status, Status::Ok) << created.reason;
+            EXPECT_EQ(created.outcome, ItemOutcome::Created);
+            auto replay = submitAndWait(*writer, make(odd, skip));
+            EXPECT_EQ(replay.status, Status::Ok) << replay.reason;
+            EXPECT_EQ(replay.outcome, skip ? ItemOutcome::Noop : ItemOutcome::Updated);
+            const nlohmann::json repaired = {{"state", {{"document_version", 5}}}, {"data", "b"}};
+            auto fixed = submitAndWait(*writer, make(repaired, skip));
+            EXPECT_EQ(fixed.status, Status::Ok) << fixed.reason;
+            EXPECT_EQ(fixed.outcome, ItemOutcome::Updated);
+            EXPECT_EQ(getSource(m_index, "doc-1", nullptr), std::optional<nlohmann::json>(withCase(repaired, value)));
+        }
+    }
+}
+
+TEST_F(OpenSearchPreserve, CreateValueIgnoredOnExistingDocument)
+{
+    auto client = makeClient("os-create-existing", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const nlohmann::json value = {{"status", "from-create"}};
+    const nlohmann::json kept = {{"status", "in-progress"}, {"owner", "analyst"}};
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {4}})
+    {
+        const std::string kind = version == 0 ? "plain" : "versioned";
+        const auto incoming = agentDoc(version == 0 ? 2 : version, "new");
+        {
+            const std::string id = "existing-no-case-" + kind;
+            SCOPED_TRACE(id);
+            ASSERT_NO_FATAL_FAILURE(store(m_index, id, agentDoc(1, "old")));
+            const auto result = submitAndWait(*writer, caseCreate(m_index, id, incoming, {value}, version));
+            ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+            EXPECT_EQ(result.outcome, ItemOutcome::Updated);
+            const auto source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            EXPECT_EQ(*source, incoming) << "the value is absent";
+        }
+        {
+            const std::string id = "existing-case-" + kind;
+            SCOPED_TRACE(id);
+            ASSERT_NO_FATAL_FAILURE(store(m_index, id, withCase(agentDoc(1, "old"), kept)));
+            const auto result = submitAndWait(*writer, caseCreate(m_index, id, incoming, {value}, version));
+            ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+            EXPECT_EQ(result.outcome, ItemOutcome::Updated);
+            const auto source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            EXPECT_EQ(*source, withCase(incoming, kept)) << "the stored wazuh.case is kept";
+        }
+        {
+            const std::string id = "replay-" + kind;
+            SCOPED_TRACE(id);
+            const auto created = submitAndWait(*writer, caseCreate(m_index, id, incoming, {value}, version));
+            ASSERT_EQ(created.status, Status::Ok) << toString(created.cause) << ": " << created.reason;
+            ASSERT_EQ(created.outcome, ItemOutcome::Created);
+            auto source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            ASSERT_EQ(*source, withCase(incoming, value));
+            // The user removes the annotation.
+            const auto removed =
+                raw("POST",
+                    "/" + m_index + "/_update/" + id + "?refresh=true",
+                    R"json({"script":{"source":"ctx._source.wazuh.remove('case')","lang":"painless"}})json");
+            ASSERT_EQ(removed.status, 200) << removed.body;
+            const auto afterRemoval = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(afterRemoval.has_value());
+            ASSERT_EQ(*afterRemoval, incoming);
+            const auto replayed = submitAndWait(*writer, caseCreate(m_index, id, incoming, {value}, version));
+            ASSERT_EQ(replayed.status, Status::Ok) << toString(replayed.cause) << ": " << replayed.reason;
+            EXPECT_EQ(replayed.outcome, ItemOutcome::Updated);
+            source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            EXPECT_EQ(*source, incoming) << "the value is not put back";
+        }
+    }
+}
+
+// Two preserved paths under one parent (`wazuh.case`, `wazuh.note`) with distinct values, both kinds: on a missing
+// document value j lands at path j and both are present, beside the incoming `wazuh.agent`; on an existing document
+// without them neither is applied.
+TEST_F(OpenSearchPreserve, CreateValueTwoPathsSharedParent)
+{
+    auto client = makeClient("os-create-two", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const nlohmann::json first = {{"status", "open"}};
+    const nlohmann::json second = "a note";
+    const auto twoPaths = [&](const std::string& id, const nlohmann::json& doc, std::uint64_t version)
+    {
+        auto op = caseCreate(m_index, id, doc, {first, second}, version);
+        op.mode.preservedPaths = {"wazuh.case", "wazuh.note"};
+        return op;
+    };
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {3}})
+    {
+        const std::string kind = version == 0 ? "plain" : "versioned";
+        const auto doc = agentDoc(version == 0 ? 1 : version, "two");
+        {
+            const std::string id = "two-missing-" + kind;
+            SCOPED_TRACE(id);
+            const auto result = submitAndWait(*writer, twoPaths(id, doc, version));
+            ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+            EXPECT_EQ(result.outcome, ItemOutcome::Created);
+            const auto source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            auto expected = doc;
+            expected["wazuh"]["case"] = first;
+            expected["wazuh"]["note"] = second;
+            EXPECT_EQ(*source, expected) << source->dump();
+        }
+        {
+            const std::string id = "two-existing-" + kind;
+            SCOPED_TRACE(id);
+            ASSERT_NO_FATAL_FAILURE(store(m_index, id, agentDoc(1, "old")));
+            const auto result = submitAndWait(*writer, twoPaths(id, doc, version));
+            ASSERT_EQ(result.status, Status::Ok) << toString(result.cause) << ": " << result.reason;
+            EXPECT_EQ(result.outcome, ItemOutcome::Updated);
+            const auto source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            EXPECT_EQ(*source, doc) << "none applied on the existing document";
+        }
+    }
+}
+
+// A versioned write with a create value and an older `doc_version` on an existing document ⇒ noop, `_source` and
+// `_version` unchanged.
+TEST_F(OpenSearchPreserve, CreateValueVersionGuard)
+{
+    auto client = makeClient("os-create-guard", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const std::string id = "create-guard";
+    const auto created = submitAndWait(*writer, caseWrite(m_index, id, agentDoc(5, "v5"), 5));
+    ASSERT_EQ(created.status, Status::Ok) << created.reason;
+    ASSERT_EQ(created.outcome, ItemOutcome::Created);
+    std::int64_t before = 0;
+    const auto previous = getSource(m_index, id, &before);
+    ASSERT_TRUE(previous.has_value());
+
+    const auto older =
+        submitAndWait(*writer, caseCreate(m_index, id, agentDoc(3, "v3"), {nlohmann::json {{"status", "x"}}}, 3));
+    ASSERT_EQ(older.status, Status::Ok) << toString(older.cause) << ": " << older.reason;
+    EXPECT_EQ(older.outcome, ItemOutcome::Noop);
+    std::int64_t after = 0;
+    const auto source = getSource(m_index, id, &after);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(*source, *previous) << "a noop leaves _source intact";
+    EXPECT_EQ(after, before);
+}
+
+// N rounds, each on a fresh `_id`, for both kinds: two clients (Retry{3}) released on one barrier write the same
+// `_id` with distinct bodies and distinct create values (equal versions when versioned). Per round exactly one write
+// reports Created and the other Updated; the stored `wazuh.case` is the value of the write that reported Created and
+// the rest of the document is the other one's. Client-visible 409s are reported, never required: a retry inside the
+// node cannot be observed from a client.
+TEST_F(OpenSearchPreserve, CreateValueTwoWritersOneCreates)
+{
+    constexpr int ROUNDS = 20;
+    auto first = makeClient("os-create-race-1", {retryBucket("inventory")});
+    auto second = makeClient("os-create-race-2", {retryBucket("inventory")});
+    ASSERT_NE(first, nullptr);
+    ASSERT_NE(second, nullptr);
+    std::array<std::shared_ptr<Client>, 2> clients {first, second};
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {7}})
+    {
+        const std::string kind = version == 0 ? "plain" : "versioned";
+        for (int round = 0; round < ROUNDS; ++round)
+        {
+            const std::string id = "race-" + kind + "-" + std::to_string(round);
+            SCOPED_TRACE(id);
+            std::array<nlohmann::json, 2> docs;
+            std::array<nlohmann::json, 2> values;
+            std::array<std::optional<Outcome<OpResult>>, 2> results;
+            std::atomic<int> ready {0};
+            std::atomic<bool> go {false};
+            std::vector<std::thread> threads;
+            for (std::size_t w = 0; w < 2; ++w)
+            {
+                docs[w] = agentDoc(version == 0 ? 1 : version, "writer-" + std::to_string(w));
+                values[w] = {{"status", "writer-" + std::to_string(w)}};
+                threads.emplace_back(
+                    [&, w]
+                    {
+                        auto op = caseCreate(m_index, id, docs[w], {values[w]}, version);
+                        auto writer = clients[w]->writer("inventory");
+                        ++ready;
+                        while (!go.load())
+                        {
+                            std::this_thread::yield();
+                        }
+                        auto submit = writer->submit(std::move(op));
+                        if (submit.accepted)
+                        {
+                            results[w] = submit.ticket.wait(after(indexer_client::testing::scaled(60s)));
+                        }
+                    });
+            }
+            while (ready.load() < 2)
+            {
+                std::this_thread::yield();
+            }
+            go.store(true);
+            for (auto& thread : threads)
+            {
+                thread.join();
+            }
+            int createdBy = -1;
+            int updated = 0;
+            for (std::size_t w = 0; w < 2; ++w)
+            {
+                ASSERT_TRUE(results[w].has_value()) << "writer " << w << " not accepted";
+                ASSERT_TRUE(results[w]->ok()) << toString(results[w]->cause);
+                ASSERT_EQ(results[w]->value.status, Status::Ok)
+                    << toString(results[w]->value.cause) << " " << results[w]->value.reason;
+                if (results[w]->value.outcome == ItemOutcome::Created)
+                {
+                    EXPECT_EQ(createdBy, -1) << "two writes reported Created";
+                    createdBy = static_cast<int>(w);
+                }
+                else if (results[w]->value.outcome == ItemOutcome::Updated)
+                {
+                    ++updated;
+                }
+            }
+            ASSERT_NE(createdBy, -1) << "no write reported Created";
+            EXPECT_EQ(updated, 1);
+            const auto source = getSource(m_index, id, nullptr);
+            ASSERT_TRUE(source.has_value());
+            const auto other = static_cast<std::size_t>(1 - createdBy);
+            EXPECT_EQ(source->at("wazuh").at("case"), values[static_cast<std::size_t>(createdBy)])
+                << "the value of the write that reported Created";
+            EXPECT_EQ(*source, withCase(docs[other], values[static_cast<std::size_t>(createdBy)]))
+                << "the updating write's document with the created value kept";
+        }
+    }
+    const auto conflicts = bucketOf(first->metrics()).retries[static_cast<std::size_t>(RetryCause::VersionConflict)] +
+                           bucketOf(second->metrics()).retries[static_cast<std::size_t>(RetryCause::VersionConflict)];
+    std::cout << MEASURE << "create_value_race.rounds=" << 2 * ROUNDS << " client_visible_409=" << conflicts << "\n";
+    RecordProperty("client_visible_409", std::to_string(conflicts));
 }
 
 TEST_F(OpenSearchBulk, ErrorsFalseOutcomes)
