@@ -63,21 +63,23 @@ def get_agent_health_base():
     # Get agent health. The agent will be healthy if it has been connected to the manager after been
     # restarted due to shared configuration changes.
     # Using agentd when using grep as the module name can vary between ossec-agentd and wazuh-agentd,
-    # depending on the agent version.
+    # depending on the agent version. Agents before 4.14 restart instead of reloading.
 
     shared_conf_restart = os.system(
-        f"grep -q 'agentd: INFO: Agent is reloading due to shared configuration changes' {OSSEC_LOG_PATH}")
+        f"grep -q 'agentd: INFO: Agent is \\(reloading\\|restarting\\) due to shared configuration changes' "
+        f"{OSSEC_LOG_PATH}")
     agent_connection = os.system(f"grep -q 'agentd: INFO: (4102): Connected to the server' {OSSEC_LOG_PATH}")
 
     if shared_conf_restart == 0 and agent_connection == 0:
         # No -q option as we need the output
         output = os.popen(
-            f"grep -a 'agentd: INFO: Agent is reloading due to shared configuration changes"
-            f"\|agentd: INFO: (4102): Connected to the server' {OSSEC_LOG_PATH}").read().split("\n")[:-1]
+            f"grep -a 'agentd: INFO: Agent is \\(reloading\\|restarting\\) due to shared configuration changes"
+            f"\\|agentd: INFO: (4102): Connected to the server' {OSSEC_LOG_PATH}").read().split("\n")[:-1]
 
         agent_restarted = False
         for log in output:
-            if not agent_restarted and re.match(r'.*Agent is reloading due to shared configuration changes*', log):
+            if not agent_restarted and re.match(r'.*Agent is (reloading|restarting) due to shared configuration changes',
+                                                log):
                 agent_restarted = True
             if agent_restarted and re.match(r'.*Connected to the server.*', log):
                 # Wait to avoid the worst case scenario:
