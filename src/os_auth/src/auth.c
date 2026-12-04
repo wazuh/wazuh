@@ -1165,6 +1165,12 @@ w_err_t w_auth_add_agent(char *response, const char *ip, const char *agentname, 
         return OS_INVALID;
     }
 
+    if (index == OS_ADDAGENT_ID_EXHAUSTED) {
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", agentname, AGENT_ID_MAX);
+        snprintf(response, OS_SIZE_2048, "ERROR: No agent ID left");
+        return OS_INVALID;
+    }
+
     if (index < 0) {
         merror("Unable to add agent: %s (internal error)", agentname);
         snprintf(response, OS_SIZE_2048, "ERROR: Internal manager error adding agent: %s", agentname);

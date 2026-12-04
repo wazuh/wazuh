@@ -49,6 +49,23 @@ namespace remoted::control
             return instance;
         }
 
+        remoted::common::LogThrottle& oversizedCommandThrottle()
+        {
+            static remoted::common::LogThrottle instance;
+            return instance;
+        }
+
+        remoted::common::LogThrottle& callbackErrorThrottle()
+        {
+            static remoted::common::LogThrottle instance;
+            return instance;
+        }
+
+        // The longest command wazuh-db reads: its receive buffer is OS_MAXSTR bytes (wazuh-db's
+        // main.c hands that size to OS_RecvSecureTCP()), and a longer one makes it close the
+        // connection without an answer.
+        constexpr std::size_t MAX_COMMAND_SIZE {65536};
+
         remoted::common::LogThrottle& connectFailThrottle()
         {
             static remoted::common::LogThrottle instance;
@@ -201,6 +218,23 @@ namespace remoted::control
 
         void query(const std::string& command, std::function<void(SocketError, const std::string&)> callback)
         {
+            // Refused here, never sent: wazuh-db would drop the connection and the caller would
+            // only learn of it when the deadline runs out.
+            if (command.size() > MAX_COMMAND_SIZE)
+            {
+                incWdbError(m_metrics);
+                if (const auto throttle = oversizedCommandThrottle().record())
+                {
+                    LOGFN_WARN(logFn(),
+                               "WazuhDB command over %zu bytes not sent: %llu command(s) %s.",
+                               MAX_COMMAND_SIZE,
+                               throttle.total,
+                               throttle.period().c_str());
+                }
+                callback(SocketError::ProtocolError, "");
+                return;
+            }
+
             std::function<void(SocketError, const std::string&)> reject;
             {
                 std::lock_guard<std::mutex> lock(m_mutex);
@@ -395,6 +429,10 @@ namespace remoted::control
                 response.clear();
                 responseReady = false;
 
+                // Set right before the request's callback is invoked: a callback that throws has
+                // had its one call, and the handler below must not make a second.
+                bool completed = false;
+
                 try
                 {
                     LOGFN_DEBUG2(logFn(), "Sending WazuhDB command: %s", req.command.c_str());
@@ -416,6 +454,7 @@ namespace remoted::control
                                                            std::chrono::steady_clock::now() - sentAt)
                                                            .count()));
                         LOGFN_DEBUG2(logFn(), "Received WazuhDB response.");
+                        completed = true;
                         req.callback(SocketError::None, response);
                     }
                     else if (waitUntil == req.deadline)
@@ -424,8 +463,9 @@ namespace remoted::control
                         // of a request queued while wazuh-db is down, since FIFO order hands each
                         // worker the next one before it expires. Same report as the reaper's, so
                         // the operator sees one line for one cause whichever thread hit it.
-                        expire(req);
                         needsReconnect = true;
+                        completed = true;
+                        expire(req);
                     }
                     else
                     {
@@ -438,12 +478,27 @@ namespace remoted::control
                                        throttle.total,
                                        throttle.period().c_str());
                         }
-                        req.callback(SocketError::Timeout, "");
                         needsReconnect = true;
+                        completed = true;
+                        req.callback(SocketError::Timeout, "");
                     }
                 }
                 catch (...)
                 {
+                    if (completed)
+                    {
+                        // The callback threw. The request is over; the connection is as good as
+                        // it was (needsReconnect was already set where the round trip failed).
+                        if (const auto throttle = callbackErrorThrottle().record())
+                        {
+                            LOGFN_WARN(logFn(),
+                                       "WazuhDB request callback failed: %llu failure(s) %s.",
+                                       throttle.total,
+                                       throttle.period().c_str());
+                        }
+                        continue;
+                    }
+
                     incWdbError(m_metrics);
                     if (const auto throttle = ioErrorThrottle().record())
                     {

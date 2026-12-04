@@ -393,7 +393,7 @@ or network before. Refusals: `9026`
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
 digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9013` ("Maximum number of
-agents reached"), and `POST /agents/insert` refuses an id above `99999999` with `9020` (the server API refuses it
+agents reached"; the log says `No automatic agent ID is left`), and `POST /agents/insert` refuses an id above `99999999` with `9020` (the server API refuses it
 when it validates the request, with a `400`). An inserted id raises the automatic id counter to it, so the agents enrolled afterwards get
 the ids that follow; inserting `99999999` leaves no automatic id. Widening the range is a change to the
 agent, the id assigner and the deletion recovery together.

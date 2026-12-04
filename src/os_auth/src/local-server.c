@@ -1164,6 +1164,13 @@ again:
         ierror = EAGLIM;
         goto fail;
     }
+    if (index == OS_ADDAGENT_ID_EXHAUSTED) {
+        /* Answered with the code of the agent limit: the registry takes no more agents either way.
+         * The log names the cause, which no option raises. */
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
+        ierror = EAGLIM;
+        goto fail;
+    }
     if (index < 0) {
         ierror = EKEY;
         goto fail;
