@@ -20,8 +20,12 @@ from the indexer.
   vulnerability-detection integration workflow.
 - OpenSearch: an already-running one at `INDEXER_URL` (default
   `http://127.0.0.1:9200`) is used as-is; otherwise a single-node container
-  (`opensearch-test`, OpenSearch 2.19, security disabled) is started via
-  docker. A minimal index template is installed so the fields the server's own
+  (`opensearch-test`, OpenSearch 3.6, security disabled) is started via
+  docker. An already-running node must be OpenSearch 3.3 or later as well (the
+  suite stops at start-up otherwise): the annotation tests need the
+  point-in-time sort `_shard_doc`, which an older node rejects (the server
+  then cleans without keeping annotations). A minimal index template is
+  installed so the fields the server's own
   queries sort and filter on (`checksum.hash.sha1`, `wazuh.agent.id`, ...) are
   `keyword`. The production `wazuh-agent-stats` and `wazuh-agent-config`
   templates are installed as they are, downloaded from wazuh-indexer-plugins
@@ -60,6 +64,7 @@ Environment overrides: `INVSYNC_TESTTOOL` (harness binary), `FLATC`,
 | `test_transport_and_validation.py` | Health probe, strand-side 400s (missing, non-numeric or non-canonical identity header, another spelling of the claimed agent id, empty or junk body, non-FullSession message, empty values D8, checksum shape) + the `mode`×`payload` matrix + identity/cluster 403 + agent-id padding + unknown route `404` / wrong verb `405` |
 | `test_ingestion.py` | ModuleDelta×SyncData: `_id` shape, the authoritative `wazuh.*` overlay (anti-impersonation), deletes, multi-index sessions, per-document skips (forbidden index, empty id, malformed JSON, vulnerabilities write-protection), no-op 200, idempotent re-POST, contexts not indexed |
 | `test_cleans_and_resync.py` | Cleans single/multi-index (agent-scoped, deduplicated), forbidden-index noop, and the composed full resync (D19: Cleans + ModuleDelta) |
+| `test_annotations_resync.py` | The user's `wazuh.case` annotations across a full resync: kept before the clean and given back when the resend creates the document (plain and versioned upserts, both lanes, two resyncs in a row), never onto a document that already exists nor onto another agent's; dropped by an item delete and by the agent's deletion; an empty annotation is not kept; a resend through another node is not restored; the `sync.case_stash.*` statistics each case moves |
 | `test_checksum.py` | **ModuleCheck for real** (the legacy suite's hole): match, mismatch→409, agent scoping, `search_after` pagination past 1000 documents, empty-set aggregate |
 | `test_metadata_groups.py` | MetadataDelta/GroupDelta across declared indices, the `global_version` stale-writer guard, MetadataCheck repair-if-needed, forbidden-indices noop |
 | `test_agent_reports_metadata.py` | The root `agent` object of `POST /stats` and `POST /config`: groups and host copied into `wazuh.agent.groups`/`wazuh.agent.host` (the agent's `name` is not), a report without it indexed with neither, and a bad value left empty rather than turning the report into a 400 |
