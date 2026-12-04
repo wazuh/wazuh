@@ -63,7 +63,7 @@ static void test_w_authd_validate_ciphers_multiple_colons_only(void **state) {
     assert_int_equal(w_authd_validate_ciphers(":::"), OS_INVALID);
 }
 
-/* Read_Authd_JSON(): the effective `auth` section of /etc/wazuh-manager/wazuh-manager.conf */
+/* Read_Authd_JSON(): the effective `auth` section of /etc/wazuh-manager/wazuh-manager.yml */
 
 static void free_authd_strings(authd_config_t *c) {
     os_free(c->ciphers);
@@ -221,7 +221,7 @@ static void test_Read_Authd_JSON_disabled_true_and_invalid_port(void **state) {
     assert_int_equal(local_config.flags.disabled, 1);
     assert_int_equal(local_config.flags.use_password, 0);
 
-    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for element 'port': 0.");
+    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'port': 0.");
     assert_int_equal(Read_Authd_JSON(bad_port, &local_config), OS_INVALID);
 
     cJSON_Delete(disabled);

@@ -698,7 +698,7 @@ static void test_Read_Remote_JSON_rate_limit_rejects_out_of_range(void **state) 
     cJSON *negative = json_or_fail("{\"https\":{\"enroll_rate_limit\":-1}}");
 
     expect_string(__wrap__merror, formatted_msg,
-                  "(1235): Invalid value for element 'enroll_rate_limit': -1.");
+                  "(1235): Invalid value for option 'enroll_rate_limit': -1.");
 
     assert_int_equal(Read_Remote_JSON(negative, ts->logr), OS_INVALID);
     cJSON_Delete(negative);
@@ -706,7 +706,7 @@ static void test_Read_Remote_JSON_rate_limit_rejects_out_of_range(void **state) 
     cJSON *too_big = json_or_fail("{\"https\":{\"cacerts_rate_limit\":100001}}");
 
     expect_string(__wrap__merror, formatted_msg,
-                  "(1235): Invalid value for element 'cacerts_rate_limit': 100001.");
+                  "(1235): Invalid value for option 'cacerts_rate_limit': 100001.");
 
     assert_int_equal(Read_Remote_JSON(too_big, ts->logr), OS_INVALID);
     cJSON_Delete(too_big);
@@ -858,7 +858,7 @@ int main(void)
         cmocka_unit_test(test_w_remoted_validate_tls13_ciphers_accepts_and_rejects),
         cmocka_unit_test(test_w_remoted_https_check_max_len_boundary),
 
-        /* Read_Remote_JSON() -- the effective `remote` section of wazuh-manager.conf */
+        /* Read_Remote_JSON() -- the effective `remote` section of wazuh-manager.yml */
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_effective_defaults, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_ca_delivery, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_ca_certificate_absent_is_null, setup, teardown),
