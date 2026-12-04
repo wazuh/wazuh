@@ -66,11 +66,13 @@ namespace task_manager::handlers
         /**
          * @brief POST a JSON body to `path` on the configured socket.
          *
+         * @param stop Aborts a transfer still waiting for its answer once a stop is requested, within
+         *             about a second, reported as CURLE_ABORTED_BY_CALLBACK.
          * @return Always fully populated -- the struct is zeroed before every call, which is what
          *         makes the mapper's "request was never sent" sentinel (-1 with an untouched
          *         result) safe to distinguish from a real libcurl code.
          */
-        registry::TransportResult post(const std::string& path, const std::string& body);
+        registry::TransportResult post(const std::string& path, const std::string& body, const StopToken& stop);
 
     private:
         struct Impl;

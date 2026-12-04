@@ -63,7 +63,7 @@ namespace task_manager::handlers
         }
 
         auto lease {acquire()};
-        const auto result {(*lease).post(m_options.path, task.payload)};
+        const auto result {(*lease).post(m_options.path, task.payload, stop)};
 
         return registry::classifyTransportResult(result, m_options.allowTerminalFailure);
     }
