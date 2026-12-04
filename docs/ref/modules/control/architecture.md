@@ -73,7 +73,9 @@ make modulesd the TCC "responsible process" of the respawned daemons. It writes 
 `Wazuh-launcher` loop in `src/init/darwin-init.sh` runs `wazuh-control <action>`. A failure to write
 the flag is answered `err Cannot write control flag`. The launcher enters that loop only after
 `wazuh-control start` succeeds; if the start fails, it stops the agent and exits 1, and launchd
-writes its output to `Wazuh-launcher.log` in the installation directory.
+writes its output to `Wazuh-launcher.log` in the installation directory. While the launcher is not
+running nothing reads the flag, so the agent is started again with
+`launchctl kickstart system/com.wazuh.agent`, not `wazuh-control start`.
 
 Commands from the manager arrive as `agent_restart` / `agent_reload` tasks. `wazuh-agentd`'s
 `bridge_on_task()` (`src/client-agent/src/https_client_bridge.c`) runs `restartAgent()` /
