@@ -89,6 +89,56 @@ NULL,
  * If return is not null, value must be freed.
  * A key written with no value exits when empty_is_fatal is set and returns "" otherwise.
  */
+#if !defined(WIN32) && !defined(CLIENT)
+/* Whether a refused internal options file was already reported: it is read once per option, and one
+ * line per process is enough. */
+static bool defines_refusal_reported = false;
+
+/* Opens the manager's internal options file, the way the engine does: only a lone regular file (no link
+ * to it, no other name for it) that belongs to root or to the user reading it and that neither its group
+ * nor others can write. The file sits in a directory the service group writes to, and most options are
+ * read before the daemon gives up root, so anything else is not the file the administrator wrote.
+ *
+ * Returns NULL with errno set to ENOENT when there is no file, to another error when it could not be
+ * opened, and to 0 when it was refused: a refused file is ignored, so the defaults apply, and reported
+ * once. */
+static FILE *open_defines_file(const char *defines_file)
+{
+    struct stat statbuf;
+    FILE *fp;
+    int fd = w_open_path_vetted(defines_file, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0);
+
+    if (fd < 0 && (errno == ENOENT || (errno != ELOOP && errno != EMLINK && errno != EINVAL))) {
+        return NULL;
+    }
+
+    if (fd >= 0 && fstat(fd, &statbuf) == 0 && (statbuf.st_uid == 0 || statbuf.st_uid == geteuid()) &&
+        (statbuf.st_mode & (S_IWGRP | S_IWOTH)) == 0) {
+        if (fp = fdopen(fd, "r"), fp) {
+            return fp;
+        }
+
+        const int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        return NULL;
+    }
+
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    if (!defines_refusal_reported) {
+        defines_refusal_reported = true;
+        merror("Ignoring '%s': it must be a lone regular file owned by root, not writable by group or others.",
+               defines_file);
+    }
+
+    errno = 0;
+    return NULL;
+}
+#endif
+
 static char *_read_file(const char *high_name, const char *low_name, const char *defines_file, bool empty_is_fatal)
 {
     FILE *fp;
@@ -101,6 +151,16 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
     size_t len;
     unsigned int chunk_line;
 
+#if !defined(WIN32) && !defined(CLIENT)
+    fp = open_defines_file(defines_file);
+    if (!fp) {
+        // 0: the file was refused and reported; it reads as absent
+        if (errno != ENOENT && errno != 0) {
+            merror(FOPEN_ERROR, defines_file, errno, strerror(errno));
+        }
+        return (NULL);
+    }
+#else
     fp = wfopen(defines_file, "r");
     if (!fp) {
         if (errno != ENOENT) {
@@ -109,6 +169,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         return (NULL);
     }
     w_file_cloexec(fp);
+#endif
 
     /* Invalid call */
     if (!high_name || !low_name) {

@@ -228,6 +228,14 @@ them in `/etc/wazuh-manager/wazuh-manager-internal-options.conf`; an absent key 
 below, and a value outside the range stops the daemon at start with
 `(2302): Invalid definition for <name>: '<value>'.`
 
+Every daemon reads that file many times, most of them before it gives up root, from a directory the
+`wazuh-manager` account can write. So a daemon never follows a symbolic link at the file's name, and
+only reads a regular file with a single link, owned by root (or by the user the daemon runs as) and
+not writable by group or others. The shipped `640 root:wazuh-manager` file meets this. Any other file
+is ignored and the defaults apply, with one error per daemon:
+`Ignoring '/etc/wazuh-manager/wazuh-manager-internal-options.conf': it must be a lone regular file owned by root, not writable by group or others.`
+The engine applies the same rule ([Engine configuration](../../modules/engine/configuration.md)).
+
 | Option | Default | Range | Effect on the manager |
 |---|---|---|---|
 | `wazuh_modules.debug` | `0` | `0`-`2` | Debug level of `wazuh-manager-modulesd` (the `-d` flag overrides it) |
