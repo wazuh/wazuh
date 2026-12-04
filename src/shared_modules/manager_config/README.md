@@ -12,8 +12,8 @@ YAML is the default language of every loader (`LoadOptions::format`); the previo
 `wazuh-manager-conf migrate-to-yml`, turns it into YAML. The library also reports where each value sits in a YAML text
 (`yamlValueRanges()`, for masking secrets without touching the rest of the file). The file names are the constants
 `CONFIG_FILE_NAME` and `LEGACY_CONFIG_FILE_NAME`, and a missing `wazuh-manager.yml` beside a `wazuh-manager.conf`
-gets a sentence saying how to convert it (`legacyConfigHint()`). The C ABI still reads XML: the C daemons move to
-the YAML file together with `WAZUHCONF` (`src/shared/include/defs.h`).
+gets a sentence saying how to convert it (`legacyConfigHint()`). The C ABI reads YAML too: the C daemons load
+`WAZUHCONF` (`src/shared/include/defs.h`), which names the same file, so nothing but the converter reads XML.
 
 Consumers: `bin/wazuh-manager-conf` (also run by the installer to validate the generated file); the C
 daemons remoted, authd, wazuh-db and modulesd through libconfig's `w_mconf_*()`
@@ -285,12 +285,12 @@ manager_config/
   pointer to the operator as-is — it is the schema location of the offending option, not a bug.
 - **Ownership**: `mconf_section_json()`/`mconf_document_json()` return a `malloc`'d C string the caller
   `free()`s; `mconf_free()` releases the handle.
-- **Formats** (the C ABI still reads XML, for the C daemons): `LoadOptions::format` (default `Format::Yaml`; the
+- **Formats** (the C ABI takes the default): `LoadOptions::format` (default `Format::Yaml`; the
   last member, so existing aggregate initialisations are unchanged) selects the parsing step of
   `Document::parse()`/`load()` and `validateAll()`/`validateFileAll()`; pass `Format::Xml` to read the previous
   version's file. `CONFIG_FILE_NAME` (`wazuh-manager.yml`) and `LEGACY_CONFIG_FILE_NAME` (`wazuh-manager.conf`) are the
   file names every C++ consumer uses (the engine, `wazuh-manager-certs`, the CLI); `legacyConfigHint(path)` is the
-  sentence the file loaders append to their not-found error. `convertToYaml(xmlText, sourceName, options)` and
+  sentence the file loaders append to their not-found error, which the C daemons log inside `(1244)`. `convertToYaml(xmlText, sourceName, options)` and
   `convertFileToYaml(file, options)` return the YAML text or every error of the XML file (they always read XML,
   whatever `format` says; `checkFiles` and `home` apply). `yamlValueRanges(text, pointers)` returns a `ValueRange`
   (pointer, byte `begin`/`end`, 1-based lines and character columns) per value found, in the order of the text, or
