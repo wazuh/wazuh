@@ -161,6 +161,10 @@ int try_send_agent_stopped_message(void);
  * until the manager has read the message and closed the connection. On UDP it doesn't wait. It returns with the
  * send mutex held, so nothing else is sent or reconnected before the process exits. */
 void notify_server_of_agent_stop(void);
+
+/* After a termination signal, blocks the calling thread until the shutdown thread ends the process, so it
+ * doesn't read the socket or reconnect (closing the connection the stop message goes on). No-op otherwise. */
+void wait_for_stop_to_exit(void);
 #endif
 
 /**

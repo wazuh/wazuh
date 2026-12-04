@@ -133,6 +133,13 @@ int receive_msg()
             if (recv_b <= 0) {
                 switch (recv_b) {
                 case OS_SOCKTERR:
+#ifndef WIN32
+                    if (SIGShutdownRequested()) {
+                        /* The shutdown thread drains the same socket, so this read can start mid-message */
+                        mdebug1("Corrupt payload (exceeding size) received, the agent is stopping.");
+                        break;
+                    }
+#endif
                     merror("Corrupt payload (exceeding size) received.");
                     break;
 
@@ -140,6 +147,14 @@ int receive_msg()
 #ifndef WIN32
                     if (errno == ENOTCONN) {
                         mdebug1("Manager disconnected (ENOTCONN).");
+                    } else if (SIGShutdownRequested() && (errno == ECONNRESET || errno == EPIPE)) {
+                        /* The shutdown thread waits on the same socket and may not see this reset */
+                        mwarn("Connection socket: %s (%d), the agent stop message may not reach the server.",
+                              strerror(errno), errno);
+                    } else if (SIGShutdownRequested()) {
+                        /* The termination signal interrupts this read, and the stop then makes the socket
+                         * non-blocking to wait for the manager to close it */
+                        mdebug1("Connection socket: %s (%d), the agent is stopping.", strerror(errno), errno);
                     } else {
                         merror("Connection socket: %s (%d)", strerror(errno), errno);
                     }
@@ -155,6 +170,13 @@ int receive_msg()
                 // -1 means that the agent must reconnect
                 return -1;
             }
+
+#ifndef WIN32
+            if (SIGShutdownRequested()) {
+                /* The shutdown thread drains the same socket, so this read may hold only part of a message */
+                return 0;
+            }
+#endif
         } else {
             recv_b = recv(sock, buffer, OS_MAXSTR, MSG_DONTWAIT);
 

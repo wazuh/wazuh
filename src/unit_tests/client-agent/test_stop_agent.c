@@ -87,6 +87,14 @@ static time_t in_one_second(void) {
     return w_get_monotonic_time() + 1;
 }
 
+/* wait_for_stop_to_exit */
+
+static void test_wait_for_stop_returns_when_not_stopping(void **state) {
+    alarm(5);
+    wait_for_stop_to_exit();
+    alarm(0);
+}
+
 /* drain_until_closed */
 
 static void test_drain_until_closed_data_then_close(void **state) {
@@ -216,6 +224,7 @@ static void test_stop_close_fails(void **state) {
 
 int main(void) {
     const struct CMUnitTest tests[] = {
+        cmocka_unit_test_setup_teardown(test_wait_for_stop_returns_when_not_stopping, setup, teardown),
         cmocka_unit_test_setup_teardown(test_drain_until_closed_data_then_close, setup, teardown),
         cmocka_unit_test_setup_teardown(test_drain_until_closed_still_open, setup, teardown),
         cmocka_unit_test_setup_teardown(test_wait_server_close_manager_closes, setup, teardown),

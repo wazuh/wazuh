@@ -231,6 +231,10 @@ bool connect_server(int server_id, bool verbose)
  * agent link, while start_agent.o is shared by every build target -- notify.c
  * and receiver.c (the Windows receive loop) both call this too. */
 void reconnect_to_server(void) {
+#ifndef WIN32
+    /* A reconnect closes the connection the stop message goes on */
+    wait_for_stop_to_exit();
+#endif
     os_setwait();
     w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     start_agent(0);

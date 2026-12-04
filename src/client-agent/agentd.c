@@ -169,6 +169,8 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
 
     /* Monitor loop */
     while (1) {
+        /* Once stopping, this thread leaves the connection to the shutdown thread */
+        wait_for_stop_to_exit();
 
 #ifndef ONEWAY_ENABLED
         /* A sender thread (send_msg(), possibly on a blocked TCP send that hit
@@ -302,7 +304,11 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
 
         /* For the receiver */
         if (FD_ISSET(sock, &fdset)) {
+            /* Once stopping, the shutdown thread reads the socket to wait for the manager to close it */
+            wait_for_stop_to_exit();
             if (receive_msg() < 0) {
+                /* The termination signal interrupts the read: that is not a lost connection */
+                wait_for_stop_to_exit();
                 merror(LOST_ERROR);
                 reconnect_to_server();
                 minfo(SERVER_UP);

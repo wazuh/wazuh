@@ -27,6 +27,12 @@
 /* The limit in use; unit tests shorten it */
 STATIC unsigned int stop_deadline_s = STOP_DEADLINE_S;
 
+void wait_for_stop_to_exit(void) {
+    while (SIGShutdownRequested()) {
+        sleep(1);
+    }
+}
+
 /* Reads and drops what the manager still sends. Returns 1 once it closed the connection, 0 when there is nothing
  * more to read yet, and -1 on an error such as a reset. */
 STATIC int drain_until_closed(int sock) {
