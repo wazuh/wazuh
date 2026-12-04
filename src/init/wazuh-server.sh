@@ -990,7 +990,7 @@ start_service()
             waited=`expr $waited + 1`
         done
         # A last look only for a daemon the loop never saw: one seen running is not looked up again, as a
-        # lookup can miss a daemon that is running.
+        # lookup can miss a daemon that is running. A daemon that exits after it was seen is not caught here.
         if [ $waited -ge 10 ]; then
             pstatus ${i} quiet
             if [ $? = 0 ]; then
