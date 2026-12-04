@@ -7,8 +7,9 @@ depending on the build target:
 
 - **Manager** (`TARGET=manager`): runs inside `wazuh-manager-modulesd` and hands every accepted
   command to the helper [`wazuh-manager-service-control`](#wazuh-manager-service-control), because
-  modulesd itself runs unprivileged as `wazuh-manager`. When it runs in `wazuh-manager.service` it leaves a
-  request file that systemd turns into a root run of the helper; otherwise it runs the setuid helper itself.
+  modulesd itself runs unprivileged as `wazuh-manager`. Where the helper cannot gain root through its setuid
+  bit (systemd installations) it leaves a request file that systemd turns into a root run of the helper;
+  otherwise it runs the setuid helper itself.
 - **Unix agent** (`CLIENT` defined): runs inside the agent's `wazuh-modulesd` and runs
   `systemctl <action> wazuh-agent` or `bin/wazuh-control <action>` itself (on macOS it asks the
   launcher to do it, see [Architecture](architecture.md#agent-side-unix)).
@@ -37,6 +38,7 @@ group. The paths are `CONTROL_SOCK` in `src/shared/include/defs.h`; the framewor
 |---------|----------|---------|
 | `restart` | `ok accepted` | With systemd, the request file is written and systemd runs the helper next; without systemd, `wazuh-manager-service-control` validated the request and is about to restart the manager |
 | `reload` | `ok accepted` | Same, for a reload |
+| `restart` / `reload` | `err Service control request unit not active` | With systemd: the action's path unit is not active, so nothing would act on a request, typically because the manager was not started with `systemctl` (logged at `ERROR` level) |
 | `restart` / `reload` | `err Cannot write service control request` | With systemd: modulesd could not create the request file in `var/service-control/` (logged at `ERROR` level) |
 | `restart` / `reload` | `err Service control rejected action` | Without systemd: the helper refused the request, or did not confirm it within 5 seconds |
 | `restart` / `reload` | `err Cannot create service control pipe`, `err Cannot fork` | Without systemd: modulesd could not start the helper |
@@ -98,8 +100,8 @@ The Server API is the usual client: `PUT /cluster/restart` and `PUT /cluster/rel
 command to `control.sock` and require an answer starting with `ok`. When `control.sock` does not exist or
 refuses the connection (modulesd is not running), the API does what `wm_control` would and logs
 `Control socket has not been created. Using wazuh-manager-service-control` (or the connection error) as a
-warning in `logs/api.log`. Under the same conditions as `wm_control` (in `wazuh-manager.service`, or with a helper
-that has no setuid bit; see [below](#restart-and-reload-under-systemd)) it writes the same request file and logs
+warning in `logs/api.log`. Under the same conditions as `wm_control` (see
+[below](#restart-and-reload-under-systemd)) it writes the same request file and logs
 `Manager restart requested from systemd (<request file>)` (or `reload`) at info level; otherwise it runs
 [`wazuh-manager-service-control`](#wazuh-manager-service-control) itself and logs
 `Manager restart accepted by wazuh-manager-service-control` (or `run by`) at info level. On a worker restarted
@@ -108,7 +110,7 @@ restarted remotely.
 
 | Error | When |
 |-------|------|
-| `1903` *The manager service-control request could not be written or its helper could not be run* | The socket is unavailable and, with systemd, the request file could not be created in `var/service-control/` or is not a regular file; otherwise, the helper could not be started (missing, wrong owner or mode) |
+| `1903` *The manager service-control request could not be made or its helper could not be run* | The socket is unavailable and, with systemd, the action's path unit is not active, or the request file could not be created in `var/service-control/` or is not a regular file; otherwise, the helper could not be started (missing, wrong owner or mode) |
 | `1904` *The manager service-control helper refused the restart request* (or *reload*) | Without systemd only: the socket is unavailable and the helper refused the request, did not accept it within 5 seconds, or its check refused the restart within 4 seconds of accepting it; the message carries the helper's exit code and output. With systemd the API does not wait for the helper, so a refused check is not an API error |
 | `1014` *Error communicating with socket* | The answer did not start with `ok` (for example `err Service control rejected action`), or the exchange failed |
 
@@ -193,11 +195,12 @@ Run by hand (as `root`), it does exactly what an API restart does:
 ### Restart and reload under systemd
 
 `wazuh-manager.service` sets `NoNewPrivileges=yes`, so no process of the manager can become `root` by
-running a set-user-ID file, the helper included. When they run in that unit (a line of `/proc/self/cgroup`,
-cgroup v1 or v2, ends in `/wazuh-manager.service`), or the helper has no setuid bit (as wherever the units below
-are installed), `wm_control` and the API therefore do not run the helper: they create an empty request file,
-`var/service-control/restart` (or `reload`), and answer as accepted. A helper they cannot `stat` is
-run. The open refuses a symbolic link and does not block on a FIFO, and anything but a regular file is an
+running a set-user-ID file, the helper included, and wherever the units below are installed the helper has
+no setuid bit. When either holds (`prctl(PR_GET_NO_NEW_PRIVS)`, the `NoNewPrivs:` line of
+`/proc/self/status` in the API; or `stat()` on the helper), `wm_control` and the API do not run the helper:
+they check that the action's path unit is active (`systemctl is-active`), create an empty request file,
+`var/service-control/restart` (or `reload`), and answer as accepted. A helper they cannot `stat` is run.
+The open refuses a symbolic link and does not block on a FIFO, and anything but a regular file is an
 error. `var/service-control/` is `wazuh-manager:wazuh-manager` `0700` in `var/` (`root:wazuh-manager` `0750`), so
 only the service account can leave a request and only `root` can replace the directory. Three units, installed
 next to `wazuh-manager.service`, turn the file into a root run of the helper:
@@ -205,7 +208,7 @@ next to `wazuh-manager.service`, turn the file into a root run of the helper:
 | Unit | Role |
 |------|------|
 | `wazuh-manager-service-control-restart.path`, `wazuh-manager-service-control-reload.path` | `PathExists=` on the request file; start `wazuh-manager-service-control@<action>.service` while it exists |
-| `wazuh-manager-service-control@.service` | `Type=oneshot`, runs as `root`: removes the request file, then runs `bin/wazuh-manager-service-control <action>` (check, then `systemctl restart\|reload wazuh-manager.service`, as above); `TimeoutStartSec=420`, no start rate limit (`StartLimitIntervalSec=0`) |
+| `wazuh-manager-service-control@.service` | `Type=oneshot`, runs as `root` under the sandbox of `wazuh-manager.service`: removes the request file, then runs `bin/wazuh-manager-service-control <action>` (check, then `systemctl restart\|reload wazuh-manager.service`, as above) |
 
 The path units are started and stopped with the manager: `wazuh-manager.service` has `Wants=` on them, and
 they have `PartOf=` and `After=` on it. None of the units is enabled on its own. The manager's
@@ -221,10 +224,10 @@ ends with `wazuh-manager-service-control: the manager service is not active; sta
 in the oneshot's journal, and the unit `failed`.
 
 A daemon relaunched by hand with `wazuh-manager-control start` (or `restart`) on a systemd host runs outside the
-unit, but the helper there has no setuid bit, so `wm_control` and the API write the request all the same; a
-restart through the unit brings the daemon back into it. The path units only watch while `wazuh-manager.service`
-is active: with the whole manager started by hand, the API answers `202` and nothing runs the request, which
-the next start of the unit removes. Start the manager through the unit (`systemctl start wazuh-manager`).
+unit, but the helper there has no setuid bit, so `wm_control` and the API still write the request while the
+unit is active; a restart through the unit brings the daemon back into it. With the whole manager started by
+hand the path units are not active: `wm_control` answers `err Service control request unit not active` and the
+API `1903`. Start the manager through the unit (`systemctl start wazuh-manager`).
 
 ### A daemon that dies is not restarted
 

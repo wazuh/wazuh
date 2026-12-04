@@ -679,9 +679,10 @@ While one of the core daemons (`wazuh-manager-modulesd`, `wazuh-manager-analysis
 `PUT /cluster/restart` and `PUT /cluster/reload` keep working, so a node can be inspected and restarted
 remotely. They work without `wazuh-manager-modulesd` too: when its control socket (`control.sock`) does not
 exist or refuses the connection, the node does what modulesd would and logs a `WARNING` naming the socket
-error. When it runs in `wazuh-manager.service`, or the helper has no setuid bit (a systemd installation), it
-creates the request file `var/service-control/restart` (or `reload`), which makes systemd run
-`bin/wazuh-manager-service-control` as root, and answers without waiting for it; a request file that cannot be created is `1903`. A refusal by the configuration and credentials
+error. On a systemd installation it has systemd run `bin/wazuh-manager-service-control` as root through a
+request file ([Restart and reload under systemd](../control/README.md#restart-and-reload-under-systemd)) and
+answers without waiting for it; a request it cannot make (the manager not started with `systemctl`, or the file
+cannot be created) is `1903`. A refusal by the configuration and credentials
 check the helper runs first is then not an API error: the manager keeps running and the reason is in
 `wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).
 Otherwise (no systemd) the node runs the helper itself and waits up to 5 seconds for it to accept, then up to 4

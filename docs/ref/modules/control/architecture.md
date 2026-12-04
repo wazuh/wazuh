@@ -8,9 +8,9 @@ compiled differently per build target:
 
 - **Manager** (`TARGET=manager`, Linux): the socket listener runs in the module's own thread in
   `wazuh-manager-modulesd`, and the action is executed by the helper `wazuh-manager-service-control`
-  (`src/util/manager_service_control/main.c`): run as root by systemd from a request file when modulesd
-  runs in `wazuh-manager.service` or the helper has no setuid bit, run by modulesd through its setuid bit
-  otherwise.
+  (`src/util/manager_service_control/main.c`): run as root by systemd from a request file where its setuid
+  bit cannot work ([README](README.md#restart-and-reload-under-systemd)), run by modulesd through its setuid
+  bit otherwise.
 - **Unix agent** (`CLIENT` defined): the module thread spawns the listener as a further thread in the
   agent's `wazuh-modulesd`, which runs `systemctl` or `bin/wazuh-control` itself (macOS: a request
   flag for the launcher).
@@ -43,12 +43,12 @@ For the socket protocol, responses, error codes and the helper's usage, see the
 │  manager_restart / │                              │
 │  manager_reload)   │                              │
 └────────────────────┘                              │
-   in the unit, or helper not setuid                │                   otherwise
+   NoNewPrivileges, or helper not setuid            │                   otherwise
           ┌─────────────────────────────────────────┴──────────┐
           ▼                                                    ▼
 ┌──────────────────────────────────────┐   ┌──────────────────────────────────────┐
-│ create var/service-control/          │   │ fork + execl, status pipe on fd 3,   │
-│  <action> (regular file only)        │   │ wait ≤ 5 s for '1'                   │
+│ path unit active? create             │   │ fork + execl, status pipe on fd 3,   │
+│  var/service-control/<action>        │   │ wait ≤ 5 s for '1'                   │
 │  → "ok accepted"                     │   └──────────────────┬───────────────────┘
 └──────────────────┬───────────────────┘                      │
                    │ PathExists=                              │
@@ -71,9 +71,6 @@ For the socket protocol, responses, error codes and the helper's usage, see the
                               │     <action>                         │
                               └──────────────────────────────────────┘
 ```
-
-Both the API and modulesd run inside `wazuh-manager.service`, which sets `NoNewPrivileges=yes`: there the
-set-user-ID bit would not raise the helper to root, which is why systemd runs it from a unit of its own.
 
 ### Agent Side (Unix)
 
@@ -186,16 +183,9 @@ The same function serves both builds; only two details differ:
 
 ### 3. Manager Action Executor
 
-On a Linux manager whose modulesd runs in `wazuh-manager.service` (`wm_control_in_manager_service()`: a line
-of `/proc/self/cgroup`, cgroup v1 or v2, ends in `/wazuh-manager.service`), or whose
-`bin/wazuh-manager-service-control` has no setuid bit (`stat()`; a systemd installation, where a daemon started
-by hand runs outside the unit), `wm_control_execute_action()`
-creates the empty file `var/service-control/<action>` (`O_CREAT | O_NOFOLLOW | O_NONBLOCK`, mode `0660`,
-in a `wazuh-manager:wazuh-manager` `0700` directory), checks with `fstat()` that it is a regular file, and
-answers `ok accepted`; if it cannot, it logs the error and answers `err Cannot write service control request`.
-The path unit `wazuh-manager-service-control-<action>.path` then starts the oneshot
-`wazuh-manager-service-control@<action>.service`, which removes the file and runs the helper as root (see the
-[README](README.md#restart-and-reload-under-systemd)).
+On a Linux manager under `NoNewPrivileges`, or whose `bin/wazuh-manager-service-control` has no setuid bit,
+`wm_control_execute_action()` leaves a request file for systemd instead of running the helper: see
+[Restart and reload under systemd](README.md#restart-and-reload-under-systemd).
 
 Otherwise (no systemd, or a helper that cannot be examined), it:
 
@@ -228,9 +218,8 @@ after writing it:
    as under systemd).
 7. Real, effective and saved uid and gid set to `0`, supplementary groups dropped (umask `0022` when it
    runs `wazuh-manager-control`), then the action is executed as shown in the
-   [README](README.md#wazuh-manager-service-control). Run from `wazuh-manager-service-control@<action>.service`
-   (its own `/proc/self/cgroup` names that unit), it never runs `wazuh-manager-control` itself: a reload that
-   finds the manager `inactive` or `failed` fails instead.
+   [README](README.md#wazuh-manager-service-control); run from its systemd unit, see
+   [Restart and reload under systemd](README.md#restart-and-reload-under-systemd).
 
 The `bin/.process_list` check matters because `wazuh-manager-control` sources that file
 (`wazuh-manager-control enable debug` writes to it) and the helper runs `wazuh-manager-control` as
@@ -248,12 +237,8 @@ root.
    └─► SO_PEERCRED check
    └─► wm_control_dispatch("restart")
        └─► wm_control_execute_action("restart", "wazuh-manager")
-           ├─► in wazuh-manager.service, or helper not setuid: create var/service-control/restart → "ok accepted"
-           │   └─► wazuh-manager-service-control-restart.path
-           │       └─► wazuh-manager-service-control@restart.service (root)
-           │           ├─► rm the request file
-           │           └─► bin/wazuh-manager-service-control restart
-           │               └─► wazuh-manager-control check, then systemctl restart wazuh-manager.service
+           ├─► NoNewPrivileges, or helper not setuid: create var/service-control/restart → "ok accepted"
+           │   └─► wazuh-manager-service-control@restart.service (root) runs the helper
            ├─► otherwise: pipe() + fork()
            │   └─► child: execl("bin/wazuh-manager-service-control", "restart")
            │        ├─► checks pass → write '1' to fd 3
@@ -311,14 +296,13 @@ gate go through the control socket.
 
 | Failure | Behaviour |
 |---------|-----------|
-| Bind | `Unable to bind to socket '<path>': ...` logged; the listener returns and the socket stays absent. The API then logs `Control socket has not been created` (`1901`) as a warning and writes the request file (in `wazuh-manager.service`, or with a helper that has no setuid bit) or runs `wazuh-manager-service-control` itself (see the [README](README.md#manager-restart-and-reload)) |
+| Bind | `Unable to bind to socket '<path>': ...` logged; the listener returns and the socket stays absent. The API then logs `Control socket has not been created` (`1901`) as a warning and does what `wm_control` would (see the [README](README.md#manager-restart-and-reload)) |
 | `select()` | `At process_control(): select(): ...` and modulesd exits |
 | `accept()` | logged (unless `EINTR`), next connection |
 | Receive error or empty message | logged, no answer sent |
 | Oversized message (observed with 70000 bytes) | not refused at receive: it is dispatched like any other, matches no command, and is answered `Err` and logged as `Unknown command: '<command>'` at `ERROR` (the command is cut at 128 bytes in the log) |
-| Manager writing the request (in `wazuh-manager.service`, or helper not setuid): request file cannot be created, or is not a regular file | logged at `ERROR`; answer `err Cannot write service control request` |
-| Manager writing the request: helper refuses (its check included) | `wazuh-manager-service-control@<action>.service` fails; the reason is in its journal and, for the check, in `logs/wazuh-manager.log`. The client already has `ok accepted` |
-| Manager running the helper (outside `wazuh-manager.service`, setuid helper): helper refuses or times out | `Privileged service control rejected or could not execute '<action>'`; answer `err Service control rejected action` |
+| Manager writing the request | see [Restart and reload under systemd](README.md#restart-and-reload-under-systemd) and the [responses](README.md#manager-commands) |
+| Manager running the helper (setuid helper): helper refuses or times out | `Privileged service control rejected or could not execute '<action>'`; answer `err Service control rejected action` |
 | Agent: configuration test fails before a systemd restart | `Configuration test failed for <daemon>; the agent was not restarted.`, after `Configuration test for <daemon> did not finish within 60 seconds.` or `Could not run the configuration test for <daemon>.` when the test did not run to the end; answer `err Configuration test failed` |
 | Agent: fork | `Cannot fork for <action>`; answer `err Cannot fork` |
 | Agent: `execvp()` in the child | `Error executing <action> command (<bin>): ...`; child exits `1` (the client already has `ok `) |
@@ -332,12 +316,9 @@ gate go through the control socket.
 - **Privilege**: manager modulesd runs as `wazuh-manager` and cannot restart the service itself; the
   helper is the single privileged step, accepts only the two fixed actions, never takes a path or command
   from its caller, and refuses to run from a tampered installation (step 4 above).
-- **systemd**: `wazuh-manager.service` sets `NoNewPrivileges=yes` and the helper is installed `0750`, so no
-  manager process can reach `root` by executing a file. A request file carries no data: its name is the
-  action, and only `wazuh-manager`, the owner of `var/service-control/` (`0700`), can leave one; the
-  rest of the `wazuh-manager` group, which the helper refuses as a caller, cannot, and only `root` can replace
-  the directory (`var/` is `root:wazuh-manager` `0750`). Without systemd the helper
-  keeps its setuid bit (`4750`).
+- **systemd**: no manager process can reach `root` by executing a file; a request file carries no data
+  ([Restart and reload under systemd](README.md#restart-and-reload-under-systemd)). Without systemd the
+  helper keeps its setuid bit (`4750`).
 - **Fixed command set**: `restart` and `reload` only; no argument reaches a command line.
 
 ## Migration from wazuh-execd
