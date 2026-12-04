@@ -896,9 +896,63 @@ static int send_all_timeout(int sock, const char * buffer, size_t size, int time
 
     return 0;
 }
+
+/* For a blocking socket whose SO_SNDTIMEO bounds each send(). A signal the
+ * process handles interrupts such a send() instead of restarting it, even with
+ * SA_RESTART: it returns a short count, or fails with EINTR if nothing was
+ * written. The rest of the message is then written with send_all_timeout() in
+ * the time left of `timeout`, so a handled signal cannot cut a message in half
+ * and break the framing of the connection. The common case is still a single
+ * send() call.
+ * With no time left, the result of the interrupted send() is reported: errno 0
+ * after a short write, EINTR when nothing was written. When the remaining part
+ * fails after some bytes were written, errno is EPIPE (EAGAIN on timeout), so
+ * the caller reconnects as the connection can no longer be used.
+ * The time left is counted in whole seconds of the monotonic clock, so up to
+ * one second of `timeout` can be lost.
+ * Returns 0 or OS_SOCKTERR. */
+static int send_finish_interrupted(int sock, const char * buffer, size_t size, int timeout) {
+    time_t start = w_get_monotonic_time();
+    ssize_t sent = send(sock, buffer, size, 0);
+    int saved_errno = errno;
+    time_t remaining;
+
+    if (sent == (ssize_t)size) {
+        return 0;
+    }
+
+    if (sent < 0) {
+        if (saved_errno != EINTR) {
+            return OS_SOCKTERR;
+        }
+
+        sent = 0;
+    }
+
+    remaining = timeout - (w_get_monotonic_time() - start);
+
+    if (remaining <= 0) {
+        /* A short write leaves errno untouched, but a signal handler may have changed it: report the broken
+         * framing as such */
+        errno = sent > 0 ? 0 : saved_errno;
+        return OS_SOCKTERR;
+    }
+
+    /* No larger than timeout, so it fits in an int */
+    if (send_all_timeout(sock, buffer + sent, size - sent, (int)remaining) == 0) {
+        return 0;
+    }
+
+    if (sent > 0 && errno != EAGAIN) {
+        errno = EPIPE;
+    }
+
+    return OS_SOCKTERR;
+}
 #endif
 
-static int send_secure_tcp(int sock, uint32_t size, const void * msg, __attribute__((unused)) int timeout) {
+static int send_secure_tcp(int sock, uint32_t size, const void * msg, __attribute__((unused)) int timeout,
+                           __attribute__((unused)) bool finish_interrupted) {
     int retval = OS_SOCKTERR;
     void* buffer = NULL;
     size_t bufsz = size + sizeof(uint32_t);
@@ -919,7 +973,9 @@ static int send_secure_tcp(int sock, uint32_t size, const void * msg, __attribut
     WSASetLastError(0);
     retval = send(sock, buffer, bufsz, 0) == (ssize_t)bufsz ? 0 : OS_SOCKTERR;
 #else
-    if (timeout > 0) {
+    if (finish_interrupted) {
+        retval = send_finish_interrupted(sock, buffer, bufsz, timeout);
+    } else if (timeout > 0) {
         retval = send_all_timeout(sock, buffer, bufsz, timeout);
     } else {
         retval = send(sock, buffer, bufsz, 0) == (ssize_t)bufsz ? 0 : OS_SOCKTERR;
@@ -930,11 +986,15 @@ static int send_secure_tcp(int sock, uint32_t size, const void * msg, __attribut
 }
 
 int OS_SendSecureTCP(int sock, uint32_t size, const void * msg) {
-    return send_secure_tcp(sock, size, msg, 0);
+    return send_secure_tcp(sock, size, msg, 0, false);
 }
 
 int OS_SendSecureTCPTimeout(int sock, uint32_t size, const void * msg, int timeout) {
-    return send_secure_tcp(sock, size, msg, timeout);
+    return send_secure_tcp(sock, size, msg, timeout, false);
+}
+
+int OS_SendSecureTCPComplete(int sock, uint32_t size, const void * msg, int timeout) {
+    return send_secure_tcp(sock, size, msg, timeout, true);
 }
 
 

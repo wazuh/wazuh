@@ -154,6 +154,7 @@ bool connect_server(int server_id, bool verbose)
             }
         #endif
         int send_poll_timeout = 0;
+        int send_timeout = 0;
         atomic_int_set(&recv_poll_timeout, 0);
 
         if (agt->server[server_id].protocol != IPPROTO_UDP) {
@@ -177,7 +178,7 @@ bool connect_server(int server_id, bool verbose)
 #endif
             }
 
-            int send_timeout = getDefine_Int("agent", "send_timeout", 1, 600);
+            send_timeout = getDefine_Int("agent", "send_timeout", 1, 600);
             if (OS_SetSendTimeout(new_sock, send_timeout) < 0) {
                 if (sockopt_unsupported()) {
                     send_poll_timeout = send_timeout;
@@ -214,6 +215,7 @@ bool connect_server(int server_id, bool verbose)
          * server's rip_id. */
         send_mutex_lock();
         send_set_poll_timeout(send_poll_timeout);
+        send_set_timeout(send_timeout);
         agt->rip_id = server_id;
         atomic_int_set(&agt->sock, new_sock);
         send_mutex_unlock();

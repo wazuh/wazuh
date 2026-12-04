@@ -126,6 +126,10 @@ int send_msg(const char *msg, ssize_t msg_length);
  * The caller must hold the send mutex. */
 void send_set_poll_timeout(int seconds);
 
+/* Send timeout in seconds set as SO_SNDTIMEO on the TCP connection; it also bounds finishing a send that a
+ * signal interrupted. The caller must hold the send mutex. */
+void send_set_timeout(int seconds);
+
 /* poll() timeout in seconds for TCP receives when SO_RCVTIMEO is unsupported; 0 otherwise. */
 extern atomic_int_t recv_poll_timeout;
 

@@ -15,6 +15,8 @@
 static pthread_mutex_t send_mutex;
 /* 0 when SO_SNDTIMEO is in effect. */
 static int send_poll_timeout = 0;
+/* The SO_SNDTIMEO of the connection, which also bounds finishing a send that a signal interrupted */
+static int send_timeout = 0;
 
 #ifndef WIN32
 /* Recursive: the stop handler takes the mutex, sends its message with send_msg() and keeps the mutex until the
@@ -37,10 +39,15 @@ static void send_mutex_init(void) {
 void sender_init() {
     send_mutex_init();
     send_poll_timeout = 0;
+    send_timeout = 0;
 }
 
 void send_set_poll_timeout(int seconds) {
     send_poll_timeout = seconds;
+}
+
+void send_set_timeout(int seconds) {
+    send_timeout = seconds;
 }
 
 void send_mutex_lock(void) {
@@ -95,7 +102,9 @@ int send_msg(const char *msg, ssize_t msg_length)
         if (send_poll_timeout > 0) {
             retval = OS_SendSecureTCPTimeout(sock, msg_size, crypt_msg, send_poll_timeout);
         } else {
-            retval = OS_SendSecureTCP(sock, msg_size, crypt_msg);
+            /* A termination signal can land on this thread: it only wakes the shutdown thread, which then sends
+             * the agent stopped message on this connection, so the interrupted send must not leave half a message */
+            retval = OS_SendSecureTCPComplete(sock, msg_size, crypt_msg, send_timeout);
         }
         if (retval) {
             bool socket_dead;

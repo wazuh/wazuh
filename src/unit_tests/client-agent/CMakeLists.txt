@@ -41,7 +41,7 @@ set(START_AGENT_BASE_FLAGS "-Wl,--wrap,w_rotate_log -Wl,--wrap,getDefine_Int -Wl
                             -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,OS_SendUDPbySize -Wl,--wrap,getpid ${DEBUG_OP_WRAPPERS} \
                             -Wl,--wrap,OS_RecvSecureTCPTimeout -Wl,--wrap,OS_SendSecureTCPTimeout \
                             -Wl,--wrap,w_calloc_expression_t -Wl,--wrap,w_expression_compile -Wl,--wrap,w_expression_match \
-                            -Wl,--wrap,w_free_expression_t -Wl,--wrap,OS_CloseSocket")
+                            -Wl,--wrap,w_free_expression_t -Wl,--wrap,OS_CloseSocket -Wl,--wrap,send_set_timeout")
 if(${TARGET} STREQUAL "winagent")
     list(APPEND client-agent_flags "${START_AGENT_BASE_FLAGS} -Wl,--wrap,os_random -Wl,--wrap=syscom_dispatch -Wl,--wrap=Start_win32_Syscheck")
 else()
@@ -121,7 +121,11 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
 list(APPEND client-agent_names "test_sendmsg")
 list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} \
                                 -Wl,--wrap,CreateSecMSG -Wl,--wrap,sleep -Wl,--wrap,getpid -Wl,--wrap,w_agentd_state_update \
-                                -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,OS_SendSecureTCPTimeout -Wl,--wrap,OS_SendUDPbySize -Wl,--wrap,OS_CloseSocket")
+                                -Wl,--wrap,OS_SendSecureTCPComplete -Wl,--wrap,OS_SendSecureTCPTimeout -Wl,--wrap,OS_SendUDPbySize -Wl,--wrap,OS_CloseSocket")
+
+list(APPEND client-agent_names "test_event_forward")
+list(APPEND client-agent_flags "-Wl,--wrap,SIGShutdownRequested -Wl,--wrap,recv -Wl,--wrap,send_msg -Wl,--wrap,w_agentd_state_update \
+                                -Wl,--wrap,buffer_append")
 
 list(APPEND client-agent_names "test_stop_agent")
 list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,send_mutex_lock -Wl,--wrap,try_send_agent_stopped_message")
