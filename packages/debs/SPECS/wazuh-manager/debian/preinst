@@ -15,6 +15,25 @@ prepare_tmp_dir() {
     mkdir -p "${WAZUH_TMP_DIR}"
 }
 
+# Validates wazuh-manager.conf with the installed CLI while the manager still runs, so an invalid file
+# refuses the upgrade before anything changes. CONVERT_CONF tells postinst to convert it.
+CONVERT_CONF="no"
+check_legacy_configuration() {
+    if [ ! -f "${CONF_DIR}/wazuh-manager.conf" ] || [ -e "${CONF_DIR}/wazuh-manager.yml" ]; then
+        return 0
+    fi
+    CONVERT_CONF="yes"
+    if [ ! -x "${DIR}/bin/wazuh-manager-conf" ]; then
+        return 0
+    fi
+    if ! "${DIR}/bin/wazuh-manager-conf" --skip-file-checks -H "${DIR}" validate \
+            -f "${CONF_DIR}/wazuh-manager.conf" > /dev/null; then
+        echo "ERROR: ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration (see above). This version" >&2
+        echo "ERROR: converts it to wazuh-manager.yml during the upgrade: fix it and upgrade again. Nothing was changed." >&2
+        exit 1
+    fi
+}
+
 # Refuses, and takes the directory, while the manager is still running: postrm
 # failed-upgrade|abort-upgrade keeps this directory on purpose, so once an upgrade has failed every
 # later attempt finds it, and refusing after the stop would take the manager down and leave it
@@ -217,6 +236,8 @@ EOF
                 exit 1
             fi
 
+            check_legacy_configuration
+
             # Before anything is written or stopped. From here until the snapshot is complete, any
             # failure undoes the reservation (and the stop, once reached).
             reserve_upgrade_preserve
@@ -225,6 +246,9 @@ EOF
             # environment configuration (original behavior, after hard-block checks)
             prepare_tmp_dir
             touch "${WAZUH_TMP_DIR}/rollback_prepared"
+            if [ "${CONVERT_CONF}" = "yes" ]; then
+                touch "${WAZUH_TMP_DIR}/convert_conf"
+            fi
 
             RESTART_WITH=""
             if command -v systemctl > /dev/null 2>&1 && systemctl > /dev/null 2>&1 && systemctl is-active --quiet wazuh-manager > /dev/null 2>&1; then
@@ -278,7 +302,8 @@ EOF
             prepare_tmp_dir
         fi
 
-        if [ ! -z "$2" ] && [ ! -f ${CONF_DIR}/wazuh-manager.conf ] ; then
+        # No configuration file at all: postinst generates one (a wazuh-manager.conf is converted instead).
+        if [ ! -z "$2" ] && [ ! -f ${CONF_DIR}/wazuh-manager.yml ] && [ ! -f ${CONF_DIR}/wazuh-manager.conf ] ; then
             touch ${WAZUH_TMP_DIR}/create_conf
         fi
     ;;

@@ -224,6 +224,32 @@ isPFFirewall()
     fi
 }
 
+# Checks, before anything is stopped, that wazuh-manager.conf converts to wazuh-manager.yml.
+CheckManagerConfigConversion()
+{
+    _mc_dir=$(InstalledEtcDir)
+    if [ ! -f "${_mc_dir}/wazuh-manager.conf" ] || [ -e "${_mc_dir}/wazuh-manager.yml" ]; then
+        return 0
+    fi
+    if ! build/bin/wazuh-manager-conf --skip-file-checks -H "${INSTALLDIR}" -f "${_mc_dir}/wazuh-manager.conf" \
+            migrate-to-yml --check; then
+        echo "ERROR: ${_mc_dir}/wazuh-manager.conf cannot be converted to wazuh-manager.yml (see above)."
+        echo "ERROR: Fix it and run the upgrade again. Nothing was stopped or changed."
+        exit 1
+    fi
+}
+
+# Converts wazuh-manager.conf to wazuh-manager.yml (a no-op when there is nothing to convert). On failure
+# the file is left as it was and CONFIG_CONVERSION_FAILED keeps the manager from starting.
+ConvertManagerConfig()
+{
+    CONFIG_CONVERSION_FAILED="no"
+    if ! "${INSTALLDIR}/bin/wazuh-manager-conf" --skip-file-checks -H "${INSTALLDIR}" \
+            -f "$(InstalledEtcDir)/wazuh-manager.conf" migrate-to-yml --replace; then
+        CONFIG_CONVERSION_FAILED="yes"
+    fi
+}
+
 ##########
 # install()
 ##########
@@ -285,6 +311,10 @@ Install()
         fi
     fi
 
+    if [ "X${update_only}" = "Xyes" ] && [ "X${INSTYPE}" = "Xmanager" ]; then
+        CheckManagerConfigConversion
+    fi
+
     # For updates, stop running services before replacing files.
     if [ "X${update_only}" = "Xyes" ]; then
         echo "Stopping Wazuh..."
@@ -312,6 +342,7 @@ Install()
     if [ "X${update_only}" = "Xyes" ] && { [ "X${INSTYPE}" = "Xmanager" ]; }; then
         trap - HUP INT TERM 0
         RestoreUpgradePreserve || RestoreErrorExit "Could not restore ${INSTYPE} upgrade preserve backup."
+        ConvertManagerConfig
     fi
 
     cd ../
@@ -345,7 +376,7 @@ Install()
     CREDENTIALS_INCOMPLETE="no"
     CREDENTIALS_NEEDS_INSTALL="no"
     CREDENTIALS_NEEDS_CA_KEY="no"
-    if [ "X${INSTYPE}" = "Xmanager" ] && \
+    if [ "X${INSTYPE}" = "Xmanager" ] && [ "X${CONFIG_CONVERSION_FAILED}" != "Xyes" ] && \
        [ "X$(normalizeYesNoOrDefault "${USER_RESOLVE_CREDENTIALS}" "yes")" != "Xno" ] && \
        [ -x "${INSTALLDIR}/bin/wazuh-manager-resolve-credentials" ]; then
         if [ "X${update_only}" = "Xyes" ]; then
@@ -386,13 +417,15 @@ Install()
         WazuhUpgrade $INSTYPE
         # Compatibility migration for very old versions.
         UpdateOldVersions
-        echo "Starting Wazuh..."
-        UpdateStartWAZUH
+        if [ "X${CONFIG_CONVERSION_FAILED}" != "Xyes" ]; then
+            echo "Starting Wazuh..."
+            UpdateStartWAZUH
+        fi
     fi
 
     if [ $runinit_value = 1 ]; then
         notmodified="yes"
-    elif [ "X$START_WAZUH" = "Xyes" ]; then
+    elif [ "X$START_WAZUH" = "Xyes" ] && [ "X${CONFIG_CONVERSION_FAILED}" != "Xyes" ]; then
         echo "Starting Wazuh..."
         UpdateStartWAZUH
     fi
@@ -1302,6 +1335,17 @@ main()
 
     # Install selected components.
     Install
+
+    if [ "X${CONFIG_CONVERSION_FAILED}" = "Xyes" ]; then
+        echo ""
+        echo " - ERROR: $(InstalledEtcDir)/wazuh-manager.conf could not be converted to wazuh-manager.yml (see above),"
+        echo "   so the manager was not started. Everything else is upgraded and the file is unchanged. Fix it, then run:"
+        echo "      $INSTALLDIR/bin/wazuh-manager-conf --skip-file-checks migrate-to-yml --replace"
+        echo "      $INSTALLDIR/bin/wazuh-manager-resolve-credentials --upgrade -H $INSTALLDIR"
+        echo "   and start the manager."
+        echo ""
+        exit 1
+    fi
 
     # Post-install usage hints.
     control_script="wazuh-control"
