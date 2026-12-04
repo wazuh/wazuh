@@ -149,6 +149,17 @@ logtarget default_target[2] = { { .log_socket = &default_agent } };
 
 /* Output thread variables */
 static pthread_mutex_t mutex;
+
+/* Wakes the input threads when the sender makes room for file readers that were refused a slot */
+static pthread_mutex_t room_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t room_cond;
+static pthread_once_t room_once = PTHREAD_ONCE_INIT;
+static unsigned long room_generation = 0;
+
+/* The wait of the input threads must not follow the wall clock, which NTP or a VM resume can step */
+#if !defined(WIN32) && !defined(__MACH__) && defined(CLOCK_MONOTONIC)
+#define W_INPUT_WAIT_MONOTONIC_COND
+#endif
 #ifdef WIN32
 static pthread_mutex_t win_el_mutex;
 static pthread_mutexattr_t win_el_mutex_attr;
@@ -816,6 +827,15 @@ void LogCollectorStart()
                         mdebug1("File inode changed. %s",
                                current->file);
 
+#ifndef WIN32
+                        struct stat old_stat;
+                        int64_t old_size = fstat(fileno(current->fp), &old_stat) == 0 ? (int64_t) old_stat.st_size : -1;
+
+                        w_lc_warn_unread(current, old_size, w_ftell(current->fp), false);
+#else
+                        w_lc_warn_unread(current, (int64_t) current->size, w_ftell(current->fp), false);
+#endif
+
                         os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
                         free_files_status_data(old_file_status);
                         w_logcollector_state_delete_file(current->file);
@@ -849,6 +869,8 @@ void LogCollectorStart()
 
                         mdebug1("File size reduced. %s",
                                 current->file);
+
+                        w_lc_warn_unread(current, (int64_t) current->size, w_ftell(current->fp), true);
 
                         /* Get new file */
                         os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
@@ -1950,6 +1972,13 @@ void w_set_file_mutexes(){
     w_mutexattr_destroy(&attr);
 }
 
+/* Share of the queue, as 1/N, that file readers leave to the producers that cannot wait: commands, journald, macOS
+ * unified logging, the readers outside the delayed ones, and the logcollector's own messages. */
+#define W_MSG_QUEUE_HEADROOM_DIVISOR 8
+
+static int w_msg_queue_push_ex(w_msg_queue_t * msg, const char * buffer, char * file, unsigned long size,
+                               logtarget * log_target, char queue_mq, bool reserved);
+
 void free_msg_queue(w_msg_queue_t *msg) {
     if (msg->msg_queue) queue_free(msg->msg_queue);
     free(msg);
@@ -1973,6 +2002,7 @@ int w_msg_hash_queues_add_entry(const char *key){
 
     os_calloc(1,sizeof(w_msg_queue_t), msg);
     msg->msg_queue = queue_init(OUTPUT_QUEUE_SIZE);
+    msg->file_limit = (size_t) OUTPUT_QUEUE_SIZE - 1 - (size_t) OUTPUT_QUEUE_SIZE / W_MSG_QUEUE_HEADROOM_DIVISOR;
     w_mutex_init(&msg->mutex, NULL);
     w_cond_init(&msg->available, NULL);
 
@@ -1986,11 +2016,13 @@ int w_msg_hash_queues_add_entry(const char *key){
     return result;
 }
 
-int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget * targets, char queue_mq) {
+static int w_msg_hash_queues_push_ex(const char * str, char * file, unsigned long size, logtarget * targets,
+                                     char queue_mq, w_lc_slot_t * slot) {
     w_msg_queue_t *msg;
     int i;
     char *file_cpy;
     int result;
+    bool reserved;
 
     w_logcollector_state_update_file(file, size);
 
@@ -2003,8 +2035,13 @@ int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logt
         w_mutex_unlock(&mutex);
 
         if (msg) {
+            reserved = slot != NULL && slot->held && msg == slot->queue;
             os_strdup(file, file_cpy);
-            result = w_msg_queue_push(msg, str, file_cpy, size, &targets[i], queue_mq);
+            result = w_msg_queue_push_ex(msg, str, file_cpy, size, &targets[i], queue_mq, reserved);
+
+            if (reserved) {
+                slot->held = false;
+            }
 
             if (result < 0) {
                 w_logcollector_state_update_target(file,targets[i].log_socket->name, true);
@@ -2013,6 +2050,15 @@ int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logt
     }
 
     return 0;
+}
+
+int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget * targets, char queue_mq) {
+    return w_msg_hash_queues_push_ex(str, file, size, targets, queue_mq, NULL);
+}
+
+int w_msg_hash_queues_push_slot(const char * str, char * file, unsigned long size, logtarget * targets, char queue_mq,
+                                w_lc_slot_t * slot) {
+    return w_msg_hash_queues_push_ex(str, file, size, targets, queue_mq, slot);
 }
 
 /* Minimum time between two warnings (queue full or recovered) for the same target, so a sustained
@@ -2040,11 +2086,15 @@ static unsigned long w_msg_queue_take_drops(w_msg_queue_t * msg) {
     return lost;
 }
 
-int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsigned long size, logtarget * log_target, char queue_mq) {
+/* Slots held by file readers are not available to a push that holds none, so such a push never takes the room a
+ * reader reserved. A reserved push uses its own slot and cannot fail. */
+static int w_msg_queue_push_ex(w_msg_queue_t * msg, const char * buffer, char * file, unsigned long size,
+                               logtarget * log_target, char queue_mq, bool reserved) {
     w_message_t *message;
     int result;
     unsigned long lost;
     size_t queue_size;
+    bool full;
 
     w_mutex_lock(&msg->mutex);
 
@@ -2059,7 +2109,16 @@ int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsig
     msg->target_name = log_target->log_socket->name;
     queue_size = msg->msg_queue->size;
 
-    if (result = queue_push(msg->msg_queue, message), result == 0) {
+    if (reserved && msg->reserved > 0) {
+        msg->reserved--;
+        full = false;
+    } else {
+        full = msg->msg_queue->elements + msg->reserved >= queue_size - 1;
+    }
+
+    result = full ? -1 : queue_push(msg->msg_queue, message);
+
+    if (result == 0) {
         w_cond_signal(&msg->available);
     } else {
         msg->dropped_since_warning++;
@@ -2094,9 +2153,208 @@ int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsig
     return result;
 }
 
+int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsigned long size, logtarget * log_target, char queue_mq) {
+    return w_msg_queue_push_ex(msg, buffer, file, size, log_target, queue_mq, false);
+}
+
+void w_lc_slot_init(w_lc_slot_t * slot, logreader * lf) {
+    logtarget * targets = lf->log_target;
+    int i;
+
+    slot->queue = NULL;
+    slot->held = false;
+    slot->refused = false;
+    slot->delayed = &lf->delayed;
+
+    if (msg_queues_table == NULL) {
+        return;
+    }
+
+    for (i = 0; targets[i].log_socket; i++) {
+        if (strcmp(targets[i].log_socket->name, "agent") == 0) {
+            w_mutex_lock(&mutex);
+            slot->queue = (w_msg_queue_t *) OSHash_Get(msg_queues_table, "agent");
+            w_mutex_unlock(&mutex);
+            break;
+        }
+    }
+}
+
+bool w_lc_slot_take(w_lc_slot_t * slot) {
+    w_msg_queue_t * msg = slot->queue;
+    bool taken = true;
+    bool warn = false;
+    size_t queue_size = 0;
+
+    if (slot->held || msg == NULL) {
+        return true;
+    }
+
+    w_mutex_lock(&msg->mutex);
+
+    if (msg->msg_queue->elements + msg->reserved < msg->file_limit) {
+        msg->reserved++;
+        slot->held = true;
+    } else {
+        taken = false;
+        slot->refused = true;
+        msg->readers_waiting = true;
+
+        if (!msg->delay_reported) {
+            time_t now = time(NULL);
+
+            if (now - msg->delay_warned >= W_MSG_QUEUE_WARN_INTERVAL) {
+                msg->delay_reported = true;
+                msg->delay_warned = now;
+                queue_size = msg->msg_queue->size;
+                warn = true;
+            }
+        }
+    }
+
+    w_mutex_unlock(&msg->mutex);
+
+    if (warn) {
+        mwarn("Reading log files for target 'agent' is delayed: its message queue (%lu) has no room left for file readers. "
+              "The lines stay in the files until it has room.", (unsigned long) queue_size);
+    }
+
+    return taken;
+}
+
+void w_lc_slot_release(w_lc_slot_t * slot) {
+    if (slot->delayed) {
+        *slot->delayed = slot->refused;
+    }
+
+    if (!slot->held) {
+        return;
+    }
+
+    w_mutex_lock(&slot->queue->mutex);
+    if (slot->queue->reserved > 0) {
+        slot->queue->reserved--;
+    }
+    w_mutex_unlock(&slot->queue->mutex);
+
+    slot->held = false;
+}
+
+static void w_input_room_init(void) {
+#ifdef W_INPUT_WAIT_MONOTONIC_COND
+    pthread_condattr_t attr;
+    int error = pthread_condattr_init(&attr);
+
+    if (!error) {
+        error = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    }
+    if (!error) {
+        error = pthread_cond_init(&room_cond, &attr);
+    }
+    if (error) {
+        merror_exit("Cannot initialize the input wake-up condition: %s", strerror(error));
+    }
+
+    pthread_condattr_destroy(&attr);
+#else
+    w_cond_init(&room_cond, NULL);
+#endif
+}
+
+unsigned long w_input_room_generation(void) {
+    unsigned long generation;
+
+    w_mutex_lock(&room_mutex);
+    generation = room_generation;
+    w_mutex_unlock(&room_mutex);
+
+    return generation;
+}
+
+void w_input_room_signal(void) {
+    pthread_once(&room_once, w_input_room_init);
+
+    w_mutex_lock(&room_mutex);
+    room_generation++;
+    pthread_cond_broadcast(&room_cond);
+    w_mutex_unlock(&room_mutex);
+}
+
+/* One wait on room_cond, with room_mutex held. Returns ETIMEDOUT once the given seconds passed, 0 on a wake-up or
+ * spurious return, or another error. */
+static int w_input_cond_wait(unsigned int seconds) {
+    struct timespec ts;
+
+#if defined(W_INPUT_WAIT_MONOTONIC_COND)
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    ts.tv_sec += seconds;
+    return pthread_cond_timedwait(&room_cond, &room_mutex, &ts);
+#elif defined(__MACH__)
+    ts.tv_sec = seconds;
+    ts.tv_nsec = 0;
+    return pthread_cond_timedwait_relative_np(&room_cond, &room_mutex, &ts);
+#else
+    /* No monotonic condition variable here. winpthreads turns the absolute deadline into a relative timeout when the
+     * wait starts, so a clock step only matters between taking the deadline and that call. Waiting in slices of one
+     * second bounds that to a second, and w_input_wait() counts the total on the monotonic clock. */
+    int error;
+
+    gettime(&ts);
+    ts.tv_sec += 1;
+    error = pthread_cond_timedwait(&room_cond, &room_mutex, &ts);
+    return error == ETIMEDOUT ? 0 : error;
+#endif
+}
+
+void w_input_wait(unsigned int seconds, unsigned long generation) {
+    time_t start = w_get_monotonic_time();
+    time_t elapsed = 0;
+
+    pthread_once(&room_once, w_input_room_init);
+
+    w_mutex_lock(&room_mutex);
+    while (room_generation == generation && elapsed < (time_t) seconds) {
+        int error = w_input_cond_wait(seconds - (unsigned int) elapsed);
+
+        if (error == ETIMEDOUT) {
+            break;
+        }
+
+        if (error) {
+            /* Neither a deadline nor a wake-up: sleep out the rest instead of spinning */
+            elapsed = w_get_monotonic_time() - start;
+            w_mutex_unlock(&room_mutex);
+            if (elapsed < (time_t) seconds) {
+                sleep(seconds - (unsigned int) elapsed);
+            }
+            return;
+        }
+
+        elapsed = w_get_monotonic_time() - start;
+    }
+    w_mutex_unlock(&room_mutex);
+}
+
+void w_lc_warn_unread(logreader * lf, int64_t size, int64_t position, bool truncated) {
+    bool delayed = lf->delayed;
+
+    /* The file is left: whatever was waiting in it is gone with it */
+    lf->delayed = false;
+
+    if (!delayed || size < 0 || position < 0 || size <= position) {
+        return;
+    }
+
+    mwarn("File '%s' was %s before " FTELL_TT " byte(s) of it were read. They will not be collected.",
+          lf->file, truncated ? "truncated" : "rotated", FTELL_INT64 (size - position));
+}
+
 w_message_t * w_msg_queue_pop(w_msg_queue_t * msg){
     w_message_t *message;
     unsigned long lost;
+    bool wake = false;
+    bool room_reported = false;
+    const char * name = NULL;
 
     w_mutex_lock(&msg->mutex);
 
@@ -2118,7 +2376,26 @@ w_message_t * w_msg_queue_pop(w_msg_queue_t * msg){
         }
     }
 
+    /* Readers refused a slot resume once the queue fell to half of what they may use, not on every pop */
+    if (msg->readers_waiting && msg->msg_queue->elements + msg->reserved <= msg->file_limit / 2) {
+        msg->readers_waiting = false;
+        room_reported = msg->delay_reported;
+        msg->delay_reported = false;
+        name = msg->target_name;
+        wake = true;
+    }
+
     w_mutex_unlock(&msg->mutex);
+
+    if (wake) {
+        w_input_room_signal();
+
+        if (room_reported) {
+            mwarn("Target '%s' message queue fell to half of what file readers may use. Delayed log files are read again.",
+                  name);
+        }
+    }
+
     return message;
 }
 
@@ -2257,9 +2534,13 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
     memset(&lpFileInformation, 0, sizeof(BY_HANDLE_FILE_INFORMATION));
 #endif
 
+    unsigned long generation = w_input_room_generation();
+
     /* Daemon loop */
     while (1) {
-        sleep(loop_timeout);
+        /* Sleeps loop_timeout, or less if the sender made room for readers that were refused a slot */
+        w_input_wait(loop_timeout, generation);
+        generation = w_input_room_generation();
 
 #ifdef WIN32
         /* Check for messages in the event viewer */

@@ -25,6 +25,8 @@
 /* Globals */
 extern int maximum_lines;
 
+static int slot_releases;
+
 /* Setup & Teardown */
 
 static int group_setup(void **state) {
@@ -34,6 +36,11 @@ static int group_setup(void **state) {
 
 static int group_teardown(void **state) {
     test_mode = 0;
+    return 0;
+}
+
+static int test_setup(void **state) {
+    slot_releases = 0;
     return 0;
 }
 
@@ -74,8 +81,34 @@ int __wrap_w_update_file_status(const char *path, int64_t pos, EVP_MD_CTX *conte
     return 0;
 }
 
-int __wrap_w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget *log_target, char queue_mq) {
+void __wrap_w_lc_slot_init(w_lc_slot_t * slot, logreader * lf) {
+    slot->queue = NULL;
+    slot->held = false;
+    slot->refused = false;
+    slot->delayed = &lf->delayed;
+}
+
+/* Like the real one, a reader that holds a slot is not asked again */
+bool __wrap_w_lc_slot_take(w_lc_slot_t *slot) {
+    if (slot->held) {
+        return true;
+    }
+    slot->held = mock_type(bool);
+    slot->refused = !slot->held;
+    return slot->held;
+}
+
+void __wrap_w_lc_slot_release(w_lc_slot_t *slot) {
+    *slot->delayed = slot->refused;
+    slot->held = false;
+    slot_releases++;
+}
+
+int __wrap_w_msg_hash_queues_push_slot(const char *str, char *file, unsigned long size, logtarget *log_target,
+                                       char queue_mq, w_lc_slot_t *slot) {
     check_expected(str);
+    assert_true(slot->held);
+    slot->held = false;
     return 0;
 }
 
@@ -95,7 +128,7 @@ static void expect_line(const char *line, int64_t end) {
 
 static void expect_sent(const char *str, int64_t end) {
     will_return(__wrap_check_ignore_and_restrict, false);
-    expect_string(__wrap_w_msg_hash_queues_push, str, str);
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, str);
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, end);
 }
@@ -128,9 +161,11 @@ static void run_long_line(bool long_line_ignored) {
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 0);
 
+    will_return(__wrap_w_lc_slot_take, true);
     expect_line("{\"n\":1}\n", 8);
     expect_sent("{\"n\":1}", 8);
 
+    will_return(__wrap_w_lc_slot_take, true);
     expect_line(chunk, 8 + chunk_len);
 
     expect_any(__wrap_fgets, __stream);
@@ -144,15 +179,19 @@ static void run_long_line(bool long_line_ignored) {
 
     will_return(__wrap_check_ignore_and_restrict, long_line_ignored);
 
+    /* The long line was not sent: its slot is used by the next line */
     expect_line("{\"n\":3}\n", long_end + 8);
     expect_sent("{\"n\":3}", long_end + 8);
 
+    will_return(__wrap_w_lc_slot_take, true);
     expect_line("{\"n\":4}\n", long_end + 16);
     expect_sent("{\"n\":4}", long_end + 16);
 
     will_return(__wrap_can_read, 0);
 
     read_json(&lf, &rc, 0);
+
+    assert_int_equal(slot_releases, 1);
 
     free(chunk);
 }
@@ -180,9 +219,11 @@ static void run_long_line_incomplete(bool hash) {
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 0);
 
+    will_return(__wrap_w_lc_slot_take, true);
     expect_line("{\"n\":1}\n", 8);
     expect_sent("{\"n\":1}", 8);
 
+    will_return(__wrap_w_lc_slot_take, true);
     expect_line(chunk, 8 + chunk_len);
 
     expect_any(__wrap_fgets, __stream);
@@ -205,6 +246,8 @@ static void run_long_line_incomplete(bool hash) {
     }
 
     read_json(&lf, &rc, 0);
+
+    assert_int_equal(slot_releases, 1);
 
     free(chunk);
 }
@@ -243,6 +286,7 @@ static void run_labels(wlabel_t *labels, const char *line, const char *expected)
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 0);
 
+    will_return(__wrap_w_lc_slot_take, true);
     expect_line(line, end);
     expect_sent(expected, end);
 
@@ -298,15 +342,129 @@ void test_labels_colliding_first_wins(void **state) {
                "{\"msg\":\"m\",\"app\":\"x\"}");
 }
 
+static void expect_json_start(bool hash) {
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 0);
+
+    will_return(__wrap_w_get_hash_context, hash);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 0);
+}
+
+static void expect_refused(void) {
+    will_return(__wrap_can_read, 1);
+    will_return(__wrap_w_lc_slot_take, false);
+}
+
+/* A full agent queue stops the read before the first line: nothing is read, the position does not move */
+void test_slot_refused_before_first_line(void **state) {
+    logreader lf = { .file = "test" };
+    int rc;
+
+    maximum_lines = 0;
+
+    expect_json_start(true);
+    expect_refused();
+
+    expect_value(__wrap_w_update_file_status, pos, 0);
+    will_return(__wrap_w_update_file_status, "");
+
+    read_json(&lf, &rc, 0);
+
+    assert_int_equal(slot_releases, 1);
+    assert_true(lf.delayed);
+}
+
+/* The lines read before the refusal are sent and kept in the position, and the hash covers exactly them */
+void test_slot_refused_after_two_lines(void **state) {
+    logreader lf = { .file = "test" };
+    int rc;
+
+    maximum_lines = 0;
+
+    expect_json_start(true);
+
+    will_return(__wrap_w_lc_slot_take, true);
+    expect_line("{\"n\":1}\n", 8);
+    expect_sent("{\"n\":1}", 8);
+
+    will_return(__wrap_w_lc_slot_take, true);
+    expect_line("{\"n\":2}\n", 16);
+    expect_sent("{\"n\":2}", 16);
+
+    expect_refused();
+
+    expect_value(__wrap_w_update_file_status, pos, 16);
+    will_return(__wrap_w_update_file_status, "{\"n\":1}\n{\"n\":2}\n");
+
+    read_json(&lf, &rc, 0);
+
+    assert_int_equal(slot_releases, 1);
+    assert_true(lf.delayed);
+}
+
+/* A line that is not a JSON object leaves the slot for the next line: one reservation covers both */
+void test_slot_kept_after_invalid_json_line(void **state) {
+    logreader lf = { .file = "test" };
+    int rc;
+
+    maximum_lines = 0;
+
+    expect_json_start(false);
+
+    will_return(__wrap_w_lc_slot_take, true);
+    expect_line("not json\n", 9);
+    will_return(__wrap_check_ignore_and_restrict, false);
+
+    expect_line("{\"n\":2}\n", 17);
+    expect_sent("{\"n\":2}", 17);
+
+    expect_refused();
+
+    read_json(&lf, &rc, 0);
+
+    assert_int_equal(slot_releases, 1);
+}
+
+/* Reading to skip old content (drop_it) pushes nothing, so it never waits for the queue */
+void test_drop_it_does_not_take_slot(void **state) {
+    logreader lf = { .file = "test" };
+    int rc;
+
+    // A pass that was not refused clears the delay left by an earlier one
+    lf.delayed = true;
+
+    maximum_lines = 0;
+
+    expect_json_start(false);
+
+    expect_line("{\"n\":1}\n", 8);
+    will_return(__wrap_check_ignore_and_restrict, false);
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, 8);
+
+    will_return(__wrap_can_read, 0);
+
+    read_json(&lf, &rc, 1);
+
+    assert_int_equal(slot_releases, 1);
+    assert_false(lf.delayed);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
-        cmocka_unit_test(test_long_line_not_json_next_lines_sent),
-        cmocka_unit_test(test_long_line_ignored_next_lines_sent),
-        cmocka_unit_test(test_long_line_incomplete_waits),
-        cmocka_unit_test(test_long_line_incomplete_hash_rolled_back),
-        cmocka_unit_test(test_labels_take_precedence),
-        cmocka_unit_test(test_labels_dotted_member_name),
-        cmocka_unit_test(test_labels_colliding_first_wins),
+        cmocka_unit_test_setup(test_long_line_not_json_next_lines_sent, test_setup),
+        cmocka_unit_test_setup(test_long_line_ignored_next_lines_sent, test_setup),
+        cmocka_unit_test_setup(test_long_line_incomplete_waits, test_setup),
+        cmocka_unit_test_setup(test_long_line_incomplete_hash_rolled_back, test_setup),
+        cmocka_unit_test_setup(test_labels_take_precedence, test_setup),
+        cmocka_unit_test_setup(test_labels_dotted_member_name, test_setup),
+        cmocka_unit_test_setup(test_labels_colliding_first_wins, test_setup),
+        cmocka_unit_test_setup(test_slot_refused_before_first_line, test_setup),
+        cmocka_unit_test_setup(test_slot_refused_after_two_lines, test_setup),
+        cmocka_unit_test_setup(test_slot_kept_after_invalid_json_line, test_setup),
+        cmocka_unit_test_setup(test_drop_it_does_not_take_slot, test_setup),
     };
 
     return cmocka_run_group_tests(tests, group_setup, group_teardown);
