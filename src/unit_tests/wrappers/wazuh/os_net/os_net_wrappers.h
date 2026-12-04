@@ -38,6 +38,8 @@ int __wrap_OS_SendSecureTCP(int sock, uint32_t size, const void * msg);
 
 int __wrap_OS_SendSecureTCPTimeout(int sock, uint32_t size, const void * msg, int timeout);
 
+int __wrap_OS_SendSecureTCPComplete(int sock, uint32_t size, const void * msg, int timeout);
+
 int __wrap_OS_SendUnix(int socket, const char *msg, int size);
 
 void expect_OS_SendUnix_call(int socket, const char *msg, int size, int ret);

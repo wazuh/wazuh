@@ -41,6 +41,13 @@ int __wrap_send_msg(const char *msg, ssize_t msg_length) {
     return 0;
 }
 
+/* Last value connect_server() handed to the sender as the connection's send timeout */
+static int last_send_timeout;
+
+void __wrap_send_set_timeout(int seconds) {
+    last_send_timeout = seconds;
+}
+
 #ifndef TEST_WINAGENT
 ssize_t __wrap_recv(int __fd, void *__buf, size_t __n, int __flags) {
     char* rcv = (char*)mock_ptr_type(char *);
@@ -319,6 +326,7 @@ static void test_agent_handshake_to_server_poll_timeout(void **state) {
 
 static void test_connect_server(void **state) {
     bool connected = false;
+    last_send_timeout = -1;
     expect_any(__wrap__minfo, formatted_msg);
     /* Connect to first server (UDP)*/
     will_return(__wrap_getDefine_Int, 5);
@@ -332,6 +340,8 @@ static void test_connect_server(void **state) {
     assert_int_equal(agt->rip_id, 0);
     assert_int_equal(atomic_int_get(&agt->sock), 11);
     assert_true(connected);
+    /* UDP has no send timeout */
+    assert_int_equal(last_send_timeout, 0);
 
     /* Connect to second server (TCP), previous connection must be closed*/
     will_return(__wrap_getDefine_Int, 5);
@@ -361,6 +371,8 @@ static void test_connect_server(void **state) {
     assert_int_equal(agt->rip_id, 1);
     assert_int_equal(atomic_int_get(&agt->sock), 12);
     assert_true(connected);
+    /* The sender also bounds finishing an interrupted send with it */
+    assert_int_equal(last_send_timeout, 30);
 
     /* Connect to third server (UDP), valid host name*/
     will_return(__wrap_getDefine_Int, 5);
@@ -374,6 +386,7 @@ static void test_connect_server(void **state) {
     assert_int_equal(agt->rip_id, 2);
     assert_int_equal(atomic_int_get(&agt->sock), 13);
     assert_true(connected);
+    assert_int_equal(last_send_timeout, 0);
 
     /* Connect to fourth server (UDP), invalid host name*/
     will_return(__wrap_getDefine_Int, 5);

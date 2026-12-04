@@ -122,6 +122,9 @@ static int test_teardown(void **state) {
     test_mode = 0;
     wrap_send_errno = 0;
     wrap_poll_errno = 0;
+    wrap_send_capture = NULL;
+    wrap_send_capture_size = 0;
+    wrap_send_captured = 0;
 
     return OS_SUCCESS;
 }
@@ -501,6 +504,156 @@ void test_send_secure_TCP_timeout_poll_error_after_partial_send(void **state) {
 
     assert_int_equal(OS_SendSecureTCPTimeout(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
     assert_int_equal(errno, EPIPE);
+}
+
+/* OS_SendSecureTCPComplete() tests: a 5 seconds timeout and a monotonic clock starting at 100. One clock reading
+ * before the first send(), one more after an interrupted send() to get the time left, then the readings of
+ * OS_SendSecureTCPTimeout() for the rest of the message. */
+
+void test_send_secure_TCP_complete_success(void **state) {
+    will_monotonic(100);
+    will_return(__wrap_send, 17);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
+}
+
+/* A signal interrupts the send() after part of the message: the rest is written in the time left */
+void test_send_secure_TCP_complete_short_write_finished(void **state) {
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(101);
+    will_monotonic(101);
+    will_monotonic(101);
+    expect_poll(POLLOUT, 4000, 1);
+    will_return(__wrap_send, 12);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
+}
+
+/* A signal interrupts the send() before it wrote anything: the whole message is written in the time left */
+void test_send_secure_TCP_complete_eintr_finished(void **state) {
+    wrap_send_errno = EINTR;
+    will_monotonic(100);
+    will_return(__wrap_send, -1);
+    will_monotonic(100);
+    will_monotonic(100);
+    will_monotonic(100);
+    expect_poll(POLLOUT, 5000, 1);
+    will_return(__wrap_send, 17);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
+}
+
+/* The rest goes out from where the interrupted send() stopped: the stream holds the whole frame once, in order */
+void test_send_secure_TCP_complete_short_write_sends_rest_in_order(void **state) {
+    static char captured[64];
+    char expected[sizeof(uint32_t) + sizeof(SENDSTRING) - 1];
+    uint32_t header = wnet_order(strlen(SENDSTRING));
+
+    memcpy(expected, &header, sizeof(header));
+    memcpy(expected + sizeof(header), SENDSTRING, strlen(SENDSTRING));
+    wrap_send_capture = captured;
+    wrap_send_capture_size = sizeof(captured);
+
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(100);
+    will_monotonic(100);
+    will_monotonic(100);
+    expect_poll(POLLOUT, 5000, 1);
+    will_return(__wrap_send, 12);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), 0);
+    assert_int_equal(wrap_send_captured, sizeof(expected));
+    assert_memory_equal(captured, expected, sizeof(expected));
+}
+
+/* A signal handler that changes errno during a short write must not hide the broken framing */
+void test_send_secure_TCP_complete_short_write_no_time_left_dirty_errno(void **state) {
+    wrap_send_errno = ENOENT;
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(105);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, 0);
+}
+
+/* SO_SNDTIMEO expired after part of the message: no time left, the short write is reported as before (errno 0) */
+void test_send_secure_TCP_complete_short_write_no_time_left(void **state) {
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(105);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, 0);
+}
+
+void test_send_secure_TCP_complete_eintr_no_time_left(void **state) {
+    wrap_send_errno = EINTR;
+    will_monotonic(100);
+    will_return(__wrap_send, -1);
+    will_monotonic(105);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, EINTR);
+}
+
+/* Without a timeout an interrupted send() is not finished, as in OS_SendSecureTCP() */
+void test_send_secure_TCP_complete_no_timeout(void **state) {
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(100);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 0), OS_SOCKTERR);
+    assert_int_equal(errno, 0);
+}
+
+/* Errors other than EINTR are not retried */
+void test_send_secure_TCP_complete_socket_error(void **state) {
+    wrap_send_errno = ECONNRESET;
+    will_monotonic(100);
+    will_return(__wrap_send, -1);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, ECONNRESET);
+}
+
+/* SO_SNDTIMEO expired before anything was written: EAGAIN, as before */
+void test_send_secure_TCP_complete_timeout_nothing_written(void **state) {
+    wrap_send_errno = EAGAIN;
+    will_monotonic(100);
+    will_return(__wrap_send, -1);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, EAGAIN);
+}
+
+/* Part of the message is already written and the rest fails: the framing is broken, report a dead socket */
+void test_send_secure_TCP_complete_rest_fails_after_short_write(void **state) {
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(100);
+    will_monotonic(100);
+    will_monotonic(100);
+    expect_poll(POLLOUT, 5000, 1);
+    wrap_send_errno = ENOMEM;
+    will_return(__wrap_send, -1);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, EPIPE);
+}
+
+void test_send_secure_TCP_complete_rest_times_out_after_short_write(void **state) {
+    will_monotonic(100);
+    will_return(__wrap_send, 5);
+    will_monotonic(101);
+    will_monotonic(101);
+    will_monotonic(101);
+    expect_poll(POLLOUT, 4000, 0);
+
+    assert_int_equal(OS_SendSecureTCPComplete(3, strlen(SENDSTRING), SENDSTRING, 5), OS_SOCKTERR);
+    assert_int_equal(errno, EAGAIN);
 }
 
 void test_recv_secure_TCP_timeout_zero_is_plain_recv(void **state) {
@@ -1261,6 +1414,18 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_eintr_on_poll, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_poll_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_timeout_poll_error_after_partial_send, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_short_write_finished, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_eintr_finished, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_short_write_sends_rest_in_order, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_short_write_no_time_left, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_short_write_no_time_left_dirty_errno, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_eintr_no_time_left, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_no_timeout, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_socket_error, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_timeout_nothing_written, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_rest_fails_after_short_write, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_complete_rest_times_out_after_short_write, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_zero_is_plain_recv, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_recv_secure_TCP_timeout_header_expired, test_setup, test_teardown),
