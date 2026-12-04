@@ -266,7 +266,21 @@ typedef struct w_msg_queue_t
     time_t last_warned;              ///< Last time a "queue is full" or "accepting lines again" warning fired for this target
     unsigned long dropped_since_warning; ///< Lines dropped for this target and not yet reported
     const char * target_name;        ///< Cached on push so pop can name the target in the recovery warning
+    size_t reserved;                 ///< Slots held by file readers for a line they are about to read
+    size_t file_limit;               ///< Most elements plus reservations file readers may reach; the rest is headroom for other producers
+    bool readers_waiting;            ///< A reader was refused and waits for the sender to make room
+    bool delay_reported;             ///< A "reading is delayed" warning fired and its "resumed" counterpart did not
+    time_t delay_warned;             ///< Last time a "reading is delayed" warning fired
 } w_msg_queue_t;
+
+/* A file reader's claim on one slot of the agent queue, taken before it reads a line so the line can always be pushed */
+typedef struct w_lc_slot_t
+{
+    w_msg_queue_t * queue;           ///< Agent queue of the reader's targets. NULL if the reader has no agent target: never gated
+    bool held;                       ///< A slot is reserved and not pushed yet
+    bool refused;                    ///< The reader was refused a slot during this pass
+    bool * delayed;                  ///< Flag of the file, set on release if the pass was refused. NULL if the slot is not tied to a file
+} w_lc_slot_t;
 
 /* Hash table of queues */
 extern OSHash* msg_queues_table;
@@ -310,6 +324,61 @@ int w_msg_hash_queues_add_entry(const char* key);
 
 /* Push message into the hash queue */
 int w_msg_hash_queues_push(const char* str, char* file, unsigned long size, logtarget* targets, char queue_mq);
+
+/**
+ * @brief Prepare a file reader's slot for the agent queue of the targets of the given file
+ */
+void w_lc_slot_init(w_lc_slot_t * slot, logreader * lf);
+
+/**
+ * @brief Reserve a slot for the next line, unless the reader already holds one
+ *
+ * Call before reading a line. When it returns false the agent queue is full for file readers:
+ * the reader must stop without reading, and the line stays in the file for a later pass.
+ *
+ * @return true if the reader may read and push a line.
+ */
+bool w_lc_slot_take(w_lc_slot_t * slot);
+
+/**
+ * @brief Give back the slot if the reader still holds it, and record on the file whether this pass was refused.
+ * Call once at the reader's exit
+ */
+void w_lc_slot_release(w_lc_slot_t * slot);
+
+/**
+ * @brief Same as w_msg_hash_queues_push, using the reserved slot for the agent target. The push to it cannot fail
+ */
+int w_msg_hash_queues_push_slot(const char * str, char * file, unsigned long size, logtarget * targets, char queue_mq,
+                                w_lc_slot_t * slot);
+
+/**
+ * @brief Current wake-up generation of the input threads. Read it before a pass over the files
+ */
+unsigned long w_input_room_generation(void);
+
+/**
+ * @brief Wake the input threads: the sender made room in the agent queue
+ */
+void w_input_room_signal(void);
+
+/**
+ * @brief Wait up to the given seconds, or until the generation moves past the one given
+ */
+void w_input_wait(unsigned int seconds, unsigned long generation);
+
+/**
+ * @brief Warn about the bytes of a file that were not read when it was rotated or truncated
+ *
+ * Warns only if the reader of the file was delayed, that is refused a slot in its last pass: bytes left by a reader
+ * that was not held back are lost as they always were, and stay silent. Clears the delay of the file.
+ *
+ * @param lf File that was rotated or truncated.
+ * @param size Size of the file when it was left. Negative if unknown.
+ * @param position Offset the reader reached. Negative if unknown.
+ * @param truncated true for a truncation, false for a rotation.
+ */
+void w_lc_warn_unread(logreader * lf, int64_t size, int64_t position, bool truncated);
 
 /* Push message into the queue */
 int w_msg_queue_push(

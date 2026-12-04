@@ -24,6 +24,9 @@
 
 extern int maximum_lines;
 
+static int slot_takes_left = -1; /* Slots granted before the agent queue counts as full. -1: always granted */
+static int slot_releases;
+
 /* Setup & Teardown */
 
 static int group_setup(void ** state) {
@@ -33,6 +36,12 @@ static int group_setup(void ** state) {
 
 static int group_teardown(void ** state) {
     test_mode = 0;
+    return 0;
+}
+
+static int slot_teardown(void ** state) {
+    slot_takes_left = -1;
+    slot_releases = 0;
     return 0;
 }
 
@@ -68,8 +77,40 @@ void __wrap_OS_SHA1_Stream_Bytes(EVP_MD_CTX *c, const char * buf, size_t len) {
     return;
 }
 
-int __wrap_w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget *log_target, char queue_mq) {
+void __wrap_w_lc_slot_init(w_lc_slot_t * slot, logreader * lf) {
+    slot->queue = NULL;
+    slot->held = false;
+    slot->refused = false;
+    slot->delayed = &lf->delayed;
+}
+
+/* Like the real one, a reader that holds a slot is not asked again */
+bool __wrap_w_lc_slot_take(w_lc_slot_t * slot) {
+    if (slot->held) {
+        return true;
+    }
+    if (slot_takes_left == 0) {
+        slot->refused = true;
+        return false;
+    }
+    if (slot_takes_left > 0) {
+        slot_takes_left--;
+    }
+    slot->held = true;
+    return true;
+}
+
+void __wrap_w_lc_slot_release(w_lc_slot_t * slot) {
+    *slot->delayed = slot->refused;
+    slot->held = false;
+    slot_releases++;
+}
+
+int __wrap_w_msg_hash_queues_push_slot(const char *str, char *file, unsigned long size, logtarget *log_target,
+                                       char queue_mq, w_lc_slot_t * slot) {
     check_expected(str);
+    assert_true(slot->held);
+    slot->held = false;
     return 0;
 }
 
@@ -260,7 +301,7 @@ void test_maximum_lines(void ** state) {
     expect_function_call(__wrap_OS_SHA1_Stream_Bytes);
     expect_any(__wrap_OS_SHA1_Stream_Bytes, len);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "Line 1 Line 2 Line 3");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "Line 1 Line 2 Line 3");
 
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) strlen(line1) + strlen(line2) + strlen(line3));
@@ -589,7 +630,7 @@ void test_long_line_rest_discarded(void ** state) {
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) OS_MAX_LOG_SIZE + 11);
 
-    expect_any(__wrap_w_msg_hash_queues_push, str);
+    expect_any(__wrap_w_msg_hash_queues_push_slot, str);
     expect_string(__wrap__merror, formatted_msg, expected_msg);
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) OS_MAX_LOG_SIZE + 11);
@@ -607,7 +648,7 @@ void test_long_line_rest_discarded(void ** state) {
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) OS_MAX_LOG_SIZE + 24);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "third fourth");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "third fourth");
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) OS_MAX_LOG_SIZE + 24);
 
@@ -749,7 +790,7 @@ void test_group_overflow_keeps_next_group(void ** state) {
 
     expect_string(__wrap__merror, formatted_msg, expected_msg);
 
-    expect_any(__wrap_w_msg_hash_queues_push, str);
+    expect_any(__wrap_w_msg_hash_queues_push_slot, str);
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 80002);
 
@@ -766,7 +807,7 @@ void test_group_overflow_keeps_next_group(void ** state) {
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 80015);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "third fourth");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "third fourth");
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 80015);
 
@@ -827,7 +868,7 @@ void test_dropped_line_closes_group(void ** state) {
     expect_function_call(__wrap_OS_SHA1_Stream_Bytes);
     expect_value(__wrap_OS_SHA1_Stream_Bytes, len, 4);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "A1 A2");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "A1 A2");
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 10);
 
@@ -872,7 +913,7 @@ void test_dropped_first_line_keeps_rewind_point(void ** state) {
     expect_function_call(__wrap_OS_SHA1_Stream_Bytes);
     expect_value(__wrap_OS_SHA1_Stream_Bytes, len, 3);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "L1 L2");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "L1 L2");
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 6);
 
@@ -930,7 +971,7 @@ void test_dropped_group_not_sent(void ** state) {
     expect_function_call(__wrap_OS_SHA1_Stream_Bytes);
     expect_value(__wrap_OS_SHA1_Stream_Bytes, len, 3);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "L1 L2");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "L1 L2");
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 6);
 
@@ -962,7 +1003,7 @@ void test_dropped_group_not_sent(void ** state) {
     expect_function_call(__wrap_OS_SHA1_Stream_Bytes);
     expect_value(__wrap_OS_SHA1_Stream_Bytes, len, 3);
 
-    expect_string(__wrap_w_msg_hash_queues_push, str, "L5 L6");
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "L5 L6");
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 20);
 
@@ -974,6 +1015,118 @@ void test_dropped_group_not_sent(void ** state) {
     will_return(__wrap_w_update_file_status, 0);
 
     read_multiline(&lf, &rc, 0);
+}
+
+/* The agent queue fills up in the middle of the file: a group takes one slot for all its lines, so it is read whole,
+ * and the read stops before the first line of the next group, at the position where the first group ends */
+void test_slot_refused_at_group_boundary(void ** state) {
+    logreader lf = { .file = "test", .linecount = 3 };
+    int rc;
+    maximum_lines = 0;
+    slot_takes_left = 1;
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 0);
+
+    will_return(__wrap_w_get_hash_context, true);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 0);
+
+    for (int i = 1; i <= 3; i++) {
+        will_return(__wrap_can_read, 1);
+
+        expect_any(__wrap_fgets, __stream);
+        will_return(__wrap_fgets, i == 1 ? "A1\n" : (i == 2 ? "A2\n" : "A3\n"));
+
+        expect_any(__wrap_w_ftell, x);
+        will_return(__wrap_w_ftell, (int64_t) 3 * i);
+
+        expect_function_call(__wrap_OS_SHA1_Stream_Bytes);
+        expect_any(__wrap_OS_SHA1_Stream_Bytes, len);
+    }
+
+    expect_string(__wrap_w_msg_hash_queues_push_slot, str, "A1 A2 A3");
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 9);
+
+    // The next group is not started
+    will_return(__wrap_can_read, 1);
+
+    expect_value(__wrap_w_update_file_status, pos, (int64_t) 9);
+    will_return(__wrap_w_update_file_status, true);
+    will_return(__wrap_w_update_file_status, 0);
+
+    read_multiline(&lf, &rc, 0);
+
+    assert_int_equal(slot_takes_left, 0);
+    assert_int_equal(slot_releases, 1);
+    assert_true(lf.delayed);
+}
+
+/* A refusal before the first line reads nothing and keeps the position */
+void test_slot_refused_before_first_group(void ** state) {
+    logreader lf = { .file = "test", .linecount = 2 };
+    int rc;
+    maximum_lines = 0;
+    slot_takes_left = 0;
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 12);
+
+    will_return(__wrap_w_get_hash_context, true);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 12);
+
+    will_return(__wrap_can_read, 1);
+
+    expect_value(__wrap_w_update_file_status, pos, (int64_t) 12);
+    will_return(__wrap_w_update_file_status, true);
+    will_return(__wrap_w_update_file_status, 0);
+
+    read_multiline(&lf, &rc, 0);
+
+    assert_int_equal(slot_releases, 1);
+    assert_true(lf.delayed);
+}
+
+/* Reading to skip old content (drop_it) pushes nothing, so it never waits for the queue */
+void test_drop_it_does_not_take_slot(void ** state) {
+    logreader lf = { .file = "test", .linecount = 1 };
+    int rc;
+
+    // A pass that was not refused clears the delay left by an earlier one
+    lf.delayed = true;
+    maximum_lines = 0;
+    slot_takes_left = 0;
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 0);
+
+    will_return(__wrap_w_get_hash_context, false);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 0);
+
+    will_return(__wrap_can_read, 1);
+
+    expect_any(__wrap_fgets, __stream);
+    will_return(__wrap_fgets, "A1\n");
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 3);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) 3);
+
+    will_return(__wrap_can_read, 0);
+
+    read_multiline(&lf, &rc, 1);
+
+    assert_int_equal(slot_releases, 1);
+    assert_false(lf.delayed);
 }
 
 int main(void) {
@@ -992,7 +1145,10 @@ int main(void) {
         cmocka_unit_test(test_group_overflow_keeps_next_group),
         cmocka_unit_test_setup_teardown(test_dropped_line_closes_group, setup_real_stream, teardown_real_stream),
         cmocka_unit_test_setup_teardown(test_dropped_first_line_keeps_rewind_point, setup_real_stream, teardown_real_stream),
-        cmocka_unit_test_setup_teardown(test_dropped_group_not_sent, setup_real_stream, teardown_real_stream)
+        cmocka_unit_test_setup_teardown(test_dropped_group_not_sent, setup_real_stream, teardown_real_stream),
+        cmocka_unit_test_setup_teardown(test_slot_refused_at_group_boundary, slot_teardown, slot_teardown),
+        cmocka_unit_test_setup_teardown(test_slot_refused_before_first_group, slot_teardown, slot_teardown),
+        cmocka_unit_test_setup_teardown(test_drop_it_does_not_take_slot, slot_teardown, slot_teardown)
     };
 
     return cmocka_run_group_tests(tests, group_setup, group_teardown);

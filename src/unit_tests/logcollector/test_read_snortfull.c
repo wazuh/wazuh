@@ -39,6 +39,10 @@ static char written[2048];
 static char line_pool[64][256];
 static size_t lines_in_pool = 0;
 
+/* Slots the agent queue grants before it counts as full for file readers. Negative: it never does */
+static int slot_takes_left = -1;
+static int slot_releases = 0;
+
 /* How many calls to EVP_MD_CTX_copy work before one fails, to test the reader without memory. Negative: none fails */
 static int copies_before_failure = -1;
 
@@ -63,6 +67,8 @@ static int test_teardown(void **state) {
     written[0] = '\0';
     lines_in_pool = 0;
     copies_before_failure = -1;
+    slot_takes_left = -1;
+    slot_releases = 0;
     return 0;
 }
 
@@ -158,9 +164,41 @@ void __wrap_OS_SHA1_Stream_Bytes(EVP_MD_CTX *c, const char * buf, size_t len) {
     EVP_DigestUpdate(c, buf, len);
 }
 
-int __wrap_w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget *log_target, char queue_mq) {
+void __wrap_w_lc_slot_init(w_lc_slot_t * slot, logreader * lf) {
+    slot->queue = NULL;
+    slot->held = false;
+    slot->refused = false;
+    slot->delayed = &lf->delayed;
+}
+
+/* Like the real one, a reader that holds a slot is not asked again */
+bool __wrap_w_lc_slot_take(w_lc_slot_t *slot) {
+    if (slot->held) {
+        return true;
+    }
+    if (slot_takes_left == 0) {
+        slot->refused = true;
+        return false;
+    }
+    if (slot_takes_left > 0) {
+        slot_takes_left--;
+    }
+    slot->held = true;
+    return true;
+}
+
+void __wrap_w_lc_slot_release(w_lc_slot_t *slot) {
+    *slot->delayed = slot->refused;
+    slot->held = false;
+    slot_releases++;
+}
+
+int __wrap_w_msg_hash_queues_push_slot(const char *str, char *file, unsigned long size, logtarget *log_target,
+                                       char queue_mq, w_lc_slot_t *slot) {
     check_expected(str);
     check_expected(size);
+    assert_true(slot->held);
+    slot->held = false;
     return mock_type(int);
 }
 
@@ -236,12 +274,12 @@ static void expect_queued(const char *msg, size_t size) {
     will_return(__wrap_check_ignore_and_restrict, false);
 
     if (msg) {
-        expect_string(__wrap_w_msg_hash_queues_push, str, msg);
+        expect_string(__wrap_w_msg_hash_queues_push_slot, str, msg);
     } else {
-        expect_any(__wrap_w_msg_hash_queues_push, str);
+        expect_any(__wrap_w_msg_hash_queues_push_slot, str);
     }
-    expect_value(__wrap_w_msg_hash_queues_push, size, size);
-    will_return(__wrap_w_msg_hash_queues_push, 0);
+    expect_value(__wrap_w_msg_hash_queues_push_slot, size, size);
+    will_return(__wrap_w_msg_hash_queues_push_slot, 0);
 }
 
 /* Expect a read that starts at offset, where the previous one left the file */
@@ -1369,6 +1407,114 @@ void test_read_snortfull_second_appid_line(void **state) {
     assert_int_equal(rc, -1);
 }
 
+/**
+ * Test: the bad line stops the read early, which still gives the agent queue slot back.
+ */
+void test_read_snortfull_bad_line_releases_slot(void **state) {
+    logreader lf = {0};
+    lf.file = "test.log";
+    lf.fp = (FILE *) 1;
+    int rc;
+
+    char line1[] = "[**] [1:1000001:0] Test alert [**]\n";
+    char line2[] = "[Classification: no line end";
+
+    expect_prologue();
+
+    expect_line(line1);
+    will_return(__wrap_feof, 0);
+    expect_line(line2);
+
+    expect_string(__wrap__merror, formatted_msg, "Bad formated snort full file.");
+
+    expect_value(__wrap_w_update_file_status, pos, (int64_t) (strlen(line1) + strlen(line2)));
+    will_return(__wrap_w_update_file_status, true);
+    will_return(__wrap_w_update_file_status, 0);
+
+    read_snortfull(&lf, &rc, 0);
+
+    assert_int_equal(rc, -1);
+    assert_int_equal(slot_releases, 1);
+}
+
+/**
+ * Test: the agent queue fills up after the first alert.
+ * The alert takes one slot for its three lines and is queued whole. The read stops before the header of the next
+ * one, at the end of the first alert, so no alert is left half read.
+ */
+void test_read_snortfull_slot_refused_between_alerts(void **state) {
+    logreader lf = {0};
+    lf.file = "test.log";
+    lf.fp = (FILE *) 1;
+    int rc;
+
+    char header[] = "[**] [1:1000001:1] Test alert [**]\n";
+    char classification[] = "[Classification: Misc activity] [Priority: 3] \n";
+    char date[] = "10/06-08:25:55.608163 10.0.0.1 -> 10.0.0.2\n";
+    const char *msg = "[**] [1:1000001:1] Test alert [**] [Classification: Misc activity] [Priority: 3] "
+                      "10.0.0.1 -> 10.0.0.2";
+    char read_bytes[160] = {0};
+
+    slot_takes_left = 1;
+
+    expect_prologue();
+
+    expect_line(header);
+    expect_line(classification);
+    expect_line(date);
+    expect_queued(msg, strlen(msg) + 1);
+    strcat(read_bytes, header);
+    strcat(read_bytes, classification);
+    strcat(read_bytes, date);
+
+    will_return(__wrap_can_read, 1);
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, (int64_t) strlen(read_bytes));
+
+    expect_stored_state((int64_t) strlen(read_bytes), read_bytes);
+    expect_any(__wrap__mdebug2, formatted_msg);
+
+    read_snortfull(&lf, &rc, 0);
+
+    assert_int_equal(rc, 0);
+    assert_int_equal(slot_takes_left, 0);
+    assert_int_equal(slot_releases, 1);
+    assert_true(lf.delayed);
+}
+
+/**
+ * Test: reading to skip old content (drop_it) queues nothing, so it never waits for the queue.
+ */
+void test_read_snortfull_drop_it_does_not_take_slot(void **state) {
+    logreader lf = {0};
+    lf.file = "test.log";
+    lf.fp = (FILE *) 1;
+    int rc;
+
+    // A pass that was not refused clears the delay left by an earlier one
+    lf.delayed = true;
+
+    char header[] = "[**] [1:1000001:1] Test alert [**]\n";
+    char classification[] = "[Classification: Misc activity] [Priority: 3] \n";
+    char date[] = "10/06-08:25:55.608163 10.0.0.1 -> 10.0.0.2\n";
+
+    slot_takes_left = 0;
+
+    expect_prologue();
+
+    expect_line(header);
+    expect_line(classification);
+    expect_line(date);
+
+    expect_epilogue();
+
+    read_snortfull(&lf, &rc, 1);
+
+    assert_int_equal(rc, 0);
+    assert_int_equal(slot_releases, 1);
+    assert_false(lf.delayed);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_read_snortfull_complete_record),
@@ -1400,6 +1546,9 @@ int main(void) {
         cmocka_unit_test_teardown(test_read_snortfull_header_ends_open_alert, test_teardown),
         cmocka_unit_test_teardown(test_read_snortfull_unfinished_alert_then_whole_alert, test_teardown),
         cmocka_unit_test_teardown(test_read_snortfull_second_appid_line, test_teardown),
+        cmocka_unit_test_teardown(test_read_snortfull_bad_line_releases_slot, test_teardown),
+        cmocka_unit_test_teardown(test_read_snortfull_slot_refused_between_alerts, test_teardown),
+        cmocka_unit_test_teardown(test_read_snortfull_drop_it_does_not_take_slot, test_teardown),
     };
 
     return cmocka_run_group_tests(tests, group_setup, group_teardown);
