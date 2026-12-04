@@ -436,6 +436,16 @@ list(APPEND shared_tests_flags "-Wl,--wrap,curl_slist_free_all -Wl,--wrap,curl_e
                                 -Wl,--wrap,curl_slist_append -Wl,--wrap,curl_easy_perform \
                                 -Wl,--wrap,curl_easy_getinfo -Wl,--wrap,os_find_ca_bundle ${DEBUG_OP_WRAPPERS}")
 
+list(APPEND shared_tests_names "test_yaml2json")
+set(YAML2JSON_BASE_FLAGS "-Wl,--wrap,wfopen ${DEBUG_OP_WRAPPERS}")
+if(${TARGET} STREQUAL "winagent")
+list(APPEND shared_tests_flags "${YAML2JSON_BASE_FLAGS} -Wl,--wrap,syscom_dispatch -Wl,--wrap,Start_win32_Syscheck \
+                                -Wl,--wrap=is_fim_shutdown -Wl,--wrap=_imp__dbsync_initialize \
+                                -Wl,--wrap=fim_db_teardown")
+else()
+list(APPEND shared_tests_flags "${YAML2JSON_BASE_FLAGS}")
+endif()
+
 list(APPEND shared_tests_names "test_os_cert_bundle")
 list(APPEND shared_tests_flags " ")
 
