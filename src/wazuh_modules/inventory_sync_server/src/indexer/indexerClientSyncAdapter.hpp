@@ -127,6 +127,37 @@ namespace invsync::indexer
     /// The seam's class of a library cause; every indexer_client::Cause maps to exactly one.
     ConnectorError::Cause translateCause(indexer_client::Cause cause);
 
+    /**
+     * @brief How a failed open or page of a capture ends, from what the library returned.
+     *
+     * NotFound on the open: Missing. A 2xx page over the response cap: PageTooLarge. Client4xx 400 or 405: Rejected.
+     * The library's deadline outcome (Unavailable) with the clock at or past the capture's `until`: Cut, or Failed
+     * when no node is usable. Anything else -- a returned 401 or 403 at any time, an oversized error reply --
+     * Failed, with translateCause(cause) and a non-empty reason.
+     *
+     * @param onOpen True for the point-in-time open, false for a page.
+     * @param pastUntil Whether the clock is at or past the capture's `until` now.
+     * @param nodeUsable Whether the client has a usable node now.
+     */
+    CaptureResult classifyCaptureFailure(indexer_client::Cause cause,
+                                         int httpStatus,
+                                         bool responseTooLarge,
+                                         const std::string& reason,
+                                         bool onOpen,
+                                         bool pastUntil,
+                                         bool nodeUsable);
+
+    /**
+     * @brief The QueryOptions of a capture's open and pages, with @p left the time to its `until`: at most two
+     *        attempts 100 ms apart (no jitter) within half of @p left rounded up to a millisecond (at least 1 ms), and
+     *        @p pageDeadline.
+     */
+    indexer_client::QueryOptions captureQueryOptions(std::chrono::steady_clock::duration left,
+                                                     std::chrono::milliseconds pageDeadline);
+
+    /// The page size of a capture's cursor.
+    constexpr std::uint32_t CAPTURE_PAGE_SIZE {32};
+
     struct AdapterOptions
     {
         std::size_t capBytes {0};                       ///< chunkCap(); > 0.
@@ -179,9 +210,26 @@ namespace invsync::indexer
         void bulkDelete(std::string_view id, std::string_view index) override;
         void
         deleteByQuery(const std::string& index, const std::string& agentId, const std::string& clusterName) override;
-        void deleteByQueryAll(const std::set<std::string>& indices,
-                              const std::string& agentId,
-                              const std::string& clusterName) override;
+        /// Budgets::stateful.
+        std::chrono::milliseconds cleanBudget() const override;
+        /// The by-query barrier (commit what is open, wait for what is pending) bounded by @p until; it also throws
+        /// Unavailable when the clock is at or past @p until as the barrier returns.
+        void settlePendingWrites(std::chrono::steady_clock::time_point until) override;
+        void deleteByQueryUntil(const std::string& index,
+                                const std::string& agentId,
+                                const std::string& clusterName,
+                                std::chrono::steady_clock::time_point until) override;
+        /**
+         * A point in time of @p index (keep-alive: the time left + 5 s, within 1-30 s) read by a cursor of
+         * CAPTURE_PAGE_SIZE hits with the delete's own filter plus `exists` on @p path, at most two attempts per
+         * request 100 ms apart within half the time left. Runs no barrier. The handles are released before it returns.
+         */
+        CaptureResult captureAnnotations(const std::string& index,
+                                         const std::string& agentId,
+                                         const std::string& clusterName,
+                                         std::string_view path,
+                                         std::chrono::steady_clock::time_point until,
+                                         const CaptureSink& sink) override;
         void deleteAgentByQuery(const std::string& index,
                                 const std::string& agentId,
                                 const std::string& clusterName) override;

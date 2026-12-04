@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace invsync::test
@@ -52,10 +53,48 @@ namespace invsync::test
             return instance;
         }
 
+        /// The level of each line of lines(), at the same position (Log::LOGLEVEL_*).
+        static std::vector<int>& levels()
+        {
+            static std::vector<int> instance;
+            return instance;
+        }
+
         static void clear()
         {
             std::lock_guard<std::mutex> lock {mutex()};
             lines().clear();
+            levels().clear();
+        }
+
+        /// How many recorded messages of @p level contain @p needle.
+        static std::size_t countMessagesAt(int level, const std::string& needle)
+        {
+            std::lock_guard<std::mutex> lock {mutex()};
+            std::size_t count {0};
+            for (std::size_t i = 0; i < lines().size(); ++i)
+            {
+                if (levels()[i] == level && lines()[i].find(needle) != std::string::npos)
+                {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        /// The recorded messages that contain @p needle, with their level.
+        static std::vector<std::pair<int, std::string>> messagesContaining(const std::string& needle)
+        {
+            std::lock_guard<std::mutex> lock {mutex()};
+            std::vector<std::pair<int, std::string>> found;
+            for (std::size_t i = 0; i < lines().size(); ++i)
+            {
+                if (lines()[i].find(needle) != std::string::npos)
+                {
+                    found.emplace_back(levels()[i], lines()[i]);
+                }
+            }
+            return found;
         }
 
         /// Whether any recorded message contains @p needle. Polls, because the module logs from its
@@ -119,7 +158,7 @@ namespace invsync::test
         return instance;
     }
 
-    inline void testLogCallback(int /*level*/,
+    inline void testLogCallback(int level,
                                 const char* /*tag*/,
                                 const char* /*file*/,
                                 int /*line*/,
@@ -143,6 +182,7 @@ namespace invsync::test
 
         std::lock_guard<std::mutex> lock {LogRecorder::mutex()};
         LogRecorder::lines().emplace_back(buffer);
+        LogRecorder::levels().push_back(level);
     }
 
 } // namespace invsync::test

@@ -12,9 +12,10 @@
 #define _INVSYNC_INDEXER_I_INDEXER_CONNECTOR_SYNC_HPP
 
 #include <json.hpp>
-#include <set>
 
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -90,6 +91,29 @@ namespace invsync::indexer
         std::string reason;
     };
 
+    /// How IIndexerConnectorSync::captureAnnotations() ended.
+    struct CaptureResult
+    {
+        enum class End
+        {
+            Complete,         ///< Every document of the point in time was read.
+            Missing,          ///< The index does not exist: there is nothing to read.
+            Cut,              ///< The deadline came first; what was read before it was handed over.
+            CursorIncomplete, ///< A hit could not be used, or the cursor cannot prove it reached the end.
+            PageTooLarge,     ///< A page was over the client's response cap.
+            Rejected,         ///< The indexer refused the read as malformed (400, 405).
+            Stopped,          ///< The sink returned false.
+            Failed            ///< The read failed: `cause` and `reason` say why.
+        };
+
+        End end {End::Complete};
+        ConnectorError::Cause cause {ConnectorError::Cause::Other}; ///< Meaningful for Failed only.
+        std::string reason;                                         ///< Meaningful for Failed only.
+    };
+
+    /// Receives one captured value: the document `_id` and the compact JSON of the value. Returns false to stop.
+    using CaptureSink = std::function<bool(std::string_view id, std::string valueJson)>;
+
     /// How IIndexerConnectorSync::settleAbandoned() ended.
     enum class AbandonedWrite
     {
@@ -142,19 +166,64 @@ namespace invsync::indexer
         virtual void
         deleteByQuery(const std::string& index, const std::string& agentId, const std::string& clusterName) = 0;
 
-        /**
-         * @brief deleteByQuery() of every index of @p indices, in order, for one request that waits for all of
-         *        them: an implementation with a time budget shares ONE among them instead of giving each its own.
-         *        Stops at the first failure (the earlier deletes stay applied). Defaults to one deleteByQuery() each.
-         */
-        virtual void deleteByQueryAll(const std::set<std::string>& indices,
-                                      const std::string& agentId,
-                                      const std::string& clusterName)
+        /// @brief The time a clean of several indices may take as a whole: its deletes share one deadline, now plus
+        ///        this, so the caller's wait does not grow with the number of indices. Default: 18 s.
+        virtual std::chrono::milliseconds cleanBudget() const
         {
-            for (const auto& index : indices)
-            {
-                deleteByQuery(index, agentId, clusterName);
-            }
+            return std::chrono::milliseconds {18000};
+        }
+
+        /**
+         * @brief Every write this connector still has staged or on the wire is resolved before it returns, within
+         *        @p until; throws ConnectorError (Unavailable) when they do not resolve in time or the module is
+         *        closing. A read that follows cannot see a document a pending delete is about to remove.
+         *        Default: nothing is ever pending.
+         */
+        virtual void settlePendingWrites(std::chrono::steady_clock::time_point until)
+        {
+            static_cast<void>(until);
+        }
+
+        /**
+         * @brief deleteByQuery() bounded by the caller's @p until instead of a budget of its own, so the deletes of
+         *        one request share one deadline. Defaults to deleteByQuery().
+         */
+        virtual void deleteByQueryUntil(const std::string& index,
+                                        const std::string& agentId,
+                                        const std::string& clusterName,
+                                        std::chrono::steady_clock::time_point until)
+        {
+            static_cast<void>(until);
+            deleteByQuery(index, agentId, clusterName);
+        }
+
+        /**
+         * @brief Reads, from a point in time of @p index, the value at @p path of every document of the agent
+         *        (cluster-scoped when @p clusterName is set) that has one, and hands each to @p sink. Sends no write
+         *        and waits for none: the caller settles its writes first.
+         *
+         * @p until is the deadline of the requests: none is sent at or past it, and one in flight then is abandoned
+         * (Cut). A reply already received is still delivered to the sink in full, so the sink may run past @p until.
+         *
+         * @p sink is called synchronously, once per hit, with the document `_id` and the compact JSON of the value;
+         * it returns false to stop the read. A failure leaves as CaptureResult::End::Failed with its cause, never
+         * as an exception of the connector; an exception of the sink, or of a client that is gone, leaves as is.
+         * Default: Complete, the sink never called.
+         */
+        virtual CaptureResult captureAnnotations(const std::string& index,
+                                                 const std::string& agentId,
+                                                 const std::string& clusterName,
+                                                 std::string_view path,
+                                                 std::chrono::steady_clock::time_point until,
+                                                 const CaptureSink& sink)
+        {
+            static_cast<void>(index);
+            static_cast<void>(agentId);
+            static_cast<void>(clusterName);
+            static_cast<void>(path);
+            static_cast<void>(until);
+            static_cast<void>(sink);
+            return {};
         }
 
         /**

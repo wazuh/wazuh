@@ -204,6 +204,26 @@ TEST_F(StatefulEndpointE2ETest, CleansReachTheIndexerAsDeleteByQuery)
     EXPECT_EQ("wazuh-states-fim-files", std::get<2>(ops[0]));
 }
 
+/// A VD-flagged clean takes the pipeline, like any clean: its one capture reaches a pipeline worker's connector,
+/// never the scan lane's.
+TEST_F(StatefulEndpointE2ETest, VdFlaggedCleanCapturesOnThePipeline)
+{
+    SessionSpec spec;
+    spec.option = invsync::test::fb::Option_VDSync;
+    const auto body = invsync::test::buildCleansSession(spec, {"wazuh-states-inventory-packages"});
+    const auto response = wazuh::uds_http::test::sendRaw(m_path, statefulRequest(body));
+
+    EXPECT_EQ(200, response.status) << response.body;
+    const auto captures = m_events->captures();
+    ASSERT_EQ(1U, captures.size());
+    EXPECT_EQ("wazuh-states-inventory-packages", captures[0].index);
+    EXPECT_EQ(0U, captures[0].tag.rfind('w', 0)) << captures[0].tag;
+    EXPECT_NE(0U, captures[0].tag.rfind("vd", 0)) << captures[0].tag;
+    const auto ops = m_events->syncOps();
+    ASSERT_EQ(1U, ops.size());
+    EXPECT_EQ("deleteByQuery", std::get<0>(ops[0]));
+}
+
 TEST_F(StatefulEndpointE2ETest, ChecksumVerificationAnswers200OnMatchAnd409OnMismatch)
 {
     nlohmann::json hit;

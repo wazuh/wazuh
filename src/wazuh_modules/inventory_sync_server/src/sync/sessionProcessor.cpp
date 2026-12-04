@@ -24,8 +24,13 @@
 #include <algorithm>
 #include <json.hpp>
 
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <optional>
 #include <set>
 #include <string_view>
+#include <utility>
 
 namespace
 {
@@ -205,6 +210,216 @@ namespace
 
 namespace invsync::sync
 {
+
+    struct SessionProcessor::CleanTally
+    {
+        /// Why an index's annotations were not kept across its delete; one WARN per reason and clean.
+        enum Reason : std::size_t
+        {
+            Time,
+            Cursor,
+            Cap,
+            Size,
+            Rejected,
+            Skipped,
+            Reasons
+        };
+
+        struct Affected
+        {
+            std::size_t count {0};
+            std::string_view first; ///< Points into the clean's index set, which outlives the tally.
+        };
+
+        std::array<Affected, Reasons> affected;
+        std::size_t kept {0};
+        std::size_t oversize {0};
+        std::size_t failed {0};
+        bool attempted {false}; ///< At least one capture ran (or tried to).
+        std::chrono::steady_clock::duration captureTime {};
+
+        /// Allocates nothing and never throws: it runs between a capture's end and its index's delete.
+        void note(Reason reason, std::string_view index) noexcept
+        {
+            auto& entry = affected[reason];
+            if (entry.count++ == 0)
+            {
+                entry.first = index;
+            }
+        }
+    };
+
+    namespace
+    {
+        /// The word of each SessionProcessor::CleanTally::Reason in its WARN line, in enumerator order.
+        constexpr std::array<const char*, 6> CLEAN_REASON_WORDS {
+            "time", "cursor", "cap", "size", "rejected", "skipped"};
+
+        /// Runs @p fn when it goes out of scope, on every path.
+        template<typename F>
+        class OnExit final
+        {
+        public:
+            explicit OnExit(F fn)
+                : m_fn {std::move(fn)}
+            {
+            }
+            OnExit(const OnExit&) = delete;
+            OnExit& operator=(const OnExit&) = delete;
+            ~OnExit()
+            {
+                m_fn();
+            }
+
+        private:
+            F m_fn;
+        };
+
+        /// A metric call that throws must not change the clean's own result or error.
+        template<typename F>
+        void guarded(F&& fn) noexcept
+        {
+            try
+            {
+                fn();
+            }
+            catch (...) // NOLINT(bugprone-empty-catch) -- telemetry never fails a session.
+            {
+            }
+        }
+    } // namespace
+
+    void SessionProcessor::registerCaseStashMetrics(wazuh::metrics::IManager& metrics)
+    {
+        m_capturesFailed = metrics.getOrCreateCounter(invsync::metrics::CASE_STASH_CAPTURES_FAILED,
+                                                      "Clean captures of wazuh.case that failed (a read failure or a "
+                                                      "local one); their clean failed before deleting "
+                                                      "that index",
+                                                      "count");
+        m_incompleteTime = metrics.getOrCreateCounter(
+            invsync::metrics::CASE_STASH_INCOMPLETE_TIME, "Clean captures cut by the capture deadline", "count");
+        m_incompleteCursor = metrics.getOrCreateCounter(invsync::metrics::CASE_STASH_INCOMPLETE_CURSOR,
+                                                        "Clean captures with an unusable hit or an unprovable end",
+                                                        "count");
+        m_incompleteCap = metrics.getOrCreateCounter(
+            invsync::metrics::CASE_STASH_INCOMPLETE_CAP, "Clean captures stopped by the stash's byte cap", "count");
+        m_incompleteSize = metrics.getOrCreateCounter(
+            invsync::metrics::CASE_STASH_INCOMPLETE_SIZE, "Clean captures with a page over the response cap", "count");
+        m_incompleteRejected = metrics.getOrCreateCounter(invsync::metrics::CASE_STASH_INCOMPLETE_REJECTED,
+                                                          "Clean captures whose read the indexer refused (400, 405)",
+                                                          "count");
+        m_capturesSkipped =
+            metrics.getOrCreateCounter(invsync::metrics::CASE_STASH_CAPTURES_SKIPPED,
+                                       "Indices whose capture a clean skipped; their delete may still fail",
+                                       "count");
+        m_entriesOversize = metrics.getOrCreateCounter(invsync::metrics::CASE_STASH_ENTRIES_OVERSIZE,
+                                                       "Captured wazuh.case values over the per-entry cap, not kept",
+                                                       "count");
+        m_captureDuration =
+            metrics.getOrCreateHistogram(invsync::metrics::CASE_STASH_CAPTURE_DURATION,
+                                         "Time a clean spent in wazuh.case capture work, failed attempts included",
+                                         "microseconds");
+        m_stashEntries = metrics.getOrCreateGaugeInt(
+            invsync::metrics::CASE_STASH_ENTRIES, "wazuh.case values held across cleans", "entries");
+        m_stashBytes = metrics.getOrCreateGaugeInt(
+            invsync::metrics::CASE_STASH_BYTES, "Bytes charged to the wazuh.case stash", "bytes");
+        m_stashExpired = metrics.getOrCreateGaugeInt(
+            invsync::metrics::CASE_STASH_EXPIRED, "wazuh.case values evicted unused at their expiry", "entries");
+    }
+
+    void SessionProcessor::publishStashGauges() const noexcept
+    {
+        if (!m_caseStash || !m_stashEntries)
+        {
+            return;
+        }
+        guarded(
+            [this]
+            {
+                // Under the stash's lock: two workers publish in the order of the stash's own changes.
+                m_caseStash->publishStats(
+                    [this](const CaseStash::Stats& stats)
+                    {
+                        // Each on its own: one failing gauge must not leave the other two stale.
+                        guarded([&] { m_stashEntries->set(static_cast<std::int64_t>(stats.entries)); });
+                        guarded([&] { m_stashBytes->set(static_cast<std::int64_t>(stats.bytes)); });
+                        guarded([&] { m_stashExpired->set(static_cast<std::int64_t>(stats.expired)); });
+                    });
+            });
+    }
+
+    void SessionProcessor::finishClean(const CleanTally& tally, const std::string& agentId) const noexcept
+    {
+        static_assert(CLEAN_REASON_WORDS.size() == CleanTally::Reasons, "a reason without its word");
+        if (m_capturesFailed)
+        {
+            const std::array<const std::shared_ptr<wazuh::metrics::ICounter>*, CleanTally::Reasons> counters {
+                &m_incompleteTime,
+                &m_incompleteCursor,
+                &m_incompleteCap,
+                &m_incompleteSize,
+                &m_incompleteRejected,
+                &m_capturesSkipped};
+            for (std::size_t reason = 0; reason < CleanTally::Reasons; ++reason)
+            {
+                if (const auto count = tally.affected[reason].count; count > 0)
+                {
+                    guarded([&] { (*counters[reason])->add(count); });
+                }
+            }
+            if (tally.failed > 0)
+            {
+                guarded([&] { m_capturesFailed->add(tally.failed); });
+            }
+            if (tally.oversize > 0)
+            {
+                guarded([&] { m_entriesOversize->add(tally.oversize); });
+            }
+            if (tally.attempted)
+            {
+                guarded(
+                    [&]
+                    {
+                        m_captureDuration->observe(static_cast<std::uint64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(tally.captureTime).count()));
+                    });
+            }
+        }
+        publishStashGauges();
+
+        for (std::size_t reason = 0; reason < CleanTally::Reasons; ++reason)
+        {
+            const auto& affected = tally.affected[reason];
+            if (affected.count > 0)
+            {
+                guarded(
+                    [&]
+                    {
+                        LOGFN_WARN(logFn(),
+                                   "Clean from agent %s: the wazuh.case annotations of %zu index(es) could not be kept "
+                                   "across the delete (reason: %s; first index: '%s').",
+                                   agentId.c_str(),
+                                   affected.count,
+                                   CLEAN_REASON_WORDS[reason],
+                                   forLog(affected.first).c_str());
+                    });
+            }
+        }
+        if (tally.attempted)
+        {
+            guarded(
+                [&]
+                {
+                    LOGFN_DEBUG1(logFn(),
+                                 "Clean from agent %s captured wazuh.case: %zu kept, %zu oversize, %lld us.",
+                                 agentId.c_str(),
+                                 tally.kept,
+                                 tally.oversize,
+                                 static_cast<long long>(
+                                     std::chrono::duration_cast<std::chrono::microseconds>(tally.captureTime).count()));
+                });
+        }
+    }
 
     SessionKind classify(const ValidatedSession& session) noexcept
     {
@@ -513,6 +728,17 @@ namespace invsync::sync
     ProcessOutcome SessionProcessor::executeCleans(const ValidatedSession& session,
                                                    indexer::IIndexerConnectorSync& connector) const
     {
+        // The stash's gauges follow every clean, whatever ends it: an exception of the setup below (the index set,
+        // cleanBudget()) included. finishClean() publishes them itself, before flush(), and marks them done.
+        bool gaugesPublished = false;
+        const OnExit gauges {[this, &gaugesPublished]() noexcept
+                             {
+                                 if (!gaugesPublished)
+                                 {
+                                     publishStashGauges();
+                                 }
+                             }};
+
         // Dedup with a set, like the legacy Context::dataCleanIndices: an agent may repeat an
         // index and each one must be deleted exactly once.
         std::set<std::string> indices;
@@ -536,18 +762,135 @@ namespace invsync::sync
 
         if (indices.empty())
         {
-            return noop();
+            return noop(); // The gauges are published on the way out, as for every clean.
         }
 
-        // deleteByQuery is IMMEDIATE, not staged: it returns once the indexer applied it, so "200
-        // answered" means "deletes applied" -- and, since the worker serves this agent's sessions
-        // in order, a follow-up SyncData of the same agent (a full resync's second request) cannot
-        // overtake the deletes. The connector first waits for every write it still has pending,
-        // so neither can the deletes overtake an earlier session's documents. The flush()
-        // below sends nothing then; it stays as a harmless no-op so a connector that does stage
-        // keeps the same durability contract.
-        // One call for all of them: the connector bounds the whole request with one budget, not each index.
-        connector.deleteByQueryAll(indices, session.agentId, m_managerClusterName);
+        // Each delete is IMMEDIATE, not staged: it returns once the indexer applied it, so "200 answered" means
+        // "deletes applied" -- and, since the worker serves this agent's sessions in order, a follow-up SyncData of
+        // the same agent (a full resync's second request) cannot overtake the deletes. The connector first waits for
+        // every write it still has pending, so neither can the deletes overtake an earlier session's documents. The
+        // flush() below sends nothing then; it stays as a harmless no-op so a connector that does stage keeps the
+        // same durability contract.
+        //
+        // With a stash, each index's annotations (PRESERVED_PATH) are read before its delete, so the documents the
+        // agent sends again can get them back. The deletes share ONE deadline (the caller's wait does not grow with
+        // the number of indices); the captures stop at half of it, so the deletes keep the other half.
+        using Clock = std::chrono::steady_clock;
+        using End = indexer::CaptureResult::End;
+        const auto start = Clock::now();
+        const auto budget = std::chrono::duration_cast<Clock::duration>(connector.cleanBudget());
+        const auto until = start + budget;
+        const auto captureUntil = start + budget / 2;
+        const auto& agentId = session.agentId;
+
+        CleanTally tally;
+        try
+        {
+            // A delete this connector still has on the wire must land before a capture reads its document, or the
+            // capture would keep the annotation of a document the agent deleted.
+            if (m_caseStash)
+            {
+                connector.settlePendingWrites(until);
+            }
+
+            bool latched = false; // A cut or a full stash: the later captures of this clean would fare no better.
+            for (const auto& index : indices)
+            {
+                if (!m_caseStash || index == VULNERABILITIES_INDEX)
+                {
+                    connector.deleteByQueryUntil(index, agentId, m_managerClusterName, until);
+                    continue;
+                }
+                if (latched || Clock::now() >= captureUntil)
+                {
+                    tally.note(CleanTally::Skipped, index);
+                    m_caseStash->dropIndex(agentId, index);
+                    connector.deleteByQueryUntil(index, agentId, m_managerClusterName, until);
+                    continue;
+                }
+
+                tally.attempted = true;
+                std::optional<CaseStash::Walk> walk;
+                indexer::CaptureResult result;
+                const auto captureStart = Clock::now();
+                try
+                {
+                    walk.emplace(m_caseStash->beginCapture(agentId, index));
+                    result = connector.captureAnnotations(index,
+                                                          agentId,
+                                                          m_managerClusterName,
+                                                          indexer::PRESERVED_PATH,
+                                                          captureUntil,
+                                                          [&walk, &tally](std::string_view id, std::string value)
+                                                          {
+                                                              switch (walk->add(id, std::move(value)))
+                                                              {
+                                                                  case CaseStash::AddResult::Kept:
+                                                                      ++tally.kept;
+                                                                      return true;
+                                                                  case CaseStash::AddResult::TooLarge:
+                                                                      ++tally.oversize;
+                                                                      return true;
+                                                                  case CaseStash::AddResult::Full: break;
+                                                              }
+                                                              return false;
+                                                          });
+                }
+                catch (...)
+                {
+                    // The walk is released by the unwinding, before the clean's telemetry runs.
+                    tally.captureTime += Clock::now() - captureStart;
+                    ++tally.failed;
+                    throw;
+                }
+                tally.captureTime += Clock::now() - captureStart;
+                if (result.end == End::Failed)
+                {
+                    // This index and the following ones are neither invalidated nor deleted: the agent retries the
+                    // clean and the annotations are still in the indexer.
+                    ++tally.failed;
+                    throw indexer::ConnectorError(result.reason, result.cause);
+                }
+
+                switch (result.end)
+                {
+                    case End::Cut:
+                        tally.note(CleanTally::Time, index);
+                        latched = true;
+                        break;
+                    case End::Stopped:
+                        tally.note(CleanTally::Cap, index);
+                        latched = true;
+                        break;
+                    case End::CursorIncomplete: tally.note(CleanTally::Cursor, index); break;
+                    case End::PageTooLarge: tally.note(CleanTally::Size, index); break;
+                    case End::Rejected: tally.note(CleanTally::Rejected, index); break;
+                    default: break;
+                }
+
+                // Nothing between invalidate() and the delete can throw: the delete's arguments already exist.
+                m_caseStash->invalidate(*walk, result.end == End::Complete || result.end == End::Missing);
+                try
+                {
+                    connector.deleteByQueryUntil(index, agentId, m_managerClusterName, until);
+                }
+                catch (...)
+                {
+                    // The delete may have been applied: what the walk read is the only copy left.
+                    m_caseStash->publish(std::move(*walk));
+                    throw;
+                }
+                m_caseStash->publish(std::move(*walk));
+            }
+        }
+        catch (...)
+        {
+            gaugesPublished = true;
+            finishClean(tally, agentId);
+            throw;
+        }
+        gaugesPublished = true;
+        finishClean(tally, agentId);
         connector.flush();
 
         return ok();
@@ -563,6 +906,8 @@ namespace invsync::sync
         {
             m_caseStash->dropAgent(agentId);
         }
+        // The stash's gauges follow every deletion, whether it succeeds or throws.
+        const OnExit gauges {[this]() noexcept { publishStashGauges(); }};
 
         using Clock = std::chrono::steady_clock;
         using indexer::ConnectorError;

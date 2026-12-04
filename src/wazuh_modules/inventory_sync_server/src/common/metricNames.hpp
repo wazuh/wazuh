@@ -66,6 +66,30 @@ namespace invsync::metrics
     constexpr auto DOCS_SKIPPED {"sync.docs.skipped"};
     constexpr auto BYTES_INGESTED {"sync.bytes.ingested"};
 
+    // -- annotations kept across a clean (the case stash) -------------------------------------------
+    /// Captures that failed -- a read the indexer denied or could not serve, or a local failure of the capture (an
+    /// exception) -- and failed their clean (nothing deleted from that index on).
+    constexpr auto CASE_STASH_CAPTURES_FAILED {"sync.case_stash.captures.failed"};
+    /// Captures that ran and ended incomplete, by why: the deadline, the cursor, the stash's cap, the page size, a
+    /// refused read. Its stashed entries are dropped and its delete is then attempted (it may still fail).
+    constexpr auto CASE_STASH_INCOMPLETE_TIME {"sync.case_stash.captures.incomplete.time"};
+    constexpr auto CASE_STASH_INCOMPLETE_CURSOR {"sync.case_stash.captures.incomplete.cursor"};
+    constexpr auto CASE_STASH_INCOMPLETE_CAP {"sync.case_stash.captures.incomplete.cap"};
+    constexpr auto CASE_STASH_INCOMPLETE_SIZE {"sync.case_stash.captures.incomplete.size"};
+    constexpr auto CASE_STASH_INCOMPLETE_REJECTED {"sync.case_stash.captures.incomplete.rejected"};
+    /// Indices whose capture a clean skipped (after a cut or a full stash, or past the capture instant); their delete
+    /// is still attempted and may fail.
+    constexpr auto CASE_STASH_CAPTURES_SKIPPED {"sync.case_stash.captures.skipped"};
+    /// Values over the per-entry cap, not kept.
+    constexpr auto CASE_STASH_ENTRIES_OVERSIZE {"sync.case_stash.entries.oversize"};
+    /// Microseconds a clean spent in capture work, failed attempts included (one sample per clean that attempted a
+    /// capture); it can pass the request cutoff by the processing of the reply in hand.
+    constexpr auto CASE_STASH_CAPTURE_DURATION {"sync.case_stash.capture.duration"};
+    /// The stash's own levels, set after every clean and agent deletion.
+    constexpr auto CASE_STASH_ENTRIES {"sync.case_stash.entries"};
+    constexpr auto CASE_STASH_BYTES {"sync.case_stash.bytes"};
+    constexpr auto CASE_STASH_EXPIRED {"sync.case_stash.expired"};
+
     // -- transport diagnostics (pull metrics over IUdsHttpServer::diagnostics(), U10) --------
     constexpr auto SERVER_BUDGET_AVAILABLE_BYTES {"server.budget.available.bytes"};
     constexpr auto SERVER_BUDGET_IN_FLIGHT_BYTES {"server.budget.inflight.bytes"};
