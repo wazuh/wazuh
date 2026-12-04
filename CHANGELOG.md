@@ -39,6 +39,8 @@ All notable changes to this project will be documented in this file.
 - Fixed the cluster and the API reading group configuration files from a `group_id` that is not a valid group name or that resolves outside the shared directory. ([#41908](https://github.com/wazuh/wazuh/pull/41908))
 - Fixed cluster workers applying excluded files, such as `ossec.conf`, pushed by the master. ([#41908](https://github.com/wazuh/wazuh/pull/41908))
 - Fixed the cluster master deleting files named by a peer in the file reception handlers. ([#41908](https://github.com/wazuh/wazuh/pull/41908))
+- Fixed the pre-decoder reading past the end of a syslog line that ends at the closing bracket of its `[ID n facility.severity]` tag, and dropping the first character of the log when no space follows the tag. ([#42159](https://github.com/wazuh/wazuh/pull/42159))
+- Fixed the pre-decoder reading past the end of a line made of a Suricata timestamp and a single space. ([#42159](https://github.com/wazuh/wazuh/pull/42159))
 
 ### Agent
 
