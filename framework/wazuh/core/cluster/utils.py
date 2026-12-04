@@ -11,6 +11,8 @@ import re
 import select
 import signal
 import socket
+import stat
+import subprocess  # nosec B404 - runs systemctl is-active with a list argv, never a shell
 import threading
 import time
 import typing
@@ -31,6 +33,9 @@ logger = logging.getLogger('wazuh')
 api_operation_lockfile = os.path.join(common.WAZUH_PATH, "var", "run", ".api_operation_lock")
 # Privileged helper the control module runs; the same protocol is used when the control socket is unavailable.
 SERVICE_CONTROL_NAME = 'wazuh-manager-service-control'
+SERVICE_CONTROL_PATH_UNIT = 'wazuh-manager-service-control-{action}.path'
+# The path wazuh-manager-service-control itself runs and validates.
+SYSTEMCTL_PATH = '/usr/bin/systemctl'
 SERVICE_CONTROL_STATUS_FD = 3
 SERVICE_CONTROL_TIMEOUT = 5
 # Seconds an accepted request waits for the helper's own check, and how often it looks; together with the acceptance
@@ -236,13 +241,58 @@ def _reap_service_control(pid: int, stderr_fd: int, action: str, output: bytes =
                      f"{f': {reason}' if reason else ''}")
 
 
+def _no_new_privs() -> bool:
+    """Whether this process runs under NoNewPrivileges, which voids the helper's set-user-ID bit.
+
+    Returns
+    -------
+    bool
+        True when `/proc/self/status` reports `NoNewPrivs: 1`.
+    """
+    try:
+        with open('/proc/self/status') as status:
+            return any(line.split() == ['NoNewPrivs:', '1'] for line in status)
+    except OSError:
+        return False
+
+
+def _request_watched(action: str) -> bool:
+    """Whether the path unit that turns a request for `action` into a run of the helper is active.
+
+    The path units are PartOf `wazuh-manager.service`: a request nobody watches would be answered as accepted and
+    never run.
+
+    Parameters
+    ----------
+    action : str
+        Action to request ('restart' or 'reload').
+
+    Returns
+    -------
+    bool
+        True when `systemctl is-active` reports the unit `active`.
+    """
+    unit = SERVICE_CONTROL_PATH_UNIT.format(action=action)
+    try:
+        result = subprocess.run([SYSTEMCTL_PATH, 'is-active', unit], stdout=subprocess.PIPE,  # nosec B603
+                                stderr=subprocess.DEVNULL, timeout=SERVICE_CONTROL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.stdout == b'active\n'
+
+
 def _run_service_control(action: str) -> None:
     """Ask the privileged service-control helper to restart or reload the manager.
 
     This is the path the control module takes, used directly when the control socket is unavailable (modulesd is
-    not running). The helper reports acceptance by writing '1' on descriptor 3 before it runs the action; it runs in
-    its own process group so that stopping this daemon, which the action does, does not stop it. A refusal of the
-    check it runs after accepting is reported too, when it comes within `SERVICE_CONTROL_CHECK_TIMEOUT` seconds.
+    not running). Under NoNewPrivileges (`wazuh-manager.service`), which voids the helper's set-user-ID bit, or when
+    the helper has no such bit, as wherever the path units are installed, the request is an empty file,
+    `var/service-control/<action>`, whose path unit makes systemd run the helper as root; a refusal of its check is
+    then only logged, not answered. The request is refused when that path unit is not active.
+    Otherwise the helper is run here: it reports acceptance by writing '1' on descriptor 3 before it runs the action,
+    and runs in its own process group so that stopping this daemon, which the action does, does not stop it. A
+    refusal of the check it runs after accepting is reported too, when it comes within
+    `SERVICE_CONTROL_CHECK_TIMEOUT` seconds.
 
     The helper is spawned with `os.posix_spawn`, the only primitive that both places the status pipe on descriptor 3
     and runs no Python code in the child. It gets a new process group (`setpgroup`), not a new session: `setsid`
@@ -257,11 +307,35 @@ def _run_service_control(action: str) -> None:
     Raises
     ------
     WazuhInternalError(1903)
-        If the helper cannot be run.
+        If the request cannot be written, its path unit is not active or the helper cannot be run.
     WazuhError(1904)
-        If the helper refused the action (its check included) or did not accept it in time.
+        If the helper refused the action (its check included) or did not accept it in time; never when the
+        request is written.
     """
     helper = os.path.join(common.WAZUH_PATH, 'bin', SERVICE_CONTROL_NAME)
+    try:
+        setuid = bool(os.stat(helper).st_mode & stat.S_ISUID)
+    except OSError:
+        setuid = True
+    if _no_new_privs() or not setuid:
+        request = os.path.join(common.WAZUH_PATH, 'var', 'service-control', action)
+        if not _request_watched(action):
+            raise WazuhInternalError(1903, extra_message=f"{SERVICE_CONTROL_PATH_UNIT.format(action=action)} is not "
+                                                         f"active; start the manager with systemctl")
+        try:
+            # O_NONBLOCK: a FIFO in its place fails (ENXIO) instead of blocking.
+            fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o660)
+            try:
+                regular = stat.S_ISREG(os.fstat(fd).st_mode)
+            finally:
+                os.close(fd)
+        except OSError as e:
+            raise WazuhInternalError(1903, extra_message=f"{request}: {e.strerror}")
+        if not regular:
+            raise WazuhInternalError(1903, extra_message=f"{request}: not a regular file")
+        logger.info(f"Manager {action} requested from systemd ({request})")
+        return
+
     status_r = status_w = stderr_r = stderr_w = devnull = None
     try:
         status_r, status_w = os.pipe()
@@ -418,7 +492,8 @@ def _send_control_command(msg: str) -> None:
     Raises
     ------
     WazuhInternalError(1903)
-        If the control socket is unavailable and the service-control helper cannot be run.
+        If the control socket is unavailable and the service-control request cannot be written or the
+        helper cannot be run.
     WazuhError(1904)
         If the control socket is unavailable and the service-control helper refused the command.
     WazuhInternalError(1014)
@@ -469,7 +544,8 @@ def manager_restart() -> WazuhResult:
     Raises
     ------
     WazuhInternalError(1903)
-        If the control socket is unavailable and the service-control helper cannot be run.
+        If the control socket is unavailable and the service-control request cannot be written or the
+        helper cannot be run.
     WazuhError(1904)
         If the control socket is unavailable and the service-control helper refused the command.
     WazuhInternalError(1014)
@@ -493,7 +569,8 @@ def manager_reload() -> WazuhResult:
     Raises
     ------
     WazuhInternalError(1903)
-        If the control socket is unavailable and the service-control helper cannot be run.
+        If the control socket is unavailable and the service-control request cannot be written or the
+        helper cannot be run.
     WazuhError(1904)
         If the control socket is unavailable and the service-control helper refused the command.
     WazuhInternalError(1014)
