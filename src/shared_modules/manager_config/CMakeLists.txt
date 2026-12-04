@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.12.4)
 
 project(manager_config)
 
-# Manager-only module: loads etc/wazuh-manager.conf (strict XML) or a YAML configuration text,
+# Manager-only module: loads /etc/wazuh-manager/wazuh-manager.yml (or the previous version's strict-XML text),
 # validates it against the embedded JSON Schema (draft-04), fills defaults, applies cross-field semantics and
 # exposes the effective document as JSON to C (manager_config_c.h) and C++ (manager_config.hpp) consumers.
 set(CMAKE_CXX_STANDARD 17)

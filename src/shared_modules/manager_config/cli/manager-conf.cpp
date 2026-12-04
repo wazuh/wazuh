@@ -1,5 +1,6 @@
 /*
- * wazuh-manager-conf: validate, query and dump the manager configuration (/etc/wazuh-manager/wazuh-manager.conf).
+ * wazuh-manager-conf: validate, query and dump the manager configuration (/etc/wazuh-manager/wazuh-manager.yml), and
+ * convert the previous version's XML file to it.
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it and/or modify it
@@ -53,27 +54,27 @@ namespace
 
     /// Same variable w_homedir() honours for the manager (defs.h WAZUH_HOME_ENV).
     constexpr const char* HOME_ENV = "WAZUH_MANAGER_HOME";
-    constexpr const char* DEFAULT_FILE_NAME = "wazuh-manager.conf";
-    /// What migrate-to-yml --replace writes beside the converted file.
-    constexpr const char* YAML_FILE_NAME = "wazuh-manager.yml";
+    /// What migrate-to-yml --replace writes beside the converted file, and what every other command reads.
+    const std::string YAML_FILE_NAME {manager_config::CONFIG_FILE_NAME};
 
     void usage(std::FILE* out)
     {
         std::fputs("Usage: wazuh-manager-conf [-f <file>] [-H <home>] [--skip-file-checks] <command>\n"
                    "\n"
                    "Commands:\n"
-                   "  validate            Check the file (XML, schema and cross-field rules). On success, print\n"
+                   "  validate            Check the file (YAML, schema and cross-field rules). On success, print\n"
                    "                      one line naming the file checked; else one line per problem found.\n"
                    "  get <key.path>      Print one option of the effective configuration (defaults applied):\n"
                    "                      scalars as plain text, objects and lists as JSON.\n"
                    "  dump                Print the whole effective configuration as JSON.\n"
-                   "  migrate-to-yml      Convert the file to YAML: only the options it sets, every string quoted.\n"
+                   "  migrate-to-yml      Convert the previous version's XML file to YAML: only the options it sets,\n"
+                   "                      every string quoted.\n"
                    "                      The result is read back and must give the same configuration before it\n"
                    "                      is printed (or written with -o); an invalid file prints its problems.\n"
                    "\n"
                    "Options:\n"
-                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.conf,\n"
-                   "                      whatever the home).\n"
+                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.yml; for\n"
+                   "                      migrate-to-yml, /etc/wazuh-manager/wazuh-manager.conf; whatever the home).\n"
                    "  -o <file>           migrate-to-yml: write a new file instead (never an existing one), with\n"
                    "                      the permissions of the source, and its owner when run as root.\n"
                    "  --check             migrate-to-yml: convert in memory and report only the exit status.\n"
@@ -335,7 +336,7 @@ namespace
         }
 
         // Written beside the target so that publishing it is a link within one file system.
-        std::string tempName = (dir / ("." + std::string {YAML_FILE_NAME} + ".XXXXXX")).string();
+        std::string tempName = (dir / ("." + YAML_FILE_NAME + ".XXXXXX")).string();
         const int fd = ::mkostemp(tempName.data(), O_CLOEXEC);
         if (fd < 0)
         {
@@ -563,10 +564,11 @@ namespace
 
         const std::filesystem::path homePath = resolveHome(home);
         // The configuration directory is fixed: -H moves the home (relative paths inside the file), never
-        // the default file.
-        const std::filesystem::path filePath = file.empty()
-                                                   ? std::filesystem::path(Utils::MANAGER_CONF_DIR) / DEFAULT_FILE_NAME
-                                                   : std::filesystem::path(file);
+        // the default file. migrate-to-yml converts the previous version's XML file; every other command reads YAML.
+        const std::string_view defaultName =
+            command == "migrate-to-yml" ? manager_config::LEGACY_CONFIG_FILE_NAME : manager_config::CONFIG_FILE_NAME;
+        const std::filesystem::path filePath =
+            file.empty() ? std::filesystem::path(Utils::MANAGER_CONF_DIR) / defaultName : std::filesystem::path(file);
         manager_config::LoadOptions options;
         options.checkFiles = !skipFileChecks;
         options.home = homePath;
@@ -589,6 +591,10 @@ namespace
                     {"", "configuration file cannot be read: " + filePath.string() + ": " + ec.message()});
             }
             std::fprintf(stderr, NO_CONFIG "\n", filePath.c_str());
+            if (const auto hint = manager_config::legacyConfigHint(filePath))
+            {
+                std::fprintf(stderr, "wazuh-manager-conf: %s.\n", hint->c_str());
+            }
             return EXIT_INVALID;
         }
         if (!std::filesystem::is_regular_file(fileStatus))

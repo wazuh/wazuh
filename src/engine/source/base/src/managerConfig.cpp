@@ -37,7 +37,7 @@ namespace base::managerConfig
 
 std::filesystem::path filePath()
 {
-    return std::filesystem::path(std::string(MANAGER_CONF_DIR)) / std::string(FILE_NAME);
+    return std::filesystem::path(std::string(MANAGER_CONF_DIR)) / std::string(manager_config::CONFIG_FILE_NAME);
 }
 
 void load(const std::filesystem::path& home, const std::filesystem::path& file)
