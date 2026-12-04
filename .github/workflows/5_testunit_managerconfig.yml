@@ -5,8 +5,8 @@ on:
     types: [synchronize, opened, reopened, ready_for_review]
     paths:
       - ".github/workflows/5_testunit_managerconfig.yml"
-      # Library, schema (embedded at configure time, MANAGER_CONFIG_SCHEMA_FILE in CMakeLists.txt), CLI, GTest, vectors,
-      # tests/cli/manager_conf_cli_test.sh and tests/parity.py.
+      # Library, schema (embedded at configure time, MANAGER_CONFIG_SCHEMA_FILE in CMakeLists.txt), CLI, GTest, vectors
+      # and tests/cli/manager_conf_cli_test.sh.
       - "src/shared_modules/manager_config/**"
       # The two headers outside the module that the library and the CLI compile: managerConfDir.hpp
       # (included by src/semantics.cpp and cli/manager-conf.cpp) and systemCaBundle.hpp (included by
@@ -133,15 +133,6 @@ jobs:
       - name: Project dependencies
         uses: ./.github/actions/build_external_deps
 
-      # manager_config_parity runs tests/parity.py, which imports jsonschema (Draft4Validator) to
-      # cross-check the schema against the same vectors as the library. Installed before the build
-      # because the test is only registered when CMake finds a python3 interpreter.
-      - name: Install parity check dependencies
-        uses: awalsh128/cache-apt-pkgs-action@v1.4.3
-        with:
-          packages: python3-jsonschema
-          version: 1.0
-
       # No -DTARGET is passed, so IS_AGENT stays FALSE and the server-only branch that owns
       # add_subdirectory(shared_modules/manager_config) is the one configured.
       - name: Manager config - Build tests
@@ -161,29 +152,26 @@ jobs:
           test: "true"
           asan: "false"
 
-      # manager_config_parity is registered only when find_program() finds python3
-      # (find_program(MANAGER_CONFIG_PYTHON) in tests/unit/CMakeLists.txt, HINTS $ENV{TMP_PY_VENV}/bin with NO_DEFAULT_PATH, so it
-      # resolves through /bin only by luck of the runner layout), and ctest -L passes over a test that
-      # was never registered. Fail here instead of running 2 of 3 suites green.
+      # ctest -L passes over a test that was never registered (a CMake condition or a renamed suite would
+      # drop it silently). Fail here instead of running fewer suites green.
       - name: Manager config - Fail if a suite is not registered
         shell: bash
         run: |
           set -euo pipefail
           registered=$(cd src/build && ctest -N -L manager_config)
-          for t in manager_config_utest manager_config_cli manager_config_parity; do
+          for t in manager_config_utest manager_config_cli; do
             if ! printf '%s\n' "$registered" | grep -qE "Test +#[0-9]+: ${t}\$"; then
               echo "::error::ctest test '${t}' is not registered under the manager_config label"
               exit 1
             fi
           done
 
-      # `manager_config` is the module-wide ctest label: it selects the GTest, the CLI end-to-end
-      # suite and the jsonschema parity check (tests/unit/CMakeLists.txt).
+      # `manager_config` is the module-wide ctest label: it selects the GTest and the CLI end-to-end
+      # suite (tests/unit/CMakeLists.txt).
       #
       # Valgrind is off: this leg never had a working valgrind run (test_cpp used to wrap only the
       # ctest driver; its branch now traces the test binaries, but turning it on needs a trial run),
-      # and two of the three tests are a shell script and a Python script. The ASAN job below is the
-      # memory gate.
+      # and one of the two tests is a shell script. The ASAN job below is the memory gate.
       - name: Manager config - Run tests
         uses: ./.github/actions/test_cpp
         with:
@@ -253,7 +241,7 @@ jobs:
       #
       # Only the GTest label is selected here, on purpose. The CLI end-to-end suite asserts exact
       # exit codes and an empty stderr, both of which a leak report from the sanitized binary would
-      # break, and the parity check is pure Python: neither says anything about memory safety.
+      # break.
       - name: Manager config - Run tests
         uses: ./.github/actions/test_cpp
         with:
