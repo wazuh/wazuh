@@ -273,8 +273,9 @@ C++17 public-header guard compiles with the include directories a foreign host g
 it or implements the interface. The adapter keeps the `Client` alive for as long as any registration
 holds it, and so keeps the host's consumer name reserved. The host owes it two things:
 
-- **Call `requestClose()` on its `Client` before it stops its content registrations.** A call in flight then
-  returns at once instead of at its deadline.
+- **Call `requestStop()` on its content registrations, then `requestClose()` on its `Client`, before it
+  destroys them.** A call in flight then returns at once instead of at its deadline, and the driver logs
+  the cycle it ends at debug level as stopped, not as a transport failure to retry.
 - **Drop every registration before creating a new `Client` with the same consumer name.** The adapters
   and sessions hold the old `Client`, which holds the name; until they are released the new `Client` is
   rejected.
