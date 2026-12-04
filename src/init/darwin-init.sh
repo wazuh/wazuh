@@ -76,8 +76,7 @@ rotate_log
 echo "`date` Starting the agent"
 
 # Stop what is left, say how to recover and exit, so launchd shows the job as
-# not running instead of a launcher that idles with the agent down. Starting
-# the daemons by hand would leave nothing to serve control requests.
+# not running instead of a launcher that idles with the agent down.
 stop_and_exit() {
     '${INSTALLATION_PATH}'/bin/wazuh-control stop
     echo "`date` wazuh-control $1 failed. Once fixed, start the agent again with: launchctl kickstart system/com.wazuh.agent"
