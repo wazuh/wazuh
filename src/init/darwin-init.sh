@@ -63,11 +63,16 @@ CONTROL_REQUEST='${INSTALLATION_PATH}'/var/run/wazuh-control.request
 CONTROL_REQUEST_INFLIGHT="$CONTROL_REQUEST.inflight"
 LAUNCHER_LOG='${INSTALLATION_PATH}'/Wazuh-launcher.log
 
-# Keep the log bounded without losing the run that failed: past 1 MiB, the
-# previous runs move to Wazuh-launcher.log.1 and this one starts empty.
-if [ -n "`find "$LAUNCHER_LOG" -size +1048576c 2>/dev/null`" ]; then
-    cp -f "$LAUNCHER_LOG" "$LAUNCHER_LOG.1" && : > "$LAUNCHER_LOG"
-fi
+# Keep the log bounded without losing the run that failed: past 1 MiB, what
+# it holds moves to Wazuh-launcher.log.1 and the log starts empty. Checked at
+# start and before each request, since every reload or restart adds to it.
+rotate_log() {
+    if [ -n "`find "$LAUNCHER_LOG" -size +1048576c 2>/dev/null`" ]; then
+        cp -f "$LAUNCHER_LOG" "$LAUNCHER_LOG.1" && : > "$LAUNCHER_LOG"
+    fi
+}
+
+rotate_log
 echo "`date` Starting the agent"
 
 capture_sigterm() {
@@ -110,6 +115,7 @@ while : ; do
         rm -f "$CONTROL_REQUEST_INFLIGHT"
         case "$action" in
             reload|restart)
+                rotate_log
                 '${INSTALLATION_PATH}'/bin/wazuh-control "$action"
                 ;;
         esac
