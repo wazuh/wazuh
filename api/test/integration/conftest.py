@@ -226,12 +226,13 @@ def get_pending_readiness(env_mode: str, module: str, packages_totals: dict) -> 
 
     # The agents restart or reload once per shared configuration change, so being active once is not enough
     agents_state = master_exec('sqlite3', '-readonly', '/var/ossec/queue/db/global.db',
-                               "SELECT 'ok'; SELECT id FROM agent WHERE id BETWEEN 1 AND 8 AND "
-                               "(connection_status != 'active' OR group_config_status != 'synced' "
-                               "OR disconnection_time != 0);")
+                               "SELECT 'ok'; SELECT printf('agent %03d is %s, %s, disconnection_time %d', id, "
+                               "connection_status, group_config_status, disconnection_time) FROM agent "
+                               "WHERE id BETWEEN 1 AND 8 AND (connection_status != 'active' "
+                               "OR group_config_status != 'synced' OR disconnection_time != 0);")
     if agents_state[:1] != ['ok']:
         pending.append('agents database not available')
-    pending += [f'agent {int(agent_id):03} not active and synced' for agent_id in agents_state[1:]]
+    pending += agents_state[1:]
 
     # The syscollector tests read the inventory of the new agents, so it must be stored and stable
     if module == 'syscollector' and not pending:
