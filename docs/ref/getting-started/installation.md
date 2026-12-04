@@ -576,6 +576,8 @@ Verify the agent is running:
 sudo /Library/Ossec/bin/wazuh-control status
 ```
 
+If a daemon does not start, the service stops the ones that did and exits: `sudo launchctl print system/com.wazuh.agent` shows `state = not running` and `last exit code = 1`. The start output, including the line `<daemon> did not start`, is in `/Library/Ossec/Wazuh-launcher.log`. Once that file passes 1 MiB, the next service start moves it to `Wazuh-launcher.log.1`.
+
 ### Windows
 
 In the commands below, replace `<MSI_PATH>` with the full path of the downloaded MSI (see [Package paths by format](packages.md#package-paths-by-format) for the file name). `Start-Process -Wait` returns only when the installer finishes, and the command prints the msiexec exit code: `0` or `3010` (restart pending) mean success, and any other value is a [Windows Installer error code](https://learn.microsoft.com/en-us/windows/win32/msi/error-codes).

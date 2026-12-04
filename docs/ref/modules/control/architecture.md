@@ -71,7 +71,9 @@ On **macOS** the module does not run `wazuh-control` itself: forking it from `wa
 make modulesd the TCC "responsible process" of the respawned daemons. It writes the action to
 `var/run/wazuh-control.request.tmp`, renames it to `var/run/wazuh-control.request`, and the
 `Wazuh-launcher` loop in `src/init/darwin-init.sh` runs `wazuh-control <action>`. A failure to write
-the flag is answered `err Cannot write control flag`.
+the flag is answered `err Cannot write control flag`. The launcher enters that loop only after
+`wazuh-control start` succeeds; if the start fails, it stops the agent and exits 1, and launchd
+writes its output to `Wazuh-launcher.log` in the installation directory.
 
 Commands from the manager arrive as `agent_restart` / `agent_reload` tasks. `wazuh-agentd`'s
 `bridge_on_task()` (`src/client-agent/src/https_client_bridge.c`) runs `restartAgent()` /
