@@ -44,6 +44,7 @@ All notable changes to this project will be documented in this file.
 
 #### Fixed
 
+- Fixed logcollector sending empty `command` lines as events and dropping the last `full_command` line. ([#42097](https://github.com/wazuh/wazuh/pull/42097))
 - Fixed rootcheck counting a port as a failed listing, and warning `<n> port listing commands failed during the port check.`, when its socket closed before `ss` listed it and no other socket of its protocol was open. An empty `ss` listing now counts as failed only while the port is still in use. ([#41916](https://github.com/wazuh/wazuh/pull/41916))
 - Fixed `wazuh-modulesd` on agents and managers sometimes not stopping on SIGTERM, which made a stop or restart wait 30 seconds and kill it, when the signal reached a thread while it was starting or reaping a command. The signal handler now only wakes the main thread, which stops the modules and exits. ([#42048](https://github.com/wazuh/wazuh/pull/42048))
 - Fixed the agent sending its first keep-alive `notify_time` seconds after connecting to the manager instead of right away. Until then the manager showed the agent as pending after every start, and the first events of a newly enrolled agent lacked its labels and IP. The first keep-alive also carries the agent IP again when `ip_update_interval` is longer than the host uptime. ([#42154](https://github.com/wazuh/wazuh/pull/42154))
