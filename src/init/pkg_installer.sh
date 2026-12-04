@@ -1315,10 +1315,9 @@ if [ -f "./bin/wazuh-control" ]; then
             #
             # Checked via wazuh-agentd's own liveness (matching the deb/rpm branch below),
             # not 'launchctl print system/com.wazuh.agent': the generated LaunchDaemon has no
-            # KeepAlive, and its Wazuh-launcher wrapper swallows a failed 'wazuh-control start'
-            # without exiting (falls straight into its request-polling loop regardless) -- so
-            # the launchd job can read as loaded/running even when wazuh-agentd itself never
-            # came up, which would wrongly skip the restart below.
+            # KeepAlive, so the job stays loaded after its Wazuh-launcher wrapper exits on a
+            # failed 'wazuh-control start' -- the launchd job can read as loaded even when
+            # wazuh-agentd itself never came up, which would wrongly skip the restart below.
             echo "$(date +"%Y/%m/%d %H:%M:%S") - Wazuh Agent is already running (restarted by the package installer); skipping redundant restart." >> ./logs/upgrade.log
         else
             echo "$(date +"%Y/%m/%d %H:%M:%S") - Restarting Wazuh Agent." >> ./logs/upgrade.log
