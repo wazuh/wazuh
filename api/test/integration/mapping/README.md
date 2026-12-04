@@ -1,6 +1,6 @@
 ## API Integration Test Mapping Script
 ### What is it
-This is a script to generate a JSON file with all the API integration test mapping. This JSON file will be used to run the assigned test whenever a file is modified in a PR.
+This is a script to generate a JSON file with all the API integration test mapping: the API integration tests that cover each API and framework file. The CI workflow does not use it.
 
 ### How to use it
 This script has two modes:
