@@ -12,6 +12,7 @@
 #define _INDEXER_DOWNLOADER_HPP
 
 #include "componentsHelper.hpp"
+#include "consumerWaitLog.hpp"
 #include "indexerPageWalk.hpp"
 #include "indexerSearchClient.hpp"
 #include "initialLoadState.hpp"
@@ -465,10 +466,10 @@ private:
 
         const auto pollSeconds = static_cast<size_t>(
             std::chrono::duration_cast<std::chrono::seconds>(CONSUMER_STATUS_POLL_INTERVAL).count());
+        ConsumerWaitLog waitLog {consumerStatusId, consumerStatusIndex, pollSeconds, INDEXER_WARN_AFTER_ATTEMPTS};
 
-        // Early query/failed-status results are expected (indexer still settling): DEBUG until the threshold.
+        // Early query failures are expected (indexer still settling): DEBUG until the threshold.
         size_t queryFailures = 0;
-        size_t failedStatusCount = 0;
 
         while (true)
         {
@@ -486,19 +487,10 @@ private:
                 const auto status =
                     readConsumerStatus(syncConnector, consumerStatusIndex, consumerStatusId, &rawStatus);
                 queryFailures = 0; // Indexer reachable again.
-                if (status != ConsumerStatus::Failed)
-                {
-                    failedStatusCount = 0;
-                }
 
                 switch (status)
                 {
-                    case ConsumerStatus::Ready:
-                        logInfo(WM_CONTENTUPDATER,
-                                "IndexerDownloader: Consumer '%s' in index '%s' is ready. Starting feed download.",
-                                consumerStatusId.c_str(),
-                                consumerStatusIndex.c_str());
-                        return true;
+                    case ConsumerStatus::Ready: waitLog.onReady(); return true;
 
                     case ConsumerStatus::Missing:
                         logInfo(WM_CONTENTUPDATER,
@@ -506,6 +498,7 @@ private:
                                 consumerStatusId.c_str(),
                                 consumerStatusIndex.c_str(),
                                 pollSeconds);
+                        waitLog.onOtherStatus();
                         break;
 
                     case ConsumerStatus::Empty:
@@ -515,6 +508,7 @@ private:
                                 consumerStatusId.c_str(),
                                 consumerStatusIndex.c_str(),
                                 pollSeconds);
+                        waitLog.onOtherStatus();
                         break;
 
                     case ConsumerStatus::Running:
@@ -524,31 +518,10 @@ private:
                                 consumerStatusId.c_str(),
                                 consumerStatusIndex.c_str(),
                                 pollSeconds);
+                        waitLog.onOtherStatus();
                         break;
 
-                    case ConsumerStatus::Failed:
-                        ++failedStatusCount;
-                        if (failedStatusCount >= INDEXER_WARN_AFTER_ATTEMPTS)
-                        {
-                            logWarn(WM_CONTENTUPDATER,
-                                    "IndexerDownloader: Consumer '%s' in '%s' reports a failed status. Waiting %zus "
-                                    "before retrying.",
-                                    consumerStatusId.c_str(),
-                                    consumerStatusIndex.c_str(),
-                                    pollSeconds);
-                        }
-                        else
-                        {
-                            logDebug2(WM_CONTENTUPDATER,
-                                      "IndexerDownloader: Consumer '%s' in '%s' reports a failed status — waiting %zus "
-                                      "before retrying (attempt %zu/%zu).",
-                                      consumerStatusId.c_str(),
-                                      consumerStatusIndex.c_str(),
-                                      pollSeconds,
-                                      failedStatusCount,
-                                      INDEXER_WARN_AFTER_ATTEMPTS);
-                        }
-                        break;
+                    case ConsumerStatus::Failed: waitLog.onFailed(); break;
 
                     case ConsumerStatus::Unknown:
                         logWarn(WM_CONTENTUPDATER,
@@ -558,6 +531,7 @@ private:
                                 consumerStatusIndex.c_str(),
                                 rawStatus.c_str(),
                                 pollSeconds);
+                        waitLog.onOtherStatus();
                         break;
                 }
             }
