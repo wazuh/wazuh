@@ -180,4 +180,9 @@ void SetSIGShutdownFunc(void (*func)(void))
     sig_shutdown_func = func;
 }
 
+bool SIGShutdownRequested(void)
+{
+    return sig_received != 0;
+}
+
 #endif /* !WIN32 */

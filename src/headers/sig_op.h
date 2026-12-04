@@ -30,4 +30,8 @@ void StartSIGShutdownThread();
 /* Callback run by the shutdown thread before the process ends. The atexit handlers are skipped on that path, so it must cover their work. */
 void SetSIGShutdownFunc(void (*func)(void));
 
+/* Whether HandleSIG() got a termination signal for the shutdown thread, so the process is about to end.
+ * Set in the handler, before a call the signal interrupts (EINTR) returns. */
+bool SIGShutdownRequested(void);
+
 #endif /* SIG_H */

@@ -198,6 +198,16 @@ void test_handler_keeps_errno(void **state) {
     assert_int_equal(errno, ENOENT);
 }
 
+void test_shutdown_requested_once_signalled(void **state) {
+    (void) state;
+
+    assert_false(SIGShutdownRequested());
+
+    HandleSIG(SIGTERM);
+
+    assert_true(SIGShutdownRequested());
+}
+
 void test_handler_ignores_second_signal(void **state) {
     char buf[4];
 
@@ -314,6 +324,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_handler_only_signals, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_handler_keeps_errno, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_handler_ignores_second_signal, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_shutdown_requested_once_signalled, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_shutdown_runs_work_then_removes_pid_file_and_exits, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_shutdown_without_registered_work, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_thread_runs_shutdown_work_once, test_setup, test_teardown),
