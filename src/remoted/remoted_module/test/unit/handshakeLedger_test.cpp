@@ -15,7 +15,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <thread>
 #include <utility>
@@ -376,4 +378,343 @@ TEST(HandshakeLedgerTest, ConcurrentLifecyclesBalance)
     const auto s = ledger.snapshot();
     EXPECT_EQ(s.open, 0U);
     EXPECT_EQ(s.handshaking, 0U);
+}
+
+namespace
+{
+    /// A clock the test moves by hand.
+    struct FakeClock
+    {
+        std::shared_ptr<HandshakeLedger::TimePoint> now {
+            std::make_shared<HandshakeLedger::TimePoint>(HandshakeLedger::TimePoint {} + std::chrono::hours {1})};
+
+        HandshakeLedger::Clock clock() const
+        {
+            return [now = now]
+            {
+                return *now;
+            };
+        }
+
+        void advance(std::chrono::milliseconds by) const
+        {
+            *now += by;
+        }
+    };
+
+    /// Records which connections were closed, in order.
+    struct Closed
+    {
+        std::shared_ptr<std::vector<std::uint64_t>> ids {std::make_shared<std::vector<std::uint64_t>>()};
+
+        HandshakeLedger::CloseHandle handle(std::uint64_t id) const
+        {
+            return [ids = ids, id]
+            {
+                ids->push_back(id);
+            };
+        }
+    };
+
+    /// admit() as the transport calls it: the handles it returns are invoked.
+    HandshakeLedger::Share
+    admit(HandshakeLedger& ledger, const Closed& closed, std::uint64_t id, const std::string& source)
+    {
+        auto admission = ledger.admit(id, source, closed.handle(id));
+        for (const auto& close : admission.evicted)
+        {
+            close();
+        }
+        return std::move(admission.share);
+    }
+
+    const std::chrono::milliseconds kOldEnough {1000};
+} // namespace
+
+// At the per-source cap, the source's oldest handshake gives way to the newcomer once it has been
+// there long enough.
+TEST(HandshakeLedgerTest, AtThePerSourceCapAnOldHandshakeGivesWay)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxPerSource(2);
+
+    auto first = admit(ledger, closed, 1, "10.0.0.1");
+    time.advance(std::chrono::milliseconds {10});
+    auto second = admit(ledger, closed, 2, "10.0.0.1");
+    time.advance(kOldEnough);
+
+    auto third = admit(ledger, closed, 3, "10.0.0.1");
+    EXPECT_TRUE(third);
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1}));
+
+    auto s = ledger.snapshot();
+    EXPECT_EQ(s.handshaking, 2U); // the one closed no longer counts against its address
+    EXPECT_EQ(s.open, 3U);        // but holds its slot until its closed notice
+    EXPECT_EQ(s.evictedPerSourceTotal, 1U);
+    EXPECT_EQ(s.rejectedPerSourceTotal, 0U);
+
+    // Its own share and its closed notice find nothing left to give back.
+    first.release();
+    ledger.closed(1);
+    s = ledger.snapshot();
+    EXPECT_EQ(s.handshaking, 2U);
+    EXPECT_EQ(s.open, 2U);
+}
+
+// A handshake that has not been there long enough is not closed: the newcomer is refused, as before.
+TEST(HandshakeLedgerTest, AtThePerSourceCapAYoungHandshakeStays)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxPerSource(2);
+
+    auto first = admit(ledger, closed, 1, "10.0.0.1");
+    auto second = admit(ledger, closed, 2, "10.0.0.1");
+    time.advance(kOldEnough - std::chrono::milliseconds {1});
+
+    auto third = admit(ledger, closed, 3, "10.0.0.1");
+    EXPECT_FALSE(third);
+    EXPECT_TRUE(closed.ids->empty());
+    EXPECT_EQ(ledger.snapshot().rejectedPerSourceTotal, 1U);
+    EXPECT_EQ(ledger.snapshot().evictedPerSourceTotal, 0U);
+}
+
+// Connections that never authenticated may hold half the ceiling; past it the oldest one that has
+// been open long enough is closed.
+TEST(HandshakeLedgerTest, UnauthenticatedConnectionsOverTheirShareLoseTheOldest)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(8); // share: 4
+
+    std::vector<HandshakeLedger::Share> shares;
+    for (std::uint64_t id = 1; id <= 4; ++id)
+    {
+        shares.push_back(admit(ledger, closed, id, "10.0.0." + std::to_string(id)));
+        shares.back().release(); // established, and silent
+        time.advance(std::chrono::milliseconds {10});
+    }
+    EXPECT_TRUE(closed.ids->empty());
+    EXPECT_EQ(ledger.snapshot().unauthenticated, 4U);
+
+    time.advance(kOldEnough);
+    auto fifth = admit(ledger, closed, 5, "10.0.0.5");
+    EXPECT_TRUE(fifth);
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1}));
+    EXPECT_EQ(ledger.snapshot().unauthenticated, 4U);
+    EXPECT_EQ(ledger.snapshot().evictedUnauthenticatedTotal, 1U);
+
+    // The newcomer is young: it is not the next one to go, the oldest remaining one is.
+    auto sixth = admit(ledger, closed, 6, "10.0.0.6");
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1, 2}));
+}
+
+// A connection that authenticated is never chosen, and stops counting against the share.
+TEST(HandshakeLedgerTest, AnAuthenticatedConnectionIsNeverClosed)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(4); // share: 2
+
+    for (std::uint64_t id = 1; id <= 2; ++id)
+    {
+        admit(ledger, closed, id, "10.0.0.1").release();
+        ledger.markAuthenticated(id);
+        ledger.markAuthenticated(id); // every later request repeats it
+    }
+    EXPECT_EQ(ledger.snapshot().unauthenticated, 0U);
+    time.advance(kOldEnough);
+
+    admit(ledger, closed, 3, "10.0.0.2").release();
+    EXPECT_TRUE(closed.ids->empty()) << "nothing but agents' connections and the newcomer are open";
+    time.advance(kOldEnough);
+
+    // Every slot is taken now: the one that never authenticated goes, the agents' stay.
+    auto fourth = admit(ledger, closed, 4, "10.0.0.3");
+    EXPECT_TRUE(fourth);
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {3}));
+
+    ledger.markAuthenticated(99); // unknown: a no-op
+}
+
+// With every slot taken and nothing old enough to close, nothing is closed.
+TEST(HandshakeLedgerTest, AFullCeilingOfYoungConnectionsIsLeftAlone)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(4);
+
+    std::vector<HandshakeLedger::Share> shares;
+    for (std::uint64_t id = 1; id <= 4; ++id)
+    {
+        shares.push_back(admit(ledger, closed, id, "10.0.0.1"));
+        time.advance(std::chrono::milliseconds {100});
+    }
+    EXPECT_TRUE(closed.ids->empty());
+    EXPECT_EQ(ledger.snapshot().evictedUnauthenticatedTotal, 0U);
+}
+
+// With every slot taken no accept comes to look again: one caller is asked to, and that later look
+// closes everything that has become old enough.
+TEST(HandshakeLedgerTest, AFullCeilingIsLookedAtAgainLater)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(4); // share: 2
+
+    std::vector<std::chrono::milliseconds> asked;
+    for (std::uint64_t id = 1; id <= 4; ++id)
+    {
+        auto admission = ledger.admit(id, "10.0.0.1", closed.handle(id));
+        EXPECT_TRUE(admission.evicted.empty());
+        asked.push_back(admission.recheckAfter);
+        admission.share.release();
+        time.advance(std::chrono::milliseconds {100});
+    }
+    // Asked once, by the first connection that found the share exceeded (the third: 200 ms in).
+    EXPECT_EQ(asked,
+              (std::vector<std::chrono::milliseconds> {std::chrono::milliseconds {0},
+                                                       std::chrono::milliseconds {0},
+                                                       std::chrono::milliseconds {800},
+                                                       std::chrono::milliseconds {0}}));
+
+    time.advance(std::chrono::milliseconds {600}); // 1 s after the first
+    auto room = ledger.makeRoom();
+    for (const auto& close : room.evicted)
+    {
+        close();
+    }
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1}));
+    // Still over the share, and the next one is 100 ms short: asked again.
+    EXPECT_EQ(room.recheckAfter, HandshakeLedger::MIN_RECHECK_DELAY);
+
+    time.advance(std::chrono::milliseconds {100});
+    room = ledger.makeRoom();
+    for (const auto& close : room.evicted)
+    {
+        close();
+    }
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1, 2}));
+    EXPECT_EQ(room.recheckAfter.count(), 0); // two left, within the share, and a slot is free
+    EXPECT_EQ(ledger.snapshot().evictedUnauthenticatedTotal, 2U);
+}
+
+// A handshake the deadline is closing is not chosen to make room, and one already chosen is not
+// counted as a timeout: every connection is counted for one cause.
+TEST(HandshakeLedgerTest, ATimedOutHandshakeIsCountedOnce)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(2); // share: 1
+
+    auto first = admit(ledger, closed, 1, "10.0.0.1");
+    time.advance(kOldEnough);
+    ledger.recordTimeout(1);
+
+    auto second = admit(ledger, closed, 2, "10.0.0.2");
+    EXPECT_TRUE(closed.ids->empty()) << "a connection the deadline is closing was closed again";
+
+    time.advance(kOldEnough);
+    auto third = admit(ledger, closed, 3, "10.0.0.3"); // closes 2
+    ledger.recordTimeout(2);
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {2}));
+
+    const auto s = ledger.snapshot();
+    EXPECT_EQ(s.timeoutsTotal, 1U);
+    EXPECT_EQ(s.evictedUnauthenticatedTotal, 1U);
+}
+
+// A connection chosen to be closed is not chosen again, and one that closed by itself is not closed.
+TEST(HandshakeLedgerTest, AConnectionIsClosedAtMostOnce)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(4); // share: 2
+
+    admit(ledger, closed, 1, "10.0.0.1").release();
+    admit(ledger, closed, 2, "10.0.0.1").release();
+    admit(ledger, closed, 3, "10.0.0.1").release(); // over the share, but nothing is old enough
+    ledger.closed(2);                               // left by itself
+    time.advance(kOldEnough);
+
+    admit(ledger, closed, 4, "10.0.0.1").release();
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1}));
+
+    // 1 is on its way out and 2 is gone: neither is named again.
+    time.advance(kOldEnough);
+    admit(ledger, closed, 5, "10.0.0.1").release();
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {1, 3}));
+
+    ledger.reset();
+    time.advance(kOldEnough);
+    admit(ledger, closed, 6, "10.0.0.1").release();
+    EXPECT_EQ(closed.ids->size(), 2U) << "a connection of the previous run was closed";
+}
+
+// One accept closes a bounded number of connections, however far over the share they are.
+TEST(HandshakeLedgerTest, OneAcceptClosesABoundedNumber)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+
+    for (std::uint64_t id = 1; id <= 20; ++id)
+    {
+        admit(ledger, closed, id, "10.0.0.1").release();
+    }
+    time.advance(kOldEnough);
+    ledger.setMaxConnections(4); // lowered under what is open
+
+    admit(ledger, closed, 21, "10.0.0.1").release();
+    EXPECT_EQ(closed.ids->size(), HandshakeLedger::MAX_EVICTIONS_PER_ACCEPT);
+}
+
+// Marks, closes and admissions from several threads leave nothing counted.
+TEST(HandshakeLedgerTest, ConcurrentLifecyclesWithMarksBalance)
+{
+    HandshakeLedger ledger;
+    ledger.setMaxPerSource(4);
+    ledger.setMaxConnections(16);
+
+    std::vector<std::thread> threads;
+    for (std::uint64_t t = 0; t < 8; ++t)
+    {
+        threads.emplace_back(
+            [&ledger, t]
+            {
+                for (std::uint64_t i = 0; i < 2000; ++i)
+                {
+                    const auto id = t * 1000000 + i + 1;
+                    auto admission = ledger.admit(id, "10.0.0." + std::to_string(t % 3), [] {});
+                    for (const auto& close : admission.evicted)
+                    {
+                        close();
+                    }
+                    admission.share.release();
+                    if (i % 2 == 0)
+                    {
+                        ledger.markAuthenticated(id);
+                    }
+                    ledger.closed(id);
+                }
+            });
+    }
+    for (auto& thread : threads)
+    {
+        thread.join();
+    }
+
+    const auto s = ledger.snapshot();
+    EXPECT_EQ(s.open, 0U);
+    EXPECT_EQ(s.handshaking, 0U);
+    EXPECT_EQ(s.unauthenticated, 0U);
 }

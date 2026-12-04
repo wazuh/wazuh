@@ -2626,8 +2626,10 @@ TEST(HandshakeGuardTest, StalledHandshakesAreClosedAndTheirSlotsServeAnHonestCli
         EXPECT_TRUE(closedByServer[i]) << "stalled connection " << i << " was never closed by the server";
     }
 
+    // The deadline closes them; one may be closed to make room instead, when the ceiling is looked at
+    // again at the same moment. Either way each is counted once.
     const auto d = server->diagnostics();
-    EXPECT_EQ(d.handshakeTimeoutsTotal, 4U);
+    EXPECT_EQ(d.handshakeTimeoutsTotal + d.connectionsEvictedUnauthenticatedTotal, 4U);
     EXPECT_EQ(d.handshakeRejectedPerSourceTotal, 0U);
     EXPECT_TRUE(eventually([&] { return server->diagnostics().connectionsOpen == 0U; }));
     EXPECT_EQ(server->diagnostics().connectionsHandshaking, 0U);
@@ -2675,6 +2677,236 @@ TEST(HandshakeGuardTest, PerSourceCapClosesTheExcessAtOnce)
     ASSERT_TRUE(eventually([&] { return server->diagnostics().connectionsHandshaking == 0U; }));
     const auto response = remoted::test::sendGetRequest(config.port, "/");
     EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
+
+    server->stop();
+}
+
+namespace
+{
+    /// A TLS client that keeps its connection: what an agent holds between requests, and what a
+    /// peer holding a slot looks like once it has completed the handshake.
+    class TlsConnection
+    {
+    public:
+        explicit TlsConnection(std::uint16_t port)
+            : m_context {asio::ssl::context::tls_client}
+            , m_stream {m_ioc, m_context}
+        {
+            m_context.set_verify_mode(asio::ssl::verify_none);
+            asio::error_code ec;
+            m_stream.next_layer().connect({asio::ip::make_address("127.0.0.1"), port}, ec);
+            EXPECT_FALSE(ec) << "could not connect: " << ec.message();
+            m_stream.handshake(asio::ssl::stream_base::client, ec);
+            m_connected = !ec;
+        }
+
+        bool connected() const
+        {
+            return m_connected;
+        }
+
+        /// One keep-alive GET; returns the status line and headers, empty when the connection failed.
+        std::string get(const std::string& target)
+        {
+            asio::error_code ec;
+            asio::write(m_stream, asio::buffer("GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), ec);
+            if (ec)
+            {
+                return {};
+            }
+            asio::streambuf buffer;
+            const auto headerBytes = asio::read_until(m_stream, buffer, "\r\n\r\n", ec);
+            if (ec)
+            {
+                return {};
+            }
+            std::string head(asio::buffers_begin(buffer.data()), asio::buffers_begin(buffer.data()) + headerBytes);
+            std::size_t bodyBytes = 0;
+            if (const auto at = head.find("Content-Length: "); at != std::string::npos)
+            {
+                bodyBytes = static_cast<std::size_t>(std::stoul(head.substr(at + 16)));
+            }
+            const auto buffered = buffer.size() - headerBytes;
+            if (bodyBytes > buffered)
+            {
+                asio::read(m_stream, buffer, asio::transfer_exactly(bodyBytes - buffered), ec);
+            }
+            return head;
+        }
+
+        /// Whether the SERVER has closed it within @p wait.
+        bool closedByPeer(std::chrono::milliseconds wait = std::chrono::milliseconds {500})
+        {
+            timeval tv {};
+            tv.tv_sec = static_cast<time_t>(wait.count() / 1000);
+            tv.tv_usec = static_cast<suseconds_t>((wait.count() % 1000) * 1000);
+            const auto fd = m_stream.next_layer().native_handle();
+            ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+            char bytes[256];
+            for (;;)
+            {
+                const auto n = ::recv(fd, bytes, sizeof(bytes), 0);
+                if (n > 0)
+                {
+                    continue; // a TLS alert on the way out
+                }
+                return n == 0 || errno == ECONNRESET;
+            }
+        }
+
+    private:
+        asio::io_context m_ioc;
+        asio::ssl::context m_context;
+        asio::ssl::stream<asio::ip::tcp::socket> m_stream;
+        bool m_connected {false};
+    };
+
+    /// A route whose handler vouches for the request the way the auth gateway does for a valid bearer.
+    void addAgentRoute(IHttpServer& server)
+    {
+        server.addRoute(
+            Method::Get,
+            "/agent",
+            [](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
+            {
+                if (request->onAuthenticated)
+                {
+                    request->onAuthenticated();
+                }
+                responder->send(HttpResponse::json(200, R"({"status":"ok"})"));
+            },
+            /*countAgainstBudget=*/false);
+    }
+} // namespace
+
+// At the per-source cap a newcomer is no longer always the one refused: a handshake of its address
+// that has been in progress for over a second gives way to it.
+TEST(HandshakeGuardTest, AtThePerSourceCapAnOldHandshakeGivesWayToANewClient)
+{
+    TempCert cert;
+    auto server = makeHttpServer();
+    addHealthRoute(*server);
+
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
+    config.readTimeoutSec = 60; // nothing here may be closed by the deadline
+    config.maxParallelConnections = 16;
+    config.maxHandshakesPerSource = 2;
+    ASSERT_NO_THROW(server->start(config));
+
+    std::vector<std::unique_ptr<StalledConnection>> stalled;
+    for (int i = 0; i < 2; ++i)
+    {
+        stalled.push_back(std::make_unique<StalledConnection>(config.port));
+    }
+    ASSERT_TRUE(eventually([&] { return server->diagnostics().connectionsHandshaking == 2U; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds {1100});
+
+    const auto response = remoted::test::sendGetRequest(config.port, "/");
+    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
+
+    const auto d = server->diagnostics();
+    EXPECT_EQ(d.handshakeEvictedPerSourceTotal, 1U);
+    EXPECT_EQ(d.handshakeRejectedPerSourceTotal, 0U);
+    EXPECT_EQ(d.handshakeTimeoutsTotal, 0U);
+    // Which of the two the server accepted first is its own business: exactly one gave way.
+    std::size_t closedByServer = 0;
+    for (auto& connection : stalled)
+    {
+        closedByServer += connection->closedByPeer(std::chrono::milliseconds {200}) ? 1U : 0U;
+    }
+    EXPECT_EQ(closedByServer, 1U);
+
+    for (auto& connection : stalled)
+    {
+        connection->close();
+    }
+    server->stop();
+}
+
+// Every slot taken in one burst by connections that never speak: nothing is old enough when the last
+// slot goes, and no further accept comes to look again. The ceiling is looked at again by itself.
+TEST(HandshakeGuardTest, AFullCeilingOfSilentConnectionsMakesRoom)
+{
+    TempCert cert;
+    auto server = makeHttpServer();
+    addHealthRoute(*server);
+
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
+    config.readTimeoutSec = 60; // nothing here may be closed by the deadline
+    config.maxParallelConnections = 4;
+    config.maxHandshakesPerSource = 0;
+    ASSERT_NO_THROW(server->start(config));
+
+    std::vector<std::unique_ptr<StalledConnection>> stalled;
+    for (int i = 0; i < 4; ++i)
+    {
+        stalled.push_back(std::make_unique<StalledConnection>(config.port));
+    }
+    ASSERT_TRUE(eventually([&] { return server->diagnostics().connectionsOpen == 4U; }));
+
+    auto honest =
+        std::async(std::launch::async, [port = config.port] { return remoted::test::sendGetRequest(port, "/"); });
+    const auto status = honest.wait_for(std::chrono::seconds {5});
+    for (auto& connection : stalled)
+    {
+        connection->close(); // unblocks the honest request even when nothing made room
+    }
+    const auto response = honest.get();
+
+    ASSERT_EQ(status, std::future_status::ready) << "silent connections kept every slot";
+    EXPECT_NE(response.find(" 200 "), std::string::npos) << response;
+    const auto d = server->diagnostics();
+    EXPECT_GE(d.connectionsEvictedUnauthenticatedTotal, 1U);
+    EXPECT_EQ(d.handshakeTimeoutsTotal, 0U);
+
+    server->stop();
+}
+
+// Connections that completed the handshake and never sent a valid request give way too; the one an
+// agent authenticated on does not, however old it is.
+TEST(HandshakeGuardTest, AnAuthenticatedConnectionOutlivesTheSilentOnes)
+{
+    TempCert cert;
+    auto server = makeHttpServer();
+    addHealthRoute(*server);
+    addAgentRoute(*server);
+
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
+    config.readTimeoutSec = 60; // nothing here may be closed for being idle
+    config.maxParallelConnections = 4;
+    config.maxHandshakesPerSource = 0;
+    ASSERT_NO_THROW(server->start(config));
+
+    TlsConnection agent {config.port};
+    ASSERT_TRUE(agent.connected());
+    ASSERT_NE(agent.get("/agent").find(" 200 "), std::string::npos);
+    EXPECT_TRUE(eventually([&] { return server->diagnostics().connectionsUnauthenticated == 0U; }));
+
+    std::vector<std::unique_ptr<TlsConnection>> silent;
+    for (int i = 0; i < 3; ++i)
+    {
+        silent.push_back(std::make_unique<TlsConnection>(config.port));
+        ASSERT_TRUE(silent.back()->connected());
+    }
+    ASSERT_TRUE(eventually([&] { return server->diagnostics().connectionsOpen == 4U; }));
+    EXPECT_EQ(server->diagnostics().connectionsUnauthenticated, 3U);
+
+    // Every slot is taken. The silent ones are over their half and get old enough within a second.
+    ASSERT_TRUE(eventually([&] { return server->diagnostics().connectionsEvictedUnauthenticatedTotal >= 1U; }))
+        << "no silent connection was closed";
+    EXPECT_TRUE(eventually(
+        [&]
+        {
+            return std::any_of(silent.begin(),
+                               silent.end(),
+                               [](auto& connection)
+                               { return connection->closedByPeer(std::chrono::milliseconds {50}); });
+        }))
+        << "no silent connection saw the server close it";
+
+    const auto fresh = remoted::test::sendGetRequest(config.port, "/");
+    EXPECT_NE(fresh.find(" 200 "), std::string::npos) << fresh;
+    EXPECT_NE(agent.get("/agent").find(" 200 "), std::string::npos) << "the agent's connection was closed";
 
     server->stop();
 }

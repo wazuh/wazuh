@@ -44,17 +44,37 @@
  * of a server run. They restart with a new server, which is why start() calls reset(): no notice of the
  * previous run can arrive once it has stopped, because stop() joins the I/O threads first.
  *
- * Thread safety: every method may be called from any I/O thread; one mutex guards the tables. The
- * cost is one lock per connection event, never per request.
+ * MAKING ROOM. A limit that only refuses is held by whoever got there first. So the ledger also knows,
+ * for every connection, when it was accepted, whether a request on it ever carried a valid bearer, and
+ * how to close it (a handle the transport registers). When a new connection finds a limit reached, the
+ * oldest connection that never authenticated is closed to make room -- but only one that has been open
+ * for EVICTION_MIN_AGE or more: an honest connection authenticates well inside that time, so many agents
+ * connecting at once never close each other, and with nothing old enough the limit behaves as it always
+ * did. Two limits work this way:
+ *
+ * - The per-source cap: the source's oldest handshake is closed and the newcomer admitted.
+ * - The connection ceiling (max_parallel_connections): connections that have not authenticated may hold
+ *   half of it, and when they hold more, or every slot is taken, the oldest of them is closed. RESTinio
+ *   stops accepting at the ceiling, so this is decided by the connection that takes a slot -- and,
+ *   when nothing was old enough then, again a moment later (makeRoom()): with every slot taken no
+ *   further connection would come to ask.
+ *
+ * Thread safety: every method may be called from any thread; one mutex guards the tables. The cost is
+ * one lock per connection event, plus one per request that authenticated (markAuthenticated()).
  *
  * Deliberately RESTinio- and asio-free, so it is unit-tested without a socket.
  */
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace remoted::http
 {
@@ -65,6 +85,10 @@ namespace remoted::http
         std::size_t handshaking {0};              ///< Of those, how many have not finished the TLS handshake.
         std::uint64_t timeoutsTotal {0};          ///< Handshakes closed by the deadline (cumulative).
         std::uint64_t rejectedPerSourceTotal {0}; ///< Connections refused by the per-source cap (cumulative).
+        std::size_t unauthenticated {0};          ///< Open connections no request has authenticated on.
+        std::uint64_t evictedPerSourceTotal {0};  ///< Handshakes closed to admit another of their source.
+        /// Connections that never authenticated, closed to make room under the ceiling (cumulative).
+        std::uint64_t evictedUnauthenticatedTotal {0};
     };
 
     class HandshakeLedger final
@@ -104,12 +128,55 @@ namespace remoted::http
             std::uint64_t m_ticket {0};
         };
 
+        using TimePoint = std::chrono::steady_clock::time_point;
+        /// Where the ledger reads the time from; tests inject their own.
+        using Clock = std::function<TimePoint()>;
+        /// Closes one connection. Called without the ledger's mutex held, from any thread; it must
+        /// not block and must tolerate the connection being gone already.
+        using CloseHandle = std::function<void()>;
+
+        /// A connection younger than this is never closed to make room for another.
+        static constexpr std::chrono::seconds EVICTION_MIN_AGE {1};
+        /// How many connections one accept may close under the ceiling.
+        static constexpr std::size_t MAX_EVICTIONS_PER_ACCEPT {4};
+        /// The shortest wait before the ceiling is looked at again.
+        static constexpr std::chrono::milliseconds MIN_RECHECK_DELAY {100};
+
+        /// What making room under the ceiling came to.
+        struct Room
+        {
+            /// The connections closed to make room. The caller invokes each handle, once.
+            std::vector<CloseHandle> evicted;
+            /// Not zero when the ceiling is still exceeded and the oldest connection that could be
+            /// closed is too young: the caller calls makeRoom() after this long. Asked of one caller
+            /// at a time; reset() forgets a call that never came.
+            std::chrono::milliseconds recheckAfter {0};
+        };
+
+        /// What admit() decided for a new connection.
+        struct Admission : Room
+        {
+            /// The share of the handshake; empty when the connection was refused (see beginHandshake()).
+            Share share;
+        };
+
+        HandshakeLedger() = default;
+        /// @param clock Replaces std::chrono::steady_clock (tests).
+        explicit HandshakeLedger(Clock clock);
+
         /**
          * @brief Sets the per-source cap on connections in the handshake. 0 disables it.
          *
          * Takes effect for the handshakes that start afterwards; the ones in progress keep counting.
          */
         void setMaxPerSource(std::size_t maxPerSource);
+
+        /**
+         * @brief Sets the connection ceiling the open connections are held against. 0 disables it.
+         *
+         * Connections that have not authenticated may hold half of it (at least one slot).
+         */
+        void setMaxConnections(std::size_t maxConnections);
 
         /**
          * @brief Forgets every connection (the counters are kept). Called when a new server run starts.
@@ -132,8 +199,41 @@ namespace remoted::http
          */
         [[nodiscard]] Share beginHandshake(std::uint64_t connectionId, const std::string& source);
 
+        /**
+         * @brief beginHandshake() for a connection that can be closed, making room when a limit is reached.
+         *
+         * @param close How to close this connection, kept until it authenticates or closes. A
+         *              connection registered without one is never chosen.
+         * @return The share, as beginHandshake() returns it, and the handles of the connections that
+         *         were chosen to be closed: the source's oldest handshake when its cap was reached,
+         *         and the oldest connections that never authenticated when they exceed their half of
+         *         the ceiling or every slot is taken. Only connections open for EVICTION_MIN_AGE are
+         *         chosen; with none, the cap refuses the newcomer and the ceiling does nothing.
+         */
+        [[nodiscard]] Admission admit(std::uint64_t connectionId, const std::string& source, CloseHandle close);
+
+        /**
+         * @brief Looks at the ceiling again, with no new connection: closes every connection that never
+         *        authenticated, oldest first, while they exceed their half or every slot is taken.
+         */
+        [[nodiscard]] Room makeRoom();
+
+        /**
+         * @brief A request on the connection carried a valid bearer: it is never closed to make room.
+         *
+         * Unknown ids and repeated calls are no-ops.
+         */
+        void markAuthenticated(std::uint64_t connectionId);
+
         /// The deadline closed a handshake.
         void recordTimeout();
+
+        /**
+         * @brief The deadline is closing this connection's handshake: it is counted, and the connection
+         *        is not chosen to make room afterwards. One that was already chosen stays counted as
+         *        that, and is not counted here.
+         */
+        void recordTimeout(std::uint64_t connectionId);
 
         /**
          * @brief The connection closed. Uncounts it, and releases its handshake if it closed in the
@@ -148,7 +248,28 @@ namespace remoted::http
         struct Entry
         {
             std::uint64_t ticket {0}; ///< The connection's handshake while it may be in progress; 0 when none.
+            std::uint64_t order {0};  ///< Position in m_unauthenticated; 0 when it is not there.
+            TimePoint acceptedAt {};
+            CloseHandle close;    ///< Empty once taken, and for a connection that cannot be closed.
+            bool closing {false}; ///< Refused, or chosen to be closed: its slot is about to be free.
         };
+
+        struct Handshake
+        {
+            std::string source;
+            std::uint64_t connectionId {0};
+        };
+
+        using Connections = std::unordered_map<std::uint64_t, Entry>;
+
+        TimePoint now() const;
+        /// Caller holds m_mutex. Whether the connection may be closed to make room at `at`.
+        bool evictable(const Entry& entry, TimePoint at) const;
+        /// Caller holds m_mutex. Takes the connection's handle and counts it as closing.
+        CloseHandle evictLocked(Entry& entry);
+        /// Caller holds m_mutex. Closes the oldest unauthenticated connections, `limit` at most, while
+        /// they exceed their share or every slot is taken. `newcomer`, when not null, is never chosen.
+        void makeRoomLocked(const std::uint64_t* newcomer, TimePoint at, std::size_t limit, Room& room);
 
         /// Caller holds m_mutex. Gives the handshake's unit back if it is still in progress.
         void releaseLocked(std::uint64_t ticket);
@@ -157,14 +278,25 @@ namespace remoted::http
         void release(std::uint64_t ticket);
 
         mutable std::mutex m_mutex;
+        Clock m_clock;
         std::size_t m_maxPerSource {0};
+        std::size_t m_maxConnections {0};
+        std::size_t m_maxUnauthenticated {0};
         /// Every open connection, by RESTinio id.
-        std::unordered_map<std::uint64_t, Entry> m_connections;
+        Connections m_connections;
         /// Every handshake in progress, by ticket, with its source. Tickets are never reused, not even
         /// across reset(), so a share can only ever release the handshake it was taken for.
-        std::unordered_map<std::uint64_t, std::string> m_handshakes;
-        std::unordered_map<std::string, std::size_t> m_perSource;
+        std::unordered_map<std::uint64_t, Handshake> m_handshakes;
+        /// The handshakes in progress of each source, oldest first (tickets grow with time).
+        std::unordered_map<std::string, std::set<std::uint64_t>> m_perSource;
+        /// The open connections that never authenticated and are not closing, oldest first, by order.
+        std::map<std::uint64_t, std::uint64_t> m_unauthenticated;
+        std::size_t m_closing {0};     ///< Entries with `closing` set.
+        bool m_recheckPending {false}; ///< A caller was asked to call makeRoom() and has not yet.
         std::uint64_t m_nextTicket {1};
+        std::uint64_t m_nextOrder {1};
+        std::uint64_t m_evictedPerSourceTotal {0};
+        std::uint64_t m_evictedUnauthenticatedTotal {0};
         std::uint64_t m_timeoutsTotal {0};
         std::uint64_t m_rejectedPerSourceTotal {0};
     };

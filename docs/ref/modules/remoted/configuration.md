@@ -1310,6 +1310,14 @@ Maximum simultaneous HTTPS connections.
   never completes the handshake keeps it for at most
   [`remoted.http_read_timeout`](#remotedhttp_read_timeout), and one address can hold at most
   [`remoted.max_handshakes_per_source`](#remotedmax_handshakes_per_source) slots that way.
+- **Note:** Connections on which no request has carried a valid agent token yet (in the handshake,
+  idle, or only used for `GET /`, `GET /cacerts` or `POST /enroll`) may hold half of this value. When
+  they hold more, or every slot is taken, the oldest of them that has been open for over a second is
+  disconnected to make room, so idle connections cannot keep agents out. A connection an agent has
+  authenticated on is never disconnected this way, and neither is one younger than a second: many
+  agents connecting at once wait, as before. See `remoted.server.connections.unauthenticated` and
+  `remoted.server.connections.evicted_unauthenticated.total` in
+  [`GET /metrics`](metrics.md#public-transport-backpressure--remotedserverbudget).
 - **Note:** Bounds the read-phase memory peak (~`max_parallel_connections` × `max_body_size`). Also
   the only bound on concurrent streamed responses (`POST /download`): chunked output rearms
   `remoted.http_write_timeout` per chunk and there is no per-stream limiter, so a fast reader holds
@@ -1323,7 +1331,8 @@ Maximum simultaneous HTTPS connections.
 #### remoted.max_handshakes_per_source
 
 Maximum connections from one address that may be in the TLS handshake at once. One more from that
-address is disconnected as soon as it is accepted.
+address is disconnected as soon as it is accepted, unless the oldest handshake of that address has
+been in progress for over a second: then that one is disconnected and the new connection goes on.
 
 - **Default value:** `32`
 - **Allowed values:** Integer from `0` to `65536` (`0` disables the cap)

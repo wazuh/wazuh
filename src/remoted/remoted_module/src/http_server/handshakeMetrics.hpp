@@ -29,6 +29,13 @@ namespace remoted::http::metrics
     constexpr auto METRIC_HANDSHAKE_TIMEOUTS {"remoted.server.handshake.timeouts.total"};
     /// Counter: connections closed at once by the per-source cap (remoted.max_handshakes_per_source).
     constexpr auto METRIC_HANDSHAKE_REJECTED_PER_SOURCE {"remoted.server.handshake.rejected_per_source.total"};
+    /// Gauge: open connections on which no request has authenticated (a subset of connections.open).
+    constexpr auto METRIC_CONNECTIONS_UNAUTHENTICATED {"remoted.server.connections.unauthenticated"};
+    /// Counter: handshakes closed to admit another from the same address.
+    constexpr auto METRIC_HANDSHAKE_EVICTED_PER_SOURCE {"remoted.server.handshake.evicted_per_source.total"};
+    /// Counter: connections that never authenticated, closed to make room under the connection ceiling.
+    constexpr auto METRIC_CONNECTIONS_EVICTED_UNAUTHENTICATED {
+        "remoted.server.connections.evicted_unauthenticated.total"};
 } // namespace remoted::http::metrics
 
 #endif // _REMOTED_HTTP_HANDSHAKE_METRICS_HPP
