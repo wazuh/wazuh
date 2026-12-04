@@ -89,6 +89,20 @@ namespace invsync::metrics
     constexpr auto CASE_STASH_ENTRIES {"sync.case_stash.entries"};
     constexpr auto CASE_STASH_BYTES {"sync.case_stash.bytes"};
     constexpr auto CASE_STASH_EXPIRED {"sync.case_stash.expired"};
+    /// Upserts that carried a kept value, by their item's result (registered by every inventory adapter): created with
+    /// it (applied); written over an existing document, which keeps what it has (settled); written without it because
+    /// the document did not fit with it, or refused by the indexer for size (skipped). Each one drops its entry.
+    constexpr auto CASE_STASH_RESTORES_APPLIED {"sync.case_stash.restores.applied"};
+    constexpr auto CASE_STASH_RESTORES_SETTLED {"sync.case_stash.restores.settled"};
+    constexpr auto CASE_STASH_RESTORES_SKIPPED {"sync.case_stash.restores.skipped"};
+    constexpr auto CASE_STASH_RESTORES_APPLIED_DESCRIPTION {
+        "Inventory upserts that created their document with the wazuh.case annotation kept across a clean"};
+    constexpr auto CASE_STASH_RESTORES_SETTLED_DESCRIPTION {
+        "Inventory upserts that carried a kept wazuh.case annotation and found their document present (it keeps "
+        "its own)"};
+    constexpr auto CASE_STASH_RESTORES_SKIPPED_DESCRIPTION {
+        "Kept wazuh.case annotations given up because their document did not fit with them or the indexer refused "
+        "it for size"};
 
     // -- transport diagnostics (pull metrics over IUdsHttpServer::diagnostics(), U10) --------
     constexpr auto SERVER_BUDGET_AVAILABLE_BYTES {"server.budget.available.bytes"};

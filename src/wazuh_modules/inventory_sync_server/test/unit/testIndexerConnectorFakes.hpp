@@ -260,6 +260,24 @@ namespace invsync::test
         /// (the fake sync factory records them). Guarded by m_mutex.
         std::vector<std::string> m_syncTags;
         std::vector<std::size_t> m_syncCaps;
+        /// The stash and the metrics manager of the AdapterOptions each sync connector was built with, in build order
+        /// (beside m_syncTags). Guarded by m_mutex.
+        std::vector<std::shared_ptr<invsync::sync::CaseStash>> m_syncStashes;
+        std::vector<std::shared_ptr<wazuh::metrics::IManager>> m_syncMetrics;
+        /// One bulkIndexRestoring() received by a sync fake: what it was given and the fake's tag.
+        struct RestoringCall
+        {
+            std::string id;
+            std::string index;
+            std::string data;
+            std::string version;
+            std::string agentId;
+            std::string tag;
+            indexer::UnchangedDocument unchanged {indexer::UnchangedDocument::Write};
+        };
+        /// Every bulkIndexRestoring() the sync fakes received, in call order (each one is also recorded as the
+        /// bulkIndex() it performs). Guarded by m_mutex.
+        std::vector<RestoringCall> m_restoringOps;
         /// (connector tag, id, index) of every bulkDelete() a tagged sync fake received, in call order: which
         /// worker's connector a delete reached. Guarded by m_mutex.
         std::vector<std::tuple<std::string, std::string, std::string>> m_taggedDeletes;
@@ -408,9 +426,43 @@ namespace invsync::test
 
         void recordSyncBuild(const std::string& tag, std::size_t capBytes)
         {
+            recordSyncBuild(tag, capBytes, nullptr, nullptr);
+        }
+
+        void recordSyncBuild(const std::string& tag,
+                             std::size_t capBytes,
+                             std::shared_ptr<invsync::sync::CaseStash> caseStash,
+                             std::shared_ptr<wazuh::metrics::IManager> metrics)
+        {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_syncTags.push_back(tag);
             m_syncCaps.push_back(capBytes);
+            m_syncStashes.push_back(std::move(caseStash));
+            m_syncMetrics.push_back(std::move(metrics));
+        }
+
+        std::vector<std::shared_ptr<invsync::sync::CaseStash>> syncStashes()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_syncStashes;
+        }
+
+        std::vector<std::shared_ptr<wazuh::metrics::IManager>> syncMetrics()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_syncMetrics;
+        }
+
+        void recordRestoringOp(RestoringCall call)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_restoringOps.push_back(std::move(call));
+        }
+
+        std::vector<RestoringCall> restoringOps()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_restoringOps;
         }
 
         std::vector<std::string> syncTags()
@@ -695,6 +747,35 @@ namespace invsync::test
                 m_events->recordSyncOp(
                     "bulkIndex", std::string {id}, std::string {index}, std::string {data}, std::string {version});
                 m_events->recordUnchanged(unchanged);
+            }
+        }
+
+        /// Recorded in ConnectorEvents::m_restoringOps, then performed as the matching bulkIndex() (its tuple, its
+        /// failure injection).
+        void bulkIndexRestoring(std::string_view id,
+                                std::string_view index,
+                                std::string_view data,
+                                std::string_view version,
+                                std::string_view agentId,
+                                indexer::UnchangedDocument unchanged = indexer::UnchangedDocument::Write) override
+        {
+            if (m_events)
+            {
+                m_events->recordRestoringOp({std::string {id},
+                                             std::string {index},
+                                             std::string {data},
+                                             std::string {version},
+                                             std::string {agentId},
+                                             m_tag,
+                                             unchanged});
+            }
+            if (version.empty())
+            {
+                bulkIndex(id, index, data);
+            }
+            else
+            {
+                bulkIndex(id, index, data, version, unchanged);
             }
         }
 
@@ -1109,7 +1190,7 @@ namespace invsync::test
                      const std::string& tag) -> std::unique_ptr<invsync::indexer::IIndexerConnectorSync>
             {
                 events->m_syncBuilds.fetch_add(1);
-                events->recordSyncBuild(tag, options.capBytes);
+                events->recordSyncBuild(tag, options.capBytes, options.caseStash, options.metrics);
                 return std::make_unique<FakeIndexerConnectorSync>(events, "sync", tag);
             });
 

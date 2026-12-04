@@ -8,8 +8,10 @@
  * Foundation.
  */
 
+#include "common/metricNames.hpp"
 #include "inventorySyncServerTestHooks.hpp"
 #include "inventory_sync_server.h"
+#include "sync/caseStash.hpp"
 
 #include "testIndexerConnectorFakes.hpp"
 #include "testLogRecorder.hpp"
@@ -794,4 +796,151 @@ TEST(StatefulEndpointE2E, OneCaseStashAcrossStartRetryAndStop)
                   statefulRequest(deleteOf("doc-9", invsync::test::fb::Option_VDFirst)),
                   events->m_scanEntered,
                   "scan-lane worker held");
+}
+
+// ---- The resend after a clean, through the facade's wiring ------------------------------------------------------
+
+namespace
+{
+    constexpr auto PACKAGES {"wazuh-states-inventory-packages"};
+    constexpr auto RESENT_ID {"test-cluster_001_doc-1"};
+    constexpr auto KEPT_CASE {R"({"status":"open"})"};
+
+    /// What the session processor stages for @p data in a session of the builder's defaults (SessionSpec {}): the
+    /// document with the authoritative `wazuh.*` overlay, built here independently of the processor.
+    std::string overlaid(const std::string& data)
+    {
+        auto document = nlohmann::json::parse(data);
+        auto& agent = document["wazuh"]["agent"];
+        agent["id"] = "001";
+        agent["name"] = "agent-one";
+        agent["version"] = "v5.0.0";
+        agent["groups"] = nlohmann::json::array({"default"});
+        agent["host"]["architecture"] = "x86_64";
+        agent["host"]["hostname"] = "host-one";
+        agent["host"]["os"] = {{"name", "Ubuntu"}, {"platform", "ubuntu"}, {"type", "linux"}, {"version", "22.04"}};
+        document["wazuh"]["cluster"]["name"] = "test-cluster";
+        return document.dump();
+    }
+
+    /// Starts the module on fakes with two pipeline workers and one scan-lane worker (fake scanner).
+    std::string startWithBothLanes(const std::shared_ptr<invsync::test::ConnectorEvents>& events, const char* tag)
+    {
+        invsync::test::installFakeVdScanner(events);
+        LogRecorder::clear();
+        const auto path = uniqueSocketPath(tag);
+        auto config = makeConfig(path);
+        config.sync_workers = 2;
+        config.vd_workers = 1;
+        EXPECT_EQ(0, inventory_sync_server_start(testLogCallback, &config));
+        EXPECT_TRUE(LogRecorder::waitForMessageContaining("listening on"));
+        return path;
+    }
+
+    /**
+     * A clean whose scripted capture feeds one value, then a delta upserting that document through @p option's
+     * lane: it reaches a connector whose tag starts with @p tagPrefix as bulkIndexRestoring() with the agent; once
+     * the stash is empty, an upsert takes today's call.
+     */
+    void resendAfterClean(const std::string& path,
+                          const std::shared_ptr<invsync::test::ConnectorEvents>& events,
+                          invsync::test::fb::Option option,
+                          const std::string& tagPrefix)
+    {
+        const auto stash = invsync::test_hooks::caseStashForTests();
+        ASSERT_NE(nullptr, stash);
+        ASSERT_TRUE(stash->empty());
+
+        using End = invsync::indexer::CaptureResult::End;
+        events->scriptCapture(PACKAGES, {End::Complete, {{RESENT_ID, KEPT_CASE}}, {}, {}});
+        auto response = wazuh::uds_http::test::sendRaw(
+            path, statefulRequest(invsync::test::buildCleansSession(SessionSpec {}, {PACKAGES})));
+        ASSERT_EQ(200, response.status) << response.body;
+        const auto kept = stash->find("001", PACKAGES, RESENT_ID);
+        ASSERT_TRUE(kept.has_value()) << "the clean kept nothing";
+        EXPECT_EQ(KEPT_CASE, kept->value);
+
+        SessionSpec spec;
+        spec.option = option;
+        const auto delta = invsync::test::buildSyncDataSession(spec, {ValueSpec {}});
+        response = wazuh::uds_http::test::sendRaw(path, statefulRequest(delta));
+        ASSERT_EQ(200, response.status) << response.body;
+        auto restoring = events->restoringOps();
+        ASSERT_EQ(1U, restoring.size());
+        EXPECT_EQ(RESENT_ID, restoring[0].id);
+        EXPECT_EQ(PACKAGES, restoring[0].index);
+        EXPECT_EQ("001", restoring[0].agentId);
+        EXPECT_EQ("", restoring[0].version);
+        EXPECT_EQ(overlaid(ValueSpec {}.data), restoring[0].data) << "not the overlaid document";
+        EXPECT_EQ(0U, restoring[0].tag.rfind(tagPrefix, 0)) << restoring[0].tag;
+
+        stash->clear();
+        response = wazuh::uds_http::test::sendRaw(path, statefulRequest(delta));
+        ASSERT_EQ(200, response.status) << response.body;
+        EXPECT_EQ(1U, events->restoringOps().size()) << "an upsert while the stash is empty took the restoring call";
+        // The lane records its scan after the write: the last upsert is what is looked at.
+        const auto ops = events->syncOps();
+        const auto upsert =
+            std::find_if(ops.rbegin(), ops.rend(), [](const auto& op) { return std::get<0>(op) == "bulkIndex"; });
+        ASSERT_NE(ops.rend(), upsert);
+        EXPECT_EQ(RESENT_ID, std::get<1>(*upsert));
+    }
+} // namespace
+
+/// Every adapter the facade builds gets its stash and its metrics registry; a clean that captures, then the resend
+/// through the pipeline, reaches a `w*` connector as the restoring call.
+TEST_F(StatefulEndpointE2ETest, ResendAfterACleanCarriesTheAnnotation)
+{
+    inventory_sync_server_stop();
+    m_events = invsync::test::installAlwaysAvailableFakeIndexers();
+    const auto path = startWithBothLanes(m_events, "resend");
+
+    const auto stash = invsync::test_hooks::caseStashForTests();
+    const auto tags = m_events->syncTags();
+    const auto stashes = m_events->syncStashes();
+    const auto registries = m_events->syncMetrics();
+    ASSERT_EQ(tags.size(), stashes.size());
+    ASSERT_EQ(tags.size(), registries.size());
+    for (const auto* tag : {"w0", "w1", "vd0"})
+    {
+        SCOPED_TRACE(tag);
+        const auto at = std::find(tags.begin(), tags.end(), tag);
+        ASSERT_NE(tags.end(), at) << "the factory was never asked for this connector";
+        const auto index = static_cast<std::size_t>(std::distance(tags.begin(), at));
+        EXPECT_EQ(stash, stashes[index]) << "not the facade's stash";
+        ASSERT_NE(nullptr, registries[index]);
+        EXPECT_EQ(registries.front(), registries[index]) << "not one registry for every connector";
+    }
+
+    // The registry the adapters count in is the one the facade's /metrics serves.
+    registries.front()
+        ->getOrCreateCounter(invsync::metrics::CASE_STASH_RESTORES_APPLIED,
+                             invsync::metrics::CASE_STASH_RESTORES_APPLIED_DESCRIPTION,
+                             "count")
+        ->add(0);
+    const auto metrics = wazuh::uds_http::test::sendRaw(
+        path, "GET /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    EXPECT_EQ(200, metrics.status) << metrics.body;
+    EXPECT_NE(std::string::npos, metrics.body.find(invsync::metrics::CASE_STASH_RESTORES_APPLIED)) << metrics.body;
+
+    resendAfterClean(path, m_events, invsync::test::fb::Option_Sync, "w");
+}
+
+/// The same resend through the scan lane: a VD delta reaches a `vd*` connector as the restoring call.
+TEST(VdScanLaneTest, RestoringUpsertThroughTheLane)
+{
+    const auto events = invsync::test::installAlwaysAvailableFakeIndexers();
+    struct Stop
+    {
+        ~Stop()
+        {
+            inventory_sync_server_stop();
+            invsync::test::resetIndexerConnectorFactoriesToProduction();
+        }
+    } stop;
+    const auto path = startWithBothLanes(events, "resendlane");
+    resendAfterClean(path, events, invsync::test::fb::Option_VDFirst, "vd");
+    const auto ops = events->syncOps();
+    EXPECT_GE(std::count_if(ops.begin(), ops.end(), [](const auto& op) { return std::get<0>(op) == "scan"; }), 1)
+        << "the VD delta did not go through the scanner";
 }

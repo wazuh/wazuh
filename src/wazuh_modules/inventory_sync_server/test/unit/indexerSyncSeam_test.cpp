@@ -32,6 +32,7 @@
  */
 
 using invsync::indexer::IIndexerConnectorSync;
+using invsync::indexer::UnchangedDocument;
 using invsync::test::ConnectorEvents;
 using invsync::test::FakeIndexerConnectorSync;
 
@@ -171,4 +172,105 @@ TEST(IndexerSyncSeamTest, DestructionIsRecordedForTeardownOrdering)
         FakeIndexerConnectorSync fake {events, "sync"};
     }
     EXPECT_EQ(std::vector<std::string> {"sync"}, events->destroyed());
+}
+
+namespace
+{
+    /// A connector that keeps the seam's default bulkIndexRestoring(): only the two bulkIndex() overloads record.
+    class DefaultRestoringConnector final : public IIndexerConnectorSync
+    {
+    public:
+        bool isAvailable() const override
+        {
+            return true;
+        }
+
+        void bulkIndex(std::string_view id, std::string_view index, std::string_view data) override
+        {
+            calls.emplace_back(std::string {id}, std::string {index}, std::string {data}, std::string {"<none>"});
+        }
+
+        void bulkIndex(std::string_view id,
+                       std::string_view index,
+                       std::string_view data,
+                       std::string_view version,
+                       UnchangedDocument unchanged) override
+        {
+            calls.emplace_back(std::string {id},
+                               std::string {index},
+                               std::string {data},
+                               std::string {version} + (unchanged == UnchangedDocument::Skip ? "+skip" : ""));
+        }
+
+        void bulkDelete(std::string_view, std::string_view) override {}
+
+        void deleteByQuery(const std::string&, const std::string&, const std::string&) override {}
+
+        void executeUpdateByQuery(const std::vector<std::string>&, const nlohmann::json&) override {}
+
+        nlohmann::json executeSearchQuery(const std::string&, const nlohmann::json&) override
+        {
+            return {};
+        }
+
+        void flush() override {}
+
+        std::vector<std::tuple<std::string, std::string, std::string, std::string>> calls;
+    };
+} // namespace
+
+/// The restoring upsert through the interface: by default it is the matching bulkIndex(); the fake records it apart,
+/// with the agent and its tag, and then performs that bulkIndex(), whose tuple is today's.
+TEST(IndexerSyncSeamTest, RestoringUpsertThroughTheInterface)
+{
+    DefaultRestoringConnector plain;
+    IIndexerConnectorSync& defaultSeam = plain;
+    defaultSeam.bulkIndexRestoring("id-1", "idx-a", R"({"k":1})", "", "001");
+    defaultSeam.bulkIndexRestoring("id-2", "idx-a", "{}", "7", "001");
+    defaultSeam.bulkIndexRestoring("id-3", "idx-a", "{}", "7", "001", UnchangedDocument::Skip);
+    defaultSeam.bulkIndexRestoring("id-4", "idx-a", "{}", "", "001", UnchangedDocument::Skip);
+    using Call = std::tuple<std::string, std::string, std::string, std::string>;
+    const std::vector<Call> expectedDefault {Call {"id-1", "idx-a", R"({"k":1})", "<none>"},
+                                             Call {"id-2", "idx-a", "{}", "7"},
+                                             Call {"id-3", "idx-a", "{}", "7+skip"},
+                                             Call {"id-4", "idx-a", "{}", "<none>"}};
+    EXPECT_EQ(expectedDefault, plain.calls)
+        << "the default is the unversioned overload for an empty version; only a versioned upsert carries the choice";
+
+    auto events = std::make_shared<ConnectorEvents>();
+    FakeIndexerConnectorSync fake {events, "sync", "w1"};
+    IIndexerConnectorSync& seam = fake;
+    seam.bulkIndexRestoring("id-1", "idx-a", R"({"k":1})", "", "001");
+    seam.bulkIndexRestoring("id-2", "idx-a", "{}", "7", "002");
+
+    const auto restoring = events->restoringOps();
+    ASSERT_EQ(2U, restoring.size());
+    EXPECT_EQ("id-1", restoring[0].id);
+    EXPECT_EQ("idx-a", restoring[0].index);
+    EXPECT_EQ(R"({"k":1})", restoring[0].data);
+    EXPECT_EQ("", restoring[0].version);
+    EXPECT_EQ("001", restoring[0].agentId);
+    EXPECT_EQ("w1", restoring[0].tag);
+    EXPECT_EQ("7", restoring[1].version);
+    EXPECT_EQ("002", restoring[1].agentId);
+
+    const auto ops = events->syncOps();
+    ASSERT_EQ(2U, ops.size());
+    EXPECT_EQ(std::make_tuple(std::string {"bulkIndex"},
+                              std::string {"id-1"},
+                              std::string {"idx-a"},
+                              std::string {R"({"k":1})"},
+                              std::string {}),
+              ops[0]);
+    EXPECT_EQ(std::make_tuple(std::string {"bulkIndex"},
+                              std::string {"id-2"},
+                              std::string {"idx-a"},
+                              std::string {"{}"},
+                              std::string {"7"}),
+              ops[1]);
+
+    // bulkIndex()'s failure injection applies to the restoring call as well.
+    events->m_syncThrowOn = "bulkIndex";
+    EXPECT_ANY_THROW(seam.bulkIndexRestoring("id-3", "idx-a", "{}", "", "001"));
+    EXPECT_EQ(2U, events->syncOps().size());
 }

@@ -159,6 +159,34 @@ namespace invsync::indexer
                                std::string_view version,
                                UnchangedDocument unchanged) = 0;
 
+        /**
+         * @brief The same upsert of a document of @p agentId, which may also give back the annotation kept for it
+         *        across a clean: a connector that holds such a value writes it only if this write creates the
+         *        document.
+         *
+         * @param version Empty for an unversioned upsert, else as bulkIndex()'s.
+         * @param unchanged As bulkIndex()'s, for a versioned upsert; an unversioned one has no such choice.
+         *
+         * Default: the matching bulkIndex() (@p agentId unused).
+         */
+        virtual void bulkIndexRestoring(std::string_view id,
+                                        std::string_view index,
+                                        std::string_view data,
+                                        std::string_view version,
+                                        std::string_view agentId,
+                                        UnchangedDocument unchanged = UnchangedDocument::Write)
+        {
+            static_cast<void>(agentId);
+            if (version.empty())
+            {
+                bulkIndex(id, index, data);
+            }
+            else
+            {
+                bulkIndex(id, index, data, version, unchanged);
+            }
+        }
+
         /// @brief Stages a delete operation into the connector's bulk buffer.
         virtual void bulkDelete(std::string_view id, std::string_view index) = 0;
 
