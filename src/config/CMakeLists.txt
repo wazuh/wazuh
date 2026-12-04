@@ -67,7 +67,7 @@ endif()
 
 target_link_libraries(config PUBLIC wazuhext wazuh wazuh_modulesd_lib)
 
-# Manager configuration (etc/wazuh-manager.conf): w_mconf_*() wraps the C++ static library
+# Manager configuration (etc/wazuh-manager.yml): w_mconf_*() wraps the C++ static library
 # manager_config, so every C executable that links `config` must link with the C++ driver
 # (LINKER_LANGUAGE CXX). Never on agent targets.
 if(NOT ("${TARGET}" STREQUAL "agent" OR "${TARGET}" STREQUAL "winagent"))

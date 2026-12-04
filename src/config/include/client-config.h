@@ -256,8 +256,8 @@ int Read_Agent_Enrollment(XML_NODE node, agent *logr);
  * rewrites ossec.conf) or is left unconfigured.
  *
  * This does NOT mirror remoted's compiled default, which is "/" -- endpoints served
- * unprefixed (remote-config.h, #38491). What makes the two agree is the shipped
- * etc/wazuh-manager.conf writing <global_prefix>/wazuh-manager/</global_prefix>
+ * unprefixed (remote-config.h). What makes the two agree is the shipped
+ * /etc/wazuh-manager/wazuh-manager.yml setting remote.https.global_prefix to /wazuh-manager/
  * explicitly, so a packaged manager and a default agent match. A manager whose
  * operator deletes that line serves unprefixed and will 404 a default agent, which
  * is what the trailing-slash opt-out (<endpoint>host:port/</endpoint>) is for. */

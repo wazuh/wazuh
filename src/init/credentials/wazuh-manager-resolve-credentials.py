@@ -940,11 +940,11 @@ def step_indexer_password(paths: Paths, lookup: Lookup, report: Report) -> None:
 # ============================================= Configured TLS files ============================================
 #
 # The daemons serve the files their configuration names, so those are the files checked: remoted's and authd's pairs
-# and the agents' bundle (wazuh-manager.conf), the Server API's pair (api.yaml). Both configuration files are writable
+# and the agents' bundle (wazuh-manager.yml), the Server API's pair (api.yaml). Both configuration files are writable
 # by the service account, so a configured name is followed only directly inside <CONF>/certs, which only root
 # writes and whose files every step already checks; anything else is refused, never opened.
 
-CONF_FILE = "wazuh-manager.conf"
+CONF_FILE = "wazuh-manager.yml"
 CONF_DUMP_LIMIT = 1024 * 1024
 API_CONFIG_DIR = ("api", "configuration")
 API_YAML = "api.yaml"
