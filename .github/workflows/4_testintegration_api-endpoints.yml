@@ -1,6 +1,10 @@
 name: 4.X - API endpoints - Integration tests
 
 on:
+  push:
+    branches:
+      - 'test/41820-tmp-**'
+
   workflow_dispatch:
     inputs:
       test_list:
@@ -124,7 +128,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip wheel setuptools
-          pip install -r framework/requirements-dev.txt pytest-rerunfailures==13.0 --no-build-isolation
+          pip install -r framework/requirements-dev.txt --no-build-isolation
 
       - name: Download Docker images
         uses: ./.github/actions/download_s3_artifact
@@ -145,6 +149,13 @@ jobs:
         run: |
           cd api/test/integration
           pytest --nobuild -v _test_smoke.tavern.yaml
+
+      - name: Upload smoke logs as a GitHub artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs
+          path: api/test/integration/_test_results/logs
 
       - name: Upload environment logs on failure
         if: failure()
@@ -184,7 +195,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip wheel setuptools
-          pip install -r framework/requirements-dev.txt pytest-rerunfailures==13.0 --no-build-isolation
+          pip install -r framework/requirements-dev.txt --no-build-isolation
 
       - name: Download Docker images
         uses: ./.github/actions/download_s3_artifact
@@ -209,7 +220,7 @@ jobs:
           name="${TEST_FILE%.tavern.yaml}"
           mkdir -p /tmp/results
           cd api/test/integration
-          pytest --nobuild -v --tb=short --reruns 3 --reruns-delay 5 ${EXTRA_ARGS} "${TEST_FILE}" \
+          pytest --nobuild -v --tb=short ${EXTRA_ARGS} "${TEST_FILE}" \
             --html="/tmp/results/${name}.html" --self-contained-html | tee "/tmp/results/${name}.txt"
 
       - name: Collect environment logs
@@ -219,6 +230,13 @@ jobs:
           if [ -d api/test/integration/_test_results/logs ]; then
             cp -r api/test/integration/_test_results/logs /tmp/results/
           fi
+
+      - name: Upload results as a GitHub artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ matrix.test_file }}
+          path: /tmp/results
 
       - name: Upload results
         if: always()
