@@ -39,7 +39,7 @@ case "$1" in
       # meanwhile a link.
       rm -rf ${DIR}/tmp/conffiles
       if mkdir -m 0750 ${DIR}/tmp/conffiles 2> /dev/null; then
-        for CONF_FILE in client.keys wazuh-manager-internal-options.conf wazuh-manager.conf; do
+        for CONF_FILE in client.keys wazuh-manager-internal-options.conf wazuh-manager.yml; do
           if [ -f ${CONF_DIR}/${CONF_FILE} ] && [ ! -L ${CONF_DIR}/${CONF_FILE} ]; then
             cp -pP ${CONF_DIR}/${CONF_FILE} ${DIR}/tmp/conffiles
           fi

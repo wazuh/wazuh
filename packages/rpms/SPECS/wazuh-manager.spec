@@ -69,6 +69,51 @@ fix_certs() {\
   done\
 }
 
+# resolve_credentials --install|--upgrade runs the credential resolver, relays its standard error and
+# sets CRED_INCOMPLETE (a problem was reported), CRED_NEEDS_INSTALL (only --install issues the CA,
+# the bundle and the server pairs, and an unsafe or invalid entry may have stopped the run before it
+# did; everything else it reports missing the start completes) and CRED_NEEDS_CA_KEY (a CA staged
+# without its key: --install keeps it and cannot issue the server pairs, so the node's pairs are
+# staged instead). print_credential_steps prints what is left to do. %%post uses them on a fresh
+# install, %%posttrans on an upgrade. rpm drops a single backslash inside a %%define body: \\n is
+# written doubled and a literal dot as [.].
+%define wazuh_manager_resolve_credentials\
+resolve_credentials() {\
+  CRED_STATUS=0\
+  CRED_ERR=""\
+  if [ -x %{_localstatedir}/bin/wazuh-manager-resolve-credentials ]; then\
+    { CRED_ERR=$(%{_localstatedir}/bin/wazuh-manager-resolve-credentials "$1" -H %{_localstatedir} 2>&1 1>&3) || CRED_STATUS=$?; } 3>&1\
+    if [ -n "${CRED_ERR}" ]; then\
+      printf '%%s\\n' "${CRED_ERR}" >&2\
+    fi\
+    if [ "${CRED_STATUS}" -ne 0 ] || printf '%%s\\n' "${CRED_ERR}" | grep -q -E '^(MISSING|INVALID|UNSAFE) '; then\
+      CRED_INCOMPLETE="yes"\
+    fi\
+    if [ "${CRED_STATUS}" -ne 0 ] || printf '%%s\\n' "${CRED_ERR}" | grep -q -E "^(INVALID|UNSAFE) |^MISSING ${CONF_DIR}/(ca/|certs/(root-ca|remoted|apid)[.]pem)"; then\
+      CRED_NEEDS_INSTALL="yes"\
+    fi\
+    if printf '%%s\\n' "${CRED_ERR}" | grep -q -E "^MISSING ${CONF_DIR}/certs/(remoted|apid)[.]pem: no CA key"; then\
+      CRED_NEEDS_CA_KEY="yes"\
+    fi\
+  fi\
+}\
+print_credential_steps() {\
+  if [ "${CRED_INCOMPLETE}" = "yes" ]; then\
+    echo "Credential resolution is incomplete: the manager does not start until every MISSING, INVALID or UNSAFE entry reported above is resolved."\
+    if [ "${CRED_NEEDS_CA_KEY}" = "yes" ]; then\
+      echo "The CA in ${CONF_DIR}/ca was staged without its key, so no server certificate was issued here. Place this node's certificate pairs it reports missing in ${CONF_DIR}/certs (for example from wazuh-certificates.tar), then start the manager: no new --install is needed."\
+      echo "This node does not need the root CA private key: do not copy it here."\
+    elif [ "${CRED_NEEDS_INSTALL}" = "yes" ]; then\
+      echo "Fix them, then run: %{_localstatedir}/bin/wazuh-manager-resolve-credentials --install -H %{_localstatedir}"\
+    else\
+      echo "Supply them as each entry above says, then start the manager: the start completes them, no new --install is needed."\
+    fi\
+  fi\
+}\
+CRED_INCOMPLETE="no"\
+CRED_NEEDS_INSTALL="no"\
+CRED_NEEDS_CA_KEY="no"
+
 # Build debuginfo package
 %package -n wazuh-manager-debuginfo
 Requires: wazuh-manager = %{_version}-%{_release}
@@ -309,6 +354,18 @@ EOF
   fi
 fi
 
+# Validates wazuh-manager.conf with the installed CLI while the manager still runs, so an invalid file
+# refuses the upgrade before anything changes. %%posttrans converts it.
+if [ "$1" -eq 2 ] && [ -f ${CONF_DIR}/wazuh-manager.conf ] && [ ! -e ${CONF_DIR}/wazuh-manager.yml ] \
+    && [ -x %{_localstatedir}/bin/wazuh-manager-conf ]; then
+  if ! %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks -H %{_localstatedir} validate \
+      -f ${CONF_DIR}/wazuh-manager.conf > /dev/null; then
+    echo "ERROR: ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration (see above). This version" >&2
+    echo "ERROR: converts it to wazuh-manager.yml during the upgrade: fix it and upgrade again. Nothing was changed." >&2
+    exit 1
+  fi
+fi
+
 # Stop the services to upgrade the package
 if [ "$1" -eq 2 ]; then
   # In packages_files/, as on DEB: root's, below the root-owned installation directory, and never
@@ -520,6 +577,7 @@ fi
 # chown and chmod below run as root. fix_certs() is the same function %%posttrans uses.
 %{wazuh_manager_fix_certs}
 in_conf_dir ${CONF_DIR}/certs fix_certs || true
+%{wazuh_manager_resolve_credentials}
 
 rm -f ${CONF_DIR}/shared/merged.mg  >/dev/null 2>&1
 
@@ -544,36 +602,9 @@ rm -f ${CONF_DIR}/shared/merged.mg  >/dev/null 2>&1
 # too), and an unsafe entry stops the run before anything is written. The next-steps block below
 # must not claim what the resolver did not do, so it reads the outcome from that output and from
 # the files, never from the mode alone.
-CRED_STATUS=0
-CRED_ERR=""
-CRED_INCOMPLETE="no"
-CRED_NEEDS_INSTALL="no"
-CRED_NEEDS_CA_KEY="no"
-if [ -x %{_localstatedir}/bin/wazuh-manager-resolve-credentials ]; then
-  if [ "$1" -eq 1 ]; then
-    CRED_MODE="--install"
-  else
-    CRED_MODE="--upgrade"
-  fi
-  { CRED_ERR=$(%{_localstatedir}/bin/wazuh-manager-resolve-credentials ${CRED_MODE} -H %{_localstatedir} 2>&1 1>&3) || CRED_STATUS=$?; } 3>&1
-  if [ -n "${CRED_ERR}" ]; then
-    printf '%%s\n' "${CRED_ERR}" >&2
-  fi
-  if [ "${CRED_STATUS}" -ne 0 ] || printf '%%s\n' "${CRED_ERR}" | grep -q -E '^(MISSING|INVALID|UNSAFE) '; then
-    CRED_INCOMPLETE="yes"
-  fi
-  # Only --install mints the CA and issues the bundle and the server pairs, and an unsafe or invalid
-  # entry may have stopped the run before it did. Everything else it reports missing (the indexer
-  # password, the indexer's CA, a configured client pair, rbac.db) the start completes.
-  if [ "${CRED_STATUS}" -ne 0 ] || printf '%%s\n' "${CRED_ERR}" \
-      | grep -q -E "^(INVALID|UNSAFE) |^MISSING ${CONF_DIR}/(ca/|certs/(root-ca|remoted|apid)\.pem)"; then
-    CRED_NEEDS_INSTALL="yes"
-  fi
-  # A CA staged without its key: --install keeps it and cannot issue the server pairs, so repeating
-  # it changes nothing; the node's pairs are staged instead (it never needs the key).
-  if printf '%%s\n' "${CRED_ERR}" | grep -q -E "^MISSING ${CONF_DIR}/certs/(remoted|apid)\.pem: no CA key"; then
-    CRED_NEEDS_CA_KEY="yes"
-  fi
+# An upgrade resolves in %%posttrans, after the conversion: the resolver reads wazuh-manager.yml.
+if [ "$1" -eq 1 ]; then
+  resolve_credentials --install
 fi
 
 # Delete the installation files used to configure the manager. On an upgrade packages_files/ also
@@ -600,19 +631,6 @@ rmdir %{_localstatedir}/packages_files 2> /dev/null || true
 # the server pairs, so it is the command to repeat when one of those is missing or the run stopped
 # early -- except when the CA was staged without its key: then the node's pairs are staged, never the
 # key; what else is missing (the indexer's password and files) the start resolves, once supplied.
-print_credential_steps() {
-  if [ "${CRED_INCOMPLETE}" = "yes" ]; then
-    echo "Credential resolution is incomplete: the manager does not start until every MISSING, INVALID or UNSAFE entry reported above is resolved."
-    if [ "${CRED_NEEDS_CA_KEY}" = "yes" ]; then
-      echo "The CA in ${CONF_DIR}/ca was staged without its key, so no server certificate was issued here. Place this node's certificate pairs it reports missing in ${CONF_DIR}/certs (for example from wazuh-certificates.tar), then start the manager: no new --install is needed."
-      echo "This node does not need the root CA private key: do not copy it here."
-    elif [ "${CRED_NEEDS_INSTALL}" = "yes" ]; then
-      echo "Fix them, then run: %{_localstatedir}/bin/wazuh-manager-resolve-credentials --install -H %{_localstatedir}"
-    else
-      echo "Supply them as each entry above says, then start the manager: the start completes them, no new --install is needed."
-    fi
-  fi
-}
 if [ "$1" -eq 1 ]; then
   if [ -f "${CONF_DIR}/export/credentials.env" ]; then
     echo "Server API passwords saved in ${CONF_DIR}/export/credentials.env (readable by root only)."
@@ -623,8 +641,6 @@ if [ "$1" -eq 1 ]; then
   else
     echo "Start the manager: service wazuh-manager start"
   fi
-else
-  print_credential_steps
 fi
 
 %preun
@@ -656,7 +672,7 @@ if [ $1 = 0 ]; then
   fi
 
   # Keep the configuration aside for %%postun, which renames it to *.save as the DEB postrm does.
-  # RPM deletes every file the package lists between %%preun and %%postun: wazuh-manager.conf
+  # RPM deletes every file the package lists between %%preun and %%postun: wazuh-manager.yml
   # (%%ghost), client.keys, the internal options, shared/default/agent.conf and api.yaml (whose
   # *.rpmsave %%postun deletes with api/) are gone by the time %%postun runs. The staging
   # directory sits in the installation directory, which the service account cannot write, so
@@ -666,7 +682,7 @@ if [ $1 = 0 ]; then
   CONF_SAVE_DIR="%{_localstatedir}/.uninstall-conffiles"
   rm -rf "${CONF_SAVE_DIR}"
   if mkdir -m 0700 "${CONF_SAVE_DIR}" 2> /dev/null && mkdir -p "${CONF_SAVE_DIR}/conf/shared/default"; then
-    for CONF_FILE in client.keys wazuh-manager-internal-options.conf wazuh-manager.conf shared/default/agent.conf; do
+    for CONF_FILE in client.keys wazuh-manager-internal-options.conf wazuh-manager.yml shared/default/agent.conf; do
       if [ -f "${CONF_DIR}/${CONF_FILE}" ] && [ ! -L "${CONF_DIR}/${CONF_FILE}" ]; then
         cp -pP "${CONF_DIR}/${CONF_FILE}" "${CONF_SAVE_DIR}/conf/${CONF_FILE}" || true
       fi
@@ -803,7 +819,11 @@ CONF_DIR="%{_sysconfdir}/wazuh-manager"
 # empties; the next upgrade refuses to run until it is removed.
 UPGRADE_PRESERVE_DIR="%{_localstatedir}/packages_files/manager_upgrade_preserve"
 
+# Only an upgrade has a snapshot to restore; a fresh install has nothing to convert and resolved its
+# credentials in %%post.
+UPGRADED="no"
 if [ -d "${UPGRADE_PRESERVE_DIR}" ]; then
+  UPGRADED="yes"
   # The configuration directory and data/ are writable by wazuh-manager: --remove-destination
   # replaces a link planted at a destination instead of writing (and chowning, with -a) through it.
   # A subshell on its own, not the left side of an || list: the shell ignores set -e inside a
@@ -854,6 +874,23 @@ chown -R wazuh-manager:wazuh-manager %{_localstatedir}/data/kvdb-ioc > /dev/null
 REAL_CONF_DIR=$(cd -P ${CONF_DIR} 2> /dev/null && pwd -P) || REAL_CONF_DIR=""
 if [ -n "${REAL_CONF_DIR}" ] && [ ! -L ${CONF_DIR}/certs ]; then
   (cd -P -- ${CONF_DIR}/certs 2> /dev/null && [ "$(pwd -P)" = "${REAL_CONF_DIR}/certs" ] && fix_certs) || true
+fi
+
+# Converts wazuh-manager.conf to wazuh-manager.yml once the snapshot is back (a no-op when there is
+# nothing to convert), then resolves the credentials, which read the converted file. A failure leaves the
+# .conf untouched and the manager stopped: a scriptlet cannot roll the transaction back.
+%{wazuh_manager_resolve_credentials}
+if [ "${UPGRADED}" = "yes" ]; then
+  if %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks -H %{_localstatedir} -f ${CONF_DIR}/wazuh-manager.conf migrate-to-yml --replace; then
+    resolve_credentials --upgrade
+    print_credential_steps
+  else
+    rm -f %{_localstatedir}/tmp/wazuh.restart
+    echo "ERROR: ${CONF_DIR}/wazuh-manager.conf could not be converted to wazuh-manager.yml (see above)." >&2
+    echo "ERROR: The file is unchanged and the manager was not started. Fix it, then run:" >&2
+    echo "ERROR:   %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks migrate-to-yml --replace" >&2
+    echo "ERROR:   %{_localstatedir}/bin/wazuh-manager-resolve-credentials --upgrade -H %{_localstatedir}" >&2
+  fi
 fi
 
 if [ -f %{_sysconfdir}/systemd/system/wazuh-manager.service ]; then
