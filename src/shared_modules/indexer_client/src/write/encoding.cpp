@@ -24,6 +24,7 @@
 #include <simdjson.h>
 
 #include "indexer_client/chunking.hpp"
+#include "json.hpp"
 #include "runtime/runtimeInternal.hpp"
 #include "transport/seams.hpp"
 
@@ -73,8 +74,42 @@ namespace indexer_client::detail::write
             return true;
         }
         static_assert(isJsonVerbatim(V1_GUARD_SOURCE) && isJsonVerbatim(SKIP_UNCHANGED_SOURCE) &&
-                          isJsonVerbatim(PRESERVE_SOURCE) && isJsonVerbatim(PRESERVE_VERSIONED_SOURCE),
+                          isJsonVerbatim(PRESERVE_SOURCE) && isJsonVerbatim(PRESERVE_VERSIONED_SOURCE) &&
+                          isJsonVerbatim(PRESERVE_CREATE_SOURCE) && isJsonVerbatim(PRESERVE_CREATE_VERSIONED_SOURCE),
                       "a script source would need JSON escaping");
+
+        /// The statement a create source adds to its base source, and the point it goes right after.
+        constexpr std::string_view CREATE_STATEMENT =
+            "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+            "{ kept.add([params.paths[j], params.create[j]]); } } ";
+        constexpr std::string_view CREATE_ANCHOR = "ctx._source = new HashMap(params.doc); ";
+        constexpr std::string_view CREATE_VERSIONED_ANCHOR = "def o = new HashMap(params.doc); ";
+
+        /// `full` is `base` with CREATE_STATEMENT inserted right after its only `mark` (the statement that starts the
+        /// document to store: the stored one itself, or the versioned sources' local copy).
+        constexpr bool isBaseWithCreate(std::string_view full, std::string_view base, std::string_view mark) noexcept
+        {
+            const auto anchor = base.find(mark);
+            if (anchor == std::string_view::npos || base.find(mark, anchor + 1) != std::string_view::npos ||
+                full.size() != base.size() + CREATE_STATEMENT.size())
+            {
+                return false;
+            }
+            const auto at = anchor + mark.size();
+            return full.substr(0, at) == base.substr(0, at) &&
+                   full.substr(at, CREATE_STATEMENT.size()) == CREATE_STATEMENT &&
+                   full.substr(at + CREATE_STATEMENT.size()) == base.substr(at);
+        }
+        static_assert(CREATE_STATEMENT.size() == 125, "the create statement is 125 bytes");
+        static_assert(isBaseWithCreate(PRESERVE_CREATE_SOURCE, PRESERVE_SOURCE, CREATE_ANCHOR) &&
+                          isBaseWithCreate(PRESERVE_CREATE_VERSIONED_SOURCE,
+                                           PRESERVE_VERSIONED_SOURCE,
+                                           CREATE_VERSIONED_ANCHOR),
+                      "a create source is not its base source with the create statement inserted");
+
+        /// The frame of params.create: `,"create":[` + the values, a comma between two + `]`.
+        constexpr std::string_view SCRIPT_CREATE_OPEN = R"(,"create":[)";
+        constexpr std::string_view SCRIPT_CREATE_CLOSE = "]";
 
         constexpr std::size_t MAX_PRESERVED_PATHS = 16;
         constexpr std::size_t MAX_PATH_SEGMENTS = 8;
@@ -334,6 +369,62 @@ namespace indexer_client::detail::write
                    (b.size() == a.size() || b[a.size()] == '.');
         }
 
+        bool isBlank(char c) noexcept
+        {
+            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+        }
+
+        /// The first byte of a JSON value. Anything else is refused before the parser runs: it would skip a
+        /// byte-order mark, which the indexer refuses for the whole request.
+        bool isJsonValueStart(char c) noexcept
+        {
+            return c == '{' || c == '[' || c == '"' || c == '-' || (c >= '0' && c <= '9') || c == 't' || c == 'f' ||
+                   c == 'n';
+        }
+
+        /// WriteMode::createValues against validated paths (ReplacePreserving); empty when valid. The reason
+        /// carries an index at most, never a value's bytes.
+        std::string validateCreateValues(const WriteMode& mode)
+        {
+            const auto& values = mode.createValues;
+            if (values.empty())
+            {
+                return {};
+            }
+            if (values.size() != mode.preservedPaths.size())
+            {
+                return "mode: createValues must be empty or hold one value per preservedPaths entry";
+            }
+            for (std::size_t i = 0; i < values.size(); ++i)
+            {
+                const auto& value = values[i];
+                const auto where = [i]
+                {
+                    return "mode: createValues[" + std::to_string(i) + "] ";
+                };
+                // Searched whatever BucketSpec::trustedBodies says: the values are not the vouched-for body.
+                if (value.find('\n') != std::string::npos)
+                {
+                    return where() + "contains '\\n' (compact JSON expected)";
+                }
+                if (!value.empty() && (isBlank(value.front()) || isBlank(value.back())))
+                {
+                    return where() + "starts or ends with a blank (compact JSON expected)";
+                }
+                // A raw NUL ends the parser's input early: what follows it would go to the wire unchecked.
+                if (value.empty() || !isJsonValueStart(value.front()) || value.find('\0') != std::string::npos ||
+                    !nlohmann::json::accept(value))
+                {
+                    return where() + "is not one complete JSON value";
+                }
+                if (value == "null")
+                {
+                    return where() + "is null";
+                }
+            }
+            return {};
+        }
+
         /// WriteMode against the kind; empty when valid.
         std::string validateMode(const Op& op)
         {
@@ -343,6 +434,10 @@ namespace indexer_client::detail::write
                 if (!paths.empty())
                 {
                     return "mode: preservedPaths requires ReplacePreserving";
+                }
+                if (!op.mode.createValues.empty())
+                {
+                    return "mode: createValues requires ReplacePreserving";
                 }
                 if (op.mode.skipUnchanged)
                 {
@@ -393,7 +488,7 @@ namespace indexer_client::detail::write
                     }
                 }
             }
-            return {};
+            return validateCreateValues(op.mode);
         }
 
         /// The per-thread cache over the HeadTables: THREAD_CACHE entries keyed by (generation, kind,
@@ -662,16 +757,23 @@ namespace indexer_client::detail::write
             retrySize = static_cast<std::size_t>(end - retryDigits.data());
         }
 
+        // Values to apply only on create: their own sources and params.create; without them, the bytes as before.
+        const auto& createValues = op.mode.createValues;
+        const bool withCreate = preserving && !createValues.empty();
         std::string_view source;
         if (scripted)
         {
-            if (preserving)
+            if (!preserving)
             {
-                source = versioned ? PRESERVE_VERSIONED_SOURCE : PRESERVE_SOURCE;
+                source = op.mode.kind == WriteMode::Kind::SkipUnchanged ? SKIP_UNCHANGED_SOURCE : V1_GUARD_SOURCE;
+            }
+            else if (withCreate)
+            {
+                source = versioned ? PRESERVE_CREATE_VERSIONED_SOURCE : PRESERVE_CREATE_SOURCE;
             }
             else
             {
-                source = op.mode.kind == WriteMode::Kind::SkipUnchanged ? SKIP_UNCHANGED_SOURCE : V1_GUARD_SOURCE;
+                source = versioned ? PRESERVE_VERSIONED_SOURCE : PRESERVE_SOURCE;
             }
         }
 
@@ -697,6 +799,14 @@ namespace indexer_client::detail::write
             if (preserving)
             {
                 size += (versioned ? 1 : 0) + SCRIPT_PATHS.size() + pathsSize(op.mode.preservedPaths);
+            }
+            if (withCreate)
+            {
+                size += SCRIPT_CREATE_OPEN.size() + (createValues.size() - 1) + SCRIPT_CREATE_CLOSE.size();
+                for (const auto& value : createValues)
+                {
+                    size += value.size();
+                }
             }
         }
 
@@ -745,6 +855,19 @@ namespace indexer_client::detail::write
                 }
                 lines.append(SCRIPT_PATHS);
                 appendPaths(lines, op.mode.preservedPaths);
+            }
+            if (withCreate)
+            {
+                lines.append(SCRIPT_CREATE_OPEN);
+                for (std::size_t i = 0; i < createValues.size(); ++i)
+                {
+                    if (i > 0)
+                    {
+                        lines.push_back(',');
+                    }
+                    lines.append(createValues[i]);
+                }
+                lines.append(SCRIPT_CREATE_CLOSE);
             }
             lines.append(SCRIPT_DOC);
             lines.append(op.body);
@@ -826,7 +949,10 @@ namespace indexer_client::detail::write
                               SCRIPT_TAIL.size() <=
                           CHUNK_VERSIONED_FRAME_BYTES,
                       "CHUNK_VERSIONED_FRAME_BYTES is below the longest versioned frame without preserved paths");
-        // The preserving writes send the document once, as params.doc, and an empty upsert `{}`.
+        // The preserving writes send the document once, as params.doc, and an empty upsert `{}`. The create statement,
+        // the create values and their frame are not part of this bound: estimateCharge adds them apart.
+        static_assert(CREATE_STATEMENT.size() == CHUNK_CREATE_STATEMENT_BYTES,
+                      "estimateCharge adds another size than the create statement's");
         static_assert(SCRIPT_SKIP.size() == CHUNK_SKIP_BYTES,
                       "estimateCharge adds another size than the skip request's");
         static_assert(SCRIPT_OPEN.size() + std::max(PRESERVE_SOURCE.size(), PRESERVE_VERSIONED_SOURCE.size()) +
@@ -834,5 +960,8 @@ namespace indexer_client::detail::write
                               SCRIPT_DOC.size() + SCRIPT_UPSERT.size() + EMPTY_UPSERT.size() + SCRIPT_TAIL.size() <=
                           CHUNK_PRESERVING_FRAME_BYTES,
                       "CHUNK_PRESERVING_FRAME_BYTES is below the longest preserving frame");
+        static_assert(SCRIPT_CREATE_OPEN.size() == CHUNK_CREATE_OPEN_BYTES &&
+                          SCRIPT_CREATE_CLOSE.size() == CHUNK_CREATE_CLOSE_BYTES,
+                      "createValuesSize frames params.create with other bytes than the encoder");
     } // namespace
 } // namespace indexer_client::detail::write

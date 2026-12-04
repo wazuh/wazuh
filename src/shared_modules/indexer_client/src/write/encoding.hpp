@@ -98,6 +98,43 @@ namespace indexer_client::detail::write
         "else { ctx._source = o } "
         "} else { ctx.op = 'none' }";
 
+    /// The sources of a ReplacePreserving op with WriteMode::createValues: each is the matching source above with
+    /// one statement inserted right after the statement that copies params.doc (`ctx._source = new HashMap(params.doc);
+    /// `, or the versioned source's `def o = new HashMap(params.doc); `; checked by a static_assert in encoding.cpp),
+    /// so the semantics above hold and, between steps 3 and 4:
+    ///   3b. Only when the write creates the document (ctx.op == 'create': a missing document run on the empty
+    ///       upsert), the value params.create[j] of each path j is added to the paths to restore; on an existing
+    ///       document nothing is added (none of the values is applied, and step 2 alone decides what comes back).
+    /// A created document has no stored path, so the value of path j is put at path j over whatever the incoming
+    /// document carries there. Separate constants: an op without values keeps the source above, byte for byte.
+    inline constexpr std::string_view PRESERVE_CREATE_SOURCE =
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }";
+    inline constexpr std::string_view PRESERVE_CREATE_VERSIONED_SOURCE =
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "def o = new HashMap(params.doc); "
+        "if (ctx.op == 'create') { for (int j = 0; j < params.paths.size(); ++j) "
+        "{ kept.add([params.paths[j], params.create[j]]); } } "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
+        "} else { ctx.op = 'none' }";
+
     /// The action lines of the ops without `_id` (IndexAutoId, IndexDataStream without an id), which depend only on
     /// kind and index, shared by every op of the write path that owns the table (WritePath::heads()). Append-only, at
     /// most CAPACITY entries in fixed slots (a line never moves and is never freed before the table: an op holds a
@@ -202,24 +239,30 @@ namespace indexer_client::detail::write
     ///   Index + ReplacePreserving
     ///                        {"update":{"_index":"<i>","_id":"<id>"<R>}}\n{"script":{"source":"<PRESERVE_SOURCE>",
     ///                        "lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":{},
-    ///                        "scripted_upsert":true}\n   (the body once; too large for bulk.maxBytes, it may be
-    ///                        admitted as the plain Index line instead: encodeForAdmission, group.hpp)
+    ///                        "scripted_upsert":true}\n   (the body once; too large for bulk.maxBytes and without
+    ///                        createValues, it may be admitted as the plain Index line instead: encodeForAdmission,
+    ///                        group.hpp)
     ///   IndexVersionedScript + ReplacePreserving
     ///                        {"update":{"_index":"<i>","_id":"<id>"<R>}}\n{"script":{"source":
     ///                        "<PRESERVE_VERSIONED_SOURCE>","lang":"painless","params":{"doc_version":<version>,
     ///                        "paths":<P>,"doc":<body>}},"upsert":{},"scripted_upsert":true}\n   (the body once; never
     ///                        falls back)
+    ///   either ReplacePreserving kind with WriteMode::createValues
+    ///                        as above with "<PRESERVE_CREATE_SOURCE>" (Index) or "<PRESERVE_CREATE_VERSIONED_SOURCE>"
+    ///                        (IndexVersionedScript) and `,"create":<C>` right after "paths":<P>, before "doc"; the
+    ///                        action line, <R> and the empty upsert unchanged (never falls back, either kind)
     /// <R> = ,"retry_on_conflict":<n> only with an effective ConflictPolicy::Retry (update actions only: an index,
     /// create or delete line with it is a 400 for the whole request); with Success the line is today's (v1 parity).
     /// <P> = the preserved paths in the given order, each as an array of its segments: [["case"],["a","b"]] (the
-    /// segment alphabet needs no escaping). `_id` is escaped as the v1 escapes it. The result splits those bytes in
-    /// two: for Index (Replace) and IndexDataStream with `_id` `head` is the action line with its '\n' (built with an
-    /// exact reserve); for IndexAutoId and IndexDataStream without `_id`, given a HeadTable, that line (it depends only
-    /// on kind and index) is `cachedHead`, taken from the per-thread cache over the table (see below): on a hit (same
-    /// table, kind, index equal byte for byte) neither isSafeIndexName runs nor a line is built; on a miss the index is
-    /// validated as always and, once the op is valid, the line is found or interned (an invalid index never enters
-    /// the table nor the cache). For those kinds `body` is `op.body`
-    /// itself, moved in with its buffer and capacity, never copied nor
+    /// segment alphabet needs no escaping). <C> = the create values verbatim, in the order of the paths,
+    /// comma-separated in brackets: [v0,v1]. An op without values carries neither the `create` key nor a create source.
+    /// `_id` is escaped as the v1 escapes it. The result splits those bytes in two: for Index (Replace) and
+    /// IndexDataStream with `_id` `head` is the action line with its '\n' (built with an exact reserve); for
+    /// IndexAutoId and IndexDataStream without `_id`, given a HeadTable, that line (it depends only on kind and index)
+    /// is `cachedHead`, taken from the per-thread cache over the table (see below): on a hit (same table, kind, index
+    /// equal byte for byte) neither isSafeIndexName runs nor a line is built; on a miss the index is validated as
+    /// always and, once the op is valid, the line is found or interned (an invalid index never enters the table nor the
+    /// cache). For those kinds `body` is `op.body` itself, moved in with its buffer and capacity, never copied nor
     /// re-reserved; for the update kinds and Delete `head` holds every line (the update kinds copy the document into
     /// it: twice for IndexVersionedScript + Replace, once for the preserving writes) and `body` is empty. On success
     /// `op.body` is left empty (moved from, or its memory freed for the update kinds); the rest of `op` is not
@@ -239,7 +282,11 @@ namespace indexer_client::detail::write
     ///   - ReplacePreserving with a kind other than Index or IndexVersionedScript; preservedPaths with Replace;
     ///     with ReplacePreserving: 0 or more than 16 paths, a path of 0 or more than 8 segments, a segment empty,
     ///     longer than 64 or outside [A-Za-z0-9_@-], two equal paths or one a segment prefix of another, and with
-    ///     IndexVersionedScript `state`, `state.document_version` or a path under it (it would defeat the guard).
+    ///     IndexVersionedScript `state`, `state.document_version` or a path under it (it would defeat the guard);
+    ///     createValues ("mode: createValues..."; the reason carries an index at most, never a value's bytes):
+    ///     non-empty without ReplacePreserving; a count other than 0 or preservedPaths.size(); a value with a '\n'
+    ///     (searched with `trustedBody` too), with a blank (space, tab, '\r') at either end, that is not one complete
+    ///     JSON value (empty, `tru`, `{} {}`, a byte-order mark first, a raw NUL), or that is `null`.
     /// A per-op Retry on Index/IndexAutoId/IndexDataStream/Delete is accepted and only changes how a 409 item is
     /// treated (futile for `create`: its 409 means "exists"). One failure is not the caller's:
     /// InvalidState "internal error: ..." when the precomputed size and the encoded lines disagree (a library bug,
