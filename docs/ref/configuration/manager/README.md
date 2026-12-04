@@ -137,6 +137,28 @@ element is rejected as a duplicate.
     `wazuh-manager-conf: '<key.path>' is not set` — an option with no default left out of the file, and
     equally a key the schema does not know (a misspelling is not reported as such). `dump` prints the whole
     effective document.
+  - `migrate-to-yml` converts the file to YAML, the format of the next version's `wazuh-manager.yml`. This
+    version still reads `wazuh-manager.conf` only: nothing else reads the YAML yet. The YAML holds only the options
+    the file sets (no defaults), in the file's order, every string in double quotes and booleans as `true`/`false`,
+    under a two-line comment naming the converted file; comments in the XML file are not carried over. Before it
+    is printed or written, the YAML is read back and must give exactly the same configuration. An invalid file
+    prints every problem as `validate` does, exits `1` and writes nothing. No message prints an option value.
+    - Without options, the YAML goes to standard output.
+    - `-o <file>` writes it to a new file instead, never over an existing one
+      (`wazuh-manager-conf: <file>: the output file already exists`, exit `1`). The file gets the source's
+      permissions, and its owner when run as root; on any failure it is removed.
+    - `--check` converts in memory and only sets the exit status.
+    - `--replace` performs the upgrade step in the directory of the file: it writes `wazuh-manager.yml` beside it
+      with the original's owner and permissions, checks the written file, and renames the original to
+      `wazuh-manager.conf.deprecated_backup`. It never overwrites an existing file. When `wazuh-manager.yml` already
+      exists it changes nothing and, if the XML file is still beside it, warns that the XML file is ignored. When
+      the backup already exists, it keeps it, leaves the XML file in place and warns. When there is no XML file it
+      does nothing. On success it prints one line, for example
+      `/etc/wazuh-manager/wazuh-manager.conf converted to /etc/wazuh-manager/wazuh-manager.yml; original kept as /etc/wazuh-manager/wazuh-manager.conf.deprecated_backup.`;
+      a conversion that fails changes no file.
+
+    `-o`, `--check` and `--replace` are exclusive and apply only to `migrate-to-yml`. `--skip-file-checks` and
+    `-H` apply as for `validate`.
 - `bin/wazuh-manager-control start|restart|reload|check` validates the file first (with
   `--skip-file-checks`) and refuses to start any daemon when it is invalid: the CLI's verdict on stderr
   and as `wazuh-manager-control: ERROR: (1244): …` in `logs/wazuh-manager.log`, then
