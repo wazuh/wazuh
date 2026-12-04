@@ -29,6 +29,7 @@
 typedef struct w_rr_agent_slot {
     char *key;                        ///< Agent key (owned by the slot)
     w_linked_queue_t *q;              ///< Per-agent queue (see queue_linked_op.h)
+    size_t bytes;                     ///< Bytes of the items in `q` (protected by the queue's mutex)
     struct w_rr_agent_slot *next;     ///< Next link in singly-linked circular ring
     _Atomic int in_ring;              ///< 0/1: slot is currently in the active ring
 } w_rr_agent_slot_t;
@@ -64,6 +65,7 @@ typedef struct w_rr_queue {
 
     size_t max_bytes_global;          ///< Global byte limit (0 = unlimited)
     _Atomic size_t bytes_global;      ///< Approximate total bytes currently enqueued
+    size_t max_bytes_per_agent;       ///< Per-agent byte limit (0 = unlimited)
 
     /* Callbacks */
     void (*dispose)(void *);          ///< Called to dispose an item dropped without processing (optional)
@@ -121,6 +123,18 @@ void batch_queue_set_agent_max(w_rr_queue_t *sched, size_t max_items_per_agent);
  * @param max_bytes Maximum total bytes of enqueued items (0 = unlimited)
  */
 void batch_queue_set_bytes_limit(w_rr_queue_t *sched, size_t max_bytes);
+
+/**
+ * @brief Set a per-agent byte limit (0 = unlimited).
+ *
+ * Enqueue operations that would take the bytes one agent holds in the queue
+ * past this limit return `-ENOSPC`; other agents are not affected.
+ * Requires `get_item_bytes` to be configured; no-op otherwise.
+ *
+ * @param sched               Scheduler
+ * @param max_bytes_per_agent Maximum bytes of enqueued items per agent (0 = unlimited)
+ */
+void batch_queue_set_agent_bytes_limit(w_rr_queue_t *sched, size_t max_bytes_per_agent);
 
 /**
  * @brief Set the callback used to measure the byte size of an enqueued item.

@@ -417,6 +417,76 @@ static void test_byte_limit_recovers_after_drain(void **state) {
 }
 
 /*
+ * Per-agent byte limit:
+ * - one agent may hold 100 bytes; what would pass that is rejected with -ENOSPC
+ * - another agent is not affected
+ * - draining the agent gives its share back
+ */
+static void test_agent_byte_limit_rejects_only_that_agent(void **state) {
+    (void)state;
+
+    w_rr_queue_t *q = batch_queue_init(/*max_items_global=*/0);
+    assert_non_null(q);
+    batch_queue_set_dispose(q, dispose_sized);
+    batch_queue_set_get_item_bytes(q, get_bytes_cb);
+    batch_queue_set_agent_bytes_limit(q, 100);
+
+    g_disposed = 0;
+    reset_consumed();
+
+    expect_value(__wrap_pthread_cond_signal, cond, &q->any_available);
+    assert_int_equal(0, batch_queue_enqueue_ex(q, "agent/A", make_sized(1, 60)));
+    assert_int_equal(0, batch_queue_enqueue_ex(q, "agent/A", make_sized(2, 40)));
+
+    /* agent/A holds its 100 bytes: one more byte does not fit; caller retains ownership */
+    sized_payload_t *rejected = make_sized(3, 1);
+    assert_int_equal(-ENOSPC, batch_queue_enqueue_ex(q, "agent/A", rejected));
+    assert_int_equal(0, g_disposed);
+    assert_int_equal(100, (int)batch_queue_bytes(q)); /* the rejection left the counters as they were */
+    assert_int_equal(2, (int)batch_queue_size(q));
+    free(rejected);
+
+    /* An item larger than the share never fits */
+    rejected = make_sized(4, 101);
+    assert_int_equal(-ENOSPC, batch_queue_enqueue_ex(q, "agent/B", rejected));
+    free(rejected);
+
+    /* agent/B has its own share */
+    expect_value(__wrap_pthread_cond_signal, cond, &q->any_available);
+    assert_int_equal(0, batch_queue_enqueue_ex(q, "agent/B", make_sized(5, 100)));
+    assert_int_equal(200, (int)batch_queue_bytes(q));
+
+    /* Drain agent/A: its share is free again */
+    const char *agent = NULL;
+    assert_int_equal(2, (int)batch_queue_drain_next_ex(q, NULL, consumer_sized, NULL, &agent));
+    assert_string_equal("agent/A", agent);
+
+    expect_value(__wrap_pthread_cond_signal, cond, &q->any_available);
+    assert_int_equal(0, batch_queue_enqueue_ex(q, "agent/A", make_sized(6, 100)));
+
+    batch_queue_free(q);
+}
+
+/*
+ * Without a per-agent byte limit (the default) only the global one applies.
+ */
+static void test_agent_byte_limit_disabled_by_default(void **state) {
+    (void)state;
+
+    w_rr_queue_t *q = batch_queue_init(/*max_items_global=*/0);
+    assert_non_null(q);
+    batch_queue_set_dispose(q, dispose_sized);
+    batch_queue_set_get_item_bytes(q, get_bytes_cb);
+
+    expect_value(__wrap_pthread_cond_signal, cond, &q->any_available);
+    assert_int_equal(0, batch_queue_enqueue_ex(q, "agent/A", make_sized(1, 4096)));
+    assert_int_equal(0, batch_queue_enqueue_ex(q, "agent/A", make_sized(2, 4096)));
+    assert_int_equal(8192, (int)batch_queue_bytes(q));
+
+    batch_queue_free(q);
+}
+
+/*
  * Drop-agent adjusts the byte counter:
  * - enqueue one item for an agent
  * - drop the agent; bytes_global must return to 0
@@ -541,6 +611,8 @@ int main(void) {
         cmocka_unit_test(test_byte_limit_oversized_item_rejected),
         cmocka_unit_test(test_byte_limit_recovers_after_drain),
         cmocka_unit_test(test_byte_limit_drop_agent_releases_bytes),
+        cmocka_unit_test(test_agent_byte_limit_rejects_only_that_agent),
+        cmocka_unit_test(test_agent_byte_limit_disabled_by_default),
         cmocka_unit_test(test_byte_limit_and_item_count_limit_coexist),
         cmocka_unit_test(test_byte_counter_consistent_enqueue_drop_drain),
     };

@@ -962,6 +962,10 @@ void HandleSecure()
     /* Global stats uptime */
     remoted_state.uptime = time(NULL);
 
+    /* The threads started below log through rem_log_rejected_frame(), whose clock is current_ts:
+     * it must hold a real time before the thread that refreshes it gets to run. */
+    current_ts = remoted_state.uptime;
+
     /* Initialize manager */
     manager_init();
 
@@ -1124,6 +1128,7 @@ static void start_legacy_subsystems(void) {
     batch_queue_set_get_item_bytes(events_queue, evt_item_get_bytes);
     batch_queue_set_agent_max(events_queue, batch_events_per_agent_capacity);
     batch_queue_set_bytes_limit(events_queue, batch_events_max_bytes);
+    batch_queue_set_agent_bytes_limit(events_queue, batch_events_per_agent_max_bytes);
 
     uhttp_global_init();
 
@@ -1312,7 +1317,8 @@ STATIC void handle_incoming_data_from_udp_socket(struct sockaddr_storage * peer_
     int recv_b = recvfrom(logr.udp_sock, buffer, OS_MAXSTR, 0, (struct sockaddr *) peer_info, &logr.peer_size);
 
     if (recv_b > 0) {
-        rem_msgpush(buffer, recv_b, peer_info, USING_UDP_NO_CLIENT_SOCKET);
+        /* A datagram has no connection to authenticate: UDP is outside the unauthenticated share. */
+        rem_msgpush(buffer, recv_b, peer_info, USING_UDP_NO_CLIENT_SOCKET, true);
         rem_add_recv((unsigned long) recv_b);
     }
 }

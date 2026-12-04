@@ -198,7 +198,7 @@ int nb_recv(netbuffer_t * buffer, int sock) {
             break;
         }
 
-        rem_msgpush(sockbuf->data + cur_offset, cur_len, &sockbuf->peer_info, sock);
+        rem_msgpush(sockbuf->data + cur_offset, cur_len, &sockbuf->peer_info, sock, sockbuf->authenticated);
     }
 
     // Move remaining data to data start

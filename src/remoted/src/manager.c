@@ -92,6 +92,27 @@ STATIC void process_groups();
 STATIC void process_multi_groups();
 
 /**
+ * @brief Whether a string can be the directory of one group.
+ *
+ * Same rule wazuh-db applies when a group is written (wdb_global_validate_group_name()): letters,
+ * digits, '_', '.' and '-', at most MAX_GROUP_NAME characters, never "." or "..".
+ *
+ * @param group Group name, with no separator.
+ * @param length Its length.
+ */
+STATIC bool rem_valid_group_token(const char *group, size_t length);
+
+/**
+ * @brief Whether every group of a comma-separated list passes rem_valid_group_token().
+ */
+STATIC bool rem_valid_group_list(const char *groups);
+
+/**
+ * @brief Whether a string can be the directory of a multigroup: 1 to WDB_GROUP_HASH_SIZE hexadecimal digits.
+ */
+STATIC bool rem_valid_group_hash(const char *hash);
+
+/**
  * @brief Delete all groups that no longer exist
  */
 STATIC void process_deleted_groups();
@@ -711,6 +732,63 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     }
 }
 
+STATIC bool rem_valid_group_token(const char *group, size_t length) {
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+
+    if (!group || length == 0 || length > MAX_GROUP_NAME) {
+        return false;
+    }
+
+    if ((length == 1 && group[0] == '.') || (length == 2 && group[0] == '.' && group[1] == '.')) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        if (group[i] == '\0' || !strchr(allowed, group[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+STATIC bool rem_valid_group_list(const char *groups) {
+    if (!groups) {
+        return false;
+    }
+
+    for (const char *token = groups;;) {
+        const char *end = strchr(token, MULTIGROUP_SEPARATOR);
+        size_t length = end ? (size_t)(end - token) : strlen(token);
+
+        if (!rem_valid_group_token(token, length)) {
+            return false;
+        }
+
+        if (!end) {
+            return true;
+        }
+
+        token = end + 1;
+    }
+}
+
+STATIC bool rem_valid_group_hash(const char *hash) {
+    size_t length = hash ? strlen(hash) : 0;
+
+    if (length == 0 || length > WDB_GROUP_HASH_SIZE) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        if (!isxdigit((unsigned char)hash[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /* Generate merged file for multigroups */
 STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_sum, char *hash_multigroup, bool create_merged) {
     DIR *dp;
@@ -735,6 +813,12 @@ STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_s
         while (group != NULL) {
             /* Now for each group copy the files to the multi-group folder */
             char dir[PATH_MAX + 1] = {0};
+
+            if (!rem_valid_group_token(group, strlen(group))) {
+                rem_log_rejected_frame(REM_REJECT_MULTIGROUP, "Invalid group name in a multigroup. Skipping it.");
+                group = strtok_r(NULL, delim, &save_ptr);
+                continue;
+            }
 
             snprintf(dir, PATH_MAX + 1, "%s/%s", SHAREDCFG_DIR, group);
 
@@ -888,7 +972,12 @@ STATIC void process_multi_groups() {
 
                 // If it's not a multigroup, skip it
                 if(agent_groups && agent_groups_hash && strstr(agent_groups, ",")) {
-                    if (OSHash_Add_ex(m_hash, agent_groups, agent_groups_hash) != 2) {
+                    /* Both name directories: the hash the multigroup's, each group the one its files
+                     * are copied from. */
+                    if (!rem_valid_group_list(agent_groups) || !rem_valid_group_hash(agent_groups_hash)) {
+                        rem_log_rejected_frame(REM_REJECT_MULTIGROUP, "Invalid multigroup or multigroup hash. Skipping it.");
+                        os_free(agent_groups_hash);
+                    } else if (OSHash_Add_ex(m_hash, agent_groups, agent_groups_hash) != 2) {
                         os_free(agent_groups_hash);
                         mdebug2("Couldn't add multigroup '%s' to hash table 'm_hash'", agent_groups);
                     }
@@ -1587,7 +1676,11 @@ void *wait_for_msgs(__attribute__((unused)) void *none)
                 strcpy(sharedcfg_dir, SHAREDCFG_DIR);
             }
 
-            if (send_file_toagent(agent_id, group, SHAREDCFG_FILENAME, merged_sum, sharedcfg_dir) < 0) {
+            if (!multi_group && !rem_valid_group_token(group, strlen(group))) {
+                // A name that cannot be a directory under shared/ is not opened. This line is the
+                // whole report: the agent asks again on every keep-alive.
+                rem_log_rejected_frame(REM_REJECT_GROUP, "Invalid group name for agent ID '%s'. Not sending '%s'.", agent_id, SHAREDCFG_FILENAME);
+            } else if (send_file_toagent(agent_id, group, SHAREDCFG_FILENAME, merged_sum, sharedcfg_dir) < 0) {
                 mwarn(SHARED_ERROR, SHAREDCFG_FILENAME, agent_id);
             }
 

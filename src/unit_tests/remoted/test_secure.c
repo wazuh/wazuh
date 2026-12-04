@@ -4245,6 +4245,7 @@ void test_handle_incoming_data_from_udp_socket_success(void** state)
     expect_value(__wrap_rem_msgpush, size, 10);
     expect_value(__wrap_rem_msgpush, addr, (struct sockaddr_storage*)&peer_info);
     expect_value(__wrap_rem_msgpush, sock, USING_UDP_NO_CLIENT_SOCKET);
+    expect_value(__wrap_rem_msgpush, authenticated, true);
     will_return(__wrap_rem_msgpush, 0);
 
     expect_value(__wrap_rem_add_recv, bytes, 10);
