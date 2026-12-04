@@ -106,9 +106,10 @@ def _ensure_opensearch(url):
             container.remove(force=True)
             raise docker.errors.NotFound("recreate")
     except docker.errors.NotFound:
-        # 2.16+ is needed: the agent-stats/agent-config templates use strict_allow_templates.
+        # The version line the wazuh-indexer is built on (see _require_shard_doc_sort for the floor; the
+        # agent-stats/agent-config templates also need strict_allow_templates, 2.16+).
         client.containers.run(
-            "opensearchproject/opensearch:2.19.1",
+            "opensearchproject/opensearch:3.6.0",
             detach=True,
             name="opensearch-test",
             ports={"9200/tcp": 9200},
@@ -152,12 +153,25 @@ def _agent_index_template(name):
     raise RuntimeError(f"Could not download the {name} index template from any of {_git_refs()}")
 
 
+def _require_shard_doc_sort(url):
+    """The read that keeps the `wazuh.case` annotations across a clean pages a point in time sorted by
+    `_shard_doc`, which OpenSearch accepts from 3.3 on. An older node would fail those tests one by one with
+    no visible cause, so the suite stops here instead."""
+    import requests
+
+    number = requests.get(url, timeout=10).json()["version"]["number"]
+    if tuple(int(part) for part in number.split(".")[:2]) < (3, 3):
+        raise RuntimeError(f"the indexer at {url} is OpenSearch {number}; this suite needs 3.3 or later "
+                           "(remove a stale `opensearch-test` container, or point INDEXER_URL at a newer node)")
+
+
 @pytest.fixture(scope="session")
 def indexer():
     import requests
 
     url = os.environ.get("INDEXER_URL", CONFIG["indexer"]["hosts"][0])
     client = _ensure_opensearch(url)
+    _require_shard_doc_sort(url.rstrip("/"))
     response = requests.put(f"{url.rstrip('/')}/_index_template/qa-wazuh-states",
                             json=STATE_TEMPLATE, timeout=10)
     response.raise_for_status()
