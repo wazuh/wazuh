@@ -20,12 +20,10 @@
 #define STATIC static
 #endif
 
-/* The whole stop gets this long: wazuh-control kills the agent 30 s after the signal */
-#define STOP_DEADLINE_S 25
 #define STOP_POLL_SLICE_MS 100
 
 /* The limit in use; unit tests shorten it */
-STATIC unsigned int stop_deadline_s = STOP_DEADLINE_S;
+STATIC unsigned int stop_deadline_s = AGENT_STOP_DEADLINE_S;
 
 void wait_for_stop_to_exit(void) {
     while (SIGShutdownRequested()) {

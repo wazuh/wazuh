@@ -30,6 +30,10 @@ void StartSIGShutdownThread();
 /* Callback run by the shutdown thread before the process ends. The atexit handlers are skipped on that path, so it must cover their work. */
 void SetSIGShutdownFunc(void (*func)(void));
 
+/* Seconds the callback of SetSIGShutdownFunc() gets. If it is still running then, the process exits without waiting
+ * for it, the way it would have after the callback. 0, the default, is no limit. */
+void SetSIGShutdownTimeLimit(unsigned int seconds);
+
 /* Whether HandleSIG() got a termination signal for the shutdown thread, so the process is about to end.
  * Set in the handler, before a call the signal interrupts (EINTR) returns. */
 bool SIGShutdownRequested(void);

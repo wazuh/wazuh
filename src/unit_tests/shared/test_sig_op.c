@@ -34,6 +34,9 @@ extern volatile sig_atomic_t sig_received;
 extern void (*volatile sig_shutdown_func)(void);
 void SIGShutdown(void);
 void *SIGShutdownThread(void *arg);
+void SIGExit(void);
+extern pthread_once_t sig_exit_once;
+extern volatile unsigned int sig_shutdown_time_limit;
 
 void __real__exit(int status);
 
@@ -42,9 +45,11 @@ static bool real_exit = false;
 static int exit_calls = 0;
 static int exit_status = -1;
 static int shutdown_func_calls = 0;
+static int watchdog_starts = 0;
 static int pid_file_present_in_func = 0;
 static char pid_file[PATH_MAX];
 static char work_dir[] = "/tmp/test_sig_op.XXXXXX";
+static const pthread_once_t exit_not_run = PTHREAD_ONCE_INIT;
 
 /* Logging is irrelevant here, and the real one reads the configuration file */
 void __wrap__minfo(__attribute__((unused)) const char *file, __attribute__((unused)) int line,
@@ -62,6 +67,14 @@ int __wrap_CreateThread(void * (*function_pointer)(void *), void *data) {
     }
 
     return pthread_detach(thread) == 0;
+}
+
+/* Only counted: a real watchdog would call the wrapped _exit() from its own thread, after the test ended */
+bool __wrap_w_start_shutdown_watchdog(unsigned int seconds, void (*on_expiry)(void)) {
+    assert_int_equal(seconds, sig_shutdown_time_limit);
+    assert_ptr_equal(on_expiry, SIGExit);
+    watchdog_starts++;
+    return true;
 }
 
 void __wrap__exit(int status) {
@@ -135,6 +148,9 @@ static int test_setup(void **state) {
     exit_calls = 0;
     exit_status = -1;
     shutdown_func_calls = 0;
+    watchdog_starts = 0;
+    sig_shutdown_time_limit = 0;
+    sig_exit_once = exit_not_run;
     pid_file_present_in_func = 0;
     sig_received = 0;
     sig_shutdown_func = NULL;
@@ -231,9 +247,60 @@ void test_shutdown_runs_work_then_removes_pid_file_and_exits(void **state) {
     }
 
     assert_int_equal(shutdown_func_calls, 1);
+    assert_int_equal(watchdog_starts, 0);
     assert_true(pid_file_present_in_func);
     assert_false(pid_file_exists());
     assert_int_equal(exit_calls, 1);
+    assert_int_equal(exit_status, 1);
+}
+
+/* With a time limit the watchdog is started before the work, and the work still ends the process itself */
+void test_shutdown_with_time_limit_starts_watchdog(void **state) {
+    (void) state;
+    sig_received = SIGTERM;
+    sig_shutdown_func = shutdown_func;
+    SetSIGShutdownTimeLimit(27);
+
+    if (setjmp(exit_jmp) == 0) {
+        SIGShutdown();
+    }
+
+    assert_int_equal(watchdog_starts, 1);
+    assert_int_equal(shutdown_func_calls, 1);
+    assert_int_equal(exit_calls, 1);
+    assert_int_equal(exit_status, 1);
+}
+
+/* No work registered: nothing can overrun, so no watchdog */
+void test_shutdown_with_time_limit_and_no_work(void **state) {
+    (void) state;
+    sig_received = SIGTERM;
+    SetSIGShutdownTimeLimit(27);
+
+    if (setjmp(exit_jmp) == 0) {
+        SIGShutdown();
+    }
+
+    assert_int_equal(watchdog_starts, 0);
+    assert_int_equal(exit_calls, 1);
+}
+
+/* The shutdown thread and its watchdog can both reach the exit: only the first one removes the PID file */
+void test_exit_removes_pid_file_once(void **state) {
+    (void) state;
+
+    if (setjmp(exit_jmp) == 0) {
+        SIGExit();
+    }
+    assert_false(pid_file_exists());
+
+    touch(pid_file);
+    if (setjmp(exit_jmp) == 0) {
+        SIGExit();
+    }
+
+    assert_true(pid_file_exists());
+    assert_int_equal(exit_calls, 2);
     assert_int_equal(exit_status, 1);
 }
 
@@ -326,6 +393,9 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_handler_ignores_second_signal, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_shutdown_requested_once_signalled, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_shutdown_runs_work_then_removes_pid_file_and_exits, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_shutdown_with_time_limit_starts_watchdog, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_shutdown_with_time_limit_and_no_work, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_exit_removes_pid_file_once, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_shutdown_without_registered_work, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_thread_runs_shutdown_work_once, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_thread_disarms_handler_on_unusable_pipe, test_setup, test_teardown),

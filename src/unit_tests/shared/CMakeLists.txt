@@ -356,7 +356,11 @@ endif()
 
 if(NOT ${TARGET} STREQUAL "winagent")
 list(APPEND shared_tests_names "test_sig_op")
-list(APPEND shared_tests_flags "-Wl,--wrap,_exit -Wl,--wrap,CreateThread -Wl,--wrap,_minfo -Wl,--wrap,_merror")
+list(APPEND shared_tests_flags "-Wl,--wrap,_exit -Wl,--wrap,CreateThread -Wl,--wrap,_minfo -Wl,--wrap,_merror \
+                                -Wl,--wrap,w_start_shutdown_watchdog")
+
+list(APPEND shared_tests_names "test_shutdown_watchdog")
+list(APPEND shared_tests_flags "-Wl,--wrap,CreateThread -Wl,--wrap,_mwarn")
 endif()
 
 list(APPEND shared_tests_names "test_url")

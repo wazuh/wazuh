@@ -159,6 +159,7 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
     /* Send agent stopped message at exit, and on a termination signal, which skips the atexit handlers.
      * The signal path also waits for the manager to read the message. */
     atexit(send_agent_stopped_message);
+    SetSIGShutdownTimeLimit(AGENT_STOP_TIME_LIMIT_S);
     SetSIGShutdownFunc(notify_server_of_agent_stop);
 
     /* Send first notification */
