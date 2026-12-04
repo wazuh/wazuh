@@ -173,6 +173,7 @@ inline void appendScriptedUpdate(std::string& bulkData,
 /**
  * @brief Validates bulk API response at document level
  * @param response The bulk API response JSON string
+ * @param stored When not null, set to true when any item counts as done, also when other items failed.
  * @return true if all operations succeeded (or had acceptable version conflicts), false otherwise
  * @throws std::exception if response parsing fails
  *
@@ -181,7 +182,7 @@ inline void appendScriptedUpdate(std::string& bulkData,
  * and `create` items; a version conflict on an `update` item is a failure, since its write was refused.
  * Memory-safe: uses nlohmann::json which handles large documents efficiently.
  */
-inline bool validateBulkResponse(const std::string& response, const char* tag)
+inline bool validateBulkResponse(const std::string& response, const char* tag, bool* stored = nullptr)
 {
     try
     {
@@ -199,6 +200,10 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
         // If no errors reported, success
         if (!responseJson["errors"].get<bool>())
         {
+            if (stored)
+            {
+                *stored = true;
+            }
             logDebug2(tag, "Bulk operation completed with no errors");
             return true;
         }
@@ -364,6 +369,11 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                       alreadyAbsentDeleteCount);
         }
 
+        if (stored && successCount + versionConflictAcceptedCount + alreadyAbsentDeleteCount > 0)
+        {
+            *stored = true;
+        }
+
         // Return success only if no real failures occurred
         return realFailureCount == 0;
     }
@@ -397,6 +407,9 @@ class IndexerConnectorSyncImpl final
     std::string m_bulkData;
     std::map<std::string, nlohmann::json, std::less<>> m_deleteByQuery;
     std::vector<std::function<void()>> m_notify;
+    /// Whether a bulk confirmed any document while a caller tracks it (trackStored() until takeStored());
+    /// nullopt otherwise. Guarded by m_mutex.
+    std::optional<bool> m_stored;
     std::chrono::steady_clock::time_point m_lastBulkTime;
     std::condition_variable m_cv;
     std::mutex m_mutex;
@@ -772,7 +785,7 @@ class IndexerConnectorSyncImpl final
             LOGFN_DEBUG2(m_logFn, "Response: %s", printableForLog(response).c_str());
 
             // Validate bulk response at document level
-            if (!validateBulkResponse(response, m_logFn.c_str()))
+            if (!validateBulkResponse(response, m_logFn.c_str(), m_stored ? &*m_stored : nullptr))
             {
                 indexingFailures = true;
                 return;
@@ -996,7 +1009,7 @@ class IndexerConnectorSyncImpl final
             LOGFN_DEBUG2(m_logFn, "Chunk processed successfully: %s", printableForLog(response).c_str());
 
             // Validate bulk response at document level
-            if (!validateBulkResponse(response, m_logFn.c_str()))
+            if (!validateBulkResponse(response, m_logFn.c_str(), m_stored ? &*m_stored : nullptr))
             {
                 indexingFailures = true;
             }
@@ -2249,6 +2262,19 @@ public:
     void registerNotify(std::function<void()> callback)
     {
         m_notify.push_back(std::move(callback));
+    }
+
+    void trackStored()
+    {
+        m_stored.emplace(false);
+    }
+
+    bool takeStored()
+    {
+        std::lock_guard lock(m_mutex);
+        const auto stored = m_stored.value_or(false);
+        m_stored.reset();
+        return stored;
     }
 
     void refresh(std::string_view indexPattern)

@@ -195,8 +195,8 @@ Sessions whose `Start.option` is `VDFirst` or `VDSync` carry data the vulnerabil
 evaluate. They run through a dedicated lane that indexes the session's inventory first and lets the
 scan GATE the response: a `200` for a VD session guarantees the scan ran (unless this node runs no
 scanner — see the table below) AND the inventory was flushed. Any other answer keeps the inventory
-indexed and makes the agent re-send the session for the scan; a failed scan sends no vulnerability
-alerts.
+indexed and makes the agent re-send the session for the scan; a failed scan sends its vulnerability
+alerts only when the indexer stored part of its findings.
 
 ```mermaid
 flowchart LR
@@ -224,7 +224,7 @@ The gates, in order:
 | CVE feed still downloading, or the scanner is enabled here but still starting up | `503` + `Retry-After`, body `{"error":"vulnerability feed not ready","code":503}` | Checked after the inventory is indexed, so IT Hygiene shows the agent's system, packages and hotfixes while the feed loads. The agent re-sends the session on its next cycle, which finds the documents already stored (while the feed is not ready the lane asks the indexer to skip documents identical to the stored ones, so the re-send stores no new versions) and retries the scan. Nothing ever blocks waiting for the feed. The header value is `inventory_sync_server_vd_feed_retry_after_seconds`. |
 | `Start.feed_offset` differs from this node's current feed offset (only while this node runs a scanner) | `409` `{"error":"version_mismatch","current_version":N}` | Counted as `vd.offset_mismatch.total`; the agent rebuilds the session against `current_version`. |
 | Scan succeeded | `200` | The strong contract: 200 = scanned AND ingested. Only this answer (or a legitimate skip) ends the agent's first-scan session. |
-| Scan threw | `500` `{"error":"vulnerability scan failed","code":500}` (`503` with the indexer unreachable) | The inventory stays indexed and no alerts are sent (the scanner sends them only after its findings are stored); the agent re-sends the session next cycle for the scan. |
+| Scan threw | `500` `{"error":"vulnerability scan failed","code":500}` (`503` with the indexer unreachable) | The inventory stays indexed. Part of the scan's vulnerability findings may be stored: then the scan's alerts are sent, so a rejected finding is alerted again by the retry that stores it; none when the indexer refused them all (see the [orchestration chains](../vulnerability-scanner/architecture.md#orchestration-chains)). The agent re-sends the session next cycle for the scan. |
 | Scan legitimately skipped (scanner disabled, or enabled but failed to start) | `200` | Inventory must keep flowing even with the scanner off or broken. |
 | VD session on a node running no scanner | no version check, then `200` | With no scanner there is no feed version to disagree about, and an agent still carrying an offset from before the module was disabled would otherwise be rejected on every cycle, forever. A scanner that is enabled here but still starting is answered `503` above instead. |
 | Shutdown | `503` to everything queued, and to a session whose inventory is being flushed | The lane joins its workers; a scan in flight finishes (there is no cancellation point inside the scanner). A session still flushing its inventory finishes the flush and is answered without a scan; the agent sends it again. |
