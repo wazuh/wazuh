@@ -32,6 +32,10 @@ All notable changes to this project will be documented in this file.
 - Fixed commands run with a timeout, such as those of the `command` module, being stopped early or running past their timeout when the system clock was changed while they ran. On Linux, the timeout no longer follows changes to the system clock. ([#42016](https://github.com/wazuh/wazuh/pull/42016))
 - Fixed `wazuh-clusterd` logging the duration of the Agent-info sync on workers and of the Agent-groups send on the master shifted by the offset of the local time zone when the node was not in UTC, such as `Finished in 3600.010s` for a task that took milliseconds in UTC+1. ([#42066](https://github.com/wazuh/wazuh/pull/42066))
 
+#### Changed
+
+- Enabled lz4 and zstd compression for the vulnerability detection feed database, which is now compacted once after it is unpacked, and for the local database and queue that the vulnerability detection uses to index its states, and made that queue give back the disk space of documents already sent. ([#41581](https://github.com/wazuh/wazuh/pull/41581))
+
 ### Agent
 
 #### Changed

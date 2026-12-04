@@ -152,6 +152,7 @@ Here you can find all the automation tools maintained by the Wazuh team.
 |[liblzma](https://github.com/tukaani-project/xz)|5.4.2|Lasse Collin, Jia Tan et al.|GNU Public License version 3|
 |[Linux Audit userspace](https://github.com/linux-audit/audit-userspace)|2.8.4|Rik Faith|GNU Lesser General Public License|
 |[Lua](https://github.com/lua/lua)|5.4.8|PUC-Rio|MIT License|
+|[LZ4](https://github.com/lz4/lz4)|1.10.0|Yann Collet|2-Clause "Simplified" BSD License|
 |[msgpack](https://github.com/msgpack/msgpack-c)|3.1.1|Sadayuki Furuhashi|Boost Software License version 1.0|
 |[nlohmann](https://github.com/nlohmann/json)|3.11.2|Niels Lohmann|MIT License|
 |[OpenSSL](https://github.com/openssl/openssl)|3.5.1|OpenSSL Software Foundation|Apache 2.0 License|
@@ -163,6 +164,7 @@ Here you can find all the automation tools maintained by the Wazuh team.
 |[simdjson](https://github.com/simdjson/simdjson)|3.13.0|Daniel Lemire|Apache License 2.0|
 |[sqlite](https://github.com/sqlite/sqlite)|3.50.4|D. Richard Hipp|Public Domain (no restrictions)|
 |[zlib](https://github.com/madler/zlib)|1.3.1|Jean-loup Gailly & Mark Adler|zlib/libpng License|
+|[Zstandard](https://github.com/facebook/zstd)|1.5.7|Meta Platforms, Inc.|BSD License|
 
 * [PyPi packages](framework/requirements.txt)
 
