@@ -163,8 +163,7 @@ TEST_F(SessionProcessorTest, TheUnchangedDocumentChoiceReachesEveryVersionedWrit
     unversioned.id = "doc-3";
 
     const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {first, second, unversioned}));
-    const auto outcome = processor.stageBulk(
-        prepared.session, connector, SessionProcessor::Staging::First, invsync::indexer::UnchangedDocument::Skip);
+    const auto outcome = processor.stageBulk(prepared.session, connector, invsync::indexer::UnchangedDocument::Skip);
 
     EXPECT_EQ(200, outcome.status);
     ASSERT_EQ(3U, events->syncOps().size());
@@ -342,32 +341,6 @@ TEST(Utf8Test, AcceptsWellFormedTextAndNothingElse)
     EXPECT_FALSE(isValidUtf8("\xF5\x80\x80\x80"sv)) << "a lead byte that never occurs";
     EXPECT_FALSE(isValidUtf8("ab\xE2\x82"sv)) << "a sequence cut short at the end";
     EXPECT_FALSE(isValidUtf8("\xE2\x28\xA1"sv)) << "a lead followed by ASCII";
-}
-
-/**
- * D35: a session staged again after its group commit failed writes the same operations and reports
- * nothing a second time -- its documents were counted, and its skipped ones logged, the first time.
- */
-TEST(SessionProcessorStagingTest, StagingAgainRepeatsTheOperationsWithoutCountingThemTwice)
-{
-    auto metrics = std::make_shared<wazuh::metrics::Manager>();
-    auto events = std::make_shared<ConnectorEvents>();
-    FakeIndexerConnectorSync connector {events, "sync"};
-    const SessionProcessor processor {CLUSTER, metrics};
-
-    ValueSpec good;
-    ValueSpec skipped;
-    skipped.id = "";
-    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {good, skipped}));
-
-    EXPECT_TRUE(processor.stageBulk(prepared.session, connector).staged);
-    EXPECT_TRUE(processor.stageBulk(prepared.session, connector, SessionProcessor::Staging::Again).staged);
-
-    const auto ops = events->syncOps();
-    ASSERT_EQ(2U, ops.size());
-    EXPECT_EQ(ops[0], ops[1]) << "idempotence is what makes the second staging safe";
-    EXPECT_EQ(1U, metrics->getOrCreateCounter(invsync::metrics::DOCS_INDEXED, "", "count")->get());
-    EXPECT_EQ(1U, metrics->getOrCreateCounter(invsync::metrics::DOCS_SKIPPED, "", "count")->get());
 }
 
 /**

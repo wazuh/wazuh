@@ -26,9 +26,9 @@ namespace invsync::indexer
     /**
      * @brief What a versioned bulkIndex() does with a document identical to the stored one.
      *
-     * The seam's own mirror of the connector's enum (this header does not include the connector).
      * `Write` stores it again, like any other admitted write; `Skip` makes the indexer compare the
-     * stored and the sent document and leave an identical one untouched. Only the VD lane asks for
+     * stored and the sent document and leave an identical one untouched (indexer_client's
+     * WriteMode::SkipUnchanged). Only the VD lane asks for
      * `Skip`, for the sessions it stages while the CVE feed is not ready: the agent sends those
      * again, unchanged, until the feed loads.
      */

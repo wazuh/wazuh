@@ -21,7 +21,6 @@
 // Not used in this header itself: several sibling *_test.cpp files include this header for its
 // fakes and then reach for wazuh::uds_http types (HttpRequest/HttpResponse/...) unqualified,
 // relying on it transitively -- removing it breaks their build, not this file's.
-#include <algorithm>
 #include <uds_http_server/IUdsHttpServer.hpp>
 
 #include <indexer_client/client.hpp>
@@ -407,11 +406,6 @@ namespace invsync::test
                     --m_syncThrowSkip;
                     return;
                 }
-                if (m_syncThrowLimit != 0 && m_syncThrown >= m_syncThrowLimit)
-                {
-                    return;
-                }
-                ++m_syncThrown;
                 if (m_syncAvailableOnThrow)
                 {
                     m_syncAvailable.store(*m_syncAvailableOnThrow);
@@ -436,39 +430,6 @@ namespace invsync::test
         /// When set, m_syncAvailable takes this value right before the injected failure is thrown:
         /// the connector is available at dispatch and not after the failure. Guarded by m_mutex.
         std::optional<bool> m_syncAvailableOnThrow;
-
-        /// Injected failures the fake throws before it stops throwing; 0 never stops. Guarded by
-        /// m_mutex.
-        std::size_t m_syncThrowLimit {0};
-        std::size_t m_syncThrown {0};
-
-        /// A document `_id` the indexer refuses: a flush whose staged operations include it throws
-        /// DocumentRejected and drops what was staged, like the real connector. A flush without it
-        /// succeeds, which is what lets a test tell the owning session from its batch mates.
-        /// Empty disables. Guarded by m_mutex.
-        std::string m_syncRejectedId;
-        /// Flushes refused through m_syncRejectedId so far. Guarded by m_mutex.
-        std::size_t m_syncRejections {0};
-        /// When non-zero, the connector turns unavailable at that refusal (1 = the first).
-        /// Guarded by m_mutex.
-        std::size_t m_syncUnavailableAtRejection {0};
-
-        /// @return Whether a flush of @p stagedIds is refused; counts it when it is.
-        bool rejectsFlushOf(const std::vector<std::string>& stagedIds)
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (m_syncRejectedId.empty() ||
-                std::find(stagedIds.begin(), stagedIds.end(), m_syncRejectedId) == stagedIds.end())
-            {
-                return false;
-            }
-            ++m_syncRejections;
-            if (m_syncUnavailableAtRejection != 0 && m_syncRejections >= m_syncUnavailableAtRejection)
-            {
-                m_syncAvailable.store(false);
-            }
-            return true;
-        }
 
         void closeFlushGate()
         {
@@ -573,7 +534,6 @@ namespace invsync::test
             {
                 m_events->throwIfInjected("bulkIndex", id);
                 m_events->recordSyncOp("bulkIndex", std::string {id}, std::string {index}, std::string {data}, {});
-                m_staged.emplace_back(id);
             }
         }
 
@@ -588,7 +548,6 @@ namespace invsync::test
                 m_events->throwIfInjected("bulkIndex", id);
                 m_events->recordSyncOp(
                     "bulkIndex", std::string {id}, std::string {index}, std::string {data}, std::string {version});
-                m_staged.emplace_back(id);
                 m_events->recordUnchanged(unchanged);
             }
         }
@@ -599,7 +558,6 @@ namespace invsync::test
             {
                 m_events->throwIfInjected("bulkDelete", id);
                 m_events->recordSyncOp("bulkDelete", std::string {id}, std::string {index}, {}, {});
-                m_staged.emplace_back(id);
             }
         }
 
@@ -644,15 +602,7 @@ namespace invsync::test
             if (m_events)
             {
                 m_events->waitAtFlushGate();
-                // Whatever the outcome, the buffer is gone after a flush: the real connector drops
-                // it on failure too.
-                const auto staged = std::exchange(m_staged, {});
                 m_events->throwIfInjected("flush");
-                if (m_events->rejectsFlushOf(staged))
-                {
-                    throw invsync::indexer::ConnectorError {"Bulk operation had indexing failures",
-                                                            invsync::indexer::ConnectorError::Cause::DocumentRejected};
-                }
                 m_events->m_syncFlushes.fetch_add(1);
             }
         }
@@ -708,8 +658,6 @@ namespace invsync::test
     private:
         std::shared_ptr<ConnectorEvents> m_events;
         const char* m_name;
-        /// Ids staged since the last flush. One worker drives one connector, so no lock.
-        std::vector<std::string> m_staged;
     };
 
     /**
