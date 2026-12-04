@@ -125,12 +125,14 @@ namespace invsync::sync
          * @param metrics    OPTIONAL registry for the D18 statistics. Null falls back to a private
          *                   disconnected manager, so the instrumentation stays branch-free and the
          *                   existing tests need no change.
+         * @param caseStash  OPTIONAL annotation stash for the workers' processor (SessionProcessor).
          */
         SyncPipeline(SyncPipelineConfig config,
                      std::vector<std::shared_ptr<indexer::IIndexerConnectorSync>> connectors,
                      std::string managerClusterName,
                      std::shared_ptr<vd::AgentInFlightRegistry> registry = nullptr,
-                     std::shared_ptr<wazuh::metrics::IManager> metrics = nullptr);
+                     std::shared_ptr<wazuh::metrics::IManager> metrics = nullptr,
+                     std::shared_ptr<CaseStash> caseStash = nullptr);
 
         ~SyncPipeline();
 

@@ -11,6 +11,7 @@
 #include "sync/syncPipeline.hpp"
 
 #include "common/metricNames.hpp"
+#include "sync/caseStash.hpp"
 #include "sync/fullSessionValidator.hpp"
 #include "testIndexerConnectorFakes.hpp"
 #include "testRealIndexer.hpp"
@@ -1269,4 +1270,38 @@ TEST(SyncPipelineTest, AChecksumReadFailureIsAnsweredByItsCauseAlone)
         EXPECT_EQ(row.status, response.status);
         EXPECT_EQ(row.body, response.body);
     }
+}
+
+TEST(SyncPipelineTest, DeleteItemDropsStashEntry)
+{
+    constexpr auto INDEX {"wazuh-states-inventory-packages"};
+    constexpr auto ELEMENT_ID {"test-cluster_001_doc-1"};
+    auto stash = std::make_shared<invsync::sync::CaseStash>();
+    {
+        auto walk = stash->beginCapture("001", INDEX);
+        ASSERT_EQ(invsync::sync::CaseStash::AddResult::Kept, walk.add(ELEMENT_ID, R"({"status":"closed"})"));
+        stash->publish(std::move(walk));
+    }
+    ASSERT_TRUE(stash->find("001", INDEX, ELEMENT_ID).has_value());
+
+    auto events = std::make_shared<ConnectorEvents>();
+    SyncPipeline pipeline {SyncPipelineConfig {},
+                           {std::make_shared<FakeIndexerConnectorSync>(events, "sync")},
+                           CLUSTER,
+                           nullptr,
+                           nullptr,
+                           stash};
+
+    ValueSpec deletion;
+    deletion.operation = invsync::test::fb::Operation_Delete;
+    deletion.id = "doc-1";
+    auto responder = std::make_shared<FutureResponder>();
+    ASSERT_TRUE(pipeline.enqueue(makeItem(invsync::test::buildSyncDataSession(SessionSpec {}, {deletion}), responder)));
+
+    EXPECT_EQ(200, responder->get().status);
+    const auto ops = events->syncOps();
+    ASSERT_EQ(1U, ops.size());
+    EXPECT_EQ("bulkDelete", std::get<0>(ops[0]));
+    EXPECT_FALSE(stash->find("001", INDEX, ELEMENT_ID).has_value());
+    EXPECT_EQ(0U, stash->stats().entries);
 }

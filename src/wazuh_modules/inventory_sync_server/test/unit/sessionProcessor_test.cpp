@@ -13,7 +13,9 @@
 #include "common/jsonNestingDepth.hpp"
 #include "common/metricNames.hpp"
 #include "common/utf8.hpp"
+#include "sync/caseStash.hpp"
 #include "sync/fullSessionValidator.hpp"
+#include "sync/stateIndexAllowlist.hpp"
 #include "testIndexerConnectorFakes.hpp"
 #include "testSessionBuilder.hpp"
 
@@ -25,8 +27,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -766,4 +770,231 @@ TEST_F(SessionProcessorTest, ChecksumRefusalOnALaterPagePropagates)
     }
 
     EXPECT_EQ(1U, events->syncOps().size()) << "only the first page was read";
+}
+
+namespace
+{
+    constexpr auto PACKAGES {"wazuh-states-inventory-packages"};
+    constexpr auto SYSTEM {"wazuh-states-inventory-system"};
+    constexpr auto HOTFIXES {"wazuh-states-inventory-hotfixes"};
+
+    void seedStash(invsync::sync::CaseStash& stash,
+                   const std::string& agentId,
+                   const std::string& index,
+                   const std::string& id)
+    {
+        auto walk = stash.beginCapture(agentId, index);
+        ASSERT_EQ(invsync::sync::CaseStash::AddResult::Kept, walk.add(id, R"({"status":"closed"})"));
+        stash.publish(std::move(walk));
+    }
+
+    /// The deletion's target ("001") in three indices, and another agent as the control.
+    std::shared_ptr<invsync::sync::CaseStash> seededForDeletion()
+    {
+        auto stash = std::make_shared<invsync::sync::CaseStash>();
+        seedStash(*stash, "001", PACKAGES, "test-cluster_001_doc-1");
+        seedStash(*stash, "001", SYSTEM, "test-cluster_001_doc-2");
+        seedStash(*stash, "001", HOTFIXES, "test-cluster_001_doc-3");
+        seedStash(*stash, "002", PACKAGES, "test-cluster_002_doc-1");
+        return stash;
+    }
+
+    bool targetGone(const invsync::sync::CaseStash& stash)
+    {
+        return !stash.find("001", PACKAGES, "test-cluster_001_doc-1") &&
+               !stash.find("001", SYSTEM, "test-cluster_001_doc-2") &&
+               !stash.find("001", HOTFIXES, "test-cluster_001_doc-3");
+    }
+
+    bool controlKept(const invsync::sync::CaseStash& stash)
+    {
+        return stash.find("002", PACKAGES, "test-cluster_002_doc-1").has_value();
+    }
+
+    std::string deleteBody()
+    {
+        ValueSpec deletion;
+        deletion.operation = invsync::test::fb::Operation_Delete;
+        deletion.id = "doc-3";
+        return invsync::test::buildSyncDataSession(SessionSpec {}, {deletion});
+    }
+} // namespace
+
+TEST(SessionProcessorStash, StagedDeleteDropsEntry)
+{
+    const std::string elementId {"test-cluster_001_doc-3"};
+    auto events = std::make_shared<ConnectorEvents>();
+    FakeIndexerConnectorSync connector {events, "sync"};
+    auto stash = std::make_shared<invsync::sync::CaseStash>();
+    seedStash(*stash, "001", PACKAGES, elementId);
+    seedStash(*stash, "001", SYSTEM, elementId);   // the same _id under another index
+    seedStash(*stash, "002", PACKAGES, elementId); // and under another agent
+    SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+
+    std::optional<bool> goneAtEntry;
+    std::optional<bool> controlsAtEntry;
+    events->m_entryHook = [&](const std::string& op)
+    {
+        if (op == "bulkDelete" && !goneAtEntry)
+        {
+            goneAtEntry = !stash->find("001", PACKAGES, elementId).has_value();
+            controlsAtEntry = stash->find("001", SYSTEM, elementId).has_value() &&
+                              stash->find("002", PACKAGES, elementId).has_value();
+        }
+    };
+    {
+        std::lock_guard<std::mutex> lock(events->m_mutex);
+        events->m_syncThrowOn = "bulkDelete";
+    }
+
+    const auto prepared = prepare(deleteBody());
+    EXPECT_THROW(processor.stageBulk(prepared.session, connector), std::runtime_error);
+
+    ASSERT_TRUE(goneAtEntry.has_value()) << "the delete never reached the connector";
+    EXPECT_TRUE(*goneAtEntry) << "the entry must be gone before the delete is staged";
+    EXPECT_TRUE(*controlsAtEntry);
+    EXPECT_TRUE(stash->find("001", SYSTEM, elementId).has_value());
+    EXPECT_TRUE(stash->find("002", PACKAGES, elementId).has_value());
+}
+
+TEST(SessionProcessorStash, UpsertKeepsTheEntry)
+{
+    const std::string elementId {"test-cluster_001_doc-3"};
+    for (const std::uint64_t version : {std::uint64_t {0}, std::uint64_t {7}})
+    {
+        SCOPED_TRACE(version == 0 ? "plain upsert" : "versioned upsert");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync"};
+        auto stash = std::make_shared<invsync::sync::CaseStash>();
+        seedStash(*stash, "001", PACKAGES, elementId);
+        const auto before = stash->find("001", PACKAGES, elementId);
+        ASSERT_TRUE(before.has_value());
+        SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+
+        ValueSpec upsert;
+        upsert.id = "doc-3";
+        upsert.version = version;
+        const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {upsert}));
+        processor.stageBulk(prepared.session, connector);
+
+        const auto ops = events->syncOps();
+        ASSERT_EQ(1U, ops.size());
+        EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
+        EXPECT_EQ(elementId, std::get<1>(ops[0]));
+        EXPECT_EQ(version == 0 ? std::string {} : std::to_string(version), std::get<4>(ops[0]));
+
+        const auto after = stash->find("001", PACKAGES, elementId);
+        ASSERT_TRUE(after.has_value()) << "an upsert keeps the stored annotation, so it keeps the entry";
+        EXPECT_EQ(before->value, after->value);
+        EXPECT_EQ(before->generation, after->generation);
+    }
+}
+
+TEST(SessionProcessorStash, DeleteAgentDropsEntriesFirst)
+{
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds {10};
+
+    {
+        SCOPED_TRACE("by id, with the agent-state writer already gone");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync"};
+        auto stash = seededForDeletion();
+        SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+        invsync::sync::AgentDeletionDeps deletion;
+        deletion.byId = true;
+        deletion.agentState = std::make_shared<invsync::test::FakeWriter>(); // expires at once
+
+        EXPECT_THROW(processor.executeDeleteAgent("001", connector, deletion, until), invsync::indexer::ConnectorError);
+        EXPECT_TRUE(targetGone(*stash));
+        EXPECT_TRUE(controlKept(*stash));
+        EXPECT_TRUE(events->syncOps().empty());
+    }
+
+    {
+        SCOPED_TRACE("by id, with a live writer");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync"};
+        auto stash = seededForDeletion();
+        SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+        auto writer = std::make_shared<invsync::test::FakeWriter>();
+        std::optional<bool> goneAtCancel;
+        std::optional<bool> controlAtCancel;
+        writer->onCancel(
+            [&](std::string_view)
+            {
+                if (!goneAtCancel)
+                {
+                    goneAtCancel = targetGone(*stash);
+                    controlAtCancel = controlKept(*stash);
+                }
+            });
+        invsync::sync::AgentDeletionDeps deletion;
+        deletion.byId = true;
+        deletion.agentState = writer;
+
+        // The fake's Group refuses every add, so the deletion fails right after the first cancel().
+        EXPECT_THROW(processor.executeDeleteAgent("001", connector, deletion, until), invsync::indexer::ConnectorError);
+        ASSERT_TRUE(goneAtCancel.has_value()) << "the deletion never reached the writer";
+        EXPECT_TRUE(*goneAtCancel);
+        EXPECT_TRUE(*controlAtCancel);
+        EXPECT_TRUE(controlKept(*stash));
+    }
+
+    {
+        SCOPED_TRACE("by query, failing");
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync"};
+        auto stash = seededForDeletion();
+        SessionProcessor processor {CLUSTER, nullptr, 0, stash};
+        std::optional<bool> goneAtEntry;
+        std::optional<bool> controlAtEntry;
+        events->m_entryHook = [&](const std::string& op)
+        {
+            if (op == "deleteByQuery" && !goneAtEntry)
+            {
+                goneAtEntry = targetGone(*stash);
+                controlAtEntry = controlKept(*stash);
+            }
+        };
+        {
+            std::lock_guard<std::mutex> lock(events->m_mutex);
+            events->m_syncThrowOn = "deleteByQuery";
+        }
+
+        EXPECT_THROW(processor.executeDeleteAgent("001", connector), std::runtime_error);
+        ASSERT_TRUE(goneAtEntry.has_value()) << "the deletion never reached the by-query";
+        EXPECT_TRUE(*goneAtEntry);
+        EXPECT_TRUE(*controlAtEntry);
+        EXPECT_TRUE(controlKept(*stash));
+    }
+}
+
+TEST(SessionProcessorStash, NoStashIsTodaysBehaviour)
+{
+    using Ops = std::vector<std::tuple<std::string, std::string, std::string, std::string, std::string>>;
+    const auto run = [](std::shared_ptr<invsync::sync::CaseStash> stash)
+    {
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync"};
+        SessionProcessor processor {CLUSTER, nullptr, 0, std::move(stash)};
+
+        const auto prepared = prepare(deleteBody());
+        const auto staged = processor.stageBulk(prepared.session, connector);
+        EXPECT_EQ(200, staged.status);
+        EXPECT_TRUE(staged.staged);
+        const auto deleted = processor.executeDeleteAgent("001", connector);
+        EXPECT_EQ(200, deleted.status);
+        return std::make_pair(events->syncOps(), events->m_syncFlushes.load());
+    };
+
+    const auto [withoutStash, flushesWithout] = run(nullptr);
+    const Ops expected {
+        {"bulkDelete", "test-cluster_001_doc-3", PACKAGES, "", ""},
+        {"deleteByQuery", "001", std::string {invsync::sync::AGENT_DELETION_SCOPE_BY_QUERY[0]}, CLUSTER, ""}};
+    EXPECT_EQ(expected, withoutStash);
+    EXPECT_EQ(1, flushesWithout);
+
+    const auto [withStash, flushesWith] = run(seededForDeletion());
+    EXPECT_EQ(withoutStash, withStash) << "the stash changes no connector call";
+    EXPECT_EQ(flushesWithout, flushesWith);
 }

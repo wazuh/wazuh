@@ -453,6 +453,12 @@ namespace invsync::sync
             }
             else
             {
+                // Before the delete is staged, never on a cleanup path: an annotation kept for a document the
+                // agent deleted must not come back on a later document of the same _id.
+                if (m_caseStash)
+                {
+                    m_caseStash->drop(session.agentId, rawIndex, elementId);
+                }
                 connector.bulkDelete(elementId, rawIndex);
             }
 
@@ -552,6 +558,12 @@ namespace invsync::sync
                                                         const AgentDeletionDeps& deletion,
                                                         std::chrono::steady_clock::time_point until) const
     {
+        // First, before either half can fail: a deleted agent's annotations must not outlive it.
+        if (m_caseStash)
+        {
+            m_caseStash->dropAgent(agentId);
+        }
+
         using Clock = std::chrono::steady_clock;
         using indexer::ConnectorError;
 
