@@ -214,6 +214,10 @@ def get_pending_readiness(env_mode: str, module: str, packages_totals: dict) -> 
                               capture_output=True, text=True).stdout.splitlines()
 
     pending = []
+    # The manager tests disable the cluster in the master, so the workers and their agents never connect
+    if module == 'manager':
+        return pending
+
     if env_mode == cluster_env_mode:
         connected_nodes = {line.split()[0] for line in master_exec('/var/ossec/bin/cluster_control', '-l')
                            if line.strip()}
@@ -232,6 +236,9 @@ def get_pending_readiness(env_mode: str, module: str, packages_totals: dict) -> 
             for agent_id in ('001', '002', '003', '004'):
                 response = requests.get(f"{common['protocol']}://{common['host']}:{common['port']}"
                                         f"/syscollector/{agent_id}/packages?limit=1", headers=headers, verify=False)
+                # The RBAC tests deny the testing user some of these agents
+                if response.status_code == 403:
+                    continue
                 total = response.json()['data']['total_affected_items'] if response.status_code == 200 else 0
                 if total == 0 or total != packages_totals.get(agent_id):
                     pending.append(f'syscollector packages of agent {agent_id} not synced')

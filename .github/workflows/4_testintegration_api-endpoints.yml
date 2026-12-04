@@ -116,6 +116,10 @@ jobs:
       id-token: write
 
     steps:
+      - name: Reserve the host ports of the test environment
+        # Outgoing connections take ephemeral ports from 32768-60999, which would keep docker from binding them
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -183,6 +187,10 @@ jobs:
       TEST_FILE: ${{ matrix.test_file }}
 
     steps:
+      - name: Reserve the host ports of the test environment
+        # Outgoing connections take ephemeral ports from 32768-60999, which would keep docker from binding them
+        run: sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
