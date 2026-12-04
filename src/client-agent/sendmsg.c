@@ -16,9 +16,26 @@ static pthread_mutex_t send_mutex;
 /* 0 when SO_SNDTIMEO is in effect. */
 static int send_poll_timeout = 0;
 
+#ifndef WIN32
+/* Recursive: the stop handler takes the mutex, sends its message with send_msg() and keeps the mutex until the
+ * process exits */
+static void send_mutex_init(void) {
+    pthread_mutexattr_t attr;
+
+    w_mutexattr_init(&attr);
+    w_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    w_mutex_init(&send_mutex, &attr);
+    w_mutexattr_destroy(&attr);
+}
+#else
+static void send_mutex_init(void) {
+    w_mutex_init(&send_mutex, NULL);
+}
+#endif
+
 /* Initialize sender structure */
 void sender_init() {
-    w_mutex_init(&send_mutex, NULL);
+    send_mutex_init();
     send_poll_timeout = 0;
 }
 

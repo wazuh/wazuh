@@ -113,7 +113,7 @@ list(APPEND client-agent_names "test_receiver")
 list(APPEND client-agent_flags "-Wl,--wrap,OS_RecvSecureTCPTimeout,--wrap,ReadSecMSG,--wrap,wfopen \
                                 -Wl,--wrap,OS_MD5_File,--wrap,UnmergeFiles,--wrap,cldir_ex_ignore,--wrap,rename_ex,--wrap,unlink \
                                 -Wl,--wrap,clear_merged_hash_cache,--wrap,verifyRemoteConf,--wrap,reloadAgent \
-                                -Wl,--wrap,send_msg,--wrap,w_agentd_state_update ${DEBUG_OP_WRAPPERS}")
+                                -Wl,--wrap,send_msg,--wrap,w_agentd_state_update,--wrap,SIGShutdownRequested ${DEBUG_OP_WRAPPERS}")
 
 list(APPEND client-agent_names "test_agentd")
 list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_http_request -Wl,--wrap,getDefine_Int -Wl,--wrap,os_read_agent_profile ${DEBUG_OP_WRAPPERS}")
@@ -122,6 +122,9 @@ list(APPEND client-agent_names "test_sendmsg")
 list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} \
                                 -Wl,--wrap,CreateSecMSG -Wl,--wrap,sleep -Wl,--wrap,getpid -Wl,--wrap,w_agentd_state_update \
                                 -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,OS_SendSecureTCPTimeout -Wl,--wrap,OS_SendUDPbySize -Wl,--wrap,OS_CloseSocket")
+
+list(APPEND client-agent_names "test_stop_agent")
+list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,send_mutex_lock -Wl,--wrap,try_send_agent_stopped_message")
 
 list(APPEND client-agent_names "test_request")
 list(APPEND client-agent_flags "${DEBUG_OP_WRAPPERS} ${HASH_OP_WRAPPERS} -Wl,--wrap,send_msg -Wl,--wrap,getDefine_Int")

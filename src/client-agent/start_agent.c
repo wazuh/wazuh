@@ -231,6 +231,10 @@ bool connect_server(int server_id, bool verbose)
  * agent link, while start_agent.o is shared by every build target -- notify.c
  * and receiver.c (the Windows receive loop) both call this too. */
 void reconnect_to_server(void) {
+#ifndef WIN32
+    /* A reconnect closes the connection the stop message goes on */
+    wait_for_stop_to_exit();
+#endif
     os_setwait();
     w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     start_agent(0);
@@ -530,13 +534,21 @@ STATIC void send_msg_on_startup(void) {
 }
 
 /**
- * @brief Send agent stopped message to server before exit
+ * @brief Send agent stopped message to server
+ * @return What send_msg() returns: 0 on success
  * */
-void send_agent_stopped_message() {
+int try_send_agent_stopped_message(void) {
     char msg[OS_SIZE_32] = { '\0' };
 
     snprintf(msg, OS_SIZE_32, "%s%s", CONTROL_HEADER, HC_SHUTDOWN);
 
     /* Send shutdown message */
-    send_msg(msg, -1);
+    return send_msg(msg, -1);
+}
+
+/**
+ * @brief Send agent stopped message to server before exit
+ * */
+void send_agent_stopped_message() {
+    try_send_agent_stopped_message();
 }

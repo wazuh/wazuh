@@ -31,6 +31,7 @@
 extern void send_msg_on_startup(void);
 extern bool agent_handshake_to_server(int server_id, bool is_startup);
 extern void send_agent_stopped_message();
+extern int try_send_agent_stopped_message(void);
 extern int _s_verify_counter;
 extern atomic_int_t recv_poll_timeout;
 extern bool poll_fallback_logged;
@@ -644,6 +645,13 @@ static void test_send_agent_stopped_message(void **state) {
     send_agent_stopped_message();
 }
 
+/* try_send_agent_stopped_message */
+static void test_try_send_agent_stopped_message(void **state) {
+    expect_string(__wrap_send_msg, msg, "#!-agent shutdown ");
+
+    assert_int_equal(try_send_agent_stopped_message(), 0);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_connect_server_keepalive_fails, setup_test, teardown_test),
@@ -659,6 +667,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_agent_handshake_to_server_error_getting_msg2, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_send_msg_on_startup, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_send_agent_stopped_message, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_try_send_agent_stopped_message, setup_test, teardown_test),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

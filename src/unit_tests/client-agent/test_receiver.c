@@ -37,6 +37,11 @@ static int publish_result;
 static int publications;
 static int discarded;
 static int timeout_errno;
+static bool agent_stopping;
+
+bool __wrap_SIGShutdownRequested(void) {
+    return agent_stopping;
+}
 static const char* accepted_hash;
 static const char* checksum = "0123456789abcdef0123456789abcdef";
 
@@ -206,6 +211,7 @@ static int setup(void** state)
     cleanup_result = publish_result = publications = discarded = 0;
     accepted_hash = "previous";
     timeout_errno = 0;
+    agent_stopping = false;
     atomic_int_set(&recv_poll_timeout, 0);
     return 0;
 }
@@ -570,6 +576,62 @@ static void test_receive_poll_timeout_expires(void** state)
     assert_int_equal(receive_msg(), -1);
 }
 
+/* While the agent stops, the socket is non-blocking on purpose: the read error is not reported. */
+static void test_receive_error_while_stopping(void** state)
+{
+    (void)state;
+    agent_stopping = true;
+    timeout_errno = EAGAIN;
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, sock, 0);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, size, OS_MAXSTR);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, timeout, 0);
+    will_return(__wrap_OS_RecvSecureTCPTimeout, -1);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Connection socket: Resource temporarily unavailable (11), the agent is stopping.");
+    assert_int_equal(receive_msg(), -1);
+}
+
+/* A reset this thread takes while the agent stops is reported: the shutdown thread may not see it. */
+static void test_receive_reset_while_stopping(void** state)
+{
+    (void)state;
+    agent_stopping = true;
+    timeout_errno = ECONNRESET;
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, sock, 0);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, size, OS_MAXSTR);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, timeout, 0);
+    will_return(__wrap_OS_RecvSecureTCPTimeout, -1);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Connection socket: Connection reset by peer (104), "
+                  "the agent stop message may not reach the server.");
+    assert_int_equal(receive_msg(), -1);
+}
+
+/* While the agent stops, the shutdown thread drains the socket, so a read can start mid-message: not an error. */
+static void test_receive_corrupt_payload_while_stopping(void** state)
+{
+    (void)state;
+    agent_stopping = true;
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, sock, 0);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, size, OS_MAXSTR);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, timeout, 0);
+    will_return(__wrap_OS_RecvSecureTCPTimeout, OS_SOCKTERR);
+    expect_string(__wrap__mdebug1, formatted_msg, "Corrupt payload (exceeding size) received, the agent is stopping.");
+    assert_int_equal(receive_msg(), -1);
+}
+
+/* While the agent stops, what this thread reads is dropped: the shutdown thread may have taken part of it. */
+static void test_receive_data_while_stopping(void** state)
+{
+    (void)state;
+    agent_stopping = true;
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, sock, 0);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, size, OS_MAXSTR);
+    expect_value(__wrap_OS_RecvSecureTCPTimeout, timeout, 0);
+    will_return(__wrap_OS_RecvSecureTCPTimeout, 5);
+    assert_int_equal(receive_msg(), 0);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] =
@@ -589,6 +651,10 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_receive_without_poll_timeout, setup, teardown),
         cmocka_unit_test_setup_teardown(test_receive_with_poll_timeout, setup, teardown),
         cmocka_unit_test_setup_teardown(test_receive_poll_timeout_expires, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_receive_error_while_stopping, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_receive_reset_while_stopping, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_receive_corrupt_payload_while_stopping, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_receive_data_while_stopping, setup, teardown),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

@@ -53,6 +53,7 @@ All notable changes to this project will be documented in this file.
 - Fixed Logcollector stalling every monitored source when a monitored path is a FIFO. FIFOs and character devices at a monitored path are no longer read and get one warning. ([#42050](https://github.com/wazuh/wazuh/pull/42050))
 - Fixed the Windows agent reporting signed system DLLs as unsigned when the Windows catalog service could not be reached, such as while the host shuts down. The agent now logs that the signature could not be verified, at debug level if the agent or the host is stopping. ([#42021](https://github.com/wazuh/wazuh/pull/42021))
 - Fixed commands run with a timeout, such as those of the `command` module, being stopped early or running past their timeout when the system clock was changed while they ran. On Linux, the timeout no longer follows changes to the system clock. ([#42016](https://github.com/wazuh/wazuh/pull/42016))
+- Fixed UNIX agents losing their `Agent stopped` message, and being refused with `Agent key already in use` on the next start, when stopped with events queued on a slow TCP link. The agent now waits up to 25 seconds for the manager to read the message before it exits. ([#42143](https://github.com/wazuh/wazuh/pull/42143))
 
 ### Ruleset
 
