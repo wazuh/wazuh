@@ -319,7 +319,7 @@ if(TARGET test_agent_auth_cli)
 
     # The agent library is built with -DCLIENT (src/CMakeLists.txt), and several path macros in
     # defs.h are conditional on it -- WAZUHCONF is "etc/ossec.conf" with it and
-    # "/etc/wazuh-manager/wazuh-manager.conf" without. Without this the test writes one file and the code under
+    # "/etc/wazuh-manager/wazuh-manager.yml" without. Without this the test writes one file and the code under
     # test looks for another, and the failure reads as "the file does not exist" from inside a
     # function the test just proved could see it.
     target_compile_definitions(test_agent_auth_cli PRIVATE CLIENT)

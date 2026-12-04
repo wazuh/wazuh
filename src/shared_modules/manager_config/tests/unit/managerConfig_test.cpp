@@ -1179,16 +1179,24 @@ TEST(CApi, LoadSectionDocumentValidateFree)
     // The installer writes absolute /etc/wazuh-manager/certs/... paths; a copy with relative ones resolves
     // against `home` instead of the build host's real configuration directory. Only the files checked for
     // existence move: indexer.ssl.* must stay in /etc/wazuh-manager/certs, which is checked without the files.
-    std::string generated = slurp(VECTORS / "valid" / "generated-manager.conf");
-    for (const auto& name : checked)
+    std::string generated;
+    for (const auto& [name, text] : yaml_twins::twins())
     {
-        const std::string absolute {"/etc/wazuh-manager/certs/" + name + "<"};
-        for (auto at = generated.find(absolute); at != std::string::npos; at = generated.find(absolute, at))
+        if (name == "generated-manager")
         {
-            generated.replace(at, absolute.size(), "etc/certs/" + name + "<");
+            generated = text;
         }
     }
-    const auto file = (home / "generated-manager.conf").string();
+    ASSERT_FALSE(generated.empty());
+    for (const auto& name : checked)
+    {
+        const std::string absolute {"/etc/wazuh-manager/certs/" + name + "\""};
+        for (auto at = generated.find(absolute); at != std::string::npos; at = generated.find(absolute, at))
+        {
+            generated.replace(at, absolute.size(), "etc/certs/" + name + "\"");
+        }
+    }
+    const auto file = (home / "generated-manager.yml").string();
     std::ofstream(file) << generated;
     char err[512] = {0};
     mconf_t* conf = nullptr;
@@ -1215,11 +1223,11 @@ TEST(CApi, LoadSectionDocumentValidateFree)
     mconf_free(conf);
 
     EXPECT_EQ(mconf_validate(file.c_str(), home.c_str(), err, sizeof err), 0) << err;
-    EXPECT_EQ(
-        mconf_validate((VECTORS / "invalid" / "true-false-boolean.conf").string().c_str(), nullptr, err, sizeof err),
-        -1);
+    const auto invalid = (home / "invalid.yml").string();
+    std::ofstream(invalid) << "auth:\n  use_password: \"yes\"\n";
+    EXPECT_EQ(mconf_validate(invalid.c_str(), nullptr, err, sizeof err), -1);
     EXPECT_STREQ(std::string(err).substr(0, 18).c_str(), "/auth/use_password");
-    EXPECT_EQ(mconf_load("/nonexistent.conf", nullptr, &conf, err, sizeof err), -1);
+    EXPECT_EQ(mconf_load("/nonexistent.yml", nullptr, &conf, err, sizeof err), -1);
     EXPECT_EQ(conf, nullptr);
     mconf_free(nullptr); // no-op
     std::filesystem::remove_all(home);

@@ -160,7 +160,7 @@ static void test_active_response_is_valid(void **state) {
     assert_int_equal(ReadConfig(CLOCALFILE, TEST_CONF_PATH, NULL, NULL), 0);
 }
 
-/* The manager's own sections have no XML reader anymore (/etc/wazuh-manager/wazuh-manager.conf):
+/* The manager's own sections have no XML reader anymore (/etc/wazuh-manager/wazuh-manager.yml):
  * an agent file that still carries one is told so and the block is ignored. */
 static void test_manager_section_is_ignored_with_warning(void **state) {
     if (write_conf("<global>"
@@ -421,7 +421,7 @@ static void test_Read_Global_JSON_rejects_zero_disconnection_time(void **state) 
     cJSON *global = cJSON_Parse("{\"agents_disconnection_time\":0}");
     assert_non_null(global);
 
-    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for element 'agents_disconnection_time': 0.");
+    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'agents_disconnection_time': 0.");
     assert_int_equal(Read_Global_JSON(global, &config), OS_INVALID);
     assert_int_equal(config.agents_disconnection_time, 900);
 

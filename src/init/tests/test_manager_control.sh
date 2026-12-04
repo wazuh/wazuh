@@ -323,7 +323,7 @@ control status_no_role start > /dev/null
 touch "${WORK}/status_no_role/conf-invalid"
 check "status with an unreadable role still exits 0 while every daemon runs" "0" "$(control status_no_role status)"
 check "status says the role cannot be read" "yes" \
-    "$(grep -q '^Cannot read cluster.node_type, check the /etc/wazuh-manager/wazuh-manager.conf file.$' \
+    "$(grep -q '^Cannot read cluster.node_type, check the /etc/wazuh-manager/wazuh-manager.yml file.$' \
         "${WORK}/status_no_role/out" && echo yes || echo no)"
 check "status still lists a running apid" "yes" \
     "$(grep -qx 'wazuh-manager-apid is running...' "${WORK}/status_no_role/out" && echo yes || echo no)"
@@ -331,7 +331,7 @@ check "status -j with an unreadable role exits 0 too" "0" "$(control status_no_r
 check "status -j lists apid in its document" "yes" \
     "$(grep -q '{"daemon":"wazuh-manager-apid","status":"running"}' "${WORK}/status_no_role/out" && echo yes || echo no)"
 check "status -j carries the notice in its document, beside error 0" "yes" \
-    "$(grep -q '^{"error":0,"message":"Cannot read cluster.node_type, check the /etc/wazuh-manager/wazuh-manager.conf file.","data":\[' \
+    "$(grep -q '^{"error":0,"message":"Cannot read cluster.node_type, check the /etc/wazuh-manager/wazuh-manager.yml file.","data":\[' \
         "${WORK}/status_no_role/out" && echo yes || echo no)"
 check "status -j writes nothing on stderr for it" "" "$(cat "${WORK}/status_no_role/err")"
 crash status_no_role wazuh-manager-apid
