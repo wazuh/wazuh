@@ -30,7 +30,8 @@ comes from the `WAZUH_INDEXER_HOSTS` and `WAZUH_INDEXER_SSL_*` variables instead
 ## How values are resolved
 
 - Precedence for each setting is environment variable > file value > compiled-in default. The `wazuh-manager`
-  systemd unit sets no environment, so an environment variable only reaches an engine started by hand.
+  systemd unit sets no environment, so an environment variable only reaches an engine started by hand, until a
+  `systemctl start|restart wazuh-manager` or a Server API restart or reload restarts it inside the unit.
 - The shipped `wazuh-manager-internal-options.conf` has no `analysisd.*` lines — every setting starts at its default
   until an operator adds one. Edit the file and restart the `wazuh-manager` service for a change to take effect.
 - File syntax: one `analysisd.<setting>=<value>` per line. A line starting with `#` is a comment, and an unescaped
@@ -136,8 +137,8 @@ Any of these failures ends the start with `wazuh-manager-analysisd did not start
 
 Two bounded overshoots are possible past the deadline: a probe already in flight when it expires adds at most its
 5-second socket timeout, and a launch that failed or timed out adds the cleanup above, bounded by `MAX_KILL_TRIES`. The 120 seconds
-are the engine's share of the unit's `TimeoutStartSec=180`, not the whole of it — the lock wait (up to 40 seconds),
-`testconfig` and the daemons started before `wazuh-manager-analysisd` come out of the same 180 — so a start that is
+are the engine's share of the unit's `TimeoutStartSec=210`, not the whole of it — the lock wait (up to 40 seconds),
+`testconfig`, the stop of daemons started by hand that a start in the unit takes over (up to 30 seconds) and the daemons started before `wazuh-manager-analysisd` come out of the same 210 — so a start that is
 slow in several phases at once can still be cut short by systemd, which reports its own timeout instead of the
 messages above.
 
@@ -328,7 +329,8 @@ credentials from the keystore (see [Configuration sources](#configuration-source
 > ```
 >
 > The `WAZUH_GEO_MANIFEST_URL` environment variable overrides the file, but the `wazuh-manager` systemd unit sets no
-> environment, so it only reaches an engine started by hand (or in standalone mode, where the file is not read).
+> environment, so it only reaches an engine started by hand (or in standalone mode, where the file is not read),
+> until a `systemctl start|restart wazuh-manager` or a Server API restart or reload restarts it inside the unit.
 
 ### Time-zone database
 

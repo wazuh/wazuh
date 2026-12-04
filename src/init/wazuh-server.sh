@@ -63,12 +63,32 @@ RECLAIM="${LOCK}.reclaim"
 RECLAIM_PID="${RECLAIM}/pid"
 
 # Seconds the lock loop waits. Below the unit's TimeoutSec (45, which bounds stop only; start and
-# reload both run under TimeoutStartSec=180 for the engine readiness wait, since systemd applies the
+# reload both run under TimeoutStartSec=210 for the engine readiness wait, since systemd applies the
 # start timeout to ExecReload, templates/wazuh-manager.service), or systemd reports a timeout instead
 # of the real reason.
 MAX_ITERATION="40"
 
 MAX_KILL_TRIES=30
+# Epoch seconds at which wait_pid() gives up, whatever its own count says. Empty: no such limit. Set by
+# take_over_outside_daemons(), so that the daemons it stops share one wait of MAX_KILL_TRIES seconds.
+STOP_DEADLINE=""
+
+# The cgroup membership of this very process.
+SELF_CGROUP="/proc/$$/cgroup"
+
+# True when a line of the cgroup file $1 (this process's by default; one line per hierarchy on cgroup v1,
+# one on v2) ends in /wazuh-manager.service. Same rule as wm_control_in_manager_service() (wm_control.c)
+# and _in_manager_service() (framework/wazuh/core/cluster/utils.py): keep the three in step.
+in_manager_unit()
+{
+    [ -r "${1:-${SELF_CGROUP}}" ] || return 1
+    while IFS= read -r _cgroup_line; do
+        case "${_cgroup_line}" in
+            */wazuh-manager.service) return 0 ;;
+        esac
+    done < "${1:-${SELF_CGROUP}}"
+    return 1
+}
 
 # Writes this run's pid into the file $1 unless it is there already: of two runs that both believe they
 # made its directory, only the one that writes the pid owns it. Readable by every user: on the manager,
@@ -688,8 +708,9 @@ testconfig()
 # overshoots are possible past the deadline: a probe already in flight adds at most its 5 s socket
 # timeout, and a launch that failed or timed out adds the kill_wazuh_engine cleanup (bounded by
 # MAX_KILL_TRIES). This is the engine's share of the unit's TimeoutStartSec, not the whole
-# of it: the lock wait (up to MAX_ITERATION seconds), testconfig and the daemons started before
-# analysisd come out of the same 180 s, so a start that is slow everywhere can still be cut by systemd.
+# of it: the lock wait (up to MAX_ITERATION seconds), testconfig, the take-over's stop (up to
+# MAX_KILL_TRIES seconds) and the daemons started before analysisd come out of the same 210 s, so a
+# start that is slow everywhere can still be cut by systemd.
 ENGINE_START_BUDGET=120
 
 # Absolute time (epoch seconds) by which the engine must be up. Set by wait_for_wazuh_engine_ready
@@ -891,12 +912,58 @@ start_failed()
     exit 1;
 }
 
+# Run inside wazuh-manager.service, stops the daemons of DAEMONS that run outside it (started by hand), so
+# that the start that follows brings them up inside the unit. A pid whose cgroup can't be read counts as
+# inside. Outside the unit (a hand start, a host without systemd) it does nothing.
+# The stop runs inside the unit's ExecStart, so it spends TimeoutStartSec: every daemon is signalled at
+# once and they share one wait of MAX_KILL_TRIES seconds (STOP_DEADLINE), after which the ones still
+# running are killed. stop_service() alone would give each of them its own wait, one after another.
+take_over_outside_daemons()
+{
+    in_manager_unit || return 0
+
+    _outside=""
+    for _daemon in ${DAEMONS}; do
+        # Only pids daemon_pids() vouches for, the ones stop_service() signals: a pid file a dead daemon left
+        # behind, whose pid another program got since, takes nothing over.
+        for _pid in `_pstatus_quiet="quiet"; daemon_pids ${_daemon}`; do
+            if [ -r "/proc/${_pid}/cgroup" ] && ! in_manager_unit "/proc/${_pid}/cgroup"; then
+                _outside="${_outside:+${_outside} }${_daemon}"
+                break
+            fi
+        done
+    done
+
+    if [ -n "${_outside}" ]; then
+        if [ $USE_JSON = false ]; then
+            echo "Running outside wazuh-manager.service, restarting inside it: ${_outside}"
+        fi
+        _saved_daemons="${DAEMONS}"
+        DAEMONS="${_outside}"
+        STOP_DEADLINE=$(($(date +%s) + MAX_KILL_TRIES))
+        if [ $USE_JSON = true ]; then
+            stop_service > /dev/null 2>&1
+        else
+            stop_service
+        fi
+        STOP_DEADLINE=""
+        DAEMONS="${_saved_daemons}"
+        # As restart_service() does after its stop, when modulesd was one of them: the start's own
+        # resolvecredentials() found it running and resolved nothing. Otherwise that call already did the work.
+        case " ${_outside} " in
+            *" wazuh-manager-modulesd "*) resolvecredentials ;;
+        esac
+    fi
+}
+
 start_service()
 {
 
     if [ $USE_JSON = false ]; then
         echo "Starting Wazuh $VERSION..."
     fi
+
+    take_over_outside_daemons
 
     # Delete all files in temporary folder. rm -rf does not follow a link it removes.
     for TO_DELETE in "$DIR"/tmp/* "$DIR"/tmp/.[!.]* "$DIR"/tmp/..?*; do
@@ -1111,14 +1178,16 @@ pstatus()
     return 0;
 }
 
-# wait_pid <pid>...: waits until none of the processes is alive; false when one outlives MAX_KILL_TRIES.
+# wait_pid <pid>...: waits until none of the processes is alive; false when one outlives MAX_KILL_TRIES,
+# or is still alive at STOP_DEADLINE when that is set.
 wait_pid() {
     wp_counter=1
 
     for wp_pid in "$@"; do
         while kill -0 "${wp_pid}" 2> /dev/null
         do
-            if [ "$wp_counter" = "$MAX_KILL_TRIES" ]
+            if [ "$wp_counter" = "$MAX_KILL_TRIES" ] || \
+                { [ -n "${STOP_DEADLINE}" ] && [ $(date +%s) -ge ${STOP_DEADLINE} ]; }
             then
                 return 1
             else

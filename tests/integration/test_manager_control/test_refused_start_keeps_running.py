@@ -59,7 +59,7 @@ pytestmark = [pytest.mark.server, pytest.mark.linux, pytest.mark.tier(level=0)]
 UNIT = WAZUH_MANAGER
 # Daemon PID files only: 'wazuh-manager-apid_auth-<pid>.pid' and the cluster children are helpers.
 PIDFILE = re.compile(r'^(wazuh-manager-[a-z]+)-(\d+)\.pid$')
-START_TIMEOUT_SECONDS = 180
+START_TIMEOUT_SECONDS = 210
 CONF = Path(MANAGER_CONF_DIR, 'wazuh-manager.conf')
 CONF_BACKUP = Path(MANAGER_CONF_DIR, 'wazuh-manager.conf.test-refused-start')
 # A value the configuration check refuses: the listener port is not a number.
