@@ -278,6 +278,39 @@ TEST(WazuhDBClientTest, UpdateAgentDataIncludesHostInfoFields)
     EXPECT_NE(got.find("\"agent_ip\":\"10.0.0.1\""), std::string::npos);
 }
 
+TEST(WazuhDBClientTest, UpdateAgentDataLeavesAnEmptyVersionOut)
+{
+    const auto path = remoted::test::makeUniqueSocketPath("wdb_nover");
+    std::mutex mu;
+    std::string received;
+    FakeUdsServer server(path,
+                         [&](const std::string& req) -> std::string
+                         {
+                             std::lock_guard<std::mutex> lock(mu);
+                             received = req;
+                             return "ok";
+                         });
+
+    ControlMetrics metrics;
+    WazuhDBClient client(path, 1, 1000, 100, metrics);
+
+    HostInfo host;
+    host.hostname = "web01";
+
+    Waiter<SocketError> w;
+    client.updateAgentData(9, "", "active", "synced", &host, [&](SocketError e) { w.complete(e); });
+    ASSERT_TRUE(w.wait(3000ms));
+    EXPECT_EQ(w.value, SocketError::None);
+
+    std::string got;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        got = received;
+    }
+    EXPECT_NE(got.find("global update-agent-data "), std::string::npos);
+    EXPECT_EQ(got.find("\"version\""), std::string::npos) << got;
+}
+
 TEST(WazuhDBClientTest, UpdateAgentDataParsesOsMajorAndMinorFromVersion)
 {
     const auto path = remoted::test::makeUniqueSocketPath("wdb_osver");
@@ -1024,6 +1057,59 @@ TEST(WazuhDBClientTest, EveryRequestCompletesExactlyOnce)
     {
         EXPECT_EQ(calls[i].load(), 1) << "request " << i;
     }
+}
+
+// A command longer than wazuh-db reads is refused in query(): nothing reaches the socket and the
+// caller is told at once instead of at the deadline.
+TEST(WazuhDBClientTest, ACommandOverTheLimitIsRefusedWithoutBeingSent)
+{
+    const auto path = remoted::test::makeUniqueSocketPath("wdb_big");
+    std::atomic<int> received {0};
+    FakeUdsServer server(path,
+                         [&received](const std::string&) -> std::string
+                         {
+                             received.fetch_add(1);
+                             return "ok";
+                         });
+    wazuh::metrics::Manager metricsManager;
+    ControlMetrics metrics {makeControlMetrics(metricsManager)};
+    WazuhDBClient client(path, 1, /*deadlineMs*/ 5000, /*maxQueueSize*/ 10, metrics);
+
+    Waiter<SocketError> refused;
+    client.query(std::string(65537, 'x'), [&](SocketError e, const std::string&) { refused.complete(e); });
+    ASSERT_TRUE(refused.wait(1000ms)); // far below the 5 s deadline
+    EXPECT_EQ(refused.value, SocketError::ProtocolError);
+    EXPECT_EQ(metrics.wdbError->get(), 1U);
+
+    // The longest command wazuh-db reads still goes through.
+    Waiter<SocketError> served;
+    client.query(std::string(65536, 'x'), [&](SocketError e, const std::string&) { served.complete(e); });
+    ASSERT_TRUE(served.wait(3000ms));
+    EXPECT_EQ(served.value, SocketError::None);
+    EXPECT_EQ(received.load(), 1);
+}
+
+// A callback that throws has had its one call; the worker goes on to the next request.
+TEST(WazuhDBClientTest, AThrowingCallbackIsCalledOnceAndTheWorkerGoesOn)
+{
+    const auto path = remoted::test::makeUniqueSocketPath("wdb_throw");
+    FakeUdsServer server(path, [](const std::string&) -> std::string { return "ok"; });
+    ControlMetrics metrics;
+    WazuhDBClient client(path, 1, 1000, 10, metrics);
+
+    std::atomic<int> calls {0};
+    client.query("global first",
+                 [&calls](SocketError, const std::string&)
+                 {
+                     calls.fetch_add(1);
+                     throw std::runtime_error("callback failure");
+                 });
+
+    Waiter<SocketError> next;
+    client.query("global second", [&](SocketError e, const std::string&) { next.complete(e); });
+    ASSERT_TRUE(next.wait(3000ms));
+    EXPECT_EQ(next.value, SocketError::None);
+    EXPECT_EQ(calls.load(), 1);
 }
 
 // =============================================================================

@@ -834,7 +834,10 @@ What the handler does for each, by code path:
    the agent in the local wazuh-db (`ok []`), or a lookup that fails, is answered
    `503 dependency_unavailable` with nothing written, never `default`: the agent retries until its
    row reaches this node. Pending tasks are not fetched on startup.
-2. **`notify`** (`handleNotify()`, the hot path): the version is not validated. The wazuh-db write is
+2. **`notify`** (`handleNotify()`, the hot path): a version, when the request carries one, must pass
+   `isValidVersion()` or the request is answered `400 invalid_version` with nothing written (whether
+   it is too new is `startup`'s question alone); so is a version that is not a string. A notify
+   without one writes none: `update-agent-data` leaves `version` out and wazuh-db keeps the stored one. The wazuh-db write is
    throttled per agent by `keepaliveThrottleSec`: `updateAgentData` when the request carries host
    metadata (the first host-carrying notify bypasses the throttle), `updateKeepalive` otherwise; a
    `startup` resets the window, so the first notify after it always writes and lifts the agent to
@@ -972,7 +975,13 @@ Internally:
   Every expiry has the same outcome (`wdb_error` counted, the same throttled WARN).
 - **Exactly once.** Each request is owned by exactly one of the reaper, a worker or the destructor's
   drain (`SocketError::Stopping`), each of which takes it off the queue under the queue's mutex
-  before calling back.
+  before calling back. A callback that throws on a worker has had its call: the worker logs it
+  (throttled) and takes the next request.
+- **No command wazuh-db would not read.** A command over 65536 bytes (wazuh-db's receive buffer) is
+  refused in `query()` with `SocketError::ProtocolError`, counted in `wdb_error` and logged
+  (throttled), instead of being sent: wazuh-db closes the connection on one without answering, which
+  the caller would only see as a timeout at the deadline. A connection closed without an answer for
+  any other reason still ends that way (`SocketError::Timeout`, then a reconnect).
 - Uses `LogThrottle` to avoid flooding logs with repeated errors (connection failures, timeouts,
   expired requests, queue full)
 

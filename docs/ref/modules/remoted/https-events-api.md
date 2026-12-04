@@ -805,9 +805,11 @@ manager built it, so an operator who raises one of those options sees the new va
 `startup` response after restarting the manager, and a limit renamed or added there appears here with
 no change to this endpoint.
 
-**Version rejection.** `startup` is the only message whose `version` is validated — `notify`
-deliberately skips the check to keep the hot path fast. A rejection also writes
-`status_code = invalid_version` to global.db, and answers one of two statuses:
+**Version rejection.** `startup` validates the `version` in full. A `notify` that carries a malformed
+one, or one that is not a string, is answered `400` `invalid_version` with nothing written; a `notify`
+without a version (absent, `null` or empty) is accepted and leaves the stored version as it is. Whether
+a version is too high is decided on `startup` only. A `startup` rejection also writes `status_code = invalid_version` to
+global.db, and answers one of two statuses:
 
 | Cause | HTTP | wazuh-db `version` column |
 | --- | --- | --- |
@@ -1040,7 +1042,7 @@ Control-specific conditions:
 | Malformed JSON body                        | `400` | `invalid_json`         |
 | Invalid agent ID format (defensive: the ID comes from the verified `kid`, so a client cannot reach it) | `400` | `invalid_agent_id`     |
 | Unknown message type                       | `400` | `unknown_message_type` |
-| Malformed agent version (startup only)     | `400` | `invalid_version`      |
+| Malformed agent version (startup; notify when it carries one) | `400` | `invalid_version`      |
 | Agent version higher than allowed (startup only) | `409` | `invalid_version` |
 | `host` block invalid (notify only): `host` or `host.os` not an object, a `host`/`host.os` field not a string, or a string over its bound (hostname 255, ip 45, the others 128 bytes); an absent or `null` field is accepted | `400` | `invalid_host_info` |
 | wazuh-db unavailable (get groups)          | `503` | `dependency_unavailable` |

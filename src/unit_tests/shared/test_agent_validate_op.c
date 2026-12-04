@@ -144,7 +144,7 @@ static void test_id_counter_at_agent_id_max_stops_automatic_ids(void **state) {
     /* ...and the next one is refused before the CSPRNG or OS_AddKey are ever reached: no
      * will_return()/expect_*() set up for them, so cmocka fails the test if either gets called. */
     index = OS_AddNewAgent(&keys, NULL, "agent2", "any", NULL, 0);
-    assert_int_equal(index, OS_ADDAGENT_LIMIT_REACHED);
+    assert_int_equal(index, OS_ADDAGENT_ID_EXHAUSTED);
     assert_int_equal(keys.keysize, 1);
     assert_int_equal(keys.id_counter, AGENT_ID_MAX);
 }

@@ -135,8 +135,8 @@ int OS_AddNewAgent(keystore *keys,
     }
 
     if (!id) {
-        if (keys->id_counter >= AGENT_ID_MAX) {
-            return OS_ADDAGENT_LIMIT_REACHED;
+        if (OS_AUTOMATIC_ID_EXHAUSTED(keys)) {
+            return OS_ADDAGENT_ID_EXHAUSTED;
         }
         snprintf(_id,sizeof(_id), "%03d", ++keys->id_counter);
         id = _id;

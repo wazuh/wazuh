@@ -1147,6 +1147,14 @@ again:
         goto fail;
     }
 
+    /* A replacement that needs an automatic ID is refused while the agents it replaces are still
+     * there: removing them does not give an ID back. */
+    if (!id && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
+        ierror = EAGLIM;
+        goto fail;
+    }
+
     /* Admitted: only now are the replaced agents removed. Removing them first also keeps the agent
      * limit below from counting the entries this request replaces. */
     if (ip_holder) {
@@ -1161,6 +1169,13 @@ again:
     index = OS_AddNewAgent(&keys, id, name, _ip, key, config.max_agents);
     if (index == OS_ADDAGENT_LIMIT_REACHED) {
         merror("Unable to add agent: %s. Agent limit (%u) reached.", name, config.max_agents);
+        ierror = EAGLIM;
+        goto fail;
+    }
+    if (index == OS_ADDAGENT_ID_EXHAUSTED) {
+        /* Answered with the code of the agent limit: the registry takes no more agents either way.
+         * The log names the cause, which no option raises. */
+        merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
         ierror = EAGLIM;
         goto fail;
     }

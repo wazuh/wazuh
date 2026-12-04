@@ -357,8 +357,16 @@ namespace
             {
                 std::visit(Visitor {*this, notice}, notice.cause());
             }
-            catch (...) // NOLINT(bugprone-empty-catch) -- state_changed is noexcept by contract
+            catch (...)
             {
+                // state_changed is noexcept by contract. A check that did not complete is not a
+                // check that passed: the connection is refused like one whose certificate does not
+                // match. Nothing to do for a close -- ids are never reused, so an entry left behind
+                // refuses no one.
+                if (std::holds_alternative<restinio::connection_state::accepted_t>(notice.cause()))
+                {
+                    rejectUnchecked(notice.connection_id());
+                }
             }
         }
 
@@ -381,6 +389,31 @@ namespace
 
             void operator()(const restinio::connection_state::upgraded_to_websocket_t&) const {}
         };
+
+        void rejectUnchecked(restinio::connection_id_t id) noexcept
+        {
+            try
+            {
+                m_rejected->reject(id);
+                if (const auto failed = checkFailureThrottle().record())
+                {
+                    LOGFN_WARN(logFn(),
+                               "verification_mode=full rejected %llu connection(s) %s: the client "
+                               "certificate could not be checked against the peer address.",
+                               static_cast<unsigned long long>(failed.total),
+                               failed.period().c_str());
+                }
+            }
+            catch (...) // NOLINT(bugprone-empty-catch) -- nothing left to try, and noexcept by contract
+            {
+            }
+        }
+
+        static remoted::common::LogThrottle& checkFailureThrottle()
+        {
+            static remoted::common::LogThrottle instance;
+            return instance;
+        }
 
         void checkPeerAddress(const restinio::connection_state::notice_t& notice,
                               const restinio::connection_state::tls_accessor_t& tls)

@@ -577,10 +577,11 @@ what explains a jump in the ids handed out.
 
 Because ids are never reused, a manager that is long-lived or churns through enough agents can drive
 the counter to `AGENT_ID_MAX` (`99999999`, D19) on its own — no out-of-range input anywhere.
-`OS_AddNewAgent()` refuses to increment past that point, reusing the same `OS_ADDAGENT_LIMIT_REACHED`
-sentinel an ordinary `max_agents` refusal returns: the enrollment fails with `9013 Maximum number of
-agents reached` (the local socket, `503` at `/enroll`) or the plain-text `ERROR: Agent limit (N)
-reached` (port 1515), and nothing is written to either store. Self-enrollment never sends an id, so
+`OS_AddNewAgent()` refuses to increment past that point and returns `OS_ADDAGENT_ID_EXHAUSTED`, apart
+from the `OS_ADDAGENT_LIMIT_REACHED` of an ordinary `max_agents` refusal so the log can name the cause
+(`No automatic agent ID is left (the last one is 99999999)`): the enrollment fails with the same
+`9013 Maximum number of agents reached` (the local socket, `503` at `/enroll`) or the plain-text
+`ERROR: No agent ID left` (port 1515), and nothing is written to either store. Self-enrollment never sends an id, so
 no format check can rule this out up front the way an out-of-range explicit id is rejected.
 
 `queue/` survives an upgrade and a plain package removal. A full purge of the package, or an install
