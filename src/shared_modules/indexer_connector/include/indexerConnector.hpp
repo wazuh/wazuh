@@ -465,6 +465,27 @@ public:
     void registerNotify(std::function<void()> callback);
 
     /**
+     * @brief Start tracking whether a bulk confirms any document as stored.
+     *
+     * For a caller that must act when a failed flush stored part of what was staged anyway: a
+     * response that rejects some items, the chunks of a 413 split before one of them fails, or a
+     * flush that staging triggered at `max_bulk_size`. Every bulk this connector sends counts, the
+     * background flush thread's included, until takeStored(). An item counts as stored when a bulk
+     * that fails would not fail for it: a 200/201, an accepted version conflict, or a delete of a
+     * document that is already absent.
+     *
+     * This method does not lock; call it under scopeLock().
+     */
+    void trackStored();
+
+    /**
+     * @brief Stop tracking and return whether a bulk confirmed any document since trackStored().
+     *
+     * Takes the internal mutex. Returns false when nothing was being tracked.
+     */
+    bool takeStored();
+
+    /**
      * @brief Force a refresh on one or more indices so recently indexed documents
      * become immediately searchable.
      *
