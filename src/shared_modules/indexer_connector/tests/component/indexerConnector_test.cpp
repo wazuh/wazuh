@@ -2015,8 +2015,8 @@ TEST_F(IndexerConnectorTest, PublishDeleteByQuerySearchPhaseFailureLogged)
 }
 
 /**
- * @brief The sync guard runs on the sync worker after the rate limit and before the reconciliation: a false return
- * skips the reconciliation and keeps the agent out of the rate limit, a true one runs it, and a request the rate
+ * @brief The sync guard runs on the sync worker after the rate limit and before the reconciliation: std::nullopt
+ * skips the reconciliation and keeps the agent out of the rate limit, a set of IDs runs it, and a request the rate
  * limit drops never runs the guard.
  */
 TEST_F(IndexerConnectorTest, SyncGuardDecidesTheReconciliation)
@@ -2038,11 +2038,15 @@ TEST_F(IndexerConnectorTest, SyncGuardDecidesTheReconciliation)
     std::atomic<int> guardRuns {0};
     const auto guard = [&guardRuns](const bool allow)
     {
-        return [&guardRuns, allow](const std::string& agentId)
+        return [&guardRuns, allow](const std::string& agentId) -> std::optional<std::unordered_set<std::string>>
         {
             EXPECT_EQ(agentId, "001");
             ++guardRuns;
-            return allow;
+            if (!allow)
+            {
+                return std::nullopt;
+            }
+            return std::unordered_set<std::string> {};
         };
     };
 
@@ -2093,13 +2097,13 @@ TEST_F(IndexerConnectorTest, DestructionWaitsForARunningSyncGuard)
     std::atomic<std::size_t> pendingSeen {0};
     auto* connector = indexerConnector.get();
     indexerConnector->sync("001",
-                           [&](const std::string&)
+                           [&](const std::string&) -> std::optional<std::unordered_set<std::string>>
                            {
                                guardStarted = true;
                                released.wait();
                                // The guard's view of the connector, read after destruction began.
                                pendingSeen = connector->pendingMirrorWrites() + connector->appliedMirrorWrites() + 1;
-                               return true;
+                               return std::unordered_set<std::string> {};
                            });
     ASSERT_NO_THROW(waitUntil([&guardStarted]() { return guardStarted.load(); }, MAX_INDEXER_PUBLISH_TIME_MS));
 
@@ -2119,4 +2123,70 @@ TEST_F(IndexerConnectorTest, DestructionWaitsForARunningSyncGuard)
     EXPECT_GE(pendingSeen, 1u);
     // The reconciliation the guard allowed ran during the destruction, against a live connector.
     EXPECT_EQ(searches, 1);
+}
+
+/**
+ * @brief The documents the sync guard returns are not deleted by the reconciliation even though the local mirror
+ * lacks them; the rest of the documents the mirror lacks are.
+ */
+TEST_F(IndexerConnectorTest, SyncGuardKeepsTheDocumentsItReturns)
+{
+    m_indexerServers[A_IDX]->setSearchCallback(
+        [](const std::string&) -> std::string
+        {
+            return R"({"_scroll_id":"abcdef","hits":{"total":{"value":2},"hits":[{"_id":"010_kept"},{"_id":"010_gone"}]}})";
+        });
+
+    std::atomic<bool> deleteRequested {false};
+    std::mutex deleteRequestsMutex;
+    std::string deleteRequests;
+    m_indexerServers[A_IDX]->setPublishCallback(
+        [&deleteRequested, &deleteRequestsMutex, &deleteRequests](const std::string& data)
+        {
+            if (data.find(R"("delete")") != std::string::npos)
+            {
+                std::lock_guard<std::mutex> lock {deleteRequestsMutex};
+                deleteRequests.append(data);
+                deleteRequested = true;
+            }
+        });
+
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    IndexerConnector indexerConnector(indexerConfig, TEMPLATE_FILE_PATH, "", true, nullptr, INDEXER_TIMEOUT);
+    ASSERT_NO_THROW(waitUntil([this]() { return m_indexerServers[A_IDX]->initialized(); }, MAX_INDEXER_INIT_TIME_MS));
+
+    // The mirror holds nothing for agent "010": both documents are missing from it, and the guard keeps one.
+    indexerConnector.sync("010",
+                          [](const std::string&) -> std::optional<std::unordered_set<std::string>>
+                          { return std::unordered_set<std::string> {"010_kept"}; });
+
+    ASSERT_NO_THROW(waitUntil([&deleteRequested]() { return deleteRequested.load(); }, MAX_INDEXER_PUBLISH_TIME_MS));
+    std::lock_guard<std::mutex> lock {deleteRequestsMutex};
+    EXPECT_NE(deleteRequests.find(R"("_id":"010_gone")"), std::string::npos);
+    EXPECT_EQ(deleteRequests.find(R"("_id":"010_kept")"), std::string::npos);
+}
+
+/**
+ * @brief A batch that sends nothing to the indexer (only operations flagged no-index, already applied to the local
+ * mirror) still counts as applied, so the count keeps up with the queue it is compared against.
+ */
+TEST_F(IndexerConnectorTest, ABatchWithoutIndexerRequestsCountsAsApplied)
+{
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    IndexerConnector indexerConnector(indexerConfig, TEMPLATE_FILE_PATH, "", true, nullptr, INDEXER_TIMEOUT);
+    ASSERT_NO_THROW(waitUntil([this]() { return m_indexerServers[A_IDX]->initialized(); }, MAX_INDEXER_INIT_TIME_MS));
+
+    nlohmann::json publishData;
+    publishData["id"] = "001_x";
+    publishData["operation"] = "DELETED";
+    publishData["no-index"] = true;
+    ASSERT_NO_THROW(indexerConnector.publish(publishData.dump()));
+
+    ASSERT_NO_THROW(waitUntil([&indexerConnector]() { return indexerConnector.appliedMirrorWrites() == 1; },
+                              MAX_INDEXER_PUBLISH_TIME_MS));
+    EXPECT_EQ(indexerConnector.pendingMirrorWrites(), 0u);
 }

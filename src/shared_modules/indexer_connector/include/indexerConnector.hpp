@@ -38,10 +38,11 @@ class SecureCommunication;
 
 using ThreadDispatchQueue = ThreadEventDispatcher<std::string, std::function<void(std::queue<std::string>&)>>;
 /**
- * @brief Decides, on the sync worker and right before the agent's documents are reconciled with the indexer,
- * whether the reconciliation runs. Returns false to skip it; the agent is then not counted as synced.
+ * @brief Runs on the sync worker right before the agent's documents are reconciled with the indexer. Returns the IDs
+ * of documents the reconciliation must not delete even though the local mirror lacks them, or std::nullopt to skip
+ * the reconciliation; the agent is then not counted as synced.
  */
-using SyncGuard = std::function<bool(const std::string& agentId)>;
+using SyncGuard = std::function<std::optional<std::unordered_set<std::string>>(const std::string& agentId)>;
 
 /**
  * @brief A sync request queued for the sync worker.
@@ -105,11 +106,13 @@ class EXPORTED IndexerConnector final
      * @param agentId Agent ID.
      * @param secureCommunication Secure communication.
      * @param selector Server selector.
+     * @param keep Documents not deleted even though the local mirror lacks them.
      */
     void diff(const nlohmann::json& responseJson,
               const std::string& agentId,
               const SecureCommunication& secureCommunication,
-              const std::shared_ptr<ServerSelector>& selector);
+              const std::shared_ptr<ServerSelector>& selector,
+              const std::unordered_set<std::string>& keep = {});
 
     /**
      * @brief Get agent ids of documents from the indexer.
@@ -197,9 +200,10 @@ public:
      * This method is used to synchronize the inventory database to the indexer.
      *
      * @param agentId Agent ID.
-     * @param guard Run on the sync worker once the request passes the rate limit, just before the reconciliation;
-     * a false return skips it and leaves the agent out of the rate limit, so the next request is examined again.
-     * Not run for a request the rate limit or a sync in progress drops.
+     * @param guard Run on the sync worker once the request passes the rate limit, just before the reconciliation:
+     * the documents it returns are not deleted, and std::nullopt skips the reconciliation and leaves the agent out of
+     * the rate limit, so the next request is examined again. Not run for a request the rate limit or a sync in
+     * progress drops.
      */
     void sync(const std::string& agentId, SyncGuard guard = {});
 
@@ -221,9 +225,10 @@ public:
     /**
      * @brief Published events applied to the local mirror since the connector started.
      *
-     * A progress indicator: it only grows, by one batch at a time, when a batch's indexer requests complete. A
-     * batch that produces no request, or one whose request is still being retried, is already in the mirror but
-     * not counted yet.
+     * A progress indicator: it only grows, by one batch at a time, when a batch's indexer requests complete or, for
+     * a batch that produces no request, once it is applied to the mirror. A batch whose request is still being
+     * retried is already in the mirror but not counted yet. The queue is applied in order, so once the count has
+     * grown by the number of writes queued at some moment, every write queued then has been applied.
      *
      * @return Applied events.
      */

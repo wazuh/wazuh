@@ -182,23 +182,25 @@ public:
             false, // Don't use seek for delete operation
             Log::GLOBAL_LOG_FUNCTION);
 
-        m_orchestrations[SystemContext::Operation::Upsert] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::Upsert, m_indexerConnectorInstances, db);
+        const auto mirrorCheck = std::make_shared<MirrorCompleteness<SystemContext>>(m_indexerConnectorInstances, db);
 
-        m_orchestrations[SystemContext::Operation::Delete] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::Delete, m_indexerConnectorInstances, db);
+        m_orchestrations[SystemContext::Operation::Upsert] = SystemFactoryOrchestrator::create(
+            SystemContext::Operation::Upsert, m_indexerConnectorInstances, mirrorCheck);
 
-        m_orchestrations[SystemContext::Operation::DeleteAgent] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::DeleteAgent, m_indexerConnectorInstances, db);
+        m_orchestrations[SystemContext::Operation::Delete] = SystemFactoryOrchestrator::create(
+            SystemContext::Operation::Delete, m_indexerConnectorInstances, mirrorCheck);
+
+        m_orchestrations[SystemContext::Operation::DeleteAgent] = SystemFactoryOrchestrator::create(
+            SystemContext::Operation::DeleteAgent, m_indexerConnectorInstances, mirrorCheck);
 
         m_orchestrations[SystemContext::Operation::DeleteAllEntries] = SystemFactoryOrchestrator::create(
-            SystemContext::Operation::DeleteAllEntries, m_indexerConnectorInstances, db);
+            SystemContext::Operation::DeleteAllEntries, m_indexerConnectorInstances, mirrorCheck);
 
-        m_orchestrations[SystemContext::Operation::IndexSync] =
-            SystemFactoryOrchestrator::create(SystemContext::Operation::IndexSync, m_indexerConnectorInstances, db);
+        m_orchestrations[SystemContext::Operation::IndexSync] = SystemFactoryOrchestrator::create(
+            SystemContext::Operation::IndexSync, m_indexerConnectorInstances, mirrorCheck);
 
         m_orchestrations[SystemContext::Operation::UpgradeAgentDB] = SystemFactoryOrchestrator::create(
-            SystemContext::Operation::UpgradeAgentDB, m_indexerConnectorInstances, db);
+            SystemContext::Operation::UpgradeAgentDB, m_indexerConnectorInstances, mirrorCheck);
 
         logDebug2(LOGGER_DEFAULT_TAG, "SystemInventoryOrchestrator finished");
     }
