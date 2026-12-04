@@ -135,18 +135,33 @@ namespace remoted::http
 
             // Oldest first: when the oldest one that can be closed is too young, so is every other.
             auto candidate = m_connections.end();
+            bool newcomerCanBeClosed = false;
             for (const auto& [order, id] : m_unauthenticated)
             {
                 const auto it = m_connections.find(id);
-                if ((newcomer == nullptr || id != *newcomer) && it != m_connections.end() && it->second.close)
+                if (it == m_connections.end() || !it->second.close)
                 {
-                    candidate = it;
-                    break;
+                    continue;
                 }
+                if (newcomer != nullptr && id == *newcomer)
+                {
+                    newcomerCanBeClosed = true;
+                    continue;
+                }
+                candidate = it;
+                break;
             }
             if (candidate == m_connections.end())
             {
-                return; // only agents' connections (and the newcomer) are open: nothing to close
+                // Only agents' connections are open, and perhaps the newcomer. The newcomer is never
+                // closed by its own accept, but it is the one that took the last slot: unless it
+                // authenticates it is looked at once it is old enough, by a caller asked to.
+                if (newcomerCanBeClosed && !m_recheckPending)
+                {
+                    m_recheckPending = true;
+                    room.recheckAfter = std::chrono::duration_cast<std::chrono::milliseconds>(EVICTION_MIN_AGE);
+                }
+                return;
             }
             if (!evictable(candidate->second, at))
             {

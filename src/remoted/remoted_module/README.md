@@ -189,7 +189,9 @@ src/http_server/
     every slot is taken, the oldest of them is closed. RESTinio stops accepting at the ceiling, so
     this is decided by the connection that takes a slot, and looked at again a moment later
     (`makeRoom()`, on a timer of the handshake guard) when nothing could be closed then: with every
-    slot taken no further accept would come to ask.
+    slot taken no further accept would come to ask. That includes the connection that took the last
+    slot while every other one was an agent's: its own accept never closes it, so it is looked at
+    once it is a second old.
 
   **Only a connection that has been open for a second (`EVICTION_MIN_AGE`) is ever closed this way.**
   An honest connection authenticates well inside that time, so many agents connecting at once (a
@@ -197,11 +199,19 @@ src/http_server/
   cap refuses the newcomer and the ceiling makes the accept wait, exactly as before. Always closing
   the oldest was rejected for that reason — under an honest burst it closes the connections closest
   to finishing. What this does not cover: a peer that renews all its connections within the second
-  still holds the limit, and an enrolling agent is always among the unauthenticated, so its request
-  has to finish within a second while the ceiling is under pressure. A connection is closed by
+  still holds the limit — for the per-source cap that needs no timing, because an address that keeps
+  opening more connections than the cap displaces its own handshakes as they turn a second old, so
+  the others behind that address are refused in the meantime and get in by retrying; other addresses
+  are not affected. And an enrolling agent is always among the unauthenticated, so its request
+  has to finish within a second while the ceiling is under pressure; when it does not, authd may
+  still complete the registration the agent never got the answer to, and the agent's retry is then
+  refused as a duplicate name until the entry is removed or old enough to be replaced
+  (`auth.force.after_registration_time`). A connection is closed by
   shutting its socket down on the strand that owns it at that moment (the handshake's, then the
   connection's own), which fails RESTinio's pending operation; RESTinio then closes it and its
-  `closed` notice uncounts it. The handle holds only weak references: the ledger outlives the server
+  `closed` notice uncounts it. An established connection is shut down without cancelling anything:
+  RESTinio ignores a read that ends as aborted, and the connection would then be destroyed without
+  that notice and stay counted. The handle holds only weak references: the ledger outlives the server
   run, and nothing of the io_context may outlive it. Each closed connection is counted for one cause
   (`handshake.timeouts`, `handshake.evicted_per_source` or `connections.evicted_unauthenticated`)
   and WARN-logged, throttled.

@@ -606,7 +606,8 @@ Conventions worth knowing before reading a response:
 
 - **Not projected:** `remoted.enroll.token.*`, `remoted.enroll.reenroll.*`,
   `remoted.enroll.token_store.*`, `remoted.enroll.unverified.rate_limit.*`,
-  `remoted.server.connections.handshaking`, `remoted.server.handshake.*`,
+  `remoted.server.connections.handshaking`, `remoted.server.connections.unauthenticated`,
+  `remoted.server.connections.evicted_unauthenticated.total`, `remoted.server.handshake.*`,
   `remoted.download.denied`, `remoted.download.wpk_denied`, `remoted.download.compressed` and
   `remoted.download.uncompressed` are served by the admin socket only.
 - **`remoted.admin.server.*` is deliberately not projected.** Those metrics

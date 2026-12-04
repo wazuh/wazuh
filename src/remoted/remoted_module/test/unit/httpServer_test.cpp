@@ -2908,6 +2908,53 @@ TEST(HandshakeGuardTest, AnAuthenticatedConnectionOutlivesTheSilentOnes)
     EXPECT_NE(fresh.find(" 200 "), std::string::npos) << fresh;
     EXPECT_NE(agent.get("/agent").find(" 200 "), std::string::npos) << "the agent's connection was closed";
 
+    // A connection closed to make room stops being counted: once the silent ones are gone only the
+    // agent's is open.
+    silent.clear();
+    EXPECT_TRUE(eventually([&] { return server->diagnostics().connectionsOpen == 1U; }))
+        << "connections.open: " << server->diagnostics().connectionsOpen;
+    EXPECT_EQ(server->diagnostics().connectionsUnauthenticated, 0U);
+
+    server->stop();
+}
+
+// The silent connection that takes the last slot while every other one is an agent's: no other
+// connection can be closed for it and no further accept comes to look again, so it is looked at once
+// it is old enough.
+TEST(HandshakeGuardTest, ASilentConnectionTakingTheLastSlotMakesRoom)
+{
+    TempCert cert;
+    auto server = makeHttpServer();
+    addHealthRoute(*server);
+    addAgentRoute(*server);
+
+    auto config = handshakeGuardConfig(cert, remoted::test::findFreePort());
+    config.readTimeoutSec = 60; // nothing here may be closed for being idle
+    config.maxParallelConnections = 2;
+    config.maxHandshakesPerSource = 0;
+    ASSERT_NO_THROW(server->start(config));
+
+    TlsConnection agent {config.port};
+    ASSERT_TRUE(agent.connected());
+    ASSERT_NE(agent.get("/agent").find(" 200 "), std::string::npos);
+    ASSERT_TRUE(eventually([&] { return server->diagnostics().connectionsUnauthenticated == 0U; }));
+
+    TlsConnection silent {config.port};
+    ASSERT_TRUE(silent.connected());
+
+    auto honest =
+        std::async(std::launch::async, [port = config.port] { return remoted::test::sendGetRequest(port, "/"); });
+    const auto status = honest.wait_for(std::chrono::seconds {5});
+    ASSERT_EQ(status, std::future_status::ready) << "the silent connection kept the last slot";
+    EXPECT_NE(honest.get().find(" 200 "), std::string::npos);
+
+    const auto d = server->diagnostics();
+    EXPECT_EQ(d.connectionsEvictedUnauthenticatedTotal, 1U);
+    EXPECT_TRUE(silent.closedByPeer());
+    EXPECT_NE(agent.get("/agent").find(" 200 "), std::string::npos) << "the agent's connection was closed";
+    EXPECT_TRUE(eventually([&] { return server->diagnostics().connectionsOpen == 1U; }))
+        << "connections.open: " << server->diagnostics().connectionsOpen;
+
     server->stop();
 }
 

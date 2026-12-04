@@ -148,8 +148,8 @@ namespace remoted::http
             /// The connections closed to make room. The caller invokes each handle, once.
             std::vector<CloseHandle> evicted;
             /// Not zero when the ceiling is still exceeded and the oldest connection that could be
-            /// closed is too young: the caller calls makeRoom() after this long. Asked of one caller
-            /// at a time; reset() forgets a call that never came.
+            /// closed is too young, or is the newcomer itself: the caller calls makeRoom() after this long. Asked of
+            /// one caller at a time; reset() forgets a call that never came.
             std::chrono::milliseconds recheckAfter {0};
         };
 

@@ -178,14 +178,25 @@ namespace remoted::http
                 });
         }
 
-        /// Ends whatever the socket is doing; its owner then closes the connection. Runs on the
-        /// strand that owns the socket's operations at that moment.
+        /// Ends the handshake the socket is in; the handshake's handler then closes the connection.
+        /// Runs on the handshake's strand.
         template<typename Socket>
         void shutDown(Socket& socket)
         {
             restinio::asio_ns::error_code ignored;
             socket.lowest_layer().shutdown(restinio::asio_ns::ip::tcp::socket::shutdown_both, ignored);
             socket.lowest_layer().cancel(ignored);
+        }
+
+        /// Ends an established connection. Runs on the connection's strand. Nothing is cancelled:
+        /// RESTinio ignores an operation that ends as aborted and would then drop the connection
+        /// without its closed notice, which is what uncounts it. With the socket shut down the
+        /// pending read ends as a closed stream (and a write as an error) and RESTinio closes it.
+        template<typename Socket>
+        void shutDownEstablished(Socket& socket)
+        {
+            restinio::asio_ns::error_code ignored;
+            socket.lowest_layer().shutdown(restinio::asio_ns::ip::tcp::socket::shutdown_both, ignored);
         }
     } // namespace detail
 
@@ -243,7 +254,7 @@ namespace remoted::http
             }
             auto closeEstablished = [connection, &socket, &con]()
             {
-                asio::post(con.get_executor(), [connection, &socket]() { detail::shutDown(socket); });
+                asio::post(con.get_executor(), [connection, &socket]() { detail::shutDownEstablished(socket); });
             };
             if (auto handshake = weakState.lock())
             {

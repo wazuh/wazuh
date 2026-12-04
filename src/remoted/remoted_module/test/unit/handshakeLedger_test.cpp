@@ -606,6 +606,58 @@ TEST(HandshakeLedgerTest, AFullCeilingIsLookedAtAgainLater)
     EXPECT_EQ(ledger.snapshot().evictedUnauthenticatedTotal, 2U);
 }
 
+// The connection that takes the last slot is never closed by its own accept. When every other one
+// is an agent's there is nothing else to close and nobody else to ask: it is looked at once it is
+// old enough, and left alone if it authenticated in the meantime.
+TEST(HandshakeLedgerTest, TheConnectionTakingTheLastSlotIsLookedAtLater)
+{
+    FakeClock time;
+    Closed closed;
+    HandshakeLedger ledger {time.clock()};
+    ledger.setMaxConnections(3); // share: 1
+
+    for (std::uint64_t id = 1; id <= 2; ++id)
+    {
+        auto admission = ledger.admit(id, "10.0.0.1", closed.handle(id));
+        EXPECT_EQ(admission.recheckAfter.count(), 0);
+        admission.share.release();
+        ledger.markAuthenticated(id);
+    }
+
+    auto last = ledger.admit(3, "10.0.0.2", closed.handle(3));
+    last.share.release();
+    EXPECT_TRUE(last.evicted.empty());
+    EXPECT_EQ(last.recheckAfter, std::chrono::milliseconds {1000});
+
+    // Looked at too early (another caller's turn): asked again, for what is left of its second.
+    time.advance(std::chrono::milliseconds {400});
+    auto room = ledger.makeRoom();
+    EXPECT_TRUE(room.evicted.empty());
+    EXPECT_EQ(room.recheckAfter, std::chrono::milliseconds {600});
+
+    time.advance(std::chrono::milliseconds {600});
+    room = ledger.makeRoom();
+    for (const auto& close : room.evicted)
+    {
+        close();
+    }
+    EXPECT_EQ(*closed.ids, (std::vector<std::uint64_t> {3}));
+    EXPECT_EQ(room.recheckAfter.count(), 0);
+    EXPECT_EQ(ledger.snapshot().evictedUnauthenticatedTotal, 1U);
+    ledger.closed(3);
+
+    // The same, but the last one authenticates within its second: nothing is closed.
+    auto agent = ledger.admit(4, "10.0.0.2", closed.handle(4));
+    agent.share.release();
+    EXPECT_EQ(agent.recheckAfter, std::chrono::milliseconds {1000});
+    ledger.markAuthenticated(4);
+    time.advance(std::chrono::milliseconds {1000});
+    room = ledger.makeRoom();
+    EXPECT_TRUE(room.evicted.empty());
+    EXPECT_EQ(room.recheckAfter.count(), 0);
+    EXPECT_EQ(ledger.snapshot().evictedUnauthenticatedTotal, 1U);
+}
+
 // A handshake the deadline is closing is not chosen to make room, and one already chosen is not
 // counted as a timeout: every connection is counted for one cause.
 TEST(HandshakeLedgerTest, ATimedOutHandshakeIsCountedOnce)
