@@ -340,6 +340,15 @@ private:
     {
         using content_manager::CycleStatus;
 
+        // A host stops its registrations and then closes its client, so a cycle the stop finds in flight
+        // fails against it: that is the stop, not a fault, and nothing retries it.
+        if (m_stop && outcome.status != CycleStatus::Updated)
+        {
+            logDebug2(
+                WM_CONTENTUPDATER, "Content update for '%s' did not run: %s", m_topic.c_str(), outcome.detail.c_str());
+            return;
+        }
+
         switch (outcome.status)
         {
             case CycleStatus::Updated:
