@@ -75,6 +75,15 @@ rotate_log() {
 rotate_log
 echo "`date` Starting the agent"
 
+# Stop what is left, say how to recover and exit, so launchd shows the job as
+# not running instead of a launcher that idles with the agent down. Starting
+# the daemons by hand would leave nothing to serve control requests.
+stop_and_exit() {
+    '${INSTALLATION_PATH}'/bin/wazuh-control stop
+    echo "`date` wazuh-control $1 failed. Once fixed, start the agent again with: launchctl kickstart system/com.wazuh.agent"
+    exit 1
+}
+
 capture_sigterm() {
     '${INSTALLATION_PATH}'/bin/wazuh-control stop
     exit $?
@@ -99,14 +108,9 @@ trap capture_sigterm SIGTERM
 # daemon up fresh.
 '${INSTALLATION_PATH}'/bin/wazuh-control stop > /dev/null 2>&1
 
-# On a failed start, stop what did come up and exit, so launchd shows the job
-# as not running instead of a launcher that idles with every daemon down. The
-# output above says which daemon did not start.
+# The output above says which daemon did not start.
 if ! '${INSTALLATION_PATH}'/bin/wazuh-control start; then
-    '${INSTALLATION_PATH}'/bin/wazuh-control stop
-    # Starting the daemons by hand would leave nothing to serve control requests
-    echo "`date` The agent did not start. Once fixed, start it again with: launchctl kickstart system/com.wazuh.agent"
-    exit 1
+    stop_and_exit start
 fi
 
 while : ; do
@@ -118,7 +122,12 @@ while : ; do
         case "$action" in
             reload|restart)
                 rotate_log
-                '${INSTALLATION_PATH}'/bin/wazuh-control "$action"
+                # A configuration error leaves the running agent untouched, so
+                # give up only when the action left a daemon down.
+                if ! '${INSTALLATION_PATH}'/bin/wazuh-control "$action" &&
+                   ! '${INSTALLATION_PATH}'/bin/wazuh-control status > /dev/null 2>&1; then
+                    stop_and_exit "$action"
+                fi
                 ;;
         esac
     fi
