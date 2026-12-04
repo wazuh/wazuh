@@ -16,7 +16,7 @@
 #ifndef CLIENT
 struct cJSON;
 /**
- * @brief Reader of the `wdb` section of the effective document (/etc/wazuh-manager/wazuh-manager.conf,
+ * @brief Reader of the `wdb` section of the effective document (/etc/wazuh-manager/wazuh-manager.yml,
  *        see mconf-config.h).
  *
  * @param wdb The section returned by w_mconf_section("wdb"); NULL or an absent backup block keeps the defaults.

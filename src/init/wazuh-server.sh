@@ -14,7 +14,7 @@ PLIST=${DIR}/bin/.process_list;
 # The configuration directory is fixed: a custom installation home moves the home only. Kept identical
 # with CONF_DIR in src/init/shared.sh and WAZUH_MANAGER_CONF_DIR in defs.h.
 CONF_DIR="/etc/wazuh-manager"
-WAZUH_CONF="${WAZUH_CONF:-wazuh-manager.conf}"
+WAZUH_CONF="${WAZUH_CONF:-wazuh-manager.yml}"
 # Reader of the manager configuration: validation and effective values (schema defaults applied).
 MCONF="${DIR}/bin/wazuh-manager-conf -H ${DIR} -f ${CONF_DIR}/${WAZUH_CONF}"
 
@@ -481,7 +481,7 @@ status()
     fi
 }
 
-# validateconfig [--skip-file-checks]: the whole configuration file (XML, schema, cross-field rules
+# validateconfig [--skip-file-checks]: the whole configuration file (YAML, schema, cross-field rules
 # and, unless told to skip them, the files it references). It fails fast with the JSON pointer of the
 # offending option before any daemon runs its own -t, and stays ahead of stop_service() on the
 # restart path, so a configuration mistake is refused while the manager is still up rather than after

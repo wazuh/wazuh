@@ -37,8 +37,6 @@ namespace
     {
         manager_config::LoadOptions opts;
         opts.checkFiles = checkFiles;
-        // The C daemons still read the XML file (WAZUHCONF).
-        opts.format = manager_config::Format::Xml;
         if (home != nullptr && *home != '\0')
         {
             opts.home = home;

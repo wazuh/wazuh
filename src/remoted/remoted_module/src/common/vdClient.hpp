@@ -104,7 +104,7 @@ namespace remoted::common
             /// Current (or last known) feed offset; 0 if never obtained.
             uint64_t offset;
             /// False only when VD answered `"enabled": false` (the module is disabled in
-            /// `wazuh-manager.conf`): no feed is downloaded and every scan request is refused, so
+            /// `wazuh-manager.yml`): no feed is downloaded and every scan request is refused, so
             /// there is no offset worth advertising to agents. True when VD said so, when its
             /// answer did not carry the field, and when no answer was ever obtained -- an
             /// unreachable VD is not a disabled one.
