@@ -138,6 +138,31 @@ public:
         return "";
     }
 
+    // Integrity check global fields: the sync session the agent is running, empty for any other message.
+    std::string_view syncAttributesType() const
+    {
+        const auto* check = integrityCheckGlobal();
+        return check && check->attributes_type() ? check->attributes_type()->string_view() : "";
+    }
+
+    int64_t syncSessionId() const
+    {
+        const auto* check = integrityCheckGlobal();
+        return check ? check->id() : 0;
+    }
+
+    std::string_view syncRangeBegin() const
+    {
+        const auto* check = integrityCheckGlobal();
+        return check && check->begin() ? check->begin()->string_view() : "";
+    }
+
+    std::string_view syncRangeEnd() const
+    {
+        const auto* check = integrityCheckGlobal();
+        return check && check->end() ? check->end()->string_view() : "";
+    }
+
     // Group data fields
     std::string_view groupName() const
     {
@@ -5040,6 +5065,11 @@ private:
     const SyscollectorDeltas::Delta* m_delta = nullptr;
     const Synchronization::SyncMsg* m_syncMsg = nullptr;
     const nlohmann::json* m_jsonData = nullptr;
+
+    const Synchronization::integrity_check_global* integrityCheckGlobal() const
+    {
+        return m_type == VariantType::SyncMsg && m_syncMsg ? m_syncMsg->data_as_integrity_check_global() : nullptr;
+    }
 
     std::string m_commandLineSanitized;
     std::string m_processStartISO8601;

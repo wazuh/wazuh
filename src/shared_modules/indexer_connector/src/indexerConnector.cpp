@@ -668,7 +668,8 @@ void IndexerConnector::sendBulkReactive(const std::vector<std::pair<std::string,
 void IndexerConnector::diff(const nlohmann::json& responseJson,
                             const std::string& agentId,
                             const SecureCommunication& secureCommunication,
-                            const std::shared_ptr<ServerSelector>& selector)
+                            const std::shared_ptr<ServerSelector>& selector,
+                            const std::unordered_set<std::string>& keep)
 {
     std::vector<std::pair<std::string, bool>> status;
     std::vector<std::pair<std::string, bool>> actions;
@@ -721,7 +722,7 @@ void IndexerConnector::diff(const nlohmann::json& responseJson,
     std::size_t deletions {0};
     for (const auto& [id, data] : status)
     {
-        if (!data)
+        if (!data && keep.count(id) == 0)
         {
             actions.emplace_back(id, true);
             ++deletions;
@@ -1225,6 +1226,8 @@ IndexerConnector::IndexerConnector(
                 throw PostponedElementException("IndexerConnector is stopping, event processing will be skipped.");
             }
 
+            const auto batchSize = dataQueue.size();
+
             // Accumulator for data to be sent to the indexer via bulk requests.
             std::string bulkData;
 
@@ -1551,6 +1554,7 @@ IndexerConnector::IndexerConnector(
             if (requests.empty())
             {
                 m_retryingSince.reset();
+                m_mirrorWritesApplied += batchSize;
                 return;
             }
 
@@ -1576,6 +1580,7 @@ IndexerConnector::IndexerConnector(
             }
             // A retried batch resends the requests that already succeeded, so the streak ends with the whole batch.
             m_retryingSince.reset();
+            m_mirrorWritesApplied += batchSize;
         },
         DATABASE_BASE_PATH + m_indexName,
         ELEMENTS_PER_BULK,
@@ -1584,8 +1589,9 @@ IndexerConnector::IndexerConnector(
 
     m_syncQueue = std::make_unique<ThreadSyncQueue>(
         // coverity[missing_lock]
-        [this, selector, secureCommunication](const std::string& agentId)
+        [this, selector, secureCommunication](const SyncRequest& request)
         {
+            const auto& agentId = request.agentId;
             std::unique_lock lock(m_syncMutex);
 
             // Check if we should skip due to rate limit
@@ -1620,11 +1626,26 @@ IndexerConnector::IndexerConnector(
 
             try
             {
+                std::unordered_set<std::string> keep;
+                if (request.guard)
+                {
+                    auto allowed = request.guard(agentId);
+                    if (!allowed.has_value())
+                    {
+                        lock.lock();
+                        m_syncInProgress.erase(agentId);
+                        logDebug2(IC_NAME, "Agent '%s' sync skipped by its guard.", agentId.c_str());
+                        return;
+                    }
+                    keep = std::move(*allowed);
+                }
+
                 logDebug2(IC_NAME, "Syncing agent '%s' with indexer.", agentId.c_str());
                 diff(getAgentDocumentsIds(selector->getNext(), agentId, secureCommunication),
                      agentId,
                      secureCommunication,
-                     selector);
+                     selector,
+                     keep);
 
                 lock.lock();
                 m_lastSync[agentId] = std::chrono::system_clock::now();
@@ -1718,7 +1739,7 @@ IndexerConnector::IndexerConnector(
         true);
 
     m_syncQueue = std::make_unique<ThreadSyncQueue>(
-        [](const std::string& agentId)
+        [](const SyncRequest&)
         {
             // We don't sync the DB when the indexer is disabled
         },
@@ -1737,6 +1758,9 @@ IndexerConnector::~IndexerConnector()
     m_stopping.store(true);
     m_cv.notify_all();
 
+    // Joined here, while every member its worker uses (the dispatcher, the sync bookkeeping, the guards' view of
+    // this connector) is still alive; a member destructor would join it too late.
+    m_syncQueue->cancel();
     m_dispatcher->cancel();
 
     if (m_initializeThread.joinable())
@@ -1750,7 +1774,35 @@ void IndexerConnector::publish(const std::string& message)
     m_dispatcher->push(message);
 }
 
-void IndexerConnector::sync(const std::string& agentId)
+void IndexerConnector::sync(const std::string& agentId, SyncGuard guard)
 {
-    m_syncQueue->push(agentId);
+    m_syncQueue->push(SyncRequest {agentId, std::move(guard)});
+}
+
+std::optional<std::unordered_set<std::string>> IndexerConnector::agentDocumentIds(const std::string& agentId) const
+{
+    if (!m_db)
+    {
+        return std::nullopt;
+    }
+
+    // Same exact per-agent scan as diff(); seek() borrows the key, so it must outlive the loop.
+    const auto agentPrefix = agentId + "_";
+    std::unordered_set<std::string> ids;
+    for (const auto& [key, value] : m_db->seek(agentPrefix))
+    {
+        ids.emplace(key);
+    }
+    return ids;
+}
+
+std::size_t IndexerConnector::pendingMirrorWrites() const
+{
+    // The queue pops a bulk after applying it, so the size also covers the bulk being processed.
+    return m_dispatcher ? m_dispatcher->size() : 0;
+}
+
+std::uint64_t IndexerConnector::appliedMirrorWrites() const
+{
+    return m_mirrorWritesApplied.load();
 }

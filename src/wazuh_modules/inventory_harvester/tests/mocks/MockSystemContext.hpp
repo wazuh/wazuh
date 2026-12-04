@@ -132,6 +132,10 @@ public:
     MOCK_METHOD(std::string_view, netProtoItemId, (), (const));
 
     MOCK_METHOD(AffectedComponentType, affectedComponentType, (), (const));
+    MOCK_METHOD(std::string_view, syncAttributesType, (), (const));
+    MOCK_METHOD(int64_t, syncSessionId, (), (const));
+    MOCK_METHOD(std::string_view, syncRangeBegin, (), (const));
+    MOCK_METHOD(std::string_view, syncRangeEnd, (), (const));
 
     // NetIface
     MOCK_METHOD(std::string_view, netIfaceName, (), (const));

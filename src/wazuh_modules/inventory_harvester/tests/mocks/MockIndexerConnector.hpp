@@ -13,6 +13,10 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include <functional>
+#include <optional>
+#include <string>
+#include <unordered_set>
 
 /**
  * @class MockIndexerConnector
@@ -45,6 +49,35 @@ public:
      * @note This method is intended for testing purposes and does not perform any real action.
      */
     MOCK_METHOD(void, sync, (const std::string& agentId), (const));
+
+    /**
+     * @brief Mock method for syncing with a guard the sync worker runs before the reconciliation.
+     *
+     * @note This method is intended for testing purposes and does not perform any real action.
+     */
+    MOCK_METHOD(void,
+                sync,
+                (const std::string& agentId,
+                 std::function<std::optional<std::unordered_set<std::string>>(const std::string&)> guard),
+                (const));
+
+    /**
+     * @brief Mock method for the local mirror document IDs of an agent.
+     *
+     * @note This method is intended for testing purposes and does not perform any real action.
+     */
+    MOCK_METHOD(std::optional<std::unordered_set<std::string>>,
+                agentDocumentIds,
+                (const std::string& agentId),
+                (const));
+
+    /**
+     * @brief Mock method for the pending writes of the local mirror.
+     *
+     * @note This method is intended for testing purposes and does not perform any real action.
+     */
+    MOCK_METHOD(std::size_t, pendingMirrorWrites, (), (const));
+    MOCK_METHOD(std::uint64_t, appliedMirrorWrites, (), (const));
 };
 
 #endif // _MOCK_INDEXERCONNECTOR_HPP

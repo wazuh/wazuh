@@ -12,10 +12,12 @@
 #ifndef _INDEXER_CONNECTOR_HPP
 #define _INDEXER_CONNECTOR_HPP
 
+#include <cstdint>
 #include <json.hpp>
 #include <optional>
 #include <set>
 #include <string>
+#include <unordered_set>
 
 #include "hashHelper.h"
 #include "rocksDBWrapper.hpp"
@@ -35,7 +37,23 @@ class ServerSelector;
 class SecureCommunication;
 
 using ThreadDispatchQueue = ThreadEventDispatcher<std::string, std::function<void(std::queue<std::string>&)>>;
-using ThreadSyncQueue = Utils::AsyncDispatcher<std::string, std::function<void(const std::string&)>>;
+/**
+ * @brief Runs on the sync worker right before the agent's documents are reconciled with the indexer. Returns the IDs
+ * of documents the reconciliation must not delete even though the local mirror lacks them, or std::nullopt to skip
+ * the reconciliation; the agent is then not counted as synced.
+ */
+using SyncGuard = std::function<std::optional<std::unordered_set<std::string>>(const std::string& agentId)>;
+
+/**
+ * @brief A sync request queued for the sync worker.
+ */
+struct SyncRequest
+{
+    std::string agentId; ///< Agent whose documents are reconciled.
+    SyncGuard guard;     ///< Run before the reconciliation; empty to reconcile unconditionally.
+};
+
+using ThreadSyncQueue = Utils::AsyncDispatcher<SyncRequest, std::function<void(const SyncRequest&)>>;
 using TimePoint = std::chrono::system_clock::time_point;
 
 /**
@@ -53,6 +71,7 @@ class EXPORTED IndexerConnector final
     std::condition_variable m_cv;
     std::mutex m_mutex;
     std::atomic<bool> m_stopping {false};
+    std::atomic<std::uint64_t> m_mirrorWritesApplied {0};
     std::unique_ptr<Utils::RocksDBWrapper> m_db;
     std::unique_ptr<ThreadSyncQueue> m_syncQueue;
     std::string m_indexName;
@@ -87,11 +106,13 @@ class EXPORTED IndexerConnector final
      * @param agentId Agent ID.
      * @param secureCommunication Secure communication.
      * @param selector Server selector.
+     * @param keep Documents not deleted even though the local mirror lacks them.
      */
     void diff(const nlohmann::json& responseJson,
               const std::string& agentId,
               const SecureCommunication& secureCommunication,
-              const std::shared_ptr<ServerSelector>& selector);
+              const std::shared_ptr<ServerSelector>& selector,
+              const std::unordered_set<std::string>& keep = {});
 
     /**
      * @brief Get agent ids of documents from the indexer.
@@ -179,8 +200,39 @@ public:
      * This method is used to synchronize the inventory database to the indexer.
      *
      * @param agentId Agent ID.
+     * @param guard Run on the sync worker once the request passes the rate limit, just before the reconciliation:
+     * the documents it returns are not deleted, and std::nullopt skips the reconciliation and leaves the agent out of
+     * the rate limit, so the next request is examined again. Not run for a request the rate limit or a sync in
+     * progress drops.
      */
-    void sync(const std::string& agentId);
+    void sync(const std::string& agentId, SyncGuard guard = {});
+
+    /**
+     * @brief IDs of the documents the local mirror holds for an agent.
+     *
+     * @param agentId Agent ID.
+     * @return Document IDs ("<agent>_<item>"), or std::nullopt when there is no local mirror (indexer disabled).
+     */
+    std::optional<std::unordered_set<std::string>> agentDocumentIds(const std::string& agentId) const;
+
+    /**
+     * @brief Published events still waiting to be applied to the local mirror.
+     *
+     * @return Elements in the event queue, in-flight bulk included.
+     */
+    std::size_t pendingMirrorWrites() const;
+
+    /**
+     * @brief Published events applied to the local mirror since the connector started.
+     *
+     * A progress indicator: it only grows, by one batch at a time, when a batch's indexer requests complete or, for
+     * a batch that produces no request, once it is applied to the mirror. A batch whose request is still being
+     * retried is already in the mirror but not counted yet. The queue is applied in order, so once the count has
+     * grown by the number of writes queued at some moment, every write queued then has been applied.
+     *
+     * @return Applied events.
+     */
+    std::uint64_t appliedMirrorWrites() const;
 
     /**
      * @brief Hash mappings.
