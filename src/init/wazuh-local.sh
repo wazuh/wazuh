@@ -14,7 +14,7 @@ PLIST=${DIR}/bin/.process_list;
 
 # Installation info
 VERSION="v4.10.6"
-REVISION="41060"
+REVISION="41061"
 TYPE="local"
 
 ###  Do not modify below here ###

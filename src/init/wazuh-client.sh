@@ -12,7 +12,7 @@ DIR=`dirname $PWD`;
 
 # Installation info
 VERSION="v4.10.6"
-REVISION="41060"
+REVISION="41061"
 TYPE="agent"
 
 ###  Do not modify below here ###
