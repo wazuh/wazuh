@@ -12,7 +12,7 @@ import select
 import signal
 import socket
 import stat
-import subprocess
+import subprocess  # nosec B404 - runs systemctl is-active with a list argv, never a shell
 import threading
 import time
 import typing
@@ -34,6 +34,8 @@ api_operation_lockfile = os.path.join(common.WAZUH_PATH, "var", "run", ".api_ope
 # Privileged helper the control module runs; the same protocol is used when the control socket is unavailable.
 SERVICE_CONTROL_NAME = 'wazuh-manager-service-control'
 SERVICE_CONTROL_PATH_UNIT = 'wazuh-manager-service-control-{action}.path'
+# The path wazuh-manager-service-control itself runs and validates.
+SYSTEMCTL_PATH = '/usr/bin/systemctl'
 SERVICE_CONTROL_STATUS_FD = 3
 SERVICE_CONTROL_TIMEOUT = 5
 # Seconds an accepted request waits for the helper's own check, and how often it looks; together with the acceptance
@@ -270,9 +272,10 @@ def _request_watched(action: str) -> bool:
     bool
         True when `systemctl is-active` reports the unit `active`.
     """
+    unit = SERVICE_CONTROL_PATH_UNIT.format(action=action)
     try:
-        result = subprocess.run(['systemctl', 'is-active', SERVICE_CONTROL_PATH_UNIT.format(action=action)],
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SERVICE_CONTROL_TIMEOUT)
+        result = subprocess.run([SYSTEMCTL_PATH, 'is-active', unit], stdout=subprocess.PIPE,  # nosec B603
+                                stderr=subprocess.DEVNULL, timeout=SERVICE_CONTROL_TIMEOUT)
     except (OSError, subprocess.TimeoutExpired):
         return False
     return result.stdout == b'active\n'

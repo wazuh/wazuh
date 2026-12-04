@@ -489,7 +489,7 @@ def test_request_watched(run, expected):
     with patch('wazuh.core.cluster.utils.subprocess.run', run):
         assert utils._request_watched('restart') is expected
 
-    assert run.call_args.args[0] == ['systemctl', 'is-active', 'wazuh-manager-service-control-restart.path']
+    assert run.call_args.args[0] == ['/usr/bin/systemctl', 'is-active', 'wazuh-manager-service-control-restart.path']
 
 
 @pytest.fixture
