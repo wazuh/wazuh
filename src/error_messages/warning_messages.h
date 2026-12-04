@@ -88,6 +88,9 @@
 #define FIM_WARN_AUDIT_SOCKET_STALE             "(6986): Audit socket (%s) has no listener. You need to remove it and restart Auditd. Who-data will be disabled."
 #define FIM_WARN_AUDIT_STOP_FAILED              "(6987): Could not stop Auditd to remove the stale Audit socket (%s). Who-data will be disabled."
 #define FIM_WARN_AUDIT_SOCKET_NOLISTENER        "(6988): Audit socket (%s) still has no listener after restarting Auditd. Who-data will be disabled."
+#define FIM_WARN_DIR_NOT_CHECKED                "(6990): Directory '%s' was not scanned, or only in part: it could not be checked for junctions or symbolic links (%d): '%s'."
+#define FIM_WARN_DIFF_SOURCE_REFUSED            "(6991): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its content changes are not reported."
+#define FIM_WARN_EVENT_NOT_CHECKED              "(6992): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'."
 
 /* Monitord warning messages */
 #define ROTATE_LOG_LONG_PATH                    "(7500): The path of the rotated log is too long."
@@ -142,6 +145,8 @@
                                                         "while adding rule '%d' from '%s'."
 #define ANALYSISD_RULE_TREE_NO_MEMORY           "(7622): Could not determine the memory size. " \
                                                         "'analysisd.%s' (%d%%) is disabled."
+#define ANALYSISD_LIST_NO_CHECK_VALUE           "(7623): Lookup '%s' of list '%s' in rule '%d' has no 'check_value'. " \
+                                                        "The rule will never match."
 
 /* Logcollector */
 #define LOGCOLLECTOR_INV_VALUE_DEFAULT          "(8000): Invalid value '%s' for attribute '%s' in '%s' option. " \

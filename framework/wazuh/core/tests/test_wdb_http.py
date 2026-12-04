@@ -1,7 +1,7 @@
-from unittest.mock import AsyncMock, call, MagicMock
+from unittest.mock import AsyncMock, call, MagicMock, patch
 
 import pytest
-from wazuh.core.wdb_http import AgentIDGroups, AgentsSummary, APPLICATION_JSON, WazuhDBHTTPClient
+from wazuh.core.wdb_http import AgentIDGroups, AgentsSummary, APPLICATION_JSON, WazuhDBHTTPClient, get_wdb_http_client
 from wazuh.core.exception import WazuhError
 
 
@@ -257,3 +257,16 @@ class TestWazuhDBHTTPClient:
                 headers={'Accept': APPLICATION_JSON, 'Content-Type': APPLICATION_JSON},
             ),
         ])
+
+
+@pytest.mark.parametrize('kwargs, expected', [({}, 10), ({'timeout': 40}, 40)])
+@patch('wazuh.core.wdb_http.WazuhDBHTTPClient')
+async def test_get_wdb_http_client(client_class_mock: MagicMock, kwargs: dict, expected: float):
+    """Check that the client is created with the given timeout and closed on exit."""
+    client_class_mock.return_value.close = AsyncMock()
+
+    async with get_wdb_http_client(**kwargs) as client:
+        assert client is client_class_mock.return_value
+
+    client_class_mock.assert_called_once_with(timeout=expected)
+    client_class_mock.return_value.close.assert_awaited_once()

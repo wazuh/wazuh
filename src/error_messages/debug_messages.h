@@ -92,7 +92,7 @@
 #define FIM_AUDIT_THREAD_STOPED             "(6277): Audit thread finished."
 #define FIM_AUDIT_HEALTHCHECK_RULE          "(6278): Couldn't add audit health check rule."
 #define FIM_AUDIT_HEALTHCHECK_START         "(6279): Whodata health-check: Starting."
-#define FIM_AUDIT_HEALTHCHECK_FILE          "(6280): Couldn't create audit health check file."
+#define FIM_AUDIT_HEALTHCHECK_FILE          "(6280): Couldn't create audit health check file '%s' due to [(%d)-(%s)]."
 #define FIM_SYSCOM_ARGUMENTS                "(6281): SYSCOM %s needs arguments."
 #define FIM_SYSCOM_UNRECOGNIZED_COMMAND     "(6282): SYSCOM Unrecognized command '%s'"
 #define FIM_SYSCOM_FAIL_GETCONFIG           "(6283): At SYSCOM getconfig: Could not get '%s' section."
@@ -194,6 +194,8 @@
 #define FIM_DIFF_MEMORY_REACHED             "(6379): The diff of '%s' exceeded its memory limit and was discarded."
 #define FIM_DIFF_NO_JOB                     "(6380): Could not limit the memory of the diff process. Error code: %d"
 #define FIM_DIFF_CHILD_EXIT                 "(6381): The diff process ended with exit code %d and signal %d."
+#define FIM_LINK_SKIPPED                    "(6382): Skipping '%s': junctions and symbolic links are not followed."
+#define FIM_DIR_CHANGED                     "(6383): Directory '%s' was moved or replaced: its remaining entries are not checked."
 
 /* Modules messages */
 #define WM_UPGRADE_RESULT_AGENT_INFO         "(8151): Agent Information obtained: '%s'"

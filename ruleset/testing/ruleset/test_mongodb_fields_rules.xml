@@ -1,0 +1,46 @@
+<!--
+  -  Test rules for the MongoDB decoders (ruleset/testing/tests/mongodb.ini).
+  -  runtests.py cannot check decoded fields directly. Each rule hangs from a
+  -  MongoDB rule and only matches when the decoder extracted the expected
+  -  values, so mongodb.ini can assert the fields through the rule ID.
+  -  The addresses and users are not used by any other mongodb.ini case.
+-->
+
+<group name="qa,test,">
+
+  <!-- mongodb-authfailed: SASL mechanism, IPv4 client with port -->
+  <rule id="999950" level="3">
+    <if_sid>85759</if_sid>
+    <srcip>10.0.0.70</srcip>
+    <srcport>5070</srcport>
+    <user>^bob$</user>
+    <field name="mongodb.database">^admin$</field>
+    <description>test: mongodb-authfailed srcuser, database, srcip and srcport</description>
+  </rule>
+
+  <!-- mongodb-authfailed: IPv6 client in brackets, stored without them -->
+  <rule id="999951" level="3">
+    <if_sid>85759</if_sid>
+    <srcip>::1</srcip>
+    <srcport>56600</srcport>
+    <description>test: mongodb-authfailed IPv6 srcip without brackets</description>
+  </rule>
+
+  <!-- mongodb-successauth: user name with a space, database, client (4.0+) -->
+  <rule id="999952" level="3">
+    <if_sid>85758</if_sid>
+    <user>^carol smith$</user>
+    <srcip>10.0.0.72</srcip>
+    <field name="mongodb.database">^reports$</field>
+    <description>test: mongodb-successauth srcuser, database and srcip</description>
+  </rule>
+
+  <!-- mongodb-connectionaccepted: IPv6 client in brackets, stored without them -->
+  <rule id="999953" level="3">
+    <if_sid>85756</if_sid>
+    <srcip>::1</srcip>
+    <srcport>51299</srcport>
+    <description>test: mongodb-connectionaccepted IPv6 srcip without brackets</description>
+  </rule>
+
+</group>
