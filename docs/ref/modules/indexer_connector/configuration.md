@@ -49,9 +49,11 @@ List of Indexer node URLs, one per `<host>` child element.
   address, or an IPv6 address in brackets — then an optional `:port` and path (e.g. `https://10.0.0.1:9200`,
   `https://[fd00::1]:9200`); at least one, no duplicates. `https://` alone is refused
 - **Note:** The path of a URL is the base of every request to that host (`https://proxy:9200/indexer`
-  sends `/indexer/_bulk`), for the connector and the Python framework alike. Each host uses TLS according
-  to its own scheme, so the list can mix `http://` and `https://` hosts; `ssl` applies to the `https://` ones.
-  A URL without a port uses its scheme's port (443 for `https://`, 80 for `http://`), not 9200.
+  sends `/indexer/_bulk`), for the connector and the Python framework alike. Write it without a trailing
+  slash: the connector appends to the URL as written, so `https://proxy:9200/indexer/` sends
+  `/indexer//_bulk`. Each host uses TLS according to its own scheme, so the list can mix `http://` and
+  `https://` hosts; `ssl` applies to the `https://` ones. A URL without a port uses its scheme's port
+  (443 for `https://`, 80 for `http://`), not 9200.
 - **Note:** The connector load-balances requests round-robin across the hosts its health monitor
   sees as available, and skips the ones that are not.
 

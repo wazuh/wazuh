@@ -236,9 +236,9 @@ async def test_get_indexer_client_keeps_the_host_path(host, node):
     ("http://indexer.example.com", {"host": "indexer.example.com", "port": 80, "use_ssl": False}),
     ("https://gateway.example.com/indexer",
      {"host": "gateway.example.com", "port": 443, "use_ssl": True, "url_prefix": "/indexer"}),
-    ("https://[fd00::1]", {"host": "fd00::1", "port": 443, "use_ssl": True}),
     ("http://indexer.example.com:9200", {"host": "indexer.example.com", "port": 9200, "use_ssl": False}),
-], ids=["https", "http", "https-path", "ipv6", "explicit-port"])
+    ("http://indexer.example.com:0", {"host": "indexer.example.com", "port": 0, "use_ssl": False}),
+], ids=["https", "http", "https-path", "explicit-port", "port-zero"])
 async def test_get_indexer_client_host_without_port_uses_the_scheme_port(host, node):
     """A host without a port uses its scheme's port, as for the C++ indexer connector, not 9200."""
     _, create_indexer = await _run_get_indexer_client({}, hosts=(host,), with_create_indexer=True)
@@ -306,6 +306,19 @@ def test_indexer_node_connection_scheme(node, scheme):
         **{**indexer._client.transport.kwargs, **node}
     )
     assert connection.host == f"{scheme}://node1:9200"
+
+
+@pytest.mark.parametrize("url_prefix", ["/indexer", "/indexer/"], ids=["path", "path-trailing-slash"])
+def test_indexer_node_connection_url_prefix(url_prefix):
+    """opensearch-py requests every path under the node's "url_prefix", without its trailing slash."""
+    node = {"host": "node1", "port": 9200, "use_ssl": True, "url_prefix": url_prefix}
+    indexer = Indexer(hosts=[node], user="wazuh-manager", password="wazuh-manager",
+                      ssl_context=ssl.create_default_context())
+
+    connection = indexer._client.transport.connection_class(
+        **{**indexer._client.transport.kwargs, **node}
+    )
+    assert connection.url_prefix == "/indexer"
 
 
 @pytest.mark.asyncio

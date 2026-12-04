@@ -566,7 +566,7 @@ async def get_indexer_client() -> AsyncIterator[Indexer]:
             # opensearch-py would otherwise default a node to 9200.
             node = {
                 "host": p.hostname,
-                "port": p.port or (443 if scheme == "https" else 80),
+                "port": p.port if p.port is not None else (443 if scheme == "https" else 80),
                 "use_ssl": scheme == "https",
             }
             # A bare "/" is no prefix: opensearch-py would keep it and request "//<path>".
