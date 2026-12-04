@@ -173,6 +173,49 @@ src/http_server/
   (throttled, with the count and the last peer) and counted: `remoted.server.connections.handshaking`,
   `remoted.server.handshake.{timeouts,rejected_per_source}.total`.
 
+  **Making room: a limit that is reached closes the oldest connection that never authenticated
+  (`handshakeLedger.hpp`).** A limit that only refuses, or only waits, belongs to whoever got there
+  first. The ledger therefore also knows, for every connection, when it was accepted, whether a
+  request on it ever carried a valid bearer (`AuthGateway` calls `HttpRequest::onAuthenticated`, which
+  the transport binds to `HandshakeLedger::markAuthenticated()`), and how to close it (a handle the
+  handshake guard registers with `admit()`). Two limits use it:
+
+  - *The per-source cap.* When an address already has `remoted.max_handshakes_per_source` handshakes
+    in progress, its oldest one is closed and the newcomer admitted, instead of the newcomer being
+    refused.
+  - *The connection ceiling.* Connections that have not authenticated — still in the handshake, or
+    established and silent, or only used for `GET /`, `GET /cacerts` or `POST /enroll` — may hold half
+    of `remoted.max_parallel_connections` (a constant, at least one slot). When they hold more, or
+    every slot is taken, the oldest of them is closed. RESTinio stops accepting at the ceiling, so
+    this is decided by the connection that takes a slot, and looked at again a moment later
+    (`makeRoom()`, on a timer of the handshake guard) when nothing could be closed then: with every
+    slot taken no further accept would come to ask. That includes the connection that took the last
+    slot while every other one was an agent's: its own accept never closes it, so it is looked at
+    once it is a second old.
+
+  **Only a connection that has been open for a second (`EVICTION_MIN_AGE`) is ever closed this way.**
+  An honest connection authenticates well inside that time, so many agents connecting at once (a
+  manager restart, a fleet behind one address) never close each other: with nothing old enough the
+  cap refuses the newcomer and the ceiling makes the accept wait, exactly as before. Always closing
+  the oldest was rejected for that reason — under an honest burst it closes the connections closest
+  to finishing. What this does not cover: a peer that renews all its connections within the second
+  still holds the limit — for the per-source cap that needs no timing, because an address that keeps
+  opening more connections than the cap displaces its own handshakes as they turn a second old, so
+  the others behind that address are refused in the meantime and get in by retrying; other addresses
+  are not affected. And an enrolling agent is always among the unauthenticated, so its request
+  has to finish within a second while the ceiling is under pressure; when it does not, authd may
+  still complete the registration the agent never got the answer to, and the agent's retry is then
+  refused as a duplicate name until the entry is removed or old enough to be replaced
+  (`auth.force.after_registration_time`). A connection is closed by
+  shutting its socket down on the strand that owns it at that moment (the handshake's, then the
+  connection's own), which fails RESTinio's pending operation; RESTinio then closes it and its
+  `closed` notice uncounts it. An established connection is shut down without cancelling anything:
+  RESTinio ignores a read that ends as aborted, and the connection would then be destroyed without
+  that notice and stay counted. The handle holds only weak references: the ledger outlives the server
+  run, and nothing of the io_context may outlive it. Each closed connection is counted for one cause
+  (`handshake.timeouts`, `handshake.evicted_per_source` or `connections.evicted_unauthenticated`)
+  and WARN-logged, throttled.
+
   **Connection ids are unique per server run (`connectionIdSource.hpp`).** The ledger, the connection
   level and the `verification_mode=full` verdicts are all keyed by RESTinio's connection id. RESTinio
   0.7.x numbers connections with a plain post-increment in `connection_factory_t::create_new_connection()`,
@@ -2691,6 +2734,7 @@ linked into the settings' own documentation — is the official docs page:
 | `remoted.server.budget.{available.bytes, inflight.bytes, inflight.requests, rejected.total}` (pulls) | is `remoted.max_inflight_bytes` sized right; how much did the byte budget shed | `IHttpServer::diagnostics()` over the transport's `InFlightBudget` |
 | `remoted.server.connections.{open, max}` (pulls) | how close the listener runs to `remoted.max_parallel_connections` — the only view of it, since reaching the cap postpones the accept instead of refusing | registered next to the budget pulls in `registerPublicTransportDiagnostics()`; `open` reads the transport's `HandshakeLedger` (counted from the start of the TLS handshake to the close) |
 | `remoted.server.connections.handshaking`, `remoted.server.handshake.{timeouts, rejected_per_source}.total` (pulls) | are slots being held by peers that never complete a TLS handshake — invisible to every request-level metric; what the deadline (`remoted.http_read_timeout`) and the per-source cap (`remoted.max_handshakes_per_source`) closed | `IHttpServer::diagnostics()` over the `HandshakeLedger`; names in `http_server/handshakeMetrics.hpp` |
+| `remoted.server.connections.unauthenticated`, `remoted.server.handshake.evicted_per_source.total`, `remoted.server.connections.evicted_unauthenticated.total` (pulls) | how many open connections no request has authenticated on (they may hold half the ceiling), and how many were closed, after a second or more, to make room for new ones | same source and header |
 | `remoted.enroll.{accepted, rejected_auth, rejected_validation, disabled, authd_error, authd_unavailable, rate_limited}` | WHY each `/enroll` request ended that way (the status/latency view is the `enroll` families above). `rate_limited` is the odd one: the request passed its credential check (and, for a verified credential, its body and version checks) and was refused before the authd round trip, so it has no outcome among the others | `enrollment/metrics.hpp`, counted in `enrollmentEndpoint.cpp`; `rate_limited` by the gate (`endpoints/rateLimitGate.cpp`), which the handler charges |
 | `remoted.<enroll\|enroll.unverified\|cacerts>.rate_limit.{limit, burst, available}` (pulls) | is the BUCKET's ceiling sized right: `available` pinned at 0 while `rate_limited` climbs is a rate below what the fleet needs, not necessarily an attack. Three buckets, two routes — `enroll` (verified credentials) and `enroll.unverified` (re-enrollment bearers, Open mode, spent tokens) govern `POST /enroll`, both sized from `enroll_rate_limit`; `cacerts` governs `GET /cacerts` | `EndpointRateLimiter::diagnostics()` through `registerRateLimitDiagnostics()`; reads the bucket WITHOUT charging it, so scraping never costs an agent its enrollment |
 | `remoted.enroll.token.{accepted, rejected_unknown, rejected_expired, rejected_revoked, rejected_exhausted}` | the enrollment-token subset of the above, by what happened to the TOKEN: unknown/expired/revoked decided by remoted's replica (and by authd's 9022/9023 when the replica lagged), exhausted by authd alone (9024) | `countTokenRejection()` (remoted's own verdict) + `countTokenOutcome()` (authd's) in `enrollmentEndpoint.cpp` |
@@ -2927,11 +2971,16 @@ cap refusing only the excess, freeing one share on a partial release while the o
 0 disabling it, reset()
 keeping the totals and a pre-reset share releasing nothing, two handshakes on one id counting twice and
 every order of their ends leaving nothing counted, a dropped share releasing, a share released once
-wherever it is moved, concurrency) with `httpServer_test.cpp`'s `HandshakeGuardTest` over a real
+wherever it is moved, concurrency; with a hand-moved clock: an old handshake giving way at the
+per-source cap and a young one keeping the refusal, the unauthenticated share and a full ceiling
+closing the oldest old-enough connection, an authenticated one never chosen, a full ceiling looked at
+again later, a connection closed and counted once) with `httpServer_test.cpp`'s `HandshakeGuardTest` over a real
 listener (every slot held by a stalled handshake, then an honest request served once the deadline
 closes them; the per-source cap closing the excess at once; failed handshakes not underflowing
 `connectionsOpen`; a 32 000-connection storm on 4 I/O threads leaving nothing handshaking, never
-`handshaking > open`, and the address's whole per-source share free), `connectionIdSource_test.cpp`
+`handshaking > open`, and the address's whole per-source share free; an old handshake giving way
+to a new client at the cap; a ceiling filled in one burst by silent connections making room by
+itself; an authenticated keep-alive connection outliving the silent ones), `connectionIdSource_test.cpp`
 (ids from 1, distinct across 8 threads), `deferredWorkLimiter_test.cpp` (count-based limiter: acquire-to-capacity, RAII/move
 release, disabled mode, concurrency), `agentRequestLimiter_test.cpp` (the per-agent cap: one agent
 at its cap never touches another, an idle agent's entry is erased, release-once across moves, a slot

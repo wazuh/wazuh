@@ -1833,6 +1833,24 @@ private:
             "Connections closed at once because their address already had 'remoted.max_handshakes_per_source' "
             "TLS handshakes in progress",
             "connections");
+        // What making room closed, and the level it is decided on: a connection that never
+        // authenticated and has been open for over a second gives way to a new one.
+        m_metricsManager->registerPullMetric(
+            remoted::http::metrics::METRIC_CONNECTIONS_UNAUTHENTICATED,
+            [snapshot] { return static_cast<uint64_t>(snapshot().connectionsUnauthenticated); },
+            "Open connections on which no request has authenticated yet (a subset of connections.open); "
+            "they may hold half of 'remoted.max_parallel_connections'",
+            "connections");
+        m_metricsManager->registerPullMetric(
+            remoted::http::metrics::METRIC_HANDSHAKE_EVICTED_PER_SOURCE,
+            [snapshot] { return snapshot().handshakeEvictedPerSourceTotal; },
+            "TLS handshakes in progress for over a second, closed to admit another from the same address",
+            "connections");
+        m_metricsManager->registerPullMetric(
+            remoted::http::metrics::METRIC_CONNECTIONS_EVICTED_UNAUTHENTICATED,
+            [snapshot] { return snapshot().connectionsEvictedUnauthenticatedTotal; },
+            "Connections that had not authenticated for over a second, closed to make room for new ones",
+            "connections");
 
         // The served certificate's health, read from the same weak target. Expiry is the
         // monitor's: evaluated by the transport at start and every certificateStatusInterval

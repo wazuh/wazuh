@@ -544,10 +544,13 @@ STATIC void remoted_module_https_config(remoted_module_config_t *rm_config) {
     // concurrent streamed responses (POST /download): chunked output rearms http_write_timeout
     // per chunk, so a client that keeps reading slowly can hold a transfer open indefinitely.
     // A mass upgrade (the whole fleet fetching a WPK at once, many over slow links) is therefore
-    // bounded only by this value, which is why it is settable rather than fixed.
+    // bounded only by this value, which is why it is settable rather than fixed. Connections that
+    // have not authenticated may hold half of it; past that, or with every slot taken, the oldest
+    // of them that has been open for over a second is closed to make room.
     rm_config->max_parallel_connections = getDefine_Int_default("remoted", "max_parallel_connections", 1, 65536, 256);
     // max_handshakes_per_source caps the connections ONE address may have in the TLS handshake at
-    // once; one more is closed at accept. A connection takes its max_parallel_connections slot before
+    // once; one more is closed at accept, unless the address's oldest handshake has been in progress
+    // for over a second, in which case that one is closed instead. A connection takes its max_parallel_connections slot before
     // the handshake, so without it one host could hold every slot by connecting and never speaking
     // TLS. Established connections are not counted, so a fleet behind one NAT or load-balancer
     // address is not limited by it. 0 disables the cap.

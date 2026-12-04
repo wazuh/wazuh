@@ -98,6 +98,9 @@ never in the per-endpoint `remoted.http.*.responses.*` cells (see
 | `remoted.server.connections.handshaking` | gauge (pull) | connections | Of `connections.open`, those still in the TLS handshake. An agent leaves it in milliseconds, so a level that stays up means peers holding slots without completing a handshake | [`remoted.http_read_timeout`](configuration.md#remotedhttp_read_timeout) bounds how long each can stay; [`remoted.max_handshakes_per_source`](configuration.md#remotedmax_handshakes_per_source) how many one address can hold |
 | `remoted.server.handshake.timeouts.total` | counter (pull) | connections | Connections disconnected for not completing the TLS handshake within `remoted.http_read_timeout` — cumulative | *diagnostic*: a client problem or an attack, not a setting to raise |
 | `remoted.server.handshake.rejected_per_source.total` | counter (pull) | connections | Connections disconnected on accept because their address already had `remoted.max_handshakes_per_source` handshakes in progress — cumulative | [`remoted.max_handshakes_per_source`](configuration.md#remotedmax_handshakes_per_source) |
+| `remoted.server.handshake.evicted_per_source.total` | counter (pull) | connections | Handshakes in progress for over a second, disconnected to admit another connection from the same address — cumulative | [`remoted.max_handshakes_per_source`](configuration.md#remotedmax_handshakes_per_source) |
+| `remoted.server.connections.unauthenticated` | gauge (pull) | connections | Of `connections.open`, those on which no request has carried a valid agent token yet (the ones still in the handshake included). They may hold half of `connections.max` | [`remoted.max_parallel_connections`](configuration.md#remotedmax_parallel_connections) |
+| `remoted.server.connections.evicted_unauthenticated.total` | counter (pull) | connections | Connections that had not authenticated for over a second, disconnected to make room for new ones — cumulative | *diagnostic*: clients holding connections without sending a valid request; raise [`remoted.max_parallel_connections`](configuration.md#remotedmax_parallel_connections) only if they are legitimate |
 
 Running with `inflight.bytes` near the configured cap at peak, or `rejected.total` moving,
 means the budget is the active bottleneck: raise
@@ -603,7 +606,8 @@ Conventions worth knowing before reading a response:
 
 - **Not projected:** `remoted.enroll.token.*`, `remoted.enroll.reenroll.*`,
   `remoted.enroll.token_store.*`, `remoted.enroll.unverified.rate_limit.*`,
-  `remoted.server.connections.handshaking`, `remoted.server.handshake.*`,
+  `remoted.server.connections.handshaking`, `remoted.server.connections.unauthenticated`,
+  `remoted.server.connections.evicted_unauthenticated.total`, `remoted.server.handshake.*`,
   `remoted.download.denied`, `remoted.download.wpk_denied`, `remoted.download.compressed` and
   `remoted.download.uncompressed` are served by the admin socket only.
 - **`remoted.admin.server.*` is deliberately not projected.** Those metrics
