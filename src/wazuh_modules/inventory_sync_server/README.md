@@ -976,7 +976,9 @@ The facade owns one `wazuh::metrics::Manager` (`src/shared_modules/metrics/`, li
 server's restart retries. Everything downstream resolves its instruments from it at construction
 (`src/common/metricNames.hpp` is the catalog): the pipeline (request counters by code, shed
 total, bulk-flush counters, per-shard depth/bytes gauges, session-duration histograms), the
-session processor (docs indexed/skipped, bytes ingested), the VD lane (lane depth/time, scan
+session processor (docs indexed/skipped, bytes ingested; the `sync.case_stash.*` capture counters
+of a clean, its capture-duration histogram, and the stash's entries/bytes/expired gauges, set
+under the stash's lock after every clean and agent deletion), the VD lane (lane depth/time, scan
 duration, scans ok/failed/skipped, capacity total, `vd.offset_mismatch.total` for the
 `feed_offset` gate above), and the endpoints — the sync endpoint's and delete endpoint's inline
 rejections count into the same request family, and `vd.retry_after.total` is incremented by the

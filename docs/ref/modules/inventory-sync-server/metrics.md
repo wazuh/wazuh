@@ -199,6 +199,27 @@ fixed allowlist policy — no knob).
 | `sync.docs.skipped` | counter | count | Documents dropped by the per-document policy (bulk path only). The log carries one WARN for the first document of each kind in a session, with any index name escaped (`\xNN` for bytes outside printable ASCII) and cut at 64 bytes, then one `Skipped <n> more bulk entries of agent <id> in this session, for the reasons logged above.` line; this counter holds the exact number. The kinds: an index outside the `wazuh-states-*` allowlist, a write to `wazuh-states-vulnerabilities`, a missing `id` or upsert `data`, an `_id` over 512 bytes, or upsert `data` that is not a JSON object, nests deeper than 256 levels, has a dotted member name that would expand into `wazuh.*` or cannot be serialized |
 | `sync.bytes.ingested` | counter | bytes | Serialized document bytes staged for indexing (upserts only; counted at staging, so a later flush failure does not roll it back) |
 
+### Annotations kept across a clean — `sync.case_stash.*`
+
+Before a clean deletes an index, the manager reads the `wazuh.case` annotation of the agent's documents in it into
+an in-memory stash, bounded in bytes and time. The counters say how many of those reads did not keep every
+annotation; the gauges are the stash's own levels, set after every clean and every agent deletion.
+
+| Metric | Type | Unit | Meaning | Tuning |
+|---|---|---|---|---|
+| `sync.case_stash.captures.failed` | counter | count | Reads that failed: the indexer denied or could not serve them, or the read failed locally (an exception while reading or keeping a value). The clean fails before deleting that index and the agent sends it again | diagnostic — check the indexer and the logs |
+| `sync.case_stash.captures.incomplete.time` | counter | count | Reads cut by their deadline (half of the clean's budget); the index's delete is then attempted (it may still fail), and the later indices of that clean are not read | [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) (sets the clean's budget) |
+| `sync.case_stash.captures.incomplete.cursor` | counter | count | Reads that met a document they could not use, or a page that cannot prove it was the last one; the index's delete is then attempted | diagnostic |
+| `sync.case_stash.captures.incomplete.cap` | counter | count | Reads stopped because the stash was full; the index's delete is then attempted, and the later indices of that clean are not read | diagnostic — the stash's byte cap is not configurable |
+| `sync.case_stash.captures.incomplete.size` | counter | count | Reads with a page over the indexer client's response cap; the index's delete is then attempted | [`indexer_client` `max_response_bytes`](../indexer_client/configuration.md) |
+| `sync.case_stash.captures.incomplete.rejected` | counter | count | Reads the indexer refused as malformed (`400`, `405`); the index's delete is then attempted | diagnostic — a bug signal |
+| `sync.case_stash.captures.skipped` | counter | count | Indices whose read a clean skipped: after a read cut by time or a full stash, or once the read deadline had passed. Their delete is still attempted, and may fail | [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) |
+| `sync.case_stash.entries.oversize` | counter | count | Annotations over the per-entry cap (64 KiB), not kept | diagnostic |
+| `sync.case_stash.capture.duration` | histogram | microseconds | Time one clean spent in read work, failed attempts included; one sample per clean that tried to read at least one index. The reads stop issuing requests at half of the clean's budget, but the sample can pass that cutoff by the processing of the reply already in hand | [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) (sets the clean's budget) |
+| `sync.case_stash.entries` | gauge_int | entries | Annotations the stash holds | diagnostic |
+| `sync.case_stash.bytes` | gauge_int | bytes | Bytes charged to the stash, kept and still being read | diagnostic — the cap (64 MiB) is not configurable |
+| `sync.case_stash.expired` | gauge_int | entries | Annotations evicted unused at their expiry since the module started | diagnostic |
+
 ### Vulnerability-detection lane — `vd.*`
 
 VD data sessions take a dedicated lane: their inventory is indexed first, then the feed and
