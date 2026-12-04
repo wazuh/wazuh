@@ -9,7 +9,10 @@
  * Foundation.
  */
 
+#include <atomic>
+#include <future>
 #include <iostream>
+#include <thread>
 #include "rsyncImplementationTest.h"
 #include "rsyncImplementation.h"
 #include "rsync_exception.h"
@@ -703,3 +706,72 @@ TEST_F(RSyncImplementationTest, ValidDecoderPushedChecksumFailInvalidSize)
     EXPECT_NO_THROW(RSync::RSyncImplementation::instance().release());
 }
 
+
+TEST_F(RSyncImplementationTest, ReleaseContextDropsQueuedRequests)
+{
+    // One dispatcher thread, so the second request stays queued while the first one is being processed.
+    const auto handle { RSync::RSyncImplementation::instance().create(1) };
+    auto mockDbSync { std::make_shared<MockDBSync>() };
+
+    std::promise<void> firstRequestStarted;
+    std::promise<void> continueFirstRequest;
+    auto continueFirstRequestFuture { continueFirstRequest.get_future().share() };
+    std::atomic<int> requestQueries { 0 };
+
+    EXPECT_CALL(*mockDbSync, select(_, _)).WillRepeatedly(testing::Invoke(
+                                                              [&](nlohmann::json & data, ResultCallbackData callback)
+    {
+        if (data.at("table") == "entry_path")
+        {
+            // Queries of startRSync.
+            data = R"({"path":"test_path", "checksum":"test_checksum"})"_json;
+            callback(ReturnTypeCallback::GENERIC, data);
+            return;
+        }
+
+        // Range count of a checksum_fail request: the first one waits here until the context is being released.
+        if (1 == ++requestQueries)
+        {
+            firstRequestStarted.set_value();
+            continueFirstRequestFuture.wait();
+        }
+
+        data["count_field"] = 0;
+        callback(ReturnTypeCallback::GENERIC, data);
+    }));
+
+    const std::function<void(const std::string&)> ignoreResult { [](const std::string&) {} };
+    EXPECT_NO_THROW(RSync::RSyncImplementation::instance().registerSyncId(handle, "test_id", mockDbSync, g_commonConfig, ignoreResult));
+
+    SyncCallbackData callbackData { [](const std::string&) {} };
+    EXPECT_NO_THROW(RSync::RSyncImplementation::instance().startRSync(handle, mockDbSync, g_startConfigStmt, callbackData));
+
+    std::string buffer{R"(test_id checksum_fail {"begin":"1","end":"2","id":1})"};
+    const auto first{reinterpret_cast<const unsigned char*>(buffer.data())};
+    const std::vector<unsigned char> data{first, first + buffer.size()};
+
+    EXPECT_NO_THROW(RSync::RSyncImplementation::instance().push(handle, data));
+    ASSERT_EQ(std::future_status::ready, firstRequestStarted.get_future().wait_for(std::chrono::seconds(10)));
+    EXPECT_NO_THROW(RSync::RSyncImplementation::instance().push(handle, data));
+
+    std::thread releaser { [handle]()
+    {
+        RSync::RSyncImplementation::instance().releaseContext(handle);
+    } };
+
+    const auto deadline { std::chrono::steady_clock::now() + std::chrono::seconds(10) };
+
+    while (RSync::RSyncImplementation::instance().isComponentRegistered("test_id") && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    const auto unregistered { !RSync::RSyncImplementation::instance().isComponentRegistered("test_id") };
+    continueFirstRequest.set_value();
+    releaser.join();
+
+    ASSERT_TRUE(unregistered);
+
+    // Only the request that was already running reached the database; the queued one was dropped.
+    EXPECT_EQ(1, requestQueries.load());
+}
