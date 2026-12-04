@@ -668,7 +668,8 @@ void IndexerConnector::sendBulkReactive(const std::vector<std::pair<std::string,
 void IndexerConnector::diff(const nlohmann::json& responseJson,
                             const std::string& agentId,
                             const SecureCommunication& secureCommunication,
-                            const std::shared_ptr<ServerSelector>& selector)
+                            const std::shared_ptr<ServerSelector>& selector,
+                            const std::unordered_set<std::string>& keep)
 {
     std::vector<std::pair<std::string, bool>> status;
     std::vector<std::pair<std::string, bool>> actions;
@@ -721,7 +722,7 @@ void IndexerConnector::diff(const nlohmann::json& responseJson,
     std::size_t deletions {0};
     for (const auto& [id, data] : status)
     {
-        if (!data)
+        if (!data && keep.count(id) == 0)
         {
             actions.emplace_back(id, true);
             ++deletions;
@@ -1554,6 +1555,7 @@ IndexerConnector::IndexerConnector(
             if (requests.empty())
             {
                 m_retryingSince.reset();
+                m_mirrorWritesApplied += batchSize;
                 return;
             }
 
@@ -1628,19 +1630,26 @@ IndexerConnector::IndexerConnector(
 
             try
             {
-                if (request.guard && !request.guard(agentId))
+                std::unordered_set<std::string> keep;
+                if (request.guard)
                 {
-                    lock.lock();
-                    m_syncInProgress.erase(agentId);
-                    logDebug2(IC_NAME, "Agent '%s' sync skipped by its guard.", agentId.c_str());
-                    return;
+                    auto allowed = request.guard(agentId);
+                    if (!allowed.has_value())
+                    {
+                        lock.lock();
+                        m_syncInProgress.erase(agentId);
+                        logDebug2(IC_NAME, "Agent '%s' sync skipped by its guard.", agentId.c_str());
+                        return;
+                    }
+                    keep = std::move(*allowed);
                 }
 
                 logDebug2(IC_NAME, "Syncing agent '%s' with indexer.", agentId.c_str());
                 diff(getAgentDocumentsIds(selector->getNext(), agentId, secureCommunication),
                      agentId,
                      secureCommunication,
-                     selector);
+                     selector,
+                     keep);
 
                 lock.lock();
                 m_lastSync[agentId] = std::chrono::system_clock::now();

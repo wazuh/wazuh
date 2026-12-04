@@ -55,7 +55,11 @@ public:
      *
      * @note This method is intended for testing purposes and does not perform any real action.
      */
-    MOCK_METHOD(void, sync, (const std::string& agentId, std::function<bool(const std::string&)> guard), (const));
+    MOCK_METHOD(void,
+                sync,
+                (const std::string& agentId,
+                 std::function<std::optional<std::unordered_set<std::string>>(const std::string&)> guard),
+                (const));
 
     /**
      * @brief Mock method for the local mirror document IDs of an agent.
