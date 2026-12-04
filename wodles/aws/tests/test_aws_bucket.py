@@ -13,7 +13,8 @@ import zipfile
 import re
 import csv
 from datetime import date, datetime, timedelta, timezone
-from unittest.mock import MagicMock, patch, mock_open
+from typing import Optional
+from unittest.mock import MagicMock, call, patch, mock_open
 
 import botocore
 import pytest
@@ -299,6 +300,7 @@ def test_aws_bucket_db_maintenance_then_build_s3_filter_args_keeps_late_arrival_
     bucket.db_connector = custom_database
     bucket.db_cursor = custom_database.cursor()
     bucket.db_cursor.execute(bucket.sql_create_table.format(table_name=bucket.db_table_name))
+    bucket.db_cursor.execute(bucket.sql_create_start_marker_table)
 
     full_prefix = bucket.get_full_prefix(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
     for day in ['2019/03/30', '2019/03/31', '2019/04/01']:
@@ -537,6 +539,8 @@ def test_aws_bucket_build_s3_filter_args(mock_get_script_arguments, mock_get_ful
     bucket = utils.get_mocked_aws_bucket(bucket=utils.TEST_BUCKET, reparse=reparse, only_logs_after=only_logs_after)
     bucket.db_connector = custom_database
     bucket.db_cursor = bucket.db_connector.cursor()
+    # iter_bucket creates it before the fetch
+    bucket.db_cursor.execute(bucket.sql_create_start_marker_table)
     bucket.db_table_name = utils.TEST_TABLE_NAME
 
     expected_filter_args = {
@@ -722,10 +726,24 @@ def test_aws_bucket_iter_bucket(mock_init, mock_iter):
     bucket.iter_bucket(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
 
     mock_init.assert_called_once()
+    bucket.db_cursor.execute.assert_any_call(bucket.sql_create_start_marker_table)
     mock_iter.assert_called_with(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
     bucket.db_connector.commit.assert_called_once()
     bucket.db_cursor.execute.assert_called_with(bucket.sql_db_optimize)
     bucket.db_connector.close.assert_called_once()
+
+
+@patch('aws_bucket.AWSBucket.iter_regions_and_accounts')
+@patch('aws_bucket.AWSBucket.init_db')
+def test_aws_bucket_iter_bucket_without_rewind_does_not_create_the_start_marker_table(mock_init, mock_iter):
+    """Test 'iter_bucket' does not create the start marker table for a bucket whose marker is not rewound."""
+    bucket = utils.get_mocked_aws_bucket()
+    bucket.rewinds_marker = False
+    bucket.db_connector = MagicMock()
+    bucket.db_cursor = MagicMock()
+    bucket.iter_bucket(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
+
+    assert call(bucket.sql_create_start_marker_table) not in bucket.db_cursor.execute.call_args_list
 
 
 @pytest.mark.parametrize('account_id', [[utils.TEST_ACCOUNT_ID], None])
@@ -1446,7 +1464,9 @@ class FakeS3Bucket:
         self.objects = {}
 
     def put(self, key: str, day: date):
-        self.objects[key] = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+        """Write the file at noon UTC of the day, or at the given time."""
+        self.objects[key] = day if isinstance(day, datetime) else datetime(day.year, day.month, day.day, 12,
+                                                                           tzinfo=timezone.utc)
 
     def list_objects_v2(self, Prefix='', StartAfter='', MaxKeys=1000, ContinuationToken=None, **kwargs):
         keys = sorted(key for key in self.objects if key.startswith(Prefix) and key > (ContinuationToken or StartAfter))
@@ -1486,17 +1506,21 @@ BUCKET_LAYOUTS = [
 ]
 
 
-def get_layout_bucket(class_, parameters: dict, database, only_logs_after: date):
+def get_layout_bucket(class_, parameters: dict, database, only_logs_after: Optional[date]):
     """Return a bucket of the given type with an empty database and the fake S3 bucket as client."""
     parameters = dict(parameters)
     native = parameters.pop('native', None)
     with patch('wazuh_integration.WazuhIntegration.get_sts_client'), \
             patch('guardduty.AWSGuardDutyBucket.check_guardduty_type', return_value=native):
-        bucket = utils.get_mocked_bucket(class_=class_, only_logs_after=f'{only_logs_after:%Y%m%d}', **parameters)
+        bucket = utils.get_mocked_bucket(class_=class_, **parameters,
+                                         only_logs_after=f'{only_logs_after:%Y%m%d}' if only_logs_after else None)
     bucket.aws_account_id = A
     bucket.db_connector = database
     bucket.db_cursor = database.cursor()
-    bucket.db_cursor.execute(bucket.sql_create_table.format(table_name=bucket.db_table_name))
+    # Buckets of a test may share the database
+    bucket.db_cursor.execute(bucket.sql_create_table.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS', 1).format(
+        table_name=bucket.db_table_name))
+    bucket.db_cursor.execute(bucket.sql_create_start_marker_table)
     bucket.client = FakeS3Bucket()
     return bucket
 
@@ -1505,13 +1529,13 @@ def get_layout_iter_kwargs(bucket) -> dict:
     return {'flow_log_id': FLOW_LOG_ID} if isinstance(bucket, AWSVPCFlowBucket) else {}
 
 
-def fetch_layout_bucket(bucket, regions=(R,)) -> list:
+def fetch_layout_bucket(bucket, regions=(R,), flow_log_ids=(FLOW_LOG_ID,)) -> list:
     """Run a fetch of the bucket as the module does and return the keys of the files it processed."""
     processed = []
     with patch('aws_tools.get_script_arguments') as mock_arguments, \
             patch.object(bucket, 'get_log_file', side_effect=lambda account, key: processed.append(key) or []), \
             patch.object(bucket, 'iter_events'), \
-            patch('vpcflow.AWSVPCFlowBucket.get_flow_logs_ids', return_value=[FLOW_LOG_ID]):
+            patch('vpcflow.AWSVPCFlowBucket.get_flow_logs_ids', return_value=list(flow_log_ids)):
         mock_arguments.return_value.type = bucket.db_table_name
         bucket.iter_regions_and_accounts([A], list(regions))
     return processed
@@ -1837,3 +1861,197 @@ def test_aws_bucket_is_valid_marker(key_date, written_date, expected):
     with patch('aws_bucket.AWSBucket.get_full_prefix', return_value='custom/'):
         assert bucket.is_valid_marker(f'custom/{key_date}/00/file', A, R, written_date) == expected
         assert not bucket.is_valid_marker('custom/zzzz/00/file', A, R, written_date)
+
+
+# AWS Config lists the whole year folder and its marker is not rewound, so it has no start marker
+REWINDING_LAYOUTS = [layout for layout in BUCKET_LAYOUTS if layout.values[0] is not AWSConfigBucket]
+
+
+def set_layout_default_date(bucket, day: date):
+    """Set the date the module uses without only_logs_after, today at 00:00 UTC when it runs."""
+    bucket.default_date = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize('class_, parameters, key_of_day', REWINDING_LAYOUTS)
+def test_aws_bucket_without_only_logs_after_does_not_read_the_day_before_the_first_fetch(custom_database, class_,
+                                                                                        parameters, key_of_day):
+    """Test a bucket without only_logs_after does not process the logs of the day before its first fetch, the default
+    date, when the next fetches rewind the marker, and still processes a late log of the day of the first fetch."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    bucket.client.put(key_of_day(day_0, 'a'), day_0)
+    bucket.client.put(key_of_day(day_1, 'b'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'b')]
+    assert fetch_layout_bucket(bucket) == []
+
+    bucket.client.put(key_of_day(day_1, 'a'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'a')]
+
+
+@pytest.mark.parametrize('class_, parameters, key_of_day', REWINDING_LAYOUTS)
+def test_aws_bucket_without_only_logs_after_reads_the_files_of_the_day_before_written_after_its_start(
+        custom_database, class_, parameters, key_of_day):
+    """Test the files dated the day before the first fetch are processed when they were written after that day began,
+    as the keys of a prefix in a time zone behind UTC are, and not when they were written before it."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    first_fetch = datetime(day_1.year, day_1.month, day_1.day, 1, tzinfo=timezone.utc)
+    bucket = get_layout_bucket(class_, parameters, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    bucket.client.put(key_of_day(day_0, 'a'), first_fetch - timedelta(hours=2))
+    bucket.client.put(key_of_day(day_1, 'b'), first_fetch)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'b')]
+
+    # Written at 03:00 UTC, dated the day before in UTC-5
+    bucket.client.put(key_of_day(day_0, 'c'), first_fetch + timedelta(hours=2))
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_0, 'c')]
+
+
+@pytest.mark.parametrize('class_, parameters, key_of_day', REWINDING_LAYOUTS)
+def test_aws_bucket_database_without_start_marker_keeps_the_rewound_window(custom_database, class_, parameters,
+                                                                           key_of_day):
+    """Test a database with processed keys and no start marker, from a version that did not store it, keeps the window
+    of the rewound marker, as it cannot tell whether the logs before its keys were trimmed."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    bucket.mark_complete(A, R, {'Key': key_of_day(day_1, 'b'), 'LastModified': bucket.default_date},
+                         **get_layout_iter_kwargs(bucket))
+    bucket.client.put(key_of_day(day_0, 'a'), day_0)
+    bucket.client.put(key_of_day(day_1, 'b'), day_1)
+
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_0, 'a')]
+
+
+@pytest.mark.parametrize('class_, parameters, key_of_day', REWINDING_LAYOUTS)
+def test_aws_bucket_first_fetch_without_logs_keeps_its_start_marker(custom_database, class_, parameters, key_of_day):
+    """Test the fetches after a first one that processed no log start after the marker of the first one, not after
+    their own default date, so a late log of the first day is processed and the day before it is not."""
+    day_0, day_1, day_2 = PLANTED_DAY_1 - timedelta(days=1), PLANTED_DAY_1, PLANTED_DAY_2
+    bucket = get_layout_bucket(class_, parameters, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    assert fetch_layout_bucket(bucket) == []
+
+    set_layout_default_date(bucket, day_2)
+    bucket.client.put(key_of_day(day_0, 'a'), day_0)
+    for day in (day_1, day_2):
+        bucket.client.put(key_of_day(day, 'a'), day_2)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'a'), key_of_day(day_2, 'a')]
+
+
+def test_aws_bucket_start_marker_of_only_logs_after_bounds_the_fetches_without_it(custom_database):
+    """Test the start marker of a first fetch with only_logs_after bounds the rewound marker after the option is
+    removed."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    key_of_day = BUCKET_LAYOUTS[0].values[2]
+    bucket = get_layout_bucket(AWSCloudTrailBucket, {}, custom_database, day_1)
+    bucket.client.put(key_of_day(day_1, 'b'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'b')]
+
+    bucket.only_logs_after = None
+    set_layout_default_date(bucket, day_1 + timedelta(days=5))
+    bucket.client.put(key_of_day(day_0, 'a'), day_0)
+    bucket.client.put(key_of_day(day_1, 'c'), day_1 + timedelta(days=1))
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'c')]
+
+
+def test_aws_bucket_start_marker_is_kept_per_prefix(custom_database):
+    """Test an account trail and an organization trail of the same bucket, account and region keep their own start
+    marker, so the first fetch of one is not bound by the other's."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    account_trail = get_layout_bucket(AWSCloudTrailBucket, {}, custom_database, None)
+    organization_trail = get_layout_bucket(AWSCloudTrailBucket, {'aws_organization_id': 'o-abc'}, custom_database,
+                                           None)
+    set_layout_default_date(account_trail, day_1)
+    set_layout_default_date(organization_trail, day_0)
+    assert fetch_layout_bucket(account_trail) == []
+
+    organization_key = (f'AWSLogs/o-abc/{A}/CloudTrail/{R}/{day_0:%Y/%m/%d}/'
+                        f'{A}_CloudTrail_{R}_{day_0:%Y%m%d}T0000Z_a.json.gz')
+    organization_trail.client.put(organization_key, day_0)
+    assert fetch_layout_bucket(organization_trail) == [organization_key]
+
+
+def test_aws_bucket_reparse_does_not_store_the_start_marker(custom_database):
+    """Test a fetch with reparse does not store the start marker, as it does not take the marker from the database."""
+    day_1 = PLANTED_DAY_2
+    key_of_day = BUCKET_LAYOUTS[0].values[2]
+    bucket = get_layout_bucket(AWSCloudTrailBucket, {'reparse': True}, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    bucket.client.put(key_of_day(day_1, 'a'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'a')]
+
+    assert bucket.get_start_marker(A, R) is None
+
+
+def test_aws_bucket_start_marker_is_kept_per_region(custom_database):
+    """Test the start marker of a region does not bound the first fetch of another region of the bucket, whose keys sort
+    before it."""
+    day_1 = PLANTED_DAY_2
+    first_region, second_region = 'us-east-1', 'ap-south-1'
+    bucket = get_layout_bucket(AWSCloudTrailBucket, {}, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    assert fetch_layout_bucket(bucket, regions=(first_region,)) == []
+
+    key = (f'AWSLogs/{A}/CloudTrail/{second_region}/{day_1:%Y/%m/%d}/'
+           f'{A}_CloudTrail_{second_region}_{day_1:%Y%m%d}T0000Z_a.json.gz')
+    bucket.client.put(key, day_1)
+    assert fetch_layout_bucket(bucket, regions=(second_region,)) == [key]
+
+
+def test_aws_bucket_start_marker_is_kept_per_flow_log(custom_database):
+    """Test a flow log added after the first fetch of another one in the same region starts from its own first fetch,
+    not from the start marker of the other flow log."""
+    day_1, day_2 = PLANTED_DAY_1, PLANTED_DAY_2
+    first_flow_log, second_flow_log = FLOW_LOG_ID, 'fl-5678'
+
+    def key_of(flow_log_id, day):
+        return (f'AWSLogs/{A}/vpcflowlogs/{R}/{day:%Y/%m/%d}/'
+                f'{A}_vpcflowlogs_{R}_{flow_log_id}_{day:%Y%m%d}T0000Z_a.log.gz')
+
+    bucket = get_layout_bucket(AWSVPCFlowBucket, {}, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    assert fetch_layout_bucket(bucket, flow_log_ids=(first_flow_log,)) == []
+
+    set_layout_default_date(bucket, day_2)
+    for day in (day_1, day_2):
+        bucket.client.put(key_of(second_flow_log, day), day)
+    assert fetch_layout_bucket(bucket, flow_log_ids=(second_flow_log,)) == [key_of(second_flow_log, day_2)]
+
+
+def test_aws_bucket_with_only_logs_after_is_not_bound_by_the_start_marker(custom_database):
+    """Test a bucket with only_logs_after keeps the rewound window when the start marker of an earlier fetch without
+    the option is after it, so a log of the day before its last key is processed whenever it was written."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    key_of_day = BUCKET_LAYOUTS[0].values[2]
+    bucket = get_layout_bucket(AWSCloudTrailBucket, {}, custom_database, None)
+    set_layout_default_date(bucket, day_1)
+    bucket.client.put(key_of_day(day_1, 'b'), day_1)
+    assert fetch_layout_bucket(bucket) == [key_of_day(day_1, 'b')]
+
+    with_option = get_layout_bucket(AWSCloudTrailBucket, {}, custom_database, day_0)
+    with_option.client = bucket.client
+    # Written on its day, before the first fetch, and within the window of the option
+    with_option.client.put(key_of_day(day_0, 'a'), day_0)
+    assert fetch_layout_bucket(with_option) == [key_of_day(day_0, 'a')]
+
+
+def test_aws_config_bucket_is_not_affected_by_the_start_marker():
+    """Test AWS Config, whose marker is not rewound, neither stores nor uses a start marker."""
+    day_0, day_1 = PLANTED_DAY_1, PLANTED_DAY_2
+    key_of_day = BUCKET_LAYOUTS[1].values[2]
+
+    def fetch_twice(start_marker):
+        database = sqlite3.connect(':memory:')
+        bucket = get_layout_bucket(AWSConfigBucket, {}, database, None)
+        set_layout_default_date(bucket, day_1)
+        bucket.client.put(key_of_day(day_0, 'a'), day_0)
+        bucket.client.put(key_of_day(day_1, 'b'), day_1)
+        with patch.object(bucket, 'get_start_marker', return_value=start_marker), \
+                patch.object(bucket, 'store_start_marker') as store_start_marker:
+            processed = [fetch_layout_bucket(bucket), fetch_layout_bucket(bucket)]
+        store_start_marker.assert_not_called()
+        database.close()
+        return processed
+
+    assert fetch_twice(None) == fetch_twice('zzzz')
