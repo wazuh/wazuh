@@ -49,6 +49,22 @@ namespace manager_config
     Document& Document::operator=(Document&&) noexcept = default;
     Document::~Document() = default;
 
+    std::optional<std::string> legacyConfigHint(const std::filesystem::path& missing)
+    {
+        if (missing.filename() != CONFIG_FILE_NAME)
+        {
+            return std::nullopt;
+        }
+        const auto legacy = missing.parent_path() / LEGACY_CONFIG_FILE_NAME;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(legacy, ec))
+        {
+            return std::nullopt;
+        }
+        return legacy.string() + " is the previous version's configuration: convert it with 'wazuh-manager-conf "
+                                 "migrate-to-yml --replace'";
+    }
+
     namespace
     {
 
@@ -70,7 +86,9 @@ namespace manager_config
                 // is reported as the system names it, so the operator is not sent looking for a missing file.
                 if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory)
                 {
-                    return Error {"", "configuration file not found: " + file.string()};
+                    // A 5.0 installation that was never converted has only the XML file: say how to convert it.
+                    const auto hint = legacyConfigHint(file);
+                    return Error {"", "configuration file not found: " + file.string() + (hint ? "; " + *hint : "")};
                 }
                 return Error {"", "configuration file cannot be read: " + file.string() + ": " + ec.message()};
             }
