@@ -7,6 +7,11 @@ class (`manager_config.hpp`). It replaces the pseudo-XML `ReadConfig`/`os_xml` p
 readers of the manager (`<logging>`, `<cluster>`, `<indexer>`). `agent.conf` and the agent stay on
 `os_xml`.
 
+It also reads the same configuration written in **YAML** when a caller asks for it (`LoadOptions::format`), converts
+an XML configuration to YAML (`convertToYaml()`, behind `wazuh-manager-conf migrate-to-yml`) and reports where each
+value sits in a YAML text (`yamlValueRanges()`, for masking secrets without touching the rest of the file). The
+manager itself still loads the XML file: no daemon, no default path and no other CLI command reads YAML yet.
+
 Consumers: `bin/wazuh-manager-conf` (also run by the installer to validate the generated file); the C
 daemons remoted, authd, wazuh-db and modulesd through libconfig's `w_mconf_*()`
 (`src/config/src/mconf-config.c`: one load per process without file checks, `-t` validates with them,
@@ -30,14 +35,19 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 | RF-4 | Defaults declared in the schema are filled into the effective document (a missing section = its defaults) | `src/defaults.cpp` |
 | RF-5 | Uniform, fatal cross-field rules: certificate/key pairing, no `.`/`..` prefix segments, distinct listener ports, existence of the HTTPS/authd certificate files (relative to the manager home; nothing recreates them at start — the credential resolver issues them once at installation, or the operator provisions them, e.g. with wazuh-certs-tool — so the `file not found` verdict carries that hint; the existence of `indexer.ssl.*` is not checked here: the credential resolver owns those files — imported from the indexer's export or staged by the operator — and refuses the start itself, before any daemon runs, when they are missing), the location of `indexer.ssl.*` (directly in `/etc/wazuh-manager/certs`, the resolver's rule), and a system CA bundle when an `https` indexer host has no `indexer.ssl.certificate_authorities` (the indexer client's, `indexer_client`, own rule: `checkIndexerSystemCa`) | `src/semantics.cpp` |
 | RF-6 | `sectionJson()` / `documentJson()` canonical JSON (cJSON-parseable); C API without exceptions or C++ types across the boundary | `src/manager_config.cpp`, `src/manager_config_c.cpp` |
-| RNF-1 | C++17, STATIC, manager only, pugixml + rapidjson PRIVATE | `CMakeLists.txt` |
+| RF-7 | YAML reader (`LoadOptions::format = Format::Yaml`): the same canonical document as the XML step, typed by the YAML 1.2 core schema alone (`yes`/`no` are strings); anchors, aliases, merge keys, tags, a second document and directives other than `%YAML 1.2` rejected for the whole file; a duplicate key or a key that is not a string reported on its pointer while the rest is still validated | `src/yamlToJson.cpp` |
+| RF-8 | XML → YAML conversion: only the values the file sets, in its order, every string double-quoted, under a header naming the source; the text is read back and must give the identical document, or nothing is returned | `src/jsonToYaml.cpp`, `src/manager_config.cpp` |
+| RF-9 | `wazuh-manager-conf migrate-to-yml`: standard output, a new file (`-o`), a check (`--check`) or the upgrade step (`--replace`: `wazuh-manager.yml` beside the file with its owner and mode, the original kept as `.deprecated_backup`, nothing overwritten, nothing changed on failure); no message prints an option value | `cli/manager-conf.cpp` |
+| RF-10 | Byte range, line and column of every value a JSON pointer names in a YAML text | `src/yamlToJson.cpp` |
+| RNF-1 | C++17, STATIC, manager only, pugixml + libyaml + rapidjson PRIVATE | `CMakeLists.txt` |
 | RNF-2 | Schema embedded at build time (`generated/embeddedSchema.hpp`) | `CMakeLists.txt` |
-| RNF-3 | Input limits: 1 MiB, depth 16; no DTD/external entities (pugixml has no DTD processing at all) | `src/xmlToJson.hpp` |
+| RNF-3 | Input limits: 1 MiB, depth 16; no DTD/external entities (pugixml has no DTD processing at all). YAML: 1 MiB before parsing, at most 16 collections open at once, checked on each node's start event | `src/xmlToJson.hpp`, `src/yamlToJson.hpp` |
 
 ## Design decisions
 
 - **Schema as the single source of truth** (`schema/wazuh-manager.schema.json`): types, ranges, enums, defaults and
-  descriptions of the 70 leaf options (the count `managerConfig_test.cpp`'s leaf guard pins). Draft-04 because it is
+  descriptions of the 71 leaf options (the count `managerConfig_test.cpp`'s leaf guard,
+  `Schema.EmbeddedSchemaPinsTheLeafCount`, pins). Draft-04 because it is
   what rapidjson's validator implements and what the Python cross-check `tests/parity.py` validates with
   (`jsonschema.Draft4Validator`). Definitions (`duration`, `size`, `port`…) are reused through `allOf: [{$ref}]`
   (a bare `$ref` only as list `items`: `indexer.hosts`, `indexer.ssl.certificate_authorities`).
@@ -127,6 +137,50 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   carried over would otherwise add a line for each repeated child). `Document::parse()` and `validateFile()` keep the fail-fast validator: the daemons' `-t`,
   `dump` and `get` need one verdict. Both fail on exactly the same documents, and on every invalid vector
   the first error of `validateAll()` is, word for word, the one they report (pinned by the GTest).
+- **YAML is typed by YAML's rules, not by the schema.** `yamlToJson()` never reads the schema: a plain scalar is
+  null, a boolean (`true`/`false` in their three spellings), an integer (decimal, `0o` octal, `0x` hexadecimal) or a
+  float by the YAML 1.2 core schema, and a string otherwise; a quoted or block scalar is always a string. So
+  `enabled: yes` is the string `yes` and fails `type` (the hint says booleans are `true`/`false`), `name: 123` is an
+  integer and fails, and a 32-digit `cluster.key` must be quoted. What a standard YAML 1.2 parser and the published
+  schema accept is what the manager accepts. An empty value (`key:`) is null, which no option accepts; the hint says
+  to write `""`, `[]` or `{}`.
+- **YAML errors keep the XML step's two levels.** Document-level (empty pointer, `invalid YAML: line L, column C: …`,
+  nothing else reported): libyaml's syntax and encoding errors, the size and depth limits, a directive other than
+  `%YAML 1.2` (any `%TAG` included), a tag (`!` included), an anchor, an alias, a merge key, a second document.
+  Element-level (on a pointer, the rest still validated): a duplicate key (the first occurrence kept, the message
+  naming both lines) and a key that is not a string (the pair left out, reported on its mapping). The depth limit is
+  enforced on the start events, before libyaml reads further: past a few thousand open collections its cost grows
+  quadratically. libyaml's own encoding detection is kept, so a UTF-8 byte order mark is skipped; a stream it detects
+  as UTF-16 is refused.
+- **The converter writes only what the file says and proves it.** `convertToYaml()` converts the validated document
+  *before* the defaults are filled (the same raw copy the semantics read), so the YAML carries the administrator's
+  values and nothing else, in the file's order. Comments are not carried. The writer is hand-written for the
+  schema's shapes (objects, scalar lists, strings, booleans, integers); anything else is an internal error on its
+  pointer. Strings are always double-quoted and escape every character YAML would not keep as written (controls,
+  DEL, NEL — which libyaml folds into a space inside a quoted string — LS, PS, the byte order mark); keys are quoted
+  unless they can only be read as a string. Every conversion reads its own output back with `yamlToJson()` and
+  compares it with the source document member by member — names, order, JSON types, values — so the writer and the
+  reader check each other; a difference returns an internal error naming the pointer, never the value.
+- **`--replace` never overwrites and never half-migrates.** The upgrade step converts, writes a temporary file beside
+  the target (created `0600`, synced, then given the original's owner — as root — and mode), loads it back as YAML,
+  and publishes it with `link()`, which fails instead of replacing a `wazuh-manager.yml` that appeared meanwhile;
+  the original becomes `.deprecated_backup` the same way, so an existing backup is never replaced either (the
+  original then stays, with a warning). An existing `wazuh-manager.yml` makes the whole step a no-op, with a warning
+  when the XML file is still beside it: a crash between the two links leaves exactly that state, which the next run
+  reports instead of converting again. A missing XML file is a no-op too (a fresh installation, or a migration
+  already done).
+- **Value ranges come from the parse, in bytes.** `yamlValueRanges()` runs the same reader with a hook that records
+  the start and end marks of the requested nodes. libyaml counts characters after an initial byte order mark, so the
+  marks are mapped to byte offsets in one forward pass over the text. A block collection has no closing token and
+  libyaml marks its end on the next line, so it ends where its last value does; a block scalar's end mark lies past
+  its closing line break, so block ranges are trimmed back to their last character and a replaced value leaves the
+  next key on its own line. Every occurrence is reported, a duplicate key's value included, so masking a secret also
+  covers a copy the loader would reject; a value under a key that is not a string has no pointer and is never
+  reported. Comments are not values: a secret left in a YAML comment is not covered by a range.
+- **A YAML text over 1 MiB is refused before parsing**, as an XML one is. The converter's output is read back under
+  the same limit; real files shrink when converted (closing tags disappear), so only an XML file close to the limit
+  and full of characters that need escaping could convert to more than 1 MiB — it then fails with the read-back
+  internal error on `/`.
 
 ## Architecture
 
@@ -137,6 +191,9 @@ first error (`validateAll()` runs the same stages but collects every error — s
 flowchart LR
     A[XML text] --> B["xmlToJson<br/>strict pass + canonical JSON"]
     B -->|"invalid XML"| X1[reject]
+    Y[YAML text] --> BY["yamlToJson<br/>YAML 1.2 core typing"]
+    BY -->|"invalid YAML"| X1
+    BY --> C
     B --> C["validateAgainstSchema<br/>raw document"]
     C -->|"schema: pointer + keyword"| X2[reject]
     C --> D["fillDefaults<br/>recurse into every object"]
@@ -152,6 +209,22 @@ against the schema after `fillDefaults`: a `required` property with no default (
 `cluster.key`, `indexer.hosts`) is what makes an absent section fail at the `validateAgainstSchema`
 step instead of silently defaulting into a broken effective document.
 
+`LoadOptions::format` picks the parsing step; everything after it is shared, so the two languages cannot judge a
+configuration differently. The converter takes the raw document of the XML path and checks its own output:
+
+```mermaid
+flowchart LR
+    X[XML text] --> P["xmlToJson + schema + semantics<br/>(as Document::parse)"]
+    P -->|"invalid"| ALL["every error<br/>(validateAll)"]
+    P --> R["raw document<br/>(before defaults)"]
+    R --> W["jsonToYaml<br/>header + quoted block YAML"]
+    W --> B["yamlToJson<br/>read back"]
+    B --> C{"firstDifference<br/>(names, order, types, values)"}
+    R --> C
+    C -->|"identical"| OK["YAML text"]
+    C -->|"differs"| BUG["internal error<br/>on the pointer"]
+```
+
 ## Layout
 
 ```
@@ -160,10 +233,16 @@ manager_config/
 ├── schema/wazuh-manager.schema.json
 ├── include/manager_config/{manager_config.hpp, manager_config_c.h}
 ├── src/{xmlToJson,schemaValidate,defaults,semantics,manager_config,manager_config_c}.cpp
+├── src/yamlToJson.cpp              # YAML step (libyaml events) and yamlValueRanges()
+├── src/jsonToYaml.cpp              # the converter's writer and firstDifference()
 ├── src/embeddedSchema.hpp.in       # configure_file() -> <build>/generated/embeddedSchema.hpp
-├── cli/manager-conf.cpp            # bin/wazuh-manager-conf
+├── cli/manager-conf.cpp            # bin/wazuh-manager-conf (validate, get, dump, migrate-to-yml)
 └── tests/
-    ├── unit/managerConfig_test.cpp   # target manager_config_utest
+    ├── unit/managerConfig_test.cpp   # target manager_config_utest (with the three files below)
+    ├── unit/yamlToJson_test.cpp      # the YAML step: twins, rejections, typing, rules
+    ├── unit/convertToYaml_test.cpp   # the writer and the conversion
+    ├── unit/yamlValueRanges_test.cpp # value ranges, each one checked by masking it
+    ├── unit/yamlTwins.hpp            # the YAML twin of each valid XML vector, inline
     ├── cli/manager_conf_cli_test.sh  # test manager_config_cli, over bin/wazuh-manager-conf
     ├── vectors/{valid,invalid}/*.conf + expected/*.json   # shared with parity.py
     └── parity.py                     # jsonschema Draft4 must agree with the library on every vector
@@ -194,6 +273,13 @@ manager_config/
   pointer to the operator as-is — it is the schema location of the offending option, not a bug.
 - **Ownership**: `mconf_section_json()`/`mconf_document_json()` return a `malloc`'d C string the caller
   `free()`s; `mconf_free()` releases the handle.
+- **YAML** (C++ only; the C ABI reads XML): `LoadOptions::format` (default `Format::Xml`, the last member, so
+  existing aggregate initialisations are unchanged) selects the parsing step of `Document::parse()`/`load()` and
+  `validateAll()`/`validateFileAll()`. `convertToYaml(xmlText, sourceName, options)` and
+  `convertFileToYaml(file, options)` return the YAML text or every error of the XML file (they always read XML,
+  whatever `format` says; `checkFiles` and `home` apply). `yamlValueRanges(text, pointers)` returns a `ValueRange`
+  (pointer, byte `begin`/`end`, 1-based lines and character columns) per value found, in the order of the text, or
+  the document-level error the loader would give; which pointers are secret is the caller's list.
 
 ## Tests
 
@@ -216,6 +302,19 @@ $WAZUH_REPO/src/build/shared_modules/manager_config/tests/unit/manager_config_ut
 $TMP_PY_VENV/bin/python3 tests/parity.py schema/wazuh-manager.schema.json tests/vectors
 ```
 
+The GTest collects `tests/unit/*.cpp` with `file(GLOB)` at configure time: a new test file is compiled only after
+`cmake $WAZUH_REPO/src/build` reconfigures the tree.
+
+| Test file | What it pins |
+|---|---|
+| `managerConfig_test.cpp` | the XML step, the schema, defaults, the cross-field rules, `validateAll()`, the C ABI and the leaf count |
+| `yamlToJson_test.cpp` | the YAML step: each YAML twin loads to the same effective document as its XML vector, every document-level rejection, the core typing, the two error levels, the accepted forms (`%YAML 1.2`, flow style, CRLF, a byte order mark) |
+| `convertToYaml_test.cpp` | the writer (exact text, escapes, quoted keys, refused values, a safe header, `firstDifference`) and the conversion: every valid XML vector round-trips, the converter writes each YAML twin byte for byte, invalid files give `validateAll()`'s errors, no error carries a value |
+| `yamlValueRanges_test.cpp` | every scalar style and collection shape, byte offsets around multi-byte characters, a byte order mark and CRLF, duplicates and non-string keys, escaped and nested pointers — each range also replaced by a mask and the result re-read |
+| `yamlTwins.hpp` | the YAML twins themselves, inline, shared by the two YAML test files |
+| `cli/manager_conf_cli_test.sh` | the CLI: `validate`/`get`/`dump`, `migrate-to-yml` on standard output, with `-o`, `--check` and `--replace` (owner and mode, an existing YAML or backup, an invalid file left untouched, no temporary file left, no option value in any output), and the file the installer generates |
+| `parity.py` | jsonschema agrees with the library on every XML vector |
+
 CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README),
 `src/shared_modules/utils/managerConfDir.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
 `inst-functions.sh`, `template-select.sh` and the seven generic templates `WriteManager()` reads — it
@@ -237,6 +336,11 @@ parses the file itself, it runs `bin/wazuh-manager-conf dump`/`validate` (`frame
 |---|---|
 | file missing, unreadable or larger than 1 MiB | plain message, empty JSON pointer (`configuration file not found: <path>` only when the path does not exist; `configuration file cannot be read: <path>: <system error>` for any other access error, a directory included; `… larger than 1048576 bytes: …`). The CLI checks the file itself first and reports a missing one as `(1239): Configuration file not found: '<path>'.` and any other access error as `(1244): Invalid configuration at '/': configuration file cannot be read: <path>: <reason>.`; the C daemons render the loader's message under `(1244)` |
 | malformed XML, raw `&`, `--` in a comment, second root, wrong root | `invalid XML: … (line N)` / specific message with the line, empty JSON pointer |
+| malformed YAML or a construct the file may not use (tag, anchor, alias, merge key, directive other than `%YAML 1.2`, second document, too deep) | `invalid YAML: line L, column C: <reason>`, empty JSON pointer (`(1244): Invalid configuration at '/': …` in the CLI) |
+| duplicate YAML key, key that is not a string | on the pointer of the duplicate or of its mapping: `duplicate key '<key>' (lines A and B)`, `key '<key>' is not a string; quote it to use it as a name (line N)` |
+| conversion that does not read back identically (a bug, never a property of the file) | `internal error: the converted text does not read back as the same configuration`, on the pointer of the first difference |
+| `migrate-to-yml -o` on an existing file, or a file that cannot be written | `wazuh-manager-conf: <file>: the output file already exists` / `<file>: <step>: <system error>`, exit `1`, nothing left behind |
+| `migrate-to-yml --replace` with nothing to do but something to say | `wazuh-manager-conf: WARNING: <conf> is ignored: <yml> is the active configuration.` / `WARNING: <backup> already exists: <conf> was left in place.` on stderr, exit `0` |
 | schema / semantics | JSON pointer + violated keyword (`/remote/https/port: does not satisfy 'maximum' … [schema …]`; the schema root shows as `[schema /]`). `bin/wazuh-manager-conf` renders it as `(1244): Invalid configuration at '<pointer>': <reason>.` (`'/'` for an empty pointer) — `validate` one such line per problem, `get`/`dump` the first only; the C daemons put the file path in the subject and `Error::what()` (`<pointer>: <reason>`) in the reason |
 
 ## License
