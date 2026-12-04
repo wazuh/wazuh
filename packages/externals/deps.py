@@ -80,7 +80,8 @@ BUILD_RECIPE = ("src/external/CMakeLists.txt", "src/CMakeLists.txt#deps-recipe",
 OWN_RECIPE = {
     "cpython": ("framework/cpython/compile.sh", "framework/cpython/custom/**", "framework/requirements.txt",
                 "framework/.python-version", "src/Makefile#cpython-recipe"),
-    "libbpf-bootstrap": ("packages/externals/ebpf/build_ebpf.sh",),
+    "libbpf-bootstrap": ("packages/externals/ebpf/build_ebpf.sh", "src/shared_modules/ebpf_provider/bpf/rt_file.bpf.c",
+                         "src/shared_modules/ebpf_provider/include/rt_event_contract.h"),
 }
 # builder-images.json is listed for the path filters; only its darwin values go into a key (_platform_recipe()).
 KEY_INPUT_FILES = ("packages/externals/dependencies.json", "packages/externals/builder-images.json",
