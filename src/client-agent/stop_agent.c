@@ -93,6 +93,16 @@ static void log_close_wait(int closed) {
     }
 }
 
+/* Whether the server has gone without answering for longer than the main loop allows before it reconnects. Then it
+ * is not reading the connection, and waiting for it to close would only spend the deadline. */
+static bool server_stopped_answering(void) {
+#ifdef ONEWAY_ENABLED
+    return false;
+#else
+    return time(NULL) - available_server > agt->max_time_reconnect_try;
+#endif
+}
+
 /* Sends the stop message. Returns whether it was sent, and warns when it was not although there was a connection
  * to send it on: with no connection the agent was already offline, as before a stop that says nothing. */
 static bool send_stop_message(void) {
@@ -122,11 +132,17 @@ void notify_server_of_agent_stop(void) {
 
     /* A send that found or left the connection dead has closed it: there is nothing to wait for. After a failed
      * send on a live connection the wait still lets the events queued before reach the manager. */
-    if (sock = atomic_int_get(&agt->sock), sock >= 0) {
-        closed = wait_server_close(sock, deadline);
-        if (sent) {
-            log_close_wait(closed);
-        }
+    if (sock = atomic_int_get(&agt->sock), sock < 0) {
+        return;
+    }
+    if (server_stopped_answering()) {
+        mwarn("The server has not answered for over %d seconds: the agent stops without waiting for it to read the "
+              "agent stop message.", agt->max_time_reconnect_try);
+        return;
+    }
+    closed = wait_server_close(sock, deadline);
+    if (sent) {
+        log_close_wait(closed);
     }
 }
 

@@ -61,6 +61,8 @@ static int setup(void **state) {
     }
     atomic_int_set(&agt->sock, pair[0]);
     stop_deadline_s = 25;
+    agt->max_time_reconnect_try = 60;
+    available_server = time(NULL);
     send_kills_socket = false;
     send_result = 0;
     return 0;
@@ -222,6 +224,20 @@ static void test_stop_close_fails(void **state) {
     close(not_a_socket);
 }
 
+/* The server stopped answering before the stop: no wait for it, and a warning that says why */
+static void test_stop_server_stopped_answering(void **state) {
+    available_server = time(NULL) - 61;
+    expect_function_call(__wrap_send_mutex_lock);
+    expect_function_call(__wrap_try_send_agent_stopped_message);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "The server has not answered for over 60 seconds: the agent stops without waiting for it to read "
+                  "the agent stop message.");
+
+    alarm(5);
+    notify_server_of_agent_stop();
+    alarm(0);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_wait_for_stop_returns_when_not_stopping, setup, teardown),
@@ -238,6 +254,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_stop_without_connection, setup, teardown),
         cmocka_unit_test_setup_teardown(test_stop_send_fails_on_open_connection, setup, teardown),
         cmocka_unit_test_setup_teardown(test_stop_close_fails, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_stop_server_stopped_answering, setup, teardown),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }
