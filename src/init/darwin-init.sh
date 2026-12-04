@@ -35,6 +35,8 @@ echo '<?xml version="1.0" encoding="UTF-8"?>
          </array>
          <key>RunAtLoad</key>
          <true/>
+         <key>ExitTimeOut</key>
+         <integer>60</integer>
      </dict>
  </plist>' > $SERVICE
 
