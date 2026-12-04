@@ -42,4 +42,21 @@ namespace invsync::test_hooks
         invsync::InventorySyncServerFacade::instance().pollIndexerHealthForTests();
     }
 
+    std::shared_ptr<invsync::sync::CaseStash> caseStashForTests()
+    {
+        return invsync::InventorySyncServerFacade::instance().caseStashForTests();
+    }
+
+    bool seedCaseStashForTests(const std::string& agentId,
+                               const std::string& index,
+                               const std::string& id,
+                               std::string value)
+    {
+        const auto stash = caseStashForTests();
+        auto walk = stash->beginCapture(agentId, index);
+        const auto kept = walk.add(id, std::move(value)) == invsync::sync::CaseStash::AddResult::Kept;
+        stash->publish(std::move(walk));
+        return kept;
+    }
+
 } // namespace invsync::test_hooks

@@ -82,6 +82,10 @@ namespace invsync::test
 
         indexer_client::CancelTicket cancel(std::string_view tag) override
         {
+            if (m_cancelHook)
+            {
+                m_cancelHook(tag);
+            }
             std::lock_guard<std::mutex> lock(m_mutex);
             m_calls.emplace_back("cancel:" + std::string {tag});
             m_cancelled.emplace_back(tag);
@@ -95,6 +99,13 @@ namespace invsync::test
             m_postResult.accepted = false;
             m_postResult.cause = cause;
             m_postResult.reason = std::move(reason);
+        }
+
+        /// Run at the entry of every cancel(), before it records anything: lets a test observe state at the moment
+        /// the caller reaches the writer. Set before the writer is used.
+        void onCancel(std::function<void(std::string_view tag)> hook)
+        {
+            m_cancelHook = std::move(hook);
         }
 
         /// From now on post() is accepted again.
@@ -131,6 +142,7 @@ namespace invsync::test
         std::vector<indexer_client::Op> m_posted;
         std::vector<std::string> m_cancelled;
         std::vector<std::string> m_calls;
+        std::function<void(std::string_view)> m_cancelHook;
     };
 
     /// Scripted query handle: records every delete-by-query and answers `{"deleted":N}` unless scripted.
@@ -245,6 +257,9 @@ namespace invsync::test
         /// (the fake sync factory records them). Guarded by m_mutex.
         std::vector<std::string> m_syncTags;
         std::vector<std::size_t> m_syncCaps;
+        /// (connector tag, id, index) of every bulkDelete() a tagged sync fake received, in call order: which
+        /// worker's connector a delete reached. Guarded by m_mutex.
+        std::vector<std::tuple<std::string, std::string, std::string>> m_taggedDeletes;
         /// Times the sync fake's endSession() ran (one per staged session of a batch).
         std::atomic<int> m_endSessions {0};
         /// Times the sync fake's discard() ran (the poisoned-batch and failed-staging paths).
@@ -395,6 +410,18 @@ namespace invsync::test
             m_syncCaps.push_back(capBytes);
         }
 
+        std::vector<std::string> syncTags()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_syncTags;
+        }
+
+        std::vector<std::tuple<std::string, std::string, std::string>> taggedDeletes()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_taggedDeletes;
+        }
+
         void throwIfInjected(const char* op, std::string_view id = {})
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -416,6 +443,19 @@ namespace invsync::test
                                                             *m_syncThrowCause};
                 }
                 throw std::runtime_error {std::string {"injected failure in "} + op};
+            }
+        }
+
+        /// Run at the entry of the sync fake's bulkDelete() and deleteByQuery() with the method name, before any
+        /// injected failure: lets a test observe state at the moment the caller reaches the connector. Set before
+        /// the fake is used.
+        std::function<void(const std::string& op)> m_entryHook;
+
+        void enter(const char* op)
+        {
+            if (m_entryHook)
+            {
+                m_entryHook(op);
             }
         }
 
@@ -508,9 +548,12 @@ namespace invsync::test
     class FakeIndexerConnectorSync final : public invsync::indexer::IIndexerConnectorSync
     {
     public:
-        FakeIndexerConnectorSync(std::shared_ptr<ConnectorEvents> events, const char* name)
+        /// @p tag, when given, is the cancellation tag the factory built it with ("w0", "vd0"...): its deletes
+        /// are also recorded in ConnectorEvents::m_taggedDeletes.
+        FakeIndexerConnectorSync(std::shared_ptr<ConnectorEvents> events, const char* name, std::string tag = {})
             : m_events {std::move(events)}
             , m_name {name}
+            , m_tag {std::move(tag)}
         {
         }
 
@@ -556,8 +599,14 @@ namespace invsync::test
         {
             if (m_events)
             {
+                m_events->enter("bulkDelete");
                 m_events->throwIfInjected("bulkDelete", id);
                 m_events->recordSyncOp("bulkDelete", std::string {id}, std::string {index}, {}, {});
+                if (!m_tag.empty())
+                {
+                    std::lock_guard<std::mutex> lock(m_events->m_mutex);
+                    m_events->m_taggedDeletes.emplace_back(m_tag, std::string {id}, std::string {index});
+                }
             }
         }
 
@@ -566,6 +615,7 @@ namespace invsync::test
         {
             if (m_events)
             {
+                m_events->enter("deleteByQuery");
                 m_events->throwIfInjected("deleteByQuery");
                 // agentId rides in the id column; clusterName in the data column.
                 m_events->recordSyncOp("deleteByQuery", agentId, index, clusterName, {});
@@ -658,6 +708,7 @@ namespace invsync::test
     private:
         std::shared_ptr<ConnectorEvents> m_events;
         const char* m_name;
+        std::string m_tag;
     };
 
     /**
@@ -868,7 +919,7 @@ namespace invsync::test
             {
                 events->m_syncBuilds.fetch_add(1);
                 events->recordSyncBuild(tag, options.capBytes);
-                return std::make_unique<FakeIndexerConnectorSync>(events, "sync");
+                return std::make_unique<FakeIndexerConnectorSync>(events, "sync", tag);
             });
 
         return events;

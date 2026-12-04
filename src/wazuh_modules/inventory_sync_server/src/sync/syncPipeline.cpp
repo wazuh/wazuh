@@ -46,10 +46,11 @@ namespace invsync::sync
                                std::vector<std::shared_ptr<indexer::IIndexerConnectorSync>> connectors,
                                std::string managerClusterName,
                                std::shared_ptr<vd::AgentInFlightRegistry> registry,
-                               std::shared_ptr<wazuh::metrics::IManager> metrics)
+                               std::shared_ptr<wazuh::metrics::IManager> metrics,
+                               std::shared_ptr<CaseStash> caseStash)
         : m_config {config}
         , m_metrics {metrics ? std::move(metrics) : std::make_shared<wazuh::metrics::Manager>()}
-        , m_processor {std::move(managerClusterName), m_metrics, config.sessionQueryBatchSize}
+        , m_processor {std::move(managerClusterName), m_metrics, config.sessionQueryBatchSize, std::move(caseStash)}
         , m_registry {std::move(registry)}
         , m_connectors {std::move(connectors)}
     {

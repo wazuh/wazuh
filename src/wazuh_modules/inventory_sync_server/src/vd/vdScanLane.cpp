@@ -79,14 +79,15 @@ namespace invsync::vd
                            std::vector<std::shared_ptr<indexer::IIndexerConnectorSync>> connectors,
                            std::shared_ptr<AgentInFlightRegistry> registry,
                            std::string managerClusterName,
-                           std::shared_ptr<wazuh::metrics::IManager> metrics)
+                           std::shared_ptr<wazuh::metrics::IManager> metrics,
+                           std::shared_ptr<sync::CaseStash> caseStash)
         : m_config {config}
         , m_scanner {std::move(scanner)}
         , m_connectors {std::move(connectors)}
         , m_registry {std::move(registry)}
         // Null-object, same as the pipeline: instrumentation stays branch-free without a caller.
         , m_metrics {metrics ? std::move(metrics) : std::make_shared<wazuh::metrics::Manager>()}
-        , m_processor {std::move(managerClusterName), m_metrics}
+        , m_processor {std::move(managerClusterName), m_metrics, 0, std::move(caseStash)}
     {
         if (!m_scanner || m_connectors.empty() || !m_registry)
         {

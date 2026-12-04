@@ -23,9 +23,13 @@
 #include <gtest/gtest.h>
 #include <json.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <functional>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -545,4 +549,229 @@ TEST_F(StatefulEndpointE2ETest, DeletionsAreControlClassAndStatefulIsDataClass)
                                  "Connection: close\r\n\r\n" +
                                  std::string(8192, 'y');
     EXPECT_EQ(413, wazuh::uds_http::test::sendRaw(m_path, bigProbe).status);
+}
+
+/*
+ * The facade owns ONE annotation stash for its lifetime: the pipeline built by a failed start attempt and the
+ * lane built by its retry share it, each delete consumes its own entry through its own lane, stop() empties it
+ * only once the lanes are joined, and a restart keeps the same object.
+ */
+TEST(StatefulEndpointE2E, OneCaseStashAcrossStartRetryAndStop)
+{
+    constexpr auto INDEX {"wazuh-states-inventory-packages"};
+    LogRecorder::clear();
+    const auto events = invsync::test::installAlwaysAvailableFakeIndexers();
+
+    // The scanner factory fails the first lane attempt only, after that attempt built the pipeline.
+    auto scannerAttempts = std::make_shared<std::atomic<int>>(0);
+    auto scannerFailures = std::make_shared<std::atomic<int>>(0);
+    invsync::test_hooks::setVdScannerFactoryForTests(
+        [events, scannerAttempts, scannerFailures](bool) -> std::shared_ptr<invsync::vd::IVdScanner>
+        {
+            if (scannerAttempts->fetch_add(1) == 0)
+            {
+                scannerFailures->fetch_add(1);
+                throw std::runtime_error("scanner not ready yet");
+            }
+            return std::make_shared<invsync::test::FakeVdScanner>(events);
+        });
+
+    // Opens the gates before joining, so a failed assertion never leaves a thread parked behind it.
+    struct Cleanup
+    {
+        std::shared_ptr<invsync::test::ConnectorEvents> events;
+        std::vector<std::thread> threads;
+
+        void joinAll()
+        {
+            events->openFlushGate();
+            events->openScanGate();
+            for (auto& thread : threads)
+            {
+                if (thread.joinable())
+                {
+                    thread.join();
+                }
+            }
+        }
+
+        ~Cleanup()
+        {
+            joinAll();
+            inventory_sync_server_stop();
+            invsync::test::resetIndexerConnectorFactoriesToProduction();
+        }
+    } cleanup {events, {}};
+
+    const auto waitUntil = [](const std::function<bool()>& condition)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (condition())
+            {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds {5});
+        }
+        return false;
+    };
+    const auto deleteOf = [](const char* docId, invsync::test::fb::Option option)
+    {
+        SessionSpec spec;
+        spec.option = option;
+        ValueSpec deletion;
+        deletion.operation = invsync::test::fb::Operation_Delete;
+        deletion.id = docId;
+        return invsync::test::buildSyncDataSession(spec, {deletion});
+    };
+
+    const auto path = uniqueSocketPath("casestash");
+    auto config = makeConfig(path);
+    // Two pipeline workers: the pipeline builds connector `w1` itself, so a rebuilt pipeline would show twice.
+    config.sync_workers = 2;
+    ASSERT_EQ(0, inventory_sync_server_start(testLogCallback, &config));
+    ASSERT_TRUE(LogRecorder::waitForMessageContaining("could not start"));
+
+    const auto stash = invsync::test_hooks::caseStashForTests();
+    ASSERT_NE(nullptr, stash);
+    ASSERT_TRUE(
+        invsync::test_hooks::seedCaseStashForTests("001", INDEX, "test-cluster_001_doc-1", R"({"status":"regular"})"));
+    ASSERT_TRUE(
+        invsync::test_hooks::seedCaseStashForTests("001", INDEX, "test-cluster_001_doc-2", R"({"status":"vd"})"));
+    ASSERT_EQ(2U, stash->stats().entries);
+
+    invsync::test_hooks::forceRetryForTests();
+    ASSERT_TRUE(LogRecorder::waitForMessageContaining("listening on"));
+    EXPECT_EQ(stash, invsync::test_hooks::caseStashForTests()) << "the retry must not build another stash";
+    EXPECT_EQ(2, scannerAttempts->load());
+    EXPECT_EQ(1, scannerFailures->load()) << "the scanner factory failed the first attempt only";
+    {
+        const auto tags = events->syncTags();
+        const auto built = [&tags](const char* tag)
+        {
+            return std::count(tags.begin(), tags.end(), tag);
+        };
+        EXPECT_EQ(1, built("w0"));
+        EXPECT_EQ(1, built("w1")) << "the retry reuses the pipeline the failed attempt built";
+        EXPECT_EQ(1, built("vd0")) << "the lane is built by the retry only";
+    }
+    const auto scans = [&events]
+    {
+        int count {0};
+        for (const auto& op : events->syncOps())
+        {
+            count += std::get<0>(op) == "scan" ? 1 : 0;
+        }
+        return count;
+    };
+
+    // A regular delete rides the pipeline (built by the failed attempt) and consumes only its own entry.
+    auto response =
+        wazuh::uds_http::test::sendRaw(path, statefulRequest(deleteOf("doc-1", invsync::test::fb::Option_Sync)));
+    EXPECT_EQ(200, response.status) << response.body;
+    EXPECT_EQ(0, scans()) << "a regular delete runs no scan";
+    {
+        const auto deletes = events->taggedDeletes();
+        ASSERT_EQ(1U, deletes.size());
+        EXPECT_EQ(0U, std::get<0>(deletes[0]).rfind("w", 0)) << "the pipeline's connector, not the lane's";
+        EXPECT_EQ("test-cluster_001_doc-1", std::get<1>(deletes[0]));
+        EXPECT_EQ(INDEX, std::get<2>(deletes[0]));
+    }
+    EXPECT_FALSE(stash->find("001", INDEX, "test-cluster_001_doc-1").has_value());
+    EXPECT_TRUE(stash->find("001", INDEX, "test-cluster_001_doc-2").has_value());
+
+    // A VD delete rides the lane (built by the retry), which scans first and then consumes its entry.
+    response =
+        wazuh::uds_http::test::sendRaw(path, statefulRequest(deleteOf("doc-2", invsync::test::fb::Option_VDFirst)));
+    EXPECT_EQ(200, response.status) << response.body;
+    EXPECT_EQ(1, scans()) << "the VD delete must have gone through the scan lane, once";
+    {
+        const auto deletes = events->taggedDeletes();
+        ASSERT_EQ(2U, deletes.size());
+        EXPECT_EQ(0U, std::get<0>(deletes[1]).rfind("vd", 0)) << "the lane's connector, not the pipeline's";
+        EXPECT_EQ("test-cluster_001_doc-2", std::get<1>(deletes[1]));
+        EXPECT_EQ(INDEX, std::get<2>(deletes[1]));
+    }
+    EXPECT_FALSE(stash->find("001", INDEX, "test-cluster_001_doc-2").has_value());
+    EXPECT_EQ(0U, stash->stats().entries);
+
+    /*
+     * Stop with a worker held, once in each lane: the seeded entry must survive while stop() joins the held worker
+     * and be gone once stop() returned. What this can prove: a clear() that runs before that lane has joined
+     * (before either lane's stop, or between the two) is caught, unless the stop thread is descheduled for longer
+     * than the sample below. What it cannot: nothing observable from the fakes marks the join boundary, so the
+     * sample is taken a fixed time after requestClose() -- the last thing stop() does that the fakes see before
+     * stopping the lanes -- not at the join itself.
+     */
+    const auto stopWhileHeld = [&](const std::string& socket,
+                                   const std::string& heldRequest,
+                                   const std::atomic<int>& entered,
+                                   const char* lane)
+    {
+        SCOPED_TRACE(lane);
+        // On every exit, a failed assertion included: both gates open and this helper's threads joined.
+        struct JoinOnExit
+        {
+            Cleanup& cleanup;
+
+            ~JoinOnExit()
+            {
+                cleanup.joinAll();
+            }
+        } joinOnExit {cleanup};
+        // The witness is a key neither held request names: only clear() can remove it.
+        ASSERT_TRUE(invsync::test_hooks::seedCaseStashForTests(
+            "001", INDEX, "test-cluster_001_stop-witness", R"({"status":"held"})"));
+        const auto enteredBefore = entered.load();
+        cleanup.threads.emplace_back([socket, heldRequest]
+                                     { static_cast<void>(wazuh::uds_http::test::sendRaw(socket, heldRequest)); });
+        ASSERT_TRUE(waitUntil([&] { return entered.load() > enteredBefore; }));
+
+        const auto closesBefore = events->m_clientCloses.load();
+        auto stopped = std::make_shared<std::atomic<bool>>(false);
+        cleanup.threads.emplace_back(
+            [stopped]
+            {
+                inventory_sync_server_stop();
+                stopped->store(true);
+            });
+        ASSERT_TRUE(waitUntil([&] { return events->m_clientCloses.load() > closesBefore; }));
+        std::this_thread::sleep_for(std::chrono::milliseconds {100});
+        EXPECT_FALSE(stopped->load()) << "stop() must still be joining the held worker";
+        EXPECT_TRUE(stash->find("001", INDEX, "test-cluster_001_stop-witness").has_value())
+            << "nothing clears the stash while a worker can still use it";
+
+        cleanup.joinAll();
+        EXPECT_TRUE(stopped->load());
+        EXPECT_FALSE(stash->find("001", INDEX, "test-cluster_001_stop-witness").has_value());
+        EXPECT_EQ(0U, stash->stats().entries) << "stop() empties the stash once both lanes are joined";
+    };
+
+    // A pipeline worker held inside its flush.
+    events->closeFlushGate();
+    stopWhileHeld(path,
+                  statefulRequest(invsync::test::buildSyncDataSession(SessionSpec {}, {ValueSpec {}})),
+                  events->m_flushEntered,
+                  "pipeline worker held");
+    if (::testing::Test::HasFatalFailure())
+    {
+        return;
+    }
+
+    // Restart: the same stash, empty.
+    LogRecorder::clear();
+    const auto restartPath = uniqueSocketPath("casestash_restart");
+    const auto restartConfig = makeConfig(restartPath);
+    ASSERT_EQ(0, inventory_sync_server_start(testLogCallback, &restartConfig));
+    ASSERT_TRUE(LogRecorder::waitForMessageContaining("listening on"));
+    EXPECT_EQ(stash, invsync::test_hooks::caseStashForTests()) << "one stash for the facade's lifetime";
+    EXPECT_EQ(0U, stash->stats().entries);
+
+    // A scan-lane worker held inside its scan.
+    events->closeScanGate();
+    stopWhileHeld(restartPath,
+                  statefulRequest(deleteOf("doc-9", invsync::test::fb::Option_VDFirst)),
+                  events->m_scanEntered,
+                  "scan-lane worker held");
 }

@@ -76,12 +76,15 @@ namespace invsync::vd
 
         /// @param metrics OPTIONAL registry for the D18 statistics; null falls back to a private
         ///                disconnected manager (branch-free instrumentation, tests unchanged).
+        /// @param caseStash OPTIONAL annotation stash for the lane's processor: the deletes the lane stages drop
+        ///                their entries.
         VdScanLane(VdScanLaneConfig config,
                    std::shared_ptr<IVdScanner> scanner,
                    std::vector<std::shared_ptr<indexer::IIndexerConnectorSync>> connectors,
                    std::shared_ptr<AgentInFlightRegistry> registry,
                    std::string managerClusterName,
-                   std::shared_ptr<wazuh::metrics::IManager> metrics = nullptr);
+                   std::shared_ptr<wazuh::metrics::IManager> metrics = nullptr,
+                   std::shared_ptr<sync::CaseStash> caseStash = nullptr);
 
         ~VdScanLane();
 
