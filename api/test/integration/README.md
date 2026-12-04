@@ -95,32 +95,21 @@ file includes functions in charge of changing the RBAC mode and creating the spe
 execution. The `env/configurations/rbac` directory includes all the specific configurations for each RBAC API 
 integration test, for both **white** and **black** modes.
 
-## Test mapping for CI
+## Tests execution in CI
 
-Every time a pull request is created in GitHub for the `wazuh` repository, a battery of checks is performed in the CI
-machines. One of these checks is the API integration tests execution with success.
+The [`4_testintegration_api-endpoints.yml`](../../../.github/workflows/4_testintegration_api-endpoints.yml) workflow
+runs these tests in GitHub Actions. It builds the environment images once, runs `_test_smoke.tavern.yaml` and then
+runs each test file in its own job, retrying failed tests up to three times. The run summary shows the results of each
+test file.
 
-The API integration tests performed depend on the files modified in the pull request. In most cases, 10 API integration
-tests that we consider the basic ones are performed. These tests are the following:
+- Pull requests that are not drafts and modify `api/**` or `framework/**` run every test file except
+  `test_ciscat_endpoints.tavern.yaml`, `test_rbac_black_ciscat_endpoints.tavern.yaml` and
+  `test_rbac_white_ciscat_endpoints.tavern.yaml`.
+- A manual run (`workflow_dispatch`) on a branch or tag accepts `test_list`, the test files to run separated by commas,
+  without the `test_` prefix and the `.tavern.yaml` suffix (for example, `agent_GET_endpoints,cluster_endpoints`), and
+  `pytest_extra_args`. An empty `test_list` runs the same test files as a pull request.
 
-- `test_agent_DELETE_endpoints.tavern.yaml`
-- `test_agent_GET_endpoints.tavern.yaml`
-- `test_agent_POST_endpoints.tavern.yaml`
-- `test_agent_PUT_endpoints.tavern.yaml`
-- `test_cluster_endpoints.tavern.yaml`
-- `test_experimental_endpoints.tavern.yaml`
-- `test_security_DELETE_endpoints.tavern.yaml`
-- `test_security_GET_endpoints.tavern.yaml`
-- `test_security_POST_endpoints.tavern.yaml`
-- `test_security_PUT_endpoints.tavern.yaml`
-
-The `wazuh/api/test/integration/mapping` directory contains the `integration_test_api_endpoints.json` file that
-represents a mapping between the API and framework files; and the API integration tests that need to be performed. The
-API integration tests executed by the CI machines will be the union of the mapped integration tests of each file
-modified in the pull request.
-
-This JSON file is updated when executing the `_test_mapping.py` script. The script needs to be run manually every time
-a new file or directory is added. More information can be found at `mapping/README.md`
+The workflow does not use the mapping of the `mapping` directory.
 
 ## Tests execution
 
@@ -136,8 +125,7 @@ pykwalify==1.7.0
 pytest-html==2.1.1
 ```
 
-The `docker-compose` version needed is **1.28.0 or newer**. **It cannot be 2.X.Y** as it includes breaking changes that
-will make the generation of our API integration test environment fail.
+The environment is deployed with Docker Compose V2 (`docker compose`).
 
 Once these requirements are satisfied, we can perform the API integration tests:
 
