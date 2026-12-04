@@ -16,19 +16,19 @@ on:
         - ".github/actions/legacy_unit_tests_build/**"
         - ".github/actions/legacy_unit_tests_run/**"
         - ".github/actions/reinstall_cmake/**"
-        # Run by reinstall_cmake (reinstall_cmake/action.yml:29)
+        # Run by reinstall_cmake (the run step of reinstall_cmake/action.yml)
         - "tools/devContainer/reinstall-cmake.sh"
         # Wraps every compiler of the build (setup-sccache action.yml, PATH masquerade)
         - ".github/actions/setup-sccache/**"
         # .github/actions/upload_s3_artifact only uploads the coverage report: it tests nothing, and a
         # broken upload fails the job visibly; 5_builderpackage_manager-multiples.yml exercises it on every pull request it runs.
-        # Read by every configure (src/CMakeLists.txt:140, the VERSION define) and by `make deps`:
-        # src/Makefile:729 runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
-        # indexer templates of every TARGET are downloaded from (src/Makefile:596-614)
+        # Read by every configure (src/CMakeLists.txt reads it into the VERSION define) and by `make deps`:
+        # `GIT_REFS_LIST` in src/Makefile runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
+        # indexer templates of every TARGET are downloaded from (the `INDEXER_TEMPLATE_FILES` rules in src/Makefile)
         - "VERSION.json"
         - "tools/get_git_refs.sh"
-        # `make TARGET=winagent` converts both into src/win32 (src/Makefile:375-376). LICENSE
-        # (src/Makefile:377) is left out: it is only copied, and no test reads the copy.
+        # `make TARGET=winagent` converts both into src/win32 (the `winagent` rule in src/Makefile).
+        # LICENSE (same rule) is left out: it is only copied, and no test reads the copy.
         - "etc/internal_options.conf"
         - "etc/local_internal_options-win.conf"
         # Installer scripts and their shell suites (5_testunit_credentials.yml): neither make nor the
@@ -39,7 +39,8 @@ on:
         # qa/ harnesses are pytest suites driving test tools, run by their own workflows
         - "!src/**/qa/**"
         # Engine trees no CMake or make file references (python tools, helper/integration tests,
-        # the ruleset, packaging): src/engine/CMakeLists.txt adds only source/ (:299-330) and docs/
+        # the ruleset, packaging): src/engine/CMakeLists.txt adds only source/ (its ${ENGINE_SOURCE_DIR}
+        # add_subdirectory list) and docs/
         - "!src/engine/internal_packages/**"
         - "!src/engine/ruleset/**"
         - "!src/engine/standalone/**"
@@ -53,10 +54,10 @@ on:
         # Test-tool inputs and a docker demo no CMake file references
         - "!src/**/smokeTests/**"
         - "!src/client-agent/https_client/demo/**"
-        # MSI-only inputs (src/win32/wazuh-installer.wxs:64-71,300,726 and the upgrade scripts): no
-        # CMake or make rule reads them; 5_testcomponent_windows-installer-upgrade.yml builds the MSI
+        # MSI-only inputs (the files src/win32/wazuh-installer.wxs packages, and the upgrade scripts): no
+        # CMake or make rule reads them; 5_testcomponent_windows-installer-upgrade.yml builds the MSI.
+        # The MSI custom actions (src/win32/installer/) are C built by src/win32/CMakeLists.txt, so they stay in.
         - "!src/win32/wazuh-installer*"
-        - "!src/win32/*.vbs"
         - "!src/win32/do_upgrade.ps1"
         - "!src/win32/upgrade.bat"
         - "!src/win32/license.rtf"
@@ -160,7 +161,7 @@ jobs:
               "!src/remoted/remoted_module/tools/**", "!src/wazuh_modules/inventory_sync_server/tools/**",
               "!src/unit_tests/addagent/**",
               "!src/**/smokeTests/**", "!src/client-agent/https_client/demo/**",
-              "!src/win32/wazuh-installer*", "!src/win32/*.vbs", "!src/win32/do_upgrade.ps1",
+              "!src/win32/wazuh-installer*", "!src/win32/do_upgrade.ps1",
               "!src/win32/upgrade.bat", "!src/win32/license.rtf", "!src/win32/vista_sec.txt",
               "!src/win32/ui/*.jpg",
           ]
@@ -170,21 +171,23 @@ jobs:
               "!src/engine/LICENSE-engine", "!src/shared_modules/dbsync/images/**", "!src/Doxyfile",
           ]
 
-          # Manager-only trees: src/CMakeLists.txt:346-362 and src/wazuh_modules/CMakeLists.txt:97-102
-          # add them only when TARGET is not an agent, and the cmocka project adds their suites only
-          # from server.cmake:52-57 / unit_tests/wazuh_modules/CMakeLists.txt:9-14,39-41. The include/
-          # directories stay in the agent closure: agent code compiles against them
-          # (shared/src/agent_op.c -> os_auth/include/auth.h, shared/src/agent_validate_op.c ->
-          # wazuh_db/include/wdb.h, and
+          # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
+          # src/wazuh_modules/CMakeLists.txt add them only when TARGET is not an agent, and the cmocka project
+          # adds their suites only from server.cmake's add_subdirectory list / the `TARGET STREQUAL "manager"`
+          # blocks of unit_tests/wazuh_modules/CMakeLists.txt. The include/ directories stay in the agent
+          # closure: agent code compiles against them (shared/src/agent_op.c -> os_auth/include/auth.h,
+          # shared/src/agent_validate_op.c -> wazuh_db/include/wdb.h, and
           # wazuh_modules/src/wm_{content_manager,inventory_sync_server,keystore_server,task_manager,
-          # vulnerability_scanner}.c, globbed for every target at wazuh_modules/CMakeLists.txt:110-119,
-          # -> each module's include/). unit_tests/wrappers/wazuh/{os_auth,remoted,wazuh_db} stay too:
-          # shared/CMakeLists.txt:145-166 compiles them into the test library for every target.
+          # vulnerability_scanner}.c, globbed for every target by WAZUH_MODULES_SRC in
+          # wazuh_modules/CMakeLists.txt, -> each module's include/).
+          # unit_tests/wrappers/wazuh/{os_auth,remoted,wazuh_db} stay too: the
+          # WRAPPERS_WAZUH_{WAZUH_DB,OS_AUTH,REMOTED}_SRC globs of shared/CMakeLists.txt compile them into the
+          # test library for every target.
           MANAGER_ONLY = [
               "!src/engine/**",
               # Except the two headers the remoted test wrappers (compiled into the test library for
-              # every target, shared/CMakeLists.txt:164-165) include: agent_metadata_wrappers.h:14
-              # and netbuffer_wrappers.h:15 under unit_tests/wrappers/wazuh/remoted/.
+              # every target, WRAPPERS_WAZUH_REMOTED_SRC in shared/CMakeLists.txt) include:
+              # agent_metadata_wrappers.h and netbuffer_wrappers.h under unit_tests/wrappers/wazuh/remoted/.
               "!src/remoted/**", "src/remoted/include/remoted.h", "src/remoted/src/agent_metadata_db.h",
               "!src/util/**",
               "!src/shared_modules/ca_bundle/**",
@@ -200,7 +203,7 @@ jobs:
               "!src/wazuh_modules/keystore_server/**", "src/wazuh_modules/keystore_server/include/**",
               "!src/wazuh_modules/task_manager/**", "src/wazuh_modules/task_manager/include/**",
               "!src/wazuh_modules/vulnerability_scanner/**", "src/wazuh_modules/vulnerability_scanner/include/**",
-              # Parsers config/CMakeLists.txt:46-55 removes from the agent's libconfig
+              # Parsers config/CMakeLists.txt removes from the agent's libconfig (`REMOVE_ITEM CONFIG_CORE_SRC`)
               "!src/config/src/authd-config.c", "!src/config/src/global-config.c",
               "!src/config/src/indexer-config.c", "!src/config/src/mconf-config.c",
               "!src/config/src/remote-config.c", "!src/config/src/wazuh_db-config.c",
@@ -210,33 +213,33 @@ jobs:
               "!src/unit_tests/remoted/**",
               "!src/unit_tests/util/**",
               "!src/unit_tests/wazuh_db/**",
-              # unit_tests/os_crypto/CMakeLists.txt:13 adds shared/ in the manager branch only
+              # unit_tests/os_crypto/CMakeLists.txt adds shared/ in its manager branch only
               "!src/unit_tests/os_crypto/shared/**",
               "!src/unit_tests/wazuh_modules/control/**",
               "!src/unit_tests/wazuh_modules/database/**",
               # The scheduling suite is manager-only, but its helpers are compiled into the agent's
               # aws/azure/command/docker/github/ms_graph/office365 suites (e.g.
-              # unit_tests/wazuh_modules/aws/CMakeLists.txt:15-16).
+              # `shared_libs` in unit_tests/wazuh_modules/aws/CMakeLists.txt).
               "!src/unit_tests/wazuh_modules/scheduling/**",
               "src/unit_tests/wazuh_modules/scheduling/wmodules_scheduling_helpers.*",
               "!src/unit_tests/wazuh_modules/vulnerability_detection/**",
           ]
-          # Agent-only trees: src/CMakeLists.txt:327-343 and src/wazuh_modules/CMakeLists.txt:103-108
-          # add them only for an agent TARGET, and the cmocka project adds their suites only from
-          # agent.cmake:40-42, winagent.cmake:106-110, unit_tests/CMakeLists.txt:138-140,150-152
-          # (syscheckd and active-response: "NOT manager") and
-          # unit_tests/wazuh_modules/CMakeLists.txt:16-37. The include/ directories stay in the manager
-          # closure: the manager build and its cmocka project compile against them
-          # (shared/include/shared.h -> dbsync/include, shared/include/syscheck_op.h ->
-          # syscheckd/include, shared/src/agent_op.c -> data_provider/include, shared/src/log_builder.c
-          # -> client-agent/include, util/src/verify-agent-conf.c -> logcollector/include,
-          # wm_{agent_info,sca,syscollector}.c -> each module's include/ -> sync_protocol/include;
-          # unit_tests/CMakeLists.txt:17-22,47-49 puts them on every suite's include path), and
-          # unit_tests/wrappers/wazuh/syscheckd/fim_db_wrappers.h:13, compiled into the test library
-          # for every target (shared/CMakeLists.txt:143-144), includes syscheckd/src/db/include.
-          # active-response stays whole (shared/CMakeLists.txt:89 compiles
-          # active-response/src/active_responses.c into libwazuh for every target), and so does
-          # wazuh_modules/src/agent_upgrade (on every suite's include path, unit_tests/CMakeLists.txt:52-53).
+          # Agent-only trees: `if(IS_AGENT)` in src/CMakeLists.txt and the agent branch of
+          # src/wazuh_modules/CMakeLists.txt add them only for an agent TARGET, and the cmocka project adds
+          # their suites only from agent.cmake and winagent.cmake (their add_subdirectory lists),
+          # unit_tests/CMakeLists.txt (syscheckd and active-response: "NOT manager") and the agent/winagent
+          # blocks of unit_tests/wazuh_modules/CMakeLists.txt. The include/ directories stay in the manager
+          # closure: the manager build and its cmocka project compile against them (shared/include/shared.h ->
+          # dbsync/include, shared/include/syscheck_op.h -> syscheckd/include, shared/src/agent_op.c ->
+          # data_provider/include, shared/src/log_builder.c -> client-agent/include,
+          # util/src/verify-agent-conf.c -> logcollector/include, wm_{agent_info,sca,syscollector}.c -> each
+          # module's include/ -> sync_protocol/include; the include_directories of unit_tests/CMakeLists.txt put
+          # them on every suite's include path), and unit_tests/wrappers/wazuh/syscheckd/fim_db_wrappers.h,
+          # compiled into the test library for every target (WRAPPERS_WAZUH_SYSCHECKD_SRC in
+          # shared/CMakeLists.txt), includes syscheckd/src/db/include. active-response stays whole
+          # (ACTIVE_RESPONSE_SRC in shared/CMakeLists.txt compiles active-response/src/active_responses.c into
+          # libwazuh for every target), and so does wazuh_modules/src/agent_upgrade (on every suite's include
+          # path, include_directories in unit_tests/CMakeLists.txt).
           AGENT_ONLY = [
               "!src/rootcheck/**",
               "!src/addagent/**",
@@ -251,7 +254,7 @@ jobs:
               "!src/wazuh_modules/agent_info/**", "src/wazuh_modules/agent_info/include/**",
               "!src/wazuh_modules/sca/**", "src/wazuh_modules/sca/include/**",
               "!src/wazuh_modules/syscollector/**", "src/wazuh_modules/syscollector/include/**",
-              # src/Makefile:166-168 forces USE_SELINUX=no for the manager
+              # src/Makefile forces USE_SELINUX=no for the manager (`override USE_SELINUX := no`)
               "!src/selinux/**",
               "!src/unit_tests/agent.cmake",
               "!src/unit_tests/active-response/**",
@@ -269,7 +272,7 @@ jobs:
               "!src/unit_tests/wazuh_modules/ms_graph/**",
               "!src/unit_tests/wazuh_modules/office365/**",
           ]
-          # Windows-only: src/CMakeLists.txt:340-342 adds win32 only for winagent, and the cmocka
+          # Windows-only: add_subdirectory(win32) in src/CMakeLists.txt runs only for winagent, and the cmocka
           # project reaches win32/ and its toolchain only from winagent.cmake.
           WINDOWS_ONLY = [
               "!src/win32/**",
@@ -277,10 +280,10 @@ jobs:
               "!src/unit_tests/winagent.cmake",
               "!src/unit_tests/Toolchain-win32.cmake",
           ]
-          # `make TARGET=winagent` converts both into src/win32 (src/Makefile:375-376).
+          # `make TARGET=winagent` converts both into src/win32 (the `winagent` rule in src/Makefile).
           WINAGENT_INPUTS = ["etc/internal_options.conf", "etc/local_internal_options-win.conf"]
           # agent.cmake is read by the agent leg only; winagent.cmake by the winagent leg only
-          # (unit_tests/CMakeLists.txt:97-127).
+          # (the per-TARGET include() chain of unit_tests/CMakeLists.txt).
           LEGS = {
               "agent":    SRC + MANAGER_ONLY + WINDOWS_ONLY + PROSE,
               "winagent": SRC + MANAGER_ONLY + ["!src/unit_tests/agent.cmake"] + WINAGENT_INPUTS + PROSE,

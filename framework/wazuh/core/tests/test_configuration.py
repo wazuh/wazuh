@@ -652,6 +652,57 @@ def test_upload_group_configuration_still_refuses_dtd(mock_open_builtin, content
             configuration.upload_group_configuration('default', content)
 
 
+def _nested(levels: int) -> str:
+    return '<a>' * levels + '</a>' * levels
+
+
+@pytest.mark.parametrize('content, reason', [
+    # The wrapping <root> is one level of the document; it is not one of the body's nodes.
+    (_nested(configuration.AGENT_CONF_MAX_DEPTH), 'nests more than'),
+    ('<agent_config>' + '<a/>' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>', 'holds more than'),
+    ('<agent_config>' + '<!---->' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>', 'holds more than'),
+    ('<agent_config>' + '<?a?>' * configuration.AGENT_CONF_MAX_NODES + '</agent_config>',
+     'holds more than .* processing instructions'),
+    ('<a/>' * (configuration.AGENT_CONF_MAX_NODES + 1), 'holds more than'),
+    # The limit is met before the place where the document stops being well formed.
+    (_nested(configuration.AGENT_CONF_MAX_DEPTH) + '<unclosed>', 'nests more than'),
+])
+@patch('builtins.open')
+def test_upload_group_configuration_refuses_a_document_over_the_limits(mock_open, content, reason):
+    """A body nested deeper or holding more nodes than an agent.conf may is refused before its tree is built."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.parseString') as mock_parse, \
+            patch('wazuh.core.configuration.remove') as mock_remove:
+        with pytest.raises(WazuhError, match=f".* 1113 .*{reason}"):
+            configuration.upload_group_configuration('default', content)
+    mock_parse.assert_not_called()
+    mock_remove.assert_called_once_with('mock_tmp_file')
+
+
+@pytest.mark.parametrize('content', [
+    _nested(configuration.AGENT_CONF_MAX_DEPTH - 1),
+    '<agent_config>' + '<a/>' * (configuration.AGENT_CONF_MAX_NODES - 1) + '</agent_config>',
+    '<a/>' * configuration.AGENT_CONF_MAX_NODES,
+    '<!---->' * (configuration.AGENT_CONF_MAX_NODES - 1) + '<?a?>',
+    '<agent_config>' + 'text ' * 20000 + '</agent_config>',
+])
+def test_check_agent_conf_shape_accepts_a_document_at_the_limits(content):
+    """A body of exactly the most nodes and levels passes; text is not counted."""
+    configuration._check_agent_conf_shape(f'<root>\n{content}\n</root>')
+
+
+@pytest.mark.parametrize('content', [
+    '<agent_config>unclosed',
+    '<!DOCTYPE a [<!ENTITY b "c">]><agent_config>&b;</agent_config>',
+    '',
+])
+def test_check_agent_conf_shape_leaves_other_errors_to_the_parser(content):
+    """A document that is not well formed, or holds what the parser forbids, is not judged here."""
+    configuration._check_agent_conf_shape(content)
+
+
 @patch('builtins.open')
 def test_upload_group_configuration_removes_tmp_file_on_xml_error(mock_open):
     """A body that does not parse as XML must not leave its temporary file behind."""

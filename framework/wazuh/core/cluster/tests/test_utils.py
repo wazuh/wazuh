@@ -518,6 +518,7 @@ def test_get_cluster_items():
                 "active_response_polling": 30,
                 "active_response_page_size": 1000,
                 "active_response_event_grace": 120,
+                "active_response_lookback": 120,
             },
             "master": {
                 "timeout_extra_valid": 40,
@@ -539,6 +540,7 @@ def test_get_cluster_items():
             "communication": {
                 "timeout_cluster_request": 20,
                 "timeout_dapi_request": 200,
+                "timeout_sendsync_request": 600,
                 "timeout_receiving_file": 120,
                 "min_zip_size": 31457280,
                 "max_zip_size": 1073741824,

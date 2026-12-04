@@ -33,6 +33,7 @@
 
 extern OSHash *files_status;
 extern atomic_int_t _startup_completed;
+extern OSHash *msg_queues_table;
 
 bool w_get_hash_context(logreader *lf, EVP_MD_CTX **context, int64_t position);
 ssize_t w_set_to_pos(logreader *lf, long pos, int mode);
@@ -61,6 +62,7 @@ static wfd_t * show_backup;
 
 // Aux functions
 void set_gs_journald_ofe(bool exist, bool ofe, uint64_t timestamp);
+int check_pattern_expand(int do_seek);
 
 /* setup/teardown */
 
@@ -3618,6 +3620,169 @@ void test_host_ip_in_formats_glob(void ** state) {
     assert_true(host_ip_in_formats());
 }
 
+/* check_pattern_expand */
+
+// glob() and stat() run for real (test_mode off) on a temporary directory.
+typedef struct {
+    char dir[64];
+    char link[PATH_MAX];
+    char pattern[PATH_MAX];
+    logreader_glob glob_list[2];
+    logreader_glob * globs_bak;
+    int maximum_files_bak;
+    int current_files_bak;
+} pattern_expand_ctx_t;
+
+static int setup_pattern_expand(void ** state) {
+    pattern_expand_ctx_t * ctx = calloc(1, sizeof(pattern_expand_ctx_t));
+    if (ctx == NULL) {
+        return -1;
+    }
+
+    snprintf(ctx->dir, sizeof(ctx->dir), "/tmp/lc_pattern_expand_XXXXXX");
+    if (mkdtemp(ctx->dir) == NULL) {
+        free(ctx);
+        return -1;
+    }
+
+    snprintf(ctx->link, sizeof(ctx->link), "%s/match.log", ctx->dir);
+    snprintf(ctx->pattern, sizeof(ctx->pattern), "%s/*.log", ctx->dir);
+
+    // On the heap: a regression that adds the match reallocs it
+    ctx->glob_list[0].gpath = ctx->pattern;
+    ctx->glob_list[0].gfiles = calloc(1, sizeof(logreader));
+    if (ctx->glob_list[0].gfiles == NULL) {
+        rmdir(ctx->dir);
+        free(ctx);
+        return -1;
+    }
+    ctx->glob_list[1].gpath = NULL;
+
+    ctx->globs_bak = globs;
+    ctx->maximum_files_bak = maximum_files;
+    ctx->current_files_bak = current_files;
+    globs = ctx->glob_list;
+    maximum_files = 10;
+    current_files = 0;
+
+    *state = ctx;
+    return 0;
+}
+
+static int teardown_pattern_expand(void ** state) {
+    pattern_expand_ctx_t * ctx = *state;
+
+    test_mode = 1;
+    globs = ctx->globs_bak;
+    maximum_files = ctx->maximum_files_bak;
+    current_files = ctx->current_files_bak;
+
+    // unlink() and remove() are wrapped in this binary
+    unlinkat(AT_FDCWD, ctx->link, 0);
+    unlinkat(AT_FDCWD, ctx->dir, AT_REMOVEDIR);
+    free(ctx->glob_list[0].gfiles);
+    free(ctx);
+    return 0;
+}
+
+// A match deleted after glob() listed it: stat() fails with ENOENT, as a dangling symlink does.
+void test_check_pattern_expand_match_gone(void ** state) {
+    pattern_expand_ctx_t * ctx = *state;
+    char expected[OS_MAXSTR];
+
+    assert_int_equal(symlink("missing.log", ctx->link), 0);
+
+    snprintf(expected, sizeof(expected), "File '%s' not found (deleted, or a symlink to a missing target). Skipping it.", ctx->link);
+    expect_string(__wrap__mdebug1, formatted_msg, expected);
+
+    test_mode = 0;
+    int ret = check_pattern_expand(1);
+    test_mode = 1;
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(current_files, 0);
+    assert_null(ctx->glob_list[0].gfiles[0].file);
+}
+
+// Any other stat() failure is still reported.
+void test_check_pattern_expand_stat_error(void ** state) {
+    pattern_expand_ctx_t * ctx = *state;
+    char expected[OS_MAXSTR];
+
+    // A symlink to itself: stat() fails with ELOOP
+    assert_int_equal(symlink("match.log", ctx->link), 0);
+
+    snprintf(expected, sizeof(expected), "Error on stat '%s' due to [(%d)-(%s)]", ctx->link, ELOOP, strerror(ELOOP));
+    expect_string(__wrap__merror, formatted_msg, expected);
+
+    test_mode = 0;
+    int ret = check_pattern_expand(1);
+    test_mode = 1;
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(current_files, 0);
+    assert_null(ctx->glob_list[0].gfiles[0].file);
+}
+
+/* w_create_output_threads */
+
+int __wrap_CreateThread(void * (*function_pointer)(void *), void *data) {
+    check_expected_ptr(function_pointer);
+    check_expected_ptr(data);
+    return 1;
+}
+
+static void expect_output_thread(const char * target) {
+    expect_value(__wrap_CreateThread, function_pointer, w_output_thread);
+    expect_string(__wrap_CreateThread, data, target);
+}
+
+// Fake target queue table. It lives in static storage and the setup/teardown pair
+// swaps it in and out of msg_queues_table: cmocka runs the teardown even when a
+// check fails and longjmps out of the test, so the global is always restored.
+#define OUTPUT_THREADS_ROWS 37
+static OSHashNode * output_threads_rows[OUTPUT_THREADS_ROWS + 1];
+static OSHash output_threads_table = { .rows = OUTPUT_THREADS_ROWS, .table = output_threads_rows };
+static OSHash * output_threads_table_bak;
+
+static int setup_output_threads(void ** state) {
+    memset(output_threads_rows, 0, sizeof(output_threads_rows));
+    output_threads_table_bak = msg_queues_table;
+    msg_queues_table = &output_threads_table;
+    return 0;
+}
+
+static int teardown_output_threads(void ** state) {
+    msg_queues_table = output_threads_table_bak;
+    memset(output_threads_rows, 0, sizeof(output_threads_rows));
+    return 0;
+}
+
+void test_w_create_output_threads_chained_targets(void ** state) {
+    // Two targets sharing a bucket (the second one added is chained at the head)
+    // plus one alone in another bucket: each one needs its own sender thread.
+    static OSHashNode agent;
+    static OSHashNode sock_b;
+    static OSHashNode sock_c;
+
+    agent = (OSHashNode){ .key = "agent", .prev = &sock_b };
+    sock_b = (OSHashNode){ .key = "sock_b", .next = &agent };
+    sock_c = (OSHashNode){ .key = "sock_c" };
+    output_threads_rows[3] = &sock_b;
+    output_threads_rows[10] = &sock_c;
+
+    expect_output_thread("sock_b");
+    expect_output_thread("agent");
+    expect_output_thread("sock_c");
+
+    w_create_output_threads();
+}
+
+void test_w_create_output_threads_empty_table(void ** state) {
+    // No CreateThread call expected.
+    w_create_output_threads();
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         // Test w_get_hash_context
@@ -3762,7 +3927,15 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_not_used, setup_host_ip_formats, teardown_host_ip_formats),
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_file, setup_host_ip_formats, teardown_host_ip_formats),
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_after_command, setup_host_ip_formats, teardown_host_ip_formats),
-        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_glob, setup_host_ip_formats, teardown_host_ip_formats)
+        cmocka_unit_test_setup_teardown(test_host_ip_in_formats_glob, setup_host_ip_formats, teardown_host_ip_formats),
+
+        // Test check_pattern_expand
+        cmocka_unit_test_setup_teardown(test_check_pattern_expand_match_gone, setup_pattern_expand, teardown_pattern_expand),
+        cmocka_unit_test_setup_teardown(test_check_pattern_expand_stat_error, setup_pattern_expand, teardown_pattern_expand),
+
+        // Test w_create_output_threads
+        cmocka_unit_test_setup_teardown(test_w_create_output_threads_chained_targets, setup_output_threads, teardown_output_threads),
+        cmocka_unit_test_setup_teardown(test_w_create_output_threads_empty_table, setup_output_threads, teardown_output_threads)
 
     };
 

@@ -302,7 +302,7 @@ wazuh_modules.inventory_sync_server_sync_queue_bytes=67108864
 #### wazuh_modules.inventory_sync_server_vd_feed_retry_after_seconds
 
 `Retry-After` value, in seconds, answered with `503` while the vulnerability feed is not ready (or the
-scanner is enabled here but still starting up).
+scanner is enabled here but still starting up). A VD session gets it after its inventory is indexed.
 
 ```ini
 wazuh_modules.inventory_sync_server_vd_feed_retry_after_seconds=10
@@ -311,7 +311,11 @@ wazuh_modules.inventory_sync_server_vd_feed_retry_after_seconds=10
 - **Default value:** `10`
 - **Allowed values:** 10 to 1800
 - **Note:** Only VD sessions (and on-demand scans that reach a lane worker while the feed is not ready)
-  get this header; the agent re-sends the same session after the delay.
+  get this header. The agent honours it within a synchronization: between the attempts it makes for one
+  session (`agent.https_stateful_attempts`, 5 by default) it waits the larger of this value and its own
+  backoff (`agent.https_backoff_base` to `agent.https_backoff_cap`, 1 to 60 s by default); once those
+  attempts are spent, it sends the session again on its next synchronization cycle. A larger value
+  therefore spreads a refused session's attempts over a longer time, so the agent makes fewer of them.
   The minimum is 10 because a smaller value tells the whole fleet to hammer the endpoint. This
   setting fixes the header **value** only — how often it fires is driven by the CVE-feed download
   state and is visible as `vd.retry_after.total` in
@@ -366,6 +370,30 @@ wazuh_modules.inventory_sync_server_max_sessions_per_agent=2
   module keeps applying the first copy. The default of 2 is the session being applied plus one such
   re-send. Further copies are refused rather than queued behind work that is already in progress,
   so one agent cannot fill `sync_queue_bytes` or the scan lane for the rest of the fleet.
+
+---
+
+#### wazuh_modules.inventory_sync_server_session_metadata_budget_mb
+
+MiB of agent metadata one `POST /stateful` session may have written into its documents.
+
+```ini
+wazuh_modules.inventory_sync_server_session_metadata_budget_mb=1024
+```
+
+- **Default value:** `1024`
+- **Allowed values:** 1 to 1048576
+- **Note:** The agent's name, version, host fields and groups are copied into every document a
+  session upserts, so the session is charged the bytes of that metadata multiplied by its upserts
+  (deletes are not charged). Over the budget it is answered `413` before anything is queued, and
+  the refusal is logged at warning level with the agent id. The agent sends the same session again
+  on its next cycle, so its inventory stops updating until the cause is removed: an agent in very
+  many groups with long names that also reports a very large inventory. With ordinary metadata
+  (about 300 bytes) the default allows more than three million documents per session. Raise it for
+  such an agent rather than lowering the group limits; lower it to bound what one session can make
+  the indexer store. The charge is the metadata's text: the field names and the JSON encoding
+  around it are not counted, so read the value as the order of magnitude of what is sent, not as
+  an exact byte limit.
 - **Note:** A rising count usually means a slow indexer or vulnerability scanner, not a broken
   agent: the agents re-send faster than their sessions are applied. Raising the value only queues
   more duplicates.

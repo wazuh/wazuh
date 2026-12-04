@@ -940,7 +940,11 @@ def _build_xml_mask_pattern(path: str) -> tuple:
     # that ambiguity over N consecutive comments is exponential-backtracking
     # bait. os_xml (src/os_xml/os_xml.c:_oscomment) closes a comment opened
     # with '<!' at the first '-->' *or* '!>' it sees, not only the W3C form.
-    comment = r'(?:<!--(?:(?!-->).)*-->|<!(?!--)(?:(?!-->|!>|<!--).)*(?:-->|!>))'
+    # A comment with no closing delimiter runs to the end of the text, and a
+    # '<!' one stops before a '<!--' that takes over from there: every comment
+    # opening is consumed by the scan that meets it. If one could fail instead,
+    # each leaf opening before it would scan the rest of the text again.
+    comment = r'(?:<!--(?:(?!-->).)*(?:-->|\Z)|<!(?!--)(?:(?!-->|!>|<!--).)*(?:-->|!>|\Z|(?=<!--)))'
 
     # A comment can sit between two occurrences of the leaf tag (e.g. an old,
     # commented-out key left next to the real one) or inside a leaf's own

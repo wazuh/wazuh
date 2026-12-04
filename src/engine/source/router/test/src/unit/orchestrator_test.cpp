@@ -146,6 +146,11 @@ public:
         m_droppedEventsInContention.store(dropped, std::memory_order_relaxed);
     }
 
+    void setDroppedInputCounter(std::shared_ptr<fastmetrics::ICounter> counter)
+    {
+        m_droppedInputCounter = std::move(counter);
+    }
+
     bool isQueueContended() const { return m_eventQueueContended.load(std::memory_order_relaxed); }
     int64_t contentionStartUsec() const { return m_contentionStartUsec.load(std::memory_order_relaxed); }
     int64_t lastContentionWarningUsec() const { return m_lastContentionWarningUsec.load(std::memory_order_relaxed); }
@@ -1018,6 +1023,63 @@ TEST_F(OrchestratorTest, postEventLowLoadResetsContentionState)
     EXPECT_EQ(m_orchestrator->contentionStartUsec(), 0);
     EXPECT_EQ(m_orchestrator->lastContentionWarningUsec(), 0);
     EXPECT_EQ(m_orchestrator->droppedEventsInContention(), 0U);
+}
+
+TEST_F(OrchestratorTest, postEventRefusedUnderLowLoadIsCounted)
+{
+    // The queue refuses on bytes alone while it is far from full by count: an event larger than the room left.
+    auto dropped = std::make_shared<testing::NiceMock<fastmetrics::MockCounter>>();
+    m_orchestrator->setDroppedInputCounter(dropped);
+    EXPECT_CALL(*dropped, add(1)).Times(1);
+
+    IngestEvent event {std::make_shared<json::Json>(R"({"k":"v"})"), "raw-event"};
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, push(testing::_)).WillOnce(testing::Return(false));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, size()).WillOnce(testing::Return(10));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, aproxFreeSlots()).WillOnce(testing::Return(90));
+
+    m_orchestrator->postEvent(std::move(event));
+
+    // Counted, without opening a contention window.
+    EXPECT_FALSE(m_orchestrator->isQueueContended());
+    EXPECT_EQ(m_orchestrator->droppedEventsInContention(), 0U);
+    m_orchestrator->setDroppedInputCounter(nullptr);
+}
+
+TEST_F(OrchestratorTest, postEventRefusedDuringContentionIsCountedOnce)
+{
+    auto dropped = std::make_shared<testing::NiceMock<fastmetrics::MockCounter>>();
+    m_orchestrator->setDroppedInputCounter(dropped);
+    EXPECT_CALL(*dropped, add(1)).Times(1);
+
+    const auto nowUsec =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    m_orchestrator->setContentionState(true, nowUsec, nowUsec, 0);
+
+    IngestEvent event {std::make_shared<json::Json>(R"({"k":"v"})"), "raw-event"};
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, push(testing::_)).WillOnce(testing::Return(false));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, size()).WillOnce(testing::Return(95));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, aproxFreeSlots()).WillOnce(testing::Return(5));
+
+    m_orchestrator->postEvent(std::move(event));
+
+    EXPECT_EQ(m_orchestrator->droppedEventsInContention(), 1U);
+    m_orchestrator->setDroppedInputCounter(nullptr);
+}
+
+TEST_F(OrchestratorTest, postEventAcceptedIsNotCountedAsDropped)
+{
+    auto dropped = std::make_shared<testing::NiceMock<fastmetrics::MockCounter>>();
+    m_orchestrator->setDroppedInputCounter(dropped);
+    EXPECT_CALL(*dropped, add(testing::_)).Times(0);
+
+    IngestEvent event {std::make_shared<json::Json>(R"({"k":"v"})"), "raw-event"};
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, push(testing::_)).WillOnce(testing::Return(true));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, size()).WillOnce(testing::Return(10));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, aproxFreeSlots()).WillOnce(testing::Return(90));
+
+    m_orchestrator->postEvent(std::move(event));
+    m_orchestrator->setDroppedInputCounter(nullptr);
 }
 
 /**************************************************************************

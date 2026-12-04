@@ -422,7 +422,10 @@ void wm_signals_configure()
         }
     }
 
-    struct sigaction action = { .sa_handler = wm_handler };
+    // The interrupted thread resumes after the handler, so restart the calls it was blocked in (such as the
+    // waitpid() of a running command) instead of failing them with EINTR.
+    struct sigaction action = { .sa_handler = wm_handler, .sa_flags = SA_RESTART };
+    sigemptyset(&action.sa_mask);
 
     sigaction(SIGTERM, &action, NULL);
 

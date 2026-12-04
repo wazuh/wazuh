@@ -7,6 +7,7 @@
  * Foundation.
  */
 
+#include <limits.h>
 #include <setjmp.h>
 #include <stdarg.h>
 #include <stddef.h>
@@ -52,6 +53,19 @@ extern keystore keys;
 extern remoted logr;
 extern wnotify_t* notify;
 extern char* str_family_address[FAMILY_ADDRESS_SIZE];
+
+/* Descriptor reserve and legacy TCP listener state (STATIC in secure.c, which expands to nothing under
+ * WAZUH_UNIT_TESTING). rem_set_descriptor_reserve() is declared in remoted.h. */
+extern int tcp_descriptor_ceiling;
+extern long descriptor_limit, descriptor_reserve;
+extern size_t ceiling_refused;
+extern time_t ceiling_refused_warned;
+extern size_t accept_failures;
+extern int accept_failure_errno;
+extern time_t accept_failures_warned;
+extern size_t pause_failures;
+extern time_t pause_started, pause_last_failure, recovery_warned;
+extern bool tcp_listener_paused;
 
 void tmp_HandleSecureMessage_invalid_family_address(sa_family_t sin_family);
 
@@ -154,6 +168,11 @@ void __wrap_key_lock_read()
 int __wrap_close(int __fd)
 {
     return mock();
+}
+
+void __wrap_OS_SetCounterFdCeiling(int ceiling)
+{
+    check_expected(ceiling);
 }
 
 /* remoted_enrollment_config() reads authd's own `auth` section of the effective document through
@@ -875,6 +894,8 @@ void test_HandleSecureMessage_invalid_HC_req_message(void** state)
 {
     char buffer[OS_MAXSTR + 1] = "#!-req witouthCounter";
     message_t message = {.buffer = buffer, .size = 21, .sock = 1, .counter = 11};
+
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     struct sockaddr_in peer_info;
     w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
     w_rr_queue_t * events_queue = batch_queue_init(10);
@@ -1117,6 +1138,9 @@ void test_HandleSecureMessage_OldMessage_NoShutdownMessage(void** state)
     will_return(__wrap_ReadSecMSG, KS_VALID);
     expect_value(__wrap_nb_set_authenticated, sock, 1);
 
+    // Read once to bind the session and once to let the frame through: neither happens
+    expect_value(__wrap_rem_getCounter, fd, 1);
+    will_return(__wrap_rem_getCounter, 10);
     expect_value(__wrap_rem_getCounter, fd, 1);
     will_return(__wrap_rem_getCounter, 10);
 
@@ -1762,23 +1786,23 @@ static void fresh_frame_takes_over(time_t last_received, bool session_stale, con
     will_return(__wrap_ReadSecMSG, KS_VALID);
     expect_value(__wrap_nb_set_authenticated, sock, 1);
 
+    // An event frame binds the connection too: the session is the agent's from its first frame
+    expect_value(__wrap_OS_AddSocket, keys, &keys);
+    expect_value(__wrap_OS_AddSocket, i, 1);
+    expect_value(__wrap_OS_AddSocket, sock, message.sock);
+    will_return(__wrap_OS_AddSocket, OS_ADDSOCKET_KEY_ADDED);
+    expect_string(__wrap__mdebug2, formatted_msg, "TCP socket 1 added to keystore.");
+
     expect_function_call(__wrap_key_unlock);
 
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
+    // The connection taken over is shut down only while the keystore still binds it to the agent
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, key->id);
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
 
     expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
     expect_string(__wrap__mdebug1, formatted_msg, "Stripped 1 trailing null byte(s) from event payload of agent '001'");
 
     /* enqueue */
@@ -1871,22 +1895,22 @@ void test_HandleSecureMessage_close_idle_sock_2(void** state)
     will_return(__wrap_ReadSecMSG, KS_VALID);
     expect_value(__wrap_nb_set_authenticated, sock, 1);
 
+    // An event frame binds the connection too: the session is the agent's from its first frame
+    expect_value(__wrap_OS_AddSocket, keys, &keys);
+    expect_value(__wrap_OS_AddSocket, i, 1);
+    expect_value(__wrap_OS_AddSocket, sock, message.sock);
+    will_return(__wrap_OS_AddSocket, OS_ADDSOCKET_KEY_ADDED);
+    expect_string(__wrap__mdebug2, formatted_msg, "TCP socket 1 added to keystore.");
+
     expect_function_call(__wrap_key_unlock);
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
+    // The connection taken over is shut down only while the keystore still binds it to the agent
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, key->id);
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
 
     expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
     /* enqueue */
     expect_value(__wrap_batch_queue_enqueue_ex, sched, events_queue);
@@ -2496,19 +2520,12 @@ void test_HandleSecureMessage_close_idle_sock_control_msg_succes(void** state)
     // Close idle socket
     expect_function_call(__wrap_key_lock_read);
 
-    // OS_DeleteSocket
-    expect_value(__wrap_OS_DeleteSocket, sock, key->sock);
-    will_return(__wrap_OS_DeleteSocket, 0);
+    // The connection taken over is shut down only while the keystore still binds it to the agent
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, key->id);
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
 
     expect_function_call(__wrap_key_unlock);
-
-    // nb_close_socket
-    expect_value(__wrap_nb_close_socket, sock, key->sock);
-    will_return(__wrap_nb_close_socket, true);
-    expect_function_call(__wrap_rem_dec_tcp);
-
-
-    expect_string(__wrap__mdebug1, formatted_msg, "TCP peer disconnected [4]");
 
 
     expect_function_call(__wrap_rem_inc_recv_ctrl);
@@ -2555,6 +2572,142 @@ void test_HandleSecureMessage_close_idle_sock_control_msg_succes(void** state)
     batch_queue_free(events_queue);
     agent_meta_clear(mocked_meta_ptr);
     agent_meta_free(mocked_meta_ptr);
+}
+
+/* An event frame on a connection the agent is not bound to yet: bound when the frame belongs to the
+ * live connection (its counter is past the fence the last close left on the descriptor), not otherwise. */
+static void run_event_frame_binding_test(size_t counter, size_t fence, bool binds)
+{
+    char buffer[OS_MAXSTR + 1] = "12!";
+    message_t message = {.buffer = buffer, .size = 4, .sock = 1, .counter = counter};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+    w_rr_queue_t * events_queue = batch_queue_init(10);
+    batch_queue_set_dispose(events_queue, (void (*)(void *))dispose_evt_item);
+
+    current_ts = 61;
+
+    logr.connection_overtake_time = 60;
+
+    keyentry** keyentries;
+    os_calloc(2, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    os_calloc(1, sizeof(os_ip), key->ip);
+
+    key->id = strdup("001");
+    key->sock = -1;
+    key->keyid = 1;
+    key->rcvd = 0;
+    key->ip->ip = "127.0.0.1";
+    key->name = strdup("name");
+
+    keys.keyentries[1] = key;
+
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+
+    // OS_IsAllowedDynamicID
+    expect_string(__wrap_OS_IsAllowedIP, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedIP, 1);
+
+    // ReadSecMSG
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, buffer);
+    expect_value(__wrap_ReadSecMSG, id, 1);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, message.size);
+    will_return(__wrap_ReadSecMSG, buffer);
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+    expect_value(__wrap_nb_set_authenticated, sock, 1);
+
+    expect_value(__wrap_rem_getCounter, fd, 1);
+    will_return(__wrap_rem_getCounter, fence);
+
+    if (binds) {
+        expect_value(__wrap_OS_AddSocket, keys, &keys);
+        expect_value(__wrap_OS_AddSocket, i, 1);
+        expect_value(__wrap_OS_AddSocket, sock, message.sock);
+        will_return(__wrap_OS_AddSocket, OS_ADDSOCKET_KEY_ADDED);
+        expect_string(__wrap__mdebug2, formatted_msg, "TCP socket 1 added to keystore.");
+    }
+
+    expect_function_call(__wrap_key_unlock);
+    expect_string(__wrap__mdebug1, formatted_msg, "Stripped 1 trailing null byte(s) from event payload of agent '001'");
+
+    /* enqueue */
+    expect_value(__wrap_batch_queue_enqueue_ex, sched, events_queue);
+    expect_string(__wrap_batch_queue_enqueue_ex, agent_key, "001");
+    expect_any(__wrap_batch_queue_enqueue_ex, data);
+    will_return(__wrap_batch_queue_enqueue_ex, -1);
+    expect_value(__wrap_time, time, NULL);
+    will_return(__wrap_time, 0);
+    expect_function_call(__wrap_rem_inc_recv_events_failed);
+
+    HandleSecureMessage(&message, control_msg_queue, events_queue);
+
+    assert_int_equal(key->sock, binds ? 1 : -1);
+
+    if (binds) {
+        assert_int_equal(key->net_protocol, REMOTED_NET_PROTOCOL_TCP);
+    }
+
+    os_free(key->id);
+    os_free(key->ip);
+    os_free(key->name);
+    os_free(key);
+    os_free(keyentries);
+    indexed_queue_free(control_msg_queue);
+    batch_queue_free(events_queue);
+}
+
+void test_HandleSecureMessage_event_frame_binds_the_session(void** state)
+{
+    run_event_frame_binding_test(11, 10, true);
+}
+
+void test_HandleSecureMessage_event_frame_of_a_closed_connection_binds_nothing(void** state)
+{
+    // Queued by the connection that had this descriptor number before the last close
+    run_event_frame_binding_test(10, 10, false);
+}
+
+void test_close_agent_sock_leaves_a_socket_that_changed_hands(void** state)
+{
+    expect_function_call(__wrap_key_lock_read);
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, "001");
+    will_return(__wrap_OS_DeleteSocketOwnedBy, -1);
+    expect_function_call(__wrap_key_unlock);
+
+    expect_string(__wrap__mdebug2,
+                  formatted_msg,
+                  "TCP peer [4] is no longer the connection of agent ID '001'. Leaving it.");
+
+    close_agent_sock("001", 4);
+}
+
+void test_handle_incoming_data_from_tcp_socket_already_closed(void** state)
+{
+    int sock_client = 7;
+
+    // The event was fetched before the connection was closed: nothing is read and nothing is closed
+    expect_value(__wrap_nb_recv, sock, sock_client);
+    will_return(__wrap_nb_recv, -3);
+
+    expect_string(__wrap__mdebug2,
+                  formatted_msg,
+                  "TCP peer [7] was closed before its pending event was handled.");
+
+    handle_incoming_data_from_tcp_socket(sock_client);
 }
 
 void test_HandleSecureMessage_close_same_sock(void** state)
@@ -3630,6 +3783,614 @@ void test_reap_unauthenticated_connections_reports_pending_refusals(void** state
     assert_int_equal(unauthenticated_refused_warned, 1060);
 }
 
+/* Descriptor reserve and legacy TCP listener pause */
+
+static int saved_tcp_sock;
+
+static void reset_descriptor_state(void)
+{
+    tcp_descriptor_ceiling = INT_MAX;
+    descriptor_limit = 0;
+    descriptor_reserve = 0;
+    ceiling_refused = 0;
+    ceiling_refused_warned = 0;
+    accept_failures = 0;
+    accept_failure_errno = 0;
+    accept_failures_warned = 0;
+    pause_failures = 0;
+    pause_started = 0;
+    pause_last_failure = 0;
+    recovery_warned = 0;
+    tcp_listener_paused = false;
+    unauthenticated_refused = 0;
+    unauthenticated_refused_warned = 0;
+}
+
+static int setup_descriptor(void** state)
+{
+    setup_new_tcp(state);
+    reset_descriptor_state();
+    saved_tcp_sock = logr.tcp_sock;
+    logr.tcp_sock = 5;
+    return 0;
+}
+
+static int teardown_descriptor(void** state)
+{
+    logr.tcp_sock = saved_tcp_sock;
+    reset_descriptor_state();
+    teardown_new_tcp(state);
+    return 0;
+}
+
+/* Ceiling 100, limit 200, reserve 100 */
+static void set_ceiling_state(void)
+{
+    tcp_descriptor_ceiling = 100;
+    descriptor_limit = 200;
+    descriptor_reserve = 100;
+}
+
+static void expect_time(time_t t)
+{
+    expect_value(__wrap_time, time, 0);
+    will_return(__wrap_time, t);
+}
+
+static void expect_accept_fail(void)
+{
+    will_return(__wrap_accept, AF_INET);
+    will_return(__wrap_accept, -1);
+}
+
+static void expect_wnotify_delete(int ret)
+{
+    expect_value(__wrap_wnotify_delete, notify, notify);
+    expect_value(__wrap_wnotify_delete, fd, logr.tcp_sock);
+    expect_value(__wrap_wnotify_delete, op, WO_READ);
+    will_return(__wrap_wnotify_delete, ret);
+}
+
+static void expect_wnotify_add_listener(int ret)
+{
+    expect_value(__wrap_wnotify_add, notify, notify);
+    expect_value(__wrap_wnotify_add, fd, logr.tcp_sock);
+    expect_value(__wrap_wnotify_add, op, WO_READ);
+    will_return(__wrap_wnotify_add, ret);
+}
+
+/* The complete success path of test_handle_new_tcp_connection_success, for a given descriptor */
+static void expect_accept_success(int sock_client, struct sockaddr_in* peer_info, const char* new_conn_msg)
+{
+    will_return(__wrap_accept, AF_INET);
+    will_return(__wrap_accept, sock_client);
+
+    will_return(__wrap_nb_unauthenticated_count, 0);
+
+    expect_value(__wrap_nb_open, sock, sock_client);
+    expect_value(__wrap_nb_open, peer_info, (struct sockaddr_storage*)peer_info);
+    expect_value(__wrap_nb_open, sock, sock_client);
+    expect_value(__wrap_nb_open, peer_info, (struct sockaddr_storage*)peer_info);
+
+    expect_function_call(__wrap_rem_inc_tcp);
+
+    expect_string(__wrap__mdebug1, formatted_msg, new_conn_msg);
+
+    expect_value(__wrap_wnotify_add, notify, notify);
+    expect_value(__wrap_wnotify_add, fd, sock_client);
+    expect_value(__wrap_wnotify_add, op, WO_READ);
+    will_return(__wrap_wnotify_add, 0);
+}
+
+/* A sweep that finds nothing to close */
+static void expect_empty_collect(int deadline)
+{
+    expect_value(__wrap_nb_collect_unauthenticated, deadline, deadline);
+    will_return(__wrap_nb_collect_unauthenticated, 0);
+    will_return(__wrap_nb_collect_unauthenticated, NULL);
+}
+
+static void init_peer(struct sockaddr_in* peer_info)
+{
+    memset(peer_info, 0, sizeof(*peer_info));
+    peer_info->sin_family = AF_INET;
+    peer_info->sin_addr.s_addr = 0x0A00A8C0;
+}
+
+void test_rem_set_descriptor_reserve_default(void** state)
+{
+    will_return(__wrap_getDefine_Int_default, 256);
+    expect_value(__wrap_OS_SetCounterFdCeiling, ceiling, 64768);
+    expect_string(__wrap__minfo,
+                  formatted_msg,
+                  "File descriptor limit: 65536. Reserve: 768. Legacy TCP connections and message counter files are "
+                  "not kept open from descriptor 64768 on.");
+
+    rem_set_descriptor_reserve(65536);
+
+    assert_int_equal(tcp_descriptor_ceiling, 64768);
+    assert_int_equal(descriptor_limit, 65536);
+    assert_int_equal(descriptor_reserve, 768);
+}
+
+void test_rem_set_descriptor_reserve_small_limit(void** state)
+{
+    will_return(__wrap_getDefine_Int_default, 1);
+    expect_value(__wrap_OS_SetCounterFdCeiling, ceiling, 766);
+    expect_string(__wrap__minfo,
+                  formatted_msg,
+                  "File descriptor limit: 1024. Reserve: 258. Legacy TCP connections and message counter files are "
+                  "not kept open from descriptor 766 on.");
+
+    rem_set_descriptor_reserve(1024);
+
+    assert_int_equal(tcp_descriptor_ceiling, 766);
+    assert_int_equal(descriptor_limit, 1024);
+    assert_int_equal(descriptor_reserve, 258);
+}
+
+void test_rem_set_descriptor_reserve_capped_at_half_the_limit(void** state)
+{
+    will_return(__wrap_getDefine_Int_default, 2000);
+    expect_value(__wrap_OS_SetCounterFdCeiling, ceiling, 2048);
+    expect_string(__wrap__minfo,
+                  formatted_msg,
+                  "File descriptor limit: 4096. Reserve: 2048. Legacy TCP connections and message counter files are "
+                  "not kept open from descriptor 2048 on.");
+
+    rem_set_descriptor_reserve(4096);
+
+    assert_int_equal(tcp_descriptor_ceiling, 2048);
+    assert_int_equal(descriptor_limit, 4096);
+    assert_int_equal(descriptor_reserve, 2048);
+}
+
+void test_rem_set_descriptor_reserve_unknown_limit(void** state)
+{
+    // From a set ceiling, so the reset to INT_MAX is observed
+    set_ceiling_state();
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "The file descriptor limit could not be determined: no descriptor reserve is kept.");
+
+    rem_set_descriptor_reserve(-1);
+
+    assert_int_equal(tcp_descriptor_ceiling, INT_MAX);
+}
+
+void test_handle_new_tcp_connection_closed_at_descriptor_ceiling(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    set_ceiling_state();
+
+    will_return(__wrap_accept, AF_INET);
+    will_return(__wrap_accept, 100);
+    will_return(__wrap_close, 0);
+    expect_time(1000);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Closed 1 legacy TCP connection(s) at accept: the descriptor reserve was reached (limit 200, "
+                  "reserve 100).");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(ceiling_refused, 0);
+    assert_int_equal(ceiling_refused_warned, 1000);
+    assert_int_equal(unauthenticated_refused, 0);
+}
+
+void test_handle_new_tcp_connection_below_descriptor_ceiling(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    set_ceiling_state();
+
+    expect_accept_success(99, &peer_info, "New TCP connection [99]");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(ceiling_refused, 0);
+}
+
+void test_handle_new_tcp_connection_ceiling_refusal_within_window_not_reported(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    set_ceiling_state();
+    ceiling_refused_warned = 1000;
+
+    will_return(__wrap_accept, AF_INET);
+    will_return(__wrap_accept, 100);
+    will_return(__wrap_close, 0);
+    expect_time(1059);
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(ceiling_refused, 1);
+    assert_int_equal(ceiling_refused_warned, 1000);
+}
+
+void test_handle_new_tcp_connection_ceiling_refusal_reported_when_clock_steps_back(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    set_ceiling_state();
+    ceiling_refused_warned = 1000;
+
+    will_return(__wrap_accept, AF_INET);
+    will_return(__wrap_accept, 100);
+    will_return(__wrap_close, 0);
+    expect_time(900);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Closed 1 legacy TCP connection(s) at accept: the descriptor reserve was reached (limit 200, "
+                  "reserve 100).");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(ceiling_refused, 0);
+    assert_int_equal(ceiling_refused_warned, 900);
+}
+
+void test_reap_unauthenticated_connections_reports_pending_ceiling_refusals(void** state)
+{
+    set_ceiling_state();
+    ceiling_refused = 3;
+    ceiling_refused_warned = 4000;
+    unauthenticated_timeout = 60;
+
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Closed 3 legacy TCP connection(s) at accept: the descriptor reserve was reached (limit 200, "
+                  "reserve 100).");
+    expect_empty_collect(4000);
+
+    reap_unauthenticated_connections(4060);
+
+    assert_int_equal(ceiling_refused, 0);
+    assert_int_equal(ceiling_refused_warned, 4060);
+}
+
+static void run_accept_failure_pauses_listener(int err, const char* m5)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+
+    expect_accept_fail();
+    expect_time(1000);
+    expect_string(__wrap__merror, formatted_msg, m5);
+    expect_wnotify_delete(0);
+
+    errno = err;
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_true(tcp_listener_paused);
+    assert_int_equal(pause_failures, 1);
+    assert_int_equal(pause_started, 1000);
+    assert_int_equal(pause_last_failure, 1000);
+}
+
+void test_handle_new_tcp_connection_emfile_pauses_listener(void** state)
+{
+    run_accept_failure_pauses_listener(
+        EMFILE,
+        "Legacy TCP listener: 1 failed attempt(s) to accept connections since the last report; last error: Too many "
+        "open files (24). The listener is retried once a second.");
+}
+
+void test_handle_new_tcp_connection_enfile_pauses_listener(void** state)
+{
+    run_accept_failure_pauses_listener(
+        ENFILE,
+        "Legacy TCP listener: 1 failed attempt(s) to accept connections since the last report; last error: Too many "
+        "open files in system (23). The listener is retried once a second.");
+}
+
+void test_handle_new_tcp_connection_emfile_report_is_throttled(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+
+    // 1000: reported
+    expect_accept_fail();
+    expect_time(1000);
+    expect_string(__wrap__merror,
+                  formatted_msg,
+                  "Legacy TCP listener: 1 failed attempt(s) to accept connections since the last report; last error: "
+                  "Too many open files (24). The listener is retried once a second.");
+    expect_wnotify_delete(0);
+    errno = EMFILE;
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    // 1059: counted, not reported
+    expect_accept_fail();
+    expect_time(1059);
+    expect_wnotify_delete(0);
+    errno = EMFILE;
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    // 1060: reported with the two failures since the last report
+    expect_accept_fail();
+    expect_time(1060);
+    expect_string(__wrap__merror,
+                  formatted_msg,
+                  "Legacy TCP listener: 2 failed attempt(s) to accept connections since the last report; last error: "
+                  "Too many open files (24). The listener is retried once a second.");
+    expect_wnotify_delete(0);
+    errno = EMFILE;
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(pause_failures, 3);
+    assert_int_equal(pause_started, 1000);
+    assert_int_equal(pause_last_failure, 1060);
+    assert_true(tcp_listener_paused);
+}
+
+void test_handle_new_tcp_connection_emfile_delete_fails(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    unauthenticated_timeout = 60;
+
+    expect_accept_fail();
+    expect_time(1000);
+    expect_string(__wrap__merror,
+                  formatted_msg,
+                  "Legacy TCP listener: 1 failed attempt(s) to accept connections since the last report; last error: "
+                  "Too many open files (24). The listener is retried once a second.");
+    expect_wnotify_delete(-1);
+
+    errno = EMFILE;
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_false(tcp_listener_paused);
+
+    // The listener was never taken out of the poll set: the sweep does not add it back
+    expect_empty_collect(7940);
+
+    reap_unauthenticated_connections(8000);
+
+    assert_false(tcp_listener_paused);
+}
+
+void test_handle_new_tcp_connection_emfile_reported_when_clock_steps_back(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    accept_failures_warned = 1000;
+
+    expect_accept_fail();
+    expect_time(900);
+    expect_string(__wrap__merror,
+                  formatted_msg,
+                  "Legacy TCP listener: 1 failed attempt(s) to accept connections since the last report; last error: "
+                  "Too many open files (24). The listener is retried once a second.");
+    expect_wnotify_delete(0);
+
+    errno = EMFILE;
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(accept_failures_warned, 900);
+    assert_int_equal(pause_started, 900);
+    assert_int_equal(pause_last_failure, 900);
+}
+
+void test_handle_new_tcp_connection_reports_recovery_after_pause(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    pause_failures = 7;
+    pause_started = 1000;
+    pause_last_failure = 1020;
+    accept_failures = 2;
+    accept_failure_errno = EMFILE;
+
+    expect_time(1030);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Legacy TCP listener: accepting connections again; 7 attempt(s) failed over 20 s; last error: Too "
+                  "many open files (24).");
+    expect_accept_success(12, &peer_info, "New TCP connection [12]");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(pause_failures, 0);
+    assert_int_equal(accept_failures, 0);
+    assert_int_equal(accept_failures_warned, 1030);
+    assert_int_equal(recovery_warned, 1030);
+
+    // A second connection reports nothing and does not read the clock
+    expect_accept_success(13, &peer_info, "New TCP connection [13]");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(recovery_warned, 1030);
+}
+
+void test_handle_new_tcp_connection_recovery_report_clamps_negative_duration(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    pause_failures = 2;
+    pause_started = 1000;
+    pause_last_failure = 900;
+
+    expect_time(1030);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Legacy TCP listener: accepting connections again; 2 attempt(s) failed over 0 s; last error: "
+                  "Success (0).");
+    expect_accept_success(12, &peer_info, "New TCP connection [12]");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(pause_failures, 0);
+}
+
+void test_handle_new_tcp_connection_recovery_report_is_throttled(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    recovery_warned = 1000;
+    pause_failures = 3;
+
+    // 1059: inside the minute, the episode keeps accumulating
+    expect_time(1059);
+    expect_accept_success(12, &peer_info, "New TCP connection [12]");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(pause_failures, 3);
+
+    // 1060: reported
+    expect_time(1060);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Legacy TCP listener: accepting connections again; 3 attempt(s) failed over 0 s; last error: "
+                  "Success (0).");
+    expect_accept_success(13, &peer_info, "New TCP connection [13]");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(pause_failures, 0);
+    assert_int_equal(recovery_warned, 1060);
+}
+
+void test_handle_new_tcp_connection_recovery_reported_before_ceiling_refusal(void** state)
+{
+    struct sockaddr_in peer_info;
+
+    init_peer(&peer_info);
+    set_ceiling_state();
+    pause_failures = 2;
+
+    will_return(__wrap_accept, AF_INET);
+    will_return(__wrap_accept, 100);
+    expect_time(2000);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Legacy TCP listener: accepting connections again; 2 attempt(s) failed over 0 s; last error: "
+                  "Success (0).");
+    will_return(__wrap_close, 0);
+    expect_time(2000);
+    expect_string(__wrap__mwarn,
+                  formatted_msg,
+                  "Closed 1 legacy TCP connection(s) at accept: the descriptor reserve was reached (limit 200, "
+                  "reserve 100).");
+
+    handle_new_tcp_connection(notify, (struct sockaddr_storage*)&peer_info);
+
+    assert_int_equal(pause_failures, 0);
+    assert_int_equal(ceiling_refused, 0);
+}
+
+void test_reap_unauthenticated_connections_resumes_paused_listener(void** state)
+{
+    unauthenticated_timeout = 60;
+    tcp_listener_paused = true;
+
+    expect_wnotify_add_listener(0);
+    expect_empty_collect(4940);
+
+    reap_unauthenticated_connections(5000);
+
+    assert_false(tcp_listener_paused);
+
+    // Resumed: the next sweep does not call wnotify_add()
+    expect_empty_collect(4941);
+
+    reap_unauthenticated_connections(5001);
+
+    assert_false(tcp_listener_paused);
+}
+
+void test_reap_unauthenticated_connections_retries_listener_until_added(void** state)
+{
+    unauthenticated_timeout = 60;
+    tcp_listener_paused = true;
+
+    // 6000: wnotify_add() fails, the listener stays paused
+    expect_wnotify_add_listener(-1);
+    expect_empty_collect(5940);
+
+    errno = ENOMEM;
+    reap_unauthenticated_connections(6000);
+
+    assert_true(tcp_listener_paused);
+    assert_int_equal(accept_failures, 1);
+    assert_int_equal(pause_failures, 1);
+    assert_int_equal(accept_failure_errno, ENOMEM);
+    assert_int_equal(pause_started, 6000);
+    assert_int_equal(pause_last_failure, 6000);
+
+    // The same second: no sweep, no call
+    reap_unauthenticated_connections(6000);
+
+    assert_true(tcp_listener_paused);
+
+    // 6001: the failure is reported, then the listener is added back
+    expect_string(__wrap__merror,
+                  formatted_msg,
+                  "Legacy TCP listener: 1 failed attempt(s) to accept connections since the last report; last error: "
+                  "Cannot allocate memory (12). The listener is retried once a second.");
+    expect_wnotify_add_listener(0);
+    expect_empty_collect(5941);
+
+    reap_unauthenticated_connections(6001);
+
+    assert_false(tcp_listener_paused);
+    assert_int_equal(accept_failures_warned, 6001);
+    assert_int_equal(pause_failures, 1);
+}
+
+void test_reap_unauthenticated_connections_listener_already_registered(void** state)
+{
+    unauthenticated_timeout = 60;
+    tcp_listener_paused = true;
+
+    expect_wnotify_add_listener(-1);
+    expect_empty_collect(6940);
+
+    errno = EEXIST;
+    reap_unauthenticated_connections(7000);
+
+    assert_false(tcp_listener_paused);
+    assert_int_equal(accept_failures, 0);
+    assert_int_equal(pause_failures, 0);
+}
+
+void test_reap_unauthenticated_connections_reports_pending_accept_failures(void** state)
+{
+    unauthenticated_timeout = 60;
+    accept_failures = 4;
+    accept_failure_errno = ENFILE;
+    accept_failures_warned = 9000;
+
+    expect_string(__wrap__merror,
+                  formatted_msg,
+                  "Legacy TCP listener: 4 failed attempt(s) to accept connections since the last report; last error: "
+                  "Too many open files in system (23). The listener is retried once a second.");
+    expect_empty_collect(9000);
+
+    reap_unauthenticated_connections(9060);
+
+    assert_int_equal(accept_failures, 0);
+    assert_int_equal(accept_failures_warned, 9060);
+}
+
 /* _close_sock() up to nb_close_socket(): the keystore */
 static void expect_close_sock_until_close(int sock)
 {
@@ -4068,7 +4829,11 @@ void test_send_control_ack_agent_not_reading(void** state)
     expect_string(__wrap__mdebug1,
                   formatted_msg,
                   "Agent '001' is not reading the messages sent to it on TCP peer [4]. Closing.");
-    expect_close_sock(4, "TCP peer disconnected [4]");
+    expect_function_call(__wrap_key_lock_read);
+    expect_value(__wrap_OS_DeleteSocketOwnedBy, sock, 4);
+    expect_string(__wrap_OS_DeleteSocketOwnedBy, id, "001");
+    will_return(__wrap_OS_DeleteSocketOwnedBy, 0);
+    expect_function_call(__wrap_key_unlock);
 
     send_control_ack("001");
 }
@@ -4107,6 +4872,7 @@ void test_handle_incoming_data_from_udp_socket_success(void** state)
     expect_value(__wrap_rem_msgpush, size, 10);
     expect_value(__wrap_rem_msgpush, addr, (struct sockaddr_storage*)&peer_info);
     expect_value(__wrap_rem_msgpush, sock, USING_UDP_NO_CLIENT_SOCKET);
+    expect_value(__wrap_rem_msgpush, authenticated, true);
     will_return(__wrap_rem_msgpush, 0);
 
     expect_value(__wrap_rem_add_recv, bytes, 10);
@@ -5578,6 +6344,123 @@ void test_flush_batch_skips_a_dropped_batch(void **state) {
     bulk_free(&ctx.bulk);
 }
 
+/* split_full_batch: a turn with more events than the engine accepts in one batch is sent in several */
+
+void test_split_full_batch_sends_and_starts_a_new_batch(void **state) {
+    dispatch_ctx_t ctx = {.agent_id = "7", .cli = (uhttp_client_t *)0x1, .max_events = 2};
+    fill_batch(&ctx, 2);
+    ctx.header_added = 1;
+
+    expect_function_call(__wrap_uhttp_client_reset_headers);
+    will_return(__wrap_uhttp_client_reset_headers, 0);
+    expect_function_call(__wrap_uhttp_client_add_header);
+    expect_string(__wrap_uhttp_client_add_header, header_line, "X-Wazuh-Agent-Id: 007");
+    will_return(__wrap_uhttp_client_add_header, 0);
+    will_return(__wrap_uhttp_post, NULL);
+    will_return(__wrap_uhttp_post, 0);
+    will_return(__wrap_uhttp_post, 200);
+
+    split_full_batch(&ctx);
+
+    assert_int_equal(ctx.batches_sent, 1);
+    assert_int_equal(ctx.bulk.len, 0);
+    assert_int_equal(ctx.header_added, 0);
+    assert_int_equal(ctx.events, 0);
+    assert_int_equal(ctx.drop, 0);
+    assert_int_equal(ctx.split_rc, 0);
+    // The turn reached the engine although nothing is left to send.
+    assert_true(batch_was_sent(&ctx));
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_split_full_batch_leaves_a_batch_below_the_cap(void **state) {
+    dispatch_ctx_t ctx = {.agent_id = "7", .cli = (uhttp_client_t *)0x1, .max_events = 3};
+    fill_batch(&ctx, 2);
+    const size_t len = ctx.bulk.len;
+
+    split_full_batch(&ctx);
+
+    assert_int_equal(ctx.batches_sent, 0);
+    assert_int_equal(ctx.bulk.len, len);
+    assert_int_equal(ctx.events, 2);
+
+    bulk_free(&ctx.bulk);
+}
+
+void test_split_full_batch_never_splits_without_a_cap_or_a_client(void **state) {
+    dispatch_ctx_t no_cap = {.agent_id = "7", .cli = (uhttp_client_t *)0x1};
+    fill_batch(&no_cap, 2);
+    split_full_batch(&no_cap);
+    assert_int_equal(no_cap.batches_sent, 0);
+    assert_int_equal(no_cap.events, 2);
+    bulk_free(&no_cap.bulk);
+
+    dispatch_ctx_t no_client = {.agent_id = "7", .max_events = 1};
+    fill_batch(&no_client, 2);
+    split_full_batch(&no_client);
+    assert_int_equal(no_client.batches_sent, 0);
+    assert_int_equal(no_client.events, 2);
+    bulk_free(&no_client.bulk);
+}
+
+void test_split_full_batch_drops_the_rest_of_the_turn_when_the_post_fails(void **state) {
+    dispatch_ctx_t ctx = {.agent_id = "7", .cli = (uhttp_client_t *)0x1, .max_events = 2};
+    fill_batch(&ctx, 2);
+
+    expect_function_call(__wrap_uhttp_client_reset_headers);
+    will_return(__wrap_uhttp_client_reset_headers, 0);
+    expect_function_call(__wrap_uhttp_client_add_header);
+    expect_string(__wrap_uhttp_client_add_header, header_line, "X-Wazuh-Agent-Id: 007");
+    will_return(__wrap_uhttp_client_add_header, 0);
+    will_return(__wrap_uhttp_post, NULL);
+    will_return(__wrap_uhttp_post, 7);
+    will_return(__wrap_uhttp_post, 0);
+
+    split_full_batch(&ctx);
+
+    assert_int_equal(ctx.split_rc, 7);
+    assert_int_equal(ctx.drop, 1);
+    assert_int_equal(ctx.batches_sent, 0);
+    assert_false(batch_was_sent(&ctx));
+
+    // The events that follow in the turn are not sent: each is counted as failed and added to the drop
+    // report (inside its window here, so no line yet).
+    const time_t last = atomic_load(&s_engine_drop_log.last);
+    const size_t pending = atomic_load(&s_engine_drop_log.pending);
+    const time_t since = atomic_load(&s_engine_drop_log.since);
+    atomic_store(&s_engine_drop_log.last, 1000);
+    atomic_store(&s_engine_drop_log.pending, 0);
+    atomic_store(&s_engine_drop_log.since, 0);
+
+    for (size_t i = 0; i < 3; i++) {
+        evt_item_t *event = calloc(1, sizeof(*event));
+        assert_non_null(event);
+        event->raw = strdup("test event");
+        assert_non_null(event->raw);
+        event->len = strlen(event->raw);
+        expect_value(__wrap_time, time, NULL);
+        will_return(__wrap_time, 1010);
+        expect_function_call(__wrap_rem_inc_recv_events_failed);
+        rr_collect_one(event, &ctx);
+    }
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 3);
+
+    // With the batch that failed, the whole turn is in the report.
+    for (size_t i = 0; i < 2; i++) {
+        expect_value(__wrap_time, time, NULL);
+        will_return(__wrap_time, 1010);
+        expect_function_call(__wrap_rem_inc_recv_events_failed);
+    }
+    count_failed_batch(&ctx);
+    assert_int_equal(atomic_load(&s_engine_drop_log.pending), 5);
+
+    atomic_store(&s_engine_drop_log.last, last);
+    atomic_store(&s_engine_drop_log.pending, pending);
+    atomic_store(&s_engine_drop_log.since, since);
+    bulk_free(&ctx.bulk);
+}
+
 /* batch_was_sent: after flush_batch, only a batch that reached uhttp_post counts as an engine answer */
 
 void test_batch_was_sent_is_false_for_an_empty_batch(void **state) {
@@ -5821,6 +6704,10 @@ int main(void)
         cmocka_unit_test(test_HandleSecureMessage_udp_decrypt_fail),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_control_msg_succes),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock),
+        cmocka_unit_test(test_HandleSecureMessage_event_frame_binds_the_session),
+        cmocka_unit_test(test_HandleSecureMessage_event_frame_of_a_closed_connection_binds_nothing),
+        cmocka_unit_test(test_close_agent_sock_leaves_a_socket_that_changed_hands),
+        cmocka_unit_test(test_handle_incoming_data_from_tcp_socket_already_closed),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock_2),
         cmocka_unit_test(test_HandleSecureMessage_upgrade_ack_success_forwarded),
         cmocka_unit_test(test_HandleSecureMessage_upgrade_ack_missing_dependency_forwarded),
@@ -5842,6 +6729,51 @@ int main(void)
             test_handle_new_tcp_connection_socket_fail_err, setup_new_tcp, teardown_new_tcp),
         cmocka_unit_test_setup_teardown(
             test_handle_new_tcp_connection_refused_at_unauthenticated_cap, setup_new_tcp, teardown_new_tcp),
+        // Tests the descriptor reserve and the legacy TCP listener pause
+        cmocka_unit_test_setup_teardown(test_rem_set_descriptor_reserve_default, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_rem_set_descriptor_reserve_small_limit, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_rem_set_descriptor_reserve_capped_at_half_the_limit, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_rem_set_descriptor_reserve_unknown_limit, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_closed_at_descriptor_ceiling, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_below_descriptor_ceiling, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_ceiling_refusal_within_window_not_reported, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_ceiling_refusal_reported_when_clock_steps_back, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_reap_unauthenticated_connections_reports_pending_ceiling_refusals, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_emfile_pauses_listener, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_enfile_pauses_listener, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_emfile_report_is_throttled, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_emfile_delete_fails, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_emfile_reported_when_clock_steps_back, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_reports_recovery_after_pause, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(test_handle_new_tcp_connection_recovery_report_clamps_negative_duration,
+                                        setup_descriptor,
+                                        teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_recovery_report_is_throttled, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_handle_new_tcp_connection_recovery_reported_before_ceiling_refusal, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_reap_unauthenticated_connections_resumes_paused_listener, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_reap_unauthenticated_connections_retries_listener_until_added, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_reap_unauthenticated_connections_listener_already_registered, setup_descriptor, teardown_descriptor),
+        cmocka_unit_test_setup_teardown(
+            test_reap_unauthenticated_connections_reports_pending_accept_failures, setup_descriptor, teardown_descriptor),
         // Tests reap_unauthenticated_connections
         cmocka_unit_test(test_reap_unauthenticated_connections_closes_expired),
         cmocka_unit_test(test_reap_unauthenticated_connections_none_expired),
@@ -5932,6 +6864,10 @@ int main(void)
         cmocka_unit_test(test_flush_batch_sends_after_setting_the_identity_header),
         cmocka_unit_test(test_flush_batch_discards_and_counts_when_the_header_fails),
         cmocka_unit_test(test_flush_batch_skips_a_dropped_batch),
+        cmocka_unit_test(test_split_full_batch_sends_and_starts_a_new_batch),
+        cmocka_unit_test(test_split_full_batch_leaves_a_batch_below_the_cap),
+        cmocka_unit_test(test_split_full_batch_never_splits_without_a_cap_or_a_client),
+        cmocka_unit_test(test_split_full_batch_drops_the_rest_of_the_turn_when_the_post_fails),
         // Tests batch_was_sent
         cmocka_unit_test(test_batch_was_sent_is_false_for_an_empty_batch),
         cmocka_unit_test(test_batch_was_sent_is_false_for_a_dropped_batch),

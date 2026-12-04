@@ -2,7 +2,7 @@
 
 `remoted` embeds a self-contained C++ module (`remoted_module`) that runs an **HTTPS listener** on
 port `1517`. This is the agent-manager transport in 5.0: a 5.x agent enrolls, reports and receives
-work over it exclusively. The classic AES-encrypted TCP/UDP channel on port `1514` still exists, but
+work over it exclusively. The classic encrypted (AES or Blowfish) TCP/UDP channel on port `1514` still exists, but
 only to keep serving 4.x agents, and only while `<remote><legacy>` is present and enabled: an absent
 `<legacy>` block leaves it off, but the installer writes `<enabled>yes</enabled>`, so an installed
 manager listens on `1514` until an operator turns it off — see
@@ -370,7 +370,8 @@ deliberately coarser than the manager's own diagnosis (which stays in its log an
 
 On a cluster, `unknown_agent` can also be **transient**: a worker answers it for an agent enrolled a
 few seconds earlier (on the master, or forwarded by any node), until the new `client.keys` reaches
-that worker through the cluster's integrity sync — typically 10 to 35 seconds (20-35 seconds observed on a two-node cluster). An agent
+that worker through the cluster's integrity sync, which each worker starts every 9 seconds
+(`intervals.worker.sync_integrity` in `framework/wazuh/core/cluster/cluster.json`). An agent
 that lands on such a worker right after enrolling (for example behind a round-robin load balancer)
 recovers on its own once the key has arrived — by retrying, or, where it took the answer for the loss
 of its identity, by enrolling again; nothing has to be done on the manager.
@@ -389,6 +390,7 @@ Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 | `Content-Encoding` present but not (case-insensitively) `zstd`, an empty value included                                                                                                 | `415` | `Unsupported Content-Encoding`              |
 | `Content-Encoding: zstd`, but the body isn't a valid/complete zstd frame                                                                                                                | `400` | `Malformed compressed body`                 |
 | Engine rejects an H line that repeats `wazuh`, `wazuh.agent` or `wazuh.agent.id` (names compared after JSON unescaping)                                                                                        | `400` | `Invalid event batch`                       |
+| Engine rejects an H line with a dotted member name that reaches `wazuh.*`: a root member whose first segment is `wazuh` (`"wazuh.agent.id"`), or a dotted name anywhere inside `wazuh` (`"agent.id"`)        | `400` | `Invalid event batch`                       |
 | Engine rejects payload's `wazuh.agent.id` (H line) missing/malformed/non-numeric, `wazuh` or `wazuh.agent` not an object, or not byte-for-byte equal to the authenticated `agent-id` (zero padding included)  | `400` | `Invalid event batch`                       |
 | Missing literal `H ` prefix or H-line slice exceeds 8 KiB | `400` | `Invalid event batch` |
 | Downstream rejected the batch (bad H/E)                                                                                                                                                 | `400` | `Invalid event batch`                       |
@@ -396,8 +398,9 @@ Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 | Endpoint handler raised an unexpected error                                                                                                                                             | `500` | `Internal server error`                     |
 | `verification_mode full` and the client certificate does not carry the connecting peer's address                                                                                       | `403` | `Client certificate does not match the peer address` |
 
-A path that matches no route is answered `404` with `{"error":"not_found"}` (no `code`) and the
-connection is closed. The `429` bodies of the rate-limited routes are documented with each route.
+A path that matches no route, or a known path with a method it is not registered for (no route
+answers `405`), is answered `404` with `{"error":"not_found"}` (no `code`) and the connection is
+closed. The `429` bodies of the rate-limited routes are documented with each route.
 
 Before forwarding, remoted checks only the literal `H ` prefix and the 8 KiB limit on the
 following bytes before the first LF (or end of body). It does not parse JSON. A missing prefix or
@@ -420,6 +423,12 @@ resolving onto the real one. Such a field may reach the ingested event; it is in
 index template rejects it. A conforming agent is unaffected either way — the protocol has always
 specified one occurrence of each field (see [Event protocol](event-protocol.md#rules)).
 
+Dotted member names are refused for a different reason: the manager treats a member name as an
+opaque string, but the indexer expands `a.b` into a field path. A root member `"wazuh.agent.id"`, or
+`"agent.id"` inside `wazuh`, would pass the nested identity check and then be indexed as a second
+value of the very field it protects, so a dotted name that can expand into `wazuh.*` is refused with
+the same `400`. Dotted names anywhere else expand only below their own object and are left alone.
+
 Requests larger than the 10 MiB transport cap are dropped at the TLS/HTTP layer (the connection is
 closed) before authentication runs, so they never receive a clean `413`.
 
@@ -436,7 +445,8 @@ Rate limiting is a **separate** mechanism and answers **`429 Too Many Requests`*
 `Retry-After`. It applies to the two routes no credential can gate, `POST /enroll` and
 `GET /cacerts`, and only to those: every other route is already bounded by what the presented agent
 key permits. The bucket belongs to the **endpoint** (`POST /enroll` has two of the same rate, one
-for requests that verified a password or enrollment token and one for the rest), so the configured
+for requests that verified a password or an enrollment token with uses left, and one for the rest),
+so the configured
 rate is a ceiling for every caller of this node rather than an allowance per agent — one client
 asking fast enough can consume the route's budget. See
 [the `remote.https` rate options](configuration.md#rate-limits-of-the-unauthenticated-routes)
@@ -643,8 +653,8 @@ the throttled log line can only sample:
 | Deferred-work slots exhausted | `remoted.max_deferred_requests` | `remoted.forwarder.deferred.rejected.total` (+ `deferred.inflight` vs `deferred.capacity`) |
 | Closed connection(s) that did not complete the TLS handshake in time | `remoted.http_read_timeout` — usually a client holding connection slots without speaking TLS, not a setting to raise | `remoted.server.handshake.timeouts.total` (+ `connections.handshaking`) |
 | Refused connection(s): too many TLS handshakes in progress from one address | `remoted.max_handshakes_per_source` | `remoted.server.handshake.rejected_per_source.total` |
-| Timed out connecting to / sending to / waiting for the downstream service | `remoted.downstream_connect_timeout`, `_write_timeout`, `_response_timeout` | `remoted.forwarder.error.connect_timeout` / `.write_timeout` / `.response_timeout` |
-| Downstream response exceeded the configured cap | `remoted.downstream_max_response_body_size` | `remoted.forwarder.error.response_too_large` |
+| Downstream call to the `<service>` failed (`connect_timeout` / `write_timeout` / `response_timeout`) | `remoted.downstream_connect_timeout`, `_write_timeout`, `_response_timeout` (on `/stateful`, `remoted.downstream_stateful_response_timeout`) | `remoted.forwarder.error.connect_timeout` / `.write_timeout` / `.response_timeout` |
+| Downstream call to the `<service>` failed (`response_too_large`) | `remoted.downstream_max_response_body_size` | `remoted.forwarder.error.response_too_large` |
 | Tokens outside the accepted time window (agent clock drift) | `remoted.jwt_max_age`, `remoted.jwt_clock_skew` | `remoted.auth.reject.clock_skew` |
 | Body exceeded the authenticated-body cap (413) | `remoted.auth_max_body_size` (wire body, compressed or not), `remoted.auth_max_decoded_body_size` (zstd output; on `/stateful`, `remoted.max_inflight_bytes_per_agent`), or `remoted.max_inflight_bytes` (zstd decoding memory) | `remoted.auth.reject.body_too_large` |
 | One agent already held its share (503) | `remoted.max_requests_per_agent` or `remoted.max_inflight_bytes_per_agent` — but investigate the agent first; an honest one never reaches the defaults | `remoted.auth.reject.agent_busy` |
@@ -676,8 +686,7 @@ Seven more that are not about tuning:
   still missing the file past that window, or a master hitting this path at all, still warns.
 - **`Rejected N /enroll request(s) with an invalid or missing credential <period> (latest from <address>:
   <class>).`** (WARNING) counts `POST /enroll` requests refused for their credential: no or a malformed
-  bearer, a wrong enrollment password, an unknown agent, or an unknown, expired or revoked enrollment
-  token. Not counted: a malformed request (`protocol-version`, body size, `Content-Encoding`), a
+  bearer, a wrong enrollment password, or an unknown, expired or revoked enrollment token. Not counted: a malformed request (`protocol-version`, body size, `Content-Encoding`), a
   manager-side fault, and a bearer whose signature verified but whose time or identity claims were
   refused (that peer holds the credential; clock skew has its own warning). The line is throttled: it is
   logged on the first such rejection, then on the first one after at least 90 seconds. `N` counts every
@@ -729,7 +738,8 @@ HTTP, socket resets, and breaches of the `remoted.http_max_*` limits) are logged
 oversized URL, header or header count, a request carrying both `Content-Length` and
 `Transfer-Encoding`, or a bare-LF line ending closes the connection with no `400` or `431`. They are
 not surfaced by default because these are per-connection events driven overwhelmingly by
-client behavior — a portscanner, or negative-test traffic like `tools/send_stateless.py --all` — not
+client behavior — a portscanner, or negative-test traffic like
+`src/remoted/remoted_module/tools/send_stateless.py --all` — not
 a manager-side problem, so they are not logged unthrottled at warning/error level the way
 `max_inflight_bytes`/`max_deferred_requests` exhaustion or a genuine startup failure are. The one
 exception, the HTTPS server failing to bind, is already covered above.
@@ -739,7 +749,8 @@ exception, the HTTPS server failing to bind, is already covered above.
 The `/control` endpoint manages agent lifecycle events and periodic keepalive for 5.x agents,
 replacing the legacy TCP-based control messages (`#!-agent startup`, `#!-agent shutdown`) used by
 4.x agents. It handles three message types: **startup** (agent initial connection), **notify**
-(periodic keepalive every 10 seconds), and **shutdown** (clean agent disconnection).
+(periodic keepalive, every 10 seconds with the agent's default `notify_time`), and **shutdown**
+(clean agent disconnection).
 
 ### Message types
 
@@ -794,9 +805,11 @@ manager built it, so an operator who raises one of those options sees the new va
 `startup` response after restarting the manager, and a limit renamed or added there appears here with
 no change to this endpoint.
 
-**Version rejection.** `startup` is the only message whose `version` is validated — `notify`
-deliberately skips the check to keep the hot path fast. A rejection also writes
-`status_code = invalid_version` to global.db, and answers one of two statuses:
+**Version rejection.** `startup` validates the `version` in full. A `notify` that carries a malformed
+one, or one that is not a string, is answered `400` `invalid_version` with nothing written; a `notify`
+without a version (absent, `null` or empty) is accepted and leaves the stored version as it is. Whether
+a version is too high is decided on `startup` only. A `startup` rejection also writes `status_code = invalid_version` to
+global.db, and answers one of two statuses:
 
 | Cause | HTTP | wazuh-db `version` column |
 | --- | --- | --- |
@@ -813,7 +826,7 @@ change on the agent's side.
 
 #### Notify (keepalive)
 
-Sent every 10 seconds. The agent includes metadata (version) and optionally host information
+Sent every 10 seconds by default (the agent's `notify_time`). The agent includes metadata (version) and optionally host information
 (hostname, architecture, IP, OS details). The manager calculates two hashes, queries task-manager for
 pending tasks, and returns the hashes along with any tasks.
 
@@ -875,8 +888,9 @@ sends a new `startup` request; if `config_hash` differs, it downloads the new `m
 resource when the response carries no token.
 
 The response also carries `vd_feed_offset`: this node's current Vulnerability Detection feed
-offset (0 if the feed has never completed an update, or if the VD module is temporarily
-unreachable — see [Scan endpoint](#scan-endpoint-post-scanvd) below). It is **omitted** while the
+offset (0 if the feed has never completed an update; while the VD module is unreachable, the last
+offset this node obtained from it, or 0 if it never obtained one — see
+[Scan endpoint](#scan-endpoint-post-scanvd) below). It is **omitted** while the
 module is disabled (`<vulnerability-detection><enabled>no</enabled>`): a disabled module refuses
 every scan, and an agent that receives no offset requests none. The agent
 persists the highest offset it has seen; when a fresh notify reports a strictly higher offset than
@@ -923,12 +937,13 @@ update), which had no equivalent once agent-manager connections became stateless
 }
 ```
 
-Every field above is **always present**, `tasks` included — it is an empty array when the manager has
+Every field above except `vd_feed_offset` (omitted while the VD module is disabled, see above) is
+**always present**, `tasks` included — it is an empty array when the manager has
 no work to hand over, never an absent key. `config_hash` is likewise always a string: when the agent's
 selector resolves to no `merged.mg`, or the file cannot be hashed, the manager sends the literal `"0"`
 rather than omitting the field or sending an empty string. `config_token` is always a **non-empty**
-string, including in that unresolved case — the agent still needs something to name on `/download`,
-and the next notify re-triggers the attempt.
+string, including in that unresolved case (`default` when the agent's group list is empty) — the
+agent still needs something to name on `/download`, and the next notify re-triggers the attempt.
 
 **`ca_generation` is present too, but it is the one field whose value may be
 `null`, and it is not interchangeable across its three states.** It carries the generation the CA bundle
@@ -1029,7 +1044,7 @@ Control-specific conditions:
 | Malformed JSON body                        | `400` | `invalid_json`         |
 | Invalid agent ID format (defensive: the ID comes from the verified `kid`, so a client cannot reach it) | `400` | `invalid_agent_id`     |
 | Unknown message type                       | `400` | `unknown_message_type` |
-| Malformed agent version (startup only)     | `400` | `invalid_version`      |
+| Malformed agent version (startup; notify when it carries one) | `400` | `invalid_version`      |
 | Agent version higher than allowed (startup only) | `409` | `invalid_version` |
 | `host` block invalid (notify only): `host` or `host.os` not an object, a `host`/`host.os` field not a string, or a string over its bound (hostname 255, ip 45, the others 128 bytes); an absent or `null` field is accepted | `400` | `invalid_host_info` |
 | wazuh-db unavailable (get groups)          | `503` | `dependency_unavailable` |
@@ -1237,8 +1252,8 @@ apart by their header's `kid`:
   manager's own check passed, is refused with `403` and `authd`'s code (see Error handling).
 
   A **re-enrollment** bearer keeps the agent's id: on success `authd` rotates that agent's key and
-  re-enrollment secret in place — same `id`, no removal, no deletion task, no indexer purge — and the
-  response carries the new pair. The same `remoted.jwt_max_age` / `remoted.jwt_clock_skew` window
+  re-enrollment secret in place — same `id`, same groups, no removal, no deletion task, no indexer
+  purge — and the response carries the new pair. The same `remoted.jwt_max_age` / `remoted.jwt_clock_skew` window
   applies; `authd` reads the same two internal options.
 
   A token of either profile presented to the other's verifier is rejected on its header set before
@@ -1308,7 +1323,7 @@ replay store either: a captured token could be replayed inside its window, bound
 | --- | --- | --- |
 | `name` | yes | 2-128 chars, no leading `.`, charset `[A-Za-z0-9._-]` only — `OS_IsValidName()`, the same rule the legacy port-1515 path applies, so both enrollment paths accept exactly the same names. `authd`'s local socket separately enforces a looser *storage-safety* floor (no whitespace/control bytes, no leading `#`/`!`, ≤128 chars) for all of its callers, the API included; this endpoint holds the tighter line itself rather than relying on that floor. |
 | `version` | yes | Must be well formed — an optional `v`/`V`, one to four dot-separated numbers and an optional `-`/`+` suffix of letters, digits, `.` and `-`, 64 bytes at most — or the answer is `400` (port 1515 answers `ERROR: Invalid version` to the same values). Rejected if its major or minor is higher than the manager's (a higher patch alone is accepted, as on port 1515) unless `authd`'s own `<auth><agents><allow_higher_versions>` is `yes` (not `remote`'s, which governs `/control`; this keeps `/enroll` in step with port 1515) — `authd`'s local socket performs no version check of its own, so this endpoint enforces it. |
-| `groups` | no | Comma-separated, forwarded unchanged; `authd` drops repeated names. A list that names no group (`""`, `","`) is the same as no `groups` field: the agent joins `default`. Empty members next to real names (`"default,"`, `",default"`) are accepted and the agent's groups are recorded without them, whereas port 1515 refuses such a `G:` with `ERROR: Invalid group name`, and refuses an empty `G:''` too (`ERROR: Invalid group name: Empty Group`) where this endpoint treats `""` as no groups. |
+| `groups` | no | Comma-separated, forwarded unchanged; `authd` drops repeated names. Applied by a first enrollment only: a re-enrollment keeps the groups of the agent's record and ignores this field. A list that names no group (`""`, `","`) is the same as no `groups` field: the agent joins `default`. Empty members next to real names (`"default,"`, `",default"`) are accepted and the agent's groups are recorded without them, whereas port 1515 refuses such a `G:` with `ERROR: Invalid group name`, and refuses an empty `G:''` too (`ERROR: Invalid group name: Empty Group`) where this endpoint treats `""` as no groups. |
 | `ip` | no | The grammar port 1515 accepts: an IPv4 or IPv6 address, optionally a network — `/<prefix>`, or for IPv4 a dotted mask (`10.5.0.0/255.255.0.0`) that is forwarded as its prefix length (`10.5.0.0/16`), the form the registry records either way. An empty prefix (`10.0.0.0/`), a prefix past 32/128, a non-contiguous mask and a leading `!` are `400`, and port 1515 refuses the same values (`ERROR: Invalid IP`). A full-length mask (`/32`, `/128`) names a single host: it is registered as the bare address, answered in that form, and refused with `409` when another agent already holds that address, exactly like the bare spelling. Networks (`10.5.0.0/16`) are never duplicates of one another, overlapping or identical, and a host is never a duplicate of a network: an agent registered as `10.5.0.0` (or any other address in that range) is accepted next to one registered as `10.5.0.0/16`. Port 1515 applies the same rules. Or one of two sentinels: `any` (no override), or `src` — mirrors legacy port 1515's own wire sentinel (an agent configured with its own client-side `use_source_ip` sends this instead of a literal address); see IP resolution below. |
 | `key_hash` | no | Opaque hash of the agent's current key, if it has one — drives `authd`'s force/key-mismatch decision, same as port 1515's `K:` field. |
 
@@ -1367,7 +1382,7 @@ agent. It is handed out exactly once per enrollment; each successful re-enrollme
 | `authd` refused a caller-supplied key or id (9019/9020) | `400` | unreachable from `/enroll` (self-enrollment never sends a key or an id); mapped for completeness |
 | Any other `authd` error code | `500` | Passed through with `authd`'s own code and message. |
 | `authd` `max_agents` reached (9013) | `503` | Server-wide capacity condition, not a rate limit — that one is the `429` row below. |
-| Endpoint rate limit exceeded | `429` | Decided by remoted after the request passed its own checks (credential, body, version) and before `authd` is contacted, from the bucket of what the request proved: a verified password or enrollment token, or not (a re-enrollment, or no credential). Carries `Retry-After` in whole seconds. Each ceiling is node-wide, so during a mass enrollment many agents can see this at once; each retries with its own backoff. See [`https.enroll_rate_limit`](configuration.md#httpsenroll_rate_limit). |
+| Endpoint rate limit exceeded | `429` | `{"error":{"code":0,"message":"Enrollment is rate limited on this manager, retry later"}}`. Decided by remoted after the credential check and before `authd` is contacted, from the bucket of what the request proved: a verified password or enrollment token with uses left is charged after its body and version checks; anything else (a re-enrollment, no credential, a token the replica counts as exhausted) is charged right after the credential check, before the body is decoded. Carries `Retry-After` in whole seconds. Each ceiling is node-wide, so during a mass enrollment many agents can see this at once; each retries with its own backoff. See [`https.enroll_rate_limit`](configuration.md#httpsenroll_rate_limit). |
 | Re-enrollment already in progress (9030) | `409` | Retry after the pending rotation is committed; no second rotation is performed. |
 | Identity transition could not be recorded (9031) | `503` | No credential is handed out. See [journal admission and recovery limitations](../authd/architecture.md#the-identity-journal). |
 | Worker rejected the request (9015), or its forward to the master failed (9016) | `503` | Only reachable via the local-socket bridge — see [Authd's local socket protocol](../authd/README.md#local-socket-enrollment-protocol). |
@@ -1477,10 +1492,12 @@ Containment differs per type, by design. For `config` the path is built from the
 derived, each validated by the function that `config_hash` also uses (no `/`, and neither `.` nor
 `..`); a `resource_id` the agent sends is only compared with the selector and never reaches a path.
 A multigroup selector is hashed, never joined. The `wpk` type *does* join the filename into a path,
-so there its grammar is the boundary: with no separator admitted, the joined path has exactly one
-component below its base directory, and the open is `O_NOFOLLOW` so that component cannot be a
-symlink. Loosening either grammar would break that and require a `realpath()` containment check
-instead.
+so there its grammar is the boundary: with no separator admitted, the agent's input is exactly one
+path component below its base directory. The open is `O_NOFOLLOW`, which covers only the final
+component: for a WPK that is the agent's filename, so it cannot be a symlink; for a single group it
+is the manager-owned `merged.mg`, so a symlinked `<group>` directory would be followed (planting one
+takes write access to `/etc/wazuh-manager/shared`). Loosening either grammar would break that and
+require a `realpath()` containment check instead.
 
 ### Responses
 
@@ -1658,7 +1675,9 @@ the downstream body to a fixed local message.
 > `dynamic: strict_allow_templates`. A module, metric or key the template does not declare under
 > `wazuh.agent.statistics` or `wazuh.agent.configuration.content` is mapped by a dynamic template from
 > the type of its first value (object, boolean, long, double, or `keyword` for a string), so an
-> agent-side addition needs no change to this endpoint, and none in the index template. A key outside
+> agent-side addition needs no change to this endpoint, and none in the index template. This is by
+> design: neither remoted nor the sync server restricts the module names or keys an agent reports, and
+> every key mapped this way counts against the field limit of an index all agents share. A key outside
 > those paths, or a value whose type conflicts with the existing mapping, makes the indexer reject the
 > whole document, and the previous one stays. Watch the sync server's own metrics rather than the
 > agent's response to confirm ingestion.
@@ -1754,8 +1773,7 @@ evaluation itself (`cert_expiry_days`, negative once expired, and `ca_matches_le
 [Metrics](metrics.md#tls-listener-certificate--remotedservertls).
 
 ## Testing
-
-`src/remoted/remoted_module/tools/send_stateless.py` mints the `wazuh-agent+jwt` bearer and sends
+ `src/remoted/remoted_module/tools/send_stateless.py` mints the `wazuh-agent+jwt` bearer and sends
 `POST /stateless` requests the way the manager verifies them (shared `wire_jwt.py`, pure Python
 standard library, key read from `client.keys`; `python3 wire_jwt.py --self-test` reproduces the frozen
 vectors). Requires `pip install -r requirements.txt` (in the same `tools/` directory).

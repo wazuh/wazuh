@@ -667,10 +667,14 @@ if [ $1 = 0 ]; then
     fi
   }
 
-  # Check if anti-tampering is enabled
-  if check_anti_tampering; then
-    validate_uninstall
-  fi
+  # Check if anti-tampering is enabled, falling back to the configuration files if agentd cannot tell
+  case "$(%{_localstatedir}/bin/wazuh-agentd --uninstall-check)" in
+    yes) validate_uninstall ;;
+    no) ;;
+    *) if check_anti_tampering; then
+         validate_uninstall
+       fi ;;
+  esac
 
   # Stop the services before uninstall the package
   # Check for systemd

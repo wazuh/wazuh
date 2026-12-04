@@ -143,6 +143,8 @@ class IngestLimitsTest : public ::testing::TestWithParam<LimitsCase>
 constexpr auto MAX_BODY_KEY = "analysisd.server_enriched_events_max_body_bytes";
 constexpr auto MAX_CONNECTIONS_KEY = "analysisd.server_enriched_events_max_connections";
 constexpr auto MAX_INFLIGHT_KEY = "analysisd.server_enriched_events_max_inflight_bytes";
+constexpr auto MAX_EVENTS_PER_BATCH_KEY = "analysisd.server_enriched_events_max_events_per_batch";
+constexpr auto MAX_EVENT_BYTES_KEY = "analysisd.server_enriched_events_max_event_bytes";
 } // namespace
 
 TEST_P(IngestLimitsTest, ValidatesEachRangeNamingTheKey)
@@ -171,15 +173,24 @@ INSTANTIATE_TEST_SUITE_P(
     ::testing::Values(
         // Valid: the defaults, every minimum, every maximum.
         LimitsCase {"Defaults", IngestLimits {}, ""},
-        LimitsCase {"Minimums", IngestLimits {32 * MIB, 16, 32 * MIB}, ""},
-        LimitsCase {"Maximums", IngestLimits {1024 * MIB, 65536, 8192 * MIB}, ""},
+        LimitsCase {"Minimums", IngestLimits {32 * MIB, 16, 32 * MIB, 1, 65536}, ""},
+        LimitsCase {"Maximums", IngestLimits {1024 * MIB, 65536, 8192 * MIB, 1024 * 1024, 1024 * MIB}, ""},
         // One value just out of its range; the error names that option.
         LimitsCase {"BodyBelowMinimum", IngestLimits {32 * MIB - 1, 1024, 256 * MIB}, MAX_BODY_KEY},
         LimitsCase {"BodyAboveMaximum", IngestLimits {1024 * MIB + 1, 1024, 2048 * MIB}, MAX_BODY_KEY},
         LimitsCase {"ConnectionsBelowMinimum", IngestLimits {64 * MIB, 15, 256 * MIB}, MAX_CONNECTIONS_KEY},
         LimitsCase {"ConnectionsAboveMaximum", IngestLimits {64 * MIB, 65537, 256 * MIB}, MAX_CONNECTIONS_KEY},
         LimitsCase {"InFlightBelowBodyCap", IngestLimits {64 * MIB, 1024, 64 * MIB - 1}, MAX_INFLIGHT_KEY},
-        LimitsCase {"InFlightAboveMaximum", IngestLimits {64 * MIB, 1024, 8192 * MIB + 1}, MAX_INFLIGHT_KEY}),
+        LimitsCase {"InFlightAboveMaximum", IngestLimits {64 * MIB, 1024, 8192 * MIB + 1}, MAX_INFLIGHT_KEY},
+        LimitsCase {"NoEventsPerBatch", IngestLimits {64 * MIB, 1024, 256 * MIB, 0, MIB}, MAX_EVENTS_PER_BATCH_KEY},
+        LimitsCase {"EventsPerBatchAboveMaximum",
+                    IngestLimits {64 * MIB, 1024, 256 * MIB, 1024 * 1024 + 1, MIB},
+                    MAX_EVENTS_PER_BATCH_KEY},
+        LimitsCase {
+            "EventBytesBelowMinimum", IngestLimits {64 * MIB, 1024, 256 * MIB, 65536, 65535}, MAX_EVENT_BYTES_KEY},
+        LimitsCase {"EventBytesAboveTheBodyCap",
+                    IngestLimits {64 * MIB, 1024, 256 * MIB, 65536, 64 * MIB + 1},
+                    MAX_EVENT_BYTES_KEY}),
     [](const ::testing::TestParamInfo<LimitsCase>& info) { return std::get<0>(info.param); });
 
 // The transport's 503 lines name the settings an operator raises: the byte budget and the connection cap.

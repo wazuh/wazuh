@@ -204,6 +204,20 @@ and the Server API (node lists, health, distributed API requests), and by `wazuh
 enrollment, group assignment). If the socket cannot be reached, the C daemons retry 10 times, one
 second apart.
 
+On the master, `wazuh-manager-clusterd` hands each forwarded request to its own
+`wazuh-manager-authd` or `wazuh-manager-remoted`, one request at a time, and keeps serving the rest
+of the cluster while that daemon answers. It waits for the answer for up to 600 seconds, or only
+until the enrollment's deadline when the request carries one. Past that, the worker receives an
+error (`1014`), and the forwarding daemon retries the same way. A slow daemon
+on the master delays only the forwarded requests queued behind it.
+
+Only an enrollment through `POST /enroll` carries a deadline. Past it, the master's `authd` refuses
+the request, so a retry never applies it twice. An agent removal, an enrollment through port 1515
+and a group assignment carry none. The worker gives up on those after the same 600 seconds, and
+because its wait started earlier, it may retry while the first copy is still waiting in the
+master's daemon. Once that daemon answers again it receives both copies, so the guarantee above
+does not cover these requests.
+
 ---
 
 ## The daemon
@@ -216,7 +230,7 @@ command-line options, for running it by hand:
 | `-f` | Run in the foreground |
 | `-d` | Enable debug messages; repeat (`-dd`) for more verbosity |
 | `-V` | Print the version and exit |
-| `-r` | Run as root instead of dropping privileges to `wazuh-manager` |
+| `-r` | Run as root instead of dropping privileges to `wazuh-manager`. `wazuh-manager-control` only acts on processes that run as `wazuh-manager`: `status` reports a daemon started this way as not running and `stop` leaves it running (`<daemon>: Process <pid> does not run as wazuh-manager, left running.`), so stop it by hand |
 | `-t` | Read and check the cluster configuration, then exit (`0` when valid, `1` otherwise). A valid configuration prints nothing; a refused one prints `ERROR: <reason>` on standard error (schema violations read `ERROR: Error 3006 - Error reading cluster configuration: ...`, a bad `nodes` entry `Error 3004`), and also writes it to `logs/cluster.log` only when the file checked is the live configuration (a copy named with `-c` reports refusals on standard error only; a non-fatal warning, such as more than one `<node>`, is written to the live `logs/cluster.log` even for a copy) |
 | `-c <file>` | Configuration file to read the `<cluster>` section from (default `/etc/wazuh-manager/wazuh-manager.conf`) |
 | `-h` | Print the help and exit |
@@ -231,6 +245,12 @@ All cluster logs are written to `/var/wazuh-manager/logs/cluster.log`, in the fo
 `/var/wazuh-manager/logs/cluster/<YYYY>/<Mon>/cluster.log-<DD>.gz` (mode `0640`, directories
 `0750`); it is not rotated by the manager's log rotation task.
 
+At start, as root, the daemon gives an existing `cluster.log` to `wazuh-manager` with mode `0660` when the file
+belongs to root or already to `wazuh-manager`. A `cluster.log` that belongs to any other user is not taken over and
+the start is refused, `Error when trying to start the Wazuh cluster. Refusing a log file that belongs to another
+user (uid <n>): <path>` on the standard error (the journal under systemd). This happens, for example, to a log tree
+restored from a host where `wazuh-manager` has another uid: `chown wazuh-manager:wazuh-manager` the file.
+
 ---
 
 ## Inspecting the cluster: `cluster_control`
@@ -241,9 +261,9 @@ it works on any node (a worker forwards node and health queries to the master).
 | Option | Effect |
 |---|---|
 | `-l`, `--list-nodes` | List the connected nodes: name, type, version and address |
-| `-l -fn <node> [<node> …]` | List only the named nodes |
+| `-l -fn <node> [<node> …]`, `--filter-node` | List only the named nodes |
 | `-a`, `--list-agents` | List the agents: ID, name, IP, status and version |
-| `-a -fs <status> [<status> …]` | List only the agents with the given statuses: `active`, `disconnected`, `never_connected` or `pending` (`-fs` is accepted only with `-a`) |
+| `-a -fs <status> [<status> …]`, `--filter-agent-status` | List only the agents with the given statuses: `active`, `disconnected`, `never_connected` or `pending` (`-fs` is accepted only with `-a`) |
 | `-i`, `--health` | Show the last completed synchronizations of each connected worker |
 | `-i more` | Show the detailed health report of every node, the master included (the `Connected nodes (<n>)` count includes it): keep-alive, integrity check and sync, agent-info and agent-groups timings |
 | `-i -fn <node> [<node> …]` | Health of the named nodes only |

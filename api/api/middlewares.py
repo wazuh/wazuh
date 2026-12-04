@@ -14,6 +14,8 @@ import anyio
 
 from typing import Optional
 
+import h11
+
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import Response
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -28,6 +30,8 @@ from connexion.security import AbstractSecurityHandler
 from content_size_limit_asgi import ContentSizeLimitMiddleware
 
 from secure import Secure, ContentSecurityPolicy, XFrameOptions, Server
+
+from uvicorn.protocols.http.h11_impl import H11Protocol, STATUS_PHRASES
 
 from wazuh.core.exception import WazuhInternalError
 from wazuh.core.utils import get_utc_now
@@ -79,6 +83,8 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 # Error code of the authenticated request limit, and the scope `extensions` key recording which limit refused a request
 AUTHENTICATED_RATE_LIMIT_CODE = 6001
 RATE_LIMIT_CODE_KEY = 'wazuh_rate_limit_code'
+# Error code of a login refused because too many password checks are already waiting (`api.authentication.LoginGate`)
+LOGIN_QUEUE_FULL_CODE = 6006
 
 # Prefix length an IPv6 client is grouped by in the pre-authentication limiters
 CLIENT_IPV6_PREFIX = 64
@@ -144,7 +150,7 @@ def rate_limited(request: Request, code: int) -> MaxRequestsException:
     request : Request
         Request refused.
     code : int
-        Wazuh error code of the limit hit (6001 authenticated, 6005 unauthenticated).
+        Wazuh error code of the limit hit (6001 authenticated, 6005 unauthenticated, 6006 login queue).
 
     Returns
     -------
@@ -426,8 +432,12 @@ async def access_log(request: ConnexionRequest, response: Response, prev_time: t
         # exhausted) has no identity in the context, but it is an authenticated caller's: go by the limit hit.
         extensions = request.scope.get('extensions') if hasattr(request, 'scope') else None
         rate_limit_code = extensions.get(RATE_LIMIT_CODE_KEY) if isinstance(extensions, dict) else None
-        authenticated = log_body if rate_limit_code is None else rate_limit_code == AUTHENTICATED_RATE_LIMIT_CODE
-        warn_rate_limited(host, user, authenticated=authenticated)
+        if rate_limit_code == LOGIN_QUEUE_FULL_CODE:
+            warn_throttled(('login-queue', get_client_key(host)),
+                           f'Too many login attempts are being processed. IP: {host}.')
+        else:
+            authenticated = log_body if rate_limit_code is None else rate_limit_code == AUTHENTICATED_RATE_LIMIT_CODE
+            warn_rate_limited(host, user, authenticated=authenticated)
 
 
 def get_login_attempt_key(request: Request) -> tuple:
@@ -841,6 +851,14 @@ class CheckRateLimitsMiddleware(BaseHTTPMiddleware):
             if error_code := await charge_request(request, authenticated=False):
                 raise rate_limited(request, error_code)
             raise
+        except MaxRequestsException as exc:
+            # A login refused because the password checks are queued up was not authenticated either: it is
+            # charged like a failed one, so a client that keeps asking is refused by its own bucket.
+            if exc.ext.get('code') != LOGIN_QUEUE_FULL_CODE:
+                raise
+            if error_code := await charge_request(request, authenticated=False):
+                raise rate_limited(request, error_code)
+            raise rate_limited(request, LOGIN_QUEUE_FULL_CODE)
 
 
 class CheckAuthenticatedRateLimitMiddleware(BaseHTTPMiddleware):
@@ -1013,27 +1031,40 @@ class WazuhAccessLoggerMiddleware(BaseHTTPMiddleware):
         return response
 
 
-class SecureHeadersMiddleware(BaseHTTPMiddleware):
-    """Secure headers Middleware."""
+class SecureH11Protocol(H11Protocol):
+    """uvicorn h11 protocol whose parser-error 400 carries the server's default headers.
 
-    async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
-        """Check and modifies the response headers with secure package.
+    uvicorn prepends its default headers (`uvicorn.Config(headers=...)`, i.e. `secure_headers`) to every
+    response that goes through the ASGI cycle, but writes the 400 for a request h11 rejects straight to
+    the transport, before any ASGI call, with only its own two headers.
+    """
+
+    def send_400_response(self, msg: str) -> None:
+        """Send the 400 for a request the HTTP parser rejected.
+
+        Copy of `H11Protocol.send_400_response` (uvicorn 0.31.0) with the default headers prepended, as
+        `RequestResponseCycle.send()` does for every other response, and no 400 once our response has
+        started, where h11 refuses one.
 
         Parameters
         ----------
-        request : Request
-            HTTP Request received.
-        call_next :  RequestResponseEndpoint
-            Endpoint callable to be executed.
-
-        Returns
-        -------
-        Response
-            Returned response.
+        msg : str
+            Response body.
         """
-        resp = await call_next(request)
-        secure_headers.framework.starlette(resp)
-        return resp
+        if self.conn.our_state not in (h11.IDLE, h11.SEND_RESPONSE):
+            # h11 sends a Response only in IDLE or SEND_RESPONSE; past that, closing is all that is left.
+            self.transport.close()
+            return
+        headers = self.server_state.default_headers + [
+            (b"content-type", b"text/plain; charset=utf-8"),
+            (b"connection", b"close"),
+        ]
+        event = h11.Response(status_code=400, headers=headers, reason=STATUS_PHRASES[400])
+        self.transport.write(self.conn.send(event))
+        self.transport.write(self.conn.send(event=h11.Data(data=msg.encode("ascii"))))
+        self.transport.write(self.conn.send(event=h11.EndOfMessage()))
+        self.transport.close()
+
 
 class CheckExpectHeaderMiddleware(BaseHTTPMiddleware):
     """Middleware to check for the 'Expect' header in incoming requests."""
@@ -1187,7 +1218,6 @@ def setup_middlewares(app: AsyncApp):
     # below, which compare it with the login endpoints
     app.add_middleware(StripTrailingSlashMiddleware, MiddlewarePosition.BEFORE_EXCEPTION)
     app.add_middleware(WazuhAccessLoggerMiddleware, MiddlewarePosition.BEFORE_EXCEPTION)
-    app.add_middleware(SecureHeadersMiddleware, MiddlewarePosition.BEFORE_EXCEPTION)
 
     # Enable CORS
     if api_conf['cors']['enabled']:

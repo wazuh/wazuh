@@ -64,6 +64,12 @@ namespace remoted::control
             return instance;
         }
 
+        remoted::common::LogThrottle& invalidNotifyVersionThrottle()
+        {
+            static remoted::common::LogThrottle instance;
+            return instance;
+        }
+
         remoted::common::LogThrottle& taskFetchErrorThrottle()
         {
             static remoted::common::LogThrottle instance;
@@ -322,10 +328,29 @@ namespace remoted::control
         {
             incNotify(m_metrics);
 
-            // Per design, /notify does not validate the version (only /startup does);
-            // this keeps the hot path allocation-free. Host bounds are still checked
-            // so we don't forward oversized strings to wdb, and a host block of the
-            // wrong JSON type is refused rather than silently dropped.
+            // A version is held to the rule /startup applies before it is written to wazuh-db; a
+            // notify that carries none is accepted and writes none, so the stored one stays. Whether
+            // it is too new for this manager is /startup's question alone.
+            if (data.versionMalformed || (!data.version.empty() && !isValidVersion(data.version)))
+            {
+                if (const auto throttle = invalidNotifyVersionThrottle().record())
+                {
+                    LOGFN_WARN(logFn(),
+                               "Agent %u notify rejected for an invalid version: %llu rejection(s) %s.",
+                               id,
+                               throttle.total,
+                               throttle.period().c_str());
+                }
+
+                HttpResponse response;
+                response.status = 400;
+                response.body = R"({"error":"invalid_version"})";
+                callback(response);
+                return;
+            }
+
+            // Host bounds are checked so we don't forward oversized strings to wdb, and a host block
+            // of the wrong JSON type is refused rather than silently dropped.
             if (data.hostMalformed || (data.host && !isValidHostInfo(*data.host)))
             {
                 // Throttle invalid host info rejections

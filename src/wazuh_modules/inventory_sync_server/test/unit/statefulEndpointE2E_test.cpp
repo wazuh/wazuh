@@ -288,9 +288,10 @@ TEST_F(StatefulEndpointE2ETest, VdConfiguredEnabledFromConfigReachesTheScannerFa
     EXPECT_TRUE(m_events->m_vdConfiguredEnabled.load());
 }
 
-TEST_F(StatefulEndpointE2ETest, AVDSessionWhileTheFeedDownloadsIsRefusedWithRetryAfter)
+TEST_F(StatefulEndpointE2ETest, AVDSessionWhileTheFeedDownloadsIsIndexedAndAnsweredWithRetryAfter)
 {
-    // Same wiring, FAKE scanner reporting "feed not ready" (D17): rejected without processing.
+    // Same wiring, FAKE scanner reporting "feed not ready": the inventory is indexed, the scan is not
+    // run, and the configured Retry-After reaches the wire.
     inventory_sync_server_stop();
     LogRecorder::clear();
 
@@ -310,7 +311,9 @@ TEST_F(StatefulEndpointE2ETest, AVDSessionWhileTheFeedDownloadsIsRefusedWithRetr
     EXPECT_EQ(503, response.status);
     ASSERT_TRUE(response.hasHeader("Retry-After")) << response.raw;
     EXPECT_EQ("77", response.header("Retry-After")) << "the configured value must reach the wire";
-    EXPECT_TRUE(m_events->syncOps().empty());
+    const auto ops = m_events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "indexed, not scanned";
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
 }
 
 /**
@@ -343,8 +346,8 @@ TEST_F(StatefulEndpointE2ETest, AVDSessionWithMatchingFeedOffsetIsScannedAndAnsw
     EXPECT_EQ(200, response.status) << response.body;
     const auto ops = m_events->syncOps();
     ASSERT_EQ(2U, ops.size()) << "a matching offset must let the session reach the scanner and the indexer";
-    EXPECT_EQ("scan", std::get<0>(ops[0]));
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
+    EXPECT_EQ("scan", std::get<0>(ops[1]));
 }
 
 TEST_F(StatefulEndpointE2ETest, AVDSessionWithMismatchedFeedOffsetIsRejectedWith409OverRealHttp)
@@ -370,7 +373,9 @@ TEST_F(StatefulEndpointE2ETest, AVDSessionWithMismatchedFeedOffsetIsRejectedWith
     const auto json = nlohmann::json::parse(response.body);
     EXPECT_EQ("version_mismatch", json.at("error").get<std::string>());
     EXPECT_EQ(500u, json.at("current_version").get<uint64_t>());
-    EXPECT_TRUE(m_events->syncOps().empty()) << "a stale-offset VD session must never reach the scanner or the indexer";
+    const auto ops = m_events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "a stale-offset VD session is indexed but never reaches the scanner";
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
 }
 
 /// Deletion over the REAL transport, with the bytes the Task Manager's dispatcher puts on the wire:

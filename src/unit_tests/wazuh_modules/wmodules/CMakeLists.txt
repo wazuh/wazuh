@@ -59,6 +59,13 @@ endif()
 list(APPEND wmodules_names "test_wm_main")
 list(APPEND wmodules_flags "${wm_main_wrap}")
 
+# A real SIGTERM on a thread that holds the child process list lock, with the real exit() and
+# nanosleep(), in its own binary.
+if(${TARGET} STREQUAL "agent")
+    list(APPEND wmodules_names "test_wm_main_signal")
+    list(APPEND wmodules_flags "-Wl,--wrap,OSList_AddData")
+endif()
+
 # The task manager's reader of the sections it borrows (`global`, `remote`): a refusal is reported to
 # wm_config(), which makes `-t` fail. Manager only.
 if(${TARGET} STREQUAL "manager")
@@ -109,4 +116,7 @@ endforeach()
 if(TARGET test_wm_main AND ${TARGET} STREQUAL "agent")
     # main.c has to be built as CLIENT, like the agent's WMODULES_O objects (the manager's is not).
     target_compile_definitions(test_wm_main PRIVATE CLIENT)
+endif()
+if(TARGET test_wm_main_signal)
+    target_compile_definitions(test_wm_main_signal PRIVATE CLIENT)
 endif()

@@ -45,6 +45,12 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     COMMAND cp "libagent_metadata.lib"
             "${CMAKE_BINARY_DIR}/bin/libagent_metadata.lib"
     COMMENT "Creating delayed load library for agent_metadata.")
+
+  # No function of this library has what -fstack-protector-strong looks for (a local array or a local whose
+  # address is taken), so with the flag of the Windows build alone the DLL would carry no stack protector at all.
+  if(NOT UNIT_TEST AND NOT FSANITIZE AND NOT TSANITIZE)
+    target_compile_options(agent_metadata PRIVATE -fstack-protector-all)
+  endif()
 elseif(UNIX AND NOT APPLE)
   target_link_libraries(agent_metadata PRIVATE pthread)
   string(APPEND CMAKE_SHARED_LINKER_FLAGS " -Wl,-rpath=$ORIGIN")

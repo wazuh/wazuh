@@ -101,10 +101,10 @@ namespace invsync::metrics
     /**
      * @brief Resolves vd.retry_after.total -- the ONE registration of its strings.
      *
-     * Two components increment it (the sync endpoint's strand-side feed gate and the VD lane's
-     * dispatch-time re-check), and Manager::getOrCreate keeps only the FIRST registration's
-     * description/unit. Both resolve through this helper so there is no second copy of the
-     * strings to silently drift.
+     * Only the VD lane increments it, for sessions and on-demand scans alike, but
+     * Manager::getOrCreate keeps only the FIRST registration's description/unit: any future
+     * caller must resolve it through this helper too, so there is no second copy of the strings
+     * to silently drift.
      */
     inline std::shared_ptr<wazuh::metrics::ICounter> makeVdRetryAfterCounter(wazuh::metrics::IManager& manager)
     {

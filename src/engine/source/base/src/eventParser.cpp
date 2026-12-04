@@ -47,7 +47,6 @@ Event parseLegacyEvent(std::string_view rawEvent, const json::Json& agentMetadat
                                              MIN_QUEUE_ID,
                                              MAX_QUEUE_ID));
     }
-    parseEvent->setInt(queue, EVENT_QUEUE_ID);
 
     // Extract location, start searching at index 2 (first character of location).
     std::size_t n = rawEvent.size();
@@ -89,8 +88,11 @@ Event parseLegacyEvent(std::string_view rawEvent, const json::Json& agentMetadat
         }
     }
 
+    // The metadata goes in first and the fields of the event after it, so whatever the metadata carries can never
+    // replace the queue, the location or the message of the event.
     try
     {
+        parseEvent->setObject();
         parseEvent->merge(true, agentMetadata);
     }
     catch (const std::exception& ex)
@@ -98,6 +100,7 @@ Event parseLegacyEvent(std::string_view rawEvent, const json::Json& agentMetadat
         throw std::runtime_error(fmt::format("Agent metadata merge failed: {}", ex.what()));
     }
 
+    parseEvent->setInt(queue, EVENT_QUEUE_ID);
     parseEvent->setString(rawLocation, EVENT_LOCATION_ID);
 
     // Set the original event message.
@@ -111,16 +114,15 @@ Event parsePublicEvent(uint8_t queue, std::string& location, std::string_view me
 {
     auto parseEvent = std::make_shared<json::Json>();
 
-    // Queue comes already parsed.
-    parseEvent->setInt(static_cast<int>(queue), EVENT_QUEUE_ID);
-
     if (location.empty())
     {
         throw std::runtime_error("Invalid format: location cannot be empty");
     }
 
+    // The metadata goes in first, as in parseLegacyEvent(): it can never replace the fields of the event.
     try
     {
+        parseEvent->setObject();
         parseEvent->merge(true, agentMetadata);
     }
     catch (const std::exception& ex)
@@ -128,6 +130,8 @@ Event parsePublicEvent(uint8_t queue, std::string& location, std::string_view me
         throw std::runtime_error(fmt::format("merge failed: {}", ex.what()));
     }
 
+    // Queue comes already parsed.
+    parseEvent->setInt(static_cast<int>(queue), EVENT_QUEUE_ID);
     parseEvent->setString(location, EVENT_LOCATION_ID);
 
     // Raw message/payload.

@@ -148,9 +148,9 @@ a drift fails a test instead of becoming a fleet-wide protocol bug.
 | `MessageType` | `DataValue` (1), `DataClean` (2), `ChecksumModule` (3), `Start` (4), `DataContext` (5), `FullSession` (6) |
 
 `Option` selects the vulnerability-detection treatment of a `SyncData` session: `Sync` skips the
-scanner; `VDFirst` (an agent's first synchronization) and `VDSync` (subsequent deltas) run the
-scan synchronously before indexing, after checking `Start.feed_offset` against this node's current
-feed offset (skipped when the node runs no scanner).
+scanner; `VDFirst` (an agent's first synchronization) and `VDSync` (subsequent deltas) index their
+inventory and then run the scan synchronously, after checking `Start.feed_offset` against this
+node's current feed offset (skipped when the node runs no scanner).
 
 ## Validity
 
@@ -165,7 +165,7 @@ same string or table (`CreateSharedString` and similar builder deduplication are
 counts every object a message reaches at its minimum encoded size, and answers `400` when the total
 is larger than the message. See the
 [session semantics](api-reference.md#the-stateful-session-semantics) for this rule and the limits on
-`Start.groups` and `Start.index`.
+`Start.groups`, `Start.index` and the `Start` strings copied into every document.
 
 ## See Also
 

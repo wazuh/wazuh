@@ -90,6 +90,13 @@ public:
                     res = base::result::makeFailure(
                         event, fmt::format(R"([{}] -> Failure: operation throw exception.)", name));
                 }
+                catch (...)
+                {
+                    // Not a std::exception: a failure of the term too, instead of a cancelled flow.
+                    bk::detail::logTermFailure(name, "unknown exception", event);
+                    res = base::result::makeFailure(
+                        event, fmt::format(R"([{}] -> Failure: operation throw exception.)", name));
+                }
                 if (publisher)
                 {
                     publisher(res.trace(), res.success());

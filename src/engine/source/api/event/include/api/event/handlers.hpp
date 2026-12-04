@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include <agentcache/agentMetadataCache.hpp>
+#include <api/event/ndJsonParser.hpp>
 #include <dumper/idumper.hpp>
 #include <httpsrv/types.hpp>
 #include <router/iapi.hpp>
@@ -14,7 +15,8 @@ namespace api::event::handlers
 {
 httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orchestrator,
                                 const std::shared_ptr<::dumper::IDumper>& dumper,
-                                std::shared_ptr<agentcache::AgentMetadataCache> agentMetadataCache);
+                                std::shared_ptr<agentcache::AgentMetadataCache> agentMetadataCache,
+                                const protocol::BatchLimits& batchLimits = {});
 
 } // namespace api::event::handlers
 

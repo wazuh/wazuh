@@ -60,7 +60,8 @@ static cJSON* w_create_agent_add_payload(const char *name,
                                          const char *token_id,
                                          const char *reenroll_kid,
                                          const char *reenroll_bearer,
-                                         const char *source);
+                                         const char *source,
+                                         int64_t deadline_ms);
 
 
 /* Read the agent name for the current agent
@@ -381,7 +382,8 @@ static cJSON* w_create_agent_add_payload(const char *name,
                                          const char *token_id,
                                          const char *reenroll_kid,
                                          const char *reenroll_bearer,
-                                         const char *source) {
+                                         const char *source,
+                                         int64_t deadline_ms) {
     cJSON* request = cJSON_CreateObject();
     cJSON* arguments = cJSON_CreateObject();
 
@@ -425,12 +427,42 @@ static cJSON* w_create_agent_add_payload(const char *name,
         cJSON_AddStringToObject(arguments, "source", source);
     }
 
+    // The instant after which remoted can no longer deliver the answer. The master
+    // refuses a re-enrollment that arrives past it without rotating anything. Omitted when 0, which
+    // authd reads as "no deadline" -- the behaviour that predates this.
+    if (deadline_ms > 0) {
+        cJSON_AddNumberToObject(arguments, "deadline_ms", (double)deadline_ms);
+    }
+
     cJSON* j_force = w_force_options_to_json(force_options);
     if(j_force){
         cJSON_AddItemToObject(arguments, "force", j_force);
     }
 
     return request;
+}
+
+#define AGENT_ADD_RESPONSE_REPORT_INTERVAL 60
+
+static time_t agent_add_response_last_report = 0;
+static pthread_mutex_t agent_add_response_report_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// A field of the wrong type is logged at most once every AGENT_ADD_RESPONSE_REPORT_INTERVAL seconds per process
+static void w_report_agent_add_response_field(const char *name) {
+    time_t now;
+    int report = 0;
+
+    w_mutex_lock(&agent_add_response_report_mutex);
+    now = time(NULL);
+    if (now < agent_add_response_last_report || now - agent_add_response_last_report >= AGENT_ADD_RESPONSE_REPORT_INTERVAL) {
+        agent_add_response_last_report = now;
+        report = 1;
+    }
+    w_mutex_unlock(&agent_add_response_report_mutex);
+
+    if (report) {
+        merror("Invalid agent addition response: field '%s' has an unexpected type.", name);
+    }
 }
 
 static int w_parse_agent_add_response(const char* buffer, char *err_response, char* id, char* key, char* reenroll_secret, const int json_format, const int exit_on_error, int *error_code) {
@@ -450,8 +482,13 @@ static int w_parse_agent_add_response(const char* buffer, char *err_response, ch
         }
         result = -2;
     } else {
-        // Get error field
-        if (error = cJSON_GetObjectItem(response, "error"), !error) {
+        // Get error field. A field of the wrong type is handled as a missing one.
+        error = cJSON_GetObjectItem(response, "error");
+        if (error && !cJSON_IsNumber(error)) {
+            w_report_agent_add_response_field("error");
+            error = NULL;
+        }
+        if (!error) {
             if (exit_on_error) {
                 merror_exit("No such status from response.");
             }
@@ -461,6 +498,10 @@ static int w_parse_agent_add_response(const char* buffer, char *err_response, ch
             // Error response
             if (error->valueint > 0) {
                 message = cJSON_GetObjectItem(response, "message");
+                if (message && !(cJSON_IsString(message) && message->valuestring)) {
+                    w_report_agent_add_response_field("message");
+                    message = NULL;
+                }
                 if (json_format) {
                     printf("%s", buffer);
                 }
@@ -476,34 +517,51 @@ static int w_parse_agent_add_response(const char* buffer, char *err_response, ch
             //Success response
             else {
                 // Get data field
-                if (data = cJSON_GetObjectItem(response, "data"), !data) {
+                data = cJSON_GetObjectItem(response, "data");
+                if (data && !cJSON_IsObject(data)) {
+                    w_report_agent_add_response_field("data");
+                    data = NULL;
+                }
+                if (!data) {
                     if (exit_on_error) {
                         merror_exit("No data received.");
                     }
                     result = -2;
                 }
                 else {
-                    // Get data information if required
+                    // Validate the requested fields before copying any of them
                     if (id) {
-                        if (data_id = cJSON_GetObjectItem(data, "id"), !data_id) {
+                        data_id = cJSON_GetObjectItem(data, "id");
+                        if (data_id && !(cJSON_IsString(data_id) && data_id->valuestring)) {
+                            w_report_agent_add_response_field("data.id");
+                            data_id = NULL;
+                        }
+                        if (!data_id) {
                             if (exit_on_error) {
                                 merror_exit("No id received.");
                             }
                             result = -2;
                         }
-                        else {
-                            strncpy(id, data_id->valuestring, FILE_SIZE);
-                            id[FILE_SIZE] = '\0';
-                        }
                     }
                     if (key && result == 0) {
-                        if (data_key = cJSON_GetObjectItem(data, "key"), !data_key) {
+                        data_key = cJSON_GetObjectItem(data, "key");
+                        if (data_key && !(cJSON_IsString(data_key) && data_key->valuestring)) {
+                            w_report_agent_add_response_field("data.key");
+                            data_key = NULL;
+                        }
+                        if (!data_key) {
                             if (exit_on_error) {
                                 merror_exit("No key received.");
                             }
                             result = -2;
                         }
-                        else {
+                    }
+                    if (result == 0) {
+                        if (id) {
+                            strncpy(id, data_id->valuestring, FILE_SIZE);
+                            id[FILE_SIZE] = '\0';
+                        }
+                        if (key) {
                             strncpy(key, data_key->valuestring, KEYSIZE);
                             key[KEYSIZE] = '\0';
                         }
@@ -695,6 +753,7 @@ int w_request_agent_add_clustered(char *err_response,
                                   const char *reenroll_kid,
                                   const char *reenroll_bearer,
                                   const char *source,
+                                  int64_t deadline_ms,
                                   int *master_error_code) {
     int result;
     char response[OS_MAXSTR + 1];
@@ -702,7 +761,7 @@ int w_request_agent_add_clustered(char *err_response,
     char new_key[KEYSIZE+1] = { '\0' };
     char new_secret[AGENT_REENROLL_SECRET_HEX_CHARS + 1] = { '\0' };
 
-    cJSON* message = w_create_agent_add_payload(name, ip, groups, key_hash, *key, agent_id, force_options, token_id, reenroll_kid, reenroll_bearer, source);
+    cJSON* message = w_create_agent_add_payload(name, ip, groups, key_hash, *key, agent_id, force_options, token_id, reenroll_kid, reenroll_bearer, source, deadline_ms);
 
     // A caller that takes no re-enrollment secret back is a worker's port-1515 listener, whose protocol
     // cannot deliver one: mark the request so that the master issues (and stores) none.
@@ -763,7 +822,8 @@ int w_request_agent_remove_clustered(char *err_response, const char* agent_id, i
 int w_request_agent_add_local(int sock, char *id, const char *name, const char *ip, const char *groups, const char *key, authd_force_options_t *force_options, const int json_format, const char *agent_id, int exit_on_error) {
     int result;
 
-    cJSON* payload = w_create_agent_add_payload(name, ip, groups, NULL, key, agent_id, force_options, NULL, NULL, NULL, NULL);
+    // No deadline: a local request has no remoted budget behind it.
+    cJSON* payload = w_create_agent_add_payload(name, ip, groups, NULL, key, agent_id, force_options, NULL, NULL, NULL, NULL, 0);
     char* output = cJSON_PrintUnformatted(payload);
     cJSON_Delete(payload);
 

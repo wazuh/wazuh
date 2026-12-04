@@ -17,6 +17,7 @@
 #include "os_net.h"
 #include "sha256_op.h"
 #include "agent_metadata_db.h"
+#include "legacy_merged_sum.h"
 #include <pthread.h>
 
 #if defined(__FreeBSD__) || defined(__MACH__)
@@ -44,6 +45,9 @@ typedef struct group_t {
     char *name;
     OSHash *f_time;
     os_md5 merged_sum;
+    os_md5 legacy_merged_sum;      ///< merged_sum in the 4.x layout (with ar.conf), as 4.x agents report it
+    os_md5 legacy_basis_sum;       ///< merged_sum that legacy_merged_sum was computed from
+    os_md5 legacy_basis_ar_sum;    ///< ar.conf MD5 that legacy_merged_sum was computed with
     bool has_changed;
     bool exists;
 } group_t;
@@ -76,6 +80,19 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
 STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_sum, char *hash_multigroup, bool create_merged);
 
 /**
+ * @brief Reload the ar.conf that the 4.x merged.mg layout embeds (staged file or built-in default)
+ */
+STATIC void refresh_legacy_ar_conf(void);
+
+/**
+ * @brief Update a group's 4.x-layout merged.mg sum when its merged.mg or the ar.conf changed
+ * @param group Group or multigroup structure, with merged_sum already updated
+ * @param sharedcfg_dir Directory holding the group folder
+ * @param dir_name Group folder name (the hash for a multigroup)
+ */
+STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name);
+
+/**
  * @brief Process groups and multigroups files
  * @param initial_scan Flag indicating if it is the first scan
  */
@@ -90,6 +107,27 @@ STATIC void process_groups();
  * @brief Analize and generate new multigroups, update existing multigroups
  */
 STATIC void process_multi_groups();
+
+/**
+ * @brief Whether a string can be the directory of one group.
+ *
+ * Same rule wazuh-db applies when a group is written (wdb_global_validate_group_name()): letters,
+ * digits, '_', '.' and '-', at most MAX_GROUP_NAME characters, never "." or "..".
+ *
+ * @param group Group name, with no separator.
+ * @param length Its length.
+ */
+STATIC bool rem_valid_group_token(const char *group, size_t length);
+
+/**
+ * @brief Whether every group of a comma-separated list passes rem_valid_group_token().
+ */
+STATIC bool rem_valid_group_list(const char *groups);
+
+/**
+ * @brief Whether a string can be the directory of a multigroup: 1 to WDB_GROUP_HASH_SIZE hexadecimal digits.
+ */
+STATIC bool rem_valid_group_hash(const char *hash);
 
 /**
  * @brief Delete all groups that no longer exist
@@ -206,6 +244,14 @@ OSHash *m_hash;
 /* Interval polling */
 static int poll_interval_time = 0;
 
+/* ar.conf as 4.x managers merged it, to recognise the merged.mg sums 4.x agents report */
+static char *legacy_ar_conf;
+static size_t legacy_ar_conf_len;
+static os_md5 legacy_ar_conf_sum;
+#define LEGACY_AR_CONF_NOT_LOADED (-2)
+static int legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+static char legacy_ar_conf_reason[OS_SIZE_256];
+
 /* This variable is used to prevent flooding when group files exceed the maximum size */
 static int reported_path_size_exceeded = 0;
 
@@ -243,14 +289,14 @@ int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, c
         char * payload = NULL;
 
         if (payload = strchr(counter, ' '), !payload) {
-            merror("Request control format error.");
+            rem_log_rejected_frame(REM_REJECT_REQUEST, "Request control format error from agent ID '%s'.", key->id);
             mdebug2("r_msg = \"%s\"", r_msg);
             return -1;
         }
 
         *(payload++) = '\0';
 
-        req_save(counter, payload, msg_length - (payload - r_msg));
+        req_save(key->id, counter, payload, msg_length - (payload - r_msg));
         rem_inc_recv_ctrl_request();
         return 0;  // Don't queue HC_REQUEST messages
     }
@@ -311,7 +357,7 @@ int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, c
             for (clean++; (end = strchr(clean, '\n')); clean = end + 1);
             *clean = '\0';
         } else {
-            mwarn("Invalid message from agent: '%s' (%s)", key->name, key->id);
+            rem_log_rejected_frame(REM_REJECT_KEEPALIVE, "Invalid message from agent: '%s' (%s)", key->name, key->id);
             return -1;
         }
 
@@ -438,6 +484,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
             os_free(data->message);
             os_free(data->group);
             memset(&data->merged_sum, 0, sizeof(os_md5));
+            memset(&data->legacy_merged_sum, 0, sizeof(os_md5));
 
             os_strdup(msg, data->message);
 
@@ -463,6 +510,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 if (aux && aux->merged_sum[0]) {
                     // Copy sum before unlock mutex
                     memcpy(data->merged_sum, aux->merged_sum, sizeof(os_md5));
+                    memcpy(data->legacy_merged_sum, aux->legacy_merged_sum, sizeof(os_md5));
                 }
 
                 w_mutex_unlock(&files_mutex);
@@ -515,7 +563,13 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 data->last_reported_merged_sum[sizeof(os_md5) - 1] = '\0';
             }
 
-            if (data->merged_sum[0] && (!agent_data->merged_sum || (strcmp(data->merged_sum, agent_data->merged_sum) != 0))) {
+            /* A 4.x agent whose merged.mg still has the 4.x layout (with ar.conf) holds the same group
+             * files: pushing it the 5.x file would only make it reload and drop the events it kept. */
+            bool agent_in_sync = agent_data->merged_sum &&
+                                 (strcmp(data->merged_sum, agent_data->merged_sum) == 0 ||
+                                  (data->legacy_merged_sum[0] && strcmp(data->legacy_merged_sum, agent_data->merged_sum) == 0));
+
+            if (data->merged_sum[0] && !agent_in_sync) {
                 /* Mark data as changed and insert into queue */
                 if (!data->changed) {
                     char *id;
@@ -711,6 +765,63 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     }
 }
 
+STATIC bool rem_valid_group_token(const char *group, size_t length) {
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+
+    if (!group || length == 0 || length > MAX_GROUP_NAME) {
+        return false;
+    }
+
+    if ((length == 1 && group[0] == '.') || (length == 2 && group[0] == '.' && group[1] == '.')) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        if (group[i] == '\0' || !strchr(allowed, group[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+STATIC bool rem_valid_group_list(const char *groups) {
+    if (!groups) {
+        return false;
+    }
+
+    for (const char *token = groups;;) {
+        const char *end = strchr(token, MULTIGROUP_SEPARATOR);
+        size_t length = end ? (size_t)(end - token) : strlen(token);
+
+        if (!rem_valid_group_token(token, length)) {
+            return false;
+        }
+
+        if (!end) {
+            return true;
+        }
+
+        token = end + 1;
+    }
+}
+
+STATIC bool rem_valid_group_hash(const char *hash) {
+    size_t length = hash ? strlen(hash) : 0;
+
+    if (length == 0 || length > WDB_GROUP_HASH_SIZE) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        if (!isxdigit((unsigned char)hash[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /* Generate merged file for multigroups */
 STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_sum, char *hash_multigroup, bool create_merged) {
     DIR *dp;
@@ -735,6 +846,12 @@ STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_s
         while (group != NULL) {
             /* Now for each group copy the files to the multi-group folder */
             char dir[PATH_MAX + 1] = {0};
+
+            if (!rem_valid_group_token(group, strlen(group))) {
+                rem_log_rejected_frame(REM_REJECT_MULTIGROUP, "Invalid group name in a multigroup. Skipping it.");
+                group = strtok_r(NULL, delim, &save_ptr);
+                continue;
+            }
 
             snprintf(dir, PATH_MAX + 1, "%s/%s", SHAREDCFG_DIR, group);
 
@@ -770,12 +887,84 @@ STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_s
     }
 }
 
+STATIC void refresh_legacy_ar_conf(void) {
+    char *content = NULL;
+    size_t length = 0;
+    os_md5 sum = {0};
+    char reason[OS_SIZE_256] = "";
+    int state = legacy_ar_conf_load(LEGACY_AR_CONF_FILE, &content, &length, sum, reason, sizeof(reason));
+
+    if (content == NULL) {
+        return;
+    }
+
+    /* Logged when what is used changes, never on every scan */
+    if (state != legacy_ar_conf_state || strcmp(sum, legacy_ar_conf_sum) != 0 ||
+        strcmp(reason, legacy_ar_conf_reason) != 0) {
+        switch (state) {
+        case LEGACY_AR_CONF_STAGED:
+            minfo("4.x agents' shared configuration is compared using '%s'.", LEGACY_AR_CONF_FILE);
+            break;
+        case LEGACY_AR_CONF_UNUSABLE:
+            mwarn("Cannot use '%s': %s. 4.x agents' shared configuration is compared using the default 4.x ar.conf.",
+                  LEGACY_AR_CONF_FILE, reason);
+            break;
+        default:
+            mdebug1("4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+        }
+    }
+
+    os_free(legacy_ar_conf);
+    legacy_ar_conf = content;
+    legacy_ar_conf_len = length;
+    legacy_ar_conf_state = state;
+    memcpy(legacy_ar_conf_sum, sum, sizeof(os_md5));
+    snprintf(legacy_ar_conf_reason, sizeof(legacy_ar_conf_reason), "%s", reason);
+}
+
+STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name) {
+    char merged[PATH_MAX + 1];
+    os_md5 current = {0};
+    os_md5 legacy = {0};
+
+    if (!group->merged_sum[0] || !legacy_ar_conf) {
+        memset(group->legacy_merged_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_ar_sum, 0, sizeof(os_md5));
+        return;
+    }
+
+    if (strcmp(group->legacy_basis_sum, group->merged_sum) == 0 &&
+        strcmp(group->legacy_basis_ar_sum, legacy_ar_conf_sum) == 0) {
+        return;
+    }
+
+    snprintf(merged, sizeof(merged), "%s/%s/%s", sharedcfg_dir, dir_name, SHAREDCFG_FILENAME);
+
+    /* The file may have been replaced since merged_sum was taken: retry on the next scan. */
+    if (legacy_merged_sum(merged, legacy_ar_conf, legacy_ar_conf_len, current, legacy) != 0 ||
+        strcmp(current, group->merged_sum) != 0) {
+        mdebug2("Could not compute the 4.x layout sum of '%s'.", merged);
+        memset(group->legacy_merged_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_ar_sum, 0, sizeof(os_md5));
+        return;
+    }
+
+    memcpy(group->legacy_merged_sum, legacy, sizeof(os_md5));
+    memcpy(group->legacy_basis_sum, group->merged_sum, sizeof(os_md5));
+    memcpy(group->legacy_basis_ar_sum, legacy_ar_conf_sum, sizeof(os_md5));
+}
+
 /* Create/update the structure with the files */
 STATIC void c_files(bool initial_scan)
 {
     mdebug2("Updating shared files.");
 
     w_mutex_lock(&files_mutex);
+
+    /* ar.conf for the 4.x-layout sums computed while analyzing groups */
+    refresh_legacy_ar_conf();
 
     /* Analize groups */
     process_groups();
@@ -837,6 +1026,7 @@ STATIC void process_groups() {
             } else {
                 group->name = strdup(entry->d_name);
                 c_group(entry->d_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, merge_shared, false);
+                refresh_legacy_merged_sum(group, SHAREDCFG_DIR, entry->d_name);
                 group->has_changed = true;
                 group->exists = true;
             }
@@ -857,6 +1047,7 @@ STATIC void process_groups() {
                 group->has_changed = false;
             }
             OSHash_Clean(old_time, free_file_time);
+            refresh_legacy_merged_sum(group, SHAREDCFG_DIR, entry->d_name);
             group->exists = true;
         }
 
@@ -888,7 +1079,12 @@ STATIC void process_multi_groups() {
 
                 // If it's not a multigroup, skip it
                 if(agent_groups && agent_groups_hash && strstr(agent_groups, ",")) {
-                    if (OSHash_Add_ex(m_hash, agent_groups, agent_groups_hash) != 2) {
+                    /* Both name directories: the hash the multigroup's, each group the one its files
+                     * are copied from. */
+                    if (!rem_valid_group_list(agent_groups) || !rem_valid_group_hash(agent_groups_hash)) {
+                        rem_log_rejected_frame(REM_REJECT_MULTIGROUP, "Invalid multigroup or multigroup hash. Skipping it.");
+                        os_free(agent_groups_hash);
+                    } else if (OSHash_Add_ex(m_hash, agent_groups, agent_groups_hash) != 2) {
                         os_free(agent_groups_hash);
                         mdebug2("Couldn't add multigroup '%s' to hash table 'm_hash'", agent_groups);
                     }
@@ -951,6 +1147,7 @@ STATIC void process_multi_groups() {
             } else {
                 multigroup->name = strdup(key);
                 c_multi_group(key, &multigroup->f_time, &multigroup->merged_sum, data, merge_shared);
+                refresh_legacy_merged_sum(multigroup, MULTIGROUPS_DIR, data);
                 multigroup->exists = true;
             }
         } else {
@@ -976,6 +1173,7 @@ STATIC void process_multi_groups() {
                 }
                 OSHash_Clean(old_time, free_file_time);
             }
+            refresh_legacy_merged_sum(multigroup, MULTIGROUPS_DIR, data);
             multigroup->exists = true;
         }
 
@@ -1587,7 +1785,11 @@ void *wait_for_msgs(__attribute__((unused)) void *none)
                 strcpy(sharedcfg_dir, SHAREDCFG_DIR);
             }
 
-            if (send_file_toagent(agent_id, group, SHAREDCFG_FILENAME, merged_sum, sharedcfg_dir) < 0) {
+            if (!multi_group && !rem_valid_group_token(group, strlen(group))) {
+                // A name that cannot be a directory under shared/ is not opened. This line is the
+                // whole report: the agent asks again on every keep-alive.
+                rem_log_rejected_frame(REM_REJECT_GROUP, "Invalid group name for agent ID '%s'. Not sending '%s'.", agent_id, SHAREDCFG_FILENAME);
+            } else if (send_file_toagent(agent_id, group, SHAREDCFG_FILENAME, merged_sum, sharedcfg_dir) < 0) {
                 mwarn(SHARED_ERROR, SHAREDCFG_FILENAME, agent_id);
             }
 
@@ -1666,4 +1868,5 @@ void manager_init()
 
 void manager_free() {
     linked_queue_free(pending_queue);
+    os_free(legacy_ar_conf);
 }

@@ -60,6 +60,11 @@ on:
       - ".github/workflows/5_builderpackage_externals.yml"
   workflow_dispatch:
 
+# A push cancels the previous run of the PR, so no publish of a superseded commit waits for approval.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 

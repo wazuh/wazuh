@@ -2,9 +2,11 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import asyncio
 import jsonschema
 import pytest
 import re
+import threading
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -14,6 +16,7 @@ from wazuh.core.exception import WazuhError, WazuhInternalError
 
 from wazuh.core.indexer.active_response import (
     AR_SCHEMA,
+    CURSOR_LOOKBACK_SECONDS,
     DEFAULT_PAGE_SIZE,
     EVENT_VISIBILITY_GRACE_SECONDS,
     ActiveResponse,
@@ -22,6 +25,7 @@ from wazuh.core.indexer.active_response import (
     ActiveResponseBookmarkFile,
     ActiveResponseBuilder,
     ActiveResponseHelpers,
+    validate_ar_document,
 )
 
 #: `event.index` values outside the allow-list: other indices the manager's credentials can read,
@@ -89,6 +93,7 @@ def _common(**overrides):
                 "active_response_polling": 30,
                 "active_response_page_size": 1000,
                 "active_response_event_grace": 120,
+                "active_response_lookback": 120,
                 **overrides,
             }
         }
@@ -315,17 +320,13 @@ class TestActiveResponseHelpers:
 
             assert result == ["1", "2"]
 
+        @pytest.mark.parametrize("error", [WazuhError(2003), WazuhInternalError(2005)])
         @patch("wazuh.core.indexer.active_response.WazuhDBQueryAgents")
-        @patch("wazuh.core.indexer.active_response.ActiveResponseHelpers.logger")
-        def test_error(self, mock_logger, mock_db):
-            from wazuh.core.exception import WazuhError
+        def test_a_failed_query_is_raised_not_read_as_no_agents(self, mock_db, error):
+            mock_db.side_effect = error
 
-            mock_db.side_effect = WazuhError(1)
-
-            result = ActiveResponseHelpers.get_all_agents()
-
-            assert result == []
-            mock_logger.error.assert_called_once()
+            with pytest.raises(type(error)):
+                ActiveResponseHelpers.get_all_agents()
 
     class TestFetchActiveResponseDocs:
         """Tests for fetch_active_response_docs."""
@@ -452,7 +453,7 @@ class TestActiveResponseHelpers:
             bookmark.to_search_after.return_value = [1]
 
             with patch(
-                "wazuh.core.indexer.active_response.jsonschema.validate"
+                "wazuh.core.indexer.active_response.validate_ar_document"
             ) as mock_validate:
                 from jsonschema import ValidationError
 
@@ -1199,13 +1200,14 @@ class TestActiveResponseFetchTask:
                         "active_response_polling": 10,
                         "active_response_page_size": 2,
                         "active_response_event_grace": 5,
+                        "active_response_lookback": 7,
                     }
                 }
             }
 
             task = ActiveResponseFetchTask(server)
 
-            assert (task.polling_interval, task.page_size, task.event_grace) == (10, 2, 5)
+            assert (task.polling_interval, task.page_size, task.event_grace, task.lookback) == (10, 2, 5, 7)
             task.logger.warning.assert_not_called()
 
         def test_missing_keys_fall_back_to_defaults(self):
@@ -1214,16 +1216,18 @@ class TestActiveResponseFetchTask:
 
             task = ActiveResponseFetchTask(server)
 
-            assert (task.polling_interval, task.page_size, task.event_grace) == (
+            assert (task.polling_interval, task.page_size, task.event_grace, task.lookback) == (
                 task.DEFAULT_POLLING_INTERVAL,
                 DEFAULT_PAGE_SIZE,
                 EVENT_VISIBILITY_GRACE_SECONDS,
+                CURSOR_LOOKBACK_SECONDS,
             )
             task.logger.warning.assert_called_once()
             message = str(task.logger.warning.call_args)
             assert "active_response_polling" in message
             assert "active_response_page_size" in message
             assert "active_response_event_grace" in message
+            assert "active_response_lookback" in message
 
         @pytest.mark.parametrize(
             "key,value",
@@ -1234,6 +1238,9 @@ class TestActiveResponseFetchTask:
                 ("active_response_page_size", 0),
                 ("active_response_page_size", "1000"),
                 ("active_response_event_grace", -1),
+                ("active_response_lookback", -1),
+                ("active_response_lookback", "120"),
+                ("active_response_lookback", True),
             ],
         )
         def test_out_of_range_values_fall_back_to_defaults(self, key, value):
@@ -1242,10 +1249,11 @@ class TestActiveResponseFetchTask:
 
             task = ActiveResponseFetchTask(server)
 
-            assert (task.polling_interval, task.page_size, task.event_grace) == (
+            assert (task.polling_interval, task.page_size, task.event_grace, task.lookback) == (
                 task.DEFAULT_POLLING_INTERVAL,
                 DEFAULT_PAGE_SIZE,
                 EVENT_VISIBILITY_GRACE_SECONDS,
+                CURSOR_LOOKBACK_SECONDS,
             )
             task.logger.warning.assert_called_once()
             assert key in str(task.logger.warning.call_args)
@@ -1683,6 +1691,21 @@ class TestArSchema:
 
         assert rejected_with in excinfo.value.message
 
+    @pytest.mark.parametrize("document,rejected_with", SCHEMA_TABLE)
+    def test_poller_validator_agrees_with_jsonschema_validate(self, document, rejected_with):
+        """The poller's prebuilt validator accepts and rejects exactly as jsonschema.validate()."""
+        if rejected_with is None:
+            validate_ar_document(document)
+            return
+
+        with pytest.raises(jsonschema.ValidationError) as expected:
+            jsonschema.validate(instance=document, schema=AR_SCHEMA)
+        with pytest.raises(jsonschema.ValidationError) as actual:
+            validate_ar_document(document)
+
+        assert actual.value.message == expected.value.message
+        assert actual.value.json_path == expected.value.json_path
+
 
 class TestSettingsReachTheCycle:
     """The values are passed down explicitly; nothing reads a module global at call time."""
@@ -1864,3 +1887,473 @@ class TestCycleSummary:
         await builder.enrich_ar_with_events_info()
 
         assert builder.discards == {"unusable_event_reference": 1}
+
+
+class _PagedIndexer(_FakeIndexer):
+    """search() applies the query's `@timestamp` floor, `search_after` and `size` to the hits it
+    holds, as the indexer would for hits sorted by [timestamp, id]. Records every query body."""
+
+    def __init__(self, hits, events=EVENTS):
+        super().__init__(hits, events)
+        self.bodies = []
+
+    async def search(self, index, body):
+        self.bodies.append({**body, "search_after": body.get("search_after")})
+        bounds = body["query"]["bool"]["filter"][0]["range"]["@timestamp"]
+        after = body.get("search_after")
+        page = [
+            hit
+            for hit in sorted(self.hits, key=lambda hit: hit["sort"])
+            if hit["sort"][0] >= bounds.get("gte", 0) and (after is None or hit["sort"] > after)
+        ]
+        return {"hits": {"hits": page[: body["size"]]}}
+
+
+class _MemoryBookmark(ActiveResponseBookmark):
+    """A bookmark that keeps the cursor like the file does, and records its writes."""
+
+    def __init__(self, sort=None, only_events_after=0):
+        super().__init__(sort=list(sort or []), only_events_after=only_events_after)
+        self.updates = []
+
+    def ensure_only_events_after(self):
+        return self.only_events_after
+
+    def update(self, sort):
+        self.updates.append(sort)
+        self.sort = sort
+
+
+class _Poller:
+    """An ActiveResponseFetchTask run for several cycles against one indexer, Task Manager and
+    bookmark, as clusterd runs it."""
+
+    def __init__(self, indexer, bookmark=None, task_manager=None, all_agents=("001", "007"), **settings):
+        self.indexer = indexer
+        self.bookmark = bookmark if bookmark is not None else _MemoryBookmark()
+        self.task_manager = task_manager if task_manager is not None else _FakeTaskManager()
+        self.all_agents = MagicMock(return_value=list(all_agents))
+        self.logger = MagicMock()
+        server = MagicMock()
+        server.logger.getChild.return_value = self.logger
+        server.cluster_items = _common(**settings)
+        self.task = ActiveResponseFetchTask(server)
+
+    def patches(self):
+        indexer = self.indexer
+
+        @asynccontextmanager
+        async def indexer_client():
+            yield indexer
+
+        return (
+            patch("wazuh.core.indexer.active_response.get_indexer_client", indexer_client),
+            patch("wazuh.core.indexer.active_response.TaskManagerHTTPClient", lambda: self.task_manager),
+            patch("wazuh.core.indexer.active_response.ActiveResponseBookmarkFile", lambda: self.bookmark),
+            patch("wazuh.core.indexer.active_response.ActiveResponseHelpers.get_all_agents", self.all_agents),
+        )
+
+    async def cycle(self):
+        a, b, c, d = self.patches()
+        with a, b, c, d:
+            return await self.task.active_response_processing()
+
+
+#: A cursor timestamp far from zero, so a window behind it has room.
+T0 = 1_000_000_000
+
+
+class TestLookback:
+    """Every read starts behind the cursor, and what was handled is not dispatched again."""
+
+    @pytest.mark.asyncio
+    async def test_the_read_starts_behind_the_cursor(self):
+        indexer = _PagedIndexer([])
+        poller = _Poller(indexer, _MemoryBookmark(sort=[T0, "x"]), active_response_lookback=60)
+
+        await poller.cycle()
+
+        body = indexer.bodies[0]
+        assert body["search_after"] is None
+        assert body["query"]["bool"]["filter"][0]["range"]["@timestamp"]["gte"] == T0 - 60_000
+
+    @pytest.mark.asyncio
+    async def test_the_read_never_starts_before_the_first_one(self):
+        indexer = _PagedIndexer([])
+        bookmark = _MemoryBookmark(sort=[T0, "x"], only_events_after=T0 - 5_000)
+        poller = _Poller(indexer, bookmark, active_response_lookback=60)
+
+        await poller.cycle()
+
+        assert indexer.bodies[0]["query"]["bool"]["filter"][0]["range"]["@timestamp"]["gte"] == T0 - 5_000
+
+    @pytest.mark.asyncio
+    async def test_lookback_zero_reads_strictly_after_the_cursor(self):
+        indexer = _PagedIndexer([_hit("old", GOOD_AR, sort=[T0 - 1, "old"])])
+        poller = _Poller(indexer, _MemoryBookmark(sort=[T0, "x"]), active_response_lookback=0)
+
+        await poller.cycle()
+
+        body = indexer.bodies[0]
+        assert body["search_after"] == [T0, "x"]
+        assert "gte" not in body["query"]["bool"]["filter"][0]["range"]["@timestamp"]
+        assert poller.task_manager.created == []
+
+    @pytest.mark.asyncio
+    async def test_a_cursor_that_does_not_lead_with_a_timestamp_is_read_as_before(self):
+        indexer = _PagedIndexer([])
+        poller = _Poller(indexer, _MemoryBookmark(sort=["a", "x"]))
+        poller.task._seen["stale"] = 1
+
+        await poller.cycle()
+
+        assert indexer.bodies[0]["search_after"] == ["a", "x"]
+        assert poller.task._seen == {}
+
+    @pytest.mark.asyncio
+    async def test_a_document_that_appears_behind_the_cursor_is_dispatched_once(self):
+        indexer = _PagedIndexer([_hit("first", GOOD_AR, sort=[T0, "first"])])
+        poller = _Poller(indexer)
+
+        await poller.cycle()
+        # Stamped before the cursor, searchable only now.
+        indexer.hits.append(_hit("late", GOOD_AR, sort=[T0 - 30_000, "late"]))
+        await poller.cycle()
+        await poller.cycle()
+
+        assert poller.task_manager.created == [("first", "007"), ("late", "007")]
+        # The page of the second cycle ends before the cursor: it is not written back.
+        assert poller.bookmark.updates == [[T0, "first"]]
+
+    @pytest.mark.asyncio
+    async def test_a_document_outside_the_window_is_not_read(self):
+        indexer = _PagedIndexer([_hit("first", GOOD_AR, sort=[T0, "first"])])
+        poller = _Poller(indexer, active_response_lookback=10)
+
+        await poller.cycle()
+        indexer.hits.append(_hit("too-late", GOOD_AR, sort=[T0 - 30_000, "too-late"]))
+        await poller.cycle()
+
+        assert poller.task_manager.created == [("first", "007")]
+
+    @pytest.mark.asyncio
+    async def test_handled_documents_do_not_hide_the_ones_after_them(self):
+        """A window that fills whole pages with handled documents is paged through."""
+        hits = [_hit(f"d{n}", GOOD_AR, sort=[T0 + n, f"d{n}"]) for n in range(4)]
+        indexer = _PagedIndexer(hits)
+        poller = _Poller(indexer, active_response_page_size=2)
+
+        await poller.cycle()
+        await poller.cycle()
+        indexer.hits.append(_hit("d4", GOOD_AR, sort=[T0 + 4, "d4"]))
+        searches = len(indexer.bodies)
+        await poller.cycle()
+
+        assert [source for source, _ in poller.task_manager.created] == ["d0", "d1", "d2", "d3", "d4"]
+        assert poller.bookmark.sort == [T0 + 4, "d4"]
+        # Two pages of handled documents, then the page with the new one.
+        assert [body["search_after"] for body in indexer.bodies[searches:]] == [
+            None,
+            [T0 + 1, "d1"],
+            [T0 + 3, "d3"],
+        ]
+
+    @pytest.mark.asyncio
+    async def test_entries_the_read_cannot_reach_are_forgotten(self):
+        indexer = _PagedIndexer([_hit("first", GOOD_AR, sort=[T0, "first"])])
+        poller = _Poller(indexer, active_response_lookback=10)
+
+        await poller.cycle()
+        assert poller.task._seen == {"first": T0}
+
+        indexer.hits.append(_hit("next", GOOD_AR, sort=[T0 + 60_000, "next"]))
+        await poller.cycle()
+        await poller.cycle()
+
+        assert poller.task._seen == {"next": T0 + 60_000}
+
+    @pytest.mark.asyncio
+    async def test_discarded_documents_are_reported_once(self):
+        hits = [
+            _hit("schema", {"wazuh": "x"}, sort=[T0, "schema"]),
+            _hit("expired", WAITING_AR, sort=[T0 + 1, "expired"], seconds_ago=300),
+        ]
+        poller = _Poller(_PagedIndexer(hits))
+
+        await poller.cycle()
+        warnings = poller.logger.warning.call_count
+        await poller.cycle()
+
+        assert set(poller.task._seen) == {"schema", "expired"}
+        assert poller.logger.warning.call_count == warnings
+
+    @pytest.mark.asyncio
+    async def test_a_held_response_is_read_again_and_the_ones_after_it_are_not(self):
+        hits = [
+            _hit("waiting", WAITING_AR, sort=[T0, "waiting"], seconds_ago=10),
+            _hit("good", GOOD_AR, sort=[T0 + 1, "good"]),
+        ]
+        indexer = _PagedIndexer(hits)
+        poller = _Poller(indexer)
+
+        await poller.cycle()
+        assert "waiting" not in poller.task._seen
+        assert poller.bookmark.updates == []
+
+        indexer.events = {**EVENTS, "wazuh-findings-v5-security": {**EVENTS["wazuh-findings-v5-security"], "not-yet": {}}}
+        await poller.cycle()
+
+        assert poller.task_manager.created == [("good", "007"), ("waiting", "007")]
+        assert poller.bookmark.sort == [T0 + 1, "good"]
+
+    @pytest.mark.asyncio
+    async def test_a_response_the_task_manager_could_not_take_is_read_again(self):
+        task_manager = _FakeTaskManager(fail=WazuhInternalError(2021))
+        poller = _Poller(_PagedIndexer([_hit("good", GOOD_AR, sort=[T0, "good"])]), task_manager=task_manager)
+
+        await poller.cycle()
+        assert poller.task._seen == {}
+        assert poller.bookmark.updates == []
+
+        task_manager.fail = None
+        await poller.cycle()
+
+        assert task_manager.created == [("good", "007")]
+        assert poller.bookmark.updates == [[T0, "good"]]
+
+    @pytest.mark.asyncio
+    async def test_a_new_task_dispatches_the_window_again(self):
+        """What a restart costs: the ids are gone, the Task Manager absorbs the repeat."""
+        indexer = _PagedIndexer([_hit("good", GOOD_AR, sort=[T0, "good"])])
+        first = _Poller(indexer)
+        await first.cycle()
+
+        second = _Poller(indexer, bookmark=first.bookmark, task_manager=first.task_manager)
+        await second.cycle()
+
+        assert first.task_manager.created == [("good", "007"), ("good", "007")]
+        assert first.bookmark.updates == [[T0, "good"]]
+
+
+ALL_AR = {"event": ALERT_REF, "wazuh": {"agent": {"id": "001"}, "active_response": _channel("all")}}
+
+
+class TestDispatchOffTheLoop:
+    """Creating the tasks is synchronous socket I/O: it runs in a thread and stops early."""
+
+    @pytest.mark.asyncio
+    async def test_dispatch_runs_in_its_own_thread_and_the_loop_keeps_running(self):
+        release = threading.Event()
+        seen_thread = []
+
+        class _Blocking(_FakeTaskManager):
+            def create_task(self, **kwargs):
+                seen_thread.append(threading.current_thread().name)
+                assert release.wait(10)
+                return super().create_task(**kwargs)
+
+        poller = _Poller(_PagedIndexer([_hit("good", GOOD_AR, sort=[T0, "good"])]), task_manager=_Blocking())
+        cycle = asyncio.ensure_future(poller.cycle())
+
+        # The loop runs while the pass waits for its answer.
+        for _ in range(200):
+            if seen_thread:
+                break
+            await asyncio.sleep(0.01)
+        assert seen_thread and seen_thread[0].startswith("ar-dispatch")
+        assert not cycle.done()
+
+        release.set()
+        assert await cycle is True
+        assert poller.task_manager.created == [("good", "007")]
+
+    @pytest.mark.asyncio
+    async def test_a_cancelled_cycle_stops_the_pass_and_leaves_the_cursor(self):
+        release = threading.Event()
+        started = threading.Event()
+
+        class _Blocking(_FakeTaskManager):
+            def create_task(self, **kwargs):
+                started.set()
+                assert release.wait(10)
+                return super().create_task(**kwargs)
+
+        hits = [_hit("all", ALL_AR, sort=[T0, "all"]), _hit("good", GOOD_AR, sort=[T0 + 1, "good"])]
+        poller = _Poller(_PagedIndexer(hits), task_manager=_Blocking(), all_agents=("001", "002", "003"))
+        a, b, c, d = poller.patches()
+        with a, b, c, d:
+            cycle = asyncio.ensure_future(poller.task.active_response_processing())
+            for _ in range(200):
+                if started.is_set():
+                    break
+                await asyncio.sleep(0.01)
+
+            cycle.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cycle
+            release.set()
+
+            # The pass ends before anything else runs in its thread.
+            from wazuh.core.indexer.active_response import _DISPATCH_EXECUTOR
+
+            await asyncio.get_running_loop().run_in_executor(_DISPATCH_EXECUTOR, lambda: None)
+
+        # The request in flight was answered; nothing after it was sent.
+        assert poller.task_manager.created == [("all", "001")]
+        assert poller.bookmark.updates == []
+        assert poller.task._seen == {}
+        # The response it left half way and the one it did not reach are both held.
+        summary = _summary(poller.logger)
+        assert (summary["tasks"], summary["dispatched"], summary["read"], summary["held"]) == (1, 0, 2, 2)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [WazuhInternalError(2020), WazuhInternalError(2021), WazuhInternalError(2022), WazuhError(2013)],
+        ids=["timeout", "connect", "unparseable", "send"],
+    )
+    async def test_the_pass_stops_at_the_first_request_that_gets_no_answer(self, error):
+        task_manager = MagicMock()
+        task_manager.__enter__.return_value = task_manager
+        task_manager.create_task.side_effect = error
+        hits = [_hit("all", ALL_AR, sort=[T0, "all"]), _hit("good", GOOD_AR, sort=[T0 + 1, "good"])]
+        poller = _Poller(_PagedIndexer(hits), task_manager=task_manager, all_agents=("001", "002", "003"))
+
+        await poller.cycle()
+
+        assert task_manager.create_task.call_count == 1
+        summary = _summary(poller.logger)
+        assert (summary["tasks"], summary["dispatched"], summary["read"], summary["held"]) == (0, 0, 2, 2)
+        assert poller.bookmark.updates == []
+        assert "Task Manager did not take the task" in str(poller.logger.warning.call_args)
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_does_not_stop_the_pass(self):
+        class _Refusing(_FakeTaskManager):
+            def create_task(self, agent_id, **kwargs):
+                if agent_id == "002":
+                    raise WazuhError(2019)
+                return super().create_task(agent_id=agent_id, **kwargs)
+
+        poller = _Poller(
+            _PagedIndexer([_hit("all", ALL_AR, sort=[T0, "all"])]),
+            task_manager=_Refusing(),
+            all_agents=("001", "002", "003"),
+        )
+
+        await poller.cycle()
+
+        assert poller.task_manager.created == [("all", "001"), ("all", "003")]
+        assert poller.bookmark.updates == [[T0, "all"]]
+
+    @pytest.mark.asyncio
+    async def test_a_response_left_half_way_counts_as_held_and_is_finished_next_cycle(self):
+        class _FailingOnce(_FakeTaskManager):
+            failed = False
+
+            def create_task(self, agent_id, **kwargs):
+                if agent_id == "002" and not self.failed:
+                    self.failed = True
+                    raise WazuhInternalError(2021)
+                return super().create_task(agent_id=agent_id, **kwargs)
+
+        poller = _Poller(
+            _PagedIndexer([_hit("all", ALL_AR, sort=[T0, "all"])]),
+            task_manager=_FailingOnce(),
+            all_agents=("001", "002", "003"),
+        )
+
+        await poller.cycle()
+
+        summary = _summary(poller.logger)
+        assert (summary["tasks"], summary["dispatched"], summary["read"], summary["held"]) == (1, 0, 1, 1)
+        assert poller.bookmark.updates == []
+        assert poller.task._seen == {}
+
+        poller.logger.reset_mock()
+        await poller.cycle()
+
+        summary = _summary(poller.logger)
+        assert (summary["tasks"], summary["dispatched"], summary["read"], summary["held"]) == (3, 1, 1, 0)
+        assert poller.bookmark.updates == [[T0, "all"]]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status,held", [(400, False), (413, False), (500, True), (503, True), (504, True)])
+    async def test_a_request_shed_or_failed_holds_the_page_and_a_refused_one_does_not(self, status, held):
+        error = WazuhError(2019)
+        error.status_code = status
+        poller = _Poller(
+            _PagedIndexer([_hit("good", GOOD_AR, sort=[T0, "good"])]), task_manager=_FakeTaskManager(fail=error)
+        )
+
+        await poller.cycle()
+
+        summary = _summary(poller.logger)
+        if held:
+            assert (summary["held"], summary["discarded"]) == (1, {})
+            assert poller.bookmark.updates == []
+            assert poller.task._seen == {}
+        else:
+            assert (summary["held"], summary["discarded"]) == (0, {"task_manager_refused": 1})
+            assert poller.bookmark.updates == [[T0, "good"]]
+            assert poller.task._seen == {"good": T0}
+
+    @pytest.mark.asyncio
+    async def test_the_agent_list_is_read_only_for_a_response_to_every_agent(self):
+        poller = _Poller(_PagedIndexer([_hit("good", GOOD_AR, sort=[T0, "good"])]))
+
+        await poller.cycle()
+        poller.all_agents.assert_not_called()
+
+        poller.indexer.hits = [
+            _hit("all-1", ALL_AR, sort=[T0 + 1, "all-1"]),
+            _hit("all-2", ALL_AR, sort=[T0 + 2, "all-2"]),
+        ]
+        await poller.cycle()
+
+        poller.all_agents.assert_called_once()
+        assert poller.task_manager.created[1:] == [
+            ("all-1", "001"),
+            ("all-1", "007"),
+            ("all-2", "001"),
+            ("all-2", "007"),
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [WazuhError(2003), WazuhInternalError(2005)])
+    async def test_an_agent_list_that_cannot_be_read_holds_the_page(self, error):
+        hits = [_hit("all", ALL_AR, sort=[T0, "all"]), _hit("good", GOOD_AR, sort=[T0 + 1, "good"])]
+        poller = _Poller(_PagedIndexer(hits))
+        poller.all_agents.side_effect = error
+
+        await poller.cycle()
+
+        summary = _summary(poller.logger)
+        assert (summary["tasks"], summary["held"], summary["discarded"]) == (0, 2, {})
+        assert poller.bookmark.updates == []
+        assert "The agent list could not be read." in str(poller.logger.warning.call_args)
+
+        poller.all_agents.side_effect = None
+        await poller.cycle()
+
+        assert poller.task_manager.created == [("all", "001"), ("all", "007"), ("good", "007")]
+        assert poller.bookmark.updates == [[T0 + 1, "good"]]
+
+    @pytest.mark.asyncio
+    async def test_an_empty_agent_list_discards_the_response(self):
+        poller = _Poller(_PagedIndexer([_hit("all", ALL_AR, sort=[T0, "all"])]), all_agents=())
+
+        await poller.cycle()
+
+        assert _summary(poller.logger)["discarded"] == {"zero_targets": 1}
+        assert poller.bookmark.updates == [[T0, "all"]]
+
+    def test_the_cursor_is_not_written_backwards(self):
+        bookmark = _MemoryBookmark(sort=[T0, "x"])
+        bookmark.page_end_sort = [T0 - 1, "late"]
+        builder = ActiveResponseBuilder(logger=MagicMock(), all_agents=[], bookmark_file=bookmark)
+
+        with patch("wazuh.core.indexer.active_response.TaskManagerHTTPClient", _FakeTaskManager):
+            builder.dispatch()
+
+        assert bookmark.updates == []

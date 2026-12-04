@@ -5,8 +5,8 @@ on:
     types: [synchronize, opened, reopened, ready_for_review]
     paths:
       - ".github/workflows/5_testunit_cabundle.yml"
-      # ca_bundle_utest links only ca_bundle + gtest + the vendored `crypto` (test/CMakeLists.txt:16-23,
-      # CMakeLists.txt:30): the module is its whole in-tree source closure.
+      # ca_bundle_utest links only ca_bundle + gtest + the vendored `crypto` (target_link_libraries in
+      # test/CMakeLists.txt and CMakeLists.txt): the module is its whole in-tree source closure.
       - "src/shared_modules/ca_bundle/**"
       # Configure path: build_target_cpp configures src/ as one tree -- src/CMakeLists.txt (registers
       # this module with add_subdirectory(shared_modules/ca_bundle), includes src/cmake/*.cmake by
@@ -30,8 +30,8 @@ on:
       - "tools/get_git_refs.sh"
       - "src/shared_modules/http-request"
       # Result-affecting actions this workflow executes (reinstall_cmake runs the devContainer script,
-      # reinstall_cmake/action.yml:29). upload_s3_artifact is left out on purpose: coverage_cpp calls
-      # it with continue-on-error (coverage_cpp/action.yml:112-121), so it can only report, and the
+      # from the run step of reinstall_cmake/action.yml). upload_s3_artifact is left out on purpose: coverage_cpp calls
+      # it with continue-on-error (its "Uploading coverage report" step), so it can only report, and the
       # agent package and -rtr lanes exercise it on PRs.
       - ".github/actions/build_external_deps/**"
       - ".github/actions/build_target_cpp/**"

@@ -15,7 +15,8 @@
 # One run, the owner, creates the lock and stalls 7 s writing its pid: before the pid file's exclusive
 # open, or between that open and the write. Another, the waiter, starts a second later, finds the lock
 # pid-less for three rounds and reclaims it. Prints "one at a time", or "both held" if the owner went
-# ahead too.
+# ahead too. Both runs are named wazuh-control ($0 of sh -c): the lock code takes a pid that runs
+# anything else for a holder that is gone.
 
 LOCK_RACE_STALL=7
 
@@ -32,7 +33,7 @@ race_waiter() {
         mkdir "$1/holding.$$"
         sleep 4
         rmdir "$1/holding.$$"
-    ' _ "$1" "$2"
+    ' wazuh-control "$1" "$2"
 
 }
 
@@ -59,7 +60,7 @@ race_owner() {
         mkdir "$1/holding.$$"
         sleep 4
         rmdir "$1/holding.$$"
-    ' _ "$1" "$2" "$3" "${LOCK_RACE_STALL}"
+    ' wazuh-control "$1" "$2" "$3" "${LOCK_RACE_STALL}"
 
 }
 

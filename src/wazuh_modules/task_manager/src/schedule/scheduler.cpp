@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <ctime>
 #include <limits>
+#include <thread>
 #include <utility>
 
 namespace
@@ -44,6 +45,19 @@ namespace
     ///        most one -- measured at no more than ~100 ms with synchronous=FULL. A pass keeps
     ///        stepping until less than one step's worth is free.
     constexpr int COMPACT_STEP_PAGES {256};
+
+    /// @brief Agent tasks expired or deleted per store call on the cleanup pass. Like a
+    ///        compaction step, one call holds the store mutex and the pass releases it between
+    ///        calls. Each call is a range seek on an index that covers its condition, so it reads
+    ///        about the rows it changes: a few hundred page reads at most, even with none cached.
+    constexpr int AGENT_TASK_BATCH_ROWS {500};
+
+    /// @brief How long the cleanup pass stays off the store between two bounded calls.
+    ///
+    /// Releasing the mutex is not enough on its own: std::mutex is not fair, and a thread that
+    /// unlocks and immediately locks again usually wins against a waiter that has only just been
+    /// woken. Without the pause, a request queued behind one batch would wait behind them all.
+    constexpr auto STORE_STEP_PAUSE {std::chrono::milliseconds {1}};
 } // namespace
 
 namespace task_manager::schedule
@@ -285,8 +299,12 @@ namespace task_manager::schedule
     {
         // Agent tasks DO age out while pending, and manager tasks deliberately do not. Both live
         // in this database and nothing else prunes either.
-        const auto expired {m_store.expireAgentTasks(now - m_options.agentTaskTtl.count())};
-        const auto removed {m_store.deleteOldAgentTasks(now - m_options.agentTaskGrace.count())};
+        const auto expired {inBatches(
+            [&] { return m_store.expireAgentTasks(now - m_options.agentTaskTtl.count(), AGENT_TASK_BATCH_ROWS); },
+            AGENT_TASK_BATCH_ROWS)};
+        const auto removed {inBatches(
+            [&] { return m_store.deleteOldAgentTasks(now - m_options.agentTaskGrace.count(), AGENT_TASK_BATCH_ROWS); },
+            AGENT_TASK_BATCH_ROWS)};
 
         if (expired > 0)
         {
@@ -294,9 +312,9 @@ namespace task_manager::schedule
             // TTL. That is routine rather than wrong: a restart is broadcast to every node, the
             // agent polls one of them over load-balanced HTTPS, and the copies nobody fetched
             // expire here. Debug, then, not a warning -- but said out loud, because otherwise a
-            // command that was never delivered leaves no trace anywhere. Counts only: the
-            // statement behind this is one bulk UPDATE, and naming each row would cost a separate
-            // query over an unbounded result set on every cleanup pass.
+            // command that was never delivered leaves no trace anywhere. Counts only: this is the
+            // sum of bounded UPDATE batches (inBatches()), and naming each row would cost a
+            // separate query over an unbounded result set on every cleanup pass.
             LOGFN_DEBUG1(schedulerLogFn(),
                          "Expired %lld pending agent task(s) created more than %llds ago (task_ttl): their "
                          "agent never fetched them from this node",
@@ -338,6 +356,27 @@ namespace task_manager::schedule
         checkpointWal();
     }
 
+    template<typename Step>
+    std::int64_t Scheduler::inBatches(Step&& step, const int batchRows)
+    {
+        std::int64_t total {0};
+        std::int64_t done {0};
+
+        do
+        {
+            if (total > 0)
+            {
+                std::this_thread::sleep_for(STORE_STEP_PAUSE);
+            }
+            done = step();
+            total += done;
+            // A short batch means nothing is left. A stop ends the pass early; what is left goes
+            // on the next one.
+        } while (done >= batchRows && !m_stopping.load(std::memory_order_acquire));
+
+        return total;
+    }
+
     void Scheduler::compact()
     {
         // Every cleanup pass, and only what that pass freed. The retired daily VACUUM rebuilt the
@@ -349,6 +388,10 @@ namespace task_manager::schedule
 
         do
         {
+            if (steps > 0)
+            {
+                std::this_thread::sleep_for(STORE_STEP_PAUSE);
+            }
             before = stats.freePages;
             stats = m_store.compactStep(COMPACT_STEP_PAGES);
             ++steps;

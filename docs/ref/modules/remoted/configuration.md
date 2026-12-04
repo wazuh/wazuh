@@ -114,8 +114,9 @@ before issuing the `upgrade` command. The agent's installer picks it up from the
   is not cached by modulesd, so a change takes effect after restarting `wazuh-manager-remoted`
   alone.
 - **Never fails an upgrade.** If the CA cannot be sent, the upgrade proceeds and the manager logs a
-  warning naming the CA step specifically. An agent off the air is worse than an agent without an
-  anchor.
+  line naming the CA step specifically: an error when no certificate of the bundle qualifies, a
+  warning when the transfer to the agent fails. An agent off the air is worse than an agent without
+  an anchor.
 
 The manager refuses to send a CA that the certificate its own HTTPS listener serves does not chain
 to, and logs an error instead — an agent that pinned such an anchor would fail every connection
@@ -166,6 +167,9 @@ workers ([`remoted.worker_pool`](#remotedworker_pool)).
   on a 64-bit host) per slot, before any message arrives: the maximum asks for 1 GiB at once. No
   check compares the value with the host's memory, so a size remoted cannot allocate passes
   `wazuh-manager-control check` and stops remoted at start.
+- **Note:** Messages of TCP connections that have not authenticated yet (no message of theirs has
+  decrypted with a registered key) may hold at most a quarter of the queue; see
+  [Queue Byte Limits](#queue-byte-limits)
 
 ### agents.allow_higher_versions
 
@@ -219,6 +223,11 @@ connection from the same agent may take it over.
 
 - **Default value:** `60`
 - **Allowed values:** Integer from `0` to `3600` (seconds)
+- **Note:** An agent's session is the connection of its first message that decrypts, whatever that
+  message carries: an event binds the connection like a keep-alive, a startup or a shutdown does. So
+  an agent has one TCP session per key from its first message, and what the manager sends to that
+  agent (a request, an upgrade step) goes to that connection even if no keep-alive arrived on it yet.
+  When the connection closes the agent has no session until its next message.
 - **Note:** Only a message that decrypts with the agent's key counts as "from the same agent". A
   message that merely claims the agent's ID and fails to decrypt is rejected like any other bad frame
   (its connection closed, the throttled `Decrypt the message fail` line logged) and never touches the
@@ -249,6 +258,25 @@ connection from the same agent may take it over.
   `sender_counter` deleted, or the same key imported again) cannot take over a stale session until that
   session is closed; re-enroll it, or delete its `queue/rids/<id>` on the manager and restart the
   manager, to start its counters again (a `client.keys` reload alone keeps the counters in memory)
+- **Note:** If a `queue/rids/<id>` file cannot be opened after start, the message is processed with
+  the counters in memory and the file is written on a later attempt. An error is logged at most once
+  a minute: `Could not open message counter file '<path>': <error> (<errno>). Counter not saved; <n>
+  such failures since the last report.` The same line is written whenever a counter file cannot be
+  opened again (while the keys are reloaded, or after the file was replaced or removed on disk): no
+  save was attempted then, and the counters in memory are kept (for a reload, with the limit
+  described in the next note). If `client.keys` exists but cannot be opened on a reload, remoted
+  keeps the keys it has loaded and retries on the next cycle: `Could not open '<path>' to reload the
+  agent keys: <error> (<errno>). Keeping the current keys; the reload will be retried.` While that
+  lasts, agents added or removed do not take effect on the legacy listener. A missing `client.keys`
+  is not held back: it is reloaded as an empty file (no agent is accepted on the legacy listener
+  until the file is back), or remoted exits when the internal option `remoted.pass_empty_keyfile` is
+  `0`. At start, a counter file that cannot be opened still stops remoted; for `client.keys` at
+  start see [`remoted.pass_empty_keyfile`](#remotedpass_empty_keyfile)
+- **Note:** Limit of the reload: an entry that does not inherit the counters in memory (the same key
+  registered with another address, which only happens when `client.keys` is edited by hand; a
+  re-registration generates a new key) and whose `rids` file cannot be opened in that same reload
+  starts from `0`. The next dump writes that lower value to the file, and with
+  [`remoted.verify_msg_id`](#remotedverify_msg_id)`=1` it is not read again
 
 ---
 
@@ -695,6 +723,18 @@ Maximum bytes held in the events queue (events forwarded to the engine).
   at startup
 - **Note:** See [Queue Byte Limits](#queue-byte-limits)
 
+### remoted.batch_events_per_agent_max_bytes
+
+Maximum bytes one agent may hold in the events queue; further events from that agent are discarded
+until its share drains. Other agents are not affected.
+
+- **Default value:** `8388608` (8 MiB)
+- **Allowed values:** `0` (no per-agent byte cap) or integer from `1024` to `2147483647`; `1`–`1023`
+  stops remoted at startup
+- **Note:** The per-agent item cap is
+  [`remoted.batch_events_per_agent_capacity`](#remotedbatch_events_per_agent_capacity); an event is
+  discarded when either is reached. See [Queue Byte Limits](#queue-byte-limits)
+
 ### remoted.enrich_cache_expire_time
 
 Agent metadata cache expiration time in seconds.
@@ -718,6 +758,15 @@ delivers any `remote_upgrade` (WPK) one over the agent's existing session — se
   (default `3600`s, see [Task Manager configuration](../task_manager/configuration.md)) — a task created just
   after a poll cycle must still be `pending` when the next cycle runs, or it can flip to `expired` before
   ever being delivered.
+- **Note:** The package of a task must be a file name directly under `var/upgrade/`: letters, digits,
+  `.`, `_` and `-`, ending in `.wpk`, not starting with a dot, at most 255 characters. A task that
+  names anything else is not delivered (`the WPK of task '<id>' is not a file name ending in
+  '.wpk', not delivered`, `ERROR`) and not retried.
+- **Note:** One delivery may take 30 minutes in total, every attempt included. Each step still waits
+  [`remoted.response_timeout`](#remotedresponse_timeout) for its answer; a transfer that is answered
+  step by step and is still not through after that time is stopped (`the transfer of '<file>' took
+  over 1800 seconds, deferring it`, `WARNING`) and retried in a later cycle like a delivery the
+  agent did not answer, so one slow agent does not hold the others' upgrades back.
 
 ### remoted.keyupdate_interval
 
@@ -749,6 +798,36 @@ Soft file descriptor limit remoted raises itself to at start.
   `GET /cluster/{node_id}/configuration/request/internal` reports the configured value, not the
   limit in force.
   See [File descriptor limits](../../configuration/manager/README.md#file-descriptor-limits).
+- **Note:** When the legacy listener is enabled (TCP or UDP), remoted keeps a descriptor reserve; the
+  closure at accept described below applies to TCP. At start it
+  computes `reserve = min(2 × remoted.max_parallel_connections + 256, effective limit / 2)` and a
+  ceiling of `effective limit − reserve`, and logs `File descriptor limit: <limit>. Reserve:
+  <reserve>. Legacy TCP connections and message counter files are not kept open from descriptor
+  <ceiling> on.` With the defaults (`65536` and `256`) the reserve is `768` and the ceiling `64768`.
+  There is no option for it. If the limit cannot be determined, remoted logs `The file descriptor
+  limit could not be determined: no descriptor reserve is kept.` and no reserve is kept
+- **Note:** The reserve covers one HTTPS connection plus one descriptor per request in progress (the
+  file of a download, a local socket to another daemon) for each of the
+  `remoted.max_parallel_connections`, and `256` for the fixed ones. Agents that chain several
+  downloads on one connection ([`remoted.http_max_pipelined_requests`](#remotedhttp_max_pipelined_requests),
+  [`remoted.max_requests_per_agent`](#remotedmax_requests_per_agent)), on all the connections at the
+  same time, can go beyond it. With small limits the cap at half the limit leaves the reserve
+  without its fixed part (a limit of `1024` gives a reserve of `512`)
+- **Note:** A new legacy TCP connection whose descriptor is at or above the ceiling is closed at
+  once, before the [`remoted.unauthenticated_max`](#remotedunauthenticated_max) cap is checked. This
+  is logged as a warning at most once a minute: `Closed <n> legacy TCP connection(s) at accept: the
+  descriptor reserve was reached (limit <limit>, reserve <reserve>).` Closures that stop within that
+  minute are still reported once it is up. Above the ceiling the message counter files
+  (`queue/rids/<id>`) are written and closed at once instead of being kept open
+- **Note:** If `accept()` runs out of file descriptors (`EMFILE`/`ENFILE`), the legacy TCP listener
+  is taken out of the event set and retried once a second; the established connections keep being
+  served. An error is logged at most once a minute: `Legacy TCP listener: <n> failed attempt(s) to
+  accept connections since the last report; last error: <error> (<errno>). The listener is retried
+  once a second.` When it accepts again, a warning follows (at most one a minute): `Legacy TCP
+  listener: accepting connections again; <n> attempt(s) failed over <s> s; last error: <error>
+  (<errno>).` It counts the attempts failed since the previous such line. While the process has no
+  free descriptor a log line, this one included, may not get written (the log is opened per line). If the listener cannot be taken out of
+  the event set, it stays in it and `accept()` keeps being attempted without the one-second pause
 
 ### remoted.send_chunk
 
@@ -842,6 +921,15 @@ time are closed. Authenticated connections are never subject to it.
   `ERROR` `(1403)` naming that agent
 - **Note:** Over TCP, each of those rejections also closes the connection at once (`TCP peer
   disconnected [<socket>]` at debug level): a peer that sent one never waits for this timeout
+- **Note:** Four lines about what an authenticated message carries are throttled the same way, one
+  throttle per line, not per agent: `Message length (<n>) exceeds maximum allowed size (<max>) from
+  agent '<id>'`, `Error validating control message from agent ID '<id>'.`, `Request control format
+  error from agent ID '<id>'.` (an answer to a manager request with no payload) and `Invalid message
+  from agent: '<name>' (<id>)` (a keep-alive with no line break). The line that is logged names the
+  agent of its own message; the `(and <n> more like it …)` count covers every agent that sent one in
+  the window. These messages do not close the connection
+- **Note:** The check runs at most once a second, after the messages already received in that pass of
+  the listener have been handled
 
 ### remoted.unauthenticated_max
 
@@ -855,6 +943,8 @@ agents need.
 - **Note:** Refusals are logged as a warning at most once a minute, with the number refused since the
   previous one (`Refused <n> legacy TCP connection(s): ...`). Refusals that stop within that minute are
   still reported once it is up
+- **Note:** The closure for the descriptor reserve (see
+  [`remoted.rlimit_nofile`](#remotedrlimit_nofile)) comes before this cap
 - **Note:** Keep it well below [`remoted.rlimit_nofile`](#remotedrlimit_nofile): the default is a
   quarter of that option's default. When the legacy TCP listener is enabled and this value is above
   half the effective descriptor limit (after any lowering to the hard limit), remoted logs a warning at
@@ -940,6 +1030,14 @@ Interval in seconds for reloading shared configuration files.
 - **Default value:** `10`
 - **Allowed values:** Integer from `1` to `18000` (seconds)
 - **Note:** How often remoted re-reads `/etc/wazuh-manager/shared/` and regenerates `merged.mg` files
+- **Note:** A multigroup's directory is named by its hash and filled from its groups' directories,
+  so remoted takes a multigroup only if the hash is 1 to 32 hexadecimal digits and every group is a
+  name made of letters, digits, `_`, `.` and `-` (at most 255 characters, not `.` or `..`) — the
+  rule group names are stored under. Anything else is skipped with the throttled `WARNING`
+  `Invalid multigroup or multigroup hash. Skipping it.`
+- **Note:** The same rule holds for the single group of an agent: a `merged.mg` is not sent for a
+  group whose name is outside it, with the throttled `WARNING` `Invalid group name for agent ID
+  '<id>'. Not sending 'merged.mg'.` (throttled apart from the multigroup one).
 
 ### remoted.disk_storage
 
@@ -979,8 +1077,15 @@ to detect replayed messages.
 Maximum events one agent may hold in the legacy events queue; further events from that agent are
 discarded until its share drains.
 
-- **Default value:** `131072`
+- **Default value:** `32768` (a quarter of [`remoted.batch_events_capacity`](#remotedbatch_events_capacity))
 - **Allowed values:** Integer from `0` to `1048576`; `0` removes the per-agent cap
+- **Note:** The byte counterpart is
+  [`remoted.batch_events_per_agent_max_bytes`](#remotedbatch_events_per_agent_max_bytes)
+- **Note:** The events an agent has queued are sent to the engine together. The engine refuses a batch with
+  more events than [`analysisd.server_enriched_events_max_events_per_batch`](../engine/configuration.md)
+  (`65536` by default), so remoted sends them in several batches of at most that many, each with its own
+  header. It reads the engine's key from the internal options file at start; a value outside `1` to
+  `1048576` keeps `65536`, with a warning.
 
 ### remoted.recv_counter_flush
 
@@ -1008,7 +1113,8 @@ Messages remoted compresses and encrypts for legacy agents between two debug lin
 Seventeen more options in the same file are read by remoted, although they live under their
 modules' namespaces rather than `remoted.*`. They are the per-module inventory caps the manager
 hands every 5.x agent in the `limits` object of its `POST /control` `startup` answer (see
-[Control endpoint](https-events-api.md#control-endpoint-post-control)); the agent applies them.
+[Control endpoint](https-events-api.md#control-endpoint-post-control)); the agent applies them. How
+FIM enforces its three limits is in [FIM document limits](../fim/architecture.md#document-limits).
 
 | Option | Limit sent as |
 |---|---|
@@ -1499,7 +1605,7 @@ are visible as `remoted.auth.reject.body_too_large` in
   `/stateless` batch and resends it smaller without dropping events, then ramps back up. Keep it
   **below** [`https.max_body_size`](#httpsmax_body_size) so an oversized body reaches this check
   instead of being cut at the transport with no response at all. The agent's own ceiling is
-  `<client><batch><size>` (1 MiB by default), which also bounds `/stateful` sessions, so the
+  `<agent><batch><size>` (1 MiB by default), which also bounds `/stateful` sessions, so the
   default leaves 5x headroom — raise this one if that setting is raised.
 - **Note:** remoted warns at start when this value is above the engine's
   [`analysisd.server_enriched_events_max_body_bytes`](../engine/configuration.md) (64 MiB by default):
@@ -1527,7 +1633,7 @@ frame is refused as soon as its output would cross the cap. Either way the answe
 - **Note:** Without this cap, one enrolled agent could send a zstd frame of a few kilobytes that
   decompressed into the whole in-flight budget, and every other agent was answered `503` until it
   was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
-  before compressing them (`<client><batch><size>`), so legitimate bodies decode well past 5 MiB.
+  before compressing them (`<agent><batch><size>`), so legitimate bodies decode well past 5 MiB.
 - **Note:** Applies to every authenticated route except `POST /stateful`, whose cap is the agent's
   whole byte share, [`remoted.max_inflight_bytes_per_agent`](#remotedmax_inflight_bytes_per_agent):
   a vulnerability-detection first sync carries a host's whole inventory and cannot be split. What
@@ -1766,6 +1872,30 @@ Concurrent connections `remoted` keeps to `authd` for enrollment.
   [`remoted.enroll.authd.queue.depth`](metrics.md#agent-enrollment--remotedenroll) sits near
   its capacity at peak.
 
+#### remoted.enroll_deadline_tolerance
+
+Seconds a **worker's `authd`** adds to an enrollment's deadline before forwarding the request to the
+master. It is remoted's option by namespace and `authd` reads it, like
+[`remoted.jwt_max_age`](#remotedjwt_max_age): the deadline is remoted's, and only remoted's
+agent-facing `POST /enroll` stamps one. Unlike the two `jwt_*` options, **remoted itself does not
+read it**: it is validated by `wazuh-manager-authd -t`, not by `wazuh-manager-remoted -t`.
+
+- **Default value:** `0`
+- **Allowed values:** Integer from `0` to `3600`
+- **Note:** remoted stamps the deadline once an `authd` worker thread is connected to `authd` —
+  `min(connected + authd_response_timeout, arrival + http_request_timeout)`, the same instant its
+  reply wait ends —
+  and the master discards an enrollment that reaches it past that instant with `9032` (`503`, and
+  [`remoted.enroll.discarded_late`](metrics.md#agent-enrollment--remotedenroll) if the answer reaches
+  a remoted that is still waiting; otherwise only `authd`'s `INFO` line reports it).
+  The hop needs no margin, so this value only absorbs a master clock running ahead of the worker's,
+  and opens an interval of the same length in which the master can still apply a request the worker
+  already answered `503`. At defaults the master enforces 5 s for a direct enrollment and 15 s for a
+  forwarded one. It is applied only when there is a deadline to widen, and only on the forwarding
+  node. The check compares the worker's clock with the master's, so cluster nodes need synchronized
+  clocks: see [Clocks between cluster nodes](../authd/enrollment-lifecycle.md#clocks-between-cluster-nodes).
+  Full mechanism: [the deadline remoted stamps](../authd/enrollment-lifecycle.md#the-deadline-remoted-stamps).
+
 #### remoted.vd_scan_read_timeout
 
 Seconds to wait for VD's answer to the inline `POST /scan/vd` admission relay.
@@ -1907,16 +2037,30 @@ The byte limit options (`remoted.queue_max_bytes` and `remoted.batch_events_max_
 memory held by the two legacy-channel queues regardless of event count. They do not apply to the
 HTTPS channel, whose equivalent is [`remoted.max_inflight_bytes`](#remotedmax_inflight_bytes).
 
+Inside each queue one sender cannot take everything:
+
+- **Input queue.** Messages of TCP connections that have not authenticated yet — no message of the
+  connection has decrypted with a registered key — may hold at most a quarter of
+  [`legacy.queue_size`](#legacyqueue_size) and a quarter of `remoted.queue_max_bytes`. The rest is
+  for connections that have authenticated. A new agent's first messages count against that quarter
+  until the first of them is handled. UDP messages have no connection to tell apart and are held to
+  the whole limits only.
+- **Events queue.** One agent may hold at most
+  [`remoted.batch_events_per_agent_capacity`](#remotedbatch_events_per_agent_capacity) events and
+  [`remoted.batch_events_per_agent_max_bytes`](#remotedbatch_events_per_agent_max_bytes) bytes.
+
 ### Behavior When Limits Are Reached
 
 - A message larger than the whole input-queue limit is dropped immediately; one that would push the
   total over the limit is dropped until space is freed. The count limit
-  ([`legacy.queue_size`](#legacyqueue_size)) drops the same way.
+  ([`legacy.queue_size`](#legacyqueue_size)) and the quarter for connections that have not
+  authenticated drop the same way.
 - Input-queue drops count in `metrics.messages.received_breakdown.discarded` and are logged as
   `Input queue discarded <n> event(s) in the last <s> s.`, at most once every 90 seconds; `<s>` is
   the real time since the previous line, and the first line says `so far` instead.
-- Events-queue drops (its byte limit, [`remoted.batch_events_capacity`](#remotedbatch_events_capacity)
-  or [`remoted.batch_events_per_agent_capacity`](#remotedbatch_events_per_agent_capacity)) count in
+- Events-queue drops (its byte limit, [`remoted.batch_events_capacity`](#remotedbatch_events_capacity),
+  [`remoted.batch_events_per_agent_capacity`](#remotedbatch_events_per_agent_capacity) or
+  [`remoted.batch_events_per_agent_max_bytes`](#remotedbatch_events_per_agent_max_bytes)) count in
   `metrics.messages.received_breakdown.events_failed` and are logged as
   `Events queue discarded <n> event(s) in the last <s> s.`, at most once every 90 seconds; here `<s>`
   is the time since the first of the events the line counts (at least 1), and the first line says

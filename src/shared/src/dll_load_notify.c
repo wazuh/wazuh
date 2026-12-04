@@ -40,8 +40,9 @@ static int dll_notification_data_is_valid(PCUNICODE_STRING dll_name)
  * @brief Verify a module signature with a re-entrancy guard.
  *        Verification can trigger additional DLL loads; skipping nested
  *        verification prevents callback recursion and startup instability.
+ * @param catalog_error If not NULL, receives the error of the catalog lookup when the result is OS_CONNERR.
  */
-static w_err_t verify_module_with_guard(const wchar_t* module_path)
+static w_err_t verify_module_with_guard(const wchar_t* module_path, DWORD* catalog_error)
 {
     if (!module_path || module_path[0] == L'\0') {
         return OS_INVALID;
@@ -52,11 +53,59 @@ static w_err_t verify_module_with_guard(const wchar_t* module_path)
         return OS_SUCCESS;
     }
 
-    w_err_t verification_result = verify_hash_and_pe_signature((wchar_t*)module_path);
+    w_err_t verification_result = verify_hash_and_pe_signature((wchar_t*)module_path, catalog_error);
     InterlockedExchange(&g_signature_verification_lock, 0);
 
     return verification_result;
 }
+
+// Set once the process starts stopping. It is read from the DLL load notification, which runs under the loader lock
+// and must not take other locks, so it is only accessed with interlocked operations.
+static volatile LONG dll_verification_stopping = 0;
+
+void dll_verification_notify_stopping(void)
+{
+    InterlockedExchange(&dll_verification_stopping, 1);
+}
+
+#if IMAGE_TRUST_CHECKS != 0
+/**
+ * @brief Report the result of the trust verification of a module.
+ * @param module_name Full path of the module.
+ * @param result Result of verify_hash_and_pe_signature.
+ * @param catalog_error Error of the catalog lookup, meaningful only if result is OS_CONNERR.
+ */
+static void report_module_verification(const wchar_t *module_name, w_err_t result, DWORD catalog_error)
+{
+    if (OS_SUCCESS == result) {
+        plain_mdebug1("The file '%S' is signed and its signature is valid.", module_name);
+    } else if (OS_CONNERR == result) {
+#if IMAGE_TRUST_CHECKS != 2
+        // The full enforcement mode treats a module that could not be verified as a failure also while stopping.
+        if (InterlockedCompareExchange(&dll_verification_stopping, 0, 0)) {
+            plain_mdebug1("The signature of file '%S' could not be verified while the agent is stopping because the "
+                          "Windows catalog service is not available. Error %lu: %s",
+                          module_name, catalog_error, win_strerror(catalog_error));
+            return;
+        }
+#endif // IMAGE_TRUST_CHECKS != 2
+        const char* ERROR_MESSAGE = "The signature of file '%S' could not be verified because the Windows catalog "
+                                    "service is not available. Error %lu: %s";
+#if IMAGE_TRUST_CHECKS == 2
+        plain_merror_exit(ERROR_MESSAGE, module_name, catalog_error, win_strerror(catalog_error));
+#else
+        plain_mwarn(ERROR_MESSAGE, module_name, catalog_error, win_strerror(catalog_error));
+#endif // IMAGE_TRUST_CHECKS == 2
+    } else {
+        const char* ERROR_MESSAGE = "The file '%S' is not signed or its signature is invalid.";
+#if IMAGE_TRUST_CHECKS == 2
+        plain_merror_exit(ERROR_MESSAGE, module_name);
+#else
+        plain_mwarn(ERROR_MESSAGE, module_name);
+#endif // IMAGE_TRUST_CHECKS == 2
+    }
+}
+#endif // IMAGE_TRUST_CHECKS != 0
 
 /**
  *@brief Verify all the DLLs that are already loaded
@@ -81,16 +130,9 @@ static void loaded_modules_verification()
                                      module_name,
                                      sizeof(module_name) / sizeof(wchar_t))) {
                 // Check if the images loaded are signed.
-                if (verify_module_with_guard(module_name) != OS_SUCCESS) {
-                    const char* ERROR_MESSAGE = "The file '%S' is not signed or its signature is invalid.";
-#if IMAGE_TRUST_CHECKS == 2
-                    plain_merror_exit(ERROR_MESSAGE, module_name);
-#else
-                    plain_mwarn(ERROR_MESSAGE, module_name);
-#endif // IMAGE_TRUST_CHECKS == 2
-                } else {
-                    plain_mdebug1("The file '%S' is signed and its signature is valid.", module_name);
-                }
+                DWORD catalog_error = ERROR_SUCCESS;
+                w_err_t result = verify_module_with_guard(module_name, &catalog_error);
+                report_module_verification(module_name, result, catalog_error);
             }
         }
     } else {
@@ -116,7 +158,6 @@ void CALLBACK dll_notification(ULONG reason,
                                PLDR_DLL_NOTIFICATION_DATA notification_data,
                                __attribute__((unused)) PVOID context)
 {
-    const char* ERROR_MESSAGE = "The file '%S' is not signed or its signature is invalid.";
     const wchar_t* dll_path = NULL;
 
     // Check for the reason
@@ -131,14 +172,10 @@ void CALLBACK dll_notification(ULONG reason,
 
         dll_path = notification_data->loaded.full_dll_name->Buffer;
 
-        if (verify_module_with_guard(dll_path) != OS_SUCCESS) {
-#if IMAGE_TRUST_CHECKS == 2
-            plain_merror_exit(ERROR_MESSAGE, dll_path);
-#else
-            plain_mwarn(ERROR_MESSAGE, dll_path);
-#endif // IMAGE_TRUST_CHECKS == 2
-        } else {
-            plain_mdebug1("The file '%S' is signed and its signature is valid.", dll_path);
+        {
+            DWORD catalog_error = ERROR_SUCCESS;
+            w_err_t result = verify_module_with_guard(dll_path, &catalog_error);
+            report_module_verification(dll_path, result, catalog_error);
         }
 #endif // IMAGE_TRUST_CHECKS != 0
         break;

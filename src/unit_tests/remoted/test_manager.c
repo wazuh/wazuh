@@ -35,6 +35,7 @@
 #include "manager.c"
 
 int lookfor_agent_group(const char *agent_id, char *msg, char **r_group, int* wdb_sock);
+void rem_reject_log_reset(void);
 
 /* Wrapper for get_cluster_name */
 char* __wrap_get_cluster_name(void) {
@@ -44,6 +45,65 @@ char* __wrap_get_cluster_name(void) {
 /* Wrapper for get_node_name */
 char* __wrap_get_node_name(void) {
     return mock_ptr_type(char *);
+}
+
+/* legacy_ar_conf_load() is reached by every c_files() test: it stays quiet (no ar.conf, so no 4.x
+ * sums are computed) unless a test sets mock_legacy_ar_conf_load. */
+static bool mock_legacy_ar_conf_load = false;
+
+int __wrap_legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum, char *reason,
+                               size_t reason_size) {
+    if (!mock_legacy_ar_conf_load) {
+        *content = NULL;
+        *length = 0;
+        reason[0] = '\0';
+        return LEGACY_AR_CONF_ABSENT;
+    }
+
+    check_expected(path);
+
+    const char *mocked = mock_ptr_type(const char *);
+    *content = mocked ? strdup(mocked) : NULL;
+    *length = mocked ? strlen(mocked) : 0;
+    snprintf(sum, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+    snprintf(reason, reason_size, "%s", mock_ptr_type(const char *));
+
+    return mock_type(int);
+}
+
+/* One mocked legacy_ar_conf_load() answer */
+static void will_load_ar_conf(const char *content, const char *sum, const char *reason, int state) {
+    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
+    will_return(__wrap_legacy_ar_conf_load, content);
+    will_return(__wrap_legacy_ar_conf_load, sum);
+    will_return(__wrap_legacy_ar_conf_load, reason);
+    will_return(__wrap_legacy_ar_conf_load, state);
+}
+
+int __wrap_legacy_merged_sum(const char *merged_path, __attribute__((unused)) const char *ar_conf,
+                             __attribute__((unused)) size_t ar_conf_length, os_md5 current, os_md5 legacy) {
+    check_expected(merged_path);
+
+    snprintf(current, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+    snprintf(legacy, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+
+    return mock_type(int);
+}
+
+static void reset_legacy_ar_conf(void) {
+    os_free(legacy_ar_conf);
+    legacy_ar_conf_len = 0;
+    memset(legacy_ar_conf_sum, 0, sizeof(os_md5));
+    legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+    legacy_ar_conf_reason[0] = '\0';
+    mock_legacy_ar_conf_load = false;
+}
+
+static void set_legacy_ar_conf(const char *content, const char *sum) {
+    os_free(legacy_ar_conf);
+    legacy_ar_conf = strdup(content);
+    legacy_ar_conf_len = strlen(content);
+    snprintf(legacy_ar_conf_sum, sizeof(os_md5), "%s", sum);
 }
 
 /* tests */
@@ -1310,6 +1370,79 @@ void test_c_multi_group_open_directory_fail(void **state)
     os_free(multi_group);
 }
 
+/* A group of a multigroup that cannot be a directory name is left out; the others are copied. */
+void test_c_multi_group_invalid_group_is_skipped(void **state)
+{
+    char *multi_group = NULL;
+    OSHash *_f_time = (OSHash *)10;
+    os_md5 sum;
+    char *hash_multigroup = NULL;
+
+    os_strdup("..,multi_group_test", multi_group);
+    os_strdup("multi_group_hash", hash_multigroup);
+
+    expect_string(__wrap_cldir_ex_ignore, name, "var/multigroups/multi_group_hash");
+    will_return(__wrap_cldir_ex_ignore, 0);
+
+    rem_reject_log_reset();
+    expect_string(__wrap__mwarn, formatted_msg, "Invalid group name in a multigroup. Skipping it.");
+
+    will_return(__wrap_opendir, 1);
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
+    will_return(__wrap_wreaddir, NULL);
+    will_return(__wrap_closedir, 0);
+
+    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/multi_group_test'. Group folder was deleted.");
+
+    /* Open the multi-group files and generate merged */
+    will_return(__wrap_opendir, 0);
+    will_return(__wrap_strerror, "No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'var/multigroups': No such file or directory");
+
+    c_multi_group(multi_group, &_f_time, &sum, hash_multigroup, true);
+
+    os_free(hash_multigroup);
+    os_free(multi_group);
+}
+
+void test_rem_valid_group_names(void **state)
+{
+    char long_group[MAX_GROUP_NAME + 2];
+    memset(long_group, 'g', MAX_GROUP_NAME + 1);
+    long_group[MAX_GROUP_NAME + 1] = '\0';
+
+    assert_true(rem_valid_group_token("default", 7));
+    assert_true(rem_valid_group_token("Group_1.test-2", 14));
+    assert_true(rem_valid_group_token("...", 3));
+    assert_true(rem_valid_group_token(long_group, MAX_GROUP_NAME));
+    assert_false(rem_valid_group_token(long_group, MAX_GROUP_NAME + 1));
+    assert_false(rem_valid_group_token(NULL, 0));
+    assert_false(rem_valid_group_token("", 0));
+    assert_false(rem_valid_group_token(".", 1));
+    assert_false(rem_valid_group_token("..", 2));
+    assert_false(rem_valid_group_token("a/b", 3));
+    assert_false(rem_valid_group_token("a b", 3));
+    assert_false(rem_valid_group_token("a\nb", 3));
+
+    assert_true(rem_valid_group_list("group1,group2"));
+    assert_true(rem_valid_group_list("group1"));
+    assert_false(rem_valid_group_list(NULL));
+    assert_false(rem_valid_group_list("group1,"));
+    assert_false(rem_valid_group_list(",group1"));
+    assert_false(rem_valid_group_list("group1,,group2"));
+    assert_false(rem_valid_group_list("group1,../../etc"));
+    assert_false(rem_valid_group_list("group1,.."));
+
+    assert_true(rem_valid_group_hash("ef48b4cd"));
+    assert_true(rem_valid_group_hash("0123456789abcdefABCDEF0123456789"));
+    assert_false(rem_valid_group_hash("0123456789abcdefABCDEF01234567890"));
+    assert_false(rem_valid_group_hash(NULL));
+    assert_false(rem_valid_group_hash(""));
+    assert_false(rem_valid_group_hash("../ef48"));
+    assert_false(rem_valid_group_hash("ef48b4cg"));
+}
+
 void test_c_multi_group_call_copy_directory(void **state)
 {
     char *multi_group = NULL;
@@ -2363,6 +2496,25 @@ void test_process_multi_groups_single_group(void **state)
     cJSON* j_agent_info = cJSON_Parse("[{\"group\":\"group1\",\"group_hash\":\"ec282560\"}]");
 
     will_return(__wrap_wdb_get_distinct_agent_groups, j_agent_info);
+
+    expect_value(__wrap_OSHash_Begin, self, m_hash);
+    will_return(__wrap_OSHash_Begin, NULL);
+
+    process_multi_groups();
+}
+
+/* A multigroup whose hash or whose groups cannot be directory names is not taken: nothing is added
+ * to m_hash (no OSHash_Add_ex is expected), so no directory is made for it. */
+void test_process_multi_groups_invalid_values_are_skipped(void **state)
+{
+    cJSON* j_agent_info = cJSON_Parse("[[{\"group\":\"group1,group2\",\"group_hash\":\"../../tmp\"},"
+                                      "{\"group\":\"group1,../../etc\",\"group_hash\":\"ef48b4cd\"}]]");
+
+    will_return(__wrap_wdb_get_distinct_agent_groups, j_agent_info);
+
+    rem_reject_log_reset();
+    expect_string(__wrap__mwarn, formatted_msg, "Invalid multigroup or multigroup hash. Skipping it.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Invalid multigroup or multigroup hash. Skipping it.");
 
     expect_value(__wrap_OSHash_Begin, self, m_hash);
     will_return(__wrap_OSHash_Begin, NULL);
@@ -4005,6 +4157,7 @@ void test_validate_control_msg_hc_request_success(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    expect_string(__wrap_req_save, agent_id, "001");
     expect_string(__wrap_req_save, counter, "5");
     expect_string(__wrap_req_save, buffer, "test_payload");
     expect_value(__wrap_req_save, length, 12);
@@ -4035,7 +4188,8 @@ void test_validate_control_msg_hc_request_error(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
-    expect_string(__wrap__merror, formatted_msg, "Request control format error.");
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    expect_string(__wrap__mwarn, formatted_msg, "Request control format error from agent ID '001'.");
     expect_string(__wrap__mdebug2, formatted_msg, "r_msg = \"req \"");
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
@@ -4163,6 +4317,7 @@ void test_validate_control_msg_invalid_msg(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     expect_string(__wrap__mwarn, formatted_msg, "Invalid message from agent: 'agent1' (001)");
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
@@ -4188,6 +4343,7 @@ void test_validate_control_msg_invalid_msg_2(void** state)
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     expect_string(__wrap__mwarn, formatted_msg, "Invalid message from agent: 'agent1' (001)");
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
@@ -4812,6 +4968,372 @@ void test_save_controlmsg_shutdown_wdb_fail(void **state)
     os_free(message);
 }
 
+/* refresh_legacy_ar_conf */
+
+void test_refresh_legacy_ar_conf_default(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+
+    will_load_ar_conf("default ar.conf\n", "aaaa", "", LEGACY_AR_CONF_ABSENT);
+    expect_string(__wrap__mdebug1, formatted_msg, "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_int_equal(legacy_ar_conf_len, strlen("default ar.conf\n"));
+    assert_string_equal(legacy_ar_conf_sum, "aaaa");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_ABSENT);
+
+    /* Same content on the next scan: nothing is logged */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "", LEGACY_AR_CONF_ABSENT);
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf_sum, "aaaa");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_staged(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("default ar.conf\n", "aaaa");
+    legacy_ar_conf_state = LEGACY_AR_CONF_ABSENT;
+
+    will_load_ar_conf("staged ar.conf\n", "bbbb", "", LEGACY_AR_CONF_STAGED);
+    expect_string(__wrap__minfo, formatted_msg, "4.x agents' shared configuration is compared using '" LEGACY_AR_CONF_FILE "'.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "staged ar.conf\n");
+    assert_string_equal(legacy_ar_conf_sum, "bbbb");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_STAGED);
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_unusable_warns_once(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("staged ar.conf\n", "bbbb");
+    legacy_ar_conf_state = LEGACY_AR_CONF_STAGED;
+
+    /* The staged file becomes unreadable: one warning naming the reason */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "cannot open it: Permission denied (13)", LEGACY_AR_CONF_UNUSABLE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot use '" LEGACY_AR_CONF_FILE "': cannot open it: Permission denied (13). "
+                  "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_UNUSABLE);
+
+    /* Same reason on the next scan: nothing is logged */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "cannot open it: Permission denied (13)", LEGACY_AR_CONF_UNUSABLE);
+
+    refresh_legacy_ar_conf();
+
+    /* Another reason: warned again */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "it is not a regular file", LEGACY_AR_CONF_UNUSABLE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot use '" LEGACY_AR_CONF_FILE "': it is not a regular file. "
+                  "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    /* Fixed: back to the staged file, with the info line */
+    will_load_ar_conf("staged ar.conf\n", "bbbb", "", LEGACY_AR_CONF_STAGED);
+    expect_string(__wrap__minfo, formatted_msg, "4.x agents' shared configuration is compared using '" LEGACY_AR_CONF_FILE "'.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "staged ar.conf\n");
+    assert_string_equal(legacy_ar_conf_reason, "");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_no_content_keeps_previous(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("default ar.conf\n", "aaaa");
+
+    will_load_ar_conf(NULL, "", "", LEGACY_AR_CONF_ABSENT);
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_string_equal(legacy_ar_conf_sum, "aaaa");
+
+    reset_legacy_ar_conf();
+}
+
+/* refresh_legacy_merged_sum */
+
+void test_refresh_legacy_merged_sum_no_ar_conf(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+    assert_string_equal(group.legacy_basis_sum, "");
+}
+
+void test_refresh_legacy_merged_sum_no_merged_sum(void **state)
+{
+    group_t group = {0};
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_computes(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "1111");
+    will_return(__wrap_legacy_merged_sum, "2222");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "2222");
+    assert_string_equal(group.legacy_basis_sum, "1111");
+    assert_string_equal(group.legacy_basis_ar_sum, "aaaa");
+
+    /* Neither merged.mg nor ar.conf changed: the file is not read again */
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "2222");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_multigroup(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, MULTIGROUPS_DIR "/abcd1234/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "1111");
+    will_return(__wrap_legacy_merged_sum, "3333");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    refresh_legacy_merged_sum(&group, MULTIGROUPS_DIR, "abcd1234");
+
+    assert_string_equal(group.legacy_merged_sum, "3333");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_ar_conf_changed(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+    snprintf(group.legacy_basis_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_basis_ar_sum, sizeof(os_md5), "aaaa");
+    set_legacy_ar_conf("staged\n", "bbbb");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "1111");
+    will_return(__wrap_legacy_merged_sum, "4444");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "4444");
+    assert_string_equal(group.legacy_basis_ar_sum, "bbbb");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_file_replaced(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "9999");
+    will_return(__wrap_legacy_merged_sum, "8888");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Could not compute the 4.x layout sum of '" SHAREDCFG_DIR "/default/merged.mg'.");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+    assert_string_equal(group.legacy_basis_sum, "");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_error(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "");
+    will_return(__wrap_legacy_merged_sum, "");
+    will_return(__wrap_legacy_merged_sum, -1);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Could not compute the 4.x layout sum of '" SHAREDCFG_DIR "/default/merged.mg'.");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+
+    reset_legacy_ar_conf();
+}
+
+/* save_controlmsg: a 4.x keepalive against a group's current and 4.x-layout sums */
+
+static void run_keepalive_against_group(const char *agent_sum, const char *group_legacy_sum, bool expect_push)
+{
+    int wdb_sock = -1;
+    char r_msg[OS_SIZE_128] = {0};
+    strcpy(r_msg, "valid message \n with enter");
+    bool post_startup = false;
+
+    keyentry key;
+    keyentry_init(&key, "NEW_AGENT", "001", "192.168.1.1", "test_key");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, 1);
+    pending_data = OSHash_Create();
+
+    pending_data_t *data;
+    os_calloc(1, sizeof(struct pending_data_t), data);
+    data->message = strdup("different message");
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+
+    expect_value(__wrap_OSHash_Get, self, pending_data);
+    expect_string(__wrap_OSHash_Get, key, "001");
+    will_return(__wrap_OSHash_Get, data);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "save_controlmsg(): inserting 'valid message \n'");
+
+    groups = (OSHash *)10;
+    multi_groups = (OSHash *)10;
+
+    group_t *group = NULL;
+    os_calloc(1, sizeof(group_t), group);
+    group->name = strdup("test_group");
+    snprintf(group->merged_sum, sizeof(os_md5), "%s", "5555");
+    if (group_legacy_sum) {
+        snprintf(group->legacy_merged_sum, sizeof(os_md5), "%s", group_legacy_sum);
+    }
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+
+    char *group_name = NULL;
+    w_strdup("test_group", group_name);
+    expect_value(__wrap_wdb_get_agent_group, id, 1);
+    will_return(__wrap_wdb_get_agent_group, group_name);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Agent '001' group is 'test_group'");
+
+    expect_string(__wrap_agent_meta_set_groups, agent_id_str, "001");
+    expect_string(__wrap_agent_meta_set_groups, groups_csv, "test_group");
+    will_return(__wrap_agent_meta_set_groups, 0);
+
+    expect_value(__wrap_OSHash_Get_ex, self, groups);
+    expect_string(__wrap_OSHash_Get_ex, key, "test_group");
+    will_return(__wrap_OSHash_Get_ex, group);
+
+    expect_function_call(__wrap_pthread_mutex_unlock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    agent_info_data *agent_data;
+    os_calloc(1, sizeof(agent_info_data), agent_data);
+    agent_data->id = 1;
+    os_strdup("v4.14.9", agent_data->version);
+    os_strdup(agent_sum, agent_data->merged_sum);
+
+    expect_string(__wrap_parse_agent_update_msg, msg, "valid message \n");
+    will_return(__wrap_parse_agent_update_msg, agent_data);
+    will_return(__wrap_parse_agent_update_msg, OS_SUCCESS);
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    /* A queue of its own: the global one may still hold an earlier test's queue */
+    w_linked_queue_t *saved_queue = pending_queue;
+    os_calloc(1, sizeof(w_linked_queue_t), pending_queue);
+
+    if (expect_push) {
+        expect_any(__wrap_linked_queue_push_ex, queue);
+        expect_any(__wrap_linked_queue_push_ex, data);
+    }
+
+    expect_any(__wrap_wdb_update_agent_data, agent_data);
+    will_return(__wrap_wdb_update_agent_data, OS_SUCCESS);
+
+    save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, false, false);
+
+    assert_string_equal(data->merged_sum, "5555");
+    assert_string_equal(data->legacy_merged_sum, group_legacy_sum ? group_legacy_sum : "");
+    assert_int_equal(data->changed, expect_push ? 1 : 0);
+
+    os_free(group->name);
+    os_free(group);
+    os_free(agent_data);
+
+    /* Free what save_controlmsg() queued: each node and the agent id it carries */
+    w_linked_queue_node_t *node = pending_queue->first;
+    while (node) {
+        w_linked_queue_node_t *next = node->next;
+        os_free(node->data);
+        os_free(node);
+        node = next;
+    }
+    os_free(pending_queue);
+    pending_queue = saved_queue;
+
+    free_keyentry(&key);
+    os_free(data->message);
+    os_free(data->group);
+    os_free(data);
+}
+
+void test_save_controlmsg_legacy_sum_matches_no_push(void **state)
+{
+    run_keepalive_against_group("6666", "6666", false);
+}
+
+void test_save_controlmsg_current_sum_matches_no_push(void **state)
+{
+    run_keepalive_against_group("5555", "6666", false);
+}
+
+void test_save_controlmsg_no_sum_matches_push(void **state)
+{
+    run_keepalive_against_group("7777", "6666", true);
+}
+
+void test_save_controlmsg_no_legacy_sum_push(void **state)
+{
+    run_keepalive_against_group("6666", NULL, true);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -4838,6 +5360,8 @@ int main(void)
         cmocka_unit_test(test_c_multi_group_hash_multigroup_null),
         cmocka_unit_test(test_c_multi_group_open_directory_fail),
         cmocka_unit_test(test_c_multi_group_call_copy_directory),
+        cmocka_unit_test(test_c_multi_group_invalid_group_is_skipped),
+        cmocka_unit_test(test_rem_valid_group_names),
         cmocka_unit_test(test_c_multi_group_read_dir_fail_no_entry),
         cmocka_unit_test(test_c_multi_group_Ignore_hidden_files),
         cmocka_unit_test(test_c_multi_group_subdir_fail),
@@ -4873,6 +5397,7 @@ int main(void)
         // Test process_multi_groups
         cmocka_unit_test(test_process_multi_groups_no_groups),
         cmocka_unit_test(test_process_multi_groups_single_group),
+        cmocka_unit_test(test_process_multi_groups_invalid_values_are_skipped),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail_multi_chunk_empty_first),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail_multi_chunk_empty_second),
@@ -4940,6 +5465,23 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_save_controlmsg_startup, setup_globals, teardown_globals),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown, setup_globals, teardown_globals),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown_wdb_fail, setup_globals, teardown_globals),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_legacy_sum_matches_no_push, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_current_sum_matches_no_push, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_no_sum_matches_push, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_no_legacy_sum_push, setup_test_mode, teardown_test_mode),
+        // Tests refresh_legacy_ar_conf
+        cmocka_unit_test(test_refresh_legacy_ar_conf_default),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_staged),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_unusable_warns_once),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_no_content_keeps_previous),
+        // Tests refresh_legacy_merged_sum
+        cmocka_unit_test(test_refresh_legacy_merged_sum_no_ar_conf),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_no_merged_sum),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_computes),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_multigroup),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_ar_conf_changed),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_file_replaced),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_error),
     };
     return cmocka_run_group_tests(tests, test_setup_group, test_teardown_group);
 }

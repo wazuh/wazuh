@@ -118,6 +118,7 @@ namespace remoted::endpoints::control
             if (auto agentIt = j.find("agent"); agentIt != j.end() && agentIt->is_object())
             {
                 data.version = readString(*agentIt, "version");
+                data.versionMalformed = isWrongStringType(*agentIt, "version");
             }
 
             const auto hostIt = j.find("host");

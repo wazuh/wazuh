@@ -40,15 +40,15 @@ esac
 """
 
 # A daemon: -t talks on stdout (as some do) and fails when FAIL_T names it; otherwise it leaves a sleeper and its
-# pid file behind.
-DAEMON_STUB = """#!/bin/sh
+# pid file behind. The script only trusts a pid whose command line carries the daemon name.
+DAEMON_STUB = """#!/bin/bash
 home=$(cd "$(dirname "$0")/.." && pwd)
 if [ "$1" = -t ]; then
     echo "{name}: configuration test output"
     [ "$FAIL_T" = "{name}" ] && exit 1
     exit 0
 fi
-sleep 1000 < /dev/null > /dev/null 2>&1 &
+(exec -a "wazuh-manager-{name}" sleep 1000) < /dev/null > /dev/null 2>&1 &
 echo $! > "$home/var/run/wazuh-manager-{name}-$!.pid"
 """
 
@@ -57,7 +57,7 @@ ENGINE_STUB = """#!/bin/sh
 home=$(cd "$(dirname "$0")/.." && pwd)
 [ "$1" = -t ] && exit 0
 echo "engine output on stdout"
-"{python}" - "$home" > /dev/null 2>&1 <<'PY' &
+"{python}" - "$home" wazuh-manager-analysisd > /dev/null 2>&1 <<'PY' &
 import http.server, os, socketserver, sys
 home = sys.argv[1]
 if os.fork():
@@ -97,6 +97,14 @@ esac
 # Records every call: the script must never hand an action over to systemd.
 SYSTEMCTL_STUB = """#!/bin/sh
 echo "$*" >> "{base}/systemctl.log"
+"""
+
+# The script signals only the processes of wazuh-manager, an account the host need not have and the stub
+# daemons do not run as: `id -u wazuh-manager` answers the uid of the caller, which is theirs.
+ID_STUB = """#!/bin/sh
+PATH="${PATH#*:}"
+[ "$1" = -u ] && [ "$2" = wazuh-manager ] && exec id -u
+exec id "$@"
 """
 
 
@@ -141,6 +149,8 @@ class Manager:
         _write(self.bin("wazuh-manager-analysisd"), ENGINE_STUB.format(python=sys.executable))
         os.makedirs(os.path.join(base, "bin"))
         _write(os.path.join(base, "bin", "systemctl"), SYSTEMCTL_STUB.format(base=base))
+        os.makedirs(os.path.join(base, "stubs"))
+        _write(os.path.join(base, "stubs", "id"), ID_STUB)
 
     @property
     def control(self):
@@ -153,6 +163,7 @@ class Manager:
         environ = {key: value for key, value in os.environ.items() if key != "INVOCATION_ID"}
         if systemctl:
             environ["PATH"] = os.path.join(self.base, "bin") + os.pathsep + environ.get("PATH", "")
+        environ["PATH"] = os.path.join(self.base, "stubs") + os.pathsep + environ.get("PATH", "")
         environ.update(env)
         return subprocess.run([self.control, *argv], capture_output=True, text=True, env=environ, timeout=120)
 
