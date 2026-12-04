@@ -244,6 +244,19 @@ EXPORTED int cbaseline_run_syscollector_dbsync(const char*                connec
                                                cb_container_status_sink_t status_sink,
                                                void*                      user_data);
 
+/* The tables of a container a walk reads, as a bitmask. A table outside the
+ * mask gets no rows, so the caller must not read its absence as deletions. 0, or
+ * a bit this build has no name for, means all of them. */
+#define CB_CLASS_PROCESSES (1u << 0) /* dbsync_processes */
+#define CB_CLASS_PORTS     (1u << 1) /* dbsync_ports */
+#define CB_CLASS_ACCOUNTS  (1u << 2) /* dbsync_users, dbsync_groups */
+#define CB_CLASS_PACKAGES  (1u << 3) /* dbsync_packages */
+#define CB_CLASS_OS        (1u << 4) /* dbsync_osinfo */
+#define CB_CLASS_NETWORK   (1u << 5) /* dbsync_network_iface, _address, _protocol */
+#define CB_CLASS_SERVICES  (1u << 6) /* dbsync_services */
+#define CB_CLASS_HARDWARE  (1u << 7) /* dbsync_hwinfo */
+#define CB_CLASS_ALL       ((1u << 8) - 1u)
+
 /* Baseline inventory for ONLY the named containers.
  *
  * What a delta-driven caller needs: having learned that three containers
@@ -254,13 +267,15 @@ EXPORTED int cbaseline_run_syscollector_dbsync(const char*                connec
  * disappeared between the delta being read and this being called is an ordinary
  * race, not an error, and its removal arrives through the delta in its own right.
  *
- * Row contiguity and one-status-per-container are unchanged: this selects which
- * containers are visited, not how each is walked.
+ * `classes`, parallel to `container_ids` or NULL for all, names the tables to
+ * read for each container (CB_CLASS_*). An id listed twice is read for both
+ * masks. Row contiguity and one status per container are unchanged.
  *
  * Returns the number baselined, or -1 when the connector could not be reached —
  * which MUST NOT be read as "none of those containers exist any more". */
 EXPORTED int cbaseline_run_syscollector_dbsync_for(const char*                connector_socket_path,
                                                    const char* const*         container_ids,
+                                                   const unsigned int*        classes,
                                                    int                        container_count,
                                                    cb_dbsync_row_sink_t       sink,
                                                    cb_container_context_sink_t context_sink,

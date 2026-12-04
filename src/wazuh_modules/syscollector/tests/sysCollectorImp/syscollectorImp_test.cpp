@@ -81,6 +81,11 @@ namespace
     // The containers each targeted walk was asked for. Unset leaves the real
     // call in place.
     std::function<int(const std::vector<std::string>&)> containerScanForHook;
+
+    // Same, with the tables asked for each container and the sinks, so a test
+    // can answer a targeted walk with rows. Takes precedence when set.
+    std::function<int(const ContainerTables&, cb_dbsync_row_sink_t, cb_container_status_sink_t, void*)>
+    containerScanForTablesHook;
 } // namespace
 
 extern "C" int __real_cbaseline_run_syscollector_dbsync(
@@ -111,6 +116,7 @@ extern "C" int __wrap_cbaseline_run_syscollector_dbsync(const char* socket,
 
 extern "C" int __real_cbaseline_run_syscollector_dbsync_for(const char*,
                                                             const char* const*,
+                                                            const unsigned int*,
                                                             int,
                                                             cb_dbsync_row_sink_t,
                                                             cb_container_context_sink_t,
@@ -119,15 +125,28 @@ extern "C" int __real_cbaseline_run_syscollector_dbsync_for(const char*,
 
 extern "C" int __wrap_cbaseline_run_syscollector_dbsync_for(const char* socket,
                                                             const char* const* ids,
+                                                            const unsigned int* classes,
                                                             int count,
                                                             cb_dbsync_row_sink_t sink,
                                                             cb_container_context_sink_t context,
                                                             cb_container_status_sink_t status,
                                                             void* ctx)
 {
+    if (containerScanForTablesHook)
+    {
+        ContainerTables targets;
+
+        for (int i = 0; i < count; ++i)
+        {
+            targets[ids[i]] = classes ? classes[i] : CB_CLASS_ALL;
+        }
+
+        return containerScanForTablesHook(targets, sink, status, ctx);
+    }
+
     if (!containerScanForHook)
     {
-        return __real_cbaseline_run_syscollector_dbsync_for(socket, ids, count, sink, context, status, ctx);
+        return __real_cbaseline_run_syscollector_dbsync_for(socket, ids, classes, count, sink, context, status, ctx);
     }
 
     return containerScanForHook(std::vector<std::string>(ids, ids + count));
@@ -9485,7 +9504,7 @@ TEST_F(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPas
     {
         return 0;
     };
-    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {"a", "b"}));
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"a", CB_CLASS_PACKAGES}, {"b", CB_CLASS_PACKAGES}}));
     EXPECT_EQ(targeted, (std::vector<std::vector<std::string>> {{"a", "b"}}));
     EXPECT_EQ(wholeNode, 0);
 
@@ -9505,8 +9524,8 @@ TEST_F(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPas
 
         return 2;
     };
-    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {"a", "b"}));
-    EXPECT_EQ(targeted, (std::vector<std::vector<std::string>> {{"b", "c", "a"}}));
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"a", CB_CLASS_PACKAGES}, {"b", CB_CLASS_PACKAGES}}));
+    EXPECT_EQ(targeted, (std::vector<std::vector<std::string>> {{"a", "b", "c"}}));
     EXPECT_EQ(wholeNode, 0);
 
     // The delta cannot be served: the whole-node pass walks the refresh too.
@@ -9515,13 +9534,13 @@ TEST_F(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPas
     {
         return CB_DELTA_UNAVAILABLE;
     };
-    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {"a"}));
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"a", CB_CLASS_PACKAGES}}));
     EXPECT_TRUE(targeted.empty());
     EXPECT_EQ(wholeNode, 1);
 
     // A pass that does not run says so, so its caller can keep the request.
     module.m_paused = true;
-    EXPECT_FALSE(module.runContainerBaselinePass(/*delta_only=*/true, {"a"}));
+    EXPECT_FALSE(module.runContainerBaselinePass(/*delta_only=*/true, {{"a", CB_CLASS_PACKAGES}}));
     module.m_paused = false;
     EXPECT_EQ(wholeNode, 1);
 
@@ -9540,12 +9559,12 @@ TEST_F(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun)
     module.m_stopping = false;
     static_cast<void>(module.takeRefreshPending());
 
-    module.requestContainerRefresh({"a", "a", "b"});
-    module.requestContainerRefresh({"b"});
+    module.requestContainerRefresh({{"a", 1u}, {"b", 1u}});
+    module.requestContainerRefresh({{"a", 2u}});
 #if defined(__linux__)
     EXPECT_TRUE(module.m_refreshRequested.load());
     const auto taken = module.takeRefreshPending();
-    EXPECT_EQ(taken, (std::vector<std::string> {"a", "b"}));
+    EXPECT_EQ(taken, (ContainerTables {{"a", 3u}, {"b", 1u}})) << "the tables asked for one container add up";
     EXPECT_FALSE(module.m_refreshRequested.load());
 
     // An empty request is a no-op: it must not raise the flag.
@@ -9559,14 +9578,152 @@ TEST_F(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun)
     // A request waits for the scan mutex, so it cannot land between the scan
     // thread's predicate check and its wait; it is recorded once released.
     module.lockScanMutex();
-    std::thread requester {[&module] { module.requestContainerRefresh({"x"}); }};
+    std::thread requester {[&module] { module.requestContainerRefresh({{"x", 1u}}); }};
     std::this_thread::sleep_for(std::chrono::milliseconds{200});
     EXPECT_FALSE(module.m_refreshRequested.load()) << "blocked while the scan mutex is held";
     module.unlockScanMutex();
     requester.join();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"x"}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"x", 1u}}));
 #else
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "refreshes are Linux-only";
+#endif
+}
+
+// A refresh of some tables writes those only: the rows of a table it did not
+// walk are not read as gone.
+TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerScanForTablesHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        sink("c2", 1, ctx);
+        return 2;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    const auto package = [](const std::string & id, const std::string & name)
+    {
+        return nlohmann::json {{"container_id", id}, {"name", name}, {"version_", "1"}, {"architecture", "amd64"},
+            {"type", "deb"}, {"path", " "}}.dump();
+    };
+    const auto status = [](cb_container_status_sink_t sink, const char* id, void* ctx)
+    {
+        cb_container_status_t outcome {};
+        outcome.container_id = id;
+        sink(&outcome, ctx);
+    };
+
+    // The first walk of c1 reads every table.
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","pid":"123","name":"worker"})", ctx);
+        sink("c1", PACKAGES_TABLE, package("c1", "old").c_str(), ctx);
+        sink("c1", USERS_TABLE, R"({"container_id":"c1","user_name":"root"})", ctx);
+        status(statusSink, "c1", ctx);
+        return 1;
+    };
+    module.runContainerBaselinePass();
+
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        return values;
+    };
+    ASSERT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"old"}));
+    ASSERT_EQ(stored(PROCESSES_TABLE, "name").size(), 1u);
+    ASSERT_EQ(stored(USERS_TABLE, "user_name").size(), 1u);
+
+    // A package changed: only that table is asked for and written.
+    ContainerTables asked;
+    containerScanForTablesHook = [&](const ContainerTables & targets, cb_dbsync_row_sink_t sink,
+                                     cb_container_status_sink_t statusSink, void* ctx)
+    {
+        asked = targets;
+        sink("c1", PACKAGES_TABLE, package("c1", "new").c_str(), ctx);
+        status(statusSink, "c1", ctx);
+        // Rows for a container this walk did not ask for are dropped.
+        sink("zzz", PACKAGES_TABLE, package("zzz", "stray").c_str(), ctx);
+        status(statusSink, "zzz", ctx);
+        return 1;
+    };
+    events.clear();
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"c1", CB_CLASS_PACKAGES}}));
+
+    EXPECT_EQ(asked, (ContainerTables {{"c1", CB_CLASS_PACKAGES}}));
+    EXPECT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"new"}));
+    EXPECT_EQ(stored(PROCESSES_TABLE, "name").size(), 1u) << "processes were not walked";
+    EXPECT_EQ(stored(USERS_TABLE, "user_name").size(), 1u) << "users were not walked";
+
+    for (const auto& event : events)
+    {
+        if (event.first == OPERATION_DELETE)
+        {
+            EXPECT_EQ(event.second, "wazuh-states-inventory-packages") << "only the replaced package is deleted";
+        }
+    }
+
+    auto strays = SelectQuery::builder().table(PACKAGES_TABLE).columnList({"name"}).rowFilter("WHERE container_id='zzz'").build();
+    bool strayStored = false;
+    module.m_spDBSync->selectRows(strays.query(), [&](ReturnTypeCallback result, const nlohmann::json&)
+    {
+        strayStored = strayStored || result == SELECTED;
+    });
+    EXPECT_FALSE(strayStored);
+
+    // A container never walked in full is: its other tables were never seeded.
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"c2", CB_CLASS_PACKAGES}}));
+    EXPECT_EQ(asked, (ContainerTables {{"c2", CB_CLASS_ALL}}));
+
+    // A mask the scanner reads as every table is flushed as every table.
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"c1", 0u}}));
+    EXPECT_EQ(asked, (ContainerTables {{"c1", CB_CLASS_ALL}}));
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty()) << "processes were walked and found gone";
+    EXPECT_TRUE(module.runContainerBaselinePass(/*delta_only=*/true, {{"c1", CB_CLASS_PACKAGES | (1u << 8)}}));
+    EXPECT_EQ(asked, (ContainerTables {{"c1", CB_CLASS_ALL}}));
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
 #endif
 }
 
@@ -9644,7 +9801,7 @@ namespace
         if (pauseFirst)
         {
             static_cast<void>(Syscollector::instance().query(R"({"command":"pause"})"));
-            Syscollector::instance().requestContainerRefresh({"abc", "abc", "def"});
+            Syscollector::instance().requestContainerRefresh({{"abc", CB_CLASS_PACKAGES}, {"def", CB_CLASS_PACKAGES}});
             std::this_thread::sleep_for(std::chrono::seconds{2});
             {
                 std::lock_guard<std::mutex> lock(shared->mutex);
@@ -9654,7 +9811,7 @@ namespace
         }
         else
         {
-            Syscollector::instance().requestContainerRefresh({"abc", "abc", "def"});
+            Syscollector::instance().requestContainerRefresh({{"abc", CB_CLASS_PACKAGES}, {"def", CB_CLASS_PACKAGES}});
         }
 
         std::this_thread::sleep_for(std::chrono::seconds{3});
@@ -9753,6 +9910,9 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
                 true, 0);
     static_cast<void>(module.takeRefreshPending());
 
+    // What a package transaction can change.
+    constexpr unsigned PKG = CB_CLASS_PACKAGES | CB_CLASS_SERVICES;
+
     auto processes = std::make_shared<FakeProcesses>();
     module.m_processStartTime = [processes](int pid)
     {
@@ -9765,12 +9925,12 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
     module.noteContainerFileEvent("ghi", "/var/lib/rpm/.rpm.lock", 12, LATE_EVENT_NS);
 
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"ghi"}))
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"ghi", PKG}}))
             << "ghi's process had already exited; abc's still runs; def's file is not a lock";
 
     processes->exit(10);
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"abc"}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", PKG}}));
 
     // apt-get (40) runs dpkg (41), which opens only dpkg's lock, not a watched
     // one: only apt-get's exit counts. An install beside it (50) is reported
@@ -9786,21 +9946,21 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "a dpkg run inside apt-get";
     processes->exit(50);
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"mno"}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"mno", PKG}}));
     processes->exit(40);
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"mno"}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"mno", PKG}}));
 
     // A process younger than its event took a dead holder's pid.
     processes->set(20, 5);
     module.noteContainerFileEvent("abc", "/var/lib/dpkg/lock-frontend", 20, 0);
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"abc"}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", PKG}}));
 
-    // Changes we may have missed the lock of: refreshed at once.
+    // Changes we may have missed the lock of: every table, at once.
     module.noteContainerChanged("xyz");
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (std::vector<std::string> {"xyz"}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"xyz", CB_CLASS_ALL}}));
     module.freshnessTick();
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "once";
 
@@ -9910,6 +10070,142 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderEx
     module.m_freshnessPollerEnabled = true;
     module.m_freshnessBusyTick = std::chrono::milliseconds{250};
     module.m_processStartTime = processStartTime;
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
+// An account file event asks for the container's users and groups once its
+// wait ends, also while a package install runs.
+TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
+{
+#if defined(__linux__)
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.m_freshnessFileWait = std::chrono::milliseconds{100};
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, true, false, false, false, false, false, true, false, false, false,
+                true, 0);
+    static_cast<void>(module.takeRefreshPending());
+
+    auto processes = std::make_shared<FakeProcesses>();
+    module.m_processStartTime = [processes](int pid)
+    {
+        return processes->startTime(pid);
+    };
+
+    module.noteContainerFileEvent("abc", "/etc/passwd", 10, LATE_EVENT_NS);
+    module.noteContainerFileEvent("def", "/home/x/passwd", 11, LATE_EVENT_NS);
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "the change may not be final yet";
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_ACCOUNTS}}))
+            << "def's file is not /etc/passwd";
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "once";
+
+    // A group added by a package's install script is read while apt runs; the
+    // install's end reads the packages.
+    processes->set(20, 2);
+    module.noteContainerFileEvent("mno", "/var/lib/dpkg/lock-frontend", 20, LATE_EVENT_NS);
+    module.noteContainerFileEvent("mno", "/etc/group", 21, LATE_EVENT_NS);
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"mno", CB_CLASS_ACCOUNTS}}));
+    processes->exit(20);
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"mno", CB_CLASS_PACKAGES | CB_CLASS_SERVICES}}));
+
+    // The system record's file, through the link /etc/os-release usually is.
+    module.noteContainerFileEvent("pqr", "/usr/lib/os-release", 30, LATE_EVENT_NS);
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"pqr", CB_CLASS_OS}}));
+
+    module.destroy();
+    module.m_processStartTime = processStartTime;
+    module.m_freshnessFileWait = std::chrono::seconds{2};
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
+TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerScanForHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+
+    std::mutex walkedMutex;
+    std::vector<std::vector<std::string>> walked;
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("abc", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+    containerScanForHook = [&](const std::vector<std::string>& ids)
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        walked.push_back(ids);
+        return static_cast<int>(ids.size());
+    };
+    containerScanHook = [](cb_dbsync_row_sink_t, cb_container_status_sink_t, void*)
+    {
+        return 0;
+    };
+
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    // With no holders the thread sleeps until the wait ends.
+    module.m_freshnessFileWait = std::chrono::milliseconds{300};
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 100,
+                false, false, false, false, false, false, false, false, false, false, true, false, false, false,
+                true, 100);
+    // No real eBPF engine in a unit test; the poller has tests of its own.
+    module.m_freshnessPollerEnabled = false;
+
+    std::thread worker {[] { Syscollector::instance().start(); }};
+    std::this_thread::sleep_for(std::chrono::seconds{1});
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        walked.clear(); // the start-up pass
+    }
+
+    module.noteContainerFileEvent("abc", "/etc/passwd", 10, LATE_EVENT_NS);
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        EXPECT_TRUE(walked.empty()) << "not before the wait ends";
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{550});
+    module.destroy();
+
+    if (worker.joinable())
+    {
+        worker.join();
+    }
+
+    std::lock_guard<std::mutex> lock(walkedMutex);
+    EXPECT_EQ(walked, (std::vector<std::vector<std::string>> {{"abc"}}));
+    module.m_freshnessPollerEnabled = true;
+    module.m_freshnessFileWait = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif
