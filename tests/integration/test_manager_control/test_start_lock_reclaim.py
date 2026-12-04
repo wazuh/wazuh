@@ -40,7 +40,8 @@ import pytest
 from start_lock import (free_lock, live_owner, test_dead_pid_lock_is_reclaimed,  # noqa: F401
                         test_dead_pid_rounds_do_not_open_the_pidless_gate,
                         test_leaked_marker_is_only_removed_after_consecutive_busy_rounds,
-                        test_lock_mid_acquisition_is_not_stolen, test_marker_of_a_dead_reclaimer_is_removed,
+                        test_lock_mid_acquisition_is_not_stolen, test_lock_of_another_program_is_reclaimed,
+                        test_marker_of_a_dead_reclaimer_is_removed,
                         test_marker_of_a_live_reclaimer_is_kept, test_pidless_lock_is_reclaimed)
 
 # Marks

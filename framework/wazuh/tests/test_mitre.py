@@ -145,3 +145,43 @@ def test_mitre_software(mock_mitre_db, mitre_db):
     assert result.affected_items
     assert all(item[key] == check_datetime(row, key) for item, row in zip(sort_entries(result.affected_items),
                                                                           sort_entries(rows)) for key in row)
+
+
+@pytest.mark.parametrize('function, table', [
+    (mitre.mitre_techniques, 'technique'),
+    (mitre.mitre_mitigations, 'mitigation'),
+    (mitre.mitre_groups, '`group`'),
+    (mitre.mitre_software, 'software'),
+])
+@pytest.mark.parametrize('q, where', [
+    ('deprecated=false', 'deprecated = 0'),
+    ('deprecated=true', 'deprecated = 1'),
+    ('revoked_by=null', 'revoked_by IS NULL'),
+    ('revoked_by!=null', 'revoked_by IS NOT NULL'),
+    ('deprecated=false;revoked_by=null', 'deprecated = 0 AND revoked_by IS NULL'),
+])
+@patch('wazuh.core.utils.WazuhDBConnection', return_value=InitWDBSocketMock(sql_schema_file='schema_mitre_test.sql'))
+def test_mitre_current_objects_query(mock_mitre_db, function, table, q, where, mitre_db):
+    """Check that `q` selects MITRE objects by their deprecated and revoked state."""
+    result = function(q=q, limit=None)
+    rows = mitre_query(mitre_db, f"SELECT id FROM {table} WHERE {where}")
+    total = mitre_query(mitre_db, f"SELECT COUNT(*) AS total FROM {table}")[0]['total']
+
+    # The filter must both keep and drop objects, or the comparison below proves nothing
+    assert 0 < len(rows) < total
+    assert result.total_affected_items == len(rows)
+    assert sorted(item['id'] for item in result.affected_items) == sorted(row['id'] for row in rows)
+
+
+@pytest.mark.parametrize('q, revoked', [('revoked_by=null', False), ('revoked_by!=null', True)])
+def test_mitre_null_query_on_rows_without_the_key(q, revoked):
+    """Check that `null` selects the rows wazuh-db returns without the column, which is how it sends a NULL."""
+    items = [{'id': 'current', 'deprecated': 0}, {'id': 'revoked', 'deprecated': 0, 'revoked_by': 'other'}]
+    fields_info = {'allowed_fields': {'id', 'deprecated', 'revoked_by'}, 'min_select_fields': {'id'}}
+
+    with patch('wazuh.core.mitre.get_mitre_items', return_value=(fields_info, {'items': items})):
+        result = core_mitre.get_results_with_select(None, filters=None, select=None, offset=0, limit=None,
+                                                    sort_by=None, sort_ascending=True, search_text=None,
+                                                    complementary_search=False, search_in_fields=None, q=q)
+
+    assert [item['id'] for item in result['items']] == (['revoked'] if revoked else ['current'])

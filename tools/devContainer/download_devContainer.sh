@@ -78,7 +78,7 @@ not ask: log in first (README: "Logging in to ghcr.io").
 Options:
     -d    Destination directory for devContainer (default: ./devContainer)
     -b    Git branch to download from (default: ${DEFAULT_BRANCH})
-    -c    Claude Code setup exported with the claude-portable skill (claude-portable.sh export);
+    -c    Claude Code setup exported with claude-portable.sh export (not part of this repository);
           it is copied into the devContainer and the command to import it is printed
     -h    Show this help message
 

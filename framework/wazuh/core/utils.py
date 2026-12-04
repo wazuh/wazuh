@@ -160,7 +160,8 @@ def process_array(array: list, search_text: str = None, complementary_search: bo
                   search_in_fields: list = None, select: list = None, sort_by: list = None,
                   sort_ascending: bool = True, allowed_sort_fields: list = None, offset: int = 0, limit: int = None,
                   q: str = '', required_fields: list = None, allowed_select_fields: list = None,
-                  filters: dict = None, distinct: bool = False) -> dict:
+                  filters: dict = None, distinct: bool = False, boolean_fields: typing.Collection = (),
+                  nullable_fields: typing.Collection = ()) -> dict:
     """Process a Wazuh framework data array.
 
     Parameters
@@ -195,6 +196,10 @@ def process_array(array: list, search_text: str = None, complementary_search: bo
         Defines required field filters. Format: {"field1":"value1", "field2":["value2","value3"]}
     distinct : bool
         Look for distinct values.
+    boolean_fields : collection
+        Fields whose values are booleans stored as integers. `q` compares them as booleans.
+    nullable_fields : collection
+        Fields for which `q` reads the literal `null` as "no value" instead of as text.
 
     Returns
     -------
@@ -225,7 +230,7 @@ def process_array(array: list, search_text: str = None, complementary_search: bo
                              search_in_fields=search_in_fields)
 
     if q:
-        array = filter_array_by_query(q, array)
+        array = filter_array_by_query(q, array, boolean_fields=boolean_fields, nullable_fields=nullable_fields)
 
     if select:
         # Do not force the inclusion of any fields when we are looking for distinct values
@@ -1014,7 +1019,8 @@ def get_timeframe_in_seconds(timeframe: str) -> int:
     return seconds
 
 
-def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
+def filter_array_by_query(q: str, input_array: typing.List, boolean_fields: typing.Collection = (),
+                          nullable_fields: typing.Collection = ()) -> typing.List:
     """Filter a list of dictionaries by 'q' parameter, like as a SQL query.
 
     Parameters
@@ -1023,6 +1029,15 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
         List to be filtered.
     q : str
         query for filtering a list.
+    boolean_fields : collection
+        Top-level fields whose values are booleans stored as integers (0 or 1), as SQLite returns them. Their
+        values also accept the words `true` and `false` with `=` and `!=`; a numeric literal keeps the integer
+        comparison.
+    nullable_fields : collection
+        Top-level fields for which the literal `null` (any case) with `=` or `!=` addresses a field with no
+        value, as the database queries treat it: a missing key, None or an empty list. On a list, or on a
+        sub-field reached through one, each item is judged on its own and one is enough, as with every other
+        operator. For any other field `null` is plain text.
 
     Returns
     -------
@@ -1090,7 +1105,7 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
         except TypeError:
             return check_date_format(element)
 
-    def check_clause(value1: typing.Union[str, int], op: str, value2: str) -> bool:
+    def check_clause(value1: typing.Union[str, int], op: str, value2: str, boolean: bool = False) -> bool:
         """Check an operation between value1 and value2. 'value1' could be an integer, it is necessary cast value2 to
         integer if this happens
 
@@ -1102,6 +1117,8 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             Operation to be done.
         value2 : str
             Second value of the operation.
+        boolean : bool
+            Whether integer values of value1 are booleans.
 
         Returns
         -------
@@ -1113,6 +1130,9 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
                      '<': operator.lt,
                      '>': operator.gt}
         value1 = [value1] if not isinstance(value1, list) else value1
+        # A boolean word turns the stored 0/1 into a boolean only for equality: a numeric literal keeps
+        # comparing as an integer, and ordering against a boolean word is refused as any other word.
+        as_boolean = boolean and op in ('=', '!=') and value2.lower() in ('true', 'false')
         for val in value1:
             if op == '~':
                 # value1 should be str if operator is '~'. None never matches a substring search,
@@ -1132,19 +1152,51 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
                     # other, well-typed record. `=`/`!=` don't need this -- None == x / None != x
                     # never raise, they just correctly evaluate to False/True.
                     continue
-                # cast value2 to integer if value1 is integer
-                value2 = to_date(value2)
-                if type(value2) == datetime:
+                if as_boolean and type(val) == int:
+                    val = bool(val)
+                # the literal is converted per item, into a local: an item of one type must not change
+                # what the next one is compared against
+                literal = to_date(value2)
+                if type(literal) == datetime:
                     val = to_date(val)
-                value2 = int(value2) if type(val) == int else value2
-                if type(val) == bool and isinstance(value2, str):
-                    if value2.lower() not in ('true', 'false', '1', '0'):
-                        raise ValueError(f"'{value2}' is not a boolean")
-                    value2 = value2.lower() in ('true', '1')
-                if operators[op](val, value2):
+                # cast the literal to integer if value1 is integer
+                literal = int(literal) if type(val) == int else literal
+                if type(val) == bool and isinstance(literal, str):
+                    if literal.lower() not in ('true', 'false', '1', '0'):
+                        raise ValueError(f"'{literal}' is not a boolean")
+                    literal = literal.lower() in ('true', '1')
+                if operators[op](val, literal):
                     return True
 
         return False
+
+    def get_null_candidates(value: typing.Any, key_list: list, candidates: list) -> None:
+        """Collect the values a `null` clause is judged on, following a list of keys.
+
+        Unlike `get_match_candidates`, a path that does not reach a value yields a None candidate: a
+        missing key, a sub-field of a scalar and an empty list hold no value, so they are what `null`
+        addresses. Each item of a list is a candidate of its own.
+
+        Parameters
+        ----------
+        value : Any
+            Field value, or the value reached so far.
+        key_list : list
+            Keys still to follow.
+        candidates : list
+            List to be filled.
+        """
+        if isinstance(value, list):
+            if not value:
+                candidates.append(None)
+            for item in value:
+                get_null_candidates(item, key_list, candidates)
+        elif not key_list:
+            candidates.append(value)
+        elif isinstance(value, dict) and key_list[0] in value:
+            get_null_candidates(value[key_list[0]], key_list[1:], candidates)
+        else:
+            candidates.append(None)
 
     def get_match_candidates(iterable: typing.Union[dict, list], key_list: list, candidates: list) -> bool:
         """Get the match candidates following a list of keys.
@@ -1169,6 +1221,9 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             True if there is one match at least. False otherwise.
         """
         for index, key in enumerate(key_list):
+            if not isinstance(iterable, (dict, list)):
+                # a scalar has no sub-fields
+                return False
             if isinstance(iterable, list):
                 candidate_list = list()
                 for element in list(iterable):
@@ -1189,18 +1244,20 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
     # compile regular expression only one time when function is called
     # get elements in a clause
     operators = ['=', '!=', '<', '>', '~']
+    # Each position of a clause has a single way to match, so a clause that is not a term is refused in
+    # time linear in its length.
+    value_char = r"[\[\]\w _\-.:?\\/'\"=@%<>{}+]"
     re_get_elements = re.compile(
         r"\(?" +
         # Field name: name of the field to look on DB.
-        r"([\w]+)" +
+        r"(\w+)" +
         # New capturing group for text after the first dot.
-        r"\.?([\w.]*)?" +
+        r"(?:\.([\w.]*))?" +
         # Operator: looks for '=', '!=', '<', '>' or '~'.
         rf"([{''.join(operators)}]{{1,2}})" +
-        # Value: A string. `+` is accepted for the UTC offset of a timestamp literal.
-        r"((?:(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}+]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}+]*)\))*"
-        r"(?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}+]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}+]+)"
-        r"(?:\((?:\[[\[\]\w _\-.,:?\\/'\"=@%<>{}+]*]|[\[\]\w _\-.:?\\/'\"=@%<>{}+]*)\))*)+)" +
+        # Value: characters and parenthesised groups of them, with one character at least outside a
+        # group. `+` is accepted for the UTC offset of a timestamp literal.
+        rf"((?:\({value_char}*\))*{value_char}(?:{value_char}|\({value_char}*\))*)" +
         r"\)?"
     )
 
@@ -1258,6 +1315,18 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
             for and_clause, field_name, field_subnames, op, value in and_clauses:
                 # check if a clause is satisfied
                 match_candidates = list()
+                if field_name in nullable_fields and op in ('=', '!=') and value.lower() == 'null':
+                    # `null` addresses a field with no value, as WazuhDBQuery turns it into `IS null`.
+                    # wazuh-db leaves a NULL column out of the row, so a missing key is one too.
+                    # As with every other operator, one candidate is enough: an object whose list holds
+                    # both kinds of item matches `=null` and `!=null` alike.
+                    get_null_candidates(elem.get(field_name), field_subnames.split('.') if field_subnames else [],
+                                        match_candidates)
+                    evaluated_clauses.add(and_clause)
+                    if any((candidate is None) == (op == '=') for candidate in match_candidates):
+                        continue
+                    match = False
+                    break
                 # get_match_candidates/deepcopy run outside the try below: a failure here is a bug
                 # in candidate lookup itself, not a type-mismatched query literal, so it must not be
                 # relabeled as a WazuhError(1407) client error.
@@ -1280,8 +1349,10 @@ def filter_array_by_query(q: str, input_array: typing.List) -> typing.List:
                                 break
                         if matched:
                             continue
-                    elif field_name in elem:
-                        elem_matches = check_clause(elem[field_name], op, value)
+                    elif field_name in elem and not field_subnames:
+                        # a sub-field nothing holds (of a scalar, or one no item of a dict or list has)
+                        # matches nothing: the clause is never judged against the parent value
+                        elem_matches = check_clause(elem[field_name], op, value, field_name in boolean_fields)
                         evaluated_clauses.add(and_clause)
                         if elem_matches:
                             continue

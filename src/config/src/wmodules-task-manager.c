@@ -191,7 +191,6 @@ int wm_task_manager_read(__attribute__((unused)) const OS_XML *xml, __attribute_
 
     if (!module->data) {
         os_calloc(1, sizeof(wm_task_manager), data);
-        data->enabled = 1;
         /* Upgrades are on by default */
         data->upgrade_enabled = 1;
         // Every integer stays 0 here: 0 is the "use the module's default" sentinel.

@@ -15,22 +15,23 @@ on:
   pull_request:
     types: [synchronize, opened, reopened, ready_for_review]
     # The environment compiles the manager AND the 5.x Linux agents from the tree with install.sh
-    # (api/test/integration/env/base/manager/manager.Dockerfile:25-27, base/agent/new.Dockerfile:22-24;
-    # src/Makefile `build_wazuh_cmake` runs a plain `make`, i.e. every default target of TARGET=manager
-    # and of TARGET=agent on Linux), so the sources of both products are the closure: `src/**` is that
-    # wide on purpose, narrowed below by what neither build compiles. What each change then runs is
-    # decided by api/test/integration/mapping/selection_rules.yaml; its tests fail when these paths
-    # and the rules disagree, so change both together.
+    # (the `RUN /wazuh/install.sh` of api/test/integration/env/base/manager/manager.Dockerfile and
+    # base/agent/new.Dockerfile; src/Makefile `build_wazuh_cmake` runs a plain `make`, i.e. every default target
+    # of TARGET=manager and of TARGET=agent on Linux), so the sources of both products are the closure: `src/**`
+    # is that wide on purpose, narrowed below by what neither build compiles. What each change then runs is
+    # decided by api/test/integration/mapping/selection_rules.yaml; its tests fail when these paths and the
+    # rules disagree, so change both together.
     paths:
       - ".github/workflows/5_testintegration_api-endpoints.yml"
       - "api/**"
       - "framework/**"
       - "src/**"
       # install.sh reads the top-level files (inst-functions.sh InstallCommon/InstallServer), the
-      # messages of USER_LANGUAGE="en" (both preloaded-vars.conf; install.sh:1115-1124, language.sh)
+      # messages of USER_LANGUAGE="en" (both preloaded-vars.conf; the LANGUAGE selection in install.sh
+      # `main()`, language.sh)
       # and the configuration templates of the images' distribution, Ubuntu, falling back to generic
-      # (src/init/template-select.sh:16-26; inst-functions.sh:18-31). The other languages and
-      # distributions are never read.
+      # (`GetTemplate()` in src/init/template-select.sh; the *_TEMPLATE variables of inst-functions.sh). The
+      # other languages and distributions are never read.
       - "etc/*"
       - "etc/templates/en/**"
       - "etc/templates/config/generic/**"
@@ -42,7 +43,7 @@ on:
       # while the manager image installs; the MITRE endpoints serve its content
       - "ruleset/mitre/**"
       - "tools/devContainer/scripts/wazuh-certs-tool.sh"
-      # src/Makefile:729 runs it on every make, `make deps` included: it picks the refs the indexer
+      # `GIT_REFS_LIST` in src/Makefile runs it on every make, `make deps` included: it picks the refs the indexer
       # templates and WCS files are downloaded from
       - "tools/get_git_refs.sh"
       # .github/actions/upload_s3_artifact only uploads logs on failure: it tests nothing, and a
@@ -61,17 +62,17 @@ on:
       - "!src/**/testtool/**"
       - "!src/engine/docs/**"
       # Test and benchmark trees with other names: compiled only under UNIT_TEST (each module's
-      # CMakeLists.txt `if(UNIT_TEST) add_subdirectory(test)`: remoted_module:55, ca_bundle:32,
-      # metrics:24, uds_http_server:61, inventory_sync_server:66, keystore_server:28,
-      # task_manager:91; utils:14-21 for benchmark) or ENGINE_BUILD_TEST / ENGINE_BUILD_BENCHMARK
-      # (src/engine/CMakeLists.txt:26-27, off in an install.sh build), with the data and mocks
+      # CMakeLists.txt `if(UNIT_TEST) add_subdirectory(test)`: remoted_module, ca_bundle, metrics,
+      # uds_http_server, inventory_sync_server, keystore_server, task_manager; utils' `if(UNIT_TEST)`
+      # for benchmark) or ENGINE_BUILD_TEST / ENGINE_BUILD_BENCHMARK (the option() calls in
+      # src/engine/CMakeLists.txt, off in an install.sh build), with the data and mocks
       # only they read
       - "!src/**/test/**"
       - "!src/**/benchmark/**"
       - "!src/**/smokeTests/**"
       - "!src/shared_modules/utils/mocks/**"
       # Tooling no install.sh build runs: the agent modules' CI driver, the engine's developer tools
-      # and packagings (all but engine-schema, which inst-functions.sh:1393 runs), the modules'
+      # and packagings (all but engine-schema, which `generateSchemaFiles()` in inst-functions.sh runs), the modules'
       # request drivers and labs, the https_client demo
       - "!src/ci/**"
       - "!src/build.py"
@@ -87,10 +88,9 @@ on:
       - "!src/remoted/remoted_module/tools/**"
       - "!src/wazuh_modules/inventory_sync_server/tools/**"
       - "!src/client-agent/https_client/demo/**"
-      # Windows import libraries (data_provider/CMakeLists.txt:170-178, Windows only) and files no
-      # build or test reads
+      # Windows import libraries (the Windows-only `link_directories(lib/)` in data_provider/CMakeLists.txt) and
+      # files no build or test reads
       - "!src/data_provider/lib/**"
-      - "!src/shared_modules/dbsync/images/**"
       - "!**/.gitignore"
       - "!**/.clang-format"
       - "!**/.clang-tidy"

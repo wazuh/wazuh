@@ -32,6 +32,9 @@ namespace invsync::sync
     constexpr std::size_t MAX_START_INDICES {64};
     /// D26: one index name -- the indexer's own limit on an index name.
     constexpr std::size_t MAX_START_INDEX_NAME_BYTES {255};
+    /// D39: one Start string copied into every document (agent name and version, architecture,
+    /// hostname, the four OS fields).
+    constexpr std::size_t MAX_START_STRING_BYTES {invsync::common::MAX_AGENT_HOST_FIELD_BYTES};
     /// D34: bytes of Start metadata one session may have stamped into its documents, in total, when
     /// 'inventory_sync_server_session_metadata_budget_mb' has no opinion.
     constexpr std::uint64_t DEFAULT_SESSION_METADATA_BUDGET_BYTES {1024ULL * 1024ULL * 1024ULL};
@@ -99,11 +102,13 @@ namespace invsync::sync
      * shape (start present, module non-empty) -> identity (header a canonical agent id, the claimed
      * agent id byte-equal to it, cluster byte-equal to the manager's) -> mode x payload matrix ->
      * per-payload rules (SyncData needs values >= 1; Cleans needs items >= 1; ChecksumModule needs
-     * an allowlisted index and a checksum) -> Start list caps (D26) -> reachable-bytes budget (D25:
-     * the objects the message reaches may not add up to more than the body, which is what catches
-     * vector entries aliasing one string or table) -> the Start strings stamped into every document
-     * must be valid UTF-8 (D29) -> the metadata budget (D34: the Start metadata times the documents
-     * that will carry it may not pass @p metadataBudgetBytes; 413). D26 and D25 run before any copy.
+     * an allowlisted index and a checksum) -> Start string caps (D39) and list caps (D26) ->
+     * reachable-bytes budget (D25: the objects the message reaches may not add up to more than the
+     * body, which is what catches vector entries aliasing one string or table) -> the Start strings
+     * stamped into every document must be valid UTF-8 (D29) -> the metadata budget (D34: the Start
+     * metadata times the documents that will carry it may not pass @p metadataBudgetBytes; 413).
+     * D39, D26 and D25 run before any copy. Anything past this point is per-document policy that
+     * runs on the worker (skip-with-WARN, never a request failure).
      * Anything past this point is per-document policy that runs on the worker (skip-with-WARN, never
      * a request failure).
      *

@@ -521,8 +521,8 @@ The master reads the agent's `reenroll_secret` from wazuh-db *before* taking the
 verifies the bearer against it (`9026` no such agent or no secret on record, `9027` invalid, `9028`
 outside the window), and rotates the entry under the lock. Only one rotation per agent may be in
 flight; a second concurrent one is answered `9030`, which means *retry*, not *bad credential*.
-The generation must still match, the id must still exist in the keystore, groups and IP must be
-valid, and the requested name/IP must not belong to another agent.
+The generation must still match, the id must still exist in the keystore, the IP must be valid, and
+the requested name/IP must not belong to another agent.
 
 **The deadline is checked with the keystore lock held, just before the credential is written
 down** — after the wazuh-db read and after the wait for that lock, which is longest exactly when
@@ -533,7 +533,9 @@ rotation, so the agent keeps the key and secret it has and its next attempt succ
 register an agent its caller never learns about; that refusal also gives the single-use token's
 reservation back, because the answer carries an error.
 
-Only the id is kept from the old entry, and groups when the request names none. The rotated entry
+The id and the groups are kept from the old entry: a re-enrollment does not apply, or check, the
+`groups` the request names. An operator changes an enrolled agent's groups through the server API's
+group assignment (`PUT /agents/{agent_id}/group/{group_id}` and related endpoints). The rotated entry
 takes the request's **name**, which may differ from the registered one, and its **address**: what
 `ip` resolves to on `POST /enroll`, so a request without `ip` registers `any` again (or the
 connection's source address under `use_source_ip`), replacing an address or network the agent was
@@ -695,7 +697,7 @@ of four columns and nothing else:
 | `name`, `internal_key`, `reenroll_secret` | set | rewritten |
 | `register_ip` | the enrollment IP | rewritten |
 | `ip` | **left `NULL`** | untouched |
-| `group` | inserted, then overwritten by the group assignment | only when the request named groups |
+| `group` | inserted, then overwritten by the group assignment (`default` when the request named none) | untouched: a re-enrollment keeps the record's groups |
 | `connection_status` | **not set** — it stays at its default `never_connected` until the agent actually connects | untouched |
 | os/version columns, `last_keepalive` | not set — they arrive later, from the agent's own traffic | untouched |
 

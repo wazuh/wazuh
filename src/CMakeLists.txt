@@ -256,8 +256,17 @@ add_subdirectory(external)
 # and outside the deps-recipe blocks, as the external dependencies do not include it and no pool key changes.
 add_definitions(-DCPPHTTPLIB_USE_POLL)
 
-# Compiler hardening of the manager's own binaries and shared libraries, the engine included: stack protector,
-# _FORTIFY_SOURCE=2, PIE and full RELRO (the protections #38571 gave the 4.x Makefile build).
+# Windows version our own code is built for: Vista, the value most targets already set one by one. The files of
+# the other targets would take the toolchain default, which mingw-w64 moved from Server 2003 to Windows 10, and
+# could then call functions that the oldest supported Windows versions do not have. Placed here for the same
+# reason as above: the external dependencies do not get it and no pool key changes.
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+  add_definitions(-D_WIN32_WINNT=0x600)
+endif()
+
+# Compiler hardening of the own binaries and shared libraries of the Linux manager, the engine included, and of the
+# Linux agent: stack protector, _FORTIFY_SOURCE=2, PIE and full RELRO (the protections #38571 gave the 4.x Makefile
+# build).
 #
 # - After add_subdirectory(external) and outside the deps-recipe blocks, so the external dependencies (and
 #   libwazuhext, a pool artifact) build as before and no pool key changes.
@@ -270,7 +279,6 @@ add_definitions(-DCPPHTTPLIB_USE_POLL)
 #   external build does not compile as position-independent code.
 # - No PIE on 32-bit x86, as in 4.x.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
-   AND NOT IS_AGENT
    AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug"
    AND NOT UNIT_TEST
    AND NOT WAZUH_ENGINE_TEST
@@ -298,6 +306,26 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
   string(APPEND CMAKE_SHARED_LINKER_FLAGS " ${WAZUH_HARDENING_LDFLAGS}")
   string(APPEND CMAKE_MODULE_LINKER_FLAGS " ${WAZUH_HARDENING_LDFLAGS}")
   message(STATUS "Compiler hardening: stack protector, _FORTIFY_SOURCE=2, full RELRO${WAZUH_HARDENING_PIE}")
+endif()
+
+# Stack protector for the Windows agent's own binaries.
+#
+# - Compile option only. On the link line GCC adds -lssp and every binary imports libssp-0.dll, which the MSI does
+#   not ship. Without it the runtime (__stack_chk_guard, __stack_chk_fail) comes from the C runtime of mingw-w64,
+#   statically, and only mingw-w64 11 or later has it. An older toolchain stops here instead of failing at link.
+# - After add_subdirectory(external), as above: the external dependencies build as before.
+# - Not in unit test or sanitizer builds, like the Linux block.
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows"
+   AND NOT UNIT_TEST
+   AND NOT FSANITIZE
+   AND NOT TSANITIZE)
+  include(CheckFunctionExists)
+  check_function_exists(__stack_chk_fail WAZUH_CRT_HAS_STACK_PROTECTOR)
+  if(NOT WAZUH_CRT_HAS_STACK_PROTECTOR)
+    message(FATAL_ERROR "The Windows agent needs mingw-w64 >= 11: its CRT provides the stack protector runtime.")
+  endif()
+  add_compile_options(-fstack-protector-strong)
+  message(STATUS "Compiler hardening: stack protector")
 endif()
 
 # Common modules (all targets)

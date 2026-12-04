@@ -39,7 +39,7 @@ list(APPEND remoted_flags "-Wl,--wrap,_mdebug2 -Wl,--wrap,_mdebug1 -Wl,--wrap,w_
                             -Wl,--wrap,pthread_mutex_unlock -Wl,--wrap,wdb_get_distinct_agent_groups -Wl,--wrap,unlink -Wl,--wrap,getpid \
                             -Wl,--wrap,w_create_sendsync_payload -Wl,--wrap,w_send_clustered_message \
                             -Wl,--wrap,get_cluster_name -Wl,--wrap,get_node_name -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop \
-                            -Wl,--wrap,w_query_agentd")
+                            -Wl,--wrap,w_query_agentd -Wl,--wrap,legacy_ar_conf_load -Wl,--wrap,legacy_merged_sum")
 
 list(APPEND remoted_names "test_secure")
 list(APPEND remoted_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,accept -Wl,--wrap,close \
@@ -63,7 +63,8 @@ list(APPEND remoted_flags "-Wl,--wrap,_merror -Wl,--wrap,_mwarn -Wl,--wrap,accep
                             -Wl,--wrap,uhttp_post \
                             -Wl,--wrap,batch_queue_enqueue_ex \
                             -Wl,--wrap,w_mutex_lock -Wl,--wrap,w_mutex_unlock -Wl,--wrap,getDefine_Int -Wl,--wrap,getDefine_Int_default -Wl,--wrap,getDefine_Int_nonfatal \
-                            -Wl,--wrap,wnotify_add -Wl,--wrap,SendMSG -Wl,--wrap,rem_inc_recv_events \
+                            -Wl,--wrap,wnotify_add -Wl,--wrap,wnotify_delete -Wl,--wrap,OS_SetCounterFdCeiling \
+                            -Wl,--wrap,SendMSG -Wl,--wrap,rem_inc_recv_events \
                             -Wl,--wrap,rem_inc_recv_discarded -Wl,--wrap,rem_inc_recv_events_failed \
                             -Wl,--wrap,rem_inc_recv_upgrade_ack -Wl,--wrap,rem_inc_send_ack \
                             -Wl,--wrap,rem_inc_send_discarded -Wl,--wrap,send_msg_nowait \
@@ -96,6 +97,7 @@ list(APPEND remoted_names "test_sendmsg")
 list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,OS_IsAllowedID -Wl,--wrap,pthread_mutex_lock -Wl,--wrap,pthread_mutex_unlock \
                             -Wl,--wrap,rwlock_lock_read -Wl,--wrap,rwlock_unlock -Wl,--wrap,CreateSecMSG -Wl,--wrap,nb_queue \
                             -Wl,--wrap,nb_queue_nowait -Wl,--wrap,time \
+                            -Wl,--wrap,OS_CheckUpdateKeys -Wl,--wrap,OS_UpdateKeys -Wl,--wrap,rwlock_lock_write \
                             -Wl,--wrap,sendto -Wl,--wrap,fcntl -Wl,--wrap,rem_add_send -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop \
                             -Wl,--wrap,w_query_agentd")
 
@@ -121,6 +123,9 @@ list(APPEND remoted_names "test_request")
 list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,OS_SendSecureTCP -Wl,--wrap,key_lock_read -Wl,--wrap,key_unlock \
                            -Wl,--wrap,w_get_agent_net_protocol_from_keystore \
                            -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop -Wl,--wrap,w_query_agentd")
+
+list(APPEND remoted_names "test_legacy_merged_sum")
+list(APPEND remoted_flags "${DEBUG_OP_WRAPPERS}")
 
 list(APPEND remoted_names "test_queue")
 list(APPEND remoted_flags "-Wl,--wrap,rem_inc_recv_discarded -Wl,--wrap,_mdebug2 -Wl,--wrap,_mwarn -Wl,--wrap,remoted_module_start -Wl,--wrap,remoted_module_stop")

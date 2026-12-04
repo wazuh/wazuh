@@ -37,11 +37,9 @@ setup_build(){
 }
 
 set_debug(){
-    local debug="$1"
-    local sources_dir="$2"
-    if [[ "${debug}" == "yes" ]]; then
-        sed -i "s:dh_strip --no-automatic-dbgsym::g" ${sources_dir}/debian/rules
-    fi
+    # Nothing to adjust: DEBUG_ENABLED reaches debian/rules through setup_build, and each rules file's
+    # override_dh_strip already moves the symbols into its -dbg package, debug build or not.
+    return
 }
 
 build_deps(){

@@ -80,6 +80,7 @@ int main(int argc, char **argv)
     const char *uninstall_auth_host = NULL;
     bool ssl_verify = true;
     bool shred_enrollment_password = false;
+    bool uninstall_check = false;
 
     uid_t uid;
     gid_t gid;
@@ -142,6 +143,7 @@ int main(int argc, char **argv)
         {"uninstall-auth-host", required_argument, NULL, 3},
         {"uninstall-ssl-verify", optional_argument, NULL, 4},
         {"shred-enrollment-password", no_argument, NULL, 5},
+        {"uninstall-check", no_argument, NULL, 6},
         {NULL, no_argument, NULL, 0}
     };
 
@@ -211,6 +213,9 @@ int main(int argc, char **argv)
             case 5:
                 shred_enrollment_password = true;
                 break;
+            case 6:
+                uninstall_check = true;
+                break;
             default:
                 help_agentd(home_path);
                 break;
@@ -232,6 +237,16 @@ int main(int argc, char **argv)
     /* Anti tampering functionality */
     if ((uninstall_auth_token || uninstall_auth_login) && uninstall_auth_host) {
         exit(package_uninstall_validation(uninstall_auth_token, uninstall_auth_login, uninstall_auth_host, ssl_verify));
+    }
+
+    /* Print whether uninstall validation is required, or nothing if the configuration could not be read */
+    if (uninstall_check) {
+        os_calloc(1, sizeof(anti_tampering), atc);
+        if (AntiTamperingConf(cfg) == 0 || atc->package_uninstallation) {
+            puts(atc->package_uninstallation ? "yes" : "no");
+        }
+        os_free(home_path);
+        exit(0);
     }
 
     agt = (agent *)calloc(1, sizeof(agent));

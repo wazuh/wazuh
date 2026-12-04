@@ -17,6 +17,7 @@
 #include "os_net.h"
 #include "sha256_op.h"
 #include "agent_metadata_db.h"
+#include "legacy_merged_sum.h"
 #include <pthread.h>
 
 #if defined(__FreeBSD__) || defined(__MACH__)
@@ -44,6 +45,9 @@ typedef struct group_t {
     char *name;
     OSHash *f_time;
     os_md5 merged_sum;
+    os_md5 legacy_merged_sum;      ///< merged_sum in the 4.x layout (with ar.conf), as 4.x agents report it
+    os_md5 legacy_basis_sum;       ///< merged_sum that legacy_merged_sum was computed from
+    os_md5 legacy_basis_ar_sum;    ///< ar.conf MD5 that legacy_merged_sum was computed with
     bool has_changed;
     bool exists;
 } group_t;
@@ -74,6 +78,19 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
  * @param create_merged Flag indicating if merged.mg needs to be created
  */
 STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_sum, char *hash_multigroup, bool create_merged);
+
+/**
+ * @brief Reload the ar.conf that the 4.x merged.mg layout embeds (staged file or built-in default)
+ */
+STATIC void refresh_legacy_ar_conf(void);
+
+/**
+ * @brief Update a group's 4.x-layout merged.mg sum when its merged.mg or the ar.conf changed
+ * @param group Group or multigroup structure, with merged_sum already updated
+ * @param sharedcfg_dir Directory holding the group folder
+ * @param dir_name Group folder name (the hash for a multigroup)
+ */
+STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name);
 
 /**
  * @brief Process groups and multigroups files
@@ -226,6 +243,14 @@ OSHash *m_hash;
 
 /* Interval polling */
 static int poll_interval_time = 0;
+
+/* ar.conf as 4.x managers merged it, to recognise the merged.mg sums 4.x agents report */
+static char *legacy_ar_conf;
+static size_t legacy_ar_conf_len;
+static os_md5 legacy_ar_conf_sum;
+#define LEGACY_AR_CONF_NOT_LOADED (-2)
+static int legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+static char legacy_ar_conf_reason[OS_SIZE_256];
 
 /* This variable is used to prevent flooding when group files exceed the maximum size */
 static int reported_path_size_exceeded = 0;
@@ -459,6 +484,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
             os_free(data->message);
             os_free(data->group);
             memset(&data->merged_sum, 0, sizeof(os_md5));
+            memset(&data->legacy_merged_sum, 0, sizeof(os_md5));
 
             os_strdup(msg, data->message);
 
@@ -484,6 +510,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 if (aux && aux->merged_sum[0]) {
                     // Copy sum before unlock mutex
                     memcpy(data->merged_sum, aux->merged_sum, sizeof(os_md5));
+                    memcpy(data->legacy_merged_sum, aux->legacy_merged_sum, sizeof(os_md5));
                 }
 
                 w_mutex_unlock(&files_mutex);
@@ -536,7 +563,13 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 data->last_reported_merged_sum[sizeof(os_md5) - 1] = '\0';
             }
 
-            if (data->merged_sum[0] && (!agent_data->merged_sum || (strcmp(data->merged_sum, agent_data->merged_sum) != 0))) {
+            /* A 4.x agent whose merged.mg still has the 4.x layout (with ar.conf) holds the same group
+             * files: pushing it the 5.x file would only make it reload and drop the events it kept. */
+            bool agent_in_sync = agent_data->merged_sum &&
+                                 (strcmp(data->merged_sum, agent_data->merged_sum) == 0 ||
+                                  (data->legacy_merged_sum[0] && strcmp(data->legacy_merged_sum, agent_data->merged_sum) == 0));
+
+            if (data->merged_sum[0] && !agent_in_sync) {
                 /* Mark data as changed and insert into queue */
                 if (!data->changed) {
                     char *id;
@@ -854,12 +887,84 @@ STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_s
     }
 }
 
+STATIC void refresh_legacy_ar_conf(void) {
+    char *content = NULL;
+    size_t length = 0;
+    os_md5 sum = {0};
+    char reason[OS_SIZE_256] = "";
+    int state = legacy_ar_conf_load(LEGACY_AR_CONF_FILE, &content, &length, sum, reason, sizeof(reason));
+
+    if (content == NULL) {
+        return;
+    }
+
+    /* Logged when what is used changes, never on every scan */
+    if (state != legacy_ar_conf_state || strcmp(sum, legacy_ar_conf_sum) != 0 ||
+        strcmp(reason, legacy_ar_conf_reason) != 0) {
+        switch (state) {
+        case LEGACY_AR_CONF_STAGED:
+            minfo("4.x agents' shared configuration is compared using '%s'.", LEGACY_AR_CONF_FILE);
+            break;
+        case LEGACY_AR_CONF_UNUSABLE:
+            mwarn("Cannot use '%s': %s. 4.x agents' shared configuration is compared using the default 4.x ar.conf.",
+                  LEGACY_AR_CONF_FILE, reason);
+            break;
+        default:
+            mdebug1("4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+        }
+    }
+
+    os_free(legacy_ar_conf);
+    legacy_ar_conf = content;
+    legacy_ar_conf_len = length;
+    legacy_ar_conf_state = state;
+    memcpy(legacy_ar_conf_sum, sum, sizeof(os_md5));
+    snprintf(legacy_ar_conf_reason, sizeof(legacy_ar_conf_reason), "%s", reason);
+}
+
+STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name) {
+    char merged[PATH_MAX + 1];
+    os_md5 current = {0};
+    os_md5 legacy = {0};
+
+    if (!group->merged_sum[0] || !legacy_ar_conf) {
+        memset(group->legacy_merged_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_ar_sum, 0, sizeof(os_md5));
+        return;
+    }
+
+    if (strcmp(group->legacy_basis_sum, group->merged_sum) == 0 &&
+        strcmp(group->legacy_basis_ar_sum, legacy_ar_conf_sum) == 0) {
+        return;
+    }
+
+    snprintf(merged, sizeof(merged), "%s/%s/%s", sharedcfg_dir, dir_name, SHAREDCFG_FILENAME);
+
+    /* The file may have been replaced since merged_sum was taken: retry on the next scan. */
+    if (legacy_merged_sum(merged, legacy_ar_conf, legacy_ar_conf_len, current, legacy) != 0 ||
+        strcmp(current, group->merged_sum) != 0) {
+        mdebug2("Could not compute the 4.x layout sum of '%s'.", merged);
+        memset(group->legacy_merged_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_ar_sum, 0, sizeof(os_md5));
+        return;
+    }
+
+    memcpy(group->legacy_merged_sum, legacy, sizeof(os_md5));
+    memcpy(group->legacy_basis_sum, group->merged_sum, sizeof(os_md5));
+    memcpy(group->legacy_basis_ar_sum, legacy_ar_conf_sum, sizeof(os_md5));
+}
+
 /* Create/update the structure with the files */
 STATIC void c_files(bool initial_scan)
 {
     mdebug2("Updating shared files.");
 
     w_mutex_lock(&files_mutex);
+
+    /* ar.conf for the 4.x-layout sums computed while analyzing groups */
+    refresh_legacy_ar_conf();
 
     /* Analize groups */
     process_groups();
@@ -921,6 +1026,7 @@ STATIC void process_groups() {
             } else {
                 group->name = strdup(entry->d_name);
                 c_group(entry->d_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, merge_shared, false);
+                refresh_legacy_merged_sum(group, SHAREDCFG_DIR, entry->d_name);
                 group->has_changed = true;
                 group->exists = true;
             }
@@ -941,6 +1047,7 @@ STATIC void process_groups() {
                 group->has_changed = false;
             }
             OSHash_Clean(old_time, free_file_time);
+            refresh_legacy_merged_sum(group, SHAREDCFG_DIR, entry->d_name);
             group->exists = true;
         }
 
@@ -1040,6 +1147,7 @@ STATIC void process_multi_groups() {
             } else {
                 multigroup->name = strdup(key);
                 c_multi_group(key, &multigroup->f_time, &multigroup->merged_sum, data, merge_shared);
+                refresh_legacy_merged_sum(multigroup, MULTIGROUPS_DIR, data);
                 multigroup->exists = true;
             }
         } else {
@@ -1065,6 +1173,7 @@ STATIC void process_multi_groups() {
                 }
                 OSHash_Clean(old_time, free_file_time);
             }
+            refresh_legacy_merged_sum(multigroup, MULTIGROUPS_DIR, data);
             multigroup->exists = true;
         }
 
@@ -1759,4 +1868,5 @@ void manager_init()
 
 void manager_free() {
     linked_queue_free(pending_queue);
+    os_free(legacy_ar_conf);
 }

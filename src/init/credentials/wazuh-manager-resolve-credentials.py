@@ -3116,6 +3116,11 @@ def mode_clear(paths: Paths, report: Report, environ: Mapping[str, str]) -> int:
             for pidfile, pid in live:
                 print(f"{LOG_TAG}: --clear refused: {pidfile} names the running process {pid}", file=report.err)
             print(f"{LOG_TAG}: stop the manager first: wazuh-manager-control stop", file=report.err)
+            # The check is stricter than the control script's (which also wants the file's content and a process
+            # running as the service user), so a stale pid file whose pid was reused blocks here while `status`
+            # says stopped (D-11).
+            print(f"{LOG_TAG}: if the manager is already stopped, the named process is not a daemon: remove the "
+                  "pid file and run --clear again", file=report.err)
             return 1
         conf = open_conf(paths, report)
         if conf is None:

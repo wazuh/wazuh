@@ -33,9 +33,9 @@ material; that one is the order things happen in.
    OSSEC A:'<agent_name>' V:'<version>' G:'<groups>' IP:'<ip>' K:'<key_hash>'
    ```
    If `use_password` is enabled, the request must be prefixed with the enrollment password,
-   `OSSEC PASS: <password> OSSEC A:'…'`, or it is answered `ERROR: Invalid password. Unable to add agent`. The schema
-   default is `no`; the configuration the installer generates sets it to `yes`. The master
-   generates the password at first start; see [use_password configuration](configuration.md#use_password).
+   `OSSEC PASS: <password> OSSEC A:'…'`, or it is answered `ERROR: Invalid password. Unable to add agent`.
+   `use_password` is `yes` by default. The master generates the password at first start; see
+   [use_password configuration](configuration.md#use_password).
 
    The request is one line ending in `\n`. A connection that has not sent it within 30 seconds is
    closed, and so is one that sends more than 68 KiB without a newline; at most 999 connections
@@ -80,6 +80,10 @@ material; that one is the order things happen in.
 6. Only once the answer has been written is the entry queued for the writer thread, which persists
    it to `/etc/wazuh-manager/client.keys`. If the answer cannot be written, the new entry is
    removed from the keystore again.
+
+The master logs the enrollment as `Agent key generated for agent '<name>' (requested by <address>)`,
+and the agent appears in `GET /agents?name=<name>`, with status `never_connected`, once the writer has
+inserted its row (see [Verifying the enrollment](enrollment-lifecycle.md#verifying-the-enrollment)).
 
 `client.keys` is read back as it was written: a name of 128 characters is loaded whole. A line edited
 by hand whose name is longer than 128 characters, or whose ID is, is not loaded: each reader logs
@@ -163,8 +167,9 @@ replacement going ahead with a purge that cannot be recorded.
 **Replacement never reuses the id.** The replacing agent is a new registration and receives a new
 id; the replaced id is not handed out again. The one case where a caller can name an id is
 `POST /agents/insert`, and there authd refuses rather than replacing: an id outside
-`[1, 2147483647]`, or `0` (reserved for the manager), answers `9020 Invalid agent ID` (the server API
-reports it as `1765`) before any keystore lookup even runs; an id that belongs to an existing agent
+`[1, 99999999]` (an explicit agent id has at most eight digits), or `0` (reserved for the manager),
+answers `9020 Invalid agent ID` (the server API
+refuses it earlier, when it validates the request, with a `400`) before any keystore lookup even runs; an id that belongs to an existing agent
 answers `9012 Duplicate ID`, and one whose purge is still pending answers
 `9018 Agent ID has a pending deletion` (the server API reports it as `1763`). Delete the agent, let
 its purge finish, and then the id can be reused.
@@ -194,7 +199,7 @@ wazuh-manager-authd -[VhdtfP] [-u user] [-g group] [-D dir] [-p port] [-c cipher
 | `-V` | Print the version and license, then exit. | — |
 | `-h` | Print the help message, then exit with status `1`. | — |
 | `-d` | Enable debug logging. Repeat it (`-dd`) to raise the level. When given, `authd.debug` in the internal options is not read; without it, `-t` reads and range-checks `authd.debug` but does not apply it. | off |
-| `-t` | Read and validate `/etc/wazuh-manager/wazuh-manager.conf`, then exit `0` on success. Unlike a normal start, it also checks that the configured certificate and CA files exist (`auth.ssl_*` and `remote.https.*`). When the port-1515 listener would start (authd not disabled, `remote_enrollment` and `legacy_enrollment` on), it also loads `ssl_manager_cert`, `ssl_manager_key` and, when set, `ssl_agent_ca` exactly as the start does, so a file that is not a PEM certificate or key, or a key that does not match its certificate, fails the test. On a master with `use_password` and `remote_enrollment` on, it also checks `/etc/wazuh-manager/authd.pass` as the start would load it (an absent file passes: the start generates it). Nothing is bound or started. | — |
+| `-t` | Read and validate `/etc/wazuh-manager/wazuh-manager.conf`, then exit `0` on success. Unlike a normal start, it also checks that the configured certificate and CA files exist (`auth.ssl_*` and `remote.https.*`). When the port-1515 listener would start (authd not disabled, `remote_enrollment` and `legacy_enrollment` on), it also loads `ssl_manager_cert`, `ssl_manager_key` and, when set, `ssl_agent_ca` exactly as the start does, so a file that is not a PEM certificate or key, or a key that does not match its certificate, fails the test. On a master with `use_password` and `remote_enrollment` on, it also checks `/etc/wazuh-manager/authd.pass` as the start would load it (an absent file passes: the start generates it). Last, as the service user (`-u`/`-g`), it opens `/etc/wazuh-manager/client.keys` as the start would: read/write, or read-only when authd is disabled; a file that cannot be opened fails the test with `Unable to open … (key file)`. Nothing is bound or started. | — |
 | `-f` | Run in the foreground instead of daemonizing. **Also forces [`disabled`](configuration.md#disabled) to `no`**, so the daemon starts even when the configuration disables it. | off |
 | `-u <user>` | User the daemon switches to after startup. | `wazuh-manager` |
 | `-g <group>` | Group the daemon switches to after startup. | `wazuh-manager` |
@@ -345,7 +350,7 @@ accepts) is **not loaded at all**, with a warning naming which limit it crossed.
 removed from the file. `--purge-enrollment-tokens` (`DELETE /agents/enrollment-tokens?status=dead`)
 removes only what can no longer authorise an enrollment — revoked, expired, or out of uses — and never
 a token that is merely unused: one minted this morning and not handed out yet is a live token, not a
-leftover. `--all` (`status=all`) empties the store instead. The CLI asks for confirmation unless
+leftover. `--all` (`status=all`) empties the store instead. For `--all` the CLI asks for confirmation unless
 `--force` is given, and without a terminal to ask from it refuses (exit `1`) instead of assuming
 consent. A purge that finds nothing to remove does not rewrite the
 file, so it does not make every node reload a store that has not changed. Like minting and revoking,
@@ -372,7 +377,11 @@ inside the window of [`remoted.jwt_max_age` and `remoted.jwt_clock_skew`](config
 
 On success the entry is rotated in place — same id, new key, new secret — and the writer issues
 `global set-agent-credentials` instead of an insert: nothing is deleted, no indexer purge is recorded,
-groups are kept unless the request named some, and the `<force>` guards play no part. The **name and
+and the `<force>` guards play no part. **The groups of the record are kept**: a re-enrollment does not
+apply the `groups` the request names (the agent sends the groups it is configured with, which only a
+first enrollment applies), and does not check them either. To change the groups of an enrolled agent,
+use the server API's group assignment (`PUT /agents/{agent_id}/group/{group_id}`,
+`DELETE /agents/{agent_id}/group/{group_id}`, or `PUT`/`DELETE /agents/group` for several agents). The **name and
 address are not kept**: the entry takes the request's `name`, and its address is what `ip` resolves to
 on `POST /enroll` — so a request without `ip` registers `any` again (or the connection's source address
 under [`use_source_ip`](configuration.md#use_source_ip)), even for an agent registered with an address
@@ -382,13 +391,12 @@ or network before. Refusals: `9026`
 `key`), `9028` (outside the window); a name or IP owned by *another* agent still answers `9008`/`9007`.
 
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
-eight characters, and the agent applies the same rule to the answer, so an agent whose id has **nine or
-ten digits cannot re-enroll**: its bearer is refused as malformed. Administrative insertion is
-deliberately *not* restricted to match — `POST /agents/insert` still accepts ids up to
-2147483647 — because restricting it would not remove the mismatch: the automatic id counter follows the
-highest id present in `client.keys`, so the next self-enrollment would hand out a long id again, and the
-agent would reject that too. Eight digits is what re-enrollment supports; widening the range is a change
-to the agent, the id assigner and the deletion recovery together.
+eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
+digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9013` ("Maximum number of
+agents reached"), and `POST /agents/insert` refuses an id above `99999999` with `9020` (the server API refuses it
+when it validates the request, with a `400`). An inserted id raises the automatic id counter to it, so the agents enrolled afterwards get
+the ids that follow; inserting `99999999` leaves no automatic id. Widening the range is a change to the
+agent, the id assigner and the deletion recovery together.
 
 ### Changing the master node
 
@@ -460,12 +468,13 @@ A request is a single-line JSON object:
     leading `!`, a non-contiguous dotted mask and anything that is not an address answer
     `9006 No such IP`.
   - `id` (optional) — request a specific agent ID instead of letting authd assign the next one; must
-    be a positive integer no greater than `2147483647` (the width `client.keys` and the database
-    store it in) and other than `0` (reserved for the manager), or the request fails with
-    `9020 Invalid agent ID`
+    be a positive integer of at most eight digits (no greater than `99999999`, leading zeros aside)
+    and other than `0` (reserved for the manager), or the request fails with `9020 Invalid agent ID`.
+    The automatic id counter is raised to it, so automatic ids continue after it
   - `groups` (optional) — comma-separated centralized group(s) to assign; repeated names are
     dropped, and a list naming no group (`""`, `","`) is the same as no `groups` argument (the
-    agent joins `default`; a re-enrolling agent keeps its groups)
+    agent joins `default`). Applied by a first enrollment only: a re-enrollment (`reenroll`) keeps the
+    groups of the record and ignores this argument
   - `key` (optional) — a caller-supplied key instead of a randomly generated one; must be exactly 64 lowercase hex chars (32 bytes), otherwise the request fails with `9019 Invalid agent key`
   - `key_hash` (optional) — hash of the agent's current key, used the same way as the `K:` field
     in the network protocol when deciding whether a `force` replacement applies
@@ -570,7 +579,7 @@ The in-repo companion to these pages (a plain path — it lives outside this boo
 
 - `src/os_auth/README.md` — the developer's map of the module: its source layout, the
   functional/non-functional requirements catalog (RF, RNF, and the `REQ-PURGE` contract with
-  inventory-sync), the design decisions (D1–D17) with the reasoning behind each, the load-bearing
+  inventory-sync), the design decisions (D1–D19) with the reasoning behind each, the load-bearing
   invariants, the operational notes, and which test suite covers what.
 - `src/config/src/authd-config.c` — the reader of the `auth` section (`Read_Authd_JSON()`), shared
   by authd and remoted's enrollment bridge; the option names, types and defaults themselves come

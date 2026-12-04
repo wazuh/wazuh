@@ -302,8 +302,8 @@ synchronously after their inventory is indexed, and the scan decides the answer 
 [Architecture](architecture.md)); only `SyncData` sessions scan — a VD-flagged
 `Cleans`/`ChecksumModule` follows the normal path.
 
-Four structural limits apply to every session, whatever its payload. Each is answered before any
-document is touched, `400` for the first three and `413` for the last:
+Five structural limits apply to every session, whatever its payload. Each is answered before any
+document is touched, `400` for the first four and `413` for the last:
 
 - **No shared objects.** The strings, byte vectors and tables a message reaches may not add up to
   more bytes than the message itself, counting each one at the smallest size it could be encoded in.
@@ -313,6 +313,9 @@ document is touched, `400` for the first three and `413` for the last:
   message built without sharing always passes.
 - **`Start` lists.** `Start.groups` holds at most 128 names of at most 255 bytes each (the manager's
   multigroup limits), and `Start.index` at most 64 names of at most 255 bytes each.
+- **`Start` strings.** `agentname`, `agentversion`, `architecture`, `hostname`, `osname`,
+  `osplatform`, `ostype` and `osversion` hold at most 255 bytes each. The error names the field:
+  `Start.<field> exceeds 255 bytes`.
 - **UTF-8 `Start` strings.** The agent name and version, architecture, hostname, the four OS fields
   and every group name are copied into each indexed document, so each must be valid UTF-8.
 - **Metadata budget.** Because those strings and groups are copied into every upserted document, the
