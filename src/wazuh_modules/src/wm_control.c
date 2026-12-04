@@ -21,12 +21,15 @@
 #include <poll.h>
 #include <stdint.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #define MANAGER_SERVICE_CONTROL_BIN "bin/wazuh-manager-service-control"
 #define MANAGER_SERVICE_CONTROL_STATUS_FD 3
 #define MANAGER_SERVICE_CONTROL_TIMEOUT_MS 5000
 #define MANAGER_SERVICE_CONTROL_REQUEST "var/service-control/"
-#define MANAGER_SERVICE_CGROUP "/wazuh-manager.service"
+#define MANAGER_SERVICE_CONTROL_PATH_UNIT "wazuh-manager-service-control-%s.path"
 /* The control socket serves one client at a time: a client that connects and sends nothing must not
  * hold it (and every restart or reload behind it) for longer than this. */
 #define WM_CONTROL_RECV_TIMEOUT_S 3
@@ -132,26 +135,6 @@ bool wm_control_check_systemd() {
     return false;
 }
 
-bool wm_control_in_manager_service() {
-    FILE *fp = fopen("/proc/self/cgroup", "r");
-    if (!fp) {
-        return false;
-    }
-
-    /* One line per hierarchy (cgroup v1) or a single one (v2); the cgroup path is the last field. */
-    const size_t suffix_length = strlen(MANAGER_SERVICE_CGROUP);
-    char line[PATH_MAX];
-    bool found = false;
-    while (!found && fgets(line, sizeof(line), fp)) {
-        line[strcspn(line, "\n")] = 0;
-        const size_t length = strlen(line);
-        found = length >= suffix_length && strcmp(line + length - suffix_length, MANAGER_SERVICE_CGROUP) == 0;
-    }
-    fclose(fp);
-
-    return found;
-}
-
 bool wm_control_wait_for_service_active(const char *service) {
     const int timeout = 60;
     int elapsed = 0;
@@ -230,6 +213,25 @@ const char *wm_control_find_config_failure(void) {
 }
 #endif
 
+#if !defined(CLIENT) && defined(__linux__)
+/* The path units are PartOf wazuh-manager.service: a request nobody watches would be answered as accepted and
+ * never run. */
+static bool wm_control_request_watched(const char *action) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "systemctl is-active " MANAGER_SERVICE_CONTROL_PATH_UNIT " 2>/dev/null", action);
+
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        return false;
+    }
+    char state[32];
+    const bool active = fgets(state, sizeof(state), fp) && strcmp(state, "active\n") == 0;
+    pclose(fp);
+
+    return active;
+}
+#endif
+
 size_t wm_control_execute_action(const char *action, const char *service, char **output) {
 #ifdef __APPLE__
     /* On macOS, do not run wazuh-control directly from here. Forking it from
@@ -285,15 +287,20 @@ size_t wm_control_execute_action(const char *action, const char *service, char *
 #else
 #if !defined(CLIENT) && defined(__linux__)
     (void)service;
-    /* wazuh-manager.service sets NoNewPrivileges, so in it the set-user-ID helper cannot gain root: a path
-     * unit runs it as root once the request file exists. Wherever those units are installed the helper has no
-     * set-user-ID bit, so a daemon started by hand outside the unit leaves the request too; the path units
-     * only watch while wazuh-manager.service is active. */
+    /* Under NoNewPrivileges (wazuh-manager.service) the set-user-ID helper cannot gain root, and wherever the
+     * path units are installed it has no set-user-ID bit: a path unit runs it as root once the request exists. */
     struct stat helper;
-    if (wm_control_in_manager_service() ||
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ||
         (stat(MANAGER_SERVICE_CONTROL_BIN, &helper) == 0 && !(helper.st_mode & S_ISUID))) {
         char request[sizeof(MANAGER_SERVICE_CONTROL_REQUEST) + 16];
         snprintf(request, sizeof(request), MANAGER_SERVICE_CONTROL_REQUEST "%s", action);
+
+        if (!wm_control_request_watched(action)) {
+            mterror(WM_CONTROL_LOGTAG, "Cannot request '%s' from systemd: unit '" MANAGER_SERVICE_CONTROL_PATH_UNIT
+                    "' is not active (start the manager with systemctl)", action, action);
+            os_strdup("err Service control request unit not active", *output);
+            return strlen(*output);
+        }
 
         /* O_NONBLOCK: a FIFO in its place fails (ENXIO) instead of blocking this thread. */
         const int fd = open(request, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0660);
