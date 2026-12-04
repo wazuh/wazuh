@@ -17,6 +17,9 @@
 #include <map>
 #include <vector>
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include "byteArrayHelper.h"
 #include "berkeleyDbWrapper.h"
 
@@ -84,7 +87,7 @@ class BerkeleyRpmDBReader final
 
                 const auto estimatedHeaderTagSize { FIRST_ENTRY_OFFSET + indexSize* ENTRY_SIZE + dataSize };
 
-                if (indexSize > 0 && indexSize < HEADER_TAGS_MAX && estimatedHeaderTagSize <= data.size)
+                if (indexSize > 0 && indexSize < HEADER_TAGS_MAX && dataSize >= 0 && estimatedHeaderTagSize <= data.size)
                 {
                     bytes = &bytes[FIRST_ENTRY_OFFSET];
 
@@ -120,6 +123,12 @@ class BerkeleyRpmDBReader final
 
                             retVal[i].count = Utils::toInt32BE(ucp);
                             ucp += BYTE_SIZE_INT32;
+
+                            // Untrusted record: later code dereferences offset/count unchecked
+                            if (retVal[i].offset < 0 || retVal[i].offset >= dataSize || retVal[i].count < 0 || retVal[i].count > dataSize)
+                            {
+                                retVal[i] = BerkeleyHeaderEntry {};
+                            }
                         }
                         else
                         {
@@ -132,6 +141,27 @@ class BerkeleyRpmDBReader final
             return retVal;
         }
 
+        // Returns the end of the record's data region. Only valid for a header returned by parseHeader().
+        static const char* dataRegionEnd(const std::vector<BerkeleyHeaderEntry>& header, const DBT& data)
+        {
+            const auto start { reinterpret_cast<const char*>(data.data) + FIRST_ENTRY_OFFSET + (ENTRY_SIZE * header.size()) };
+            return start + Utils::toInt32BE(reinterpret_cast<const uint8_t*>(data.data) + sizeof(int32_t));
+        }
+
+        // Reads a NUL-terminated string without going past 'end'. Returns false if no terminator is found.
+        static bool readBoundedString(const char* begin, const char* end, std::string& value)
+        {
+            const auto nul { reinterpret_cast<const char*>(std::memchr(begin, '\0', end - begin)) };
+
+            if (nullptr == nul)
+            {
+                return false;
+            }
+
+            value.assign(begin, nul);
+            return true;
+        }
+
         std::string parseBody(const std::vector<BerkeleyHeaderEntry>& header, const DBT& data)
         {
             std::string retVal;
@@ -139,6 +169,7 @@ class BerkeleyRpmDBReader final
             if (!header.empty())
             {
                 auto bytes { reinterpret_cast<char*>(data.data) + FIRST_ENTRY_OFFSET + (ENTRY_SIZE * header.size()) };
+                const auto end { dataRegionEnd(header, data) };
 
                 for (const auto& TAG : TAG_NAMES)
                 {
@@ -155,18 +186,21 @@ class BerkeleyRpmDBReader final
                     if (it != header.end())
                     {
                         auto ucp { &bytes[it->offset] };
+                        std::string value;
 
-                        if (STRING_TYPE == it->type)
+                        if (STRING_TYPE == it->type || STRING_VECTOR_TYPE == it->type)
                         {
-                            retVal += ucp;
+                            if (readBoundedString(ucp, end, value))
+                            {
+                                retVal += value;
+                            }
                         }
                         else if (INT32_TYPE == it->type)
                         {
-                            retVal += std::to_string(Utils::toInt32BE(reinterpret_cast<uint8_t*>(ucp)));
-                        }
-                        else if (STRING_VECTOR_TYPE == it->type)
-                        {
-                            retVal += ucp;
+                            if (end - ucp >= static_cast<std::ptrdiff_t>(sizeof(int32_t)))
+                            {
+                                retVal += std::to_string(Utils::toInt32BE(reinterpret_cast<uint8_t*>(ucp)));
+                            }
                         }
                     }
 
@@ -194,9 +228,16 @@ class BerkeleyRpmDBReader final
                 }
             }
 
-            if (cursorRet = m_dbWrapper->getRow(key, data), cursorRet == 0)
+            // An unparseable record is skipped: an empty result would be read as the end of the database.
+            while (cursorRet = m_dbWrapper->getRow(key, data), cursorRet == 0)
             {
-                retVal = parseBody(parseHeader(data), data);
+                const auto header { parseHeader(data) };
+
+                if (!header.empty())
+                {
+                    retVal = parseBody(header, data);
+                    break;
+                }
             }
 
             return retVal;

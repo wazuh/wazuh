@@ -74,6 +74,9 @@
 #define FIM_INVALID_FILE_NAME                   "(6955): Ignoring file '%s' due to unsupported name (non-UTF8)."
 #define FIM_FULL_AUDIT_QUEUE                    "(6956): Internal audit queue is full. Some events may be lost. Next scheduled scan will recover lost data."
 #define FIM_REALTIME_FILE_NOT_SUPPORTED         "(6957): Realtime mode only supports directories, not files. Switching to scheduled mode. File: '%s'"
+#define FIM_WARN_DIR_NOT_CHECKED                "(6990): Directory '%s' was not scanned, or only in part: it could not be checked for junctions or symbolic links (%d): '%s'."
+#define FIM_WARN_DIFF_SOURCE_REFUSED            "(6991): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its content changes are not reported."
+#define FIM_WARN_EVENT_NOT_CHECKED              "(6992): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'."
 
 /* Monitord warning messages */
 #define ROTATE_LOG_LONG_PATH                    "(7500): The path of the rotated log is too long."
@@ -158,6 +161,7 @@
 #define LOGCOLLECTOR_JOURNAL_CONFG_EMPTY_FILTER_EXPR  "(8020): The expression for the journal filter cannot be empty."
 #define LOGCOLLECTOR_JOURNAL_CONFG_FILTER_EXP_FAIL    "(8021): Error compiling the PCRE2 expression '%s' for field '%s' in journal filter."
 #define LOGCOLLECTOR_JOURNAL_CONFG_DISABLE_FILTER    "(8022): The filters of the journald log will be disabled in the merge, because one of the configuration does not have filters."
+#define LOGCOLLECTOR_STATUS_PARSE_FAIL "(8023): Could not parse the last read positions in '%s'. Files will be read from their end."
 
 /* Remoted */
 #define REMOTED_NET_PROTOCOL_ERROR              "(9000): Error getting protocol. Default value (%s) will be used."

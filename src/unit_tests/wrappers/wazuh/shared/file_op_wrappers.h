@@ -49,6 +49,9 @@ void expect_w_uncompress_gzfile(const char * gzfilesrc, const char * gzfiledst, 
 FILE *__wrap_wfopen(const char * __filename, const char * __modes);
 void expect_wfopen(const char * __filename, const char * __modes, FILE *ret);
 
+FILE *__wrap_w_fopen_vetted_follow(const char * path, const char * mode);
+void expect_w_fopen_vetted_follow(const char * path, const char * mode, FILE *ret);
+
 char ** __wrap_wreaddir(const char * name);
 
 void expect_wreaddir_call(const char *dir, char **files);
@@ -81,6 +84,22 @@ int __wrap_UnmergeFiles(const char *finalpath, const char *optdir, int mode);
 
 #ifdef WIN32
 long long __wrap_get_UTC_modification_time(const char *file_path);
+
+int __wrap_w_win_path_has_link(const char *path, size_t skip);
+
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret);
+
+void expect_w_win_path_has_link_error(const char *path, size_t skip, int error);
+
+struct w_win_file_id_t;
+
+int __wrap_w_win_dir_id(const char *path, struct w_win_file_id_t *id);
+
+/* Succeeds with the given file index, on the same volume for every call. */
+void expect_w_win_dir_id(const char *path, DWORD index, bool reparse);
+
+void expect_w_win_dir_id_error(const char *path, int error);
+
 #endif
 
 char *__wrap_GetRandomNoise();

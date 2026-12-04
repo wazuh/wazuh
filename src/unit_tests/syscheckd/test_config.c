@@ -21,6 +21,7 @@
 #include "../wrappers/posix/pthread_wrappers.h"
 #include "../wrappers/wazuh/os_regex/os_regex_wrappers.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
+#include "../rootcheck/rootcheck.h"
 
 /* redefinitons/wrapping */
 typedef struct entry_struct_s {
@@ -280,6 +281,17 @@ void test_Read_Syscheck_Config_unparsed(void **state)
     assert_int_equal(syscheck.file_size_enabled, true);
     assert_int_equal(syscheck.file_size_limit, 50 * 1024);
     assert_int_equal(syscheck.diff_folder_size, 0);
+}
+
+void test_read_data_unit_short_values(void **state)
+{
+    (void) state;
+    // "KB" right before the string: an unguarded content[len - 1] read sees a valid unit
+    char buf[] = "KB";
+
+    assert_int_equal(read_data_unit(buf + 2), -1);
+    assert_int_equal(read_data_unit(buf + 1), -1);
+    assert_int_equal(read_data_unit("5"), 5);
 }
 
 void test_getSyscheckConfig(void **state)
@@ -675,6 +687,9 @@ void test_getSyscheckInternalOptions(void **state)
     expect_any_always(__wrap__mdebug1, formatted_msg);
 
     Read_Syscheck_Config("test_syscheck.conf");
+#ifdef __linux__
+    rootcheck.max_pid = 65536;
+#endif
 
     ret = getSyscheckInternalOptions();
     *state = ret;
@@ -686,7 +701,12 @@ void test_getSyscheckInternalOptions(void **state)
     cJSON *sys_items = cJSON_GetObjectItem(items, "syscheck");
     assert_int_equal(cJSON_GetArraySize(sys_items), 6);
     cJSON *root_items = cJSON_GetObjectItem(items, "rootcheck");
+#ifdef __linux__
+    assert_int_equal(cJSON_GetArraySize(root_items), 2);
+    assert_int_equal(cJSON_GetObjectItem(root_items, "max_pid")->valueint, 65536);
+#else
     assert_int_equal(cJSON_GetArraySize(root_items), 1);
+#endif
 }
 
 void test_fim_create_directory_add_new_entry(void **state) {
@@ -904,6 +924,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_undefined, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_unparsed, setup_read_config, restart_syscheck),
+        cmocka_unit_test(test_read_data_unit_short_values),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig_no_audit, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig_no_directories, setup_read_config, restart_syscheck),
