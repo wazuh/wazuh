@@ -27,6 +27,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     test_chrome_windows.cpp
     test_firefox_windows.cpp
     test_ie_explorer_windows.cpp
+    test_browser_encoding_windows.cpp
   )
 endif()
 

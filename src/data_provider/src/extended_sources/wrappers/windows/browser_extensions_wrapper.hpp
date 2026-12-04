@@ -14,6 +14,7 @@
 #include <windows.h>
 #include <sddl.h>
 #include "stringHelper.h"
+#include "browser_windows_encoding.hpp"
 
 #define APP_PATH ""
 #define HOME_PATH "C:\\Users"
@@ -34,17 +35,21 @@ class BrowserExtensionsWrapper : public IBrowserExtensionsWrapper
         std::string getUserId(std::string user) override
         {
             std::string uid = "";
-            LPCSTR accountName = user.c_str();
+            const auto accountName = browser_extensions::utf8ToWide(user);
+            if (!accountName || accountName->empty())
+            {
+                return uid;
+            }
 
             BYTE sidBuffer[SECURITY_MAX_SID_SIZE];
             DWORD sidSize = sizeof(sidBuffer);
-            char domainName[256];
-            DWORD domainNameSize = sizeof(domainName);
+            WCHAR domainName[256];
+            DWORD domainNameSize = static_cast<DWORD>(sizeof(domainName) / sizeof(domainName[0]));
             SID_NAME_USE sidType;
 
-            if (LookupAccountNameA(
+            if (LookupAccountNameW(
                         NULL,              // System name (NULL = local computer)
-                        accountName,       // Account name
+                        accountName->c_str(), // Account name
                         sidBuffer,         // SID buffer
                         &sidSize,          // Size of SID buffer
                         domainName,        // Domain name buffer

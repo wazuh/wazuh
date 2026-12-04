@@ -20,10 +20,10 @@ class IIEExtensionsWrapper
 
         virtual LSTATUS RegCloseKeyWrapper(HKEY hKey) = 0;
 
-        virtual LSTATUS RegEnumValueAWrapper(
+        virtual LSTATUS RegEnumValueWWrapper(
             HKEY    hKey,           // Handle to an open registry key
             DWORD   dwIndex,        // Index of the value to retrieve (0-based)
-            LPSTR   lpValueName,    // Buffer for value name
+            LPWSTR   lpValueName,    // Buffer for value name
             LPDWORD lpcchValueName, // Size of value name buffer (in/out)
             LPDWORD lpReserved,     // Reserved, must be NULL
             LPDWORD lpType,         // Pointer to variable that receives value type
@@ -31,30 +31,30 @@ class IIEExtensionsWrapper
             LPDWORD lpcbData        // Size of data buffer (in/out, can be NULL)
         ) = 0;
 
-        virtual LSTATUS RegQueryValueExAWrapper(
+        virtual LSTATUS RegQueryValueExWWrapper(
             HKEY    hKey,           // Handle to an open registry key
-            LPCSTR  lpValueName,    // Name of the value to query
+            LPCWSTR  lpValueName,    // Name of the value to query
             LPDWORD lpReserved,     // Reserved, must be NULL
             LPDWORD lpType,         // Pointer to variable that receives value type
             LPBYTE  lpData,         // Buffer for value data (can be NULL)
             LPDWORD lpcbData        // Size of data buffer (in/out, can be NULL)
         ) = 0;
 
-        virtual LSTATUS RegOpenKeyExAWrapper(
+        virtual LSTATUS RegOpenKeyExWWrapper(
             HKEY   hKey,            // Handle to an open registry key
-            LPCSTR lpSubKey,        // Name of the subkey to open
+            LPCWSTR lpSubKey,        // Name of the subkey to open
             DWORD  ulOptions,       // Reserved, must be 0
             REGSAM samDesired,      // Security access mask
             PHKEY  phkResult        // Pointer to variable that receives handle
         ) = 0;
 
-        virtual LSTATUS RegEnumKeyExAWrapper(
+        virtual LSTATUS RegEnumKeyExWWrapper(
             HKEY      hKey,               // Handle to an open registry key
             DWORD     dwIndex,            // Index of the subkey to retrieve (0-based)
-            LPSTR     lpName,             // Buffer for subkey name
+            LPWSTR     lpName,             // Buffer for subkey name
             LPDWORD   lpcchName,          // Size of subkey name buffer (in/out)
             LPDWORD   lpReserved,         // Reserved, must be NULL
-            LPSTR     lpClass,            // Buffer for class string (can be NULL)
+            LPWSTR     lpClass,            // Buffer for class string (can be NULL)
             LPDWORD   lpcchClass,         // Size of class buffer (in/out, can be NULL)
             PFILETIME lpftLastWriteTime   // Pointer to last write time (can be NULL)
         ) = 0;

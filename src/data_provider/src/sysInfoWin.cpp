@@ -52,6 +52,8 @@
 #include "chrome.hpp"
 #include "firefox.hpp"
 #include "ie_explorer.hpp"
+#include "browser_inventory_record.hpp"
+#include "browser_inventory_status.hpp"
 
 
 constexpr auto CENTRAL_PROCESSOR_REGISTRY {"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0"};
@@ -1337,6 +1339,7 @@ nlohmann::json SysInfo::getServices() const
 nlohmann::json SysInfo::getBrowserExtensions() const
 {
     nlohmann::json result = nlohmann::json::array();
+    browser_extensions::InventoryScanStatus status;
 
     try
     {
@@ -1346,56 +1349,62 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
         for (auto& ext : collectedChromeExtensions)
         {
-            nlohmann::json extensionItem{};
-
-            // Convert string fields to int
-            auto stringToInt = [&ext](const std::string & fieldName) -> int
+            if (!browser_extensions::appendValidInventoryRecord(result, [&ext]()
             {
-                if (ext.contains(fieldName))
+                nlohmann::json extensionItem{};
+
+                // Convert string fields to int
+                auto stringToInt = [&ext](const std::string & fieldName) -> int
                 {
-                    try
+                    if (ext.contains(fieldName))
                     {
-                        auto valueStr = ext[fieldName].get<std::string>();
-                        return valueStr.empty() ? 0 : std::stoi(valueStr);
+                        try
+                        {
+                            auto valueStr = ext[fieldName].get<std::string>();
+                            return valueStr.empty() ? 0 : std::stoi(valueStr);
+                        }
+                        catch (const std::exception&)
+                        {
+                            return 0;
+                        }
                     }
-                    catch (const std::exception&)
-                    {
-                        return 0;
-                    }
-                }
 
-                return 0;
-            };
+                    return 0;
+                };
 
-            extensionItem["browser_name"]              = (ext.contains("browser_type") && !ext["browser_type"].get<std::string>().empty()) ? ext["browser_type"] : UNKNOWN_VALUE;
-            extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
-            extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
-            extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
-            extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
-            extensionItem["package_vendor"]            = ext.value("author",              UNKNOWN_VALUE);
-            extensionItem["package_build_version"]     = UNKNOWN_VALUE;
-            extensionItem["package_path"]              = ext.value("path",                UNKNOWN_VALUE);
-            extensionItem["browser_profile_name"]      = (ext.contains("profile") && !ext["profile"].get<std::string>().empty()) ? ext["profile"] : UNKNOWN_VALUE;
-            extensionItem["browser_profile_path"]      = (ext.contains("profile_path") && !ext["profile_path"].get<std::string>().empty()) ? ext["profile_path"] : UNKNOWN_VALUE;
-            extensionItem["package_reference"]         = ext.value("update_url",          UNKNOWN_VALUE);
-            extensionItem["package_permissions"]       = ext.value("permissions",         UNKNOWN_VALUE);
-            extensionItem["package_type"]              = UNKNOWN_VALUE;
-            extensionItem["package_enabled"]            = (ext.value("state", std::string("1")) == "1") ? 1 : 0;
-            extensionItem["package_visible"]           = 0;
-            extensionItem["package_autoupdate"]        = 0;
-            extensionItem["package_persistent"]        = stringToInt("persistent");
-            extensionItem["package_from_webstore"]     = stringToInt("from_webstore");
-            extensionItem["browser_profile_referenced"] = stringToInt("referenced");
-            extensionItem["package_installed"]         = ext.value("install_timestamp",  UNKNOWN_VALUE);
-            extensionItem["file_hash_sha256"]          = ext.value("manifest_hash",      UNKNOWN_VALUE);
+                extensionItem["browser_name"]              = (ext.contains("browser_type") && !ext["browser_type"].get<std::string>().empty()) ? ext["browser_type"] : UNKNOWN_VALUE;
+                extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
+                extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
+                extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
+                extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+                extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
+                extensionItem["package_vendor"]            = ext.value("author",              UNKNOWN_VALUE);
+                extensionItem["package_build_version"]     = UNKNOWN_VALUE;
+                extensionItem["package_path"]              = ext.value("path",                UNKNOWN_VALUE);
+                extensionItem["browser_profile_name"]      = (ext.contains("profile") && !ext["profile"].get<std::string>().empty()) ? ext["profile"] : UNKNOWN_VALUE;
+                extensionItem["browser_profile_path"]      = (ext.contains("profile_path") && !ext["profile_path"].get<std::string>().empty()) ? ext["profile_path"] : UNKNOWN_VALUE;
+                extensionItem["package_reference"]         = ext.value("update_url",          UNKNOWN_VALUE);
+                extensionItem["package_permissions"]       = ext.value("permissions",         UNKNOWN_VALUE);
+                extensionItem["package_type"]              = UNKNOWN_VALUE;
+                extensionItem["package_enabled"]            = (ext.value("state", std::string("1")) == "1") ? 1 : 0;
+                extensionItem["package_visible"]           = 0;
+                extensionItem["package_autoupdate"]        = 0;
+                extensionItem["package_persistent"]        = stringToInt("persistent");
+                extensionItem["package_from_webstore"]     = stringToInt("from_webstore");
+                extensionItem["browser_profile_referenced"] = stringToInt("referenced");
+                extensionItem["package_installed"]         = ext.value("install_timestamp",  UNKNOWN_VALUE);
+                extensionItem["file_hash_sha256"]          = ext.value("manifest_hash",      UNKNOWN_VALUE);
 
-            result.push_back(std::move(extensionItem));
+                return extensionItem;
+            }))
+            {
+                status.markIncomplete();
+            }
         }
     }
     catch (const std::exception&)
     {
-        // Keep collecting the remaining browsers
+        status.markIncomplete();
     }
 
     try
@@ -1406,37 +1415,43 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
         for (auto& ext : collectedFirefoxExtensions)
         {
-            nlohmann::json extensionItem{};
+            if (!browser_extensions::appendValidInventoryRecord(result, [&ext]()
+            {
+                nlohmann::json extensionItem{};
 
-            extensionItem["browser_name"]              = "firefox";
-            extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
-            extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
-            extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
-            extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
-            extensionItem["package_vendor"]            = ext.value("creator",             UNKNOWN_VALUE);
-            extensionItem["package_build_version"]     = UNKNOWN_VALUE;
-            extensionItem["package_path"]              = ext.value("path",                UNKNOWN_VALUE);
-            extensionItem["browser_profile_name"]      = UNKNOWN_VALUE;
-            extensionItem["browser_profile_path"]      = UNKNOWN_VALUE;
-            extensionItem["package_reference"]         = ext.value("source_url",          UNKNOWN_VALUE);
-            extensionItem["package_permissions"]       = UNKNOWN_VALUE;
-            extensionItem["package_type"]              = ext.value("type",                UNKNOWN_VALUE);
-            extensionItem["package_enabled"]           = ext["disabled"].get<bool>() ? 0 : 1;
-            extensionItem["package_visible"]            = ext["visible"].get<bool>() ? 1 : 0;
-            extensionItem["package_autoupdate"]        = (ext.contains("autoupdate") && ext["autoupdate"].get<bool>()) ? 1 : 0;
-            extensionItem["package_persistent"]        = 0;
-            extensionItem["package_from_webstore"]     = 0;
-            extensionItem["browser_profile_referenced"] = 0;
-            extensionItem["package_installed"]         = UNKNOWN_VALUE;
-            extensionItem["file_hash_sha256"]          = UNKNOWN_VALUE;
+                extensionItem["browser_name"]              = "firefox";
+                extensionItem["user_id"]                   = (ext.contains("uid") && !ext["uid"].get<std::string>().empty()) ? ext["uid"] : UNKNOWN_VALUE;
+                extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
+                extensionItem["package_id"]                = ext.value("identifier",          UNKNOWN_VALUE);
+                extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+                extensionItem["package_description"]       = ext.value("description",         UNKNOWN_VALUE);
+                extensionItem["package_vendor"]            = ext.value("creator",             UNKNOWN_VALUE);
+                extensionItem["package_build_version"]     = UNKNOWN_VALUE;
+                extensionItem["package_path"]              = ext.value("path",                UNKNOWN_VALUE);
+                extensionItem["browser_profile_name"]      = UNKNOWN_VALUE;
+                extensionItem["browser_profile_path"]      = UNKNOWN_VALUE;
+                extensionItem["package_reference"]         = ext.value("source_url",          UNKNOWN_VALUE);
+                extensionItem["package_permissions"]       = UNKNOWN_VALUE;
+                extensionItem["package_type"]              = ext.value("type",                UNKNOWN_VALUE);
+                extensionItem["package_enabled"]           = ext["disabled"].get<bool>() ? 0 : 1;
+                extensionItem["package_visible"]            = ext["visible"].get<bool>() ? 1 : 0;
+                extensionItem["package_autoupdate"]        = (ext.contains("autoupdate") && ext["autoupdate"].get<bool>()) ? 1 : 0;
+                extensionItem["package_persistent"]        = 0;
+                extensionItem["package_from_webstore"]     = 0;
+                extensionItem["browser_profile_referenced"] = 0;
+                extensionItem["package_installed"]         = UNKNOWN_VALUE;
+                extensionItem["file_hash_sha256"]          = UNKNOWN_VALUE;
 
-            result.push_back(std::move(extensionItem));
+                return extensionItem;
+            }))
+            {
+                status.markIncomplete();
+            }
         }
     }
     catch (const std::exception&)
     {
-        // Keep collecting the remaining browsers
+        status.markIncomplete();
     }
 
     try
@@ -1447,38 +1462,47 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
         for (auto& ext : collectedIEExtensions)
         {
-            nlohmann::json extensionItem{};
+            if (!browser_extensions::appendValidInventoryRecord(result, [&ext]()
+            {
+                nlohmann::json extensionItem{};
 
-            extensionItem["browser_name"]              = "ie";
-            extensionItem["user_id"]                   = UNKNOWN_VALUE;
-            extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
-            extensionItem["package_id"]                = UNKNOWN_VALUE;
-            extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
-            extensionItem["package_description"]       = UNKNOWN_VALUE;
-            extensionItem["package_vendor"]            = UNKNOWN_VALUE;
-            extensionItem["package_build_version"]     = UNKNOWN_VALUE;
-            extensionItem["package_path"]              = ext.value("path",                UNKNOWN_VALUE);
-            extensionItem["browser_profile_name"]      = UNKNOWN_VALUE;
-            extensionItem["browser_profile_path"]      = (ext.contains("registry_path") && !ext["registry_path"].get<std::string>().empty()) ? ext["registry_path"] : UNKNOWN_VALUE;
-            extensionItem["package_reference"]         = ext.value("registry_path",      UNKNOWN_VALUE);
-            extensionItem["package_permissions"]       = UNKNOWN_VALUE;
-            extensionItem["package_type"]              = UNKNOWN_VALUE;
-            extensionItem["package_enabled"]           = 1;
-            extensionItem["package_visible"]           = 0;
-            extensionItem["package_autoupdate"]        = 0;
-            extensionItem["package_persistent"]        = 0;
-            extensionItem["package_from_webstore"]     = 0;
-            extensionItem["browser_profile_referenced"] = 0;
-            extensionItem["package_installed"]         = UNKNOWN_VALUE;
-            extensionItem["file_hash_sha256"]          = UNKNOWN_VALUE;
+                extensionItem["browser_name"]              = "ie";
+                extensionItem["user_id"]                   = UNKNOWN_VALUE;
+                extensionItem["package_name"]              = (ext.contains("name") && !ext["name"].get<std::string>().empty()) ? ext["name"] : UNKNOWN_VALUE;
+                extensionItem["package_id"]                = UNKNOWN_VALUE;
+                extensionItem["package_version"]           = (ext.contains("version") && !ext["version"].get<std::string>().empty()) ? ext["version"] : UNKNOWN_VALUE;
+                extensionItem["package_description"]       = UNKNOWN_VALUE;
+                extensionItem["package_vendor"]            = UNKNOWN_VALUE;
+                extensionItem["package_build_version"]     = UNKNOWN_VALUE;
+                extensionItem["package_path"]              = ext.value("path",                UNKNOWN_VALUE);
+                extensionItem["browser_profile_name"]      = UNKNOWN_VALUE;
+                extensionItem["browser_profile_path"]      = (ext.contains("registry_path") && !ext["registry_path"].get<std::string>().empty()) ? ext["registry_path"] : UNKNOWN_VALUE;
+                extensionItem["package_reference"]         = ext.value("registry_path",      UNKNOWN_VALUE);
+                extensionItem["package_permissions"]       = UNKNOWN_VALUE;
+                extensionItem["package_type"]              = UNKNOWN_VALUE;
+                extensionItem["package_enabled"]           = 1;
+                extensionItem["package_visible"]           = 0;
+                extensionItem["package_autoupdate"]        = 0;
+                extensionItem["package_persistent"]        = 0;
+                extensionItem["package_from_webstore"]     = 0;
+                extensionItem["browser_profile_referenced"] = 0;
+                extensionItem["package_installed"]         = UNKNOWN_VALUE;
+                extensionItem["file_hash_sha256"]          = UNKNOWN_VALUE;
 
-            result.push_back(std::move(extensionItem));
+                return extensionItem;
+            }))
+            {
+                status.markIncomplete();
+            }
         }
     }
-    catch (const std::exception& e)
+    catch (const std::exception&)
     {
-        // Log error but don't fail completely
+        status.markIncomplete();
     }
 
+    // Continue mapping other browsers for diagnostics, but never reconcile a
+    // known partial snapshot: DBSync treats absent rows as deletions.
+    status.requireComplete();
     return result;
 }

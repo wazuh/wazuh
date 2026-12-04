@@ -19,10 +19,10 @@ class IEExtensionsWrapper : public IIEExtensionsWrapper
             return RegCloseKey(hKey);
         }
 
-        LSTATUS RegEnumValueAWrapper(
+        LSTATUS RegEnumValueWWrapper(
             HKEY    hKey,
             DWORD   dwIndex,
-            LPSTR   lpValueName,
+            LPWSTR   lpValueName,
             LPDWORD lpcchValueName,
             LPDWORD lpReserved,
             LPDWORD lpType,
@@ -30,45 +30,45 @@ class IEExtensionsWrapper : public IIEExtensionsWrapper
             LPDWORD lpcbData
         ) override
         {
-            return RegEnumValueA(hKey, dwIndex, lpValueName, lpcchValueName,
+            return RegEnumValueW(hKey, dwIndex, lpValueName, lpcchValueName,
                                  lpReserved, lpType, lpData, lpcbData);
         }
 
-        LSTATUS RegQueryValueExAWrapper(
+        LSTATUS RegQueryValueExWWrapper(
             HKEY    hKey,
-            LPCSTR  lpValueName,
+            LPCWSTR  lpValueName,
             LPDWORD lpReserved,
             LPDWORD lpType,
             LPBYTE  lpData,
             LPDWORD lpcbData
         ) override
         {
-            return RegQueryValueExA(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
+            return RegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData);
         }
 
-        LSTATUS RegOpenKeyExAWrapper(
+        LSTATUS RegOpenKeyExWWrapper(
             HKEY   hKey,
-            LPCSTR lpSubKey,
+            LPCWSTR lpSubKey,
             DWORD  ulOptions,
             REGSAM samDesired,
             PHKEY  phkResult
         ) override
         {
-            return RegOpenKeyExA(hKey, lpSubKey, ulOptions, samDesired, phkResult);
+            return RegOpenKeyExW(hKey, lpSubKey, ulOptions, samDesired, phkResult);
         }
 
-        LSTATUS RegEnumKeyExAWrapper(
+        LSTATUS RegEnumKeyExWWrapper(
             HKEY      hKey,
             DWORD     dwIndex,
-            LPSTR     lpName,
+            LPWSTR     lpName,
             LPDWORD   lpcchName,
             LPDWORD   lpReserved,
-            LPSTR     lpClass,
+            LPWSTR     lpClass,
             LPDWORD   lpcchClass,
             PFILETIME lpftLastWriteTime
         ) override
         {
-            return RegEnumKeyExA(hKey, dwIndex, lpName, lpcchName, lpReserved, lpClass, lpcchClass, lpftLastWriteTime);
+            return RegEnumKeyExW(hKey, dwIndex, lpName, lpcchName, lpReserved, lpClass, lpcchClass, lpftLastWriteTime);
         }
 
         DWORD GetFileVersionInfoSizeWWrapper(
