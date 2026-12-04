@@ -128,7 +128,7 @@ stages:
   - name: Get cluster node
     request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/local/info"
+      url: "{protocol:s}://{host:s}:{master_port:d}/cluster/local/info"
       method: GET
       headers:
         Authorization: "Bearer {test_login_token}"
