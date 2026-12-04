@@ -104,6 +104,8 @@ trap capture_sigterm SIGTERM
 # output above says which daemon did not start.
 if ! '${INSTALLATION_PATH}'/bin/wazuh-control start; then
     '${INSTALLATION_PATH}'/bin/wazuh-control stop
+    # Starting the daemons by hand would leave nothing to serve control requests
+    echo "`date` The agent did not start. Once fixed, start it again with: launchctl kickstart system/com.wazuh.agent"
     exit 1
 fi
 
