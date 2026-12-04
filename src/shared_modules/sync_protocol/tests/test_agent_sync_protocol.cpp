@@ -452,7 +452,7 @@ TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultPropagatesReasonAnd
 {
     // As in CInterfacePropagatesStoppedFlag, the intake socket does not exist here, so the DataClean
     // returns at the checkStatus early out.
-    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0);
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
     ASSERT_NE(handle, nullptr);
 
     const char* indices[] = {"test_index"};
@@ -516,7 +516,7 @@ namespace
 // keep a busy manager at INFO for a few cycles.
 TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultPropagatesManagerNotReady)
 {
-    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0);
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
     ASSERT_NE(handle, nullptr);
 
     scriptDataClean(handle, []
@@ -541,7 +541,7 @@ TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultPropagatesManagerNo
 // with no reason is what asp_notify_data_clean_result() exists to avoid.
 TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultKeepsTheExceptionMessage)
 {
-    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0);
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
     ASSERT_NE(handle, nullptr);
 
     const char* indices[] = {"test_index"};
