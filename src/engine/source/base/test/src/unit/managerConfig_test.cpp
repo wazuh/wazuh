@@ -14,20 +14,16 @@ namespace fs = std::filesystem;
 
 namespace
 {
-const std::string VALID_XML = "  <cluster>\n"
-                              "    <name>wazuh-xml</name>\n"
-                              "    <node_name>node07</node_name>\n"
-                              "    <key>0123456789abcdef0123456789abcdef</key>\n"
-                              "  </cluster>\n"
-                              "  <indexer>\n"
-                              "    <hosts>\n"
-                              "      <host>https://10.0.0.1:9200</host>\n"
-                              "    </hosts>\n"
-                              "    <ssl>\n"
-                              "      <certificate>etc/certs/indexer.pem</certificate>\n"
-                              "      <key>etc/certs/indexer-key.pem</key>\n"
-                              "    </ssl>\n"
-                              "  </indexer>\n";
+const std::string VALID_YAML = "cluster:\n"
+                               "  name: \"wazuh-yml\"\n"
+                               "  node_name: \"node07\"\n"
+                               "  key: \"0123456789abcdef0123456789abcdef\"\n"
+                               "indexer:\n"
+                               "  hosts:\n"
+                               "    - \"https://10.0.0.1:9200\"\n"
+                               "  ssl:\n"
+                               "    certificate: \"etc/certs/indexer.pem\"\n"
+                               "    key: \"etc/certs/indexer-key.pem\"\n";
 
 class ManagerConfigTest : public ::testing::Test
 {
@@ -39,7 +35,7 @@ protected:
     void SetUp() override
     {
         m_home = fs::temp_directory_path() / ("base_managerConfig_test_" + std::to_string(::getpid()));
-        m_file = m_home / "wazuh-manager.conf";
+        m_file = m_home / "wazuh-manager.yml";
         fs::remove_all(m_home);
         fs::create_directories(m_home);
         base::managerConfig::reset();
@@ -51,17 +47,17 @@ protected:
         fs::remove_all(m_home);
     }
 
-    void writeConfig(const std::string& body) const
+    void writeConfig(const std::string& text) const
     {
         std::ofstream file(m_file);
-        file << "<wazuh_config>\n" << body << "</wazuh_config>\n";
+        file << text;
     }
 };
 } // namespace
 
 TEST_F(ManagerConfigTest, DefaultFileIsInTheFixedConfigurationDirectory)
 {
-    EXPECT_EQ(base::managerConfig::filePath(), fs::path("/etc/wazuh-manager/wazuh-manager.conf"));
+    EXPECT_EQ(base::managerConfig::filePath(), fs::path("/etc/wazuh-manager/wazuh-manager.yml"));
 }
 
 TEST_F(ManagerConfigTest, NotLoadedIsEmpty)
@@ -76,7 +72,7 @@ TEST_F(ManagerConfigTest, NotLoadedIsEmpty)
 
 TEST_F(ManagerConfigTest, LoadsSectionsFromHome)
 {
-    writeConfig(VALID_XML);
+    writeConfig(VALID_YAML);
 
     // The certificate files do not exist: a normal start does not require them (only -t does).
     ASSERT_NO_THROW(base::managerConfig::load(m_home, m_file));
@@ -87,7 +83,7 @@ TEST_F(ManagerConfigTest, LoadsSectionsFromHome)
     EXPECT_NE(indexer.find("\"certificate\":\"etc/certs/indexer.pem\""), std::string::npos) << indexer;
 
     const auto [clusterName, nodeName] = base::managerConfig::clusterNames();
-    EXPECT_EQ(clusterName, "wazuh-xml");
+    EXPECT_EQ(clusterName, "wazuh-yml");
     EXPECT_EQ(nodeName, "node07");
 
     // Sections the schema defines are always present (defaults applied); unknown ones are not.
@@ -97,7 +93,7 @@ TEST_F(ManagerConfigTest, LoadsSectionsFromHome)
 
 TEST_F(ManagerConfigTest, ValidateReportsPointer)
 {
-    writeConfig(VALID_XML + "  <vulnerability-detection>\n    <pageSize>0</pageSize>\n  </vulnerability-detection>\n");
+    writeConfig(VALID_YAML + "vulnerability-detection:\n  pageSize: 0\n");
 
     auto error = base::managerConfig::validate(m_home, m_file);
     ASSERT_TRUE(error.has_value());
@@ -106,9 +102,9 @@ TEST_F(ManagerConfigTest, ValidateReportsPointer)
     // Valid document, but -t also requires the referenced certificate files to exist (the first one
     // checked is the remoted HTTPS certificate). Named relative here, so it resolves against the home
     // instead of the build host's real /etc/wazuh-manager/certs the schema default points at.
-    writeConfig(VALID_XML
-                + "  <remote>\n    <https>\n      <certificate>etc/certs/remoted.pem</certificate>\n"
-                  "      <key>etc/certs/remoted-key.pem</key>\n    </https>\n  </remote>\n");
+    writeConfig(VALID_YAML
+                + "remote:\n  https:\n    certificate: \"etc/certs/remoted.pem\"\n"
+                  "    key: \"etc/certs/remoted-key.pem\"\n");
     error = base::managerConfig::validate(m_home, m_file);
     ASSERT_TRUE(error.has_value());
     EXPECT_NE(error->find("file not found"), std::string::npos) << *error;
@@ -131,8 +127,8 @@ TEST_F(ManagerConfigTest, LoadMissingFileThrows)
 
 TEST_F(ManagerConfigTest, LogFormatDefault)
 {
-    // No <logging> section: the schema default ["plain"] applies
-    writeConfig(VALID_XML);
+    // No logging section: the schema default ["plain"] applies
+    writeConfig(VALID_YAML);
     ASSERT_NO_THROW(base::managerConfig::load(m_home, m_file));
 
     const auto format = base::managerConfig::logFormat();
@@ -142,7 +138,7 @@ TEST_F(ManagerConfigTest, LogFormatDefault)
 
 TEST_F(ManagerConfigTest, LogFormatJsonOnly)
 {
-    writeConfig(VALID_XML + "  <logging>\n    <log_format>json</log_format>\n  </logging>\n");
+    writeConfig(VALID_YAML + "logging:\n  log_format: [\"json\"]\n");
     ASSERT_NO_THROW(base::managerConfig::load(m_home, m_file));
 
     const auto format = base::managerConfig::logFormat();
@@ -152,7 +148,7 @@ TEST_F(ManagerConfigTest, LogFormatJsonOnly)
 
 TEST_F(ManagerConfigTest, LogFormatBoth)
 {
-    writeConfig(VALID_XML + "  <logging>\n    <log_format>json,plain</log_format>\n  </logging>\n");
+    writeConfig(VALID_YAML + "logging:\n  log_format: [\"json\", \"plain\"]\n");
     ASSERT_NO_THROW(base::managerConfig::load(m_home, m_file));
 
     const auto format = base::managerConfig::logFormat();
@@ -164,7 +160,7 @@ TEST_F(ManagerConfigTest, LogFormatInvalid)
 {
     // The schema only accepts plain/json: an unknown format makes load() fail, and without a document the
     // default {plain} is answered.
-    writeConfig(VALID_XML + "  <logging>\n    <log_format>syslog</log_format>\n  </logging>\n");
+    writeConfig(VALID_YAML + "logging:\n  log_format: [\"syslog\"]\n");
     EXPECT_THROW(base::managerConfig::load(m_home, m_file), std::runtime_error);
 
     const auto format = base::managerConfig::logFormat();
