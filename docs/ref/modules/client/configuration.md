@@ -667,7 +667,7 @@ agent.https_rejected_retry_interval=60
 agent.https_unknown_agent_retry=30000
 
 # Compress request bodies with zstd (default: 1, range 0-1). On a 415 the
-# agent retries once uncompressed and disables compression for that stream;
+# agent retries once uncompressed and stops compressing for the rest of the run;
 # see the remoted timing-tuning page for the manager-side switch.
 agent.https_compression_enabled=1
 
@@ -688,6 +688,31 @@ agent.https_download_attempts=2
 # persistent 503s never reach this threshold.
 agent.https_producer_pause_threshold=2
 ```
+
+### How the agent handles each answer
+
+`/control`, `/stateless`, `/stateful` and `POST /download` go through the same retry loop. It
+classifies each answer, retries the retryable ones with the backoff above up to the stream's
+budget (`agent.https_*_attempts`), and hands the last answer back to the stream. `POST /enroll`
+follows its own rules (see [Re-enrollment](#re-enrollment)).
+
+| Answer | Retry loop | Afterwards |
+|---|---|---|
+| No HTTP status (timeout, connect, DNS or TLS failure) | Retried with backoff | `/stateless` keeps the batch. On `/control` it counts toward pausing the event producers (`agent.https_producer_pause_threshold`). |
+| `2xx` | Done, backoff reset | - |
+| `401` | One immediate retry with a fresh token, after correcting the clock from the manager's `Date` header if it is skewed. A second `unknown_agent` is retried with the current credential for `agent.https_unknown_agent_retry`; if it persists, every stream pauses and the agent re-enrolls. Any other class is logged as an `ERROR` and the identity is kept. | `/stateless` keeps the batch and backs off. On `/control` it counts toward the producer pause. |
+| `429`, `503` | Retried; each wait is the longer of `Retry-After` and the backoff | `/stateless` keeps the batch. |
+| `403`, `426`, `500`, `502`, `504` and any other `5xx` | Retried with backoff | `/stateless` keeps the batch. A `403` or `426` usually comes from an intermediary (proxy, WAF, load balancer) or, on `POST /download`, from a group change the node has not applied yet. |
+| `404` | Not retried | `/stateless` keeps the batch. `/control` logs one `ERROR` naming the request target: `<endpoint>` and the manager's global prefix disagree. |
+| `409` | Not retried | On `/control` the version is rejected: Startup is retried every `agent.https_rejected_retry_interval` and it counts toward the producer pause. |
+| `413` | Not retried | `/stateless` splits the batch and sends it again. A single event that still gets `413` is dropped and counted. |
+| `415` | One immediate retry without compression; compression stays off on the agent for the rest of the run | - |
+| Any other `4xx` (`400`...) | Not retried | `/stateless` drops the batch: the same bytes cannot succeed. It keeps it when the agent ID changed while the batch was in flight. |
+
+`/stateful` passes the final status and body to the module that built the session, which decides
+what to do (see the sync protocol's [result handling](../utils/sync-protocol/lifecycle.md)). A
+`/stateful` session built for an agent ID the agent no longer has is not sent at all: the module
+gets no answer (`0`) and builds it again on its next cycle.
 
 ### Enrollment Retry
 
