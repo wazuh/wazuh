@@ -21,18 +21,12 @@ on:
       # the mirror holds only src/init/*.sh, etc/ and VERSION.json (MIRROR in manager_conf_cli_test.sh);
       # gen_wazuh.sh sources shared.sh and inst-functions.sh (its `conf` branch), which sources
       # template-select.sh (at the top of inst-functions.sh); shared.sh reads VERSION.json (VERSION,
-      # REVISION); WriteManager() reads only the seven generic templates below (inst-functions.sh's *_TEMPLATE).
+      # REVISION); WriteManager() reads only the manager templates below (inst-functions.sh's *_TEMPLATE).
       - "src/init/gen_wazuh.sh"
       - "src/init/shared.sh"
       - "src/init/inst-functions.sh"
       - "src/init/template-select.sh"
-      - "etc/templates/config/generic/header-comments.template"
-      - "etc/templates/config/generic/global.template"
-      - "etc/templates/config/generic/logging.template"
-      - "etc/templates/config/generic/wodle-vulnerability-detection.manager.template"
-      - "etc/templates/config/generic/wodle-indexer.manager.template"
-      - "etc/templates/config/generic/auth.template"
-      - "etc/templates/config/generic/cluster.template"
+      - "etc/templates/config/generic/manager/**"
       # The installer-scripts suite runs the shell helpers that replaced sed/grep/awk in the scripts
       # above, in dist-detect.sh (RPM %post) and in the two Python wrappers, each beside the command it
       # replaced.

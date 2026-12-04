@@ -90,7 +90,7 @@
         "tests/integration/pytest.ini",
         "tests/integration/test_wazuh_db/**"
       ],
-      "_comment_paths": "wdb_lib links wazuh_uds_http_server for wdb-http.sock (src/wazuh_db/CMakeLists.txt:102-104) and includes shared_modules/common (:40). Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.conf with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/wazuh_db/CMakeLists.txt:41,102-103)."
+      "_comment_paths": "wdb_lib links wazuh_uds_http_server for wdb-http.sock (src/wazuh_db/CMakeLists.txt:102-104) and includes shared_modules/common (:40). Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.yml with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/wazuh_db/CMakeLists.txt:41,102-103)."
     },
     {
       "name": "remoted-tier-0-1",
@@ -134,7 +134,7 @@
         "tests/integration/pytest.ini",
         "tests/integration/test_remoted/**"
       ],
-      "_comment_paths": "remoted_module links wazuh_metrics, wazuh_uds_http_server and ca_bundle (src/remoted/remoted_module/CMakeLists.txt:49-50) and includes shared_modules/utils and common (:22-23). remoted reads the remote, global and auth sections (Read_Remote_JSON, Read_Global_JSON, Read_Authd_JSON in src/remoted/src) and keeps the agents' connection state in wazuh-db (wdb_update_agent_keepalive, wdb_update_agent_connection_status), which the agent-status tests read back. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.conf with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/remoted/CMakeLists.txt:79-80)."
+      "_comment_paths": "remoted_module links wazuh_metrics, wazuh_uds_http_server and ca_bundle (src/remoted/remoted_module/CMakeLists.txt:49-50) and includes shared_modules/utils and common (:22-23). remoted reads the remote, global and auth sections (Read_Remote_JSON, Read_Global_JSON, Read_Authd_JSON in src/remoted/src) and keeps the agents' connection state in wazuh-db (wdb_update_agent_keepalive, wdb_update_agent_connection_status), which the agent-status tests read back. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.yml with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/remoted/CMakeLists.txt:79-80)."
     },
     {
       "name": "remoted-tier-2",
@@ -178,7 +178,7 @@
         "tests/integration/pytest.ini",
         "tests/integration/test_remoted/**"
       ],
-      "_comment_paths": "remoted_module links wazuh_metrics, wazuh_uds_http_server and ca_bundle (src/remoted/remoted_module/CMakeLists.txt:49-50) and includes shared_modules/utils and common (:22-23). remoted reads the remote, global and auth sections (Read_Remote_JSON, Read_Global_JSON, Read_Authd_JSON in src/remoted/src) and keeps the agents' connection state in wazuh-db (wdb_update_agent_keepalive, wdb_update_agent_connection_status), which the agent-status tests read back. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.conf with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/remoted/CMakeLists.txt:79-80)."
+      "_comment_paths": "remoted_module links wazuh_metrics, wazuh_uds_http_server and ca_bundle (src/remoted/remoted_module/CMakeLists.txt:49-50) and includes shared_modules/utils and common (:22-23). remoted reads the remote, global and auth sections (Read_Remote_JSON, Read_Global_JSON, Read_Authd_JSON in src/remoted/src) and keeps the agents' connection state in wazuh-db (wdb_update_agent_keepalive, wdb_update_agent_connection_status), which the agent-status tests read back. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.yml with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/remoted/CMakeLists.txt:79-80)."
     },
     {
       "name": "authd-tier-0-1",
@@ -214,7 +214,7 @@
         "tests/integration/pytest.ini",
         "tests/integration/test_authd/**"
       ],
-      "_comment_paths": "authd stores every enrolled agent in wazuh-db (wdb_insert_agent, wdb_set_agent_credentials, wdb_remove_agent in src/os_auth/src/auth.c) and the tests read global.db back over wdb.sock. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.conf with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/os_auth/CMakeLists.txt:76,96-97)."
+      "_comment_paths": "authd stores every enrolled agent in wazuh-db (wdb_insert_agent, wdb_set_agent_credentials, wdb_remove_agent in src/os_auth/src/auth.c) and the tests read global.db back over wdb.sock. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.yml with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/os_auth/CMakeLists.txt:76,96-97)."
     },
     {
       "name": "manager_control",

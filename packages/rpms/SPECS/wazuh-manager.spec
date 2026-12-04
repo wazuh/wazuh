@@ -80,7 +80,7 @@ This package provides debug information for package %{name}.
 %prep
 %setup -q
 
-./src/init/gen_wazuh.sh conf manager centos %rhel %{_localstatedir} > etc/wazuh-manager.conf
+./src/init/gen_wazuh.sh conf manager centos %rhel %{_localstatedir} > etc/wazuh-manager.yml
 
 %build
 pushd src
@@ -467,23 +467,23 @@ if [ "$1" -eq 1 ]; then
 
   . %{_localstatedir}/packages_files/manager_installation_scripts/src/init/dist-detect.sh
 
-  # Generating wazuh-manager.conf file, in packages_files/ (root only), and moving it into place
+  # Generating wazuh-manager.yml file, in packages_files/ (root only), and moving it into place
   # once it validates (file existence is not checked: the certificates it references are
   # generated later).
-  CONF_STAGE=%{_localstatedir}/packages_files/wazuh-manager.conf
+  CONF_STAGE=%{_localstatedir}/packages_files/wazuh-manager.yml
   if ! %{_localstatedir}/packages_files/manager_installation_scripts/src/init/gen_wazuh.sh conf manager ${DIST_NAME} ${DIST_VER}.${DIST_SUBVER} %{_localstatedir} > ${CONF_STAGE}; then
     rm -f ${CONF_STAGE}
-    echo "ERROR: could not generate ${CONF_DIR}/wazuh-manager.conf." >&2
+    echo "ERROR: could not generate ${CONF_DIR}/wazuh-manager.yml." >&2
     exit 1
   fi
   if ! %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks validate -f ${CONF_STAGE} > /dev/null; then
     rm -f ${CONF_STAGE}
-    echo "ERROR: the generated ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration." >&2
+    echo "ERROR: the generated ${CONF_DIR}/wazuh-manager.yml is not a valid manager configuration." >&2
     exit 1
   fi
-  if ! { chmod 0660 ${CONF_STAGE} && chown root:wazuh-manager ${CONF_STAGE} && mv -fT ${CONF_STAGE} ${CONF_DIR}/wazuh-manager.conf; }; then
+  if ! { chmod 0660 ${CONF_STAGE} && chown root:wazuh-manager ${CONF_STAGE} && mv -fT ${CONF_STAGE} ${CONF_DIR}/wazuh-manager.yml; }; then
     rm -f ${CONF_STAGE}
-    echo "ERROR: could not install ${CONF_DIR}/wazuh-manager.conf." >&2
+    echo "ERROR: could not install ${CONF_DIR}/wazuh-manager.yml." >&2
     exit 1
   fi
 
@@ -916,7 +916,7 @@ rm -fr %{buildroot}
 %attr(750, root, root) %{_localstatedir}/bin/wazuh-manager-keystore
 %attr(750, root, wazuh-manager) %{_localstatedir}/bin/wazuh-manager-resolve-credentials
 %dir %attr(770, root, wazuh-manager) %{_sysconfdir}/wazuh-manager
-%attr(660, root, wazuh-manager) %ghost %{_sysconfdir}/wazuh-manager/wazuh-manager.conf
+%attr(660, root, wazuh-manager) %ghost %{_sysconfdir}/wazuh-manager/wazuh-manager.yml
 %dir %attr(750, root, wazuh-manager) %{_sysconfdir}/wazuh-manager/certs
 %attr(660, wazuh-manager, wazuh-manager) %{_sysconfdir}/wazuh-manager/client.keys
 %attr(640, root, wazuh-manager) %{_sysconfdir}/wazuh-manager/wazuh-manager-internal-options.conf
