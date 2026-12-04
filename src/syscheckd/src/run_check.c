@@ -109,6 +109,12 @@ void fim_sync_check_eps() {
 // Send a state synchronization message
 void fim_send_sync_state(const char *location, const char* msg) {
 
+    /* fim_send_msg() drops every message once the shutdown has started. The FIM teardown still drains the pending
+     * sync requests through here, so skipping the pacing too keeps that drain from holding the shutdown. */
+    if (fim_shutdown_process_on()) {
+        return;
+    }
+
     if (syscheck.sync_max_eps == 0) {
         fim_send_msg(DBSYNC_MQ, location, msg);
         mdebug2(FIM_DBSYNC_SEND, msg);
