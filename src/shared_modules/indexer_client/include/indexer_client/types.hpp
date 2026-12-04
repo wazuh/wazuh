@@ -206,7 +206,11 @@ namespace indexer_client
         enum class Kind
         {
             Replace,
-            ReplacePreserving
+            ReplacePreserving,
+            /// IndexVersionedScript only: a document identical to the stored one is left untouched (the item answers
+            /// `noop`). The indexer compares the two documents whenever their `state.document_version` are equal, so
+            /// only a writer that resends unchanged documents asks for it.
+            SkipUnchanged
         };
         Kind kind {Kind::Replace};
         std::vector<std::string> preservedPaths;

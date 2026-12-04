@@ -165,6 +165,50 @@ TEST_F(OpenSearchPreserve, OlderVersionIsNoop)
     EXPECT_EQ(versionAfter, versionBefore);
 }
 
+TEST_F(OpenSearchPreserve, SkipUnchangedLeavesAnIdenticalDocumentUntouched)
+{
+    auto client = makeClient("os-skip", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+
+    auto make = [&](std::uint64_t version, const std::string& data)
+    {
+        auto op = versioned(m_index, "doc-1", version, {{"state", {{"document_version", version}}}, {"data", data}});
+        op.mode.kind = WriteMode::Kind::SkipUnchanged;
+        return op;
+    };
+    const auto storedVersion = [&]
+    {
+        std::int64_t version = 0;
+        EXPECT_TRUE(getSource(m_index, "doc-1", &version).has_value());
+        return version;
+    };
+
+    auto created = submitAndWait(*writer, make(5, "v5"));
+    ASSERT_EQ(created.status, Status::Ok) << created.reason;
+    EXPECT_EQ(created.outcome, ItemOutcome::Created) << "a missing document is created, not compared";
+    const auto afterCreate = storedVersion();
+
+    auto same = submitAndWait(*writer, make(5, "v5"));
+    EXPECT_EQ(same.status, Status::Ok) << same.reason;
+    EXPECT_EQ(same.outcome, ItemOutcome::Noop);
+    EXPECT_EQ(storedVersion(), afterCreate) << "an identical document is not stored again";
+
+    auto changed = submitAndWait(*writer, make(5, "v5-bis"));
+    EXPECT_EQ(changed.status, Status::Ok) << changed.reason;
+    EXPECT_EQ(changed.outcome, ItemOutcome::Updated) << "equal versions with different content are replaced";
+
+    auto newer = submitAndWait(*writer, make(6, "v6"));
+    EXPECT_EQ(newer.outcome, ItemOutcome::Updated);
+
+    auto older = submitAndWait(*writer, make(3, "v3"));
+    EXPECT_EQ(older.outcome, ItemOutcome::Noop) << "the version guard still applies";
+    std::int64_t finalVersion = 0;
+    const auto source = getSource(m_index, "doc-1", &finalVersion);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(source->at("data"), "v6");
+}
+
 TEST_F(OpenSearchPreserve, UpsertEmptyCreatesAgentDoc)
 {
     // Is `"upsert":{}` equivalent to the library's `"upsert":<doc>` for a missing document? The raw line is
