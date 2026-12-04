@@ -538,6 +538,24 @@ wait "${victim}" 2>/dev/null
 rm -f "${WORK}/takeover_reused_pid/var/run/wazuh-manager-db-${victim}.pid"
 check "every daemon runs after that start" "${DAEMONS}" "$(running takeover_reused_pid)"
 
+# The take-over's stop runs inside the unit's start, so the daemons that do not exit share one wait of
+# MAX_KILL_TRIES seconds, not one each: three stopped stubs (a stopped process ignores SIGTERM) with
+# MAX_KILL_TRIES=6 cost one wait of 6 s, where a wait each would take 15 s. The rest of the start takes a
+# few seconds more in both cases.
+new_tree takeover_stuck
+sed -i 's/^MAX_KILL_TRIES=.*/MAX_KILL_TRIES=6/' "${WORK}/takeover_stuck/bin/wazuh-manager-control"
+hand_start takeover_stuck wazuh-manager-db wazuh-manager-remoted wazuh-manager-apid
+before="$(pids takeover_stuck)"
+printf '%s\n' "${before}" | while read -r _ pid; do kill -STOP "${pid}"; done
+printf '%s\n' "${UNIT_CGROUP}" > "${WORK}/takeover_stuck/cgroup"
+SECONDS=0
+check "start in the unit succeeds when the daemons taken over do not exit" "0" "$(control takeover_stuck start)"
+check "the daemons taken over share one wait" "yes" "$([ "${SECONDS}" -lt 15 ] && echo yes || echo "no (${SECONDS} s)")"
+check "the take-over kills the daemons that did not exit" "3" \
+    "$(grep -c "couldn't be terminated. It will be killed." "${WORK}/takeover_stuck/out")"
+check "the daemons that did not exit are restarted" "" "$(kept takeover_stuck "${before}" "$(pids takeover_stuck)")"
+check "every daemon runs after that take-over" "${DAEMONS}" "$(running takeover_stuck)"
+
 # The control script never calls systemctl itself: a hand start stays outside the unit.
 new_tree no_systemctl
 printf '#!/bin/sh\necho "$*" >> "%s"\nexit 0\n' "${WORK}/no_systemctl/systemctl.log" > "${WORK}/no_systemctl/stubbin/systemctl"

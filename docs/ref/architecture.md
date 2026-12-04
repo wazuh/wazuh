@@ -267,7 +267,7 @@ Anything after `start`, `stop`, `restart`, `reload`, `check` or `status` is igno
 `wazuh-manager-control check extra` is `check`. The daemons inherit the command's standard output,
 so redirect `start` to a file rather than piping it: a pipe never sees end-of-file and the command
 appears to hang. On a systemd host the `wazuh-manager` unit drives the same script (`ExecStart`, `ExecStop`, `ExecReload`); its
-`TimeoutStartSec=180` bounds `start` and also `reload` (systemd times `ExecReload` with the start timeout), which
+`TimeoutStartSec=210` bounds `start` and also `reload` (systemd times `ExecReload` with the start timeout), which
 covers the engine wait in both. A `systemctl stop` or `restart` runs `wazuh-manager-control stop` twice, as
 `ExecStop` and then as `ExecStopPost` (the second finds nothing left to stop), and `TimeoutSec=45` bounds each
 of them, so a stop that hangs can take up to 90 seconds.
@@ -336,7 +336,7 @@ another program got since, takes nothing over. When `wazuh-manager-modulesd` is 
 credentials are resolved again after the stop, as a restart does. The take-over runs after the configuration and
 credentials checks pass and under the start lock, so a start those checks refuse stops nothing. As on a restart,
 a refusal by the credential resolution after the stop, or a daemon that fails to start, leaves the daemons taken
-over stopped. A process whose cgroup cannot be read counts as inside. A reload never takes over `wazuh-manager-remoted`, which it does not restart. So, on an
+over stopped. The stop is part of the unit's start, so it comes out of `TimeoutStartSec`: the daemons taken over are signalled together and share one wait of 30 seconds (`MAX_KILL_TRIES`), after which the ones still running are killed. A process whose cgroup cannot be read counts as inside. A reload never takes over `wazuh-manager-remoted`, which it does not restart. So, on an
 `inactive` unit, `systemctl start` or `systemctl restart wazuh-manager` and the Server API's restart or reload
 move a manager started by hand into the unit; on an `active` unit, `systemctl restart` and the API restart move a
 daemon relaunched by hand into it, and a reload does too unless that daemon is `wazuh-manager-remoted`. Right after a hand start

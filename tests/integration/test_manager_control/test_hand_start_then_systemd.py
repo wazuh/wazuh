@@ -64,7 +64,7 @@ PATH_UNITS = ['wazuh-manager-service-control-restart.path', 'wazuh-manager-servi
 REMOTED = 'wazuh-manager-remoted'
 # Daemon PID files only: 'wazuh-manager-apid_auth-<pid>.pid' and the cluster children are helpers.
 PIDFILE = re.compile(r'^(wazuh-manager-[a-z]+)-(\d+)\.pid$')
-START_TIMEOUT_SECONDS = 180
+START_TIMEOUT_SECONDS = 210
 # The request unit's own budget (TimeoutStartSec of wazuh-manager-service-control@.service).
 REQUEST_TIMEOUT_SECONDS = 420
 REQUEST_DIR = Path(WAZUH_PATH, 'var', 'service-control')

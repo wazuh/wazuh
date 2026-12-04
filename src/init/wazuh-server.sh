@@ -63,12 +63,15 @@ RECLAIM="${LOCK}.reclaim"
 RECLAIM_PID="${RECLAIM}/pid"
 
 # Seconds the lock loop waits. Below the unit's TimeoutSec (45, which bounds stop only; start and
-# reload both run under TimeoutStartSec=180 for the engine readiness wait, since systemd applies the
+# reload both run under TimeoutStartSec=210 for the engine readiness wait, since systemd applies the
 # start timeout to ExecReload, templates/wazuh-manager.service), or systemd reports a timeout instead
 # of the real reason.
 MAX_ITERATION="40"
 
 MAX_KILL_TRIES=30
+# Epoch seconds at which wait_pid() gives up, whatever its own count says. Empty: no such limit. Set by
+# take_over_outside_daemons(), so that the daemons it stops share one wait of MAX_KILL_TRIES seconds.
+STOP_DEADLINE=""
 
 # The cgroup membership of this very process.
 SELF_CGROUP="/proc/$$/cgroup"
@@ -705,8 +708,9 @@ testconfig()
 # overshoots are possible past the deadline: a probe already in flight adds at most its 5 s socket
 # timeout, and a launch that failed or timed out adds the kill_wazuh_engine cleanup (bounded by
 # MAX_KILL_TRIES). This is the engine's share of the unit's TimeoutStartSec, not the whole
-# of it: the lock wait (up to MAX_ITERATION seconds), testconfig and the daemons started before
-# analysisd come out of the same 180 s, so a start that is slow everywhere can still be cut by systemd.
+# of it: the lock wait (up to MAX_ITERATION seconds), testconfig, the take-over's stop (up to
+# MAX_KILL_TRIES seconds) and the daemons started before analysisd come out of the same 210 s, so a
+# start that is slow everywhere can still be cut by systemd.
 ENGINE_START_BUDGET=120
 
 # Absolute time (epoch seconds) by which the engine must be up. Set by wait_for_wazuh_engine_ready
@@ -911,6 +915,9 @@ start_failed()
 # Run inside wazuh-manager.service, stops the daemons of DAEMONS that run outside it (started by hand), so
 # that the start that follows brings them up inside the unit. A pid whose cgroup can't be read counts as
 # inside. Outside the unit (a hand start, a host without systemd) it does nothing.
+# The stop runs inside the unit's ExecStart, so it spends TimeoutStartSec: every daemon is signalled at
+# once and they share one wait of MAX_KILL_TRIES seconds (STOP_DEADLINE), after which the ones still
+# running are killed. stop_service() alone would give each of them its own wait, one after another.
 take_over_outside_daemons()
 {
     in_manager_unit || return 0
@@ -933,11 +940,13 @@ take_over_outside_daemons()
         fi
         _saved_daemons="${DAEMONS}"
         DAEMONS="${_outside}"
+        STOP_DEADLINE=$(($(date +%s) + MAX_KILL_TRIES))
         if [ $USE_JSON = true ]; then
             stop_service > /dev/null 2>&1
         else
             stop_service
         fi
+        STOP_DEADLINE=""
         DAEMONS="${_saved_daemons}"
         # As restart_service() does after its stop, when modulesd was one of them: the start's own
         # resolvecredentials() found it running and resolved nothing. Otherwise that call already did the work.
@@ -1169,14 +1178,16 @@ pstatus()
     return 0;
 }
 
-# wait_pid <pid>...: waits until none of the processes is alive; false when one outlives MAX_KILL_TRIES.
+# wait_pid <pid>...: waits until none of the processes is alive; false when one outlives MAX_KILL_TRIES,
+# or is still alive at STOP_DEADLINE when that is set.
 wait_pid() {
     wp_counter=1
 
     for wp_pid in "$@"; do
         while kill -0 "${wp_pid}" 2> /dev/null
         do
-            if [ "$wp_counter" = "$MAX_KILL_TRIES" ]
+            if [ "$wp_counter" = "$MAX_KILL_TRIES" ] || \
+                { [ -n "${STOP_DEADLINE}" ] && [ $(date +%s) -ge ${STOP_DEADLINE} ]; }
             then
                 return 1
             else
