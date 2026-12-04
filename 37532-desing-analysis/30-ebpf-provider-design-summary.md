@@ -74,7 +74,7 @@ Clases de evento actuales: `RT_EV_FILE_OPEN` (creación o apertura con intenció
 | Agregar un campo al final | sube `RT_ABI_MINOR`. Consumidores viejos ignoran la cola. |
 | Reordenar, cambiar tamaño o quitar un campo | sube `RT_ABI_MAJOR`. Un consumidor **debe negarse** a usar un motor con major distinto. |
 
-La compatibilidad es **direccional**. Un consumidor viejo con motor nuevo funciona; un **motor nuevo con un `.bpf.o` viejo no**: el callback del ring rechaza todo registro cuyo `abi_major` no coincida o que sea más corto que el `sizeof` de este build, y lo reporta una vez por handle (`src/rt_engine.c:483-530`). Por eso **todo cambio al contrato obliga a regenerar los objetos prebuilt en el mismo commit**.
+La compatibilidad es **direccional**. Un consumidor viejo con motor nuevo funciona; un **motor nuevo con un `.bpf.o` viejo no**: el callback del ring rechaza todo registro cuyo `abi_major` no coincida o que sea más corto que el `sizeof` de este build, y lo reporta una vez por handle (`src/rt_engine.c:483-530`). Por eso **todo cambio al contrato obliga a regenerar el lock (`deps.py lock`) en el mismo commit y a publicar el ref nuevo de `libbpf-bootstrap`**.
 
 Un ejemplo concreto: al agregar `euid`/`login_uid` (ABI 1.1 → 1.2) el registro pasó de 12.416 a 12.424 bytes; un objeto sin regenerar emite registros cortos y el motor descarta **todos** los eventos.
 
@@ -271,37 +271,36 @@ Eso reemplazó 242 líneas de mocks de libbpf. El drain de contenedores usa el o
 ### Puerta de tres vías en `CMakeLists.txt`
 
 ```
-¿hay prebuilt/<arch>/rt_file.bpf.o?       -> copiarlo  (PREFERIDO)
-¿clang + headers libbpf + vmlinux.h?      -> compilarlo
-en caso contrario                          -> saltarlo con diagnóstico
+¿external/libbpf-bootstrap/build/rt_file.bpf.o
+ con digest igual al del árbol?             -> copiarlo  (PREFERIDO)
+¿clang + headers libbpf + bpftool + BTF?    -> compilarlo contra el BTF del host
+en caso contrario                           -> saltarlo con diagnóstico
 ```
 
 `librt_engine` **siempre** se construye, incluso sin toolchain BPF — los consumidores lo enlazan incondicionalmente. Que falte el objeto degrada a "eBPF no disponible en runtime"; que falle el `configure` rompe el build del agente entero. Por eso no se usa `find_program(... REQUIRED)`.
 
 **Solo x86_64 y aarch64 producen objeto.** Antes, todo lo que no era aarch64 se mapeaba a x86, lo que entregaba a un build i386 de 32 bits un objeto compilado con `-D__TARGET_ARCH_x86` contra un `vmlinux.h` de x86_64: offsets de `pt_regs` incorrectos, instalado y fallando al cargar — indistinguible de "este host no tiene eBPF". Hoy cualquier otra arquitectura no recibe objeto, que es el resultado honesto.
 
-### Por qué hay binarios commiteados
+### De dónde sale el objeto que se empaqueta
 
-Las imágenes de empaquetado son `centos:6` y `debian:7`: no hay ruta a un clang suficientemente nuevo para CO-RE. Y el `vmlinux.h` vendorizado **no sirve**: es un dump reducido que no define ningún tipo de cgroup, así que `rt_file.bpf.c` nunca compiló contra él en ninguna arquitectura. De ahí `prebuilt/{x86,arm64}/`.
+Las imágenes de empaquetado son `centos:6` y `debian:7`: no hay ruta a un clang suficientemente nuevo para CO-RE. Por eso el objeto se construye fuera, en el job `build-ebpf` del workflow de externals (`packages/externals/ebpf/build_ebpf.sh`, clang 20 contra el `vmlinux.h` fijado de `libbpf/vmlinux.h`), y viaja dentro de `libbpf-bootstrap.tar.gz` junto a la `libbpf.so` que el motor hace `dlopen`. Solo los tarballs de amd64 y aarch64 lo llevan.
 
-No es donde esto debería terminar. La ruta mejor es la que usaba `modern.bpf.o`: construirlo en la imagen fuera del repo y enviarlo dentro de `libbpf-bootstrap.tar.gz`. Ese tarball sigue existiendo y sigue llevando la `libbpf.so` que el motor hace `dlopen`. Requiere un cambio en el pipeline de deps y un bump de `DEPS_VERSION`, que no se puede hacer desde este repositorio. CMake queda deliberadamente prefiriendo el prebuilt, para que un objeto enviado por deps pueda tomar el relevo sin reordenar la puerta.
+Ese `vmlinux.h` es un dump reducido: no define `css_set`, `cgroup_subsys_state` ni `cgroup`, y su `task_struct` no tiene `cgroups`. `current_container_cgroup_id()` lee esos campos a través de tipos locales `___local` que CO-RE resuelve por nombre contra el kernel en ejecución, así que el archivo compila contra él.
+
+`rt_file.bpf.c` y `rt_event_contract.h` son entradas de la clave de `libbpf-bootstrap` (`OWN_RECIPE` en `deps.py`): editarlos cambia el ref de `src/deps.lock.mk`, y el ref nuevo hay que publicarlo.
 
 ### Guardias
 
 | Guardia | Qué protege |
 | --- | --- |
-| `rt_file.bpf.o.sources.sha256` | Digest de `rt_file.bpf.c` + `rt_event_contract.h`. Con `RT_BPF_STRICT_PREBUILT=ON` (**default**), un digest desactualizado es `FATAL_ERROR` en configure. Sin esto, editar el `.bpf.c` seguiría enviando el binario viejo en silencio, porque el prebuilt se **prefiere** sobre compilar. |
-| `rt_file.bpf.o.provenance` | Versión de clang y BTF de kernel usados. **No** entra en el digest (son propiedades de la máquina que lo produjo). Sirve para reproducir. |
-| `tools/check_bpf_symbols.sh` | Verifica que clang inlineó todos los helpers y dejó fuera de línea solo `rt_walk_dentry`. Es una decisión del compilador: si sale mal, el objeto carga en todos lados menos en un kernel RHEL legacy, que ningún job de CI prueba cargando. Corre en **ambas** ramas (prebuilt y compilada). |
+| `deps.py lock --check` | Un cambio a `rt_file.bpf.c` o `rt_event_contract.h` sin regenerar el lock falla en CI. |
+| `rt_file.bpf.o.sources.sha256` (dentro del tarball) | Digest de `rt_file.bpf.c` + `rt_event_contract.h` con que se compiló. Si no coincide con el árbol, CMake no usa el objeto enviado (warning) y cae a compilar. Cubre el `external/` ya extraído, que `make deps` no vuelve a bajar cuando cambia el ref. |
+| `tools/check_bpf_symbols.sh` | Verifica que clang inlineó todos los helpers y dejó fuera de línea solo `rt_walk_dentry`. Es una decisión del compilador: si sale mal, el objeto carga en todos lados menos en un kernel RHEL legacy, que ningún job de CI prueba cargando. Corre en `build_ebpf.sh` y en **ambas** ramas de CMake. |
 | Guardia de ABI por evento | En `ringbuf_sample_cb()`, ya descrita. |
-
-**Límite del guardia de digest:** compara las fuentes contra un archivo declarativo; **no demuestra** que el binario se haya compilado con ellas. Y `tools/rebuild_prebuilt.sh` refresca los digests de **ambas** arquitecturas aunque solo reconstruya una — el propio script lo advierte, pero significa que el objeto no reconstruido queda marcado como más fresco de lo que es.
-
-`-DRT_BPF_STRICT_PREBUILT=OFF` es el opt-out, para un desarrollador a mitad de una edición que aún no refrescó el digest. **Ese es el modo de fallo a vigilar**, no la ruta por defecto.
 
 ### Lo que se instala
 
-`src/init/inst-functions.sh` instala `build/lib/rt_file.bpf.o` en `/var/ossec/lib/` con modo 0750, root:wazuh, si el build lo produjo. Tamaños registrados en los manifiestos `check_files`: 1.670.456 (amd64), 1.569.208 (arm64).
+`src/init/inst-functions.sh` instala `build/lib/rt_file.bpf.o` en `/var/ossec/lib/` con modo 0750, root:wazuh, si el build lo produjo. Tamaños registrados en los manifiestos `check_files`: 1.562.584 (amd64), 1.574.168 (arm64).
 
 ### Build y tests standalone
 
@@ -413,13 +412,7 @@ Afectan decisiones, así que conviene arreglarlos antes de que alguien los use c
 
 | Dónde | Qué dice | Qué es cierto |
 | --- | --- | --- |
-| `prebuilt/README.md` | La verificación de carga debe "pin all **five** programs". | Son **14** programas desde P3. |
-| `prebuilt/README.md` | "Hay dos manifiestos hoy, `deb_linux_agent_amd64.csv` y `rpm_linux_agent_amd64.csv`, así que solo el objeto x86 tiene filas". | Los **cuatro** manifiestos (deb/rpm × amd64/arm64) llevan fila de `rt_file.bpf.o` desde P5. |
-| `prebuilt/README.md` | "Una ABI de evento no coincidente se rechaza en `rt_open()`". | Se rechaza **por evento, en el callback del ring** durante `rt_poll()`, no al abrir. |
-| `prebuilt/README.md` (tabla de directorios) | `x86/` ← "cualquier cosa que no sea aarch64". | Solo `x86_64|amd64|AMD64`; cualquier otra arquitectura **no recibe objeto**. |
 | `CMakeLists.txt` y comentarios de test | "Falta un libbpf falso para cubrir los caminos de `rt_open`". | `test/rt_engine_loader_test.c` ya existe (vía `-Wl,--wrap` sobre `dlopen`/`dlsym`/`dlclose`/`fopen`) y cubre binding concurrente, fallo pegajoso y el aviso de ruta discrepante. Lo que sí sigue siendo cierto es que **CMake solo registra `rt_engine_contract_test` en ctest**: el loader test solo corre por el `Makefile` standalone, así que CI no lo ejecuta. |
-
-Además, `prebuilt/x86/rt_file.bpf.o.provenance` dice explícitamente que la verificación de carga en **4.18 (CentOS Stream 8)** registrada para el objeto anterior **no se repitió** para el actual — solo se probó en 7.0.0-42-generic. Ese es exactamente el kernel donde importan las decisiones de inlining que vigila `check_bpf_symbols.sh`. El mismo archivo mezcla "7.0.0-42-generic" en `load_verified` con una referencia posterior a "6.17 host", que conviene desambiguar.
 
 ### No verificado
 
@@ -445,7 +438,7 @@ Además, `prebuilt/x86/rt_file.bpf.o.provenance` dice explícitamente que la ver
 | Programa BPF | `src/shared_modules/ebpf_provider/bpf/rt_file.bpf.c` |
 | Puerta de build | `src/shared_modules/ebpf_provider/CMakeLists.txt` |
 | Build standalone | `src/shared_modules/ebpf_provider/Makefile` |
-| Objetos prebuilt y su política | `src/shared_modules/ebpf_provider/prebuilt/README.md` |
+| Build del objeto que se empaqueta | `packages/externals/ebpf/build_ebpf.sh` |
 | Consumidor mínimo de ejemplo | `src/shared_modules/ebpf_provider/test/rt_engine_harness.c` |
 | Consumidor: host whodata | `src/syscheckd/src/ebpf/src/ebpf_whodata.cpp` |
 | Consumidor: contenedores | `src/syscheckd/src/ebpf/src/container_event_drain.cpp` |

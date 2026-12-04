@@ -50,7 +50,7 @@ unsigned int login_uid;   /* (__u32)-1 when the kernel lacks CONFIG_AUDIT */
 
 `RT_ABI_MINOR` 1 → 2, `RT_ABI_MAJOR` unchanged per ADR-003. Port `modern.bpf.c`'s `struct task_struct___local` CO-RE shadow and its `bpf_core_field_exists(task_local->loginuid)` guard verbatim — on a kernel built without `CONFIG_AUDIT` a direct `loginuid` read fails to *compile*, not to run.
 
-**Compatibility is directional.** An old consumer ignoring a new tail is fine; a *new engine* reading an *old object* is not — `rt_engine.c`'s per-event check rejects any record shorter than the engine's `sizeof(struct rt_file_event)`. So both `prebuilt/{x86,arm64}/rt_file.bpf.o` plus their `.sources.sha256` and `.provenance` must be refreshed in the same commit as this and every later contract change. This is guarded, not silent: `RT_BPF_STRICT_PREBUILT` defaults ON and a stale digest is a `FATAL_ERROR` at configure time, and a runtime mismatch logs once at `RT_LOG_ERROR`. The failure mode to fear is therefore a build configured with `-DRT_BPF_STRICT_PREBUILT=OFF`, not the default path.
+**Compatibility is directional.** An old consumer ignoring a new tail is fine; a *new engine* reading an *old object* is not — `rt_engine.c`'s per-event check rejects any record shorter than the engine's `sizeof(struct rt_file_event)`. So this and every later contract change moves the `libbpf-bootstrap` deps ref, which ships `rt_file.bpf.o`, and the new ref must be published. This is guarded, not silent: `rt_event_contract.h` is a key input of that ref, so `deps.py lock --check` fails until the lock is regenerated; CMake ignores a shipped object whose `.sources.sha256` does not match the tree, with a warning; and a runtime mismatch logs once at `RT_LOG_ERROR`.
 
 ### G2 — LSM coverage for unlink and rename is missing, and so is the fallback ladder
 
@@ -426,7 +426,7 @@ P0–P3 change the provider and therefore change container FIM behaviour. They a
 | Rename destinations are wrong on 5.12–6.17 *today* | P0; it is a shipping bug, not a migration risk — do not let it wait for the retirement |
 | Paths truncated across nested/stacked mounts | P0's `mnt = mnt_parent;` fix, with nested/bind/overlay VM cases |
 | Attribute events wrong on backported enterprise kernels (RHEL 9 / 5.14) | P0's `resolve_dentry()` port, validated on RHEL 9 |
-| Prebuilt `.bpf.o` left stale after a contract change | Already a configure-time `FATAL_ERROR` (`RT_BPF_STRICT_PREBUILT` ON) and a runtime error log; the exposure is builds that pass `-DRT_BPF_STRICT_PREBUILT=OFF` |
+| Shipped `.bpf.o` left stale after a contract change | The contract header is a key input of the `libbpf-bootstrap` ref (`deps.py lock --check`), CMake ignores a shipped object whose digest does not match, and a runtime error log |
 | `_walk` resolution wrong for bind mounts / chroot | Keep both variants and the full ladder (G2); do not simplify to walk-only |
 | Host event volume rises on kprobe-mode hosts (`O_ACCMODE`) | G6 is an explicit decision with a sustained-load test and `rt_drain_drops()` observed, not a side effect |
 | Two consumers race `ensure_libbpf_loaded()`, or the wrong libbpf wins | P1, before the second consumer becomes normal |
