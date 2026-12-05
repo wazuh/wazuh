@@ -75,17 +75,27 @@ namespace indexer_client::detail::write
         "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
         "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
         "cur.put(p[last], k[1]); }";
+    ///   5. (versioned only, WriteMode::skipUnchanged) the result of 3 and 4 is built aside and, when params.skip is
+    ///      true, the document exists (ctx.op is not 'create') and the stored document equals that result, nothing is
+    ///      written (ctx.op = 'none'): Kind::SkipUnchanged for a document whose preserved paths the sent one never
+    ///      carries. Equal documents have equal `state.document_version`, so the versions are not compared apart and
+    ///      the shape of the sent `state` never matters. `skip` travels only when asked.
+    ///   The stored version of step 1 is read through a Map and counts only when it is a number: the empty upsert
+    ///   creates whatever document is sent, so a stored `state` of another shape, or a version that is not a number,
+    ///   is no version and the next write replaces the document instead of failing in the script for ever.
     inline constexpr std::string_view PRESERVE_VERSIONED_SOURCE =
-        "if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= "
-        "params.doc_version) { "
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
         "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
         "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
         "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
-        "ctx._source = new HashMap(params.doc); "
-        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "def o = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
         "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
         "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
         "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
         "} else { ctx.op = 'none' }";
 
     /// The action lines of the ops without `_id` (IndexAutoId, IndexDataStream without an id), which depend only on

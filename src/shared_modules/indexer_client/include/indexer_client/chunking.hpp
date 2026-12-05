@@ -42,9 +42,13 @@ namespace indexer_client
 
     /// Upper bound of the scripted line's fixed bytes of a WriteMode::ReplacePreserving write, either kind: the
     /// longest Painless source (`src/write/encoding.hpp` PRESERVE_VERSIONED_SOURCE) and the script frame with
-    /// `"doc_version":`, the `,` before `"paths":`, and the empty upsert `{}` (about 825 B). The paths and the
-    /// version digits are not included. Checked by a static_assert in `encoding.cpp`.
+    /// `"doc_version":`, the `,` before `"paths":`, and the empty upsert `{}` (953 B). The paths, the version digits
+    /// and the skip request (CHUNK_SKIP_BYTES) are not included. Checked by a static_assert in `encoding.cpp`.
     constexpr std::size_t CHUNK_PRESERVING_FRAME_BYTES {1024};
+
+    /// `,"skip":true`, which a write with WriteMode::skipUnchanged carries. Checked by a static_assert in
+    /// `encoding.cpp`.
+    constexpr std::size_t CHUNK_SKIP_BYTES {12};
 
     /**
      * @brief Per-worker chunk cap: 0.8 · quota / (2 · lanes), so every lane can hold an open and a pending chunk.
@@ -122,6 +126,7 @@ namespace indexer_client
             (op.kind == Op::Kind::Index || op.kind == Op::Kind::IndexVersionedScript))
         {
             const std::size_t scripted = CHUNK_PRESERVING_FRAME_BYTES + op.version.size() +
+                                         (op.mode.skipUnchanged ? CHUNK_SKIP_BYTES : 0) +
                                          preservedPathsSizeBound(op.mode.preservedPaths) + op.body.size();
             return bytes + (op.kind == Op::Kind::Index ? std::max(scripted, plain) : scripted);
         }
