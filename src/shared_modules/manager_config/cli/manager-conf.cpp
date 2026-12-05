@@ -29,6 +29,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -67,6 +68,8 @@ namespace
                    "  get <key.path>      Print one option of the effective configuration (defaults applied):\n"
                    "                      scalars as plain text, objects and lists as JSON.\n"
                    "  dump                Print the whole effective configuration as JSON.\n"
+                   "  locate <pointer>... Print where each value named by a JSON pointer (/cluster/key) sits in the\n"
+                   "                      file, as JSON: byte offsets and the line and column of its start.\n"
                    "  migrate-to-yml      Convert the previous version's XML file to YAML: only the options it sets,\n"
                    "                      every string quoted.\n"
                    "                      The result is read back and must give the same configuration before it\n"
@@ -467,6 +470,50 @@ namespace
         return 0;
     }
 
+    /// Bytes read from a file given to `locate`: the YAML reader refuses anything larger.
+    constexpr std::size_t LOCATE_MAX_BYTES = 1024 * 1024 + 1;
+
+    /// locate: where each value named by `pointers` sits in the file, as a JSON array (byte offsets and the 1-based
+    /// line and column of its start), so a caller can replace exactly those bytes. Never prints a value.
+    int locate(const std::filesystem::path& filePath, const std::vector<std::string>& pointers)
+    {
+        std::ifstream in(filePath, std::ios::binary);
+        if (!in)
+        {
+            return reportInvalid({"", "configuration file cannot be read: " + filePath.string()});
+        }
+        std::string text(LOCATE_MAX_BYTES, '\0');
+        in.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<std::size_t>(in.gcount()));
+
+        const auto located = manager_config::yamlValueRanges(text, pointers);
+        if (const auto* error = std::get_if<manager_config::Error>(&located))
+        {
+            return reportInvalid(*error);
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartArray();
+        for (const auto& range : std::get<std::vector<manager_config::ValueRange>>(located))
+        {
+            writer.StartObject();
+            writer.Key("pointer");
+            writer.String(range.pointer.c_str(), static_cast<rapidjson::SizeType>(range.pointer.size()));
+            writer.Key("begin");
+            writer.Uint64(range.begin);
+            writer.Key("end");
+            writer.Uint64(range.end);
+            writer.Key("line");
+            writer.Uint64(range.beginLine);
+            writer.Key("column");
+            writer.Uint64(range.beginColumn);
+            writer.EndObject();
+        }
+        writer.EndArray();
+        std::printf("%s\n", buffer.GetString());
+        return 0;
+    }
+
     int run(int argc, char** argv)
     {
         std::string file;
@@ -542,6 +589,13 @@ namespace
             }
             key = positional[1];
         }
+        else if (command == "locate")
+        {
+            if (positional.size() < 2)
+            {
+                return usageError("'locate' takes one or more JSON pointers (e.g. /cluster/key)");
+            }
+        }
         else if (command == "validate" || command == "dump" || command == "migrate-to-yml")
         {
             if (positional.size() != 1)
@@ -606,6 +660,11 @@ namespace
         if (command == "migrate-to-yml")
         {
             return migrate(filePath, options, output, check);
+        }
+
+        if (command == "locate")
+        {
+            return locate(filePath, std::vector<std::string>(positional.begin() + 1, positional.end()));
         }
 
         if (command == "validate")
