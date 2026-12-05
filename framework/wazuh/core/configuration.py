@@ -8,6 +8,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess  # nosec B404 - runs the fixed verify-agent-conf binary with a list argv, never a shell
 import tempfile
 import time
@@ -685,6 +686,49 @@ def get_file_conf(filename: str, group_id: str = None, type_conf: str = None, ra
     return data
 
 
+# Who the internal options file must belong to. The C daemons and the engine apply the same rule.
+INTERNAL_OPTIONS_OWNER_UID = 0
+
+
+def open_internal_options(config_path: str):
+    """Open the internal options file, only if it is the file an administrator wrote.
+
+    The file sits in a directory the service group can write, so it is read only when it is a regular
+    file with a single link, owned by root and not writable by group or others. A symbolic link at its
+    name is not followed, and a FIFO is not waited on.
+
+    Parameters
+    ----------
+    config_path : str
+        Path of the internal options file.
+
+    Raises
+    ------
+    WazuhInternalError(1107)
+        The file does not exist, cannot be opened, or is not a file to read.
+
+    Returns
+    -------
+    TextIO
+        The open file.
+    """
+    try:
+        fd = os.open(config_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        raise WazuhInternalError(1107)
+
+    try:
+        status = os.fstat(fd)
+        if not stat.S_ISREG(status.st_mode) or status.st_nlink != 1 \
+                or status.st_uid != INTERNAL_OPTIONS_OWNER_UID or status.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            raise WazuhInternalError(1107)
+        os.set_blocking(fd, True)
+        return os.fdopen(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def parse_internal_options(high_name: str, low_name: str) -> str:
     """Parse wazuh-manager-internal-options.conf file.
 
@@ -698,7 +742,7 @@ def parse_internal_options(high_name: str, low_name: str) -> str:
     Raises
     ------
     WazuhInternalError(1107)
-        Internal options file not found.
+        Internal options file not found, or not a file to read (see `open_internal_options`).
     WazuhInternalError(1108)
         Value not found in wazuh-manager-internal-options.conf.
 
@@ -721,16 +765,13 @@ def parse_internal_options(high_name: str, low_name: str) -> str:
         dict
             Configuration as a dictionary.
         """
-        with open(config_path) as f:
+        with open_internal_options(config_path) as f:
             str_config = StringIO('[root]\n' + f.read())
 
         config = RawConfigParser()
         config.read_file(str_config)
 
         return config
-
-    if not os_path.exists(common.INTERNAL_OPTIONS_CONF):
-        raise WazuhInternalError(1107)
 
     try:
         return get_config(common.INTERNAL_OPTIONS_CONF).get('root', f'{high_name}.{low_name}')
