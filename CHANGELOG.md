@@ -56,6 +56,12 @@ All notable changes to this project will be documented in this file.
 - Fixed UNIX agents losing their `Agent stopped` message, with the warning `Partial write to server: message framing may be corrupted, reconnecting.`, when stopped while they sent an event over a slow TCP link, mostly with the client buffer disabled. The stop signal cut that send in half and the agent closed the connection the message goes on; the agent now finishes the interrupted send within `agent.send_timeout` and stops sending events once it is stopping. ([#42202](https://github.com/wazuh/wazuh/pull/42202))
 - Fixed UNIX agents losing their `Agent stopped` message, and being refused with `Agent key already in use` on the next start, when stopped with events queued on a slow TCP link. The agent now waits up to 25 seconds for the manager to read the message before it exits. ([#42143](https://github.com/wazuh/wazuh/pull/42143))
 
+### Agent
+
+#### Fixed
+
+- Fixed missing account names in forwarded Windows Security events by resolving `MemberSid` when `MemberName` is empty or `-`. ([#41951](https://github.com/wazuh/wazuh/pull/41951))
+
 ### Ruleset
 
 #### Fixed
