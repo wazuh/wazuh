@@ -2,11 +2,11 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-"""Reader and writer of the manager configuration file (/etc/wazuh-manager/wazuh-manager.conf; `<repo>/etc` only in a checkout, see `common.find_conf_path`).
+"""Reader and writer of the manager configuration file (/etc/wazuh-manager/wazuh-manager.yml; `<repo>/etc` only in a checkout, see `common.find_conf_path`).
 
 Consumer of `bin/wazuh-manager-conf`, the CLI of shared_modules/manager_config — the same loader the C
 daemons and the engine use — so there is exactly one implementation of the configuration language
-(strict XML, JSON Schema, defaults, cross-field semantics): load_manager_conf() returns the effective
+(YAML, JSON Schema, defaults, cross-field semantics): load_manager_conf() returns the effective
 document `bin/wazuh-manager-conf dump` prints, and load_manager_conf_text() validates and parses a
 candidate text (the API upload) through a temporary file. Like the daemons' own loader
 (w_mconf_load), reading here never requires the certificate/key files the document names to exist:
@@ -27,10 +27,10 @@ from wazuh.core.utils import safe_move
 
 # Detail prefixes of the CLI error line: "(1244): Invalid configuration at '<subject>': <detail>." and
 # "(1239): Configuration file not found: '<file>'.". Under 1244 the subject is always a JSON pointer
-# ('/' for a syntax problem, which carries the "invalid XML" marker with the line embedded); a missing
+# ('/' for a syntax problem, which carries the "invalid YAML" marker with the line embedded); a missing
 # file is 1239 with no subject.
 _NOT_FOUND_MARKER = 'Configuration file not found'
-_SYNTAX_MARKER = 'invalid XML'
+_SYNTAX_MARKER = 'invalid YAML'
 
 
 # Where the CLI lives in a repository checkout (WAZUH_PATH is then the repository root, see find_wazuh_path()).
@@ -110,7 +110,7 @@ def load_manager_conf(conf_file: str = None) -> dict:
     WazuhError(1101)
         The file does not exist or cannot be read.
     WazuhError(1131)
-        XML syntax error (the message embeds the line).
+        YAML syntax error (the message embeds the line).
     WazuhError(1130)
         Schema or cross-field violation (the message starts with the JSON pointer).
 
@@ -144,7 +144,7 @@ def load_manager_conf_text(text: str) -> dict:
     Raises
     ------
     WazuhError(1131)
-        XML syntax error.
+        YAML syntax error.
     WazuhError(1130)
         Schema or cross-field violation.
 
@@ -153,21 +153,154 @@ def load_manager_conf_text(text: str) -> dict:
     dict
         The effective document of the candidate text.
     """
-    fd, tmp_file = tempfile.mkstemp(prefix='wazuh-manager.conf.', dir=common.OSSEC_TMP_PATH)
-    try:
-        with os.fdopen(fd, 'w') as f:
-            f.write(text)
-        completed = _run_cli(['-H', common.WAZUH_PATH, '-f', tmp_file, '--skip-file-checks', 'dump'])
-    finally:
-        if os.path.exists(tmp_file):
-            os.remove(tmp_file)
+    completed = _run_cli_on_text(text, ['dump'])
 
     if completed.returncode != 0:
-        _raise_dump_error(completed, tmp_file)
+        _raise_dump_error(completed, 'the configuration text')
     try:
         return json.loads(completed.stdout)
     except ValueError as e:
         raise WazuhError(1908, extra_message=str(e))
+
+
+def _run_cli_on_text(text: str, command: list) -> subprocess.CompletedProcess:
+    """Run a CLI command on `text` through a temporary file (UTF-8, as the CLI reads it), removed afterwards. The
+    certificate/key files the text names are not required to exist."""
+    fd, tmp_file = tempfile.mkstemp(prefix='wazuh-manager.yml.', dir=common.OSSEC_TMP_PATH)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            f.write(text)
+        return _run_cli(['-H', common.WAZUH_PATH, '-f', tmp_file, '--skip-file-checks', *command])
+    finally:
+        if os.path.exists(tmp_file):
+            os.remove(tmp_file)
+
+
+def locate_values(text: str, pointers: list) -> list:
+    """Where each value named by a JSON pointer sits in `text`, as `wazuh-manager-conf locate` reports it.
+
+    Parameters
+    ----------
+    text : str
+        Content of a whole configuration file.
+    pointers : list
+        JSON pointers (`/cluster/key`).
+
+    Raises
+    ------
+    WazuhError(1131)
+        YAML syntax error.
+    WazuhError(1908)
+        The CLI could not be run or its answer read.
+
+    Returns
+    -------
+    list
+        One dict per value found, in the order of the text: `pointer`, and `begin`/`end` as offsets into the UTF-8
+        bytes of `text`.
+    """
+    completed = _run_cli_on_text(text, ['locate', *pointers])
+    if completed.returncode != 0:
+        _raise_dump_error(completed, 'the configuration text')
+    try:
+        return json.loads(completed.stdout)
+    except ValueError as e:
+        raise WazuhError(1908, extra_message=str(e))
+
+
+def _yaml_quoted(value: str) -> str:
+    """`value` as a YAML double-quoted scalar, escaped as the converter writes it."""
+    escaped = []
+    for character in value:
+        code = ord(character)
+        if character in '\\"':
+            escaped.append('\\' + character)
+        elif code < 0x20 or code == 0x7f or 0x80 <= code <= 0x9f:
+            escaped.append(f'\\x{code:02X}')
+        elif code in (0x2028, 0x2029, 0xfeff, 0xfffe, 0xffff):
+            escaped.append(f'\\u{code:04X}')
+        else:
+            escaped.append(character)
+    return '"' + ''.join(escaped) + '"'
+
+
+# A secret shorter than this is no value the schema accepts for one (the cluster key is 32 characters): its other
+# copies are not masked, since replacing every occurrence of a few characters would garble the text.
+_MIN_COPY_LENGTH = 8
+
+
+def mask_secrets(text: str, pointers: list, mask: str) -> str:
+    """Replace each secret of `text` with `mask`: the value at its pointer, by its located range, and then every other
+    copy of that value, comments included (comments are not values, so no range covers them).
+
+    Parameters
+    ----------
+    text : str
+        Content of a whole configuration file.
+    pointers : list
+        JSON pointers of the secrets to hide.
+    mask : str
+        Replacement text.
+
+    Raises
+    ------
+    WazuhError(1131), WazuhError(1908)
+        As `locate_values`: the text cannot be located, so it is not served.
+
+    Returns
+    -------
+    str
+        The text with every copy of each secret replaced; nothing else changes.
+    """
+    data = text.encode('utf-8')
+    quoted_mask = _yaml_quoted(mask).encode('utf-8')
+    copies = set()
+    for located in sorted(locate_values(text, pointers), key=lambda item: item['begin'], reverse=True):
+        value = data[located['begin']:located['end']].decode('utf-8')
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+            value = value[1:-1]
+        copies.add(value)
+        data = data[:located['begin']] + quoted_mask + data[located['end']:]
+    masked = data.decode('utf-8')
+    for value in copies:
+        if len(value) >= _MIN_COPY_LENGTH:
+            masked = masked.replace(value, mask)
+    return masked
+
+
+def restore_masked_secret(text: str, pointer: str, value: str, mask: str) -> str:
+    """Put `value` back at `pointer` when the caller sent it masked: only the scalar located at the pointer itself, and
+    only when it is exactly the mask (quoted, as `mask_secrets` writes it). A mask anywhere else is ordinary text.
+
+    Parameters
+    ----------
+    text : str
+        Configuration text as sent by the caller.
+    pointer : str
+        JSON pointer of the secret.
+    value : str
+        Current value of the secret.
+    mask : str
+        The mask `mask_secrets` wrote.
+
+    Raises
+    ------
+    WazuhError(1131), WazuhError(1908)
+        As `locate_values`.
+
+    Returns
+    -------
+    str
+        The text, with the secret restored when it was masked at its own option.
+    """
+    located = locate_values(text, [pointer])
+    if len(located) != 1:
+        return text
+    data = text.encode('utf-8')
+    begin, end = located[0]['begin'], located[0]['end']
+    if data[begin:end].decode('utf-8') not in (f'"{mask}"', f"'{mask}'"):
+        return text
+    return (data[:begin] + _yaml_quoted(value).encode('utf-8') + data[end:]).decode('utf-8')
 
 
 @lru_cache(maxsize=4)
@@ -230,8 +363,8 @@ def write_manager_conf(new_conf: str, conf_file: str = None):
         if os.geteuid() == 0:
             ownership = (current.st_uid, current.st_gid) if current else (common.wazuh_uid(), common.wazuh_gid())
 
-        fd, tmp_file = tempfile.mkstemp(prefix='wazuh-manager.conf.', dir=common.OSSEC_TMP_PATH)
-        with os.fdopen(fd, 'w') as f:
+        fd, tmp_file = tempfile.mkstemp(prefix='wazuh-manager.yml.', dir=common.OSSEC_TMP_PATH)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(new_conf)
         safe_move(tmp_file, conf_file, ownership=ownership, permissions=permissions)
     except Exception as e:

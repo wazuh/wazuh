@@ -2359,7 +2359,7 @@ class IndexerTaskManager:
     created automatically.
     """
 
-    # Seconds between checks of wazuh-manager.conf's mtime while waiting to retry the indexer.
+    # Seconds between checks of wazuh-manager.yml's mtime while waiting to retry the indexer.
     CONF_POLL_INTERVAL = 10
 
     def __init__(self):
@@ -2401,7 +2401,7 @@ class IndexerTaskManager:
         -----
         A configuration error (the indexer section or the keystore credentials) is not an outage:
         it is logged once, as an error, and checked again every ``base_delay`` seconds without
-        doubling. Any wait after a failure ends early when wazuh-manager.conf changes, so a fixed
+        doubling. Any wait after a failure ends early when wazuh-manager.yml changes, so a fixed
         configuration is picked up within ``CONF_POLL_INTERVAL`` seconds.
 
         Returns
@@ -2466,7 +2466,7 @@ class IndexerTaskManager:
                 delay = min(delay * 2, max_delay)
 
     async def _wait_for_retry(self, delay: int) -> None:
-        """Wait up to ``delay`` seconds, returning early when wazuh-manager.conf changes.
+        """Wait up to ``delay`` seconds, returning early when wazuh-manager.yml changes.
 
         Parameters
         ----------

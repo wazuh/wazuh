@@ -10,9 +10,9 @@ from wazuh.core.common import AGENT_NAME_LEN_LIMIT, MAX_GROUPS_PER_MULTIGROUP, M
 
 GENERIC_ERROR_MSG = "Wazuh Internal Error. See log for more detail"
 DOCU_VERSION = 'current' if __version__ == '' else '.'.join(__version__.split('.')[:2]).lstrip('v')
-# The sections and fields of wazuh-manager.conf are those of the manager configuration schema.
+# The sections and fields of wazuh-manager.yml are those of the manager configuration schema.
 MANAGER_CONF_REFERENCE_REMEDIATION = ('See the manager configuration reference for the sections and fields of '
-                                      'wazuh-manager.conf, or run `/var/wazuh-manager/bin/wazuh-manager-conf dump` '
+                                      'wazuh-manager.yml, or run `/var/wazuh-manager/bin/wazuh-manager-conf dump` '
                                       'on the node to list them with their effective values')
 
 class WazuhException(Exception):
@@ -97,10 +97,10 @@ class WazuhException(Exception):
                               f'exception: https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/api/'
                               f'configuration.html#remote-commands-localfile-and-wodle-command'},
         1125: {'message': 'Invalid manager configuration',
-               'remediation': 'Please, provide a valid manager configuration (/etc/wazuh-manager/wazuh-manager.conf)'
+               'remediation': 'Please, provide a valid manager configuration (/etc/wazuh-manager/wazuh-manager.yml)'
                },
         1126: {'message': 'Error updating manager configuration',
-               'remediation': 'Please, ensure `/etc/wazuh-manager/wazuh-manager.conf` has the proper permissions and ownership.'
+               'remediation': 'Please, ensure `/etc/wazuh-manager/wazuh-manager.yml` has the proper permissions and ownership.'
                },
         1127: {'message': 'Protected section was modified',
                'remediation': 'To solve this, either revert the changes made to this section or disable the protection '
@@ -113,11 +113,11 @@ class WazuhException(Exception):
                               f'configuration.html#agents'},
         1130: {'message': 'Configuration does not match the schema',
                'remediation': 'The message names the offending option as a JSON pointer (e.g. /auth/use_password). '
-                              'Fix it in `/etc/wazuh-manager/wazuh-manager.conf`; `bin/wazuh-manager-conf validate` '
+                              'Fix it in `/etc/wazuh-manager/wazuh-manager.yml`; `bin/wazuh-manager-conf validate` '
                               'reports the same problem.'},
-        1131: {'message': 'XML syntax error',
-               'remediation': 'Please, provide a well-formed XML file with the single root <wazuh_config>: unescaped '
-                              '& or <, legacy comments and multiple roots are not accepted.'},
+        1131: {'message': 'YAML syntax error',
+               'remediation': 'Please, provide a single YAML document whose top-level keys are the sections, with no '
+                              'duplicate keys, anchors, aliases or tags; quote strings that YAML would read otherwise.'},
         1132: {'message': 'Secret option was modified',
                'remediation': 'Changing the cluster key or the indexer section (hosts, TLS) requires the '
                               '`cluster:read_secrets` action over the node. Send the key back as returned by the API '
@@ -407,7 +407,7 @@ class WazuhException(Exception):
         3024: "Length of command exceeds limit defined in wazuh.cluster.common.Handler.cmd_len.",
         3025: {'message': "Could not decrypt message",
                'remediation': "Check the cluster key is correct in the worker's "
-                              f"[wazuh-manager.conf](https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/reference/"
+                              f"[wazuh-manager.yml](https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/reference/"
                               f"ossec-conf/cluster.html#key)"
                               ", ensure it is the same that the master's."},
         3026: "Error sending request: Memory error. Request chunk size divided by 2.",
