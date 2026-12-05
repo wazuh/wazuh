@@ -90,14 +90,27 @@ NULL,
  * A key written with no value exits when empty_is_fatal is set and returns "" otherwise.
  */
 #if !defined(WIN32) && !defined(CLIENT)
-/* Whether a refused internal options file was already reported: it is read once per option, and one
- * line per process is enough. */
+/* Whether a refused internal options file, or one that could not be opened, was already reported: it
+ * is read once per option, and one line per process is enough. */
 static bool defines_refusal_reported = false;
+static bool defines_open_error_reported = false;
+
+/* Whether the internal options file belongs to who it must. Root, whoever reads it: a daemon reads the
+ * file both before and after it gives up root, and a file of the service user would be refused by the
+ * first reads and taken by the later ones. The tests write theirs as whoever runs them. */
+static bool defines_owner_allowed(uid_t owner)
+{
+#ifdef WAZUH_UNIT_TESTING
+    return owner == 0 || owner == geteuid();
+#else
+    return owner == 0;
+#endif
+}
 
 /* Opens the manager's internal options file, the way the engine does: only a lone regular file (no link
- * to it, no other name for it) that belongs to root or to the user reading it and that neither its group
- * nor others can write. The file sits in a directory the service group writes to, and most options are
- * read before the daemon gives up root, so anything else is not the file the administrator wrote.
+ * to it, no other name for it) that belongs to root and that neither its group nor others can write. The
+ * file sits in a directory the service group writes to, and most options are read before the daemon
+ * gives up root, so anything else is not the file the administrator wrote.
  *
  * Returns NULL with errno set to ENOENT when there is no file, to another error when it could not be
  * opened, and to 0 when it was refused: a refused file is ignored, so the defaults apply, and reported
@@ -112,7 +125,7 @@ static FILE *open_defines_file(const char *defines_file)
         return NULL;
     }
 
-    if (fd >= 0 && fstat(fd, &statbuf) == 0 && (statbuf.st_uid == 0 || statbuf.st_uid == geteuid()) &&
+    if (fd >= 0 && fstat(fd, &statbuf) == 0 && defines_owner_allowed(statbuf.st_uid) &&
         (statbuf.st_mode & (S_IWGRP | S_IWOTH)) == 0) {
         if (fp = fdopen(fd, "r"), fp) {
             return fp;
@@ -154,8 +167,10 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
 #if !defined(WIN32) && !defined(CLIENT)
     fp = open_defines_file(defines_file);
     if (!fp) {
-        // 0: the file was refused and reported; it reads as absent
-        if (errno != ENOENT && errno != 0) {
+        // 0: the file was refused and reported; it reads as absent. Any other failure repeats for
+        // every option read, so it is reported once too.
+        if (errno != ENOENT && errno != 0 && !defines_open_error_reported) {
+            defines_open_error_reported = true;
             merror(FOPEN_ERROR, defines_file, errno, strerror(errno));
         }
         return (NULL);

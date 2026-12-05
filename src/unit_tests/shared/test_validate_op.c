@@ -1728,6 +1728,7 @@ static void write_local_defines(const char *content)
  * to the user reading it and that its group and others cannot write. Anything else is ignored, so the
  * defaults apply, and reported once per process. */
 extern bool defines_refusal_reported;
+extern bool defines_open_error_reported;
 
 #define DEFINES_REFUSED_MSG                                                                                           \
     "Ignoring './local_internal_options.conf': it must be a lone regular file owned by root, not writable by "       \
@@ -1740,15 +1741,18 @@ static int setup_refused_defines(void **state)
     unlink("./internal_options.conf");
     unlink("./defines_target.conf");
     defines_refusal_reported = false;
+    defines_open_error_reported = false;
     return 0;
 }
 
 static int teardown_refused_defines(void **state)
 {
     (void)state;
+    rmdir("./local_internal_options.conf");
     unlink("./local_internal_options.conf");
     unlink("./defines_target.conf");
     defines_refusal_reported = false;
+    defines_open_error_reported = false;
     return 0;
 }
 
@@ -1826,6 +1830,22 @@ void read_file_fifo_is_ignored_without_blocking(void **state)
     expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
 
     assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+/* A directory at the name is not a file to refuse but an open that fails: reported once as well, not
+ * once per option. */
+void read_file_open_failure_is_reported_once(void **state)
+{
+    (void)state;
+    assert_int_equal(mkdir("./local_internal_options.conf", 0750), 0);
+
+    // Either outcome names the file once: a directory cannot be opened as the file on some systems
+    // and is opened and refused as not regular on others.
+    expect_any(__wrap__merror, formatted_msg);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+    assert_true(defines_refusal_reported != defines_open_error_reported);
 }
 
 /* An option without a default has nothing to fall back to: with the file ignored it is not found. */
@@ -2028,6 +2048,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(read_file_world_writable_file_is_ignored, setup_refused_defines,
                                         teardown_refused_defines),
         cmocka_unit_test_setup_teardown(read_file_fifo_is_ignored_without_blocking, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_open_failure_is_reported_once, setup_refused_defines,
                                         teardown_refused_defines),
         cmocka_unit_test_setup_teardown(read_file_ignored_file_leaves_a_required_option_unset,
                                         setup_refused_defines, teardown_refused_defines),
