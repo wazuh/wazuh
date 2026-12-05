@@ -1400,6 +1400,77 @@ void test_Read_Localfile_remote_accepted_undefined_target(void ** state) {
     free_test_nodes(nodes);
 }
 
+/* Empty names in the <target> list */
+
+void test_Read_Localfile_target_trailing_comma(void ** state) {
+    const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                  "target", "agent,", NULL};
+    xml_node ** nodes = build_test_nodes(pairs);
+    logreader_config config = { .agent_cfg = 0, .accept_remote = 0 };
+
+    expect_string(__wrap__mwarn, formatted_msg, "Ignoring empty socket name in <target>: 'agent,'");
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_string_equal(config.config[0].file, "/var/log/test.log");
+    assert_string_equal(config.config[0].target[0], "agent");
+    assert_null(config.config[0].target[1]);
+
+    Free_Localfile(&config);
+    free_test_nodes(nodes);
+}
+
+void test_Read_Localfile_target_empty(void ** state) {
+    const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                  "target", "", NULL};
+    xml_node ** nodes = build_test_nodes(pairs);
+    logreader_config config = { .agent_cfg = 0, .accept_remote = 0 };
+
+    expect_string(__wrap__mwarn, formatted_msg, "Ignoring empty socket name in <target>: ''");
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_string_equal(config.config[0].file, "/var/log/test.log");
+    assert_string_equal(config.config[0].target[0], "agent");
+    assert_null(config.config[0].target[1]);
+
+    Free_Localfile(&config);
+    free_test_nodes(nodes);
+}
+
+void test_Read_Localfile_target_empty_names_keep_others(void ** state) {
+    const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                  "target", ",agent, ,local,", NULL};
+    xml_node ** nodes = build_test_nodes(pairs);
+    logreader_config config = { .agent_cfg = 0, .accept_remote = 0 };
+
+    expect_string(__wrap__mwarn, formatted_msg, "Ignoring empty socket name in <target>: ',agent, ,local,'");
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_string_equal(config.config[0].target[0], "agent");
+    assert_string_equal(config.config[0].target[1], "local");
+    assert_null(config.config[0].target[2]);
+
+    Free_Localfile(&config);
+    free_test_nodes(nodes);
+}
+
+void test_Read_Localfile_remote_target_trailing_comma(void ** state) {
+    const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                  "target", "agent,", NULL};
+    xml_node ** nodes = build_test_nodes(pairs);
+    logreader_config config = { .agent_cfg = 1, .accept_remote = 0 };
+
+    // The empty name is dropped while parsing, before the remote target check
+    expect_string(__wrap__mwarn, formatted_msg, "Ignoring empty socket name in <target>: 'agent,'");
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_string_equal(config.config[0].file, "/var/log/test.log");
+    assert_string_equal(config.config[0].target[0], "agent");
+    assert_null(config.config[0].target[1]);
+
+    Free_Localfile(&config);
+    free_test_nodes(nodes);
+}
+
 /* main */
 
 int main(void) {
@@ -1512,6 +1583,10 @@ int main(void) {
         cmocka_unit_test(test_Read_Localfile_remote_local_socket_target),
         cmocka_unit_test(test_Read_Localfile_remote_default_target),
         cmocka_unit_test(test_Read_Localfile_remote_accepted_undefined_target),
+        cmocka_unit_test(test_Read_Localfile_target_trailing_comma),
+        cmocka_unit_test(test_Read_Localfile_target_empty),
+        cmocka_unit_test(test_Read_Localfile_target_empty_names_keep_others),
+        cmocka_unit_test(test_Read_Localfile_remote_target_trailing_comma),
 
     };
     return cmocka_run_group_tests(tests, setup_group, teardown_group);

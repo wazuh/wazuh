@@ -179,10 +179,29 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
             logf[pl].target = OS_StrBreak(',', node[i]->content, count);
             char * tmp;
             if(logf[pl].target) {
+                int kept = 0;
+
                 for (n=0; n<count; n++) {
                     os_strdup(w_strtrim(logf[pl].target[n]), tmp);
                     free(logf[pl].target[n]);
-                    logf[pl].target[n] = tmp;
+                    logf[pl].target[n] = NULL;
+
+                    /* An empty list or a stray comma gives an empty name, which no socket has */
+                    if (*tmp == '\0') {
+                        free(tmp);
+                        continue;
+                    }
+
+                    logf[pl].target[kept++] = tmp;
+                }
+
+                if (kept < count) {
+                    mwarn("Ignoring empty socket name in <%s>: '%s'", xml_localfile_target, node[i]->content);
+                }
+
+                /* Nothing left: the default 'agent' target applies */
+                if (kept == 0) {
+                    os_free(logf[pl].target);
                 }
             }
         } else if (strcmp(node[i]->element, xml_localfile_outformat) == 0) {
