@@ -37,32 +37,94 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
                                                             const char *manager_message);
 STATIC int w_enrollment_fallback_credential_exists(void);
 
-/* Kid of the last attempt whose outcome is unknown, empty when none. A mutex rather than a C11
- * atomic, for the same mingw reason as g_https_client_lock (https_client_bridge.c). */
-static char w_enroll_unknown_kid[sizeof(((hc_enroll_request_t *)0)->enroll_kid)] = "";
+/* Why the last ambiguous attempt may have been applied without the agent holding its result. */
+typedef enum {
+    W_ENROLL_LOST_NONE = 0,
+    W_ENROLL_LOST_UNANSWERED, /* no answer, or authd/a proxy could not say */
+    W_ENROLL_LOST_UNREADABLE, /* a 200 the agent could not parse */
+    W_ENROLL_LOST_UNSTORED,   /* a 200 whose credential the agent could not store */
+} w_enroll_lost_cause_t;
+
+/* The last attempt whose outcome is unknown, keyed by its kid or, without one, by the agent name
+ * it requested. A mutex rather than a C11 atomic, for the same mingw reason as g_https_client_lock
+ * (https_client_bridge.c). */
+static struct {
+    bool by_name;
+    char key[OS_SIZE_128 + 1];
+    w_enroll_lost_cause_t cause;
+} w_enroll_lost;
 static pthread_mutex_t w_enroll_unknown_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static void w_enrollment_unknown_set(const char *kid) {
+/* The identity a request is matched by: its kid, else its name. NULL when it has neither. */
+static const char *w_enrollment_lost_key(const char *kid, const char *name, bool *by_name) {
+    *by_name = kid == NULL || kid[0] == '\0';
+
+    if (!*by_name) {
+        return kid;
+    }
+
+    return name != NULL && name[0] != '\0' ? name : NULL;
+}
+
+static void w_enrollment_lost_set(const char *kid, const char *name, w_enroll_lost_cause_t cause) {
+    bool by_name;
+    const char *key = w_enrollment_lost_key(kid, name, &by_name);
+
     w_mutex_lock(&w_enroll_unknown_lock);
-    snprintf(w_enroll_unknown_kid, sizeof(w_enroll_unknown_kid), "%s", kid != NULL ? kid : "");
+
+    if (key == NULL || strlen(key) >= sizeof(w_enroll_lost.key)) {
+        w_enroll_lost.key[0] = '\0';
+        w_enroll_lost.cause = W_ENROLL_LOST_NONE;
+    } else if (cause == W_ENROLL_LOST_UNANSWERED && w_enroll_lost.cause > W_ENROLL_LOST_UNANSWERED &&
+               w_enroll_lost.by_name == by_name && strcmp(w_enroll_lost.key, key) == 0) {
+        /* An answer the agent could not use is known to have been applied: a later retry that
+         * goes unanswered does not change why a refusal follows. */
+    } else {
+        w_enroll_lost.by_name = by_name;
+        snprintf(w_enroll_lost.key, sizeof(w_enroll_lost.key), "%s", key);
+        w_enroll_lost.cause = cause;
+    }
+
     w_mutex_unlock(&w_enroll_unknown_lock);
 }
 
 void w_enrollment_clear_outcome_unknown(void) {
-    w_enrollment_unknown_set(NULL);
+    w_enrollment_lost_set(NULL, NULL, W_ENROLL_LOST_NONE);
 }
 
-static bool w_enrollment_unknown_matches(const char *kid) {
-    bool matches;
+/* The cause recorded for this same kid, or name when there is no kid; NONE for anything else. */
+static w_enroll_lost_cause_t w_enrollment_lost_cause(const char *kid, const char *name) {
+    bool by_name;
+    const char *key = w_enrollment_lost_key(kid, name, &by_name);
+    w_enroll_lost_cause_t cause = W_ENROLL_LOST_NONE;
 
     w_mutex_lock(&w_enroll_unknown_lock);
-    matches = kid != NULL && kid[0] != '\0' && strcmp(w_enroll_unknown_kid, kid) == 0;
+
+    if (key != NULL && w_enroll_lost.cause != W_ENROLL_LOST_NONE && w_enroll_lost.by_name == by_name &&
+            strcmp(w_enroll_lost.key, key) == 0) {
+        cause = w_enroll_lost.cause;
+    }
+
     w_mutex_unlock(&w_enroll_unknown_lock);
 
-    return matches;
+    return cause;
 }
 
-bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const char *enroll_kid) {
+/* Completes "an earlier attempt ..." with what happened to it. */
+static const char *w_enrollment_lost_clause(w_enroll_lost_cause_t cause) {
+    switch (cause) {
+        case W_ENROLL_LOST_UNREADABLE:
+            return "got an answer from the manager that could not be read";
+        case W_ENROLL_LOST_UNSTORED:
+            return "got a credential from the manager that the agent could not store (see the earlier "
+                   "error in ossec.log)";
+        default:
+            return "timed out or got no answer";
+    }
+}
+
+bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const char *enroll_kid,
+                                       const char *agent_name) {
     char alert[96];
     bool ambiguous = false;
 
@@ -84,15 +146,16 @@ bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const c
     }
 
     if (ambiguous) {
-        w_enrollment_unknown_set(enroll_kid);
+        w_enrollment_lost_set(enroll_kid, agent_name, W_ENROLL_LOST_UNANSWERED);
     }
 
     return ambiguous;
 }
 
 /* A 200 the agent cannot use: the manager applied the enrollment and the result is lost. */
-static void w_enrollment_unusable_answer(const char *enroll_kid, bool *keep_unknown) {
-    w_enrollment_unknown_set(enroll_kid);
+static void w_enrollment_unusable_answer(const char *enroll_kid, const char *agent_name,
+                                         w_enroll_lost_cause_t cause, bool *keep_unknown) {
+    w_enrollment_lost_set(enroll_kid, agent_name, cause);
     *keep_unknown = true;
 }
 
@@ -102,6 +165,7 @@ int w_enrollment_build_request(w_enroll_request_t *out) {
     out->password = NULL;
     out->enroll_kid = NULL;
     out->enroll_key_hex = NULL;
+    out->agent_name = NULL;
 
     char *agent_name = w_enrollment_extract_agent_name();
     if (!agent_name) {
@@ -150,16 +214,21 @@ int w_enrollment_build_request(w_enroll_request_t *out) {
     char *json_str = cJSON_PrintUnformatted(body);
     cJSON_Delete(body);
 
-    if (agent_name != agt->enrollment.agent_name) {
-        os_free(agent_name);
-    }
-
     if (!json_str) {
+        if (agent_name != agt->enrollment.agent_name) {
+            os_free(agent_name);
+        }
         merror("Failed to build the enrollment request body.");
         return -1;
     }
 
     out->body_json = json_str;
+
+    if (agent_name == agt->enrollment.agent_name) {
+        os_strdup(agent_name, out->agent_name);
+    } else {
+        out->agent_name = agent_name;
+    }
 
     /* This agent's own credential first (#39064). Re-read per attempt like the password below,
      * and for the same reason: a rotation replaces the file while the daemon is running. */
@@ -268,6 +337,7 @@ void w_enroll_request_destroy(w_enroll_request_t *request) {
 
     os_free(request->enroll_kid);
     os_free(request->enroll_key_hex);
+    os_free(request->agent_name);
 }
 
 /*
@@ -464,7 +534,7 @@ const char *w_enrollment_token_refusal(long http_code, const w_enroll_error_t *e
 /* @p keep_unknown is set when the refusal was explained by the earlier lost answer, or the answer
  * was itself lost, either of which keeps that record alive for the next one. */
 STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *result, const char *enroll_kid,
-                                                    bool *keep_unknown) {
+                                                    const char *agent_name, bool *keep_unknown) {
     if (result->http_code == 0) {
         /* Enrollment is the first thing an agent does, so a misconfigured CA or an
          * unreachable manager surfaces here before anything else. */
@@ -478,7 +548,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
         cJSON *response = cJSON_Parse(result->body);
         if (!response) {
             merror("Enrollment response is not valid JSON.");
-            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
+            w_enrollment_unusable_answer(enroll_kid, agent_name, W_ENROLL_LOST_UNREADABLE, keep_unknown);
             return W_ENROLL_ERR_SERVER;
         }
 
@@ -494,7 +564,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
                 !OS_IsValidID(id->valuestring) || !OS_IsValidName(name->valuestring) ||
                 !OS_IsValidIP(ip->valuestring, NULL) || !OS_IsValidName(key->valuestring)) {
             merror("Enrollment response has a missing or invalid field.");
-            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
+            w_enrollment_unusable_answer(enroll_kid, agent_name, W_ENROLL_LOST_UNREADABLE, keep_unknown);
             cJSON_Delete(response);
             return W_ENROLL_ERR_SERVER;
         }
@@ -506,7 +576,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
         if (reenroll_secret != NULL &&
                 (!cJSON_IsString(reenroll_secret) || !OS_IsValidReenrollSecret(reenroll_secret->valuestring))) {
             merror("Enrollment response carries a malformed re-enrollment secret.");
-            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
+            w_enrollment_unusable_answer(enroll_kid, agent_name, W_ENROLL_LOST_UNREADABLE, keep_unknown);
             cJSON_Delete(response);
             return W_ENROLL_ERR_SERVER;
         }
@@ -518,7 +588,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
         if (reenroll_secret != NULL &&
                 w_reenroll_secret_store(id->valuestring, reenroll_secret->valuestring) != 0) {
             /* w_reenroll_secret_store() logged the reason. */
-            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
+            w_enrollment_unusable_answer(enroll_kid, agent_name, W_ENROLL_LOST_UNSTORED, keep_unknown);
             cJSON_Delete(response);
             return W_ENROLL_ERR_SERVER;
         }
@@ -529,7 +599,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
         cJSON_Delete(response);
 
         if (w_enrollment_store_key_entry(line) != 0) {
-            w_enrollment_unusable_answer(enroll_kid, keep_unknown);
+            w_enrollment_unusable_answer(enroll_kid, agent_name, W_ENROLL_LOST_UNSTORED, keep_unknown);
             return W_ENROLL_ERR_SERVER;
         }
 
@@ -546,8 +616,11 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
     char token_reason[32];
     const char *token_refusal = w_enrollment_token_refusal(result->http_code, &error, token_reason,
                                                            sizeof(token_reason));
+    const bool has_kid = enroll_kid != NULL && enroll_kid[0] != '\0';
     const bool token_kid = w_enrollment_is_token_kid(enroll_kid);
-    const bool reenroll_kid = enroll_kid != NULL && enroll_kid[0] != '\0' && !token_kid;
+    const bool reenroll_kid = has_kid && !token_kid;
+    const w_enroll_lost_cause_t lost = w_enrollment_lost_cause(enroll_kid, agent_name);
+    const char *lost_clause = w_enrollment_lost_clause(lost);
 
     if (token_refusal != NULL) {
         /* Named with the token id: the operator has to replace this token, and a fleet
@@ -556,12 +629,12 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
         merror("Enrollment token %s %s (%s). A new enrollment token is needed.",
                w_enrollment_token_id_or_unknown(enroll_kid), token_refusal, token_reason);
 
-        if (result->http_code == 403 && authd_code == 9024 && token_kid &&
-                w_enrollment_unknown_matches(enroll_kid)) {
+        if (result->http_code == 403 && authd_code == 9024 && token_kid && lost != W_ENROLL_LOST_NONE) {
             *keep_unknown = true;
-            merror("An earlier attempt with this token timed out or got no answer. It most likely "
-                   "registered this agent and used the token's last use. Delete the agent on the "
-                   "manager before enrolling again with a new enrollment token.");
+            merror("An earlier attempt with this token %s. It most likely registered this agent and used "
+                   "the token's last use. Delete the agent on the manager before enrolling again with a "
+                   "new enrollment token.",
+                   lost_clause);
         }
 
         return W_ENROLL_ERR_AUTH_FATAL;
@@ -576,13 +649,14 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
             break;
         case 401:
             if (reenroll_kid && auth_class != NULL && strcmp(auth_class, "invalid_signature") == 0 &&
-                    w_enrollment_unknown_matches(enroll_kid)) {
+                    lost != W_ENROLL_LOST_NONE) {
                 *keep_unknown = true;
                 merror("Re-enrollment was refused for this agent's own credential after an earlier "
-                       "attempt timed out or got no answer. The manager most likely applied that attempt "
-                       "and rotated the credential after the agent gave up, so the stored one is stale. "
-                       "The agent keeps retrying, and every retry will be refused until this agent is "
-                       "deleted on the manager and enrolled again with a new enrollment token.");
+                       "attempt %s. The manager most likely applied that attempt and rotated the "
+                       "credential %s, so the stored one is stale. The agent keeps retrying, and every "
+                       "retry will be refused until this agent is deleted on the manager and enrolled "
+                       "again with a new enrollment token.",
+                       lost_clause, lost == W_ENROLL_LOST_UNANSWERED ? "after the agent gave up" : "when it answered");
                 status = W_ENROLL_ERR_AUTH_RETRY;
             } else {
                 status = w_enrollment_classify_auth_failure(auth_class, manager_message);
@@ -619,20 +693,32 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
             }
             break;
         case 409:
-            if (reenroll_kid && authd_code == 9030 && w_enrollment_unknown_matches(enroll_kid)) {
+            if (reenroll_kid && authd_code == 9030 && lost != W_ENROLL_LOST_NONE) {
                 *keep_unknown = true;
                 merror("A re-enrollment is already in progress on the manager after an earlier attempt of "
-                       "this agent timed out or got no answer. That attempt most likely rotated the "
-                       "credential. The agent keeps retrying; if the retries are then refused as an "
-                       "invalid signature, delete this agent on the manager and enroll it again with a "
-                       "new enrollment token.");
-            } else if (token_kid && (authd_code == 9007 || authd_code == 9008) &&
-                       w_enrollment_unknown_matches(enroll_kid)) {
+                       "this agent %s. That attempt most likely rotated the credential. The agent keeps "
+                       "retrying; if the retries are then refused as an invalid signature, delete this "
+                       "agent on the manager and enroll it again with a new enrollment token.",
+                       lost_clause);
+            } else if ((token_kid || !has_kid) && (authd_code == 9007 || authd_code == 9008) &&
+                       lost != W_ENROLL_LOST_NONE) {
                 *keep_unknown = true;
-                merror("Enrollment was refused as a duplicate after an earlier attempt in this start timed "
-                       "out or got no answer. The manager most likely registered this agent from that "
-                       "attempt. The agent keeps retrying with the same enrollment token; delete the agent "
-                       "on the manager so a retry can succeed.");
+                if (token_kid) {
+                    merror("Enrollment was refused as a duplicate after an earlier attempt in this start %s. "
+                           "The manager most likely registered this agent from that attempt. The agent keeps "
+                           "retrying with the same enrollment token; delete the agent on the manager so a "
+                           "retry can succeed.",
+                           lost_clause);
+                } else {
+                    /* Matched by the requested name, which a cloned host can share with a live agent: the
+                     * refusal is the same, so only a registration that never connected is safe to delete. */
+                    merror("Enrollment was refused as a duplicate after an earlier attempt in this start %s. "
+                           "The manager most likely registered this agent from that attempt, unless another "
+                           "agent already uses this name or address. The agent keeps retrying; if the agent "
+                           "the manager lists under this name has never connected, delete it so a retry can "
+                           "succeed.",
+                           lost_clause);
+                }
             } else {
                 merror("Enrollment rejected by the manager: duplicate agent.%s%s",
                        manager_message ? " " : "", manager_message ? manager_message : "");
@@ -673,15 +759,16 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
     return status;
 }
 
-w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result, const char *enroll_kid) {
+w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result, const char *enroll_kid,
+                                                const char *agent_name) {
     bool keep_unknown = false;
     w_enroll_status_t status;
 
     assert(result != NULL);
 
-    w_enrollment_note_outcome_unknown(result, enroll_kid);
+    w_enrollment_note_outcome_unknown(result, enroll_kid, agent_name);
 
-    status = w_enrollment_handle_answer(result, enroll_kid, &keep_unknown);
+    status = w_enrollment_handle_answer(result, enroll_kid, agent_name, &keep_unknown);
 
     /* Only a stored key or a 4xx from authd settles the earlier attempt; 407, 408 and 429 come
      * from intermediaries or the transport. */

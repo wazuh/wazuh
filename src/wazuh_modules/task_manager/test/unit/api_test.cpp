@@ -325,7 +325,7 @@ TEST_F(ApiTest, WpkAuthorizationKeepsAnExpiredTaskOpenUntilTheUndeliveredWindowC
     // Near the end of the window, past ttl + cleanup and past 2 * ttl, so either term missing shows.
     m_api->createAgentTask(wpkTaskBody(now - 7500 + 100, "inside.wpk"));
     m_api->createAgentTask(wpkTaskBody(now - 7500 - 100, "outside.wpk"));
-    ASSERT_EQ(m_store->expireAgentTasks(now - 3600), 2);
+    ASSERT_EQ(m_store->expireAgentTasks(now - 3600, 100), 2);
 
     EXPECT_TRUE(m_api->authorizeWpkDownload(wpkQuery("001", "inside.wpk")).body["task_id"].is_string());
 

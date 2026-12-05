@@ -191,19 +191,9 @@ _Atomic (time_t) current_ts;
  * claim anyone can make. current_ts (refreshed every second) is the clock, so no time() call is
  * added to the receive path. REM_REJECT_KEY_IN_USE and REM_REJECT_STALE are the reasons raised after a
  * frame authenticated (two hosts sharing one key keep producing the first at their send rate, a replay
- * the second at the attacker's), so their lines may name the agent. */
-typedef enum {
-    REM_REJECT_FORMAT,  /* "!<id>!" header not terminated */
-    REM_REJECT_ID,      /* the claimed ID is not registered for the source address */
-    REM_REJECT_SOURCE,  /* no ID in the frame, and the source address is no agent's */
-    REM_REJECT_EMPTY,   /* nothing after the header */
-    REM_REJECT_DECRYPT, /* did not decrypt with the key it claims */
-    REM_REJECT_SIZE,    /* TCP length prefix above the maximum message size */
-    REM_REJECT_KEY_IN_USE, /* authenticated, but the agent already has a live session elsewhere */
-    REM_REJECT_STALE,   /* authenticated, not ahead of the stored counters, on a connection that is not the session's */
-    REM_REJECT_REASONS
-} rem_reject_reason_t;
-
+ * the second at the attacker's), so their lines may name the agent; so may the ones about what an
+ * authenticated frame carries (REM_REJECT_LENGTH and the control ones), which an agent repeats at its own
+ * send rate. The reasons are declared in remoted.h. */
 #define REM_REJECT_LOG_WINDOW 90
 #define REM_REJECT_LOG_NEVER ((time_t)-1)
 
@@ -225,9 +215,7 @@ void rem_reject_log_reset(void) {
 }
 #endif
 
-STATIC void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) __attribute__((format(printf, 2, 3)));
-
-STATIC void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) {
+void rem_log_rejected_frame(rem_reject_reason_t reason, const char *format, ...) {
     char message[OS_SIZE_1024];
     rem_reject_log_t *slot = &rem_reject_log[reason];
     va_list args;
@@ -291,10 +279,36 @@ STATIC void handle_incoming_data_from_udp_socket(struct sockaddr_storage * peer_
 STATIC void handle_new_tcp_connection(wnotify_t * notify, struct sockaddr_storage * peer_info);
 STATIC void reap_unauthenticated_connections(time_t now);
 STATIC void report_refused_connections(time_t now);
+STATIC void report_ceiling_refusals(time_t now);
+STATIC void report_accept_failures(time_t now);
+STATIC void report_listener_recovery(time_t now);
 
 /* Connections refused at remoted.unauthenticated_max since the last warning, and when that was. */
 static size_t unauthenticated_refused = 0;
 static time_t unauthenticated_refused_warned = 0;
+
+/* Descriptor reserve (set by rem_set_descriptor_reserve() before the event loop starts): a legacy TCP
+ * connection whose descriptor is at or above tcp_descriptor_ceiling is closed at accept. */
+STATIC int tcp_descriptor_ceiling = INT_MAX;
+STATIC long descriptor_limit, descriptor_reserve;
+
+/* Connections closed at the ceiling since the last warning, and when that was. */
+STATIC size_t ceiling_refused;
+STATIC time_t ceiling_refused_warned;
+
+/* accept() failures for lack of descriptors since the last report, the last errno, and when the last
+ * report was emitted. */
+STATIC size_t accept_failures;
+STATIC int accept_failure_errno;
+STATIC time_t accept_failures_warned;
+
+/* The current pause of the listener: failed attempts, first and last failure, and when the last
+ * recovery summary was emitted. */
+STATIC size_t pause_failures;
+STATIC time_t pause_started, pause_last_failure, recovery_warned;
+
+/* The listener is out of the event set until the next sweep adds it back. Event-loop thread only. */
+STATIC bool tcp_listener_paused;
 
 /* Upper bound on how long the event loop waits, so the unauthenticated-connection sweep runs on an
  * otherwise idle listener too. */
@@ -354,6 +368,18 @@ int _close_sock(keystore * keys, int sock);
 
 /* ACK a control message. Call with no lock held: closes the connection of an agent that does not read. */
 STATIC void send_control_ack(const char * agent_id);
+
+/**
+ * @brief Disconnect a TCP connection of an agent, from a worker, by a socket number read earlier.
+ *
+ * The number came from the agent's entry (the session a frame took over, or the one a reply could not
+ * be queued on) and the key lock was released since, so it may have been closed and handed to another
+ * connection. It is shut down only while the keystore still binds it to that agent.
+ *
+ * @param agent_id ID of the agent the socket belonged to when it was read.
+ * @param sock Socket number.
+ */
+STATIC void close_agent_sock(const char * agent_id, int sock);
 
 /* Get current timestamp */
 STATIC void *current_timestamp(void *none);
@@ -449,6 +475,11 @@ typedef struct {
     char  canonical_id[16];  // canonical spelling of agent_id ("001"), set by append_header()
     size_t events;           // events appended to the bulk, counted as failed if the batch is dropped
     bulk_t bulk;             // body to send (header + events)
+    uhttp_client_t *cli;     // client used to send a full batch in the middle of a turn; NULL: never split
+    size_t max_events;       // events one batch may carry (the engine's cap); 0: no limit
+    size_t batches_sent;     // batches of this turn already sent by the split
+    int    split_rc;         // result of the POST that failed in the middle of the turn; 0: none failed
+    uhttp_result_t split_res; // its HTTP and transport result
 } dispatch_ctx_t;
 
 static void dispose_evt_item(void *p) {
@@ -957,6 +988,10 @@ void HandleSecure()
     /* Global stats uptime */
     remoted_state.uptime = time(NULL);
 
+    /* The threads started below log through rem_log_rejected_frame(), whose clock is current_ts:
+     * it must hold a real time before the thread that refreshes it gets to run. */
+    current_ts = remoted_state.uptime;
+
     /* Initialize manager */
     manager_init();
 
@@ -1049,14 +1084,15 @@ void HandleSecure()
         /* It waits for a socket event */
         n_events = wnotify_wait(notify, (protocol & REMOTED_NET_PROTOCOL_TCP) ? SECURE_EVENT_WAIT_MILLIS : EPOLL_MILLIS);
 
-        if (protocol & REMOTED_NET_PROTOCOL_TCP) {
-            reap_unauthenticated_connections(time(NULL));
-        }
-
         if (n_events < 0) {
             if (errno != EINTR) {
                 merror("Waiting for connection: %s (%d)", strerror(errno), errno);
                 sleep(1);
+            }
+
+            // No event is pending, so the sweep can run here too
+            if (protocol & REMOTED_NET_PROTOCOL_TCP) {
+                reap_unauthenticated_connections(time(NULL));
             }
 
             continue;
@@ -1089,6 +1125,13 @@ void HandleSecure()
                 handle_outgoing_data_to_tcp_socket(fd);
             }
         }
+
+        // The sweep closes descriptors, so it runs once every event of this wait has been handled:
+        // an event still pending for a descriptor it closed would be handled on a number that no
+        // longer names that connection.
+        if (protocol & REMOTED_NET_PROTOCOL_TCP) {
+            reap_unauthenticated_connections(time(NULL));
+        }
     }
 
     manager_free();
@@ -1111,6 +1154,7 @@ static void start_legacy_subsystems(void) {
     batch_queue_set_get_item_bytes(events_queue, evt_item_get_bytes);
     batch_queue_set_agent_max(events_queue, batch_events_per_agent_capacity);
     batch_queue_set_bytes_limit(events_queue, batch_events_max_bytes);
+    batch_queue_set_agent_bytes_limit(events_queue, batch_events_per_agent_max_bytes);
 
     uhttp_global_init();
 
@@ -1204,6 +1248,19 @@ STATIC void handle_new_tcp_connection(wnotify_t * notify, struct sockaddr_storag
     int sock_client = accept(logr.tcp_sock, (struct sockaddr *) peer_info, &logr.peer_size);
 
     if (sock_client >= 0) {
+        // The listener accepts again: summarize the failed attempts of the pause, if any.
+        if (pause_failures > 0) {
+            report_listener_recovery(time(NULL));
+        }
+
+        // A descriptor inside the reserve is kept for the HTTPS listener and the files remoted needs.
+        if (sock_client >= tcp_descriptor_ceiling) {
+            close(sock_client);
+            ceiling_refused++;
+            report_ceiling_refusals(time(NULL));
+            return;
+        }
+
         // Connections that have not authenticated yet are capped, so peers without a key cannot
         // take the descriptors the registered agents need. Refused before nb_open(): nothing to undo.
         if (nb_unauthenticated_count(&netbuffer_recv) >= (size_t)unauthenticated_max) {
@@ -1229,6 +1286,28 @@ STATIC void handle_new_tcp_connection(wnotify_t * notify, struct sockaddr_storag
         case ECONNABORTED:
             mdebug1(ACCEPT_ERROR, strerror(errno), errno);
             break;
+        case EMFILE:
+        case ENFILE: {
+            // Out of descriptors: the pending connection stays queued and the listener would be
+            // reported ready again at once, so it leaves the event set until the next sweep.
+            const int accept_errno = errno;
+            const time_t now = time(NULL);
+
+            if (pause_failures == 0) {
+                pause_started = now;
+            }
+
+            pause_last_failure = now;
+            accept_failures++;
+            pause_failures++;
+            accept_failure_errno = accept_errno;
+            report_accept_failures(now);
+
+            if (wnotify_delete(notify, logr.tcp_sock, WO_READ) == 0) {
+                tcp_listener_paused = true;
+            }
+            break;
+        }
         default:
             merror(ACCEPT_ERROR, strerror(errno), errno);
         }
@@ -1262,6 +1341,99 @@ STATIC void report_refused_connections(time_t now)
     unauthenticated_refused_warned = now;
 }
 
+void rem_set_descriptor_reserve(long effective_limit)
+{
+    if (effective_limit < 0) {
+        tcp_descriptor_ceiling = INT_MAX;
+        mwarn("The file descriptor limit could not be determined: no descriptor reserve is kept.");
+        return;
+    }
+
+    long reserve = 2L * getDefine_Int_default("remoted", "max_parallel_connections", 1, 65536, 256) + 256;
+
+    if (reserve > effective_limit / 2) {
+        reserve = effective_limit / 2;
+    }
+
+    long ceiling = effective_limit - reserve;
+
+    if (ceiling > INT_MAX - 1) {
+        ceiling = INT_MAX - 1;
+    }
+
+    descriptor_limit = effective_limit;
+    descriptor_reserve = reserve;
+    tcp_descriptor_ceiling = (int)ceiling;
+
+    OS_SetCounterFdCeiling(tcp_descriptor_ceiling);
+
+    minfo("File descriptor limit: %ld. Reserve: %ld. Legacy TCP connections and message counter files are "
+          "not kept open from descriptor %d on.",
+          descriptor_limit,
+          descriptor_reserve,
+          tcp_descriptor_ceiling);
+}
+
+/* Warn about the connections closed at the descriptor ceiling, at most once a minute (a clock stepped
+ * backwards reports at once). Event-loop thread only. */
+STATIC void report_ceiling_refusals(time_t now)
+{
+    if (ceiling_refused == 0 || (now >= ceiling_refused_warned && now - ceiling_refused_warned < 60)) {
+        return;
+    }
+
+    mwarn("Closed %zu legacy TCP connection(s) at accept: the descriptor reserve was reached (limit %ld, "
+          "reserve %ld).",
+          ceiling_refused,
+          descriptor_limit,
+          descriptor_reserve);
+    ceiling_refused = 0;
+    ceiling_refused_warned = now;
+}
+
+/* Report the listener's failed accept() calls, at most once a minute (a clock stepped backwards
+ * reports at once). Event-loop thread only. */
+STATIC void report_accept_failures(time_t now)
+{
+    if (accept_failures == 0 || (now >= accept_failures_warned && now - accept_failures_warned < 60)) {
+        return;
+    }
+
+    merror("Legacy TCP listener: %zu failed attempt(s) to accept connections since the last report; last "
+           "error: %s (%d). The listener is retried once a second.",
+           accept_failures,
+           strerror(accept_failure_errno),
+           accept_failure_errno);
+    accept_failures = 0;
+    accept_failures_warned = now;
+}
+
+/* Summarize a pause of the listener once it accepts again, at most once a minute; within the minute
+ * the failures keep adding up to the next summary. Event-loop thread only. */
+STATIC void report_listener_recovery(time_t now)
+{
+    if (now >= recovery_warned && now - recovery_warned < 60) {
+        return;
+    }
+
+    long duration = (long)(pause_last_failure - pause_started);
+
+    if (duration < 0) {
+        duration = 0;
+    }
+
+    mwarn("Legacy TCP listener: accepting connections again; %zu attempt(s) failed over %ld s; last error: "
+          "%s (%d).",
+          pause_failures,
+          duration,
+          strerror(accept_failure_errno),
+          accept_failure_errno);
+    pause_failures = 0;
+    accept_failures = 0;
+    accept_failures_warned = now;
+    recovery_warned = now;
+}
+
 /* Close the legacy TCP connections that have not sent a message decrypting with a registered key
  * within remoted.unauthenticated_timeout. Runs on the event-loop thread, at most once per second. */
 STATIC void reap_unauthenticated_connections(time_t now)
@@ -1276,6 +1448,30 @@ STATIC void reap_unauthenticated_connections(time_t now)
     last_sweep = now;
 
     report_refused_connections(now);
+    report_ceiling_refusals(now);
+    report_accept_failures(now);
+
+    // A paused listener goes back into the event set; a failure keeps it paused until the next sweep.
+    if (tcp_listener_paused) {
+        if (wnotify_add(notify, logr.tcp_sock, WO_READ) == 0) {
+            tcp_listener_paused = false;
+        } else {
+            const int add_errno = errno;
+
+            if (add_errno == EEXIST) {
+                tcp_listener_paused = false;
+            } else {
+                if (pause_failures == 0) {
+                    pause_started = now;
+                }
+
+                accept_failures++;
+                pause_failures++;
+                pause_last_failure = now;
+                accept_failure_errno = add_errno;
+            }
+        }
+    }
 
     // Collected under the netbuffer mutex and closed after it is released: _close_sock() takes the
     // key lock, which is ordered before that mutex (send_msg() holds it around nb_queue()).
@@ -1299,7 +1495,8 @@ STATIC void handle_incoming_data_from_udp_socket(struct sockaddr_storage * peer_
     int recv_b = recvfrom(logr.udp_sock, buffer, OS_MAXSTR, 0, (struct sockaddr *) peer_info, &logr.peer_size);
 
     if (recv_b > 0) {
-        rem_msgpush(buffer, recv_b, peer_info, USING_UDP_NO_CLIENT_SOCKET);
+        /* A datagram has no connection to authenticate: UDP is outside the unauthenticated share. */
+        rem_msgpush(buffer, recv_b, peer_info, USING_UDP_NO_CLIENT_SOCKET, true);
         rem_add_recv((unsigned long) recv_b);
     }
 }
@@ -1309,6 +1506,11 @@ STATIC void handle_incoming_data_from_tcp_socket(int sock_client)
     int recv_b = nb_recv(&netbuffer_recv, sock_client);
 
     switch (recv_b) {
+    case -3:
+        // The connection this event was for is already closed: nothing to read and nothing to close.
+        mdebug2("TCP peer [%d] was closed before its pending event was handled.", sock_client);
+        return;
+
     case -2: {
         /* The length prefix comes before any authentication: a throttled line naming the peer. */
         char srcip[IPSIZE + 1] = {0};
@@ -1525,6 +1727,78 @@ static bool rem_resolve_session_conflict(int agentid, const message_t *message, 
     return accept;
 }
 
+/**
+ * @brief Make the connection of an authenticated TCP frame the agent's session.
+ *
+ * Called with the key lock held for reading, once rem_resolve_session_conflict() accepted the frame.
+ * A frame queued by a previous connection on the same descriptor number (its counter is not past the
+ * fence the close left) binds nothing, unless it has just taken the agent's session over.
+ *
+ * @param agentid Index of the agent in the keystore.
+ * @param message Frame being handled.
+ * @param stale Whether ReadSecMSG() reported the frame as stale (KS_STALE).
+ * @param taken_over Whether the frame took over the agent's previous connection.
+ * @param control Whether it is a control frame: those refresh the binding even when it has not changed.
+ */
+static void rem_bind_session(int agentid, const message_t *message, bool stale, bool taken_over, bool control) {
+    keyentry *entry = keys.keyentries[agentid];
+    bool bound = false;
+
+    w_mutex_lock(&entry->mutex);
+
+    // Every later event frame of a bound session ends here, without a look at the fence
+    if ((control || entry->sock != message->sock) &&
+        (taken_over || message->counter > rem_getCounter(message->sock))) {
+        /* A stale frame may open a session while the agent has none (an agent whose counter was
+         * reset must still connect), but a replay looks the same: the session stays unproven, and
+         * the first frame ahead of the counters from another connection takes it over at once. */
+        if (stale && entry->sock != message->sock) {
+            entry->session_stale = true;
+        }
+
+        entry->sock = message->sock;
+        entry->net_protocol = REMOTED_NET_PROTOCOL_TCP;
+        bound = true;
+    }
+
+    w_mutex_unlock(&entry->mutex);
+
+    // After the entry's mutex: the socket map's one is taken before it. A shutdown frame is bound like
+    // any other, so that the close that follows it finds the socket and clears the entry.
+    if (bound) {
+        switch (OS_AddSocket(&keys, agentid, message->sock)) {
+        case OS_ADDSOCKET_ERROR:
+            merror("Couldn't add TCP socket to keystore.");
+            break;
+        case OS_ADDSOCKET_KEY_UPDATED:
+            mdebug2("TCP socket %d already in keystore. Updating...", message->sock);
+            break;
+        case OS_ADDSOCKET_KEY_ADDED:
+            mdebug2("TCP socket %d added to keystore.", message->sock);
+            break;
+        default:
+            ;
+        }
+    }
+}
+
+// The agent's connection is still the one behind this number: shut it down, the listener thread closes it
+static void shutdown_agent_sock(int sock) {
+    if (nb_shutdown_socket(&netbuffer_recv, sock)) {
+        mdebug1("TCP peer [%d] is being disconnected.", sock);
+    }
+}
+
+STATIC void close_agent_sock(const char * agent_id, int sock) {
+    key_lock_read();
+    const int owned = OS_DeleteSocketOwnedBy(&keys, sock, agent_id, shutdown_agent_sock);
+    key_unlock();
+
+    if (owned < 0) {
+        mdebug2("TCP peer [%d] is no longer the connection of agent ID '%s'. Leaving it.", sock, agent_id);
+    }
+}
+
 STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * control_msg_queue, w_rr_queue_t * batch_queue) {
     int agentid;
     const int protocol = (message->sock == USING_UDP_NO_CLIENT_SOCKET) ? REMOTED_NET_PROTOCOL_UDP : REMOTED_NET_PROTOCOL_TCP;
@@ -1708,10 +1982,12 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
 
     if (msg_length > OS_MAXSTR)
     {
-        mwarn("Message length (%zu) exceeds maximum allowed size (%d) from agent '%s'",
-              msg_length,
-              OS_MAXSTR,
-              keys.keyentries[agentid]->id);
+        rem_log_rejected_frame(REM_REJECT_LENGTH,
+                               "Message length (%zu) exceeds maximum allowed size (%d) from agent '%s'",
+                               msg_length,
+                               OS_MAXSTR,
+                               keys.keyentries[agentid]->id);
+        os_strdup(keys.keyentries[agentid]->id, agentid_str);
         key_unlock();
 
         if (message->sock >= 0)
@@ -1721,8 +1997,10 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
 
         if (sock_idle >= 0)
         {
-            _close_sock(&keys, sock_idle);
+            close_agent_sock(agentid_str, sock_idle);
         }
+
+        os_free(agentid_str);
 
         rem_inc_recv_unknown();
         return;
@@ -1736,8 +2014,18 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
     /* Recieved valid message timestamp updated. */
     keys.keyentries[agentid]->rcvd = current_ts;
 
+    /* The agent's session is this connection from its first authenticated frame, whatever the frame
+     * carries: an agent that has only sent events is bound like one that sent a keep-alive, so a second
+     * connection with its key meets the conflict rule, and what is sent to the agent has where to go. */
+    /* IsValidHeader() moves tmp_msg past the header it finds: evaluate it once. */
+    const bool control = IsValidHeader(tmp_msg);
+
+    if (protocol == REMOTED_NET_PROTOCOL_TCP) {
+        rem_bind_session(agentid, message, r == KS_STALE, sock_idle >= 0, control);
+    }
+
     /* Check if it is a control message */
-    if (IsValidHeader(tmp_msg)) {
+    if (control) {
 
         /* let through new and shutdown messages */
         if (message->sock == USING_UDP_NO_CLIENT_SOCKET || message->counter > rem_getCounter(message->sock) || (strncmp(tmp_msg, HC_SHUTDOWN, strlen(HC_SHUTDOWN)) == 0)) {
@@ -1747,43 +2035,13 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
             keys.keyentries[agentid]->net_protocol = protocol;
             memcpy(&keys.keyentries[agentid]->peer_info, &message->addr, logr.peer_size);
 
+            if (protocol != REMOTED_NET_PROTOCOL_TCP) {
+                keys.keyentries[agentid]->sock = USING_UDP_NO_CLIENT_SOCKET;
+            }
+
             keyentry * key = OS_DupKeyEntry(keys.keyentries[agentid]);
 
-            if (protocol == REMOTED_NET_PROTOCOL_TCP) {
-                if (sock_idle >= 0 || message->counter > rem_getCounter(message->sock)) {
-                    /* A stale frame may open a session while the agent has none (an agent whose counter was
-                     * reset must still connect), but a replay looks the same: the session stays unproven, and
-                     * the first frame ahead of the counters from another connection takes it over at once. */
-                    if (r == KS_STALE && keys.keyentries[agentid]->sock != message->sock) {
-                        keys.keyentries[agentid]->session_stale = true;
-                    }
-
-                    keys.keyentries[agentid]->sock = message->sock;
-                }
-
-                w_mutex_unlock(&keys.keyentries[agentid]->mutex);
-
-                if ((strncmp(tmp_msg, HC_SHUTDOWN, strlen(HC_SHUTDOWN)) != 0)) {
-                    r = OS_AddSocket(&keys, agentid, message->sock);
-
-                    switch (r) {
-                    case OS_ADDSOCKET_ERROR:
-                        merror("Couldn't add TCP socket to keystore.");
-                        break;
-                    case OS_ADDSOCKET_KEY_UPDATED:
-                        mdebug2("TCP socket %d already in keystore. Updating...", message->sock);
-                        break;
-                    case OS_ADDSOCKET_KEY_ADDED:
-                        mdebug2("TCP socket %d added to keystore.", message->sock);
-                        break;
-                    default:
-                        ;
-                    }
-                }
-            } else {
-                keys.keyentries[agentid]->sock = USING_UDP_NO_CLIENT_SOCKET;
-                w_mutex_unlock(&keys.keyentries[agentid]->mutex);
-            }
+            w_mutex_unlock(&keys.keyentries[agentid]->mutex);
 
             // Validate control message before unlocking to update startup status safely
             char *cleaned_msg = NULL;
@@ -1807,7 +2065,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
             }
 
             if (sock_idle >= 0) {
-                _close_sock(&keys, sock_idle);
+                close_agent_sock(key->id, sock_idle);
             }
 
             rem_inc_recv_ctrl();
@@ -1876,7 +2134,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
                 OS_FreeKey(key);
             } else {
                 // Error in validation
-                mwarn("Error validating control message from agent ID '%s'.", key->id);
+                rem_log_rejected_frame(REM_REJECT_CONTROL, "Error validating control message from agent ID '%s'.", key->id);
                 OS_FreeKey(key);
             }
 
@@ -1897,7 +2155,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
     key_unlock();
 
     if (sock_idle >= 0) {
-        _close_sock(&keys, sock_idle);
+        close_agent_sock(agentid_str, sock_idle);
     }
 
     // Discard DBSYNC messages from 4.x agents (not supported in 5.0)
@@ -1981,7 +2239,7 @@ STATIC void send_control_ack(const char * agent_id) {
     case SEND_MSG_QUEUE_FULL:
         rem_inc_send_discarded();
         mdebug1("Agent '%s' is not reading the messages sent to it on TCP peer [%d]. Closing.", agent_id, full_sock);
-        _close_sock(&keys, full_sock);
+        close_agent_sock(agent_id, full_sock);
         break;
     default:
         // send_msg_nowait() already logged why
@@ -2329,10 +2587,46 @@ static int bulk_append_indented(bulk_t *b, const char *raw, size_t len) {
     return 0;
 }
 
+STATIC int flush_batch(uhttp_client_t *cli, dispatch_ctx_t *ctx, uhttp_result_t *res);
+
+/**
+ * @brief Send the batch built so far when it already holds as many events as the engine accepts in one.
+ *
+ * A turn drains every event an agent has queued, which can be more than the engine's cap on the events of
+ * a batch: the engine would refuse the whole turn. The turn is sent as several batches instead, each with
+ * its own header. If one of them cannot be sent, the rest of the turn is dropped and the failure is left
+ * in the context for the dispatcher, which handles it like the failure of the last batch.
+ */
+static void split_full_batch(dispatch_ctx_t *ctx) {
+    if (!ctx->cli || ctx->max_events == 0 || ctx->drop || ctx->events < ctx->max_events) {
+        return;
+    }
+
+    uhttp_result_t res = {0};
+    const int rc = flush_batch(ctx->cli, ctx, &res);
+    if (rc != 0) {
+        ctx->split_rc = rc;
+        ctx->split_res = res;
+        ctx->drop = 1;
+        return;
+    }
+    if (ctx->drop) {
+        // flush_batch() discarded it (no identity header) and already counted its events.
+        return;
+    }
+
+    ctx->batches_sent++;
+    ctx->bulk.len = 0;
+    ctx->header_added = 0;
+    ctx->events = 0;
+}
+
 // Consumer: Only accumulates in ctx->bulk. Releases each item individually.
 static void rr_collect_one(void *data, void *user) {
     evt_item_t *e = (evt_item_t*)data;
     dispatch_ctx_t *ctx = (dispatch_ctx_t*)user;
+
+    split_full_batch(ctx);
 
     // Ensure header at the top of the body
     if (!ctx->header_added && !ctx->drop) {
@@ -2345,6 +2639,11 @@ static void rr_collect_one(void *data, void *user) {
     }
 
     if (ctx->drop) {
+        // What follows a batch the engine did not take is lost for the same reason as that batch: it goes
+        // to the same report, or the warning would name only the events of the batch that failed.
+        if (ctx->split_rc != 0) {
+            rem_log_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+        }
         rem_inc_recv_events_failed();
         dispose_evt_item(e);
         return;
@@ -2397,7 +2696,7 @@ STATIC int flush_batch(uhttp_client_t *cli, dispatch_ctx_t *ctx, uhttp_result_t 
  * empty nor dropped (flush_batch() drops it when the identity header cannot be set).
  */
 STATIC bool batch_was_sent(const dispatch_ctx_t *ctx) {
-    return ctx && ctx->bulk.len > 0 && !ctx->drop;
+    return ctx && ((ctx->bulk.len > 0 && !ctx->drop) || ctx->batches_sent > 0);
 }
 
 /**
@@ -2421,6 +2720,19 @@ STATIC void note_engine_answer(const dispatch_ctx_t *ctx, bool *engine_offline) 
     rem_flush_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
 }
 
+/**
+ * @brief Count the events of a batch the engine did not take.
+ *
+ * The events of a batch are freed as they are appended, so a batch whose POST fails is lost: its events are
+ * counted as failed and reported by the same throttled warning as the ones dropped while the engine is down.
+ */
+STATIC void count_failed_batch(const dispatch_ctx_t *ctx) {
+    for (size_t i = 0; ctx && i < ctx->events; i++) {
+        rem_log_events_dropped(&s_engine_drop_log, "Dropped", ": unable to connect with analysisd");
+        rem_inc_recv_events_failed();
+    }
+}
+
 // Thread that dispatches each ring turn as a single POST
 void *dispach_events_thread(void *arg) {
     w_rr_queue_t *q = (w_rr_queue_t*)arg;
@@ -2434,6 +2746,17 @@ void *dispach_events_thread(void *arg) {
         .connect_timeout_ms = 2000,
         .keepalive          = false                         // the ingest server closes after each response
     };
+
+    // The engine refuses a batch with more events than its cap, so a turn above it is sent in several. The
+    // key is the engine's: a value remoted cannot use keeps the engine's default.
+    int engine_max_events_read = 65536;
+    if (getDefine_Int_nonfatal(
+            "analysisd", "server_enriched_events_max_events_per_batch", 1, 1048576, &engine_max_events_read) < 0) {
+        mwarn("'analysisd.server_enriched_events_max_events_per_batch' is not an integer between 1 and 1048576; "
+              "remoted sends at most 65536 events in a batch.");
+        engine_max_events_read = 65536;
+    }
+    const size_t engine_max_events_per_batch = (size_t)engine_max_events_read;
 
     uhttp_client_t *cli = NULL;
     int    fail_streak = 0;
@@ -2483,7 +2806,9 @@ void *dispach_events_thread(void *arg) {
             .agent_id     = NULL,
             .header_added = 0,
             .drop         = 0,
-            .events       = 0
+            .events       = 0,
+            .cli          = cli,
+            .max_events   = engine_max_events_per_batch
         };
         bulk_init(&ctx.bulk, 8192);
 
@@ -2493,8 +2818,14 @@ void *dispach_events_thread(void *arg) {
         if (drained > 0) {
             uhttp_result_t res = {0};
             int rc = flush_batch(cli, &ctx, &res);
+            if (ctx.split_rc != 0) {
+                // A batch in the middle of the turn failed: the rest was dropped, nothing was left to send.
+                rc = ctx.split_rc;
+                res = ctx.split_res;
+            }
             if (rc != 0) {
                 // POST failed: discard this batch (already in ctx.bulk) and go offline
+                count_failed_batch(&ctx);
                 // Warn once per outage: every retry fails the same way until the engine is back,
                 // and the dropped events are reported by the throttled warning.
                 if (!engine_offline) {

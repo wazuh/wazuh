@@ -37,6 +37,9 @@ typedef struct w_enroll_request_t {
      *  w_enroll_request_destroy(). */
     char *enroll_kid;
     char *enroll_key_hex;
+    /** Heap-allocated agent name the body requests. It identifies a request sent without a
+     *  `kid` when its answer is lost. Freed by w_enroll_request_destroy(). */
+    char *agent_name;
 } w_enroll_request_t;
 
 /**
@@ -145,18 +148,21 @@ bool w_enrollment_tls_rejection(const char *transport_error, char *reason, size_
 uint32_t w_enrollment_timeout_ms(void);
 
 /**
- * @brief Records, against @p enroll_kid, an attempt whose outcome the agent cannot know: the
- *        request was sent and nothing came back, authd answered 503 with code -2, or a proxy
- *        answered 504. A TLS rejection is never one. A 200 the agent cannot use is
- *        recorded by process_response itself.
+ * @brief Records an attempt whose outcome the agent cannot know: the request was sent and nothing
+ *        came back, authd answered 503 with code -2, or a proxy answered 504. A TLS rejection is
+ *        never one. A 200 the agent cannot use is recorded by process_response itself, with its
+ *        own cause.
  *
- * Refusals of that same credential are then explained by it instead of generically. It ends on a
- * stored key, on an ambiguous attempt for another credential, and on a 4xx verdict from authd
- * (not 407, 408 or 429).
+ * The attempt is recorded against @p enroll_kid or, for a request without one, against
+ * @p agent_name. Refusals of that same credential or name are then explained by it instead of
+ * generically. It ends on a stored key, on an ambiguous attempt for another credential or name,
+ * and on a 4xx verdict from authd (not 407, 408 or 429).
  *
+ * @param agent_name Name the request asked for. Ignored when @p enroll_kid is set.
  * @return true when the attempt is ambiguous.
  */
-bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const char *enroll_kid);
+bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const char *enroll_kid,
+                                       const char *agent_name);
 
 /** @brief Forgets that record. A verdict does it on its own. */
 void w_enrollment_clear_outcome_unknown(void);
@@ -171,7 +177,10 @@ void w_enrollment_clear_outcome_unknown(void);
  * Does NOT reload the in-memory `keys` global (OS_UpdateKeys()) or set the
  * crypto method: that stays the orchestrator's job (start_agent.c's
  * try_enroll_to_server()), same as it is today.
+ *
+ * @param agent_name Name the request asked for, which identifies a request without a `kid`.
  */
-w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result, const char *enroll_kid);
+w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result, const char *enroll_kid,
+                                                const char *agent_name);
 
 #endif /* ENROLLMENT_H */

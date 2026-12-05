@@ -18,7 +18,8 @@ TestBulkActionShape                          – _op_type: create on every actio
 TestBuildJsonschemaProperties                – nested property schema building
 TestOpensearchTemplateToJsonschema           – OpenSearch template to JSON Schema conversion
 TestLoadSchema                               – schema loading, caching, and missing-file handling
-TestValidateDocuments                        – per-document validation and invalid-doc filtering
+TestValidateDocuments                        – per-document validation, invalid-doc filtering, one validator per call
+TestCollectAndIndexWithValidation            – validation wiring, run off the event loop
 """
 
 import asyncio
@@ -28,6 +29,11 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import pytest
+# Imported before the patch.dict(sys.modules) below, which drops every module first imported inside
+# it: otherwise the module under test and these tests hold two jsonschema copies, with different
+# exception classes.
+from jsonschema import SchemaError, ValidationError, validate
+from jsonschema.validators import validator_for
 
 # opensearchpy must be mocked before any wazuh.core.indexer module is imported
 # because wazuh.core.indexer.indexer imports AsyncOpenSearch at the top level.
@@ -1908,6 +1914,44 @@ class TestValidateDocuments:
 
         assert result == docs
 
+    def test_validator_is_built_once_per_call(self):
+        """The schema is checked and compiled once, not once per document: per document it
+        cost minutes of event loop with thousands of agents."""
+        tasks = _make_tasks()
+        schema = self._make_flat_schema()
+        docs = [{"id": str(i), "@timestamp": TIMESTAMP, "wazuh_cluster_node": "n"} for i in range(50)]
+
+        with patch(
+            "wazuh.core.indexer.metrics_snapshot.validator_for", wraps=validator_for
+        ) as spy:
+            result = tasks._validate_documents(docs, schema, "wazuh-metrics-agents")
+
+        assert result == docs
+        spy.assert_called_once_with(schema)
+
+    def test_logged_reason_matches_jsonschema_validate(self):
+        """The logged reason is the one jsonschema.validate() would raise."""
+        tasks = _make_tasks()
+        schema = self._make_flat_schema()
+        bad_doc = {"id": 123, "@timestamp": 5, "unknown_field": "value"}
+        with pytest.raises(ValidationError) as excinfo:
+            validate(instance=bad_doc, schema=schema)
+
+        tasks._validate_documents([bad_doc], schema, "wazuh-metrics-agents")
+
+        tasks.logger.error.assert_called_once_with(
+            "Document failed schema validation for index '%s': %s",
+            "wazuh-metrics-agents",
+            excinfo.value.message,
+        )
+
+    def test_invalid_schema_raises(self):
+        """A broken schema still fails loudly, as jsonschema.validate() did."""
+        tasks = _make_tasks()
+
+        with pytest.raises(SchemaError):
+            tasks._validate_documents([{}], {"type": 12}, "wazuh-metrics-agents")
+
 
 # ---------------------------------------------------------------------------
 # _collect_and_index with schema validation
@@ -1933,6 +1977,35 @@ class TestCollectAndIndexWithValidation:
                     await tasks._collect_and_index()
 
         mock_validate.assert_not_called()
+        mock_indexer.metrics.bulk_index.assert_any_await(
+            "wazuh-metrics-agents", agent_docs, tasks.bulk_size
+        )
+
+    @pytest.mark.asyncio
+    async def test_validation_runs_off_the_event_loop(self):
+        """Validation is CPU-bound and grows with the agent count: it must not run on the
+        event loop thread, where it blocks workers, local clients and timers."""
+        import threading
+
+        agent_docs = [{"id": "001"}]
+        loop_thread = threading.get_ident()
+        validation_threads = []
+
+        def _record_thread(docs, schema, index):
+            validation_threads.append(threading.get_ident())
+            return docs
+
+        mock_indexer = AsyncMock()
+        mock_indexer.metrics.bulk_index = AsyncMock()
+        tasks = _make_tasks()
+
+        with _patch_collect_and_index(tasks, mock_indexer, agent_docs, []):
+            with patch.object(tasks, "_load_schema", return_value={"type": "object"}):
+                with patch.object(tasks, "_validate_documents", side_effect=_record_thread):
+                    await tasks._collect_and_index()
+
+        assert len(validation_threads) == 3
+        assert loop_thread not in validation_threads
         mock_indexer.metrics.bulk_index.assert_any_await(
             "wazuh-metrics-agents", agent_docs, tasks.bulk_size
         )

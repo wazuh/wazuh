@@ -18,6 +18,14 @@ static pthread_cond_t available = PTHREAD_COND_INITIALIZER;
 static size_t rem_input_max_bytes = 0;   ///< 0 = unlimited
 static size_t rem_input_bytes_used = 0;  ///< protected by mutex
 
+/* Frames of TCP connections that have not authenticated yet may hold at most one part in
+ * REM_INPUT_UNPROVEN_SHARE of the queue, in items and in bytes: what is left is for the connections
+ * that proved they hold a registered key (and for UDP, which has no connection to tell apart). */
+#define REM_INPUT_UNPROVEN_SHARE 4
+
+static size_t rem_input_unproven_items = 0; ///< protected by mutex
+static size_t rem_input_unproven_bytes = 0; ///< protected by mutex
+
 // Init message queue
 void rem_msginit(size_t size) {
     queue = queue_init(size);
@@ -31,6 +39,8 @@ void rem_msgdestroy(void) {
     }
     rem_input_bytes_used = 0;
     rem_input_max_bytes  = 0;
+    rem_input_unproven_items = 0;
+    rem_input_unproven_bytes = 0;
 }
 
 // Configure the byte capacity limit for the input queue (0 = unlimited)
@@ -60,8 +70,28 @@ static void warn_discards(time_t *last_warn, size_t *pending) {
     *last_warn = now;
 }
 
+/* Whether a frame of a connection that has not authenticated fits in the share left for them.
+ * Called with the mutex held. */
+static bool unproven_share_has_room(unsigned long size) {
+    size_t max_items = queue->size / REM_INPUT_UNPROVEN_SHARE;
+
+    if (rem_input_unproven_items >= (max_items > 0 ? max_items : 1)) {
+        return false;
+    }
+
+    if (rem_input_max_bytes > 0) {
+        size_t max_bytes = rem_input_max_bytes / REM_INPUT_UNPROVEN_SHARE;
+
+        if (rem_input_unproven_bytes >= max_bytes || size > max_bytes - rem_input_unproven_bytes) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // Push message into queue
-int rem_msgpush(const char * buffer, unsigned long size, struct sockaddr_storage * addr, int sock) {
+int rem_msgpush(const char * buffer, unsigned long size, struct sockaddr_storage * addr, int sock, bool authenticated) {
     message_t * message;
     int result;
     static time_t last_discard_warn = 0;
@@ -73,6 +103,7 @@ int rem_msgpush(const char * buffer, unsigned long size, struct sockaddr_storage
     message->size = size;
     memcpy(&message->addr, addr, sizeof(struct sockaddr_storage));
     message->sock = sock;
+    message->unproven = !authenticated;
 
     w_mutex_lock(&mutex);
 
@@ -102,8 +133,22 @@ int rem_msgpush(const char * buffer, unsigned long size, struct sockaddr_storage
         }
     }
 
+    if (message->unproven && !unproven_share_has_room(size)) {
+        w_mutex_unlock(&mutex);
+        rem_msgfree(message);
+        mdebug2("Discarding event from host: the share of connections that have not authenticated is full.");
+        rem_inc_recv_discarded();
+        pending_discards++;
+        warn_discards(&last_discard_warn, &pending_discards);
+        return -1;
+    }
+
     if (result = queue_push(queue, message), result == 0) {
         rem_input_bytes_used += size;
+        if (message->unproven) {
+            rem_input_unproven_items++;
+            rem_input_unproven_bytes += size;
+        }
         w_cond_signal(&available);
     }
 
@@ -171,6 +216,13 @@ message_t * rem_msgpop() {
         rem_input_bytes_used -= message->size;
     } else {
         rem_input_bytes_used = 0;
+    }
+
+    if (message->unproven) {
+        if (rem_input_unproven_items > 0) {
+            rem_input_unproven_items--;
+        }
+        rem_input_unproven_bytes -= message->size <= rem_input_unproven_bytes ? message->size : rem_input_unproven_bytes;
     }
 
     w_mutex_unlock(&mutex);

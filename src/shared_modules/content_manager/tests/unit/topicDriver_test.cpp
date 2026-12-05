@@ -15,15 +15,19 @@
 #include "topicDriver.hpp"
 #include "gtest/gtest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using content_manager::CycleStatus;
@@ -176,6 +180,41 @@ namespace
         std::mutex m_mutex;
         std::condition_variable m_cv;
         std::vector<OnDemandResult> m_results;
+    };
+
+    /// Records every line the library logs while it is alive.
+    class LogCapture
+    {
+    public:
+        LogCapture()
+        {
+            Log::GLOBAL_LOG_FUNCTION =
+                [this](const int level, const char*, const char*, const int, const char*, const char* fmt, va_list args)
+            {
+                char buffer[1024];
+                std::vsnprintf(buffer, sizeof(buffer), fmt, args);
+                std::lock_guard<std::mutex> lock {m_mutex};
+                m_lines.emplace_back(level, buffer);
+            };
+        }
+
+        ~LogCapture()
+        {
+            Log::GLOBAL_LOG_FUNCTION = nullptr;
+        }
+
+        LogCapture(const LogCapture&) = delete;
+        LogCapture& operator=(const LogCapture&) = delete;
+
+        std::vector<std::pair<int, std::string>> lines()
+        {
+            std::lock_guard<std::mutex> lock {m_mutex};
+            return m_lines;
+        }
+
+    private:
+        std::mutex m_mutex;
+        std::vector<std::pair<int, std::string>> m_lines;
     };
 
     class TopicDriverTest : public ::testing::Test
@@ -355,6 +394,60 @@ TEST_F(TopicDriverTest, RequestStopIsStickyAndLeavesTheTokenAlone)
     EXPECT_EQ(driver.runOnce({}).status, CycleStatus::SkippedStopRequested);
     EXPECT_TRUE(m_tokens->writes.empty());
     EXPECT_EQ(driver.currentToken(), "42");
+}
+
+TEST_F(TopicDriverTest, AFailureAStopCausesIsNotLoggedAsAFailureToRetry)
+{
+    const auto runWithFailingSearch = [this](bool stopping)
+    {
+        LogCapture logs;
+        auto port = healthyPort();
+        TopicDriver driver {TOPIC, specWith(std::nullopt), m_sink, port, m_tokens};
+        port->state()->onSearch = [&driver, stopping](const FakeIndexerQueryPort::SearchCall& call,
+                                                      std::size_t) -> nlohmann::json
+        {
+            if (call.query.contains("ids"))
+            {
+                return statusHits("ready");
+            }
+            // A host stops its registrations, then closes the client under the search in flight.
+            if (stopping)
+            {
+                driver.requestStop();
+            }
+            throw std::runtime_error("PIT search failed: client_closed: the client was closed");
+        };
+        const auto outcome = driver.runOnce({});
+        return std::make_pair(outcome, logs.lines());
+    };
+
+    const auto isClosedLine = [](const std::pair<int, std::string>& line, int level, const std::string& tail)
+    {
+        return line.first == level &&
+               line.second.find("client_closed: the client was closed" + tail) != std::string::npos;
+    };
+
+    const auto [stopped, stoppedLines] = runWithFailingSearch(true);
+    EXPECT_EQ(stopped.status, CycleStatus::FailedTransport);
+    EXPECT_TRUE(std::any_of(stoppedLines.begin(),
+                            stoppedLines.end(),
+                            [&](const auto& line)
+                            {
+                                return isClosedLine(line, Log::LOGLEVEL_DEBUG_VERBOSE, "") &&
+                                       line.second.rfind("Content update for 'driver.topic' did not run: ", 0) == 0;
+                            }));
+    for (const auto& [level, text] : stoppedLines)
+    {
+        EXPECT_NE(level, Log::LOGLEVEL_WARNING) << text;
+        EXPECT_EQ(text.find("Retrying"), std::string::npos) << text;
+    }
+
+    const auto [failed, failedLines] = runWithFailingSearch(false);
+    EXPECT_EQ(failed.status, CycleStatus::FailedTransport);
+    EXPECT_TRUE(std::any_of(failedLines.begin(),
+                            failedLines.end(),
+                            [&](const auto& line)
+                            { return isClosedLine(line, Log::LOGLEVEL_WARNING, ". Retrying in 30s."); }));
 }
 
 TEST_F(TopicDriverTest, AHostDrivenTopicRefusesRequestsInline)

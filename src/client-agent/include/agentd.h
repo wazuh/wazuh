@@ -37,6 +37,11 @@ int w_agent_shred_enrollment_password(void);
 /* Client configuration */
 int ClientConf(const char *cfgfile);
 
+#ifndef WIN32
+/* Read the anti tampering configuration */
+int AntiTamperingConf(const char *cfgfile);
+#endif
+
 /* Resolve the effective <ssl> posture once ossec.conf has been parsed: settle an unset
  * <verification_mode>, apply the trust-anchor latch, and default <certificate_authorities>
  * to the anchor. Called by ClientConf(); exposed for the unit tests. */

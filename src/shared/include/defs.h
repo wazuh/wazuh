@@ -124,7 +124,8 @@ https://www.gnu.org/licenses/gpl.html\n"
 /* Manager configuration directory. Fixed: a custom installation home moves the home only, never the
  * configuration. Defined once per language and kept identical in all of them: here,
  * shared_modules/utils/managerConfDir.hpp, the engine's base/managerConfig.hpp,
- * framework/wazuh/core/common.py (CONF_PATH) and src/init/shared.sh (CONF_DIR). */
+ * framework/wazuh/core/common.py (MANAGER_CONF_DIR), src/init/shared.sh (CONF_DIR) and the credential
+ * resolver (CONF_DIR). */
 #ifndef CLIENT
 #ifndef WAZUH_MANAGER_CONF_DIR
 #define WAZUH_MANAGER_CONF_DIR "/etc/wazuh-manager"

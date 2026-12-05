@@ -38,9 +38,18 @@ assert_contains() {
 }
 
 HOME_DIR="${WORK}/manager"
-mkdir -p "${HOME_DIR}/bin" "${HOME_DIR}/var/run"
+mkdir -p "${HOME_DIR}/bin" "${HOME_DIR}/var/run" "${HOME_DIR}/stubs"
 cp "${TARGET}" "${HOME_DIR}/bin/wazuh-control"
 chmod +x "${HOME_DIR}/bin/wazuh-control"
+
+cat > "${HOME_DIR}/stubs/id" <<'EOF'
+#!/bin/sh
+if [ "$1" = "-u" ] && [ "$2" = "wazuh-manager" ]; then
+    exec /usr/bin/id -u
+fi
+exec /usr/bin/id "$@"
+EOF
+chmod +x "${HOME_DIR}/stubs/id"
 
 cat > "${HOME_DIR}/bin/wazuh-manager-conf" <<'EOF'
 #!/bin/sh
@@ -60,7 +69,7 @@ PIDS="${PIDS} ${maild_pid}"
 printf '%s\n' "${maild_pid}" > \
     "${HOME_DIR}/var/run/wazuh-manager-remoted-${maild_pid}.pid"
 
-status_output=$("${HOME_DIR}/bin/wazuh-control" status 2>&1) || true
+status_output=$(PATH="${HOME_DIR}/stubs:${PATH}" "${HOME_DIR}/bin/wazuh-control" status 2>&1) || true
 assert_contains "${status_output}" "wazuh-manager-remoted not running..." \
     "sibling daemon collision"
 [ ! -e "${HOME_DIR}/var/run/wazuh-manager-remoted-${maild_pid}.pid" ] || \
@@ -76,7 +85,7 @@ PIDS="${PIDS} ${remoted_pid}"
 printf '%s\n' "${remoted_pid}" > \
     "${HOME_DIR}/var/run/wazuh-manager-remoted-${remoted_pid}.pid"
 
-status_output=$("${HOME_DIR}/bin/wazuh-control" status 2>&1) || true
+status_output=$(PATH="${HOME_DIR}/stubs:${PATH}" "${HOME_DIR}/bin/wazuh-control" status 2>&1) || true
 assert_contains "${status_output}" "wazuh-manager-remoted is running..." \
     "matching daemon identity"
 [ -e "${HOME_DIR}/var/run/wazuh-manager-remoted-${remoted_pid}.pid" ] || \

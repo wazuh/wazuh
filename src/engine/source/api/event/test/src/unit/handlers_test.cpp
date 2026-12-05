@@ -591,6 +591,54 @@ TEST(EventHandlerErrorBodyTest, BadRequestBodyEscapesQuotes)
     EXPECT_EQ(body.getInt("/code"), 400);
 }
 
+// The limits of a batch: over the event cap it is refused whole with 413; an event over the byte limit and an empty
+// event line are left out of a batch that is otherwise queued.
+TEST(EventHandlerLimitsTest, ABatchOverTheEventCapIs413AndQueuesNothing)
+{
+    logging::testInit();
+    auto orchestrator = std::make_shared<testing::StrictMock<MockRouterAPI>>();
+    auto dumper = std::make_shared<testing::NiceMock<dumper::mocks::MockDumper>>();
+    auto handler = pushEvent(orchestrator, dumper, makeAgentMetadataCache(), protocol::BatchLimits {2, 0});
+
+    RequestBuilder req;
+    req.headers.emplace_back("X-Wazuh-Agent-Id", "001");
+    req.body = "H {\"wazuh\":{\"agent\":{\"id\":\"001\"}}}\nE 1:a:b\nE 1:c:d\nE 1:e:f\n";
+
+    EXPECT_CALL(*orchestrator, postEvent(testing::_)).Times(0);
+    httpsrv::Response res;
+    handler(req, res);
+
+    // 413, not 400: the producer splits the batch and sends it again.
+    EXPECT_EQ(res.status, 413);
+    EXPECT_NE(res.body.find("more than 2 events"), std::string::npos) << res.body;
+    EXPECT_EQ(json::Json {std::string_view(res.body)}.getInt("/code"), 413);
+}
+
+TEST(EventHandlerLimitsTest, OversizedAndEmptyEventsAreLeftOutOfAQueuedBatch)
+{
+    logging::testInit();
+    auto orchestrator = std::make_shared<testing::StrictMock<MockRouterAPI>>();
+    auto dumper = std::make_shared<testing::NiceMock<dumper::mocks::MockDumper>>();
+    auto handler = pushEvent(orchestrator, dumper, makeAgentMetadataCache(), protocol::BatchLimits {0, 16});
+    const auto oversized = fastmetrics::manager().getOrCreateCounter(fastmetrics::names::SERVER_EVENTS_OVERSIZED);
+    const auto before = oversized->get();
+
+    RequestBuilder req;
+    req.headers.emplace_back("X-Wazuh-Agent-Id", "001");
+    req.body = "H {\"wazuh\":{\"agent\":{\"id\":\"001\"}}}\nE 1:a:b\nE \nE 1:a:" + std::string(32, 'x') + "\nE 1:c:d\n";
+
+    std::vector<std::string> queued;
+    EXPECT_CALL(*orchestrator, postEvent(testing::_))
+        .Times(2)
+        .WillRepeatedly([&queued](::router::IngestEvent&& event) { queued.push_back(event.rawEvent); });
+    httpsrv::Response res;
+    handler(req, res);
+
+    EXPECT_EQ(res.status, 200);
+    EXPECT_EQ(queued, (std::vector<std::string> {"1:a:b", "1:c:d"}));
+    EXPECT_EQ(oversized->get() - before, 1u);
+}
+
 // A flood of rejected batches logs one WARNING per window, not one per batch; every request is still answered 400
 TEST(EventHandlerErrorLogTest, RejectedBatchWarningIsThrottled)
 {

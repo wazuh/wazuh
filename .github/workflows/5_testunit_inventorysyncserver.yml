@@ -5,25 +5,25 @@ on:
     types: [synchronize, opened, reopened, ready_for_review]
     paths:
       - ".github/workflows/5_testunit_inventorysyncserver.yml"
-      # inventory_sync_server_utest (test/CMakeLists.txt:14,37) links the inventory_sync_server
-      # library built from src/ and include/ (CMakeLists.txt:12) and indexer_client. Every
-      # CMakeLists.txt of the module is on the configure path (CMakeLists.txt:69,74). Not
+      # inventory_sync_server_utest (test/CMakeLists.txt) links the inventory_sync_server
+      # library built from src/ and include/ (`add_library(inventory_sync_server)`) and indexer_client. Every
+      # CMakeLists.txt of the module is on the configure path (add_subdirectory calls in CMakeLists.txt). Not
       # testtool/main.cpp, tools/ or qa/ (the integration lane's), nor README.md.
       - "src/wazuh_modules/inventory_sync_server/**/CMakeLists.txt"
       - "src/wazuh_modules/inventory_sync_server/include/**"
       - "src/wazuh_modules/inventory_sync_server/src/**"
       - "src/wazuh_modules/inventory_sync_server/test/**"
-      # Linked: vulnerability_scanner (inventory_sync_server/CMakeLists.txt:61), built from src/ and
-      # include/ plus the flatbuffers headers it generates from schemas/
-      # (vulnerability_scanner/CMakeLists.txt:72-118,126). Not its tests, testtool sources, qa/ or doc/.
+      # Linked: vulnerability_scanner (target_link_libraries in inventory_sync_server/CMakeLists.txt), built
+      # from src/ and include/ plus the flatbuffers headers it generates from schemas/ (the SchemasVD flatc loop
+      # and add_library in vulnerability_scanner/CMakeLists.txt). Not its tests, testtool sources, qa/ or doc/.
       - "src/wazuh_modules/vulnerability_scanner/**/CMakeLists.txt"
       - "src/wazuh_modules/vulnerability_scanner/include/**"
       - "src/wazuh_modules/vulnerability_scanner/src/**"
       - "src/wazuh_modules/vulnerability_scanner/schemas/**"
       # ...which links content_manager, indexer_client, urlrequest, schema_validator,
-      # wazuh_uds_http_server and wazuh_metrics (vulnerability_scanner/CMakeLists.txt:156-167);
-      # the module itself links indexer_client (inventory_sync_server/CMakeLists.txt:61), covered whole below.
-      # schema_validator embeds the indexer templates `make deps` downloads (its CMakeLists.txt:25-27),
+      # wazuh_uds_http_server and wazuh_metrics (target_link_libraries in vulnerability_scanner/CMakeLists.txt);
+      # the module itself links indexer_client (target_link_libraries in inventory_sync_server/CMakeLists.txt), covered whole below.
+      # schema_validator embeds the indexer templates `make deps` downloads (SCHEMA_FILES in its CMakeLists.txt),
       # covered by src/Makefile and tools/get_git_refs.sh below.
       - "src/shared_modules/content_manager/**/CMakeLists.txt"
       - "src/shared_modules/content_manager/include/**"
@@ -53,10 +53,11 @@ on:
       # (vulnerability_scanner/include/vulnerabilityScanner.hpp, src/scanOrchestrator/factory/eventSendReport.hpp).
       - "src/shared/include/defs.h"
       - "src/shared/include/logging_helper.h"
-      # The test also compiles uds_http_server's test client fixture (test/CMakeLists.txt:47).
+      # The test also compiles uds_http_server's test client fixture (the uds_http_server/test/unit include
+      # dir in test/CMakeLists.txt).
       - "src/shared_modules/uds_http_server/test/unit/udsTestClient.hpp"
       # Headers from shared_modules/utils and common/commonDefs.h (included by
-      # utils/loggerHelper.h:15). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
       # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
       # the configure path (utils/CMakeLists.txt).
       - "src/shared_modules/utils/**"
@@ -68,7 +69,7 @@ on:
       # Licence texts, not build inputs.
       - "!src/shared_modules/*/COPYING"
       # Configure path: build_target_cpp configures all of src/ as one tree
-      # (build_target_cpp/action.yml:57) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
       # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
       - "src/CMakeLists.txt"
       - "src/cmake/**"

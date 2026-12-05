@@ -30,6 +30,14 @@ int __wrap_OS_DeleteSocket(__attribute__((unused)) keystore * keys, int sock) {
     return mock();
 }
 
+int __wrap_OS_DeleteSocketOwnedBy(__attribute__((unused)) keystore * keys, int sock, const char * id,
+                                  __attribute__((unused)) void (*owned)(int sock)) {
+    check_expected(sock);
+    check_expected(id);
+
+    return mock();
+}
+
 int __wrap_OS_IsAllowedIP(__attribute__((unused)) keystore *keys, const char *srcip) {
     check_expected(srcip);
 

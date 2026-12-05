@@ -67,8 +67,8 @@ namespace indexer_client::detail::write
             }
             return true;
         }
-        static_assert(isJsonVerbatim(V1_GUARD_SOURCE) && isJsonVerbatim(PRESERVE_SOURCE) &&
-                          isJsonVerbatim(PRESERVE_VERSIONED_SOURCE),
+        static_assert(isJsonVerbatim(V1_GUARD_SOURCE) && isJsonVerbatim(SKIP_UNCHANGED_SOURCE) &&
+                          isJsonVerbatim(PRESERVE_SOURCE) && isJsonVerbatim(PRESERVE_VERSIONED_SOURCE),
                       "a script source would need JSON escaping");
 
         constexpr std::size_t MAX_PRESERVED_PATHS = 16;
@@ -335,7 +335,15 @@ namespace indexer_client::detail::write
             const auto& paths = op.mode.preservedPaths;
             if (op.mode.kind != WriteMode::Kind::ReplacePreserving)
             {
-                return paths.empty() ? std::string {} : std::string("mode: preservedPaths requires ReplacePreserving");
+                if (!paths.empty())
+                {
+                    return "mode: preservedPaths requires ReplacePreserving";
+                }
+                if (op.mode.kind == WriteMode::Kind::SkipUnchanged && op.kind != Op::Kind::IndexVersionedScript)
+                {
+                    return std::string("mode: SkipUnchanged applies to IndexVersionedScript, not ") + kindName(op.kind);
+                }
+                return {};
             }
             if (op.kind != Op::Kind::Index && op.kind != Op::Kind::IndexVersionedScript)
             {
@@ -643,7 +651,14 @@ namespace indexer_client::detail::write
         std::string_view source;
         if (scripted)
         {
-            source = !preserving ? V1_GUARD_SOURCE : versioned ? PRESERVE_VERSIONED_SOURCE : PRESERVE_SOURCE;
+            if (preserving)
+            {
+                source = versioned ? PRESERVE_VERSIONED_SOURCE : PRESERVE_SOURCE;
+            }
+            else
+            {
+                source = op.mode.kind == WriteMode::Kind::SkipUnchanged ? SKIP_UNCHANGED_SOURCE : V1_GUARD_SOURCE;
+            }
         }
 
         // Exact size first: one allocation for `head`. The kinds without a script keep only their action line in it

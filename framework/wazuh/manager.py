@@ -4,6 +4,7 @@
 
 import json
 import logging
+import re
 from os import remove
 from os.path import exists
 from secrets import token_hex
@@ -606,6 +607,13 @@ def get_basic_info() -> AffectedItemsWazuhResult:
     return result
 
 
+# What the configuration loader reads at most (MAX_XML_BYTES in manager_config).
+MANAGER_CONF_MAX_BYTES = 1024 * 1024
+
+# A placeholder of `_placeholder_masked_secrets`: token_hex(16), bounded so that a longer run is not cut into one.
+_PLACEHOLDER_REGEX = re.compile(r'(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])')
+
+
 def _placeholder_masked_secrets(new_conf: str, current_document: dict) -> tuple:
     """Replace every masked secret option of `new_conf` with a one-time placeholder, never with the secret itself.
 
@@ -676,6 +684,7 @@ def _restore_masked_secrets(new_conf: str, new_document: dict, placeholders: dic
         The text with the secret restored at its option and the mask everywhere else.
     """
     serialized = json.dumps(new_document)
+    replacements = {}
     for pointer, (value, tokens) in placeholders.items():
         parts = pointer.strip('/').split('/')
         parent = new_document
@@ -691,10 +700,14 @@ def _restore_masked_secrets(new_conf: str, new_document: dict, placeholders: dic
         else:
             raise WazuhError(1132, extra_message=f'{pointer}: a masked value is only restored at that option')
 
-        for token in tokens:
-            new_conf = new_conf.replace(token, value if token == restored else MASK_DEFAULT)
+        replacements.update({token: value if token == restored else MASK_DEFAULT for token in tokens})
 
-    return new_conf
+    if not replacements:
+        return new_conf
+
+    # One pass over the text whatever the number of placeholders. A placeholder is 32 hexadecimal characters, and
+    # any other run of them is left as written.
+    return _PLACEHOLDER_REGEX.sub(lambda match: replacements.get(match.group(0), match.group(0)), new_conf)
 
 
 @expose_resources(actions=['cluster:update_config'], resources=[f'node:id:{node_id}'])
@@ -730,6 +743,10 @@ def update_manager_conf(new_conf: str = None) -> AffectedItemsWazuhResult:
         # Check a configuration has been provided
         if not new_conf:
             raise WazuhError(1125)
+
+        # The loader refuses a larger file, so it is refused here before the text is scanned for masked secrets.
+        if len(new_conf.encode('utf-8', errors='surrogatepass')) > MANAGER_CONF_MAX_BYTES:
+            raise WazuhError(1130, extra_message=f'configuration file larger than {MANAGER_CONF_MAX_BYTES} bytes')
 
         # A secret sent back masked keeps the current value: the mask would not even pass the schema. It is parsed
         # behind a placeholder and restored only where the parser puts the option itself.

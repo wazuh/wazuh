@@ -75,13 +75,15 @@ static void wm_inventory_sync_server_log_config(const inventory_sync_server_conf
 
     mtdebug1(WM_INVENTORY_SYNC_SERVER_LOGTAG,
              "sync pipeline: sync_workers=%d, sync_queue_bytes=%lld, vd_feed_retry_after_seconds=%d, vd_workers=%d, "
-             "vd_scan_queue_slots=%d, max_sessions_per_agent=%d, vd_configured_enabled=%s",
+             "vd_scan_queue_slots=%d, max_sessions_per_agent=%d, session_metadata_budget_mb=%d, "
+             "vd_configured_enabled=%s",
              config->sync_workers,
              config->sync_queue_bytes,
              config->vd_feed_retry_after_seconds,
              config->vd_workers,
              config->vd_scan_queue_slots,
              config->max_sessions_per_agent,
+             config->session_metadata_budget_mb,
              config->vd_configured_enabled ? "yes" : "no");
 
     /* Split from the line above so the two indexer families stay visually distinct in the log, the
@@ -245,6 +247,12 @@ static void wm_inventory_sync_server_read_tunables(inventory_sync_server_config_
      * session being applied plus one re-send after such a timeout. */
     config->max_sessions_per_agent =
         getDefine_Int_default("wazuh_modules", "inventory_sync_server_max_sessions_per_agent", 1, 1024, 2);
+    /* What one session may make the server write as agent metadata: the Start strings and groups are
+     * copied into every upserted document, so the bytes of that metadata times the documents is
+     * bounded. In MiB, because the default (1 GiB) is at the edge of what an int option carries in
+     * bytes. */
+    config->session_metadata_budget_mb =
+        getDefine_Int_default("wazuh_modules", "inventory_sync_server_session_metadata_budget_mb", 1, 1048576, 1024);
 
     /* ---- Indexer connector tunables. Unlike the transport options above these carry real
      * ranges and defaults rather than the 0 sentinel, because they are forwarded to a shared

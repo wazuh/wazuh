@@ -507,25 +507,22 @@ namespace invsync
 
             // The ingestion route: everything past the strand-side validation runs on the
             // pipeline, or on the VD scan lane for vulnerability-detection data sessions.
-            m_httpServer->addRoute(invsync::endpoints::sync::method(),
-                                   invsync::endpoints::sync::path(),
-                                   invsync::endpoints::sync::makeHandler(invsync::endpoints::sync::Dependencies {
-                                       m_syncPipeline,
-                                       m_indexerConnectorSync,
-                                       clusterIdentity,
-                                       m_config.vd_feed_retry_after_seconds > 0 ? m_config.vd_feed_retry_after_seconds
-                                                                                : DEFAULT_VD_RETRY_AFTER_SECS,
-                                       m_vdScanLane,
-                                       m_vdScanner,
-                                       invsync::metrics::RequestCounters::make(*m_metricsManager),
-                                       // The shared helper, NOT a getOrCreateCounter with its own strings: the lane
-                                       // registers this counter too, and getOrCreate keeps only the first
-                                       // registration's metadata -- a second copy of the strings here would be dead
-                                       // text that silently drifts.
-                                       invsync::metrics::makeVdRetryAfterCounter(*m_metricsManager),
-                                       agentSessions,
-                                       agentBusyTotal}),
-                                   wazuh::uds_http::RouteOptions {wazuh::uds_http::RouteClass::Data});
+            m_httpServer->addRoute(
+                invsync::endpoints::sync::method(),
+                invsync::endpoints::sync::path(),
+                invsync::endpoints::sync::makeHandler(invsync::endpoints::sync::Dependencies {
+                    m_syncPipeline,
+                    m_indexerConnectorSync,
+                    clusterIdentity,
+                    m_vdScanLane,
+                    m_vdScanner,
+                    invsync::metrics::RequestCounters::make(*m_metricsManager),
+                    agentSessions,
+                    agentBusyTotal,
+                    m_config.session_metadata_budget_mb > 0
+                        ? static_cast<std::uint64_t>(m_config.session_metadata_budget_mb) * 1024U * 1024U
+                        : invsync::sync::DEFAULT_SESSION_METADATA_BUDGET_BYTES}),
+                wazuh::uds_http::RouteOptions {wazuh::uds_http::RouteClass::Data});
 
             // Reached through remoted's authenticated /stats and /config routes. Registered separately
             // rather than sharing one handler because their real payloads will diverge. DATA class
@@ -1852,9 +1849,10 @@ namespace invsync
         /// stop() AFTER both lanes joined: the lanes' wake-up listeners capture their `this`, so a
         /// registry surviving into the next cycle would hold dangling closures.
         std::shared_ptr<invsync::vd::AgentInFlightRegistry> m_agentRegistry;
-        /// The scan lane's seam over the vulnerability scanner; the endpoint's feed gate reads it.
+        /// The scan lane's seam over the vulnerability scanner: the lane checks the feed and scans
+        /// through it; the endpoint only checks that it is still there.
         std::shared_ptr<invsync::vd::IVdScanner> m_vdScanner;
-        /// The D22 scan lane for VD sessions: scan -> (ok) -> index -> respond.
+        /// The D22 scan lane for VD sessions: index -> feed and offset checks -> scan -> respond.
         std::shared_ptr<invsync::vd::VdScanLane> m_vdScanLane;
         /// This server's registration in the scanner's neutral coordination registry.
         std::shared_ptr<invsync::vd::ServerScanCoordinator> m_scanCoordinator;

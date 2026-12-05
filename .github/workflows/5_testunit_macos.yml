@@ -9,23 +9,24 @@ on:
       # never reads are taken out below.
       - "src/**"
       - ".github/workflows/5_testunit_macos.yml"
-      # Read by every configure (src/CMakeLists.txt:140, the VERSION define) and by `make deps`:
-      # src/Makefile:729 runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
-      # agent's indexer templates are downloaded from (src/Makefile:596-614)
+      # Read by every configure (src/CMakeLists.txt reads it into the VERSION define) and by `make deps`:
+      # `GIT_REFS_LIST` in src/Makefile runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
+      # agent's indexer templates are downloaded from (the `INDEXER_TEMPLATE_FILES` rules in src/Makefile)
       - "VERSION.json"
       - "tools/get_git_refs.sh"
-      # Manager-only trees: src/CMakeLists.txt:346-362 and src/wazuh_modules/CMakeLists.txt:97-102
-      # add them only when TARGET is not an agent. Their include/ directories stay: agent code
-      # compiles against them (shared/src/agent_op.c -> os_auth/include/auth.h,
+      # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
+      # src/wazuh_modules/CMakeLists.txt add them only when TARGET is not an agent. Their include/ directories
+      # stay: agent code compiles against them (shared/src/agent_op.c -> os_auth/include/auth.h,
       # shared/src/agent_validate_op.c -> wazuh_db/include/wdb.h, and
       # wazuh_modules/src/wm_{content_manager,inventory_sync_server,keystore_server,task_manager,
-      # vulnerability_scanner}.c, globbed for every target at wazuh_modules/CMakeLists.txt:110-119,
+      # vulnerability_scanner}.c, globbed for every target by WAZUH_MODULES_SRC in wazuh_modules/CMakeLists.txt,
       # -> each module's include/).
       - "!src/engine/**"
       - "!src/remoted/**"
-      # Except the two headers the remoted test wrappers include (agent_metadata_wrappers.h:14,
-      # netbuffer_wrappers.h:15 under src/unit_tests/wrappers/wazuh/remoted/), which TEST=1 compiles
-      # into libwazuh_test on Darwin too (src/shared/CMakeLists.txt:164-165, Darwin branch)
+      # Except the two headers the remoted test wrappers include (agent_metadata_wrappers.h,
+      # netbuffer_wrappers.h under src/unit_tests/wrappers/wazuh/remoted/), which TEST=1 compiles
+      # into libwazuh_test on Darwin too (WRAPPERS_WAZUH_REMOTED_SRC in src/shared/CMakeLists.txt, listed
+      # in its Darwin branch too)
       - "src/remoted/include/remoted.h"
       - "src/remoted/src/agent_metadata_db.h"
       - "!src/util/**"
@@ -49,7 +50,7 @@ on:
       - "src/wazuh_modules/task_manager/include/**"
       - "!src/wazuh_modules/vulnerability_scanner/**"
       - "src/wazuh_modules/vulnerability_scanner/include/**"
-      # Parsers src/config/CMakeLists.txt:46-55 removes from the agent's libconfig
+      # Parsers src/config/CMakeLists.txt removes from the agent's libconfig (`REMOVE_ITEM CONFIG_CORE_SRC`)
       - "!src/config/src/authd-config.c"
       - "!src/config/src/global-config.c"
       - "!src/config/src/indexer-config.c"
@@ -61,10 +62,11 @@ on:
       # Installer scripts (the manager's credential ladder included) and their shell suites:
       # neither make nor ctest reads src/init
       - "!src/init/**"
-      # Windows-only, never built for the macOS agent (src/CMakeLists.txt:340-342)
+      # Windows-only, never built for the macOS agent (add_subdirectory(win32) in src/CMakeLists.txt)
       - "!src/win32/**"
-      # Linux-only (src/syscheckd/CMakeLists.txt:124-127); its include/ is on every platform's
-      # include path (:44) and syscheckd sources include ebpf_whodata.h
+      # Linux-only (the Linux add_subdirectory("src/ebpf") in src/syscheckd/CMakeLists.txt); its
+      # include/ is on every platform's include path (its include_directories) and syscheckd sources
+      # include ebpf_whodata.h
       - "!src/syscheckd/src/ebpf/**"
       - "src/syscheckd/src/ebpf/include/**"
       # Inputs of the agent build tooling (src/build.py), never run here
@@ -73,7 +75,7 @@ on:
       - "!src/**/qa/**"
       # The cmocka project (src/unit_tests/CMakeLists.txt) is a separate configure tree this
       # workflow never builds; `make TEST=1` reads only the wrappers it compiles into libwazuh_test
-      # (src/shared/CMakeLists.txt:111-256) and the wrapper headers the sources include under
+      # (the `if(UNIT_TEST)` block of src/shared/CMakeLists.txt) and the wrapper headers the sources include under
       # WAZUH_UNIT_TESTING
       - "!src/unit_tests/**"
       - "src/unit_tests/wrappers/**"

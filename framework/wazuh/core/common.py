@@ -4,13 +4,14 @@
 
 import json
 import os
+from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from functools import lru_cache, wraps
 from grp import getgrnam
 from multiprocessing import Value
 from pwd import getpwnam
-from typing import Any, Dict
+from typing import Any, Callable, Dict
 
 
 # ===================================================== Functions ======================================================
@@ -69,6 +70,44 @@ def wazuh_gid() -> int:
     return getgrnam(GROUP_NAME).gr_gid if globals()['_WAZUH_GID'] is None else globals()['_WAZUH_GID']
 
 
+def drop_privileges():
+    """Run as the wazuh user and group when started as root.
+
+    The wazuh group can write most of the installation directory, the cluster local socket included, so root
+    would follow a symbolic link planted there or obey whoever serves that socket.
+    """
+    if os.geteuid() != 0:
+        return
+
+    os.setgroups([])
+    os.setgid(wazuh_gid())
+    os.setuid(wazuh_uid())
+
+
+@contextmanager
+def as_wazuh_user():
+    """Run the block with the wazuh user and group as effective ids when the process is root, and restore its own
+    ids afterwards.
+
+    For a root process that has to work by path in a directory the wazuh group can write: whatever was planted
+    there then reaches nothing the wazuh user could not reach already.
+    """
+    if os.geteuid() != 0:
+        yield
+        return
+
+    egid, groups = os.getegid(), os.getgroups()
+    try:
+        os.setgroups([])
+        os.setegid(wazuh_gid())
+        os.seteuid(wazuh_uid())
+        yield
+    finally:
+        os.seteuid(0)
+        os.setegid(egid)
+        os.setgroups(groups)
+
+
 def context_cached(key: str = '') -> Any:
     """Save the result of the decorated function in a cache.
 
@@ -120,6 +159,8 @@ broadcast: ContextVar[bool] = ContextVar('broadcast', default=False)
 cluster_nodes: ContextVar[list] = ContextVar('cluster_nodes', default=list())
 origin_module: ContextVar[str] = ContextVar('origin_module', default='framework')
 mp_pools: ContextVar[Dict] = ContextVar('mp_pools',default={})
+# How to build again each pool of `mp_pools` that can be replaced once it breaks: {pool name: callable returning it}.
+mp_pool_factories: Dict[str, Callable] = {}
 _context_cache = dict()
 
 

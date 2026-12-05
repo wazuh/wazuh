@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "indexer_client/chunking.hpp"
 #include "writeFixture.hpp"
 
 using namespace write_component;
@@ -105,6 +106,12 @@ namespace
         op.id = std::move(id);
         op.body = std::move(data);
         op.version = std::move(version);
+        return op;
+    }
+
+    ic::Op skippingUnchanged(ic::Op op)
+    {
+        op.mode.kind = ic::WriteMode::Kind::SkipUnchanged;
         return op;
     }
 
@@ -506,6 +513,36 @@ namespace
     }
 } // namespace
 
+// IndexVersionedScript + SkipUnchanged: the versioned update with the other source, byte for byte, inside the frame
+// bound the consumers size their chunks with.
+TEST_F(WriteTest, EncodingSkipUnchanged)
+{
+    const std::string doc = R"({"agent":{"id":"001"},"state":{"document_version":7}})";
+    const std::string guard =
+        "if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= "
+        "params.doc_version) { ctx._source = params.doc } else { ctx.op = 'none' }";
+    const std::string skip =
+        "if (ctx.op == 'create') { ctx._source = params.doc } else if (ctx._source?.state?.document_version == null "
+        "|| ctx._source.state.document_version <= params.doc_version) { if (ctx._source.state?.document_version != "
+        "params.doc.state?.document_version || !ctx._source.equals(params.doc)) { ctx._source = params.doc } else { "
+        "ctx.op = 'none' } } else { ctx.op = 'none' }";
+    ASSERT_EQ(std::string(wr::SKIP_UNCHANGED_SOURCE), skip);
+
+    auto expected = v1ScriptedUpdate("wazuh-states-a", "001_x", "42", doc);
+    const auto at = expected.find(guard);
+    ASSERT_NE(at, std::string::npos);
+    expected.replace(at, guard.size(), skip);
+
+    const auto op = skippingUnchanged(make(ic::Op::Kind::IndexVersionedScript, "wazuh-states-a", "001_x", doc, "42"));
+    const auto charge = ic::estimateCharge(op, 0);
+    auto copy = op;
+    const auto encoded = wr::encode(std::move(copy), ic::ConflictPolicy {});
+    ASSERT_TRUE(encoded.ok()) << encoded.reason;
+    EXPECT_EQ(wireOf(encoded.value), expected);
+    EXPECT_EQ(encoded.value.wire(), expected.size());
+    EXPECT_GE(charge, expected.size()) << "CHUNK_VERSIONED_FRAME_BYTES covers the longer source";
+}
+
 // Only an update action carries retry_on_conflict, and only with an effective Retry: IndexVersionedScript +
 // Retry{5} ⇒ `…"_id":"x","retry_on_conflict":5}}`; with Success the line is the plain one (v1 parity); Index,
 // IndexAutoId, IndexDataStream and Delete + Retry keep their line. Through submit, the op's onConflict overrides the
@@ -700,6 +737,9 @@ TEST_F(WriteTest, EncodingPreservingRejects)
          {},
          "mode:"},
         {"Replace with paths", replaceWithPaths, {}, "mode:"},
+        {"SkipUnchanged + Index", skippingUnchanged(index), {}, "mode:"},
+        {"SkipUnchanged + Delete", skippingUnchanged(make(ic::Op::Kind::Delete, "i", "1", "")), {}, "mode:"},
+        {"SkipUnchanged with paths", skippingUnchanged(replaceWithPaths), {}, "mode:"},
         {"no paths", preserving(index, {}), {}, "mode:"},
         {"17 paths", preserving(index, seventeen), {}, "mode:"},
         {"empty path", preserving(index, {""}), {}, "mode:"},

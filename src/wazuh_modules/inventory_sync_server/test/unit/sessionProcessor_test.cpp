@@ -11,6 +11,8 @@
 #include "sync/sessionProcessor.hpp"
 
 #include "common/jsonNestingDepth.hpp"
+#include "common/metricNames.hpp"
+#include "common/utf8.hpp"
 #include "sync/fullSessionValidator.hpp"
 #include "testIndexerConnectorFakes.hpp"
 #include "testSessionBuilder.hpp"
@@ -19,12 +21,14 @@
 #include "wazuhCommon.hpp"
 
 #include <json.hpp>
+#include <wazuh_metrics/manager.hpp>
 
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -141,7 +145,32 @@ TEST_F(SessionProcessorTest, StagesUpsertsAndDeletesWithTheHistoricalIdAndOverla
     EXPECT_EQ("bulkDelete", std::get<0>(ops[2]));
     EXPECT_EQ("test-cluster_001_doc-3", std::get<1>(ops[2]));
 
+    // Without an explicit choice, the versioned write stores identical documents again.
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              events->unchangedModes());
+
     EXPECT_EQ(0, events->m_syncFlushes.load()) << "staging must not flush; the batch owns the flush";
+}
+
+TEST_F(SessionProcessorTest, TheUnchangedDocumentChoiceReachesEveryVersionedWrite)
+{
+    ValueSpec first;
+    first.id = "doc-1";
+    first.version = 3;
+    ValueSpec second = first;
+    second.id = "doc-2";
+    ValueSpec unversioned;
+    unversioned.id = "doc-3";
+
+    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {first, second, unversioned}));
+    const auto outcome = processor.stageBulk(prepared.session, connector, invsync::indexer::UnchangedDocument::Skip);
+
+    EXPECT_EQ(200, outcome.status);
+    ASSERT_EQ(3U, events->syncOps().size());
+    // The unversioned value is a plain index operation, which has no choice to make.
+    EXPECT_EQ((std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Skip,
+                                                                 invsync::indexer::UnchangedDocument::Skip}),
+              events->unchangedModes());
 }
 
 TEST_F(SessionProcessorTest, PerDocumentProblemsAreSkippedNotFailed)
@@ -259,6 +288,59 @@ TEST_F(SessionProcessorTest, DocumentIdsOverTheIndexerLimitAreSkipped)
     ASSERT_EQ(1U, ops.size()) << "only the _id that fits may reach the bulk";
     EXPECT_EQ(prefix + atTheLimit.id, std::get<1>(ops[0]));
     EXPECT_EQ(512U, std::get<1>(ops[0]).size());
+}
+
+/**
+ * D36: the id reaches the bulk action line escaped but not validated, and the indexer refuses a
+ * request that is not UTF-8. Skipped like any other bad document, upsert or delete, so it never
+ * reaches the group commit it would fail.
+ */
+TEST_F(SessionProcessorTest, DocumentIdsThatAreNotUtf8AreSkipped)
+{
+    ValueSpec valid;
+    valid.id = "pkg-\xC3\xB1-1"; // U+00F1, two bytes
+    ValueSpec stray;
+    stray.id = "pkg-\xFF-2";
+    ValueSpec deleteTruncated;
+    deleteTruncated.operation = invsync::schema::fb::Operation_Delete;
+    deleteTruncated.id = "pkg-\xE2\x82"; // a three-byte sequence cut short
+
+    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {valid, stray, deleteTruncated}));
+    const auto outcome = processor.stageBulk(prepared.session, connector);
+
+    EXPECT_EQ(200, outcome.status);
+    EXPECT_TRUE(outcome.staged);
+    const auto ops = events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "only the id the indexer can parse may reach the bulk";
+    EXPECT_EQ("test-cluster_001_" + valid.id, std::get<1>(ops[0]));
+}
+
+/// D36: the predicate is RFC 3629, the rule the indexer's parser applies.
+TEST(Utf8Test, AcceptsWellFormedTextAndNothingElse)
+{
+    using invsync::common::isValidUtf8;
+    using namespace std::string_view_literals;
+
+    EXPECT_TRUE(isValidUtf8(""sv));
+    EXPECT_TRUE(isValidUtf8("plain ascii"sv));
+    EXPECT_TRUE(isValidUtf8("a\0b"sv)) << "a NUL is a code point, not an end";
+    EXPECT_TRUE(isValidUtf8("\xC2\x80"sv)) << "U+0080, the first two-byte code point";
+    EXPECT_TRUE(isValidUtf8("\xE0\xA0\x80"sv)) << "U+0800, the first three-byte code point";
+    EXPECT_TRUE(isValidUtf8("\xED\x9F\xBF"sv)) << "U+D7FF, the last before the surrogates";
+    EXPECT_TRUE(isValidUtf8("\xEE\x80\x80"sv)) << "U+E000, the first after them";
+    EXPECT_TRUE(isValidUtf8("\xF0\x90\x80\x80"sv)) << "U+10000, the first four-byte code point";
+    EXPECT_TRUE(isValidUtf8("\xF4\x8F\xBF\xBF"sv)) << "U+10FFFF, the last code point";
+
+    EXPECT_FALSE(isValidUtf8("\x80"sv)) << "a continuation byte with no lead";
+    EXPECT_FALSE(isValidUtf8("\xC0\xAF"sv)) << "overlong '/'";
+    EXPECT_FALSE(isValidUtf8("\xC1\xBF"sv)) << "overlong";
+    EXPECT_FALSE(isValidUtf8("\xE0\x9F\xBF"sv)) << "overlong three-byte form";
+    EXPECT_FALSE(isValidUtf8("\xED\xA0\x80"sv)) << "U+D800, a surrogate";
+    EXPECT_FALSE(isValidUtf8("\xF0\x8F\xBF\xBF"sv)) << "overlong four-byte form";
+    EXPECT_FALSE(isValidUtf8("\xF4\x90\x80\x80"sv)) << "above U+10FFFF";
+    EXPECT_FALSE(isValidUtf8("\xF5\x80\x80\x80"sv)) << "a lead byte that never occurs";
+    EXPECT_FALSE(isValidUtf8("ab\xE2\x82"sv)) << "a sequence cut short at the end";
+    EXPECT_FALSE(isValidUtf8("\xE2\x28\xA1"sv)) << "a lead followed by ASCII";
 }
 
 /**

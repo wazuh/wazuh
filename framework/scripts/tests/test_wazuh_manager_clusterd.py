@@ -459,6 +459,46 @@ def test_fix_cluster_log_ownership(cluster_log_home):
     assert log.read_text() == 'previous\n'
 
 
+def test_fix_cluster_log_ownership_of_another_user(cluster_log_home, capsys):
+    """Check that a cluster.log that belongs neither to this user nor to wazuh-manager is left as it is, and that
+    the start is refused naming the file and its owner."""
+    import os
+    from wazuh.core import common
+
+    log = cluster_log_home / 'logs' / 'cluster.log'
+    log.write_text('previous\n')
+    os.chmod(log, 0o600)
+
+    with patch.object(common, 'wazuh_uid', return_value=os.getuid() + 1), \
+            patch('os.geteuid', return_value=os.getuid() + 2), \
+            patch('os.fchown') as fchown, patch('os.fchmod') as fchmod:
+        with pytest.raises(SystemExit) as exit_info:
+            wazuh_manager_clusterd.fix_cluster_log_ownership()
+
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err == ('Error when trying to start the Wazuh cluster. Refusing a log file that '
+                                       f'belongs to another user (uid {os.getuid()}): {log}\n')
+    fchown.assert_not_called()
+    fchmod.assert_not_called()
+    assert os.stat(log).st_mode & 0o7777 == 0o600
+
+
+def test_fix_cluster_log_ownership_left_by_this_user(cluster_log_home):
+    """Check that a cluster.log this user left is given to wazuh-manager through its descriptor."""
+    import os
+    from wazuh.core import common
+
+    log = cluster_log_home / 'logs' / 'cluster.log'
+    log.write_text('previous\n')
+
+    with patch.object(common, 'wazuh_uid', return_value=os.getuid() + 1), patch('os.fchown') as fchown:
+        wazuh_manager_clusterd.fix_cluster_log_ownership()
+
+    fchown.assert_called_once()
+    assert fchown.call_args.args[1:] == (os.getuid() + 1, os.getgid())
+    assert os.stat(log).st_mode & 0o7777 == 0o660
+
+
 def test_fix_cluster_log_ownership_missing(cluster_log_home):
     """Check that a missing cluster.log is not created."""
     wazuh_manager_clusterd.fix_cluster_log_ownership()

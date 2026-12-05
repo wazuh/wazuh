@@ -499,7 +499,8 @@ namespace invsync::indexer
                    std::string_view id,
                    std::string_view index,
                    std::string_view data,
-                   std::string_view version)
+                   std::string_view version,
+                   UnchangedDocument unchanged = UnchangedDocument::Write)
         {
             const auto session = currentSession();
             if (sessions[session].ignoring)
@@ -553,6 +554,10 @@ namespace invsync::indexer
                     retry.kind = indexer_client::ConflictPolicy::Kind::Retry;
                     retry.retryOnConflict = UPDATE_RETRY_ON_CONFLICT;
                     op.onConflict = retry;
+                    if (unchanged == UnchangedDocument::Skip)
+                    {
+                        op.mode.kind = indexer_client::WriteMode::Kind::SkipUnchanged;
+                    }
                 }
                 return op;
             };
@@ -818,9 +823,10 @@ namespace invsync::indexer
     void IndexerClientSyncAdapter::bulkIndex(std::string_view id,
                                              std::string_view index,
                                              std::string_view data,
-                                             std::string_view version)
+                                             std::string_view version,
+                                             UnchangedDocument unchanged)
     {
-        m_impl->stage(indexer_client::Op::Kind::IndexVersionedScript, id, index, data, version);
+        m_impl->stage(indexer_client::Op::Kind::IndexVersionedScript, id, index, data, version, unchanged);
     }
 
     void IndexerClientSyncAdapter::bulkDelete(std::string_view id, std::string_view index)

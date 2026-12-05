@@ -38,7 +38,7 @@ TEST(IndexerSyncSeamTest, EverySeamMethodIsObservableThroughTheInterface)
     IIndexerConnectorSync& seam = fake;
 
     seam.bulkIndex("id-1", "idx-a", R"({"k":1})");
-    seam.bulkIndex("id-2", "idx-a", "{}", "7");
+    seam.bulkIndex("id-2", "idx-a", "{}", "7", invsync::indexer::UnchangedDocument::Skip);
     seam.bulkDelete("id-3", "idx-b");
     seam.deleteByQuery("idx-b", "001", "cluster01");
     seam.executeUpdateByQuery({"idx-a", "idx-b"}, nlohmann::json {{"query", "q"}});

@@ -2,8 +2,11 @@
 #ifndef _API_EVENT_NDJSONPARSER_HPP
 #define _API_EVENT_NDJSONPARSER_HPP
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string_view>
@@ -35,6 +38,37 @@ inline const std::function<int64_t()>& defaultReceptionStamp()
 }
 
 constexpr auto PARSER_ERROR_MSG = "NDJson parser error, {}";
+
+/**
+ * @brief Limits of one batch. Zero means unlimited.
+ */
+struct BatchLimits
+{
+    std::size_t maxEvents {0};     ///< Events (`E ` lines) a batch may carry; a batch over it is refused whole.
+    std::size_t maxEventBytes {0}; ///< Bytes of one event as received; a larger event is skipped.
+};
+
+/**
+ * @brief A batch with more events than BatchLimits::maxEvents: the producer must split it.
+ *
+ * Its own type because the answer differs from a malformed batch: 413, which producers split and resend, instead
+ * of 400, which they do not retry.
+ */
+class BatchTooLarge : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
+
+/**
+ * @brief What parseNDJson() did with the events of a batch.
+ */
+struct ParseStats
+{
+    std::size_t queued {0};    ///< Events handed to the hook.
+    std::size_t empty {0};     ///< `E ` lines without an event, skipped.
+    std::size_t oversized {0}; ///< Events over BatchLimits::maxEventBytes, skipped.
+};
 
 /**
  * @brief Strip continuation-line indentation from raw event text.
@@ -84,13 +118,19 @@ inline std::string unindentContinuation(std::string_view indented)
  * @param agentMetadataCache Header cache (required).
  * @param stamp Called once per event, inside the hook branch, to obtain receivedAtNs; defaults to the shared
  * reception clock. Tests inject a controlled value.
+ * @param limits Events per batch and bytes per event. A batch with more events than allowed throws before the hook
+ * sees any of them (BatchTooLarge), so nothing of it is queued; an event over the byte limit and an `E ` line without
+ * an event are skipped and counted, and the rest of the batch is processed.
+ * @return How many events went to the hook and how many were skipped, by reason.
  */
-inline void parseNDJson(std::string_view batch,
-                        std::string_view trustedAgentId,
-                        const EventHook& hook,
-                        const std::shared_ptr<agentcache::AgentMetadataCache>& agentMetadataCache,
-                        const std::function<int64_t()>& stamp = defaultReceptionStamp())
+inline ParseStats parseNDJson(std::string_view batch,
+                              std::string_view trustedAgentId,
+                              const EventHook& hook,
+                              const std::shared_ptr<agentcache::AgentMetadataCache>& agentMetadataCache,
+                              const std::function<int64_t()>& stamp = defaultReceptionStamp(),
+                              const BatchLimits& limits = {})
 {
+    ParseStats stats;
     if (!agentMetadataCache)
     {
         throw std::runtime_error {"Agent metadata cache is not initialized"};
@@ -115,7 +155,28 @@ inline void parseNDJson(std::string_view batch,
         }
 
         std::string_view headerJson = headerLine.substr(2);
+
+        // The events are counted before the header is parsed or anything is queued. Every event starts at a
+        // "\nE " marker (the first one included: its newline is the header's or a blank line's), so the markers
+        // bound the events from above.
+        if (limits.maxEvents != 0)
+        {
+            std::size_t events = 0;
+            for (auto marker = batch.find(EVENT_MARKER, firstNewline); marker != std::string_view::npos;
+                 marker = batch.find(EVENT_MARKER, marker + EVENT_MARKER.size()))
+            {
+                if (++events > limits.maxEvents)
+                {
+                    throw BatchTooLarge {fmt::format(
+                        PARSER_ERROR_MSG, fmt::format("the batch carries more than {} events", limits.maxEvents))};
+                }
+            }
+        }
+
         auto header = agentMetadataCache->getOrParse(trustedAgentId, headerJson).first;
+        // What every event of the batch is charged for the header it keeps alive.
+        const auto headerBytes =
+            static_cast<uint32_t>(std::min<std::size_t>(headerJson.size(), std::numeric_limits<uint32_t>::max()));
 
         // ---- Parse events using "\nE " as delimiter ----
         std::size_t pos = firstNewline + NEWLINE_SIZE;
@@ -153,16 +214,30 @@ inline void parseNDJson(std::string_view batch,
 
             std::string_view rawEvent = batch.substr(eventStart, eventEnd - eventStart);
 
-            if (hook)
+            if (rawEvent.empty())
+            {
+                // Nothing to process: it must not take a place in the queue.
+                ++stats.empty;
+            }
+            else if (limits.maxEventBytes != 0 && rawEvent.size() > limits.maxEventBytes)
+            {
+                ++stats.oversized;
+            }
+            else if (hook)
             {
                 // Remove continuation-line indentation added by the sender; stamp once per event, in batch order
-                IngestEvent ingestEvent {header, unindentContinuation(rawEvent), stamp()};
+                IngestEvent ingestEvent {header, unindentContinuation(rawEvent), stamp(), headerBytes};
                 hook(std::move(ingestEvent));
+                ++stats.queued;
             }
 
             // Move to next event position
             pos = (nextEventPos != std::string_view::npos) ? (nextEventPos + NEWLINE_SIZE) : batch.size();
         }
+    }
+    catch (const BatchTooLarge&)
+    {
+        throw;
     }
     catch (const agentcache::IdentityError& ex)
     {
@@ -172,6 +247,7 @@ inline void parseNDJson(std::string_view batch,
     {
         throw std::runtime_error {fmt::format(PARSER_ERROR_MSG, ex.what())};
     }
+    return stats;
 }
 
 } // namespace api::event::protocol

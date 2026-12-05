@@ -53,18 +53,57 @@ SERVICE_RECOVERY_FUNCS = frozenset({
     ('wazuh.manager', 'reload'),
 })
 
+def new_authentication_pool() -> ProcessPoolExecutor:
+    """Build the pool that runs the authentication functions."""
+    return ProcessPoolExecutor(
+        max_workers=aconf.api_conf['authentication_pool_size'],
+        initializer=partial(spawn_process_pool_worker, API_AUTHENTICATION_PROCESS)
+    )
+
+
 node_info = wazuh.core.cluster.cluster.get_node()
 pools = common.mp_pools.get()
 if node_info['type'] == 'master':
     # Suppress exception when the user running Wazuh cannot access /dev/shm.
     with contextlib.suppress(FileNotFoundError, PermissionError):
-        pools.update({'authentication_pool': ProcessPoolExecutor(
-            max_workers=aconf.api_conf['authentication_pool_size'],
-            initializer=partial(spawn_process_pool_worker, API_AUTHENTICATION_PROCESS)
-        )})
+        pools.update({'authentication_pool': new_authentication_pool()})
+        common.mp_pool_factories['authentication_pool'] = new_authentication_pool
 
 
-SECRET_PARAMETERS = frozenset({'password', 'new_conf', 'key', 'key_hash', 'bearer', 'secret', 'token'})
+def replace_broken_pool(broken) -> bool:
+    """Put a new pool where `broken` is registered, so the requests that follow do not find it.
+
+    A process pool is unusable for good once one of its workers dies. The pool is replaced only while it is still
+    the registered one: of several requests that fail on the same pool, the first replaces it and the rest find the
+    new one in place.
+
+    Parameters
+    ----------
+    broken : concurrent.futures.Executor
+        The pool that raised BrokenProcessPool.
+
+    Returns
+    -------
+    bool
+        True if a new pool was registered by this call.
+    """
+    for name, pool in pools.items():
+        if pool is not broken:
+            continue
+        factory = common.mp_pool_factories.get(name)
+        if factory is None:
+            return False
+        try:
+            pools[name] = factory()
+        except OSError:
+            return False
+        broken.shutdown(wait=False, cancel_futures=True)
+        return True
+
+    return False
+
+
+SECRET_PARAMETERS = frozenset({'password', 'new_conf', 'file_data', 'key', 'key_hash', 'bearer', 'secret', 'token'})
 
 
 def redact_secrets(value):
@@ -298,6 +337,11 @@ class DistributedAPI:
 
         return data
 
+    def replace_pool(self, pool):
+        """Replace the pool a request has just found broken and log it. The request itself still fails."""
+        if pool is not None and replace_broken_pool(pool):
+            self.logger.warning('A process pool of the API stopped working and was created again.')
+
     async def execute_local_request(self) -> str:
         """Execute an API request locally.
 
@@ -319,6 +363,7 @@ class DistributedAPI:
             if self.local_client_arg is not None:
                 lc = local_client.LocalClient()
                 self.f_kwargs[self.local_client_arg] = lc
+            pool = None
             try:
                 if self.is_async:
                     task = self.run_local(self.f, self.f_kwargs, self.rbac_permissions, self.broadcasting,
@@ -345,10 +390,12 @@ class DistributedAPI:
                 except OperationalError as exc:
                     raise exception.WazuhInternalError(2008, extra_message=str(exc.orig))
                 except process.BrokenProcessPool:
+                    self.replace_pool(pool)
                     raise exception.WazuhInternalError(901)
             except json.decoder.JSONDecodeError:
                 raise exception.WazuhInternalError(3036)
             except process.BrokenProcessPool:
+                self.replace_pool(pool)
                 raise exception.WazuhInternalError(900)
 
             self.debug_log(f"Time calculating request ({self.f.__name__}) result: {time.time() - before:.3f}s")
@@ -857,6 +904,35 @@ class SendSyncRequestQueue(WazuhRequestQueue):
         if self.server.configuration['node_type'] == 'master':
             await self.server.tasks_event.wait()
 
+    @staticmethod
+    def request_timeout(request: dict, default: float) -> float:
+        """Get how long to wait for the daemon's answer to a request.
+
+        An enrollment carries `deadline_ms`, the instant (milliseconds since the epoch) after which authd discards
+        it instead of applying it. Waiting until then and no longer is what keeps the worker's resend of a request
+        the master gave up on from enrolling the agent twice: the resend carries the same deadline.
+
+        Parameters
+        ----------
+        request : dict
+            SendSync request.
+        default : float
+            Seconds to wait for a request without a deadline. No request waits longer.
+
+        Returns
+        -------
+        float
+            Seconds to wait.
+        """
+        try:
+            deadline_ms = request['message']['arguments']['deadline_ms']
+            if type(deadline_ms) in (int, float) and deadline_ms > 0:  # authd reads anything else as no deadline
+                # At least 1 second, so that authd itself answers an expired request with its own error.
+                return min(default, max(deadline_ms / 1000 - time.time(), 1))
+        except (KeyError, TypeError, OverflowError):
+            pass
+        return default
+
     async def process(self, raw_request: str):
         parsed = self.split_request(raw_request)
         if parsed is None:
@@ -878,7 +954,8 @@ class SendSyncRequestQueue(WazuhRequestQueue):
         try:
             request = json.loads(request, object_hook=c_common.as_wazuh_object)
             self.logger.debug(f"Receiving SendSync request ({request['daemon_name']}) from {names[0]} ({names[1]})")
-            result = await wazuh_sendsync(**request)
+            result = await wazuh_sendsync(**request, timeout=self.request_timeout(
+                request, self.server.cluster_items['intervals']['communication']['timeout_sendsync_request']))
             task_id = await node.send_string(result.encode())
         except Exception as e:
             # The daemon only, never the message: an enrollment forwarded to authd carries the agent's

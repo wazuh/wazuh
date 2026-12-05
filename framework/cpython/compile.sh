@@ -149,7 +149,6 @@ record_toolchain() {
         echo "gcc: $(gcc --version 2>/dev/null | head -n1)"
         echo "python3: $(python3 --version 2>&1)"
         echo "pip: $(python3 -m pip --version 2>/dev/null)"
-        echo "piprepo: $(python3 -m pip show piprepo 2>/dev/null | sed -n 's/^Version: //p')"
     } > "$OUTPUT_DIR/toolchain.txt"
 }
 
@@ -163,8 +162,6 @@ download_wheels() {
     mkdir -p "$CPYTHON_DIR/Dependencies"
     # Download wheels
     python3 -m pip download --requirement "$WAZUH_ROOT_DIR/framework/requirements.txt"  --no-deps --dest "$CPYTHON_DIR/Dependencies"  --python-version "$PYTHON_VERSION" --no-cache-dir
-    # Create index
-    python3 -m pip install piprepo && piprepo build "$CPYTHON_DIR/Dependencies"
 }
 
 parse_args() {

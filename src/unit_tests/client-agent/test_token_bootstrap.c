@@ -2501,9 +2501,9 @@ static void test_enroll_transport_failure_stays_transient_and_is_reported(void *
     os_free(token);
 }
 
-/* The retry after a timed-out /enroll that the manager applied anyway: the duplicate is still
- * permanent, as before, but the log names the probable cause instead of a bare "duplicate agent". */
-static void test_enroll_duplicate_after_a_timeout_names_the_cause_and_stays_permanent(void **state) {
+/* The retry after a timed-out /enroll that the manager applied anyway: the duplicate is a refusal
+ * the bootstrap retries, and the log names the probable cause instead of a bare "duplicate agent". */
+static void test_enroll_duplicate_after_a_timeout_names_the_cause_and_is_retried(void **state) {
     (void) state;
     w_token_enroll_opts_t opts = {0};
     w_token_enroll_report_t report;
@@ -2536,6 +2536,119 @@ static void test_enroll_duplicate_after_a_timeout_names_the_cause_and_stays_perm
     assert_int_equal(report.http_code, 409);
     assert_false(report.transient);
     assert_false(report.pending);
+    assert_true(report.refused);
+
+    os_free(token);
+}
+
+#define KEYLESS_LOST_REGISTRATION_MSG \
+    "Enrollment was refused as a duplicate after an earlier attempt in this start timed out or got no " \
+    "answer. The manager most likely registered this agent from that attempt, unless another agent " \
+    "already uses this name or address. The agent keeps retrying; if the agent the manager lists under " \
+    "this name has never connected, delete it so a retry can succeed."
+
+/* A timed-out attempt with a token without a key, then a duplicate. */
+static void token_enroll_keyless_timeout_then_duplicate(const char *retry_name, const char *expected) {
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, false, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+    g_enroll_transport_error = "(28) Operation timed out";
+    g_enroll_request_sent = true;
+
+    will_return(__wrap_hc_enroll, 0L);
+    will_return(__wrap_hc_enroll, NULL);
+    will_return(__wrap_hc_enroll, 0);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__merror, formatted_msg);
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_true(report.transient);
+    assert_string_equal(g_enroll_request.enroll_kid, "");
+
+    os_free(agt->enrollment.agent_name);
+    os_strdup(retry_name, agt->enrollment.agent_name);
+
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_string(__wrap__merror, formatted_msg, expected);
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_int_equal(report.http_code, 409);
+    assert_false(report.transient);
+    assert_true(report.refused);
+    assert_string_equal(g_enroll_request.enroll_kid, "");
+
+    os_free(token);
+}
+
+/* Without a key the request carries no kid, so the attempt is tied to the name it requested. */
+static void test_enroll_credential_less_duplicate_after_a_timeout_names_the_cause(void **state) {
+    (void) state;
+    token_enroll_keyless_timeout_then_duplicate("test-agent", KEYLESS_LOST_REGISTRATION_MSG);
+}
+
+static void test_enroll_credential_less_duplicate_for_another_name_stays_generic(void **state) {
+    (void) state;
+    token_enroll_keyless_timeout_then_duplicate("other-agent",
+                                                "Enrollment rejected by the manager: duplicate agent. Duplicate name");
+}
+
+static void test_enroll_credential_less_duplicate_without_a_timeout_stays_generic(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, false, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: duplicate agent. Duplicate name");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_true(report.refused);
+
+    os_free(token);
+}
+
+/* The manager applied the attempt but its answer could not be read: the explanation says so. */
+static void test_enroll_unusable_200_then_duplicate_names_the_unreadable_answer(void **state) {
+    (void) state;
+    w_token_enroll_opts_t opts = {0};
+    w_token_enroll_report_t report;
+    char *token = make_token(false, true, "FAKE-EMBEDDED-CA");
+
+    opts.token_text = token;
+    opts.uid = -1;
+    opts.gid = -1;
+
+    will_return(__wrap_hc_enroll, 200L);
+    will_return(__wrap_hc_enroll, "not json");
+    will_return(__wrap_hc_enroll, 1);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_any_always(__wrap__minfo, formatted_msg);
+    expect_string(__wrap__merror, formatted_msg, "Enrollment response is not valid JSON.");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_STORE);
+
+    will_return(__wrap_hc_enroll, 409L);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment was refused as a duplicate after an earlier attempt in this start got an "
+                  "answer from the manager that could not be read. The manager most likely registered "
+                  "this agent from that attempt. The agent keeps retrying with the same enrollment token; "
+                  "delete the agent on the manager so a retry can succeed.");
+    assert_int_equal(w_agent_token_enroll(&opts, &report), W_TOKEN_ENROLL_ERR_ENROLL);
+    assert_true(report.refused);
 
     os_free(token);
 }
@@ -3588,7 +3701,15 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_enroll_flat_403_reason_reaches_the_report, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_enroll_transport_failure_stays_transient_and_is_reported,
                                         setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_enroll_duplicate_after_a_timeout_names_the_cause_and_stays_permanent,
+        cmocka_unit_test_setup_teardown(test_enroll_duplicate_after_a_timeout_names_the_cause_and_is_retried,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_credential_less_duplicate_after_a_timeout_names_the_cause,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_credential_less_duplicate_for_another_name_stays_generic,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_credential_less_duplicate_without_a_timeout_stays_generic,
+                                        setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_enroll_unusable_200_then_duplicate_names_the_unreadable_answer,
                                         setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_enroll_duplicate_without_a_timeout_stays_generic,
                                         setup_test, teardown_test),

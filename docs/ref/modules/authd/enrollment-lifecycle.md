@@ -309,13 +309,48 @@ remoted owns no enrollment business logic. It validates the body — `name`, `ve
 — resolves the source IP, and sends an `add` over `queue/sockets/auth.sock`:
 
 ```json
-{"function":"add","arguments":{"name":"…","ip":"…","groups":"…","key_hash":"…","token_id":"…","source":"…"}}
+{"function":"add","arguments":{"name":"…","ip":"…","groups":"…","key_hash":"…","token_id":"…","source":"…","deadline_ms":1763385600000}}
 ```
 
 `source` is the agent's peer address, used only in authd's log line. `force`, `id` and a raw `key` are **never** sent by this route, even though the socket accepts all
 three. Fresh enrollment gets an auto-assigned id and a manager-generated key; re-enrollment instead
 sends `reenroll: {kid, bearer}` and keeps the id named there. A worker ignores a socket caller's
 `force` override and uses the master's policy.
+
+### The deadline remoted stamps
+
+`deadline_ms` is the instant — absolute, milliseconds since the Unix epoch — **after which remoted
+can no longer deliver authd's answer to the agent**. It is what lets authd refuse work nobody can
+receive instead of applying it blind, and it is the whole mechanism behind the recovery note at
+[Step 10](#recovering-an-agent-whose-enrollment-answer-was-lost).
+
+It is computed once an `authd` worker thread of remoted has picked the request off its enrollment
+queue **and connected to authd's socket**, not when the request arrived and not when it was dequeued,
+because from that instant the only wait left is the reply:
+
+```
+deadline_ms = min( connected + remoted.authd_response_timeout ,
+                   arrival   + remoted.http_request_timeout )
+```
+
+- The **first** term is the one that fires at shipped defaults: **5 s on the master**, **15 s on a
+  worker** (`remoted.authd_response_timeout`'s `0` means 5 s on the master and 15 s on a worker).
+  `remoted.authd_connect_timeout` is not part of it: by then the connect has either taken what it
+  took or failed, and a deadline that still included it would let authd apply a request for up to
+  that long after remoted stopped waiting. Stamping it on arrival instead would make the deadline
+  earlier than the instant remoted really gives up, and would refuse requests that were still
+  deliverable.
+- The **second** term is a ceiling, not the usual limit: `remoted.http_request_timeout` (30 s) bounds
+  the whole request and its clock starts at arrival, so a request that waited in the queue is capped
+  by it rather than by a fresh response budget.
+
+remoted's reply wait is bounded by the same value — its receive timeout is `deadline_ms` minus the
+instant it connected — so the instant authd is told is the instant remoted stops waiting.
+
+A request that carries **no** `deadline_ms`, or an absurd one (not a number, negative, out of
+range), is treated as having **no deadline at all** and behaves exactly as before: the field is
+fail-safe in the direction of applying the enrollment. The Server API's own `add` calls carry none,
+so an agent created through `POST /agents` is never subject to it.
 
 ## Step 6: Worker or master
 
@@ -333,6 +368,44 @@ The node that answers the agent is not always the node that decides. What a work
 So an agent may enroll against any node, with a token or a re-enrollment credential, and get the
 same answer: the master assigns the id, generates the key, consumes the token use and judges the
 re-enrollment. A transport failure while forwarding answers `9016`.
+
+A worker also **cuts an enrollment whose [deadline](#the-deadline-remoted-stamps) has already
+passed** instead of spending a cluster round trip on an answer nobody can receive: a re-enrollment
+and a first enrollment alike are refused locally with `9032`, and the worker logs the discard
+itself (see [Observability](architecture.md#observability)). It checks against its own clock with
+no tolerance — the deadline was stamped by its own remoted — and a request it already knows is
+late never reaches the master. The caller's retry carries a fresh deadline.
+
+When it does forward, the worker adds `remoted.enroll_deadline_tolerance`
+([0 s by default](../remoted/configuration.md#remotedenroll_deadline_tolerance)) to the deadline.
+The forward itself needs no margin — it only delays the master's check, which makes it stricter —
+so the option only absorbs a master clock running ahead of the worker's, and any value above `0`
+lets the master apply a request for that long after the worker answered `503` (the third case in
+[Recovering an agent whose enrollment answer was lost](#recovering-an-agent-whose-enrollment-answer-was-lost)).
+At shipped defaults the master therefore enforces **5 s** for a request an agent sent it directly and
+**15 s** for one a worker forwarded, both counted from the instant remoted connected to authd. A
+deadline of `0` — the "no deadline" case — is left at `0`, never turned into an instant after 1970.
+
+#### Clocks between cluster nodes
+
+**Cluster nodes need synchronized clocks (NTP) for the deadline to be judged correctly.** A
+forwarded request carries an instant stamped on the worker's clock and is checked against the
+master's; nothing detects or corrects a difference between the two. A single-node manager, and an
+agent enrolling directly against the master, are unaffected: the same clock stamps and checks.
+
+| The master's clock is… | What happens to enrollments a worker forwards |
+|---|---|
+| **behind** the worker's by *d* | The master accepts them for *d* longer than the worker's remoted waits, so the interval in which it can apply a request the agent was already answered `503` for grows by *d* — on a re-enrollment, a rotation the agent never receives |
+| **ahead** of the worker's by *d* | The master discards a request whose remaining budget, plus `remoted.enroll_deadline_tolerance`, is smaller than *d*. Once *d* exceeds the whole budget (15 s at defaults) it discards **every** enrollment that worker forwards, first enrollments included: the agents get `503` with `9032` (*Enrollment deadline expired*) and keep retrying, and nothing is created or rotated |
+
+What an operator sees in the second case: on the master, the throttled `INFO` lines
+`Enrollment of 'NAME' discarded: …` / `Re-enrollment of agent 'I' discarded: …`; on the worker, the
+throttled `INFO` lines `Enrollment of 'NAME' discarded by the master node: …` /
+`Re-enrollment of agent 'I' discarded by the master node: …` and
+[`remoted.enroll.discarded_late`](../remoted/metrics.md#agent-enrollment--remotedenroll) rising —
+while the same agents enroll normally against the master or any worker whose clock agrees with it.
+Fix the clocks; raising `remoted.enroll_deadline_tolerance` only trades these discards for the
+interval of the first row. A request without a deadline (the Server API's) is not affected.
 
 The authd decisions and writer work below happen **on the master**, whichever node the agent
 talked to. The response and later authenticated traffic still pass through the serving node.
@@ -448,10 +521,21 @@ The master reads the agent's `reenroll_secret` from wazuh-db *before* taking the
 verifies the bearer against it (`9026` no such agent or no secret on record, `9027` invalid, `9028`
 outside the window), and rotates the entry under the lock. Only one rotation per agent may be in
 flight; a second concurrent one is answered `9030`, which means *retry*, not *bad credential*.
-The generation must still match, the id must still exist in the keystore, groups and IP must be
-valid, and the requested name/IP must not belong to another agent.
+The generation must still match, the id must still exist in the keystore, the IP must be valid, and
+the requested name/IP must not belong to another agent.
 
-Only the id is kept from the old entry, and groups when the request names none. The rotated entry
+**The deadline is checked with the keystore lock held, just before the credential is written
+down** — after the wazuh-db read and after the wait for that lock, which is longest exactly when
+this node is the busy one whose answers get lost. A rotation refused there is answered `9032` and
+**mutates nothing**: the check sits before the identity-journal append and before the in-place
+rotation, so the agent keeps the key and secret it has and its next attempt succeeds normally. A
+**first** enrollment is guarded by the same check under the same lock, where applying it late would
+register an agent its caller never learns about; that refusal also gives the single-use token's
+reservation back, because the answer carries an error.
+
+The id and the groups are kept from the old entry: a re-enrollment does not apply, or check, the
+`groups` the request names. An operator changes an enrolled agent's groups through the server API's
+group assignment (`PUT /agents/{agent_id}/group/{group_id}` and related endpoints). The rotated entry
 takes the request's **name**, which may differ from the registered one, and its **address**: what
 `ip` resolves to on `POST /enroll`, so a request without `ip` registers `any` again (or the
 connection's source address under `use_source_ip`), replacing an address or network the agent was
@@ -491,35 +575,79 @@ the agent receives it.
 
 ### Recovering an agent whose enrollment answer was lost
 
-The manager applies an enrollment whether or not the agent is still waiting. The agent waits
+**The manager refuses an enrollment whose [deadline](#the-deadline-remoted-stamps) has passed**, so
+what follows is the residue of this failure mode rather than its normal course: a master that goes
+unresponsive long enough for remoted to stop waiting answers `9032`, writes nothing, and the agent's
+next attempt succeeds with the credential it still holds.
+
+Three cases remain, and they are the reason the recovery below still exists:
+
+| What is still exposed | Why |
+|---|---|
+| A request that crosses the deadline **while authd is applying it** | The check is the last thing before the credential is written down, and nothing after it is rolled back. A master that answers just after remoted gave up still rotates |
+| A request that carries **no** deadline | Only remoted's agent-facing routes stamp one. An `add` from the Server API (`POST /agents`) or any other local-socket caller carries none, by design |
+| A request a worker forwarded that the master applies **within `remoted.enroll_deadline_tolerance`** of its deadline | The worker's remoted answered `503` at the deadline; the master accepts the request until the deadline **plus** the tolerance. The interval is exactly the configured value — none at the default `0` — plus or minus the difference between the two nodes' clocks (see [Clocks between cluster nodes](#clocks-between-cluster-nodes)) |
+
+In those cases the agent waits
 `agent.https_enroll_timeout` (35 s by default), longer than remoted's `http_request_timeout`, but a
 manager that stays unresponsive past remoted's own wait can still apply the request after the agent
 has been told `503` (`Enrollment outcome unknown`), a proxy has answered `504`, the
 agent could not use a `200`, or it has heard nothing after its request was sent.
-The agent ties these explanations to the credential of that attempt: every refusal of that
-credential is explained, until a stored key or a `4xx` verdict from authd (not `407`, `408` or `429`) ends it. A failure
-before the request was sent (DNS, connection refused, a refused TLS handshake) never triggers them.
+The agent ties these explanations to the credential that signed that attempt or, for an enrollment
+without one (a token without a key, the enrollment password, open enrollment), to the agent name it
+requested. Every refusal of that credential or name is explained, until a stored key or a `4xx`
+verdict from authd (not `407`, `408` or `429`) ends it. A refusal for another credential or name, or
+one after `wazuh-agentd` restarts, keeps the generic message. A failure before the request was sent
+(DNS, connection refused, a refused TLS handshake) never triggers them.
+
+The explanation names what happened to the earlier attempt:
+
+| Earlier attempt | The explanation says it |
+|---|---|
+| No answer after the request was sent, `503` with code `-2`, or `504` | `timed out or got no answer` |
+| A `200` that is not valid JSON, has a missing or invalid field, or carries a malformed `reenroll_secret` | `got an answer from the manager that could not be read` |
+| A `200` whose `reenroll.secret` or `client.keys` could not be written | `got a credential from the manager that the agent could not store (see the earlier error in ossec.log)`, where the earlier error names the file and the reason |
+
+A retry of the same enrollment that goes unanswered afterwards does not replace either of the last
+two causes: the manager is known to have applied that answer.
 
 - **Re-enrollment.** The master has rotated the agent's key and re-enrollment secret, and the agent
   holds neither. Every later re-enrollment is refused (`409`/`9030` while the rotation is being
   written, then `401` `invalid_signature`), and no secret can be restored: authd never accepts the
   previous one. The agent keeps retrying, and every retry is refused until the agent is deleted.
-  It logs `Re-enrollment was refused for this agent's own credential after an earlier attempt timed
-  out or got no answer` on each such refusal. The manager may keep listing the agent as
+  It logs `Re-enrollment was refused for this agent's own credential after an earlier attempt <cause>`
+  on each such refusal. The manager may keep listing the agent as
   `active` while it is locked out.
-- **First enrollment with a token.** The manager registered the agent, which stays `never_connected`,
-  and the retry is refused as a duplicate (`9008`). The agent logs `Enrollment was refused as a
-  duplicate after an earlier attempt in this start timed out or got no answer`, then `Token
-  bootstrap: the manager refused the enrollment; retrying with the same enrollment token.`, and
+- **First enrollment with a credential-bearing token.** The manager registered the agent, which stays
+  `never_connected`, and the retry is refused as a duplicate (`9008`, or `9007` when the agent requests
+  a fixed address). The agent logs `Enrollment was refused as a duplicate after an earlier attempt in
+  this start <cause>`, then `Token bootstrap: the manager refused the enrollment; retrying with the
+  same enrollment token.`, and
   keeps retrying with the same token, which enrolls the agent once it is deleted on the manager. A
   single-use token was already spent by the lost request, so the retry is refused with `9024` instead, the agent adds
   that the earlier attempt most likely registered it, and `wazuh-agentd` exits with
   `Enrollment-token bootstrap failed: enrollment token <id> has no uses left. Create a new
   enrollment token on the manager.`
+- **First enrollment without a credential** (a token without a key, the enrollment password, open
+  enrollment). The retry is refused as a duplicate the same way, and the attempt is matched by the
+  agent name it requested. The agent logs `Enrollment was refused as a duplicate after an earlier
+  attempt in this start <cause>. The manager most likely registered this agent from that attempt,
+  unless another agent already uses this name or address. The agent keeps retrying; if the agent
+  the manager lists under this name has never connected, delete it so a retry can succeed.` A token
+  bootstrap follows it with the same `retrying with the same enrollment token` line. The agent keeps
+  retrying, and enrolls once the agent is deleted on the manager, or, with `<force>` enabled, once
+  `after_registration_time` has passed.
 
-In both cases, delete the agent on the manager and wait for its deletion to finish (see
+  A name is not unique to one host: a cloned host, or a fixed `<agent_name>`, asks for the name an
+  active agent already holds, and authd refuses that with the same `9008` (`9007` for a shared
+  address). The agent cannot tell the two refusals apart, so check the agent first: the
+  registration a lost answer leaves behind has never connected (`never_connected`). Deleting an
+  agent that has connected removes a live agent and hands its name to this host.
+
+In all three cases, delete the agent on the manager and wait for its deletion to finish (see
 [Agent removal](README.md#agent-removal)). A re-enrolling agent then needs a new enrollment token; a
-first enrollment with a multi-use token retries on its own, and one whose token was spent needs a new one.
+first enrollment with a multi-use token, the enrollment password or open enrollment retries on its
+own, and one whose token was spent needs a new one.
 
 ### How the token bootstrap treats a refused enrollment
 
@@ -569,7 +697,7 @@ of four columns and nothing else:
 | `name`, `internal_key`, `reenroll_secret` | set | rewritten |
 | `register_ip` | the enrollment IP | rewritten |
 | `ip` | **left `NULL`** | untouched |
-| `group` | inserted, then overwritten by the group assignment | only when the request named groups |
+| `group` | inserted, then overwritten by the group assignment (`default` when the request named none) | untouched: a re-enrollment keeps the record's groups |
 | `connection_status` | **not set** — it stays at its default `never_connected` until the agent actually connects | untouched |
 | os/version columns, `last_keepalive` | not set — they arrive later, from the agent's own traffic | untouched |
 

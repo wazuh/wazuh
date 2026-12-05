@@ -9,15 +9,15 @@ re-POSTs".
 
 The module also hosts two manager-internal routes for the Task Manager's dispatcher — whole-agent
 deletion (`POST /_internal/agents/delete`) and on-demand rescans (`POST /_internal/vd/scan`) — and
-runs vulnerability-detection sessions through a scan lane where the scan **gates** indexing: a `200`
-for a VD session guarantees the scan ran (unless the node runs no scanner, D23) AND the inventory was
-flushed.
+runs vulnerability-detection sessions through a scan lane where the scan **gates** the answer: their
+inventory is indexed first (D33), and a `200` for a VD session guarantees the scan ran (unless the node
+runs no scanner, D23) AND the inventory was flushed.
 
 Three documentation layers cover this module, each with its own job:
 
 - **This README** — the developer's map: how the pieces fit, which invariants are load-bearing,
   where to touch what, and WHY it is built this way ([requirements](#requirements),
-  [design decisions](#design-decisions-d1d31), [developer FAQ](#developer-faq)).
+  [design decisions](#design-decisions-d1d39), [developer FAQ](#developer-faq)).
 - **[`docs/ref/modules/inventory-sync-server/`](../../../docs/ref/modules/inventory-sync-server/README.md)**
   — the operator- and integrator-facing reference:
   [architecture](../../../docs/ref/modules/inventory-sync-server/architecture.md),
@@ -38,7 +38,7 @@ purge means for enrollment.
 
 Distilled (and translated) from the migration's design corpus, where they were extracted from the
 legacy module's observable behavior before this rewrite. They are inlined here because the corpus
-is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d31)
+is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d39)
 below. Status: **kept** = the module provides it; **superseded by D-n** = deliberately replaced.
 
 ### Functional (RF)
@@ -96,7 +96,7 @@ pipeline satisfies it structurally rather than by discipline:
 |---|---|---|
 | REQ-VDQ-1 | Enqueue AFTER building the scan context, in RAM, byte-bounded | kept (the lane queues validated sessions; contexts are built in the worker from the request body) |
 | REQ-VDQ-2 | Per-agent FIFO, one scan in flight per agent | kept (`AgentInFlightRegistry`) |
-| REQ-VDQ-3 | Feed/dedup gating moved to admission/consumer — the producer never blocks waiting for the feed | kept (feed gate answers `503 + Retry-After` at admission — D17) |
+| REQ-VDQ-3 | Feed/dedup gating moved to admission/consumer — the producer never blocks waiting for the feed | kept (the feed check answers `503 + Retry-After` in the lane, after the inventory is indexed — D17, D33) |
 | REQ-VDQ-4 | No silent drop; degrade with explicit coalescing | **superseded by D22** — the lane is short and synchronous; a full lane answers `503` and the agent re-POSTs (nothing to coalesce) |
 | REQ-VDQ-5 | Redefine the ack contract for VD sessions (scan decoupled from ack) | **superseded by D22** — the OPPOSITE was chosen: the scan gates the response; `200` guarantees scan + ingest |
 | REQ-VDQ-6 | Two-phase shutdown: stop admitting → drain/abort → reset the orchestrator | kept (lane stop before scanner reset; coordinator unregisters first) |
@@ -105,7 +105,9 @@ pipeline satisfies it structurally rather than by discipline:
 | REQ-VDQ-9 | No RocksDB in the VD path (or at all) | kept (D9 — the module has NO local store) |
 | REQ-VDQ-10 | Queue observability: depth, ages, outcomes, durations | kept (`vd.lane.*`, `vd.scans.*` metrics — see [Statistics](#statistics-d18)) |
 
-## Design decisions (D1–D31)
+<a id="design-decisions-d1d31"></a>
+
+## Design decisions (D1–D39)
 
 The numbered decisions the requirements above refer to, in their original numbering. The
 [official architecture page](../../../docs/ref/modules/inventory-sync-server/architecture.md)
@@ -129,13 +131,13 @@ carries the narrative version of the load-bearing ones; this is the complete cat
 | D14 | The server endpoint is `POST /stateful`, mirroring remoted's route name |
 | D15 | The deletion endpoint is NOT exposed through remoted: UDS-local consumers only |
 | D16 | Checksum verification is single-attempt — no retry loop (the legacy did 5×10 s) |
-| D17 | CVE feed not ready ⇒ `503 + Retry-After` for VD sessions, rejected WITHOUT processing — nobody blocks waiting for the feed |
+| D17 | CVE feed not ready (or the scanner enabled here but still starting up) ⇒ `503 + Retry-After` for VD sessions — nobody blocks waiting for the feed. Since D33 the check runs in the lane AFTER the session's inventory is indexed; admission no longer refuses VD sessions for the feed |
 | D18 | Statistics deferred at first, shipped later against greppable placeholder markers (now [implemented](#statistics-d18)) |
 | D19 | `Mode` has no `ModuleFull`: a full resync is composed as `Cleans` + `ModuleDelta` with the full dataset — no special case in the server. Acks/`End`/`seq`/batching were REMOVED from the schema, not merely unused |
 | D20 | The server→VD boundary is FlatBuffers-free: the scanner's neutral C++ view structs — the scanner never includes this schema's header |
 | D21 | Only authd deletes agents: the legacy `wm_database` delete path was removed, not migrated |
-| D22 | VD scans are SYNCHRONOUS and gate the response: scan → ok → index → `200`; scan fails → `500` with nothing indexed; lane full → `503`; legitimate skip (scanner disabled) still indexes and answers `200`. Stronger than the legacy, which indexed even when the scan failed |
-| D23 | A VD session addressed to a node whose scanner is not running (vulnerability detection disabled, or failed to start) skips the `feed_offset` version check and takes D22's legitimate-skip path: the inventory is indexed, nothing is scanned, `200`. Gated on the scanner, NOT on the node's offset reading 0 — a running scanner reports 0 too while the content manager's offset store is not answering yet, and skipping the check there would index packages unscanned on a node whose vulnerability detection IS enabled. A feed that is merely still loading never reaches the gate: D17 answers it `503 + Retry-After`, so packages and vulnerabilities keep going together whenever the module is up |
+| D22 | VD scans are SYNCHRONOUS and decide the response: index → feed and `feed_offset` checks → scan → `200`; scan fails → `500` (`503` with the indexer unreachable) with the inventory kept; lane full → `503`; legitimate skip (scanner disabled) indexes and answers `200`. Stronger than the legacy, which answered success even when the scan failed. Until D33 this lane scanned first and indexed only after a successful scan |
+| D23 | A VD session addressed to a node whose scanner is not running (vulnerability detection disabled, or failed to start) skips the `feed_offset` version check and takes D22's legitimate-skip path: the inventory is indexed, nothing is scanned, `200`. Gated on the scanner, NOT on the node's offset reading 0 — a running scanner reports 0 too while the content manager's offset store is not answering yet, and skipping the check there would answer `200` for packages that were never scanned on a node whose vulnerability detection IS enabled. A feed that is merely still loading never reaches the gate: D17 answers it `503 + Retry-After`, after the inventory is indexed (D33) |
 | D24 | Agent JSON nested more than 256 levels (`common/jsonNestingDepth.hpp`, the engine's `Json::MAX_DEPTH`) never reaches nlohmann. `/stats` and `/config` answer it with `400`. On `/stateful`, an upsert's `data` string is skipped with a WARN, like any other bad document. The check is a scan of the raw bytes that runs before parsing, not a parser option. nlohmann parses iteratively, but its `dump()` and copy constructor recurse once per level: about 60k levels overflow an 8 MiB stack, and zstd lets that body cross remoted in a few dozen bytes, so no body or byte cap bounds the depth. Checking the bytes keeps any deep DOM from being built, whichever nlohmann version is vendored. The FlatBuffers envelope of `/stateful` needs no cap (the Verifier bounds it), but the JSON strings it carries do. The VD lane reads them with simdjson ondemand, which is iterative and capped at 1024 |
 | D25 | A `/stateful` message may not reach more bytes than it carries. After the Verifier passes, validation charges every string, byte vector, vector slot and table that the message can reach the **minimum** each one takes when encoded on its own. It answers `400` when the total is larger than the decoded body. Strings are charged 4 + length + 1, byte vectors 4 + length, each vector slot 4, and each table 4 plus 4 for each offset field it carries. The walk covers the `Start` strings and its `index`/`groups`, `SyncData.values`/`contexts` and `Cleans.items`. This corrects D24's "the Verifier bounds it": the Verifier bounds depth and the table count (1,000,000), but it never checks that two offsets point at different bytes. N four-byte slots can therefore name one multi-MiB string or table, and every slot was copied (`Start`) or parsed, dumped and staged (`SyncData`) again. A sub-5 MiB body asked for terabytes, and that is a modulesd OOM. A buffer whose objects are not shared always passes, because each one really occupies at least what it is charged. The rule therefore becomes a wire contract: agents must not deduplicate strings or tables in a `FullSession` (`CreateSharedString` and the like), and none in this tree does. Runs before any copy or parse: O(elements), no allocation |
 | D26 | `Start.groups` carries at most 128 entries of at most 255 bytes each, mirroring `MAX_GROUPS_PER_MULTIGROUP`/`MAX_GROUP_NAME` (`defs.h` is not included from C++, so the values are restated in `fullSessionValidator.hpp`). `Start.index` carries at most 64 entries of at most 255 bytes each (the indexer's limit on an index name). Anything over is `400`. D25 already stops aliasing; these caps bound what an honest-shaped message can make every document repeat, because `groups` is copied into each staged document |
@@ -145,6 +147,13 @@ carries the narrative version of the load-bearing ones; this is the complete cat
 | D30 | A by-query (metadata, groups, a Cleans deletion, the by-query half of a whole-agent deletion) whose version-conflict allowance runs out is answered `503` with `Retry-After` and the reason body `indexer contention`, counted as `sync.indexer.conflict.exhausted`, not `500`. The connector reports it as `ConflictsExhausted`, apart from a shard failure: nothing was corrupted, every document the query reached is at the version a writer left it, and what kept the conflicts alive through three attempts is a competing writer of the same agent's documents, almost always a duplicate of the same session re-sent by the agent after remoted stopped waiting (D28). A `500` is read as a server failure by the agent, by remoted's counters and by the QA gates; the contention is retryable, so it is told apart and the delay (the connector's own `max_retry_duration_seconds`: the first copy cannot keep conflicting longer than its allowance) keeps the re-send from racing the first copy again. The rewrite the groups query does on every document of the agent stays: the version stamp it sets is the fence the bulk path's `external_gte` deltas are ordered against, so an unstamped document would let a stale delta through |
 | D31 | `ServerScanCoordinator`'s quiesce wait does not count the CALLER's own scan-lane hold. An on-demand rescan (`POST /_internal/vd/scan`) runs `triggerAgentScan()` synchronously on the lane worker that acquired the agent, and the scanner fences that agent from inside the scan; the wait counted the lane's own hold as in flight, so every on-demand scan waited the full 30 s bound for itself before scanning. The registry records the thread of each acquisition and `waitUntilIdle(…, ignoreCallersScanHold)` treats a scan-lane hold of the calling thread as idle. Nothing else is exempt: a pipeline session, or a scan another thread holds, is still waited for. The fence is not simply skipped for on-demand scans because the scanner, behind the neutral boundary, does not know who holds what; the registry does |
 | D32 | The allowlist names the agents' state indices exactly (`AGENT_STATE_INDICES`), it does not match them by prefix. With a prefix, a session could name any `wazuh-states-inventory-<x>`, `wazuh-states-fim-<x>` or `wazuh-states-sca-<x>`: an index with no template, which the indexer creates on the first write with the mapping the agent's document implies (and one more index and its shards for each new name); an index that does not exist, in a delete; or a name the indexer refuses. The last two fail the bulk they travel in, and a bulk carries the co-batched sessions of other agents on the same worker. The price is a coupling: a new agent state index needs its name added here together with its index template, and an agent that names one this manager does not know has those documents skipped with the usual WARN |
+| D33 | A VD data session's inventory is indexed BEFORE its scan. Admission no longer checks the CVE feed; the lane stages and flushes the inventory, then checks the feed (`503 + Retry-After`, the body the agent matches), the `feed_offset` (`409`) and runs the scan (`500`, or `503` with the indexer unreachable). The inventory belongs in the indexer whatever the scanner does: before, IT Hygiene's system, packages and hotfixes stayed empty for as long as the feed loaded, the baseline was pending or the scan failed. The answer still waits for the scan: a `200` to a VDFirst is what makes the agent persist `vd_first_sync_completed`, so it only leaves once the scan returned, and every other answer makes the agent re-send the same session. That re-send is the retry, also across a manager restart between indexing and scanning. A connector failure answers before any scan; documents the indexer rejected do not stop it (the scan runs and the session is then answered `500`, as when the inventory was indexed after the scan), and a session that indexed nothing still waits for the scan. Because every refused cycle now re-sends the agent's whole snapshot, the lane stages a session it will refuse for the feed with `UnchangedDocument::Skip`: a versioned upsert whose document equals the stored one is a no-op in the indexer (no new document version, no replica write). It reads the feed state before staging for that; every other session, and VD sessions with the feed ready, write identical documents again, so they never pay the comparison. Known limitation: packages in the indexer no longer imply a completed first scan. An agent whose inventory was indexed without a successful scan and that then disconnects is scanned by the master's disconnected-agent sweep, with alerts, on the next feed update that brings new data; an operator's on-demand scan of such an agent alerts too |
+| D34 | A `/stateful` session may not make the server write more than `inventory_sync_server_session_metadata_budget_mb` (default 1024 MiB) of agent metadata. The `Start` strings and groups are copied into every upserted document, so what a session costs at the indexer is the bytes of that metadata times its upserts, whatever the body weighs: a few MiB of minimal documents under the largest groups list D26 allows (128 names of 255 bytes) become tens of GiB. Validation multiplies the two (step 10, after D29; deletes carry no document and are not charged) and answers `413` over the budget, the status the agent already reads as "too large" and reports at WARNING. Neither factor is capped further on its own: the groups are within the product's limits and a large inventory is legitimate. Only their product is refused. The budget does not depend on a per-string cap on `Start`, and holds with or without one. The refusal is logged at WARN, throttled, with the agent id, because the agent re-sends the same session every cycle and its inventory stops updating until an operator acts | `fullSessionValidator.cpp` (`stampedBytesPerDocument`, `stampedDocuments`), `syncEndpoint.cpp` |
+| D35 | A group commit that fails because of what one session carried fails that session only. The adapter keeps, for each session of the open batch, the operations it staged, and `flushSessions()` answers every session from the per-item results of the `_bulk` that carried them: the session whose document the indexer refuses gets the failure by its cause, the others get `200`. Nothing is staged or sent a second time. A failure that says nothing about one session (an exhausted retry budget, an unavailable indexer, the batch deadline) reaches every session whose operations it left unresolved. This is the follow-up D27 names | `indexerClientSyncAdapter.cpp` (`flushSessions`), `syncPipeline.cpp` (`flushAndRespond`) |
+| D36 | A document id that is not valid UTF-8 is skipped with a WARN, like any other bad document (D27's family). The id is written into the bulk action line escaped but not validated, and the indexer refuses a request whose JSON is not UTF-8: one such id failed the whole group commit. D35 confines a refused document to its session, but a request the indexer cannot parse is refused whole, so the owner's valid documents would be lost with it. The predicate is strict RFC 3629 (no overlong forms, no surrogates, nothing above U+10FFFF) and works on a length, because a FlatBuffers string may hold a NUL. Only the agent's part of the `_id` is asked: the cluster name and the agent id are the manager's | `common/utf8.hpp`, `sessionProcessor.cpp` |
+| D37 | `/stats` and `/config` store the agent's `modules` as they arrive, by design: no allow-list of module names and no check of the keys inside a module. A module, metric or option the agent adds reaches the index with no change here and none in the index template, which is the property the two routes were built for. What judges the content is the template (`wazuh-agent-stats`, `wazuh-agent-config`, maintained in wazuh-indexer-plugins): `dynamic: strict_allow_templates`, a dynamic template under the module subtree only, and the index's field limit. The consequences are accepted and documented in the operator reference: the type of an undeclared key is set by its first writer, every new key counts against the field limit all agents share, and a document the indexer refuses is logged by the connector while the agent keeps its `200`. Mirroring the template here would be a second copy of the mapping to keep in step, the same reason D27 gives for the state indices | `configEndpoint.cpp`, `statsEndpoint.cpp` |
+| D38 | An operation the library refuses while it is staged (over the payload limit, quota, a closing client) marks its session failed with that cause and stops staging the rest of it; it does not throw, so the open batch and its other sessions are not affected. The cause is the library's, translated once (`translateCause()`), so a spent retry budget or an unavailable indexer is answered `503` and a refused document `500` whether it was found while staging or at the flush | `indexerClientSyncAdapter.cpp` (`stage`, `translateCause`) |
+| D39 | Each `Start` string copied into every document of the session (`agentname`, `agentversion`, `architecture`, `hostname`, `osname`, `osplatform`, `ostype`, `osversion`) carries at most 255 bytes (`MAX_START_STRING_BYTES`, the `MAX_AGENT_HOST_FIELD_BYTES` that `/stats` and `/config` already apply to the same fields). The agent keeps each host string in a 256-byte buffer, and names and versions are far shorter. Anything over is `400` with the reason `Start.<field> exceeds 255 bytes`, for every payload type, checked right before D26's list caps and so before any copy. This completes D26, which bounded the two lists only. The eight fields are listed once in the validator (`stampedStrings()`), and both this cap and D29's UTF-8 check walk that list |
 
 ## Layout
 
@@ -160,7 +169,8 @@ inventory_sync_server/
 │   ├── inventorySyncServerTestHooks.cpp # the factory-override hooks declared in include/
 │   ├── schema/syncSchema.hpp          # THE binding to the generated FlatBuffers code (alias fb::)
 │   ├── common/                        # agentId (canonical id), clusterIdentity, metricNames (D18),
-│   │                                  #   jsonNestingDepth (D24), agentMetadataLimits (D26 + /stats, /config)
+│   │                                  #   jsonNestingDepth (D24), agentMetadataLimits (D26, D39 + /stats, /config),
+│   │                                  #   utf8 (D36)
 │   ├── http_server/                   # udsHttpServerConfig: C-ABI config -> the shared transport's config
 │   ├── endpoints/                     # route policies: syncEndpoint (POST /stateful),
 │   │                                  #   deleteAgentEndpoint (POST /_internal/agents/delete),
@@ -180,7 +190,7 @@ inventory_sync_server/
 │       ├── vdScannerFactory.hpp       #   declares makeProductionVdScanner()
 │       ├── vdScannerAdapter.hpp       #   BasicVdScannerAdapter<TFacade>: the adapter body, facade-agnostic (unit-tested over a fake)
 │       ├── vdScannerAdapter.cpp       #   the ONE TU that includes the scanner's headers
-│       ├── vdScanLane.*               #   bounded queue + workers: scan -> ok -> index -> respond
+│       ├── vdScanLane.*               #   bounded queue + workers: index -> feed/offset -> scan -> respond
 │       ├── agentInFlightRegistry.hpp  #   per-agent cross-lane exclusion (pipeline <-> lane)
 │       └── serverScanCoordinator.hpp  #   the per-agent fence feed-update scans put on sessions
 ├── test/unit/                         # one GTest binary: inventory_sync_server_utest
@@ -376,15 +386,13 @@ sequenceDiagram
     else agent already has max_sessions_per_agent pending (D28)
         S-->>R: 503 (sync.agent_busy.total)
     else VD data session
-        alt feed still downloading (D17)
-            S-->>R: 503 + Retry-After, NOTHING processed
-        else lane queue full (vd_scan_queue_slots, D22)
+        alt lane queue full (vd_scan_queue_slots, D22)
             S-->>R: 503 scan capacity exhausted
         else
             S->>VQ: enqueue on the scan lane
-            VQ->>VQ: scan (synchronous, gates everything)
-            VQ->>IDX: stage inventory + flush (only if scan ok/skip)
-            VQ-->>R: 200 · 409 version_mismatch · 503 (dispatch re-checks) · 500 with NOTHING indexed
+            VQ->>IDX: stage inventory + flush (D33)
+            VQ->>VQ: feed ready? feed_offset? then scan (synchronous, decides the answer)
+            VQ-->>R: 200 · 503 + Retry-After (feed not ready, D17) · 409 version_mismatch · 500/503 (inventory kept)
         end
     else everything else
         alt pipeline admission queue over sync_queue_bytes (GLOBAL)
@@ -405,9 +413,10 @@ every rejection is deterministic: FlatBuffers verifier → root must be `FullSes
 header value — both must be canonical, `400` otherwise; cluster name byte-equal to the manager's →
 `403`) → mode × payload matrix →
 per-payload rules (`SyncData` needs ≥ 1 value, `Cleans` ≥ 1 item, `ChecksumModule` an allowlisted
-index and a checksum) → `Start` list caps (D26) → reachable-bytes budget (D25: the whole message
+index and a checksum) → `Start` string caps (D39) and list caps (D26) → reachable-bytes budget (D25: the whole message
 may not reach more bytes than the body holds, which is how an aliased offset is caught) → the
-`Start` strings stamped into every document must be valid UTF-8 (D29). The D26 and D25 `400`s come
+`Start` strings stamped into every document must be valid UTF-8 (D29) → the metadata budget (D34:
+that metadata times the upserts that will carry it, `413` over it). The D39, D26 and D25 `400`s come
 before the first `str()` copy, so a rejected message has cost one pass over its
 offsets and nothing else. The output is a `ValidatedSession`: small `Start` fields are OWNED copies,
 while the payload stays a pointer into the request body — whoever carries it across threads must
@@ -436,7 +445,7 @@ lock: two requests of the same agent traverse the same FIFO. Sessions classify i
 - **BulkData** (`ModuleDelta` × `SyncData`): `stageBulk()` walks the values — pre-scanning for
   invalid operations (a bad enum is a `400` BEFORE anything is staged), skipping per-document
   problems with a WARN (a bad document never fails the request), building
-  `_id = {cluster}_{agent}_{id}` (skipped when that exceeds the indexer's 512-byte limit — D27), overlaying authoritative `wazuh.*` fields so a payload cannot
+  `_id = {cluster}_{agent}_{id}` (skipped when that exceeds the indexer's 512-byte limit — D27 — or when the agent's part is not valid UTF-8 — D36), overlaying authoritative `wazuh.*` fields so a payload cannot
   impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0`.
   An upsert whose `data` has a dotted member name that would expand into `wazuh.*` is skipped before
   the overlay (`common/jsonMemberNames.hpp`): the overlay rewrites the nested `wazuh.agent.id` only, a
@@ -500,9 +509,12 @@ second `isAvailable()` query: `503` for transient causes, `503` with `Retry-Afte
 by-query ran out of its version-conflict allowance (retryable contention, the agent re-sends
 after the delay) and `500` otherwise (agent still retries; the log is operator-actionable). See
 [the adapter section](#the-indexer-adapter-indexer_client) and the operator table. A staging failure poisons the
-open batch — everything is answered through the same mapping and the connector buffer drained —
+open batch — the connector buffer is drained and nothing of it is trusted —
 because a half-staged session inside a shared buffer is unrecoverable state; idempotent re-POSTs
 are what make that safe.
+
+A failed flush fails only the sessions whose own operations failed: `flushSessions()` answers each
+session of the batch from the results of its own items, and the others get their `200` (D35).
 
 The checksum verification (`executeChecksum`) pages the agent's documents with `search_after`
 (1000 per page by default — `inventory_sync_server_session_query_batch_size` —, deterministic
@@ -540,35 +552,36 @@ and follow the normal pipeline.
 
 ```mermaid
 flowchart LR
-    S[strand: validated VD session] -->|feed downloading| RA[503 + Retry-After]
-    S -->|queue full| C503[503 scan capacity exhausted]
+    S[strand: validated VD session] -->|queue full| C503[503 scan capacity exhausted]
     S --> L[[bounded queue\nvd_workers, own connectors]]
-    L --> W[worker: acquire agent → re-check feed →\ncheck feed_offset → scan → stage inventory + flush → 200]
-    W -->|feed_offset mismatch| C409[409 version_mismatch\n+ current_version]
-    W -->|scan throws| E500[500 — nothing indexed]
+    L --> W[worker: acquire agent → stage inventory + flush →\ncheck feed → check feed_offset → scan → 200]
+    W -->|indexing fails| EIDX[500 / 503 — nothing scanned]
+    W -->|feed not ready| RA[503 + Retry-After — inventory indexed]
+    W -->|feed_offset mismatch| C409[409 version_mismatch\n+ current_version — inventory indexed]
+    W -->|scan throws| E500[500 — inventory indexed]
     P[SyncPipeline] <-.->|AgentInFlightRegistry| L
 ```
 
 The lane worker's dispatch order is the D-contract in code: acquire the agent in the registry
-(non-reentrant — a second session of the same agent waits), re-check connector availability,
-re-check `feedReady()` (the admission check may be stale for a queued item — answering
-`503 + Retry-After` here keeps the invariant that a not-ready feed never processes anything),
-check `Start.feed_offset` against `IVdScanner::currentFeedOffset()` for VD-flagged sessions
+(non-reentrant — a second session of the same agent waits) and re-check connector availability.
+For a session, stage the inventory bulk and `flush()` next — one session per flush, no group
+commit in this lane; a failure discards the staging, answers by its cause (`500`, or `503` for a
+transient one) and scans nothing, except when the indexer rejected documents
+(`ConnectorError::Cause::DocumentRejected`): then the feed check, the offset check and the scan still
+run, and a scan that returned answers `500` instead of `200`. A `400` from the staging's operation pre-scan is
+final (D33). Then re-check
+`feedReady()` (a not-ready feed answers `503 + Retry-After` with the inventory already indexed,
+D17), check `Start.feed_offset` against `IVdScanner::currentFeedOffset()` for VD-flagged sessions
 (answering `409 {"error":"version_mismatch","current_version":N}` — the same body shape as
 remoted's `/scan/vd` REST endpoint, so an agent handles either 409 the same way — if the session
 was built against a feed offset this node doesn't currently have; a non-VD session has no
 meaningful `feed_offset` and skips this check entirely, and so does every session when this node
 runs no scanner at all — there is no version to disagree about, and the session goes on to the
-legitimate-skip path that indexes the agent's inventory without scanning it, D23), run the scan
-inside a try/catch (a throw
-answers `500` with ZERO indexing), then stage the inventory bulk and `flush()` — one session per
-flush, no group commit in this lane — and answer `200`. If the staging or the flush fails, the
-lane `discard()`s, answers by the cause, and only then calls `settleAbandoned()` before releasing
-the agent: a chunk the failure cancelled with its `_bulk` already on the wire is waited for (the
-runtime's `requestTimeout` + 5 s at most, read from `RuntimeRef::snapshot()`; cut by `closing` or
-the runtime's shutdown; a WARN when it gives up). The pipeline's by-query barrier only sees its own
-connector, so releasing the agent earlier would let a `Cleans` delete-by-query overtake that late
-write and its documents come back — the same reason as VD's `VdScanWriter::abandon()`.
+legitimate-skip path that answers `200` without scanning, D23), run the scan inside a try/catch (a
+throw answers `500`, or `503` with the indexer unreachable, with the inventory kept), and answer
+the staging's `200` (`ok`, or `noop` when nothing was staged). The answer never leaves before the
+scan returned: a staging that wrote nothing still goes through the feed check and the scan. An
+on-demand scan has no inventory: after the connector check it re-checks the feed and runs `scanAgent()`. If the staging or the flush of a session fails for anything but rejected documents, the lane `discard()`s, answers by the cause, and only then calls `settleAbandoned()` before releasing the agent: a chunk the failure cancelled with its `_bulk` already on the wire is waited for (the runtime's `requestTimeout` + 5 s at most, read from `RuntimeRef::snapshot()`; cut by `closing` or the runtime's shutdown; a WARN when it gives up). The pipeline's by-query barrier only sees its own connector, so releasing the agent earlier would let a `Cleans` delete-by-query overtake that late write and its documents come back — the same reason as VD's `VdScanWriter::abandon()`.
 
 **`IVdScanner`** is the lane's entire view of the scanner: `feedReady()`, `scannerRunning()`
 (whether this node runs a scanner at all — what gates the `feed_offset` check, D23),
@@ -793,7 +806,7 @@ log tag and option-name hints, and every `<= 0` sentinel resolved to its default
 
 | Route | Handler | Notes |
 |---|---|---|
-| `POST /stateful` | `syncEndpoint` | The ingestion route. Strand-side: header + body checks, `validateFullSession`, VD routing (feed gate → lane), indexer admission gate, pipeline enqueue. Everything else is the workers'. |
+| `POST /stateful` | `syncEndpoint` | The ingestion route. Strand-side: header + body checks, `validateFullSession`, VD routing (scanner/lane presence → lane), indexer admission gate, pipeline enqueue. Everything else is the workers'. |
 | `POST /_internal/agents/delete` | `deleteAgentEndpoint` | Whole-agent deletion for the Task Manager's dispatcher, answered at COMPLETION: agent id in the body, its own 900 s response backstop. See above. |
 | `POST /_internal/vd/scan` | `vdScanEndpoint` | On-demand rescan of one agent on the VD scan lane, for the same dispatcher and with the same contract: agent id in the body, answered at COMPLETION, its own 450 s response backstop. See [On-demand scans](#on-demand-scans-endpointsvdscanendpoint). |
 | `POST /stats`, `POST /config` | `statsEndpoint` / `configEndpoint` | Validate the agent's `modules`-keyed report, overlay the authoritative identity (agent id from the header, cluster identity, timestamp — never from the body) and index ONE document per agent (`wazuh-agent-stats` / `wazuh-agent-config`, agent id as document id, replace-on-push). Full contract in [the API reference](../../../docs/ref/modules/inventory-sync-server/api-reference.md). |
@@ -928,8 +941,10 @@ What it pins about THIS module (scenario map in
 [SCENARIOS.md](../../../tools/manager_benchmark/SCENARIOS.md)):
 
 - The **response contracts under pressure**: `contract_invalid_bodies` (the `400` paths),
-  `contract_oversized_413` (the budget `413`), `contract_ramp_503` (the `sync_queue_bytes` shed,
-  calibrated to trip on any hardware), `contract_feed_not_ready_retry` (the `503 + Retry-After`
+  `contract_oversized_413` (~13 MB sessions aimed at the `413`; a default manager accepts them,
+  since `wazuh_modules.inventory_sync_server_max_body_size=0` leaves no cap below the 256 MiB
+  in-flight budget, so the `413` appears only with a smaller configured cap), `contract_ramp_503`
+  (the `sync_queue_bytes` shed, calibrated to trip on any hardware), `contract_feed_not_ready_retry` (the `503 + Retry-After`
   loop), `contract_vd_saturation` (the lane's capacity `503`), `contract_vd_version_mismatch` (the
   `feed_offset` gate's `409 version_mismatch`), `contract_delete_under_load`.
 - **`feed_offset` for VDFirst/VDSync sessions**: `agent` mode learns it live from remoted's
@@ -937,7 +952,8 @@ What it pins about THIS module (scenario map in
   learn it from, so pass `--vd-feed-offset` explicitly against a target whose feed offset is not 0
   — see [SCENARIOS.md](../../../tools/manager_benchmark/SCENARIOS.md) for which scenarios need it.
 - **Real captured payloads** (`real_*` scenarios) for production-shaped sessions, including a full
-  first connection at fidelity (the 27,726-document Windows FIM registry corpus in one session).
+  first connection at fidelity (the 27,726-document Windows FIM first sync in one session: 21,091
+  registry values, 6,625 registry keys and 10 files).
 - Every run scrapes [`GET /metrics`](#statistics-d18) alongside the client-side counters, so
   client-observed behavior correlates with shard depths, sheds and lane timings — when touching
   the pipeline or the lane, `run_matrix.sh` regenerates the module's load report on your machine.
@@ -952,9 +968,9 @@ total, bulk-flush counters, per-shard depth/bytes gauges, session-duration histo
 session processor (docs indexed/skipped, bytes ingested), the VD lane (lane depth/time, scan
 duration, scans ok/failed/skipped, capacity total, `vd.offset_mismatch.total` for the
 `feed_offset` gate above), and the endpoints — the sync endpoint's and delete endpoint's inline
-rejections count into the same request family, and `vd.retry_after.total` is incremented at BOTH
-feed gates (the sync endpoint's strand-side check and the lane's dispatch-time re-check),
-resolved through the single `makeVdRetryAfterCounter()` helper so its metadata has one source.
+rejections count into the same request family, and `vd.retry_after.total` is incremented by the
+lane alone (a session's feed check after indexing, an on-demand scan's feed check), resolved
+through the single `makeVdRetryAfterCounter()` helper so its metadata has one source.
 The facade additionally registers eleven `server.*` PULL metrics over
 `IUdsHttpServer::diagnostics()`: the seven transport budget/session levels (U10) plus the four
 cumulative `server.rejected.*` shed counters — registered once per process, behind a weak target
@@ -981,10 +997,16 @@ target); and `Item::enqueuedAt` is stamped by the endpoint, so a default (epoch)
   D2), and idempotent re-application (D3) makes "the agent re-POSTs" the entire recovery story.
   Every piece of state the old module kept existed to reassemble fragments — with no fragments,
   the state (and its failure modes: gap tracking, stuck sessions, ack races) has nothing to track.
-- **Why does the scan GATE indexing (D22)?** So `200` means something: scan ran AND inventory is
-  flushed. The legacy indexed even when the scan failed, leaving vulnerability state silently
-  stale — the agent believed the sync succeeded and never resent. A `500` with nothing indexed is
-  recoverable (the agent re-POSTs); a half-applied session is not.
+- **Why is a VD session's inventory indexed before its scan, while the `200` still waits for it
+  (D22, D33)?** The inventory belongs in the indexer whatever the scanner does: while the scan gated
+  the indexing, IT Hygiene's system, packages and hotfixes stayed empty for as long as the CVE feed
+  loaded or a scan failed. The `200` still means the scan ran AND the inventory is flushed, because
+  it is what tells the agent its first-scan session is done (`vd_first_sync_completed`); every other
+  answer makes the agent re-send the same session, and that re-send is the retry. While the feed is not
+  ready, the lane stages the session asking the indexer to skip identical documents, which keeps the re-send
+  from rewriting documents that did not change. The legacy
+  indexed even when the scan failed AND answered success, leaving vulnerability state silently
+  stale — the agent never resent.
 - **Why no RocksDB (D9)?** The store existed to reassemble fragmented sessions and to queue scan
   contexts. Whole sessions killed the first use; building scan contexts from the request body in
   RAM killed the second. Pending scans never survived a restart anyway (the legacy wiped its
@@ -992,8 +1014,10 @@ target); and `Item::enqueuedAt` is stamped by the endpoint, so a default (epoch)
 - **Why is the byte-queue `503` body generic while the VD `503`s carry a reason?** Which
   admission gate fired (budget, queue, indexer, shutdown) is an operator concern — visible in
   logs and `GET /metrics` — and the agent's reaction is identical: retry later. The two VD gates
-  differ because the AGENT reacts differently: `Retry-After` schedules the re-POST, and "scan
-  capacity exhausted" is a normal-cycle retry.
+  differ because the AGENT reacts differently: the feed-not-ready body is an expected deferral it
+  keeps out of its failure streak (between the attempts of one synchronization it waits the larger of
+  `Retry-After` and its backoff, then re-sends on its next synchronization cycle), and "scan capacity
+  exhausted" is a normal-cycle retry.
 - **Why one adapter per worker + group commit?** A shared staging buffer is a lock, which is
   REQ-SYNC-2's root cause (HTTP under the staging mutex — the legacy's deadlock family). Each worker
   stages into its own adapter (its own open chunk and key barrier) over the one shared Client, so

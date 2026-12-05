@@ -91,7 +91,7 @@ USE_AUDIT=no
 DISABLE_JEMALLOC?=no
 IMAGE_TRUST_CHECKS?=1
 CA_NAME?=Microsoft Identity Verification Root Certificate Authority 2020
-HTTP_REQUEST_BRANCH?=2d0173d227ea964ca0a7a0aff117931a9bd98a88
+HTTP_REQUEST_BRANCH?=46c68833712c83c719da04b8244798ec8fa85895
 
 # The `# deps-recipe` blocks hold what reaches the external dependencies build and go into their pool keys
 # (packages/externals/deps.py); an option that changes how the dependencies compile goes inside one. The test,
@@ -525,7 +525,7 @@ endif
 # Manager-only dependencies.
 ifneq (${TARGET},agent)
 ifneq (${TARGET},winagent)
-	EXTERNAL_RES += $(CPYTHON) libffi jemalloc rocksdb simdjson abseil-cpp spdlog yaml-cpp pugixml libmaxminddb protobuf date fmt re2 taskflow RxCpp concurrentqueue fast_float geo_db tzdata cpp-httplib asio expected-lite llhttp restinio
+	EXTERNAL_RES += $(CPYTHON) libffi jemalloc rocksdb simdjson abseil-cpp spdlog yaml-cpp pugixml libmaxminddb protobuf date fmt re2 taskflow RxCpp concurrentqueue fast_float tzdata cpp-httplib asio expected-lite llhttp restinio
 endif
 endif
 
@@ -585,11 +585,17 @@ WCS_FLAT_YAML_FILES := wcs_flat.yml
 # Create WCS flat file paths
 WCS_FLAT_FILES := $(WCS_FLAT_YAML_FILES:%=$(WCS_FLAT_DIR)/%)
 
+# GeoIP databases the manager embeds: the export the Cloud manifest lists when `make deps` runs
+GEO_DB_DIR := external/geo_db
+GEO_DB_MANIFEST_URL := https://api.cloud.wazuh.com/maxmind_geoip/manifest.json
+GEO_DB_FILES := $(GEO_DB_DIR)/manifest.json
+
 # Select templates based on TARGET
 ifneq (,$(filter agent winagent, ${TARGET}))
 INDEXER_TEMPLATES_STATES := $(INDEXER_TEMPLATES_BASE)
 INDEXER_TEMPLATES_STREAMS :=
 WCS_FLAT_FILES :=
+GEO_DB_FILES :=
 else
 INDEXER_TEMPLATES_STATES := $(INDEXER_TEMPLATES_BASE) $(INDEXER_TEMPLATES_SERVER_STATES)
 INDEXER_TEMPLATES_STREAMS := $(INDEXER_TEMPLATES_SERVER_STREAMS)
@@ -604,8 +610,10 @@ INDEXER_TEMPLATE_FILES := $(INDEXER_TEMPLATES_STATES:%=$(INDEXER_PLUGINS_DIR)/%)
 print-%:
 	@echo '$($*)'
 
+# The GeoIP databases go first. install.sh goes on to build after a failed `make deps`: with them last,
+# everything else would be there, the build would pass and the manager would be installed without them.
 .PHONY: deps
-deps: $(EXTERNAL_TAR) $(SHARED_TAR) $(INDEXER_TEMPLATE_FILES) $(WCS_FLAT_FILES)
+deps: $(GEO_DB_FILES) $(EXTERNAL_TAR) $(SHARED_TAR) $(INDEXER_TEMPLATE_FILES) $(WCS_FLAT_FILES)
 
 external/$(CPYTHON).tar.gz:
 # Python interpreter
@@ -785,6 +793,37 @@ $(WCS_FLAT_DIR)/wcs_flat.yml: | $(WCS_FLAT_DIR)
 	fi
 	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $@)"
 
+# Each database is checked against the md5 the manifest gives for its .gz. The manifest is written in the
+# layout installGeoIP (init/inst-functions.sh) reads, whatever layout it is served in, and reaches its
+# place last. `generated_at` is the integer of the top level. A run that fails removes what it wrote.
+$(GEO_DB_DIR)/manifest.json:
+	 @echo "[-] Downloading dependency geo_db ..."
+	 @mkdir -p $(GEO_DB_DIR); served=$@.tmp; success=0; \
+	field() { tr -d '[:space:]' < $$served | sed -n 's/.*"'"$$1"'":{[^}]*"'"$$2"'":"\([^"]*\)".*/\1/p'; }; \
+	if $(FETCH_CURL) $$served $(CACERT_OPT) "$(GEO_DB_MANIFEST_URL)" && \
+		generated=$$(tr -d '[:space:]' < $$served | sed -n -e ':a' -e 's/{[^{}]*}\(.\)/\1/' -e 'ta' -e 's/.*"generated_at":\([0-9][0-9]*\)[,}].*/\1/p') && \
+		[ -n "$$generated" ]; then \
+		success=1; \
+		for db in asn:ASN city:City; do \
+			gz=$(GEO_DB_DIR)/GeoLite2-$${db#*:}.mmdb.gz; \
+			$(POOL_CURL) $$gz $(CACERT_OPT) "$$(field $${db%:*} url)" && \
+			printf '%s  %s\n' "$$(field $${db%:*} md5)" "$$gz" | md5sum -c - >/dev/null 2>&1 && \
+			$(GUNZIP) -f $$gz || { success=0; break; }; \
+		done; \
+	fi; \
+	if [ $$success -eq 1 ]; then \
+		printf '{\n  "asn": {\n    "md5": "%s",\n    "url": "%s"\n  },\n  "city": {\n    "md5": "%s",\n    "url": "%s"\n  },\n  "generated_at": %s\n}\n' \
+			"$$(field asn md5)" "$$(field asn url)" "$$(field city md5)" "$$(field city url)" "$$generated" > $@.new && \
+		mv $@.new $@ || success=0; \
+	fi; \
+	rm -f $$served $@.new; \
+	if [ $$success -eq 0 ]; then \
+		rm -f $(GEO_DB_DIR)/GeoLite2-*; rmdir $(GEO_DB_DIR) 2>/dev/null; \
+		printf "\033[31mERROR: Failed to download geo_db from %s\033[0m\n" "$(GEO_DB_MANIFEST_URL)" >&2; \
+		exit 1; \
+	fi
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "geo_db"
+
 ####################
 #### Python ########
 ####################
@@ -844,8 +883,8 @@ python_dependencies := requirements.txt
 
 install_dependencies: install_python
 ifneq (,$(wildcard ${EXTERNAL_CPYTHON}))
-	${WPYTHON_DIR}/bin/python3 -m pip install --upgrade pip --index-url=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies/simple
-	LD_LIBRARY_PATH="${INSTALLDIR}/lib" LDFLAGS="-L${INSTALLDIR}/lib" ${WPYTHON_DIR}/bin/pip3 install -r ../framework/${python_dependencies}  --index-url=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies/simple
+	${WPYTHON_DIR}/bin/python3 -m pip install --upgrade pip --no-index --find-links=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies
+	LD_LIBRARY_PATH="${INSTALLDIR}/lib" LDFLAGS="-L${INSTALLDIR}/lib" ${WPYTHON_DIR}/bin/pip3 install -r ../framework/${python_dependencies}  --no-index --find-links=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies
 endif
 
 # cpython-recipe: end

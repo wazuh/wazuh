@@ -62,7 +62,7 @@ indexer.
 ## 1. Back up the 4.x manager
 
 Steps 1, 3 and 5 are what
-[`tools/migration/wazuh-migrate-identity.py`](https://github.com/wazuh/wazuh/blob/5.0.0/tools/migration/wazuh-migrate-identity.py)
+[`tools/migration/wazuh-migrate-identity.py`](https://github.com/wazuh/wazuh/blob/5.0.1/tools/migration/wazuh-migrate-identity.py)
 automates. It reads the same data out of the 4.x files, and recreates it on the 5.0 manager through
 the manager's own API rather than by writing its files, so the manager validates every agent and
 group and writes `client.keys` and the registry itself. One difference from the manual procedure
@@ -85,7 +85,7 @@ The two methods do not keep the same things:
 | Registration date (`dateAdd`) | The time of the import: `POST /agents/insert` accepts none | Kept |
 | Version and OS until the agent reconnects | Empty, status `never_connected` | The 4.x values, status `disconnected` |
 | Group membership | Exactly the 4.x groups, in the 4.x order | Exactly the 4.x groups, from `global.db` |
-| Custom groups' `agent.conf` | Kept | Kept |
+| Custom groups' `agent.conf` | Kept, re-formatted by the API: a hand-edited file changes, and its 4.x agents reload once ([why](agent-groups-migration.md#4x-agents-keep-their-configuration-when-their-group-is-unchanged)) | Kept byte for byte |
 | `default` group's `agent.conf` | Appended to the 5.0 one when the 4.x one sets anything | Appended by hand ([Groups](#groups)) |
 | SCA policies in a group folder | Kept when the group's `agent.conf` loads them | Kept, with the whole folder |
 | Other files in a group folder | Named in the review, left behind | Kept, with the whole folder |
@@ -471,7 +471,13 @@ sudo systemctl stop wazuh-manager
 Run everything in this step as root on the 5.0 host with the manager stopped. Ownership matters,
 because the accounts were renamed: what 4.x installed as `wazuh:wazuh` belongs to `wazuh-manager` on
 5.0, and `wazuh-manager-authd` reopens `client.keys` for append after dropping privileges. A
-`client.keys` left owned by root stops it with `ERROR: Unable to open /etc/wazuh-manager/client.keys (key file)`.
+`client.keys` the `wazuh-manager` user cannot open, such as one left owned by root, fails authd's own check
+and the start is refused (`wazuh-manager-authd: Configuration error. Exiting`) after:
+
+```console
+wazuh-manager-authd: ERROR: Unable to open /etc/wazuh-manager/client.keys (key file) for reading and writing as user 'wazuh-manager': Permission denied (13). It must be owned by wazuh-manager:wazuh-manager with mode 0660.
+```
+
 The commands below reproduce the ownership and modes a 5.0 installation ships.
 
 ### Agent keys
@@ -773,7 +779,7 @@ no longer exist in 5.0.
 
 ## 7. Upgrade the agents to 5.0
 
-Follow [Upgrade 4.x to 5.x](upgrade-4x-to-5x.md) for an in-place package upgrade and
+Follow [Agent upgrade 4.x to 5.x](upgrade-4x-to-5x.md) for an in-place agent package upgrade and
 [Remote agent upgrade](remote-agent-upgrade.md) for the WPK path. Points that matter for a
 migrated fleet:
 

@@ -165,7 +165,8 @@ namespace invsync::indexer
         void bulkIndex(std::string_view id,
                        std::string_view index,
                        std::string_view data,
-                       std::string_view version) override;
+                       std::string_view version,
+                       UnchangedDocument unchanged) override;
         void bulkDelete(std::string_view id, std::string_view index) override;
         void
         deleteByQuery(const std::string& index, const std::string& agentId, const std::string& clusterName) override;

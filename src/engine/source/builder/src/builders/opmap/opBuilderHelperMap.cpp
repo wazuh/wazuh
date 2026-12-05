@@ -3353,6 +3353,14 @@ MapOp opBuilderHelperEpochTimeFromSystem(const std::vector<OpArg>& opArgs,
     };
 }
 
+namespace
+{
+/// 0000-01-01T00:00:00Z and 9999-12-31T23:59:59Z in seconds since the Unix epoch: the instants epoch_to_date() and
+/// date_to_epoch() convert.
+constexpr double MIN_DATE_EPOCH_SECONDS {-62167219200.0};
+constexpr double MAX_DATE_EPOCH_SECONDS {253402300799.0};
+} // namespace
+
 // field: epoch_to_date($epoch_field_ref)
 MapOp opBuilderHelperDateFromEpochTime(const std::vector<OpArg>& opArgs,
                                        const std::shared_ptr<const IBuildCtx>& buildCtx)
@@ -3381,7 +3389,7 @@ MapOp opBuilderHelperDateFromEpochTime(const std::vector<OpArg>& opArgs,
     const auto failureTrace2 = fmt::format("{} -> Reference '{}' is not a number", name, epochRef.dotPath());
     const auto failureTrace3 =
         fmt::format("{} -> Reference '{}' does not hold a valid integer epoch number", name, epochRef.dotPath());
-    const auto failureTrace4 = fmt::format("{} -> Epoch number is too large", name);
+    const auto failureTrace4 = fmt::format("{} -> Epoch number is out of range", name);
 
     // Return Op
     return [=, isTestMode = buildCtx->isTestMode(), refPath = epochRef.jsonPath()](base::ConstEvent event) -> MapResult
@@ -3398,7 +3406,9 @@ MapOp opBuilderHelperDateFromEpochTime(const std::vector<OpArg>& opArgs,
             RETURN_FAILURE(isTestMode, json::Json {}, failureTrace2);
         }
 
-        if (epoch.value() > (double)std::numeric_limits<int64_t>::max())
+        // Only the instants a four-digit year can name. The negated test also refuses NaN; outside these bounds the
+        // conversion to days below would not be representable.
+        if (!(epoch.value() >= MIN_DATE_EPOCH_SECONDS && epoch.value() <= MAX_DATE_EPOCH_SECONDS))
         {
             RETURN_FAILURE(isTestMode, json::Json {}, failureTrace4);
         }
@@ -3495,20 +3505,37 @@ MapOp opBuilderHelperDateToEpochTime(const std::vector<OpArg>& opArgs, const std
             }
         }
 
-        date::sys_time<std::chrono::nanoseconds> tp;
+        // The date and the time of day are parsed apart and joined in microseconds. Joined in nanoseconds, as the
+        // library does for a time point of that precision, a year before 1678 or after 2261 overflows.
+        date::sys_time<std::chrono::microseconds> tp;
+        bool subMicrosecond = false;
         {
             std::istringstream is {dateStr};
             is.imbue(std::locale::classic());
 
-            ::date::local_time<std::chrono::nanoseconds> lt {};
+            ::date::fields<std::chrono::nanoseconds> parsed {};
+            parsed.has_tod = true;
             std::string abbr;
             std::chrono::minutes off {0};
 
-            is >> ::date::parse(fmt.c_str(), lt, abbr, off);
-            if (is.fail() || is.peek() != std::char_traits<char>::eof())
+            ::date::from_stream(is, fmt.c_str(), parsed, &abbr, &off);
+            if (is.fail() || is.peek() != std::char_traits<char>::eof() || !parsed.ymd.ok()
+                || !parsed.tod.in_conventional_range())
             {
                 RETURN_FAILURE(isTestMode, json::Json {}, failureTrace3);
             }
+
+            const auto year = static_cast<int>(parsed.ymd.year());
+            if (year < 0 || year > 9999)
+            {
+                RETURN_FAILURE(isTestMode, json::Json {}, failureTrace4);
+            }
+
+            const auto timeOfDay = parsed.tod.to_duration();
+            const auto wholeMicroseconds = std::chrono::duration_cast<std::chrono::microseconds>(timeOfDay);
+            subMicrosecond = timeOfDay != wholeMicroseconds;
+            const ::date::local_time<std::chrono::microseconds> lt {::date::local_days(parsed.ymd).time_since_epoch()
+                                                                    + wholeMicroseconds};
 
             try
             {
@@ -3519,7 +3546,7 @@ MapOp opBuilderHelperDateToEpochTime(const std::vector<OpArg>& opArgs, const std
                 }
                 else
                 {
-                    tp = ::date::sys_time<std::chrono::nanoseconds>(lt.time_since_epoch()) - off;
+                    tp = ::date::sys_time<std::chrono::microseconds>(lt.time_since_epoch()) - off;
                 }
             }
             catch (const date::nonexistent_local_time&)
@@ -3539,11 +3566,17 @@ MapOp opBuilderHelperDateToEpochTime(const std::vector<OpArg>& opArgs, const std
             }
         }
 
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(tp.time_since_epoch()).count();
+        // The digits below the microsecond are cut towards zero, as when the whole instant was held in nanoseconds:
+        // before the epoch that is one microsecond later than the floor taken above.
+        auto us = tp.time_since_epoch().count();
+        if (us < 0 && subMicrosecond)
+        {
+            ++us;
+        }
         const double sd = static_cast<double>(us) / 1'000'000.0;
 
-        if (!std::isfinite(sd) || sd > static_cast<double>(std::numeric_limits<int64_t>::max())
-            || sd < static_cast<double>(std::numeric_limits<int64_t>::min()))
+        // The offset or the zone may have moved the instant just outside the years accepted above.
+        if (!(sd >= MIN_DATE_EPOCH_SECONDS && sd <= MAX_DATE_EPOCH_SECONDS))
         {
             RETURN_FAILURE(isTestMode, json::Json {}, failureTrace4);
         }

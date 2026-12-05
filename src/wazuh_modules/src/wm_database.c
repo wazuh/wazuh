@@ -303,6 +303,9 @@ int wm_sync_shared_group(const char *fname) {
 
         if (opendir_errno == ENOENT) {
             mtdebug2(WM_DATABASE_LOGTAG, "Group directory '%s' no longer exists, removing group '%s' from the database.", path, fname);
+        } else if (opendir_errno == ENOTDIR) {
+            /* A regular file in shared/ (such as a staged 4.x ar.conf) is not a group */
+            mtdebug2(WM_DATABASE_LOGTAG, "'%s' is not a group directory, removing group '%s' from the database.", path, fname);
         } else {
             mtwarn(WM_DATABASE_LOGTAG, "Couldn't open directory '%s' to check group '%s': [(%d)-(%s)]. This is not a confirmed deletion, but a 'delete-group' will be sent anyway.", path, fname, opendir_errno, strerror(opendir_errno));
         }

@@ -100,4 +100,8 @@ const char* __wrap_sqlite3_column_name(sqlite3_stmt *pStmt, int N);
 
 const char* __wrap_sqlite3_sql(sqlite3_stmt *pStmt);
 
+int __wrap_sqlite3_limit(sqlite3 * db, int id, int newVal);
+
+int __wrap_sqlite3_errcode(sqlite3 * db);
+
 #endif

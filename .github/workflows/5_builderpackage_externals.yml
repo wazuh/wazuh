@@ -47,6 +47,7 @@ on:
       # Every script the jobs run, not only the key paths; its tests run in 5_codequality_externals.yml.
       - "packages/externals/**"
       - "!packages/externals/tests/**"
+      - "!packages/externals/third-party-notices/**"
       - ".github/actions/download_package/**"
       - ".github/actions/download_s3_artifact/**"
       - ".github/actions/upload_s3_artifact/**"
@@ -58,6 +59,11 @@ on:
       - "src/syscheckd/src/ebpf/src/modern.bpf.c"
       - ".github/workflows/5_builderpackage_externals.yml"
   workflow_dispatch:
+
+# A push cancels the previous run of the PR, so no publish of a superseded commit waits for approval.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

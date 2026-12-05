@@ -63,7 +63,7 @@ runs and debugging:
 | Option | Effect |
 |--------|--------|
 | `-f` | Run in the foreground, logging to the console as well as to the log files |
-| `-r` | Run as root: do not drop privileges to `wazuh-manager`. `api.yaml` has no option for it |
+| `-r` | Run as root: do not drop privileges to `wazuh-manager`. `api.yaml` has no option for it. `wazuh-manager-control` only acts on processes that run as `wazuh-manager`: `status` reports a daemon started this way as not running and `stop` leaves it running (`<daemon>: Process <pid> does not run as wazuh-manager, left running.`), so stop it by hand |
 | `-c <file>` | Use this API configuration file (merged over the built-in defaults) instead of `api.yaml`; when starting, a file that does not exist is error `2004` |
 | `-t` | Validate the configuration file given with `-c` and exit `0` when it is valid, otherwise print `Configuration not valid. ERROR: <reason>` and exit `1` (see above) |
 | `-V` | Print the version and exit |
@@ -194,6 +194,12 @@ configured pair before every start and refuses a path outside that directory
 ([Configured file names](../../getting-started/credentials.md#configured-file-names)).
 
 ### logs
+
+At start, as root, the API creates each log file that is missing and gives it to `wazuh-manager` with mode `0660`
+when it belongs to root or already to `wazuh-manager`. A log file that is a symbolic link, is not a regular file, has
+more than one link or belongs to any other user is not taken over and the start is refused, `Error when trying to
+start the Wazuh API. ... Refusing a log file ...: <path>` on the standard output (the journal under systemd). A log tree
+restored from a host where `wazuh-manager` has another uid needs `chown wazuh-manager:wazuh-manager` on those files.
 
 | Option | Default | Description |
 |--------|---------|-------------|

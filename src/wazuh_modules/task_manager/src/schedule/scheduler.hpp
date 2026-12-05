@@ -105,6 +105,12 @@ namespace task_manager::schedule
         void spawnDueRuns(Timestamp now);
         void runRetention(Timestamp now);
 
+        /// @brief Run one bounded store call until it does less than a full batch, staying off the
+        ///        store briefly between calls so that waiting requests get it.
+        /// @return The sum of what the calls returned.
+        template<typename Step>
+        std::int64_t inBatches(Step&& step, int batchRows);
+
         /// @brief Hand the space retention freed back to the filesystem, one bounded step at a time.
         void compact();
 

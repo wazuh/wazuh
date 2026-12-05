@@ -12,13 +12,14 @@ import subprocess  # nosec B404 - runs the fixed verify-agent-conf binary with a
 import tempfile
 import time
 from configparser import NoOptionError, RawConfigParser
-from io import StringIO
+from io import BytesIO, StringIO
 from os import path as os_path
 from os import remove
 from types import MappingProxyType
 from typing import List, Union
 
 from defusedxml.ElementTree import tostring
+from defusedxml.expatreader import DefusedExpatParser
 from defusedxml.minidom import parseString
 from wazuh.core import common, wazuh_socket
 from wazuh.core.InputValidator import InputValidator
@@ -774,6 +775,14 @@ def get_internal_options_value(high_name: str, low_name: str, max_: int, min_: i
     return option
 
 
+# Limits of an uploaded agent.conf. The depth is counted on the wrapped document, its <root> included; the nodes
+# (elements, comments and processing instructions) are those of the body. The upload builds a
+# document tree and an indented copy of it, whose size grows with the nesting depth times the number of lines, so
+# both are bounded before either is built. An agent.conf nests a handful of levels and holds hundreds of nodes.
+AGENT_CONF_MAX_DEPTH = 32
+AGENT_CONF_MAX_NODES = 50000
+# Property of a SAX parser that receives the comments (xml.sax.handler.property_lexical_handler).
+SAX_LEXICAL_HANDLER = 'http://xml.org/sax/properties/lexical-handler'
 # A leading XML declaration (`<?xml version="1.0" encoding="UTF-8"?>`), optionally after a byte order mark and
 # whitespace.
 XML_DECLARATION_REGEX = re.compile(r'\A\ufeff?\s*<\?xml(?:\s[^<>]*)?\?>')
@@ -1013,6 +1022,73 @@ def _restore_masked_values(document, current_conf_path: str, sensitive_names: tu
         element.appendChild(document.createTextNode(candidates[rank].text or ''))
 
 
+class _AgentConfShape:
+    """SAX content and lexical handler that counts the nodes and the nesting depth of a document, and stops the
+    parser with WazuhError(1113) at the first one over `AGENT_CONF_MAX_NODES` or `AGENT_CONF_MAX_DEPTH`. Every other
+    event of the two handler interfaces is ignored."""
+
+    def __init__(self):
+        self.depth = 0
+        self.nodes = 0
+
+    def _count_node(self):
+        self.nodes += 1
+        if self.nodes > AGENT_CONF_MAX_NODES:
+            raise WazuhError(1113, f'the configuration holds more than {AGENT_CONF_MAX_NODES} elements, comments and '
+                                   'processing instructions')
+
+    def startElement(self, name, attrs):
+        self.depth += 1
+        # The wrapping <root> is a level of the document, not a node of the body.
+        if self.depth > 1:
+            self._count_node()
+        if self.depth > AGENT_CONF_MAX_DEPTH:
+            raise WazuhError(1113, f'the configuration nests more than {AGENT_CONF_MAX_DEPTH - 1} levels of elements')
+
+    def endElement(self, name):
+        self.depth -= 1
+
+    def comment(self, content):
+        self._count_node()
+
+    def processingInstruction(self, target, data):
+        self._count_node()
+
+    def __getattr__(self, name):
+        if name.startswith('__'):
+            raise AttributeError(name)
+        return lambda *args, **kwargs: None
+
+
+def _check_agent_conf_shape(content: str):
+    """Refuse a document deeper or with more nodes than an agent.conf may have, reading it once as a stream.
+
+    Only the two limits are judged here. A document that is not well formed, or that holds what the parser forbids,
+    is left to `parseString`, which reports it as it always did.
+
+    Parameters
+    ----------
+    content : str
+        The wrapped document `upload_group_configuration` is about to parse.
+
+    Raises
+    ------
+    WazuhError(1113)
+        The document is over `AGENT_CONF_MAX_DEPTH` or `AGENT_CONF_MAX_NODES`.
+    """
+    shape = _AgentConfShape()
+    parser = DefusedExpatParser()
+    parser.setContentHandler(shape)
+    parser.setProperty(SAX_LEXICAL_HANDLER, shape)
+    try:
+        parser.parse(BytesIO(content.encode('utf-8', errors='surrogatepass')))
+    except WazuhError:
+        raise
+    except Exception:
+        # Not well formed, or refused by the parser: parseString() raises the error the caller is told.
+        return
+
+
 def upload_group_configuration(group_id: str, file_content: str, sensitive_names: tuple = (),
                                mask_text: str = None) -> str:
     """Update group configuration.
@@ -1082,8 +1158,12 @@ def upload_group_configuration(group_id: str, file_content: str, sensitive_names
             # below, so drop a leading one. Nothing else is stripped: a DTD or an entity is still refused.
             file_content = XML_DECLARATION_REGEX.sub('', file_content, count=1)
 
+            # The document tree and its indented copy are built in memory: bound what they are built from first.
+            wrapped_content = f'<root>\n{file_content}\n</root>'
+            _check_agent_conf_shape(wrapped_content)
+
             # Beautify xml file using a defusedxml.minidom.parseString
-            xml = parseString(f'<root>\n{file_content}\n</root>')
+            xml = parseString(wrapped_content)
 
             # A credential sent back masked keeps its current value (1133 when there is no unambiguous one)
             _restore_masked_values(xml, os_path.join(group_path, 'agent.conf'), sensitive_names, mask_text)

@@ -131,6 +131,7 @@ bool nb_shutdown_socket(netbuffer_t * recv, int sock) {
 
 /*
  * Receive available data from the network and push as many message as possible
+ * Returns -3 if the socket has no open slot: nothing was read, and the caller must not close it.
  * Returns -2 on data corruption at application layer (header).
  * Returns -1 on system call error: recv().
  * Returns 0 if no data was available in the socket.
@@ -143,6 +144,13 @@ int nb_recv(netbuffer_t * buffer, int sock) {
     uint32_t cur_len;
 
     w_mutex_lock(&mutex);
+
+    // An event fetched before the connection was closed: the number names nothing of ours any more,
+    // and whatever took it since must be neither read nor closed from here.
+    if (!nb_is_open(buffer, sock)) {
+        w_mutex_unlock(&mutex);
+        return -3;
+    }
 
     sockbuffer_t * sockbuf = &buffer->buffers[sock];
 
@@ -190,7 +198,7 @@ int nb_recv(netbuffer_t * buffer, int sock) {
             break;
         }
 
-        rem_msgpush(sockbuf->data + cur_offset, cur_len, &sockbuf->peer_info, sock);
+        rem_msgpush(sockbuf->data + cur_offset, cur_len, &sockbuf->peer_info, sock, sockbuf->authenticated);
     }
 
     // Move remaining data to data start

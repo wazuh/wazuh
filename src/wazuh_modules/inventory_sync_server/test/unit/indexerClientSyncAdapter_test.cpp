@@ -48,6 +48,7 @@ using invsync::indexer::AdapterOptions;
 using invsync::indexer::Budgets;
 using invsync::indexer::ConnectorError;
 using invsync::indexer::SessionOutcome;
+using invsync::indexer::UnchangedDocument;
 using Adapter = invsync::indexer::IndexerClientSyncAdapter;
 using indexer_client::testing::BulkItem;
 using indexer_client::testing::BulkOp;
@@ -632,12 +633,31 @@ namespace
     }
 } // namespace
 
+TEST_F(IndexerClientSyncAdapter, OnlyAVersionedUpsertAskedToSkipCarriesTheSkippingScript)
+{
+    auto node = startNode();
+    auto& adapter = startAll(testSpec(), options(1 * MIB));
+    const std::string skipping {"ctx.op == 'create'"}; // Only the skipping script decides the creation first.
+
+    adapter.bulkIndex("w", INDEX, document('w'), "7", UnchangedDocument::Write);
+    adapter.endSession();
+    ASSERT_TRUE(adapter.flushSessions(1).at(0).ok);
+    adapter.bulkIndex("s", INDEX, document('s'), "7", UnchangedDocument::Skip);
+    adapter.endSession();
+    ASSERT_TRUE(adapter.flushSessions(1).at(0).ok);
+
+    const auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(std::string::npos, bodies[0].find(skipping)) << bodies[0];
+    EXPECT_NE(std::string::npos, bodies[1].find(skipping)) << bodies[1];
+}
+
 TEST_F(IndexerClientSyncAdapter, OnlyTheVersionedUpsertCarriesRetryOnConflict)
 {
     auto node = startNode();
     auto& adapter = startAll(testSpec(), options(1 * MIB));
 
-    adapter.bulkIndex("v", INDEX, document('v'), "7");
+    adapter.bulkIndex("v", INDEX, document('v'), "7", UnchangedDocument::Write);
     stage(adapter, "i", document('i'));
     adapter.bulkDelete("d", INDEX);
     adapter.endSession();
@@ -670,7 +690,7 @@ TEST_F(IndexerClientSyncAdapter, ConflictOnTheVersionedUpsertIsSentAgain)
     node.bulk->push(BulkScript::items({{0, BulkItem::conflict()}}));
     auto& adapter = startAll(testSpec(), options(1 * MIB));
 
-    adapter.bulkIndex("K", INDEX, R"({"v":"A"})", "7");
+    adapter.bulkIndex("K", INDEX, R"({"v":"A"})", "7", UnchangedDocument::Write);
     adapter.endSession();
     const auto outcomes = adapter.flushSessions(1);
 
@@ -686,7 +706,7 @@ TEST_F(IndexerClientSyncAdapter, PersistentConflictOnTheVersionedUpsertFailsTheS
     auto node = startNode(BulkScript::all(BulkItem::conflict()));
     auto& adapter = startAll(testSpec(), options(1 * MIB));
 
-    adapter.bulkIndex("K", INDEX, R"({"v":"A"})", "7");
+    adapter.bulkIndex("K", INDEX, R"({"v":"A"})", "7", UnchangedDocument::Write);
     adapter.endSession();
     const auto outcomes = adapter.flushSessions(1);
 
@@ -770,7 +790,7 @@ TEST_F(IndexerClientSyncAdapter, CharacterizationChunkCuts)
         {
             case 0: adapter.bulkIndex(id, INDEX, document('a', 200 + static_cast<std::size_t>(i) * 50)); break;
             case 1: adapter.bulkDelete(id, INDEX); break;
-            default: adapter.bulkIndex(id, INDEX, document('v', 300), "7"); break;
+            default: adapter.bulkIndex(id, INDEX, document('v', 300), "7", UnchangedDocument::Write); break;
         }
     }
     adapter.endSession();
@@ -846,7 +866,7 @@ TEST_F(IndexerClientSyncAdapter, VersionedEstimateMatchesCharge)
     std::uint64_t perOp {0};
     {
         auto& lone = makeAdapter(options(1 * MIB));
-        lone.bulkIndex("probe", INDEX, document('v', 2000), "7");
+        lone.bulkIndex("probe", INDEX, document('v', 2000), "7", UnchangedDocument::Write);
         ASSERT_TRUE(waitFor([this] { return charge() > 0; }));
         perOp = charge();
         lone.discard();
@@ -861,7 +881,7 @@ TEST_F(IndexerClientSyncAdapter, VersionedEstimateMatchesCharge)
     auto& adapter = makeAdapter(options(perOp * 7 / 2));
     for (int i = 0; i < 12; ++i)
     {
-        adapter.bulkIndex("v" + std::to_string(i), INDEX, document('v', 2000), "7");
+        adapter.bulkIndex("v" + std::to_string(i), INDEX, document('v', 2000), "7", UnchangedDocument::Write);
     }
     adapter.endSession();
     const auto outcomes = adapter.flushSessions(1);

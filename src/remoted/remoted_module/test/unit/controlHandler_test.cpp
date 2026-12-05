@@ -537,6 +537,61 @@ TEST(ControlHandlerTest, NotifyInvalidHostReturns400)
     EXPECT_NE(w.value.body.find("invalid_host_info"), std::string::npos);
 }
 
+// A notify version is held to the rule of startup before anything is written.
+TEST(ControlHandlerTest, NotifyInvalidVersionReturns400WithoutWriting)
+{
+    for (const std::string version : {std::string("5.0.0\"; drop"), std::string(kMaxVersionLength + 1, '1')})
+    {
+        auto wdb = std::make_shared<WdbRouter>();
+        HandlerFixture h(wdb, [](const std::string&) { return "{\"tasks\":[]}"; });
+
+        NotifyData data = notifyWithHost();
+        data.version = version;
+
+        Waiter<HttpResponse> w;
+        h.handler->handleNotify(1, data, [&](const HttpResponse& r) { w.complete(r); });
+        ASSERT_TRUE(w.wait(3000ms));
+
+        EXPECT_EQ(w.value.status, 400);
+        EXPECT_NE(w.value.body.find("invalid_version"), std::string::npos);
+        EXPECT_TRUE(wdb->commands().empty());
+    }
+}
+
+// A notify that carries no version is still served: the stored one stays.
+TEST(ControlHandlerTest, NotifyWithoutVersionIsAccepted)
+{
+    auto wdb = std::make_shared<WdbRouter>();
+    wdb->onSelectAgentGroup([](const std::string&) { return "ok [{\"group\":\"default\"}]"; });
+    HandlerFixture h(wdb, [](const std::string&) { return "{\"tasks\":[]}"; });
+
+    NotifyData data;
+
+    Waiter<HttpResponse> w;
+    h.handler->handleNotify(1, data, [&](const HttpResponse& r) { w.complete(r); });
+    ASSERT_TRUE(w.wait(3000ms));
+
+    EXPECT_EQ(w.value.status, 200);
+}
+
+TEST(ControlHandlerTest, NotifyWithAVersionOfTheWrongTypeReturns400WithoutWriting)
+{
+    auto wdb = std::make_shared<WdbRouter>();
+    HandlerFixture h(wdb, [](const std::string&) { return "{\"tasks\":[]}"; });
+
+    NotifyData data;
+    data.versionMalformed = true; // set by the endpoint parser on a wrong JSON type
+
+    Waiter<HttpResponse> w;
+    h.handler->handleNotify(1, data, [&](const HttpResponse& r) { w.complete(r); });
+    ASSERT_TRUE(w.wait(3000ms));
+
+    EXPECT_EQ(w.value.status, 400);
+    EXPECT_NE(w.value.body.find("invalid_version"), std::string::npos);
+    std::this_thread::sleep_for(50ms);
+    EXPECT_TRUE(wdb->commands().empty());
+}
+
 TEST(ControlHandlerTest, NotifyReturnsGroupsSettingsHashAndTasks)
 {
     auto wdb = std::make_shared<WdbRouter>();

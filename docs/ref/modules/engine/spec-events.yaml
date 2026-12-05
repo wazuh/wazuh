@@ -36,7 +36,14 @@ paths:
         Each event line is parsed later by a router worker: a malformed event line does not fail the request.
         It is dropped and counted in the `router.events.malformed` metric; each worker logs the first one as
         `Dropped a malformed event: <reason>` (WARNING), then at most one line per minute that adds how many it
-        dropped since its previous report.
+        dropped since its previous report. An event that does not fit in the event queue
+        (`analysisd.event_queue_size`, `analysisd.event_queue_max_bytes`) is dropped; the request still
+        succeeds.
+
+        A batch with more event lines than `analysisd.server_enriched_events_max_events_per_batch` (65536 by
+        default) is answered 413 and none of its events is queued. An event larger than
+        `analysisd.server_enriched_events_max_event_bytes` (1 MiB by default) is dropped and counted in
+        `server.events.oversized`, and an `E ` line without an event is skipped; neither fails the request.
 
         The `Content-Type` header is not checked. The manager's own senders (remoted, the vulnerability
         scanner) send `application/x-wev1`.
@@ -84,7 +91,10 @@ paths:
         ```
 
         - **Header line** (`H `): JSON object with agent and cluster metadata, merged into every event of the
-          batch. It must hold `wazuh.agent.id` as a non-empty string of digits. On a manager the router then
+          batch. Only its objects `wazuh.agent` and `wazuh.cluster` are merged; any other member is dropped and
+          counted in `agent.cache.dropped.members`. It must hold `wazuh.agent.id` as a non-empty string of digits,
+          and no dotted member name may reach `wazuh.*` (a root member such as `"wazuh.agent.id"`, or a name with
+          a `.` anywhere inside the `wazuh` object). On a manager the router then
           overwrites `wazuh.cluster.name` and `wazuh.cluster.node` with the receiving node's `cluster.name` and
           `cluster.node_name`, whatever the header says; only a standalone engine keeps the header's values.
         - **Event lines** (`E `): Legacy event format `<queue_byte>:<location>:<message>`; a `:` inside the
@@ -197,6 +207,9 @@ paths:
                   value: {"error":"NDJson parser error, Missing newline after header","code":400}
                 invalidHeader:
                   value: {"error":"NDJson parser error, Invalid header format, expected 'H {json}'","code":400}
+                dottedWazuhMember:
+                  summary: A dotted member name of the header (such as `"wazuh.agent.id"`) would expand into `wazuh.*`
+                  value: {"error":"NDJson parser error, AgentMetadataCache: dotted header member names must not reach wazuh.*","code":400}
                 missingEventMarker:
                   value: {"error":"NDJson parser error, Expected 'E ' at event start","code":400}
         "404":
@@ -209,8 +222,10 @@ paths:
             size the batch before reading it.
         "413":
           description: |
-            The declared `Content-Length` is over `analysisd.server_enriched_events_max_body_bytes`. Sent before
-            the body is read; the producer splits the batch.
+            The declared `Content-Length` is over `analysisd.server_enriched_events_max_body_bytes` (sent before
+            the body is read), or the batch carries more event lines than
+            `analysisd.server_enriched_events_max_events_per_batch` (sent before any event is queued, with a JSON
+            body holding an `error` string and `code` 413). Either way the producer splits the batch.
         "431":
           description: Too many headers or a header too large.
         "503":

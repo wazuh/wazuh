@@ -1961,6 +1961,86 @@ void test_wdb_find_group_success(void **state) {
 
 /* Tests wdb_insert_group */
 
+/* A command that does not fit in its buffer is not sent */
+
+static char *too_long_name(void)
+{
+    char *name = NULL;
+
+    os_calloc(WDBQUERY_SIZE + 1, sizeof(char), name);
+    memset(name, 'g', WDBQUERY_SIZE);
+
+    return name;
+}
+
+void test_wdb_insert_group_too_long(void **state)
+{
+    char *name = too_long_name();
+
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'insert-agent-group' is too long to be sent.");
+
+    assert_int_equal(OS_INVALID, wdb_insert_group(name, NULL));
+
+    os_free(name);
+}
+
+void test_wdb_find_group_too_long(void **state)
+{
+    char *name = too_long_name();
+
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'find-group' is too long to be sent.");
+
+    assert_int_equal(OS_INVALID, wdb_find_group(name, NULL));
+
+    os_free(name);
+}
+
+void test_wdb_remove_group_db_too_long(void **state)
+{
+    char *name = too_long_name();
+
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'delete-group' is too long to be sent.");
+
+    assert_int_equal(OS_INVALID, wdb_remove_group_db(name, NULL));
+
+    os_free(name);
+}
+
+void test_wdb_update_agent_data_too_long(void **state)
+{
+    agent_info_data *agent_data = NULL;
+
+    os_calloc(1, sizeof(agent_info_data), agent_data);
+    agent_data->id = 1;
+    os_strdup("version", agent_data->version);
+    os_strdup("agentip", agent_data->agent_ip);
+    os_strdup("active", agent_data->connection_status);
+    os_strdup("syncreq", agent_data->sync_status);
+
+    will_return(__wrap_cJSON_CreateObject, 1);
+    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
+    will_return_always(__wrap_cJSON_AddStringToObject, 1);
+    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
+    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
+    expect_string(__wrap_cJSON_AddStringToObject, name, "version");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "version");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "agent_ip");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "agentip");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "connection_status");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "active");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "sync_status");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "syncreq");
+
+    // The data printed is longer than a command can be
+    will_return(__wrap_cJSON_PrintUnformatted, too_long_name());
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'update-agent-data' is too long to be sent.");
+    expect_function_call(__wrap_cJSON_Delete);
+
+    assert_int_equal(OS_INVALID, wdb_update_agent_data(agent_data, NULL));
+
+    wdb_free_agent_info_data(agent_data);
+}
+
 void test_wdb_insert_group_error_socket(void **state)
 {
     int ret = 0;
@@ -3599,6 +3679,11 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_find_group_error_no_json_response, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_find_group_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_insert_group */
+        /* A command that does not fit */
+        cmocka_unit_test_setup_teardown(test_wdb_insert_group_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_find_group_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_remove_group_db_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_update_agent_data_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_group_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_group_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_group_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
