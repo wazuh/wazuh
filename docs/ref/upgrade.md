@@ -359,6 +359,10 @@ Verify the agent is running:
 sudo /Library/Ossec/bin/wazuh-control status
 ```
 
+If a daemon is not running, the agent did not start after the upgrade and the launchd job exited.
+`/Library/Ossec/Wazuh-launcher.log` names the daemon that did not start. Once the cause is fixed,
+start the agent again with `sudo /Library/Ossec/bin/wazuh-control start`.
+
 ### Windows
 
 Upgrade the package, replacing `<MSI_PATH>` with the full path of the new MSI. `Start-Process -Wait` returns only when the installer finishes, and the command prints the msiexec exit code: `0` or `3010` (restart pending) mean success, and any other value is a [Windows Installer error code](https://learn.microsoft.com/en-us/windows/win32/msi/error-codes).

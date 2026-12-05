@@ -97,9 +97,36 @@ fi
 exit $(cat "${dir}/systemctl-rc" 2>/dev/null || echo 0)
 '
 
+# Stands in for uname on a macOS host: -s prints Darwin.
+UNAME_STUB='#!/bin/sh
+[ "$1" = "-s" ] && { echo Darwin; exit 0; }
+[ -x /usr/bin/uname ] && exec /usr/bin/uname "$@"
+exec /bin/uname "$@"
+'
+
+# Stands in for launchctl: logs each call to launchctl.log. print shows the job state in job-state
+# and fails as for a job that is not loaded when there is none. kickstart runs the launcher's start
+# in the background: the job runs while the tree's wazuh-control start does, and is left not running
+# when that start fails, as Wazuh-launcher exits then.
+LAUNCHCTL_STUB='#!/bin/sh
+dir=$(cd "$(dirname "$0")/.." && pwd)
+echo "$*" >> "${dir}/launchctl.log"
+if [ "$1" = "print" ]; then
+    [ -f "${dir}/job-state" ] || { echo "Could not find service" >&2; exit 113; }
+    printf "\tstate = %s\n" "$(cat "${dir}/job-state")"
+    exit 0
+fi
+if [ "$1" = "kickstart" ]; then
+    echo running > "${dir}/job-state"
+    ( "${dir}/bin/wazuh-control" start > "${dir}/launcher.out" 2>&1 || echo "not running" > "${dir}/job-state" ) &
+fi
+exit 0
+'
+
 # Builds a fresh tree at ${WORK}/<case>. The copy of wazuh-control looks for systemd and for its
-# own cgroup inside the tree (run-systemd/ and cgroup, both absent here), never at the host's, so
-# no case reaches a wazuh-agent.service the host may run. It waits 3 s for a unit to settle.
+# own cgroup inside the tree (run-systemd/ and cgroup, both absent here), and for the launchd job's
+# plist there too (launchd.plist), never at the host's, so no case reaches a wazuh-agent.service or
+# a com.wazuh.agent job the host may run. It waits 3 s for a unit to settle and 10 s for a launcher.
 new_tree() {
 
     local dir="${WORK}/$1" daemon
@@ -108,6 +135,8 @@ new_tree() {
     sed -e "s|^SYSTEMD_RUNTIME_DIR=.*|SYSTEMD_RUNTIME_DIR=\"${dir}/run-systemd\"|" \
         -e "s|^SELF_CGROUP=.*|SELF_CGROUP=\"${dir}/cgroup\"|" \
         -e "s|^SYSTEMD_SETTLE_TIMEOUT=.*|SYSTEMD_SETTLE_TIMEOUT=\"3\"|" \
+        -e "s|^LAUNCHD_PLIST=.*|LAUNCHD_PLIST=\"${dir}/launchd.plist\"|" \
+        -e "s|^LAUNCHD_START_TIMEOUT=.*|LAUNCHD_START_TIMEOUT=\"10\"|" \
         "${TARGET}" > "${dir}/bin/wazuh-control"
     for daemon in ${DAEMONS}; do
         printf '%s' "${DAEMON_STUB}" > "${dir}/bin/${daemon}"
@@ -127,6 +156,28 @@ systemd_host() {
     echo "$2" > "${dir}/unit-state"
     printf '%s\n' "$3" > "${dir}/cgroup"
     echo "${dir}/var/run/wazuh-agentd.pid" > "${dir}/unit-pidfile"
+
+}
+
+# Turns the case's tree into a macOS host whose launchd has the job in state $2 ("not running",
+# "running", or "unloaded" for none), defined by a plist that runs the launcher of directory $3 (the
+# tree's by default).
+launchd_host() {
+
+    local dir="${WORK}/$1"
+
+    printf '%s' "${UNAME_STUB}" > "${dir}/stubbin/uname"
+    printf '%s' "${LAUNCHCTL_STUB}" > "${dir}/stubbin/launchctl"
+    chmod +x "${dir}/stubbin/uname" "${dir}/stubbin/launchctl"
+    [ "$2" = "unloaded" ] || echo "$2" > "${dir}/job-state"
+    printf '<string>%s/Wazuh-launcher</string>\n' "${3:-${dir}}" > "${dir}/launchd.plist"
+
+}
+
+# The launchctl calls of the case, one per line.
+launchctl_calls() {
+
+    cat "${WORK}/$1/launchctl.log" 2>/dev/null
 
 }
 
@@ -224,6 +275,8 @@ check "the test copy reads its cgroup from the tree" "1" \
     "$(grep -c "^SELF_CGROUP=\"${WORK}/isolation/cgroup\"$" "${WORK}/isolation/bin/wazuh-control")"
 check "the test copy waits 3 s for the unit to settle" "1" \
     "$(grep -c '^SYSTEMD_SETTLE_TIMEOUT="3"$' "${WORK}/isolation/bin/wazuh-control")"
+check "the test copy reads the launchd plist from the tree" "1" \
+    "$(grep -c "^LAUNCHD_PLIST=\"${WORK}/isolation/launchd.plist\"$" "${WORK}/isolation/bin/wazuh-control")"
 
 new_tree start_ok
 check "start brings every daemon up" "0" "$(control start_ok start)"
@@ -861,6 +914,80 @@ check "the agent's and the manager's start-lock code are the same" \
 
 # A run stalled while taking the lock loses it to a run that reclaims it, and must notice.
 . "${SCRIPT_DIR}/start_lock_races.sh"
+# macOS: after a failed start Wazuh-launcher exits and launchd keeps the job loaded. Daemons started
+# here then would have no launcher to run the reload and restart requests wazuh-modulesd leaves, so
+# start, restart and reload hand over to launchctl kickstart and wait for the launcher.
+KICKSTART="print system/com.wazuh.agent
+kickstart system/com.wazuh.agent"
+
+new_tree ld_start
+launchd_host ld_start "not running"
+check "start on an idle launchd job succeeds" "0" "$(control ld_start start)"
+check "start on an idle launchd job goes to launchctl kickstart" "${KICKSTART}" \
+    "$(launchctl_calls ld_start | sed -n '1,2p')"
+check "the launcher brings every daemon up" "${DAEMONS}" "$(running ld_start)"
+check "start on an idle launchd job says so" "1" \
+    "$(grep -c "running 'launchctl kickstart system/com.wazuh.agent'" "${WORK}/ld_start/start.out")"
+drop_tree ld_start
+
+new_tree ld_fail
+launchd_host ld_fail "not running"
+touch "${WORK}/ld_fail/fail-wazuh-logcollector"
+check "a launcher whose start fails fails wazuh-control start" "1" "$(control ld_fail start)"
+check "the failure points at the launcher log" "1" \
+    "$(grep -c "did not start; see ${WORK}/ld_fail/Wazuh-launcher.log" "${WORK}/ld_fail/start.out")"
+check "no daemon is left running" "" "$(running ld_fail)"
+drop_tree ld_fail
+
+# Daemons started outside the launcher are stopped first, so the launcher brings up its own.
+new_tree ld_by_hand
+launchd_host ld_by_hand "running"
+control ld_by_hand start > /dev/null
+before="$(pids ld_by_hand)"
+echo "not running" > "${WORK}/ld_by_hand/job-state"
+check "restart on an idle launchd job succeeds" "0" "$(control ld_by_hand restart)"
+check "restart on an idle launchd job goes to launchctl kickstart" "1" \
+    "$(launchctl_calls ld_by_hand | grep -c '^kickstart system/com.wazuh.agent$')"
+check "the daemons started by hand are replaced" "1" "$([ "$(pids ld_by_hand)" != "${before}" ] && echo 1)"
+check "every daemon runs after the restart" "${DAEMONS}" "$(running ld_by_hand)"
+drop_tree ld_by_hand
+
+new_tree ld_reload
+launchd_host ld_reload "not running"
+check "reload on an idle launchd job succeeds" "0" "$(control ld_reload reload)"
+check "reload on an idle launchd job goes to launchctl kickstart" "1" \
+    "$(launchctl_calls ld_reload | grep -c '^kickstart system/com.wazuh.agent$')"
+drop_tree ld_reload
+
+new_tree ld_badconf
+launchd_host ld_badconf "not running"
+touch "${WORK}/ld_badconf/badconf-wazuh-syscheckd"
+check "start with a configuration error fails" "1" "$(control ld_badconf start)"
+check "start with a configuration error does not reach launchctl kickstart" "0" \
+    "$(launchctl_calls ld_badconf | grep -c '^kickstart')"
+drop_tree ld_badconf
+
+# The launcher is running: it serves the requests, so wazuh-control starts the daemons itself.
+new_tree ld_running
+launchd_host ld_running "running"
+check "start while the launcher runs succeeds" "0" "$(control ld_running start)"
+check "start while the launcher runs stays in wazuh-control" "0" \
+    "$(launchctl_calls ld_running | grep -c '^kickstart')"
+check "start while the launcher runs brings the daemons up" "${DAEMONS}" "$(running ld_running)"
+drop_tree ld_running
+
+new_tree ld_unloaded
+launchd_host ld_unloaded "unloaded"
+check "start with no job loaded stays in wazuh-control" "0" "$(control ld_unloaded start)"
+check "start with no job loaded does not kickstart" "0" "$(launchctl_calls ld_unloaded | grep -c '^kickstart')"
+drop_tree ld_unloaded
+
+new_tree ld_other
+launchd_host ld_other "not running" "/Library/Ossec"
+check "start when the job runs another installation stays in wazuh-control" "0" "$(control ld_other start)"
+check "start when the job runs another installation does not reach launchctl" "" "$(launchctl_calls ld_other)"
+drop_tree ld_other
+
 check "a run that stalls before writing its pid doesn't share the lock" "one at a time" \
     "$(lock_race "${TARGET}" before_open)"
 check "a run that stalls while writing its pid doesn't share the lock" "one at a time" \

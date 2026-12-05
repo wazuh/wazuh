@@ -132,7 +132,10 @@ the DEB with `dpkg -i`). An RPM WPK is installed only over an agent installed fr
 `wazuh-agent` RPM; on any other agent it installs nothing and the result is `2`. The installer restarts
 the agent itself unless the package's own scripts already started a new `wazuh-agentd`, judged by its
 pid and start time against the daemon that ran before the install, so the pre-upgrade daemon left
-running is never taken for the restarted one.
+running is never taken for the restarted one. On macOS it starts the `com.wazuh.agent` launchd job:
+with `launchctl kickstart` when the job is still loaded, as after a start the package tried failed and
+its launcher exited, and with `launchctl bootstrap` otherwise. What launchctl returned goes to
+`logs/upgrade.log`.
 
 ### Sockets
 
