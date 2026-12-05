@@ -790,7 +790,7 @@ async def test_get_indexer_client_raises_when_circuit_breaker_open():
 
 @pytest.mark.asyncio
 async def test_circuit_breaker_closes_when_the_configuration_changes():
-    """A wazuh-manager.conf change may have fixed the failure: the next attempt is let through."""
+    """A wazuh-manager.yml change may have fixed the failure: the next attempt is let through."""
     with patch("wazuh.core.indexer.indexer.os.path.getmtime", return_value=100.0):
         await _IndexerCircuitBreaker.record_failure()
         with pytest.raises(IndexerUnavailableError, match="Circuit breaker open"):

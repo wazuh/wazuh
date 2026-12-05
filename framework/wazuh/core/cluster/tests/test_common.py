@@ -3003,7 +3003,7 @@ async def test_manage_indexer_tasks_keeps_backing_off_on_an_outage():
     (2, [10, 10]),
 ], ids=["unchanged", "changed-after-two-polls"])
 async def test_wait_for_retry_returns_early_when_the_configuration_changes(changes_at, expected_sleeps):
-    """The wait polls wazuh-manager.conf's mtime and ends as soon as it changes."""
+    """The wait polls wazuh-manager.yml's mtime and ends as soon as it changes."""
     manager = cluster_common.IndexerTaskManager()
     manager.logger = MagicMock()
     sleeps = []

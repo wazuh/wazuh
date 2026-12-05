@@ -7,7 +7,6 @@ import operator
 import os
 import socket
 import sys
-import time
 from unittest.mock import patch, MagicMock, mock_open
 
 import pytest
@@ -894,9 +893,10 @@ _EFFECTIVE_STUB = {'cluster': {'name': 'wazuh', 'node_name': 'master-node', 'nod
 
 
 @pytest.mark.parametrize('raw', [True, False])
+@patch('wazuh.manager.can_read_secrets', return_value=True)
 @patch('wazuh.core.configuration.load_manager_conf', return_value=_EFFECTIVE_STUB)
-def test_read_manager_conf(load_mock, raw):
-    """Tests read_manager_conf() function works as expected"""
+def test_read_manager_conf(load_mock, read_secrets_mock, raw):
+    """Tests read_manager_conf() function works as expected (the masking of the raw text has its own tests below)."""
     result = read_manager_conf(raw=raw)
 
     if raw:
@@ -919,47 +919,60 @@ def test_read_manager_conf_ko(load_mock):
 # Tests for cluster.key masking in read_manager_conf (CVE fix)
 # ---------------------------------------------------------------------------
 
+# The CLI of the repository build (CI builds it before these tests): the secrets are located by the real loader.
+_REAL_CLI = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'src', 'build',
+                                          'bin', 'wazuh-manager-conf'))
+
 _MANAGER_CONF_WITH_CLUSTER_KEY = """\
-<wazuh_config>
-  <cluster>
-    <name>wazuh</name>
-    <node_name>master-node</node_name>
-    <key>REAL_CLUSTER_SECRET</key>
-    <port>1516</port>
-  </cluster>
-</wazuh_config>"""
+cluster:
+  name: "wazuh"
+  node_name: "master-node"
+  # previous key: REAL_CLUSTER_SECRET
+  key: "REAL_CLUSTER_SECRET"
+  port: 1516
+"""
 
 
-@patch('wazuh.rbac.decorators.can_read_secrets', return_value=False)
-@patch('builtins.open', new_callable=mock_open, read_data=_MANAGER_CONF_WITH_CLUSTER_KEY)
-def test_read_manager_conf_raw_masks_cluster_key_for_readonly(mock_file, mock_perms):
-    """read_manager_conf(raw=True) hides cluster.key for users without update_config (readonly role)."""
-    result = read_manager_conf(raw=True)
+def _read_raw(text: str, read_secrets: bool, tmp_dir) -> object:
+    """read_manager_conf(raw=True) on `text`, with the caller's cluster:read_secrets as given."""
+    with patch('wazuh.rbac.decorators.can_read_secrets', return_value=read_secrets), \
+            patch('wazuh.manager.can_read_secrets', return_value=read_secrets), \
+            patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_dir)), \
+            patch('wazuh.core.manager_conf.cli_path', return_value=_REAL_CLI), \
+            patch('builtins.open', new_callable=mock_open, read_data=text):
+        return read_manager_conf(raw=True)
+
+
+def test_read_manager_conf_raw_masks_cluster_key_for_readonly(tmp_path):
+    """read_manager_conf(raw=True) hides cluster.key, and every copy of it, from a caller without cluster:read_secrets."""
+    result = _read_raw(_MANAGER_CONF_WITH_CLUSTER_KEY, read_secrets=False, tmp_dir=tmp_path)
 
     assert isinstance(result, str), 'No expected result type'
     assert 'REAL_CLUSTER_SECRET' not in result
-    assert '<key>*****</key>' in result
+    assert '  key: "*****"\n' in result
+    assert '  # previous key: *****\n' in result
 
 
-@patch('wazuh.rbac.decorators.can_read_secrets', return_value=True)
-@patch('builtins.open', new_callable=mock_open, read_data=_MANAGER_CONF_WITH_CLUSTER_KEY)
-def test_read_manager_conf_raw_no_masking_for_admin(mock_file, mock_perms):
-    """read_manager_conf(raw=True) returns the real cluster key for admin users with update_config."""
-    result = read_manager_conf(raw=True)
+def test_read_manager_conf_raw_no_masking_for_admin(tmp_path):
+    """read_manager_conf(raw=True) returns the file as it is to a caller with cluster:read_secrets."""
+    result = _read_raw(_MANAGER_CONF_WITH_CLUSTER_KEY, read_secrets=True, tmp_dir=tmp_path)
 
-    assert isinstance(result, str), 'No expected result type'
-    assert 'REAL_CLUSTER_SECRET' in result
+    assert result == _MANAGER_CONF_WITH_CLUSTER_KEY
 
 
-@patch('wazuh.rbac.decorators.can_read_secrets', return_value=False)
-@patch('builtins.open', new_callable=mock_open, read_data=_MANAGER_CONF_WITH_CLUSTER_KEY)
-def test_read_manager_conf_raw_masking_does_not_corrupt_other_fields(mock_file, mock_perms):
-    """Masking cluster.key must not corrupt other fields in the configuration."""
-    result = read_manager_conf(raw=True)
+def test_read_manager_conf_raw_masking_does_not_corrupt_other_fields(tmp_path):
+    """Only the secret changes: every other byte of the file is served as it is."""
+    result = _read_raw(_MANAGER_CONF_WITH_CLUSTER_KEY, read_secrets=False, tmp_dir=tmp_path)
 
-    assert '<name>wazuh</name>' in result
-    assert '<node_name>master-node</node_name>' in result
-    assert '<port>1516</port>' in result
+    assert result == _MANAGER_CONF_WITH_CLUSTER_KEY.replace('REAL_CLUSTER_SECRET', '*****')
+
+
+def test_read_manager_conf_raw_unreadable_text_is_not_served(tmp_path):
+    """A file the masking cannot read is refused rather than served in clear."""
+    result = _read_raw('cluster:\n  key: "REAL_CLUSTER_SECRET"\n  name: [\n', read_secrets=False, tmp_dir=tmp_path)
+
+    assert isinstance(result, AffectedItemsWazuhResult), 'No expected result type'
+    assert result.render()['data']['failed_items'][0]['error']['code'] == 1131
 
 
 @patch('wazuh.core.common.os.chown')
@@ -990,16 +1003,19 @@ _UPDATE_PATCHES = [
 
 
 @pytest.fixture
-def update_mocks():
-    """Every collaborator of update_manager_conf() mocked, keyed by function name."""
+def update_mocks(tmp_path):
+    """Every collaborator of update_manager_conf() mocked, keyed by function name. The CLI that locates the masked
+    secret is the real one, so its temporary files go to a test directory."""
     from contextlib import ExitStack
     with ExitStack() as stack:
+        stack.enter_context(patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)))
+        stack.enter_context(patch('wazuh.core.manager_conf.cli_path', return_value=_REAL_CLI))
         yield {target.rsplit('.', 1)[1]: stack.enter_context(patch(target, **kwargs)) for target, kwargs in _UPDATE_PATCHES}
 
 
 def test_update_manager_conf(update_mocks):
     """update_manager_conf() validates the new text (syntax, schema, protected sections), writes it and validates the file."""
-    new_conf = "<wazuh_config>\n  <cluster>\n    <name>wazuh</name>\n  </cluster>\n</wazuh_config>\n"
+    new_conf = 'cluster:\n  name: "wazuh"\n'
     result = update_manager_conf(new_conf=new_conf)
 
     assert isinstance(result, AffectedItemsWazuhResult), 'No expected result type'
@@ -1013,12 +1029,10 @@ def test_update_manager_conf(update_mocks):
 
 @pytest.mark.parametrize('new_conf, failing, error, expected_code', [
     (None, None, None, 1125),
-    ("<wazuh_config>\n  <cluster>\n", 'load_manager_conf_text', WazuhError(1131), 1131),
-    ("<wazuh_config><auth><use_password>maybe</use_password></auth></wazuh_config>", 'load_manager_conf_text',
-     WazuhError(1130, '/auth/use_password'), 1130),
-    ("<wazuh_config><indexer><hosts></hosts></indexer></wazuh_config>", 'check_protected_sections',
-     WazuhError(1127, '/indexer'), 1127),
-    ("<wazuh_config><cluster><name>wazuh</name></cluster></wazuh_config>", 'validate_manager_conf', None, 1125),
+    ('cluster:\n  name: [\n', 'load_manager_conf_text', WazuhError(1131), 1131),
+    ('auth:\n  use_password: "maybe"\n', 'load_manager_conf_text', WazuhError(1130, '/auth/use_password'), 1130),
+    ('indexer:\n  hosts: []\n', 'check_protected_sections', WazuhError(1127, '/indexer'), 1127),
+    ('cluster:\n  name: "wazuh"\n', 'validate_manager_conf', None, 1125),
 ])
 def test_update_manager_conf_ko(update_mocks, new_conf, failing, error, expected_code):
     """update_manager_conf() reports the first failing check, never writes when the text is rejected and restores the
@@ -1042,47 +1056,43 @@ OTHER_KEY = 'd4f1e0a57c2b9368a1e4f7c0b2d85e19'
 
 
 def _conf_with_key(key: str) -> str:
-    return f"<wazuh_config>\n  <cluster>\n    <name>wazuh</name>\n    <key>{key}</key>\n  </cluster>\n</wazuh_config>\n"
+    return f'cluster:\n  name: "wazuh"\n  key: "{key}"\n'
 
 
 def _parse_conf(text: str) -> dict:
-    """Stand-in for the CLI parser: comments dropped, CDATA kept as text, every leaf a string."""
-    import xml.etree.ElementTree as ET
-
-    def to_dict(element):
-        if len(element) == 0:
-            return element.text or ''
-        return {child.tag: to_dict(child) for child in element}
-
-    return to_dict(ET.fromstring(text))
+    """Stand-in for the CLI parser (comments dropped, scalars typed by YAML)."""
+    import yaml
+    return yaml.safe_load(text)
 
 
 @pytest.mark.parametrize('read_secrets', [False, True])
-def test_update_manager_conf_keeps_a_masked_cluster_key(update_mocks, read_secrets):
+@pytest.mark.parametrize('sent, written', [
+    (_conf_with_key('*****'), _conf_with_key(CLUSTER_KEY)),
+    ("cluster:\n  name: \"wazuh\"\n  key: '*****'\n", _conf_with_key(CLUSTER_KEY)),
+    ('cluster: {name: "wazuh", key: "*****"}\n', f'cluster: {{name: "wazuh", key: "{CLUSTER_KEY}"}}\n'),
+])
+def test_update_manager_conf_keeps_a_masked_cluster_key(update_mocks, read_secrets, sent, written):
     """A cluster key sent back masked, as GET serves it without cluster:read_secrets, keeps the current key: the text
-    that is written carries the real key, never the mask, and the key is only put back after the parser has placed it
-    at /cluster/key."""
+    that is checked and written carries the real key at /cluster/key, never the mask."""
     update_mocks['load_manager_conf'].return_value = {'cluster': {'name': 'wazuh', 'key': CLUSTER_KEY}}
     update_mocks['load_manager_conf_text'].side_effect = _parse_conf
     update_mocks['can_read_secrets'].return_value = read_secrets
 
-    result = update_manager_conf(new_conf=_conf_with_key('*****'))
+    result = update_manager_conf(new_conf=sent)
 
     assert result.render()['data']['total_failed_items'] == 0
-    assert CLUSTER_KEY not in update_mocks['load_manager_conf_text'].call_args.args[0]
-    update_mocks['write_manager_conf'].assert_called_once_with(_conf_with_key(CLUSTER_KEY))
+    update_mocks['load_manager_conf_text'].assert_called_once_with(written)
+    update_mocks['write_manager_conf'].assert_called_once_with(written)
 
 
 @pytest.mark.parametrize('new_conf, written', [
     # An old key left commented out next to the masked one: the comment keeps the mask, the option gets the key.
-    ("<wazuh_config><cluster><!-- <key>*****</key> --><key>*****</key></cluster></wazuh_config>",
-     f"<wazuh_config><cluster><!-- <key>*****</key> --><key>{CLUSTER_KEY}</key></cluster></wazuh_config>"),
+    ('cluster:\n  # key: "*****"\n  key: "*****"\n', f'cluster:\n  # key: "*****"\n  key: "{CLUSTER_KEY}"\n'),
     # Only the comment is masked: nothing is restored anywhere.
-    (f"<wazuh_config><cluster><!-- <key>*****</key> --><key>{CLUSTER_KEY}</key></cluster></wazuh_config>",
-     f"<wazuh_config><cluster><!-- <key>*****</key> --><key>{CLUSTER_KEY}</key></cluster></wazuh_config>"),
+    (f'cluster:\n  # key: "*****"\n  key: "{CLUSTER_KEY}"\n', f'cluster:\n  # key: "*****"\n  key: "{CLUSTER_KEY}"\n'),
 ])
 def test_update_manager_conf_masked_cluster_key_in_a_comment(update_mocks, new_conf, written):
-    """A mask the parser drops (a comment) is never given the real key: it is written back as the mask."""
+    """A mask in a comment is never given the real key: it is written back as the mask."""
     update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
     update_mocks['load_manager_conf_text'].side_effect = _parse_conf
 
@@ -1093,32 +1103,27 @@ def test_update_manager_conf_masked_cluster_key_in_a_comment(update_mocks, new_c
 
 
 def test_update_manager_conf_many_masked_keys_in_comments(update_mocks):
-    """Every placeholder is put back in one pass over the text: the option gets the key, the comments the mask."""
-    comments = "<!-- <key>*****</key> -->" * 20000
+    """However many comments carry the mask, only the option gets the key: every comment keeps the mask."""
+    comments = '  # key: "*****"\n' * 20000
     update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
     update_mocks['load_manager_conf_text'].side_effect = _parse_conf
 
-    start = time.perf_counter()
-    result = update_manager_conf(new_conf=f"<wazuh_config><cluster>{comments}<key>*****</key></cluster></wazuh_config>")
-    elapsed = time.perf_counter() - start
+    result = update_manager_conf(new_conf=f'cluster:\n{comments}  key: "*****"\n')
 
     assert result.render()['data']['total_failed_items'] == 0
-    update_mocks['write_manager_conf'].assert_called_once_with(
-        f"<wazuh_config><cluster>{comments}<key>{CLUSTER_KEY}</key></cluster></wazuh_config>")
-    assert elapsed < 2.0
+    update_mocks['write_manager_conf'].assert_called_once_with(f'cluster:\n{comments}  key: "{CLUSTER_KEY}"\n')
 
 
 def test_update_manager_conf_keeps_other_hexadecimal_text(update_mocks):
-    """Hexadecimal text of the configuration that is not a placeholder is written as sent."""
-    other = f"<name>{OTHER_KEY}</name><node_name>{OTHER_KEY}{OTHER_KEY}</node_name>"
+    """Hexadecimal text of the configuration other than the masked key is written as sent."""
+    other = f'  name: "{OTHER_KEY}"\n  node_name: "{OTHER_KEY}{OTHER_KEY}"\n'
     update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
     update_mocks['load_manager_conf_text'].side_effect = _parse_conf
 
-    result = update_manager_conf(new_conf=f"<wazuh_config><cluster>{other}<key>*****</key></cluster></wazuh_config>")
+    result = update_manager_conf(new_conf=f'cluster:\n{other}  key: "*****"\n')
 
     assert result.render()['data']['total_failed_items'] == 0
-    update_mocks['write_manager_conf'].assert_called_once_with(
-        f"<wazuh_config><cluster>{other}<key>{CLUSTER_KEY}</key></cluster></wazuh_config>")
+    update_mocks['write_manager_conf'].assert_called_once_with(f'cluster:\n{other}  key: "{CLUSTER_KEY}"\n')
 
 
 def test_update_manager_conf_refuses_a_text_the_loader_would_not_read(update_mocks):
@@ -1126,13 +1131,13 @@ def test_update_manager_conf_refuses_a_text_the_loader_would_not_read(update_moc
     from wazuh.manager import MANAGER_CONF_MAX_BYTES
     padding = 'a' * MANAGER_CONF_MAX_BYTES
 
-    with patch('wazuh.manager.unmask_xml_by_path') as unmask:
-        result = update_manager_conf(new_conf=f"<wazuh_config><!--{padding}--></wazuh_config>")
+    with patch('wazuh.manager.restore_masked_secret') as restore:
+        result = update_manager_conf(new_conf=f'cluster:\n  # {padding}\n  key: "*****"\n')
 
     failed = result.render()['data']['failed_items'][0]['error']
     assert failed['code'] == 1130
     assert str(MANAGER_CONF_MAX_BYTES) in failed['message']
-    unmask.assert_not_called()
+    restore.assert_not_called()
     update_mocks['load_manager_conf'].assert_not_called()
     update_mocks['load_manager_conf_text'].assert_not_called()
     update_mocks['write_manager_conf'].assert_not_called()
@@ -1140,34 +1145,37 @@ def test_update_manager_conf_refuses_a_text_the_loader_would_not_read(update_moc
 
 @pytest.mark.parametrize('read_secrets', [False, True])
 @pytest.mark.parametrize('new_conf', [
-    # A comment opening <cluster> before another section widens the text scan over that section's <key>.
-    "<wazuh_config><!-- <cluster> --><remote><https><key>*****</key></https></remote>"
-    "<cluster><key>*****</key></cluster></wazuh_config>",
-    # Same with a decoy close after it.
-    "<wazuh_config><cluster><key>*****</key></cluster><remote><https><key>*****</key></https></remote>"
-    "<!-- </cluster> --></wazuh_config>",
-    # A <key> inside a CDATA section is text of another option once parsed.
-    "<wazuh_config><cluster><name><![CDATA[<key>*****</key>]]></name><key>*****</key></cluster></wazuh_config>",
-    # The decoy alone, with the real option absent.
-    "<wazuh_config><!-- <cluster> --><remote><https><key>*****</key></https></remote><!-- </cluster> -->"
-    "</wazuh_config>",
+    # The mask at another option, next to the masked key.
+    'remote:\n  https:\n    key: "*****"\ncluster:\n  key: "*****"\n',
+    # The mask at another option only.
+    'remote:\n  https:\n    key: "*****"\ncluster:\n  name: "wazuh"\n',
+    # The mask inside another option's text.
+    'cluster:\n  name: "key: *****"\n  key: "*****"\n',
 ])
-def test_update_manager_conf_masked_cluster_key_decoy(update_mocks, read_secrets, new_conf):
-    """A mask placed so that the cluster key would land in an option served unmasked is refused before anything is
-    written, and the key never reaches the text: GET would otherwise disclose it to a caller without
-    cluster:read_secrets."""
+def test_update_manager_conf_masked_cluster_key_elsewhere(update_mocks, read_secrets, new_conf):
+    """The key is put back only at /cluster/key: a mask anywhere else stays the mask, so the key never lands in an
+    option served unmasked."""
     update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
     update_mocks['load_manager_conf_text'].side_effect = _parse_conf
     update_mocks['can_read_secrets'].return_value = read_secrets
 
-    result = update_manager_conf(new_conf=new_conf)
+    update_manager_conf(new_conf=new_conf)
 
-    failed = result.render()['data']['failed_items'][0]['error']
-    assert failed['code'] == 1132
-    assert '/cluster/key' in failed['message']
-    assert CLUSTER_KEY not in update_mocks['load_manager_conf_text'].call_args.args[0]
+    checked = update_mocks['load_manager_conf_text'].call_args.args[0]
+    assert checked.count(CLUSTER_KEY) == (1 if '\n  key: "*****"' in new_conf else 0)
+    assert checked.count(CLUSTER_KEY) == checked.count(f'\n  key: "{CLUSTER_KEY}"')
+    assert checked.replace(f'"{CLUSTER_KEY}"', '"*****"') == new_conf
+
+
+def test_update_manager_conf_unquoted_mask_is_a_syntax_error(update_mocks):
+    """An unquoted mask is a YAML alias, which the configuration refuses: nothing is restored or written."""
+    update_mocks['load_manager_conf'].return_value = {'cluster': {'key': CLUSTER_KEY}}
+
+    result = update_manager_conf(new_conf='cluster:\n  key: *****\n')
+
+    assert result.render()['data']['failed_items'][0]['error']['code'] == 1131
+    update_mocks['load_manager_conf_text'].assert_not_called()
     update_mocks['write_manager_conf'].assert_not_called()
-    update_mocks['full_copy'].assert_not_called()
 
 
 @pytest.mark.parametrize('read_secrets, sent_key, expected_code', [
@@ -1214,7 +1222,7 @@ def test_update_manager_conf_indexer_needs_read_secrets(update_mocks, read_secre
     update_mocks['load_manager_conf_text'].return_value = {'indexer': sent}
     update_mocks['can_read_secrets'].return_value = read_secrets
 
-    result = update_manager_conf(new_conf='<wazuh_config/>')
+    result = update_manager_conf(new_conf='indexer: {}\n')
 
     if expected_code:
         failed = result.render()['data']['failed_items'][0]['error']

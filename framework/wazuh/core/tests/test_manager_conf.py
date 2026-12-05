@@ -21,7 +21,7 @@ from wazuh.core import manager_conf
 from wazuh.core.exception import WazuhError
 
 TEST_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'configuration')
-FIXTURE = os.path.join(TEST_DATA_PATH, 'wazuh-manager.conf')
+FIXTURE = os.path.join(TEST_DATA_PATH, 'wazuh-manager.yml')
 EFFECTIVE = os.path.join(TEST_DATA_PATH, 'wazuh-manager.effective.json')
 REAL_CLI = os.path.join(common.WAZUH_PATH, 'src', 'build', 'bin', 'wazuh-manager-conf')
 
@@ -45,7 +45,7 @@ def test_load_manager_conf_returns_the_effective_document():
 
 
 def test_load_manager_conf_missing_file_is_1101():
-    stderr = "(1239): Configuration file not found: 'etc/wazuh-manager.conf'.\n"
+    stderr = "(1239): Configuration file not found: 'etc/wazuh-manager.yml'.\n"
     with patch('wazuh.core.manager_conf.subprocess.run', return_value=_completed(1, stderr=stderr)):
         with pytest.raises(WazuhError, match='.* 1101 .*'):
             manager_conf.load_manager_conf()
@@ -54,7 +54,8 @@ def test_load_manager_conf_missing_file_is_1101():
 def test_load_manager_conf_syntax_error_is_1131():
     # The real CLI renders a structural error with the bare root '/' as the subject (no pointer,
     # no file path) -- reportInvalid() defaults the empty pointer to "/".
-    stderr = "(1244): Invalid configuration at '/': invalid XML: Start-end tags mismatch (line 2).\n"
+    stderr = ("(1244): Invalid configuration at '/': invalid YAML: line 2, column 1: did not find expected node "
+              "content (while parsing a flow node).\n")
     with patch('wazuh.core.manager_conf.subprocess.run', return_value=_completed(1, stderr=stderr)):
         with pytest.raises(WazuhError, match='.* 1131 .*') as exc:
             manager_conf.load_manager_conf()
@@ -65,7 +66,7 @@ def test_load_manager_conf_syntax_error_is_1131():
 
 def test_load_manager_conf_schema_error_is_1130_with_the_pointer():
     stderr = ("(1244): Invalid configuration at '/auth/use_password': wrong value type "
-              "(does not satisfy 'type'); booleans are yes/no [schema /properties/auth/properties/use_password].\n")
+              "(does not satisfy 'type'); booleans are true/false [schema /properties/auth/properties/use_password].\n")
     with patch('wazuh.core.manager_conf.subprocess.run', return_value=_completed(1, stderr=stderr)):
         with pytest.raises(WazuhError, match='.* 1130 .*') as exc:
             manager_conf.load_manager_conf()
@@ -99,10 +100,10 @@ def test_load_manager_conf_text_runs_the_cli_on_a_temporary_file(tmp_path):
 
     with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)), \
             patch('wazuh.core.manager_conf.subprocess.run', side_effect=fake_run):
-        document = manager_conf.load_manager_conf_text('<wazuh_config/>')
+        document = manager_conf.load_manager_conf_text('cluster:\n  name: "wazuh"\n')
 
     assert document == {'cluster': {'name': 'wazuh'}}
-    assert seen['text'] == '<wazuh_config/>'
+    assert seen['text'] == 'cluster:\n  name: "wazuh"\n'
     assert not os.path.exists(seen['file'])
 
 
@@ -111,7 +112,7 @@ def test_load_manager_conf_text_schema_error_is_1130(tmp_path):
     with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)), \
             patch('wazuh.core.manager_conf.subprocess.run', return_value=_completed(1, stderr=stderr)):
         with pytest.raises(WazuhError, match='.* 1130 .*') as exc:
-            manager_conf.load_manager_conf_text('<wazuh_config><remote><connection>secure</connection></remote></wazuh_config>')
+            manager_conf.load_manager_conf_text('remote:\n  connection: "secure"\n')
     assert '/remote/connection: unknown option' in exc.value.message
     assert [p for p in tmp_path.iterdir()] == []
 
@@ -126,25 +127,127 @@ def test_parity_with_the_real_cli():
         assert document == json.load(f)
 
 
+# ---------------------------------------------------------------------------
+# Value ranges, masking and restoring of secrets, against the real CLI
+# ---------------------------------------------------------------------------
+
+_KEY = 'c98b62a9b6169ac5f67dae55ae4a9088'
+_needs_cli = pytest.mark.skipif(not os.path.isfile(REAL_CLI), reason='src/build/bin/wazuh-manager-conf not built')
+
+
+@pytest.fixture
+def real_cli(tmp_path):
+    with patch('wazuh.core.manager_conf.cli_path', return_value=REAL_CLI), \
+            patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)):
+        yield tmp_path
+
+
+@_needs_cli
+def test_locate_values_reports_byte_ranges(real_cli):
+    """Offsets are into the UTF-8 bytes, so text before the value with multi-byte characters does not shift them."""
+    text = f'cluster:\n  name: "nodo-ñandú"\n  key: "{_KEY}"\n'
+
+    located = manager_conf.locate_values(text, ['/cluster/key', '/cluster/absent'])
+
+    assert [item['pointer'] for item in located] == ['/cluster/key']
+    assert text.encode('utf-8')[located[0]['begin']:located[0]['end']] == f'"{_KEY}"'.encode('utf-8')
+    assert list(real_cli.iterdir()) == []
+
+
+@_needs_cli
+def test_locate_values_syntax_error_is_1131(real_cli):
+    with pytest.raises(WazuhError, match='.* 1131 .*'):
+        manager_conf.locate_values('cluster:\n  name: [\n', ['/cluster/key'])
+
+
+def test_locate_values_cli_unavailable_is_1908(tmp_path):
+    with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)), \
+            patch('wazuh.core.manager_conf.subprocess.run', side_effect=OSError('no such file')):
+        with pytest.raises(WazuhError, match='.* 1908 .*'):
+            manager_conf.locate_values('cluster: {}\n', ['/cluster/key'])
+
+
+@_needs_cli
+@pytest.mark.parametrize('written', [f'"{_KEY}"', f"'{_KEY}'", _KEY])
+def test_mask_secrets_masks_the_value_and_every_copy(real_cli, written):
+    """The value at the pointer becomes the quoted mask, whatever its style; a copy in a comment or in another option
+    becomes the mask too; nothing else changes."""
+    text = (f'cluster:\n  # previous key: {_KEY}\n  name: "{_KEY}-node"\n  key: {written}\n  port: 1516\n'
+            'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n')
+
+    masked = manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
+
+    assert _KEY not in masked
+    assert masked == ('cluster:\n  # previous key: *****\n  name: "*****-node"\n  key: "*****"\n  port: 1516\n'
+                      'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n')
+
+
+@_needs_cli
+def test_mask_secrets_flow_style(real_cli):
+    masked = manager_conf.mask_secrets(f'cluster: {{name: "wazuh", key: "{_KEY}"}}\n', ['/cluster/key'], '*****')
+
+    assert masked == 'cluster: {name: "wazuh", key: "*****"}\n'
+
+
+@_needs_cli
+def test_mask_secrets_without_the_secret(real_cli):
+    text = 'cluster:\n  name: "wazuh"\n'
+
+    assert manager_conf.mask_secrets(text, ['/cluster/key'], '*****') == text
+
+
+@_needs_cli
+def test_mask_secrets_unreadable_text_is_refused(real_cli):
+    """Text the loader cannot locate is never returned, masked or not."""
+    with pytest.raises(WazuhError, match='.* 1131 .*'):
+        manager_conf.mask_secrets(f'cluster:\n  key: "{_KEY}"\n  name: [\n', ['/cluster/key'], '*****')
+
+
+@_needs_cli
+@pytest.mark.parametrize('sent, expected', [
+    # What GET served comes back unchanged: the key is put back, byte for byte.
+    ('cluster:\n  key: "*****"\n', f'cluster:\n  key: "{_KEY}"\n'),
+    ("cluster:\n  key: '*****'\n", f'cluster:\n  key: "{_KEY}"\n'),
+    # Anything else at the option, even close to the mask, is the caller's value.
+    ('cluster:\n  key: "d4f1e0a57c2b9368a1e4f7c0b2d85e19"\n', 'cluster:\n  key: "d4f1e0a57c2b9368a1e4f7c0b2d85e19"\n'),
+    ('cluster:\n  key: "****"\n', 'cluster:\n  key: "****"\n'),
+    ('cluster:\n  key: "*****x"\n', 'cluster:\n  key: "*****x"\n'),
+    # A mask elsewhere stays text: in a comment, at another option, or with no key option at all.
+    ('cluster:\n  # key: "*****"\n  name: "*****"\n', 'cluster:\n  # key: "*****"\n  name: "*****"\n'),
+])
+def test_restore_masked_secret(real_cli, sent, expected):
+    assert manager_conf.restore_masked_secret(sent, '/cluster/key', _KEY, '*****') == expected
+
+
+@_needs_cli
+def test_masking_round_trip(real_cli):
+    """GET (masked) then PUT of the same text restores the file exactly, comments aside (they keep the mask)."""
+    original = f'cluster:\n  name: "wazuh"\n  key: "{_KEY}"\n'
+
+    masked = manager_conf.mask_secrets(original, ['/cluster/key'], '*****')
+
+    assert manager_conf.restore_masked_secret(masked, '/cluster/key', _KEY, '*****') == original
+
+
 def test_write_manager_conf_is_atomic(tmp_path):
-    target = tmp_path / 'wazuh-manager.conf'
-    target.write_text('<wazuh_config/>\n')
+    target = tmp_path / 'wazuh-manager.yml'
+    target.write_text('cluster: {}\n')
     os.chmod(target, 0o660)
 
-    new_text = '<wazuh_config>\n  <cluster>\n    <key>9d273b53510fef702b54a92e9cffc82e</key>\n  </cluster>\n</wazuh_config>\n'
+    new_text = 'cluster:\n  key: "9d273b53510fef702b54a92e9cffc82e"\n'
     with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)):
         manager_conf.write_manager_conf(new_text, str(target))
 
     assert target.read_text() == new_text
     assert stat.S_IMODE(os.stat(target).st_mode) == 0o660
-    assert [p.name for p in tmp_path.iterdir()] == ['wazuh-manager.conf']  # no temporary file left behind
+    assert [p.name for p in tmp_path.iterdir()] == ['wazuh-manager.yml']  # no temporary file left behind
 
 
 def test_write_manager_conf_failure_is_1126(tmp_path):
     with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)), \
             patch('wazuh.core.manager_conf.safe_move', side_effect=OSError('disk full')):
         with pytest.raises(WazuhError, match='.* 1126 .*'):
-            manager_conf.write_manager_conf('<wazuh_config/>\n', str(tmp_path / 'wazuh-manager.conf'))
+            manager_conf.write_manager_conf('cluster: {}\n', str(tmp_path / 'wazuh-manager.yml'))
 
 
 def test_schema_path_falls_back_to_the_repository_source():
