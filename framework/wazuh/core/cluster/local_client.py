@@ -124,6 +124,7 @@ class LocalClientHandler(client.AbstractClient):
     def connection_lost(self, exc):
         """Mark the Future as done."""
         self.on_con_lost.set_result(True)
+        self.discard_incoming_transfers()
 
 
 class LocalClient(client.AbstractClientManager):

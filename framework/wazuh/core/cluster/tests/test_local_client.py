@@ -147,8 +147,10 @@ def test_localclienthandler_connection_lost():
     lc = LocalClientHandler(loop=None, on_con_lost=asyncio.Future(loop=loop), name="Unittest",
                             logger=None, fernet_key=None, manager=None, cluster_items=None)
     with patch.object(lc.on_con_lost, "set_result") as mock_set_result:
+        lc.in_str[b"1"] = "pending"
         lc.connection_lost(Exception())
         mock_set_result.assert_called_once_with(True)
+    assert lc.in_str == {}
 
 
 @patch("wazuh.core.cluster.client.asyncio.get_running_loop")

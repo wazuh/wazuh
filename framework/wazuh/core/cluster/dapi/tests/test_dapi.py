@@ -30,7 +30,7 @@ with patch('wazuh.common.wazuh_uid'):
 
         wazuh.rbac.decorators.expose_resources = RBAC_bypasser
         from wazuh.core.cluster.dapi.dapi import DistributedAPI, APIRequestQueue, SendSyncRequestQueue, \
-            WazuhRequestQueue
+            WazuhRequestQueue, is_coroutine_function
         from wazuh.core.manager import get_manager_status
         from wazuh.core.results import WazuhResult, AffectedItemsWazuhResult
         from wazuh import agent, cluster, manager, WazuhError, WazuhInternalError
@@ -330,6 +330,67 @@ def test_DistributedAPI_local_request_replaces_a_broken_pool(mock_status, raised
         assert dapi_module.pools == {'process_pool': created}
         broken.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         logger_.warning.assert_called_once()
+
+
+@pytest.mark.parametrize('function', [
+    agent.assign_agents_to_group, agent.get_agents_summary, agent.reload_agents, agent.reload_agents_by_group,
+    agent.remove_agent_from_group, agent.remove_agent_from_groups, agent.remove_agents_from_group,
+    agent.restart_agents, agent.restart_agents_by_group, cluster.get_health_nodes, cluster.get_nodes_info
+])
+def test_is_coroutine_function_knows_the_functions_requested_as_async(function):
+    """Every SDK function the API and the scripts request with `is_async` is seen as a coroutine function."""
+    assert is_coroutine_function(function)
+
+
+def test_is_coroutine_function():
+    """A coroutine function is recognised through a decorator, a partial and a bound method; nothing else is."""
+    from functools import partial, wraps
+
+    async def coroutine_function():
+        pass
+
+    def plain_function():
+        pass
+
+    @wraps(coroutine_function)
+    def decorated(*args, **kwargs):
+        return coroutine_function(*args, **kwargs)
+
+    class Holder:
+        async def method(self):
+            pass
+
+    assert is_coroutine_function(coroutine_function)
+    assert is_coroutine_function(decorated)
+    assert is_coroutine_function(partial(decorated))
+    assert is_coroutine_function(Holder().method)
+    assert not is_coroutine_function(plain_function)
+    assert not is_coroutine_function(partial(plain_function))
+    assert not is_coroutine_function(agent.get_agents_summary_status)
+    assert not is_coroutine_function(MagicMock())
+
+
+@patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status', side_effect=None)
+def test_DistributedAPI_local_request_runs_only_coroutine_functions_on_the_loop(mock_check_status):
+    """`is_async` comes with the request: a plain function requested with it still runs off the event loop."""
+    import threading
+    ran_in = {}
+
+    def plain_function():
+        ran_in['plain'] = threading.get_ident()
+        return WazuhResult({'data': 'plain'})
+
+    async def coroutine_function():
+        ran_in['coroutine'] = threading.get_ident()
+        return WazuhResult({'data': 'coroutine'})
+
+    for function in (plain_function, coroutine_function):
+        dapi = DistributedAPI(f=function, logger=logger, is_async=True)
+        result = loop.run_until_complete(dapi.execute_local_request())
+        assert result == WazuhResult({'data': function.__name__.split('_')[0]})
+
+    assert ran_in['plain'] != threading.get_ident()
+    assert ran_in['coroutine'] == threading.get_ident()
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status', side_effect=None)

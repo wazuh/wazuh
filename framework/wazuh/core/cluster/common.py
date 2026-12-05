@@ -68,6 +68,15 @@ SESSION_ERROR_CODES = (3025, 3063, 3064)
 
 MAX_CONCURRENT_DIVIDED_MSGS = 10  # maximum number of concurrent divided messages being received. This is used to mitigate DoS attacks with many divided messages.
 
+# Files and strings one connection may have in progress at once. A transfer whose sender gave up is never
+# ended, so past the limit the oldest one in progress makes room for the new one.
+MAX_INCOMING_FILES = 8
+MAX_INCOMING_STRINGS = 256
+
+# Destination paths of the files being received right now, or received whole and not yet claimed by the
+# command that uses them, by any connection of this process: a path belongs to one transfer at a time.
+_incoming_file_paths = set()
+
 class Response:
     """
     Define and store a response from a request.
@@ -986,6 +995,9 @@ class Handler(asyncio.Protocol):
         total = len(my_str)
         try:
             task_id = await self.send_request(command=b'new_str', data=str(total).encode())
+            # A refusal is returned, not raised: it is handled like any other failure to reserve the string.
+            if isinstance(task_id, exception.WazuhException):
+                raise task_id
         except exception.WazuhException as e:
             task_id = str(e).encode()
             self.logger.error(f'There was an error while trying to send a string: {str(e)}', exc_info=False)
@@ -1300,6 +1312,22 @@ class Handler(asyncio.Protocol):
         if not any(os.path.commonpath([dst, root]) == root for root in _ALLOWED_PREFIXES):
             return b"err", b"Write path not allowed"
 
+        # The same name again on this connection starts the transfer over. A path another connection is
+        # writing is left to it: opening it here would empty the file under that transfer.
+        if data in self.in_file:
+            self.discard_incoming_file(data, "the peer started it again")
+        elif dst in self.received_files:
+            # Received whole on this connection and never claimed: the peer sends it again.
+            self.received_files.discard(dst)
+            _incoming_file_paths.discard(dst)
+        elif dst in _incoming_file_paths:
+            return b"err", b"File is already being received"
+
+        # A sender that gave up never ends its transfer: the oldest one in progress makes room.
+        while len(self.in_file) >= MAX_INCOMING_FILES:
+            self.discard_incoming_file(next(iter(self.in_file)),
+                                       f"the peer has {MAX_INCOMING_FILES} files in progress and started another")
+
         # O_NOFOLLOW refuses a link swapped in after the check above, as the last component only.
         try:
             fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666)
@@ -1307,8 +1335,48 @@ class Handler(asyncio.Protocol):
             return b"err", f"Cannot open file: {e.strerror}".encode()
 
         self.in_file[data] = {"fd": os.fdopen(fd, "wb"), "checksum": hashlib.sha256(), "path": dst}
+        _incoming_file_paths.add(dst)
 
         return b"ok ", b"Ready to receive new file"
+
+    def discard_incoming_file(self, name: bytes, reason: str):
+        """Give up a file that is being received: close it and remove what was written of it.
+
+        Parameters
+        ----------
+        name : bytes
+            Name the peer gave the file in its `new_file` command.
+        reason : str
+            Why it is given up, for the log.
+        """
+        incoming = self.in_file.pop(name, None)
+        if incoming is None:
+            return
+        self.logger.debug(f"Discarding the unfinished file {incoming['path']}: {reason}.")
+        _incoming_file_paths.discard(incoming['path'])
+        with contextlib.suppress(Exception):
+            incoming['fd'].close()
+        with contextlib.suppress(OSError):
+            os.unlink(incoming['path'])
+
+    def discard_incoming_transfers(self):
+        """Give up every file and string this connection was receiving. Called when the connection is lost.
+
+        Nothing else would: the descriptors stayed open, and the partial files on disk, for as long as the
+        handler object lived.
+        """
+        for name in list(self.in_file):
+            self.discard_incoming_file(name, "the connection was lost")
+        if self.in_str:
+            self.logger.debug(f"Discarding {len(self.in_str)} unfinished string(s): the connection was lost.")
+        self.in_str.clear()
+        # Received whole, but the command that would have used them never came.
+        for path in self.received_files:
+            self.logger.debug(f"Removing the unclaimed file {path}: the connection was lost.")
+            _incoming_file_paths.discard(path)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        self.received_files.clear()
 
     def update_file(self, data: bytes) -> Tuple[bytes, bytes]:
         """Update file content.
@@ -1326,12 +1394,16 @@ class Handler(asyncio.Protocol):
             Response message.
         """
         name, file_content = data.split(b' ', 1)
+        if name not in self.in_file:
+            return b"err", b"File is not being received"
         self.in_file[name]['fd'].write(file_content)
         self.in_file[name]['checksum'].update(file_content)
         return b"ok", b"File updated"
 
     def end_file(self, data: bytes) -> Tuple[bytes, bytes]:
-        """Close file descriptor (write file in disk) and check BLAKE2b.
+        """Close file descriptor (write file in disk) and check its SHA256.
+
+        A file whose checksum does not match is removed: nothing would ever use it.
 
         Parameters
         ----------
@@ -1346,13 +1418,16 @@ class Handler(asyncio.Protocol):
             Response message.
         """
         name, checksum = data.split(b' ', 1)
-        self.in_file[name]['fd'].close()
+        if name not in self.in_file:
+            return b"err", b"File is not being received"
         if self.in_file[name]['checksum'].digest() == checksum:
-            self.received_files.add(self.in_file[name]['path'])
-            del self.in_file[name]
+            incoming = self.in_file.pop(name)
+            incoming['fd'].close()
+            # The path stays taken until a command claims the file or the connection is lost.
+            self.received_files.add(incoming['path'])
             return b"ok", b"File received correctly"
         else:
-            del self.in_file[name]
+            self.discard_incoming_file(name, "its checksum does not match")
             return b"err", b"File wasn't correctly received. Checksums aren't equal."
 
     def cancel_task(self, data: bytes) -> Tuple[bytes, bytes]:
@@ -1400,7 +1475,14 @@ class Handler(asyncio.Protocol):
         requested_size = int(data)
 
         if requested_size > MAX_TOTAL_SIZE:
-            return b"error", b"Requested size exceeds maximum allowed limit"
+            return b"err", b"Requested size exceeds maximum allowed limit"
+
+        # A string whose sender gave up, or that no command ever claimed, is never removed: the oldest one
+        # in progress makes room.
+        while len(self.in_str) >= MAX_INCOMING_STRINGS:
+            self.in_str.pop(next(iter(self.in_str)), None)
+            self.logger.debug(f"Discarding the oldest unfinished string: the peer has {MAX_INCOMING_STRINGS} "
+                              "in progress and started another.")
 
         name = str(random.SystemRandom().randint(0, 2 ** 32 - 1)).encode()
         self.in_str[name] = InBuffer(total=requested_size)
@@ -1423,6 +1505,8 @@ class Handler(asyncio.Protocol):
             String ID.
         """
         name, str_data = data.split(b' ', 1)
+        if name not in self.in_str:
+            return b"err", b"String is not being received"
         self.in_str[name].receive_data(str_data)
         return b"ok", b"String updated"
 
@@ -1671,6 +1755,7 @@ class WazuhCommon:
             self.get_logger(logger_tag).error(f"File {safe_path} was not received for task {task_id}")
             raise exception.WazuhClusterError(3027, extra_message=task_id)
         self.received_files.discard(safe_path)
+        _incoming_file_paths.discard(safe_path)
 
         # Set full path to file for task 'task_id' and notify it is ready to be read, so the lock is released.
         self.sync_tasks[task_id].filename = safe_path

@@ -2,8 +2,10 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import asyncio
 import os
 import sys
+import time as time_module
 import zlib
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -448,6 +450,28 @@ async def test_async_decompress_files(decompress_files_mock):
     output = await cluster.async_decompress_files(zip_path=zip_path)
     assert output == decompress_files_mock.return_value
     decompress_files_mock.assert_called_once_with(zip_path, 'files_metadata.json')
+
+
+@pytest.mark.asyncio
+async def test_async_decompress_files_does_not_block_the_loop():
+    """While an archive is decompressed, the other tasks of the loop keep running."""
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    def slow_decompress(zip_path, ko_files_name):
+        time_module.sleep(0.5)
+        return 'OK'
+
+    with patch('wazuh.core.cluster.cluster.decompress_files', side_effect=slow_decompress):
+        task = asyncio.create_task(ticker())
+        assert await cluster.async_decompress_files(zip_path='/foo/bar/') == 'OK'
+        task.cancel()
+    assert ticks >= 10
 
 
 @pytest.mark.asyncio

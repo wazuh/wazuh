@@ -4,6 +4,7 @@
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import os
@@ -124,6 +125,36 @@ def redact_secrets(value):
     if type(value) in (list, tuple):
         return type(value)(redact_secrets(v) for v in value)
     return value
+
+
+def is_coroutine_function(f: Callable) -> bool:
+    """Whether calling `f` gives a coroutine, looking through what the SDK wraps its functions in.
+
+    The RBAC decorators wrap a coroutine function in a plain one (`functools.wraps`), and a request may name
+    a bound method or carry a `functools.partial`.
+
+    Parameters
+    ----------
+    f : Callable
+        Function a request asks to run.
+
+    Returns
+    -------
+    bool
+        True if `f`, or the function it wraps, is a coroutine function.
+    """
+    for _ in range(16):
+        if inspect.iscoroutinefunction(f):
+            return True
+        if isinstance(f, partial):
+            f = f.func
+        elif inspect.ismethod(f):
+            f = f.__func__
+        elif callable(getattr(f, '__dict__', {}).get('__wrapped__')):
+            f = f.__dict__['__wrapped__']
+        else:
+            return False
+    return False
 
 
 class DistributedAPI:
@@ -365,7 +396,10 @@ class DistributedAPI:
                 self.f_kwargs[self.local_client_arg] = lc
             pool = None
             try:
-                if self.is_async:
+                # Only a coroutine function runs on the event loop. Whether it is one is read from the function
+                # itself: `is_async` comes with the request, and a synchronous function run here would hold
+                # the loop, outside the timeout below.
+                if self.is_async and is_coroutine_function(self.f):
                     task = self.run_local(self.f, self.f_kwargs, self.rbac_permissions, self.broadcasting,
                                           self.nodes, self.current_user, self.origin_module)
 
@@ -373,7 +407,7 @@ class DistributedAPI:
                     loop = asyncio.get_running_loop()
                     if 'thread_pool' in pools:
                         pool = pools.get('thread_pool')
-                    elif self.f.__name__ in authentication_funcs:
+                    elif getattr(self.f, '__name__', None) in authentication_funcs:
                         pool = pools.get('authentication_pool')
                     else:
                         pool = pools.get('process_pool')
