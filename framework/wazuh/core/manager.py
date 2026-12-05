@@ -157,7 +157,7 @@ def get_logs_summary(limit: int = 2000) -> dict:
 
 
 def validate_manager_conf(conf_file: str = None) -> dict:
-    """Check that the manager configuration file (etc/wazuh-manager.conf) is valid.
+    """Check that the manager configuration file (etc/wazuh-manager.yml) is valid.
 
     Delegates to `bin/wazuh-manager-conf validate`, the same loader the daemons use, so the schema and the
     cross-field semantics (certificate files, port collisions...) are checked exactly once, in one place.
