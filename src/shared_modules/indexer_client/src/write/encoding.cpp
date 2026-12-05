@@ -51,6 +51,7 @@ namespace indexer_client::detail::write
         constexpr std::string_view SCRIPT_OPEN = R"({"script":{"source":")";
         constexpr std::string_view SCRIPT_PARAMS = R"(","lang":"painless","params":{)";
         constexpr std::string_view SCRIPT_VERSION = R"("doc_version":)";
+        constexpr std::string_view SCRIPT_SKIP = R"(,"skip":true)";
         constexpr std::string_view SCRIPT_PATHS = R"("paths":)";
         constexpr std::string_view SCRIPT_DOC = R"(,"doc":)";
         constexpr std::string_view SCRIPT_UPSERT = R"(}},"upsert":)";
@@ -343,11 +344,20 @@ namespace indexer_client::detail::write
                 {
                     return "mode: preservedPaths requires ReplacePreserving";
                 }
+                if (op.mode.skipUnchanged)
+                {
+                    return "mode: skipUnchanged requires ReplacePreserving (Kind::SkipUnchanged without "
+                           "preservedPaths)";
+                }
                 if (op.mode.kind == WriteMode::Kind::SkipUnchanged && op.kind != Op::Kind::IndexVersionedScript)
                 {
                     return std::string("mode: SkipUnchanged applies to IndexVersionedScript, not ") + kindName(op.kind);
                 }
                 return {};
+            }
+            if (op.mode.skipUnchanged && op.kind != Op::Kind::IndexVersionedScript)
+            {
+                return std::string("mode: skipUnchanged applies to IndexVersionedScript, not ") + kindName(op.kind);
             }
             if (op.kind != Op::Kind::Index && op.kind != Op::Kind::IndexVersionedScript)
             {
@@ -682,7 +692,7 @@ namespace indexer_client::detail::write
                     SCRIPT_UPSERT.size() + (preserving ? EMPTY_UPSERT.size() : op.body.size()) + SCRIPT_TAIL.size();
             if (versioned)
             {
-                size += SCRIPT_VERSION.size() + op.version.size();
+                size += SCRIPT_VERSION.size() + op.version.size() + (op.mode.skipUnchanged ? SCRIPT_SKIP.size() : 0);
             }
             if (preserving)
             {
@@ -722,6 +732,10 @@ namespace indexer_client::detail::write
             {
                 lines.append(SCRIPT_VERSION);
                 lines.append(op.version);
+                if (op.mode.skipUnchanged)
+                {
+                    lines.append(SCRIPT_SKIP);
+                }
             }
             if (preserving)
             {
@@ -813,6 +827,8 @@ namespace indexer_client::detail::write
                           CHUNK_VERSIONED_FRAME_BYTES,
                       "CHUNK_VERSIONED_FRAME_BYTES is below the longest versioned frame without preserved paths");
         // The preserving writes send the document once, as params.doc, and an empty upsert `{}`.
+        static_assert(SCRIPT_SKIP.size() == CHUNK_SKIP_BYTES,
+                      "estimateCharge adds another size than the skip request's");
         static_assert(SCRIPT_OPEN.size() + std::max(PRESERVE_SOURCE.size(), PRESERVE_VERSIONED_SOURCE.size()) +
                               SCRIPT_PARAMS.size() + SCRIPT_VERSION.size() + 1 + SCRIPT_PATHS.size() +
                               SCRIPT_DOC.size() + SCRIPT_UPSERT.size() + EMPTY_UPSERT.size() + SCRIPT_TAIL.size() <=

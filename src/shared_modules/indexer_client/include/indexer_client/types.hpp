@@ -227,6 +227,10 @@ namespace indexer_client
         };
         Kind kind {Kind::Replace};
         std::vector<std::string> preservedPaths;
+        /// ReplacePreserving on an IndexVersionedScript only: what Kind::SkipUnchanged does, for a write that also
+        /// preserves paths. The stored document is left untouched (the item answers `noop`) when the sent document,
+        /// with the stored value of each preserved path put back, equals it. A missing document is always created.
+        bool skipUnchanged {false};
     };
 
     /// One write.

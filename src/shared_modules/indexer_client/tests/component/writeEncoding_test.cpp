@@ -22,8 +22,8 @@
 #include <utility>
 #include <vector>
 
-#include "indexer_client/chunking.hpp"
 #include "bulkFixture.hpp"
+#include "indexer_client/chunking.hpp"
 #include "logSink.hpp"
 #include "writeFixture.hpp"
 
@@ -115,6 +115,13 @@ namespace
     ic::Op skippingUnchanged(ic::Op op)
     {
         op.mode.kind = ic::WriteMode::Kind::SkipUnchanged;
+        return op;
+    }
+
+    /// The skip request of a write that preserves paths (or of whatever mode `op` has, for the refusals).
+    ic::Op askingToSkip(ic::Op op)
+    {
+        op.mode.skipUnchanged = true;
         return op;
     }
 
@@ -485,16 +492,18 @@ namespace preserving_vectors
         "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
         "cur.put(p[last], k[1]); }";
     const std::string PRESERVE_VERSIONED_SOURCE_BYTES =
-        "if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= "
-        "params.doc_version) { "
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
         "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
         "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
         "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
-        "ctx._source = new HashMap(params.doc); "
-        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "def o = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
         "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
         "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
         "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
         "} else { ctx.op = 'none' }";
 
     /// Index / IndexVersionedScript (version 42) + ReplacePreserving{wazuh.case}; `retry` = effective Retry{5}. Every
@@ -568,6 +577,32 @@ namespace
         return expected.substr(0, end) + R"(,"retry_on_conflict":)" + std::to_string(n) + expected.substr(end);
     }
 } // namespace
+
+// IndexVersionedScript + ReplacePreserving asked to skip unchanged documents: the same line with `"skip":true` after
+// the version, and nothing else; without the request the parameter is absent. Never above what estimateCharge reserves.
+TEST_F(WriteTest, EncodingPreservingSkipUnchanged)
+{
+    for (const bool retry : {false, true})
+    {
+        auto expected = preserving_vectors::wazuhCaseVector(true, retry);
+        ASSERT_EQ(occurrences(expected, R"("skip")"), 0u);
+        const std::string version = R"("doc_version":42,)";
+        const auto at = expected.find(version);
+        ASSERT_NE(at, std::string::npos);
+        expected.insert(at + version.size() - 1, R"(,"skip":true)");
+
+        auto op = askingToSkip(preserving(
+            make(ic::Op::Kind::IndexVersionedScript, "wazuh-states-a", "001\"x", preserving_vectors::DOC, "42"),
+            {"wazuh.case"}));
+        const auto charge = ic::estimateCharge(op, 0);
+        auto copy = op;
+        const auto encoded = wr::encode(std::move(copy), retry ? retryPolicy(5) : ic::ConflictPolicy {});
+        ASSERT_TRUE(encoded.ok()) << encoded.reason;
+        EXPECT_EQ(wireOf(encoded.value), expected);
+        EXPECT_EQ(encoded.value.wire(), expected.size());
+        EXPECT_GE(charge, expected.size()) << "the estimate (the frame bound plus CHUNK_SKIP_BYTES) is below the wire";
+    }
+}
 
 // IndexVersionedScript + SkipUnchanged: the versioned update with the other source, byte for byte, inside the frame
 // bound the consumers size their chunks with.
@@ -734,7 +769,7 @@ TEST_F(WriteTest, EncodingPreservingShapes)
     EXPECT_EQ(std::string(wr::PRESERVE_SOURCE), preserving_vectors::PRESERVE_SOURCE_BYTES);
     EXPECT_EQ(std::string(wr::PRESERVE_VERSIONED_SOURCE), preserving_vectors::PRESERVE_VERSIONED_SOURCE_BYTES);
     EXPECT_EQ(wr::PRESERVE_SOURCE.size(), 566u);
-    EXPECT_EQ(wr::PRESERVE_VERSIONED_SOURCE.size(), 705u);
+    EXPECT_EQ(wr::PRESERVE_VERSIONED_SOURCE.size(), 833u);
     // The source is the same constant whatever the paths: only params.paths changes, in the given order.
     auto reordered = preserving(make(ic::Op::Kind::Index, "i", "1", "{}"), {"a.b", "case"});
     const auto encoded = wr::encode(std::move(reordered), ic::ConflictPolicy {});
@@ -818,6 +853,30 @@ TEST_F(WriteTest, EncodingPreservingRejects)
         {"SkipUnchanged + Index", skippingUnchanged(index), {}, "mode:"},
         {"SkipUnchanged + Delete", skippingUnchanged(make(ic::Op::Kind::Delete, "i", "1", "")), {}, "mode:"},
         {"SkipUnchanged with paths", skippingUnchanged(replaceWithPaths), {}, "mode:"},
+        {"skipUnchanged + Replace",
+         askingToSkip(make(ic::Op::Kind::IndexVersionedScript, "i", "1", "{}", "7")),
+         {},
+         "mode:"},
+        {"skipUnchanged + SkipUnchanged",
+         askingToSkip(skippingUnchanged(make(ic::Op::Kind::IndexVersionedScript, "i", "1", "{}", "7"))),
+         {},
+         "mode:"},
+        {"skipUnchanged + unversioned preservation", askingToSkip(preserving(index, {"a"})), {}, "mode:"},
+        {"skipUnchanged + Index", askingToSkip(index), {}, "mode:"},
+        {"skipUnchanged + Delete", askingToSkip(make(ic::Op::Kind::Delete, "i", "1", "")), {}, "mode:"},
+        {"skipUnchanged + IndexAutoId", askingToSkip(make(ic::Op::Kind::IndexAutoId, "i", "", "{}")), {}, "mode:"},
+        {"skipUnchanged + IndexDataStream",
+         askingToSkip(make(ic::Op::Kind::IndexDataStream, "i", "", "{}")),
+         {},
+         "mode:"},
+        {"skipUnchanged + preserving Delete",
+         askingToSkip(preserving(make(ic::Op::Kind::Delete, "i", "1", ""), {"a"})),
+         {},
+         "mode:"},
+        {"skipUnchanged + preserving IndexAutoId",
+         askingToSkip(preserving(make(ic::Op::Kind::IndexAutoId, "i", "", "{}"), {"a"})),
+         {},
+         "mode:"},
         {"no paths", preserving(index, {}), {}, "mode:"},
         {"17 paths", preserving(index, seventeen), {}, "mode:"},
         {"empty path", preserving(index, {""}), {}, "mode:"},
@@ -1396,11 +1455,11 @@ namespace
     constexpr std::size_t TAIL_BYTES = 25;
     constexpr std::size_t GUARD_SOURCE_BYTES = 163;
     constexpr std::size_t PRESERVE_BYTES = 566;
-    constexpr std::size_t PRESERVE_VERSIONED_BYTES = 705;
+    constexpr std::size_t PRESERVE_VERSIONED_BYTES = 833;
     /// `[["wazuh","case"]]`.
     constexpr std::size_t WAZUH_CASE_PATHS_BYTES = 18;
     /// The body size from which a versioned preserving write is no larger than the versioned Replace write.
-    constexpr std::size_t DELTA = 571;
+    constexpr std::size_t DELTA = 699;
 
     /// The update action line of the vectors' op (wazuh-states-a, 001"x), without and with Retry{5}.
     const std::string ACTION_LINE = R"({"update":{"_index":"wazuh-states-a","_id":"001\"x"}})"
@@ -1456,7 +1515,7 @@ namespace
 
 // The exact old and new sizes of the `wazuh.case` writes: the old one is computed (the body twice), the new one is
 // encode()'s and equals the formula; the four values of the vectors' op are pinned; a versioned preserving write is no
-// larger than the versioned Replace write exactly from a body of DELTA = 571 bytes (crossover pinned on both sides),
+// larger than the versioned Replace write exactly from a body of DELTA = 699 bytes (crossover pinned on both sides),
 // with and without Retry; the new write is always smaller than the old one. Mutant: the upsert carrying the body again.
 TEST_F(WriteTest, PreservingNotLargerThanTodayAboveDelta)
 {
@@ -1470,9 +1529,9 @@ TEST_F(WriteTest, PreservingNotLargerThanTodayAboveDelta)
         std::size_t newSize;
     };
     for (const auto& p : {Pinned {false, false, 903, 824},
-                          Pinned {true, false, 1059, 980},
+                          Pinned {true, false, 1187, 1108},
                           Pinned {false, true, 925, 846},
-                          Pinned {true, true, 1081, 1002}})
+                          Pinned {true, true, 1209, 1130}})
     {
         SCOPED_TRACE(std::string(p.versioned ? "versioned" : "index") + (p.retry ? " + Retry{5}" : ""));
         const auto action = p.retry ? ACTION_LINE_RETRY.size() : ACTION_LINE.size();

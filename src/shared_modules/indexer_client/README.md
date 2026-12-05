@@ -595,6 +595,7 @@ byte-for-byte the v1's (`indexerConnectorSyncImpl.hpp` of the deleted v1 library
 | `IndexVersionedScript` + `SkipUnchanged` | as `IndexVersionedScript`, with `SKIP_UNCHANGED_SOURCE` as the Painless source: the same version guard, and a document identical to the stored one sets `ctx.op = 'none'` too. The two documents are compared only when their `state.document_version` are equal, and a missing document is created without comparing |
 | `Index` + `ReplacePreserving` | `{"update":{"_index":"<i>","_id":"<id>"<R>}}` + `{"script":{"source":"<PRESERVE_SOURCE>","lang":"painless","params":{"paths":<P>,"doc":<body>}},"upsert":{},"scripted_upsert":true}`; the document travels once |
 | `IndexVersionedScript` + `ReplacePreserving` | as above with `"<PRESERVE_VERSIONED_SOURCE>"` and `"params":{"doc_version":<version>,"paths":<P>,"doc":<body>}`; the document travels once |
+| `IndexVersionedScript` + `ReplacePreserving` + `skipUnchanged` | the same line with `"params":{"doc_version":<version>,"skip":true,"paths":<P>,"doc":<body>}`: what `SkipUnchanged` does, for a write that preserves paths. The script builds the document it would store (the sent one with the stored value of each preserved path put back) and, when the stored document exists and equals that result, sets `ctx.op = 'none'`. `Kind::SkipUnchanged` itself takes no preserved paths, and the request is refused on any other kind or mode |
 
 `<R>` is `,"retry_on_conflict":<n>` and appears only on the `update` actions (`IndexVersionedScript` and every `ReplacePreserving`
 line) and only when the effective [conflict policy](#conflict-policy) is `Retry`; with `Success` the line is the plain one (v1
@@ -614,12 +615,15 @@ source, so the paths travel in `params.paths`, never inside the source. Semantic
    non-map intermediate means "absent" and the walk never throws;
 3. `ctx._source` becomes a copy of `params.doc` (fields the agent no longer sends disappear; `params.doc` itself is never mutated);
 4. every path that was present is restored, copying each intermediate map before the `put`: the stored value wins over the agent's
-   at that path. An absent path leaves the agent's value (or nothing).
+   at that path. An absent path leaves the agent's value (or nothing);
+5. with `skipUnchanged` (versioned writes only) the result of 3 and 4 is compared with the stored document before it is stored:
+   an equal stored document is left untouched (`noop`).
 
 **Size against the plain versioned write.** The constant source of a versioned preserving write is longer than the
 `IndexVersionedScript` + `Replace` one, but it carries the body once. A versioned preserving write is no larger on the wire than the
 versioned `Replace` of the same op when the body is at least the crossover
-Δ = |`PRESERVE_VERSIONED_SOURCE`| − |`V1_GUARD_SOURCE`| + 1 + |`"paths":`| + |`<P>`| + 2 bytes, 571 bytes for one path `wazuh.case`
+Δ = |`PRESERVE_VERSIONED_SOURCE`| − |`V1_GUARD_SOURCE`| + 1 + |`"paths":`| + |`<P>`| + 2 bytes, 699 bytes for one path `wazuh.case`
+without `skipUnchanged` (711 with it: the write also carries `,"skip":true`, 12 bytes)
 (it does not depend on the action line nor on the version digits). Below Δ the preserving write is larger, so an op that fitted
 `bulk.maxBytes` as a versioned `Replace` can be refused `PayloadTooLarge` at the same cap. Against the previous preserving shape
 (the document twice) every preserving write is now smaller by the body size minus 2 bytes.
@@ -631,12 +635,13 @@ it meets. The headers are the allowlisted `wazuh-states-*` indices (the longest,
 above 512 bytes (raw bytes, before JSON escaping), a decimal `version` of 1 to 19 digits (the encoder accepts a canonical integer
 up to `INT64_MAX`, 9223372036854775807) and `retry_on_conflict` 5. With an `_id` of 512 bytes that needs no escaping, the action
 line is 609 bytes; with it, the versioned `Replace` wire is 882 to 900 bytes of fixed overhead plus **twice** the body, and the
-versioned preserving wire is 1435 to 1453 bytes plus `<P>` (18 bytes for `wazuh.case`) plus the body **once**. Escaping widens
+versioned preserving wire is 1563 to 1581 bytes plus `<P>` (18 bytes for `wazuh.case`) plus the body **once** (12 bytes more
+for a write asked to skip unchanged documents). Escaping widens
 the `_id` on the wire (`appendEscaped`, `src/write/encoding.cpp`): `"`, `\` and the five short escapes (`\b`, `\f`, `\n`, `\r`,
 `\t`) take 2 bytes each, every other control byte below 0x20 takes 6 (`\u00XX`), so the upper bound is an `_id` of 6 × 512 =
 3072 wire bytes: an action line of 3169 bytes, a versioned `Replace` overhead of 3442 to 3460 bytes and a versioned preserving
-one of 3995 to 4013 bytes plus `<P>`. The difference does not depend on the header, so Δ above holds (571 bytes for
-`wazuh.case`): for a body below Δ, a versioned preserving write is larger than the `Replace` and is refused `PayloadTooLarge`
+one of 4123 to 4141 bytes plus `<P>` (again 12 bytes more for a write asked to skip unchanged documents). The difference does not depend on the header, so Δ above holds (699 bytes for
+`wazuh.case`, 711 when the write asks to skip unchanged documents): for a body below Δ, a versioned preserving write is larger than the `Replace` and is refused `PayloadTooLarge`
 when `bulk.maxBytes` lies between the two wires. The effective cap of the inventory bucket is
 `indexer_sync_connector_max_bulk_size` (4096 bytes to 100 MiB, default 10 MiB), clipped to quota − `RESULT_RESERVE` (2048) − 1 MiB
 when the quota the runtime's global cap leaves it (at least 64 MiB, or the cap + `RESULT_RESERVE` + 1 MiB if larger) does not
@@ -674,7 +679,7 @@ field is first in the reason (`index: ...`, `id: ...`, `version: ...`, `body: ..
 | `id` | Required for `Index`, `Delete` and `IndexVersionedScript`; must be empty for `IndexAutoId`; optional for `IndexDataStream`, where, when present, it is at most 512 bytes (`id: longer than 512 bytes`) and valid UTF-8 (`id: not valid UTF-8`); the two limits apply to that kind only, `Index` and `Delete` have no bound. Escaped as the v1 does: `"`, `\`, the short escapes and any other control character below 0x20 as `\u00XX` |
 | `version` | Only for `IndexVersionedScript`, where it must be a canonical integer in [0, `INT64_MAX`] (digits only, no leading zero); empty for every other kind |
 | `body` | Required and free of `\n` for every kind but `Delete`; must be empty for `Delete`. With `BucketSpec::trustedBodies` the `\n` search is skipped (the producer vouches for compact JSON; a stray `\n` breaks the NDJSON framing: if what follows is not a valid action line the indexer answers 400 to that whole bulk; if it is one, the indexer runs the injected operation and answers 2xx with one item more than operations, the whole batch is requeued `{true, Backoff}` and every retry runs the injected operation again and duplicates each `IndexAutoId` and each `IndexDataStream` without an `id` of the batch until `Failed(RetryExhausted)`; with `maxAttempts` and `maxDuration` both unset nothing exhausts, so that batch is resent without a limit and, since `slice` fills it from the pending queue, the newer operations that join it are requeued with it. Only for producers that guarantee compact JSON — the engine escapes every `\n`) |
-| `mode` | `ReplacePreserving` only with `Index` or `IndexVersionedScript`; `SkipUnchanged` only with `IndexVersionedScript`; `preservedPaths` non-empty only with `ReplacePreserving` |
+| `mode` | `ReplacePreserving` only with `Index` or `IndexVersionedScript`; `SkipUnchanged` only with `IndexVersionedScript`; `preservedPaths` non-empty only with `ReplacePreserving`; `skipUnchanged` only with `ReplacePreserving` on an `IndexVersionedScript` |
 | `preservedPaths` | With `ReplacePreserving`: 1 to 16 paths; each 1 to 8 segments of 1 to 64 characters from `[A-Za-z0-9_@-]` (written dot-separated); no two equal and none a segment prefix of another; with `IndexVersionedScript` none may be `state`, `state.document_version` or below it (it would defeat the guard) |
 | `onConflict` | Optional per-operation [conflict policy](#conflict-policy); `Retry` needs `retryOnConflict` in 1 to 100 (`MAX_RETRY_ON_CONFLICT`) |
 
@@ -2035,7 +2040,7 @@ the bucket's quota; the staging machines (barriers, deadlines) stay in the consu
 | `estimateCharge(op, resultReserve)` | What the library will charge for the op (payload plus the per-op result reserve, `RESULT_RESERVE_BYTES`), never less. `Delete`: the action line alone; `IndexVersionedScript` with `Replace`: the document twice plus the script; `ReplacePreserving`: the document once plus the longest preserving script, the version digits and the framed paths, and for a plain `Index` the larger of that and the plain form (the [fallback](#encoding-per-kind) may send either); any other kind: action line + body + `'\n'` + the body's heap slack (its whole capacity). |
 | `escapedSizeBound(id)` | Upper bound of the `_id` once [escaped](#encoding-per-kind): 2 bytes for `"` and `\`, at most 6 for any other control character. |
 | `preservedPathsSizeBound(paths)` | Upper bound of `params.paths` as framed (`[["a","b"],["c"]]`): 2 for the outer brackets, then per path 5 plus its escaped size plus 2 per `.` |
-| `CHUNK_ACTION_FRAME_BYTES` (64), `CHUNK_VERSIONED_FRAME_BYTES` (512), `CHUNK_PRESERVING_FRAME_BYTES` (1024) | Upper bounds of the fixed bytes of an action line, of an `IndexVersionedScript` + `Replace` head and of a `ReplacePreserving` head (longest source plus frames, about 825 B, paths and version digits apart); `static_assert`s in `src/write/encoding.cpp` fail the build if the encoder grows past them, so `estimateCharge` cannot under-report. |
+| `CHUNK_ACTION_FRAME_BYTES` (64), `CHUNK_VERSIONED_FRAME_BYTES` (512), `CHUNK_PRESERVING_FRAME_BYTES` (1024) | Upper bounds of the fixed bytes of an action line, of an `IndexVersionedScript` + `Replace` head and of a `ReplacePreserving` head (longest source plus frames, 953 B; the paths, the version digits and the 12 bytes of a skip request, `CHUNK_SKIP_BYTES`, are charged apart); `static_assert`s in `src/write/encoding.cpp` fail the build if the encoder grows past them, so `estimateCharge` cannot under-report. |
 
 **`metricsSlot.hpp`** is the pull-metrics source of a consumer: `MetricsSlot(maxAge, prefixes)` holds its `Client`
 **weakly** (a scrape never keeps a closed `Client` alive; without a live one the bucket values read 0) and, optionally, the process's
@@ -2362,7 +2367,7 @@ Its suites:
 
 | Suite | Covers |
 |---|---|
-| `OpenSearchPreserve.*` | the real Painless of `ReplacePreserving`: nested paths, a `wazuh.case` with arbitrary fields kept while everything else is replaced whole, both write kinds created as sent from `"upsert":{}`, the version guard table (`VersionGuard*`), `ConflictAbsorbed` (every agent write applied under concurrent edits) and the observational `ConflictWitness`, `noop` by version, `"upsert":{}` creates the same document as `"upsert":<doc>`, two conflicting clients with `Retry` without loss or duplicates; the real Painless of `SkipUnchanged`: an identical document is a `noop`, a changed or newer one is replaced, an older one is a `noop` |
+| `OpenSearchPreserve.*` | the real Painless of `ReplacePreserving`: nested paths, a `wazuh.case` with arbitrary fields kept while everything else is replaced whole, both write kinds created as sent from `"upsert":{}`, the version guard table (`VersionGuard*`), `ConflictAbsorbed` (every agent write applied under concurrent edits) and the observational `ConflictWitness`, `noop` by version, `"upsert":{}` creates the same document as `"upsert":<doc>`, two conflicting clients with `Retry` without loss or duplicates; the real Painless of `SkipUnchanged`: an identical document is a `noop`, a changed or newer one is replaced, an older one is a `noop`; `PreservingSkipUnchanged`: the same with a preserved path, for a document with and without a user annotation |
 | `OpenSearchBulk.*` | per-item results with `errors:false`, deletes |
 | `OpenSearchPit.*` | real expiry yields `PitExpired` on a 404 `search_context_missing_exception`, confirmed delete, slices with the same id |
 | `OpenSearchSizes.*`, `OpenSearchLoad.*` | informative measurements |

@@ -215,6 +215,235 @@ TEST_F(OpenSearchPreserve, SkipUnchangedLeavesAnIdenticalDocumentUntouched)
     EXPECT_EQ(source->at("data"), "v6");
 }
 
+// A write that preserves a path and asks to skip unchanged documents: the comparison is made with the stored value of
+// the path put back, so a document the user annotated is skipped like any other, and never loses the annotation.
+TEST_F(OpenSearchPreserve, PreservingSkipUnchanged)
+{
+    auto client = makeClient("os-keep-skip", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+
+    auto make = [&](const std::string& id, std::uint64_t version, const std::string& data, bool skip = true)
+    {
+        auto op = versioned(m_index, id, version, {{"state", {{"document_version", version}}}, {"data", data}});
+        op.mode.kind = WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        op.mode.skipUnchanged = skip;
+        return op;
+    };
+    const auto stored = [&](const std::string& id, std::int64_t* version = nullptr)
+    {
+        auto source = getSource(m_index, id, version);
+        EXPECT_TRUE(source.has_value()) << id;
+        return source.value_or(nlohmann::json::object());
+    };
+    const auto annotate = [&](const std::string& id, const nlohmann::json& value)
+    {
+        const nlohmann::json body = {{"doc", {{"wazuh", {{"case", value}}}}}};
+        const auto response = raw("POST", "/" + m_index + "/_update/" + id + "?refresh=true", body.dump());
+        ASSERT_EQ(response.status, 200) << response.body;
+    };
+    const nlohmann::json annotation = {{"status", "open"}, {"tags", {"a", "b"}}};
+
+    // A missing document is created, never compared.
+    auto created = submitAndWait(*writer, make("plain", 5, "v5"));
+    ASSERT_EQ(created.status, Status::Ok) << created.reason;
+    EXPECT_EQ(created.outcome, ItemOutcome::Created);
+    ASSERT_EQ(submitAndWait(*writer, make("noted", 5, "v5")).outcome, ItemOutcome::Created);
+    annotate("noted", annotation);
+
+    std::int64_t plainBefore = 0;
+    std::int64_t notedBefore = 0;
+    stored("plain", &plainBefore);
+    const auto notedSource = stored("noted", &notedBefore);
+
+    // Unchanged, without and with an annotation: nothing is stored.
+    EXPECT_EQ(submitAndWait(*writer, make("plain", 5, "v5")).outcome, ItemOutcome::Noop);
+    EXPECT_EQ(submitAndWait(*writer, make("noted", 5, "v5")).outcome, ItemOutcome::Noop);
+    std::int64_t plainAfter = 0;
+    std::int64_t notedAfter = 0;
+    stored("plain", &plainAfter);
+    EXPECT_EQ(stored("noted", &notedAfter), notedSource);
+    EXPECT_EQ(plainAfter, plainBefore);
+    EXPECT_EQ(notedAfter, notedBefore);
+
+    // The same write without the request stores the document again.
+    EXPECT_EQ(submitAndWait(*writer, make("noted", 5, "v5", false)).outcome, ItemOutcome::Updated);
+    EXPECT_EQ(stored("noted").at("wazuh").at("case"), annotation);
+
+    // Equal versions with different content, and a newer version with equal content: replaced, annotation kept.
+    EXPECT_EQ(submitAndWait(*writer, make("noted", 5, "v5-bis")).outcome, ItemOutcome::Updated);
+    EXPECT_EQ(stored("noted").at("data"), "v5-bis");
+    EXPECT_EQ(stored("noted").at("wazuh").at("case"), annotation);
+    EXPECT_EQ(submitAndWait(*writer, make("noted", 6, "v5-bis")).outcome, ItemOutcome::Updated);
+    EXPECT_EQ(stored("noted").at("state").at("document_version"), 6);
+    EXPECT_EQ(stored("noted").at("wazuh").at("case"), annotation);
+
+    // The version guard still applies.
+    EXPECT_EQ(submitAndWait(*writer, make("noted", 3, "v3")).outcome, ItemOutcome::Noop);
+    EXPECT_EQ(stored("noted").at("data"), "v5-bis");
+
+    // The versions compared are the documents' own, not the write's: a newer write of the same document is skipped,
+    // and a field the agent no longer sends is removed by a write that is not.
+    auto body = [&](const std::string& id, std::uint64_t writeVersion, nlohmann::json document)
+    {
+        auto op = versioned(m_index, id, writeVersion, std::move(document));
+        op.mode.kind = WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        op.mode.skipUnchanged = true;
+        return op;
+    };
+    const nlohmann::json full = {{"state", {{"document_version", 6}}}, {"data", "v5-bis"}};
+    EXPECT_EQ(submitAndWait(*writer, body("noted", 9, full)).outcome, ItemOutcome::Noop);
+    nlohmann::json wider = full;
+    wider["extra"] = 1;
+    EXPECT_EQ(submitAndWait(*writer, body("noted", 9, wider)).outcome, ItemOutcome::Updated);
+    EXPECT_EQ(submitAndWait(*writer, body("noted", 9, full)).outcome, ItemOutcome::Updated);
+    auto expected = full;
+    expected["wazuh"]["case"] = annotation;
+    EXPECT_EQ(stored("noted"), expected) << "the obsolete field is gone, the annotation is not";
+
+    // Documents without a version of their own compare as equal versions.
+    const nlohmann::json bare = {{"data", "x"}};
+    ASSERT_EQ(submitAndWait(*writer, body("bare", 1, bare)).outcome, ItemOutcome::Created);
+    EXPECT_EQ(submitAndWait(*writer, body("bare", 1, bare)).outcome, ItemOutcome::Noop);
+
+    // An empty document on a missing id is still created.
+    auto empty = submitAndWait(*writer, body("empty", 1, nlohmann::json::object()));
+    EXPECT_EQ(empty.status, Status::Ok) << empty.reason;
+    EXPECT_EQ(empty.outcome, ItemOutcome::Created);
+
+    // A field the agent stops sending next to the annotation goes away with the write; the annotation stays.
+    const nlohmann::json withSibling = {{"state", {{"document_version", 2}}}, {"wazuh", {{"agent", "a"}, {"old", 1}}}};
+    const nlohmann::json withoutSibling = {{"state", {{"document_version", 2}}}, {"wazuh", {{"agent", "a"}}}};
+    ASSERT_EQ(submitAndWait(*writer, body("sibling", 2, withSibling)).outcome, ItemOutcome::Created);
+    annotate("sibling", annotation);
+    EXPECT_EQ(submitAndWait(*writer, body("sibling", 2, withSibling)).outcome, ItemOutcome::Noop);
+    EXPECT_EQ(submitAndWait(*writer, body("sibling", 2, withoutSibling)).outcome, ItemOutcome::Updated);
+    auto replaced = withoutSibling;
+    replaced["wazuh"]["case"] = annotation;
+    EXPECT_EQ(stored("sibling"), replaced);
+}
+
+// A preserved path under `state` rebuilds that object when the agent sends a `state` of another shape: the write is
+// applied with the kept value, never refused for the shape.
+TEST_F(OpenSearchPreserve, PreservingSkipUnchangedRebuildsAStateOfAnotherShape)
+{
+    auto client = makeClient("os-keep-skip-shape", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    auto make = [&](nlohmann::json document)
+    {
+        auto op = versioned(m_index, "doc-1", 5, std::move(document));
+        op.mode.kind = WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"state.note"};
+        op.mode.skipUnchanged = true;
+        return op;
+    };
+
+    ASSERT_EQ(submitAndWait(*writer, make({{"state", {{"document_version", 5}}}, {"data", "a"}})).outcome,
+              ItemOutcome::Created);
+    const nlohmann::json note = {{"doc", {{"state", {{"note", "kept"}}}}}};
+    ASSERT_EQ(raw("POST", "/" + m_index + "/_update/doc-1?refresh=true", note.dump()).status, 200);
+
+    auto written = submitAndWait(*writer, make({{"state", "scalar"}, {"data", "b"}}));
+    EXPECT_EQ(written.status, Status::Ok) << written.reason;
+    EXPECT_EQ(written.outcome, ItemOutcome::Updated);
+    const auto source = getSource(m_index, "doc-1", nullptr);
+    ASSERT_TRUE(source.has_value());
+    EXPECT_EQ(*source, (nlohmann::json {{"state", {{"note", "kept"}}}, {"data", "b"}}));
+}
+
+// The empty upsert creates whatever document is sent, so a stored `state` that is not an object, or a stored version
+// that is not a number, must not make the next versioned write fail: it is no version, and the write replaces it.
+TEST_F(OpenSearchPreserve, PreservingWriteOverAStoredStateOfAnotherShape)
+{
+    auto client = makeClient("os-keep-state-shape", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    auto make = [&](nlohmann::json document, bool skip)
+    {
+        auto op = versioned(m_index, "doc-1", 5, std::move(document));
+        op.mode.kind = WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        op.mode.skipUnchanged = skip;
+        return op;
+    };
+    const std::vector<nlohmann::json> odds {{{"state", nlohmann::json::array()}, {"data", "a"}},
+                                            {{"state", {{"document_version", "5"}}}, {"data", "a"}}};
+
+    for (const auto& odd : odds)
+        for (const bool skip : {false, true})
+        {
+            SCOPED_TRACE(odd.dump() + (skip ? " asked to skip" : " plain"));
+            raw("DELETE", "/" + m_index + "/_doc/doc-1?refresh=true");
+            auto created = submitAndWait(*writer, make(odd, skip));
+            ASSERT_EQ(created.status, Status::Ok) << created.reason;
+            EXPECT_EQ(created.outcome, ItemOutcome::Created);
+            auto replay = submitAndWait(*writer, make(odd, skip));
+            EXPECT_EQ(replay.status, Status::Ok) << replay.reason;
+            EXPECT_EQ(replay.outcome, skip ? ItemOutcome::Noop : ItemOutcome::Updated);
+            auto fixed = submitAndWait(*writer, make({{"state", {{"document_version", 5}}}, {"data", "b"}}, skip));
+            EXPECT_EQ(fixed.status, Status::Ok) << fixed.reason;
+            EXPECT_EQ(fixed.outcome, ItemOutcome::Updated);
+            const auto source = getSource(m_index, "doc-1", nullptr);
+            ASSERT_TRUE(source.has_value());
+            EXPECT_EQ(source->at("data"), "b");
+        }
+}
+
+// What "equal" means is the indexer's comparison of the two parsed documents, the same for a write that preserves a
+// path and for Kind::SkipUnchanged: list order and the kind of number count.
+TEST_F(OpenSearchPreserve, PreservingSkipUnchangedComparesLikeSkipUnchanged)
+{
+    auto client = makeClient("os-keep-skip-parity", {quickBucket("inventory")});
+    ASSERT_NE(client, nullptr);
+    auto writer = client->writer("inventory");
+    const auto run = [&](const std::string& id, bool preservingMode)
+    {
+        auto make = [&](nlohmann::json document)
+        {
+            document["state"] = {{"document_version", 4}};
+            auto op = versioned(m_index, id, 4, document);
+            if (preservingMode)
+            {
+                op.mode.kind = WriteMode::Kind::ReplacePreserving;
+                op.mode.preservedPaths = {"wazuh.case"};
+                op.mode.skipUnchanged = true;
+            }
+            else
+            {
+                op.mode.kind = WriteMode::Kind::SkipUnchanged;
+            }
+            return op;
+        };
+        const nlohmann::json first = {
+            {"list", {1, 2, 3}}, {"nested", {{"a", {{"b", 1}}}, {"c", "x"}}}, {"big", 9007199254740993LL}, {"n", 1}};
+        auto reordered = first;
+        reordered["list"] = {3, 2, 1};
+        auto floating = reordered;
+        floating["n"] = 1.0;
+        std::vector<ItemOutcome> outcomes;
+        for (const auto& document : {first, first, reordered, reordered, floating, floating})
+        {
+            const auto result = submitAndWait(*writer, make(document));
+            EXPECT_EQ(result.status, Status::Ok) << result.reason;
+            outcomes.push_back(result.outcome);
+        }
+        return outcomes;
+    };
+
+    const auto plain = run("plain", false);
+    const auto preservingOutcomes = run("preserving", true);
+    EXPECT_EQ(preservingOutcomes, plain);
+    ASSERT_EQ(plain.size(), 6U);
+    EXPECT_EQ(plain[0], ItemOutcome::Created);
+    EXPECT_EQ(plain[1], ItemOutcome::Noop) << "nested objects, a list and a large integer compare equal to themselves";
+    EXPECT_EQ(plain[2], ItemOutcome::Updated) << "a reordered list is another document";
+    EXPECT_EQ(plain[3], ItemOutcome::Noop);
+    EXPECT_EQ(plain[5], ItemOutcome::Noop);
+}
+
 TEST_F(OpenSearchPreserve, UpsertEmptyCreatesAgentDoc)
 {
     // A missing document written with `"upsert":{}`: the raw line is written by hand with the production script, the
