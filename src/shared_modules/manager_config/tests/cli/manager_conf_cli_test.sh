@@ -181,6 +181,47 @@ else
     fail cli_dump_defaults "exit $rc; interval='$(effective "$MIN_YML" wdb.backup.global.interval)'"
 fi
 
+# locate: byte ranges of the values asked for, in the order of the file, and never a value.
+# bytes <file> <begin> <end>: the bytes of the file in [begin, end).
+bytes() { tail -c "+$(($2 + 1))" "$1" | head -c "$(($3 - $2))"; }
+# field <n> <name>: field <name> of the n-th (1-based) object in $TMP/out.
+field() { tr '{' '\n' < "$TMP/out" | sed -n "$(($1 + 1))p" | sed -n "s/.*\"$2\":\\([0-9]*\\).*/\\1/p"; }
+KEY=$(effective "$GEN_YML" cluster.key)
+rc=$(run "$CLI" -f "$GEN_YML" locate /remote/https/port /cluster/key)
+if [ "$rc" = 0 ] && [ ! -s "$TMP/err" ] && [ "$(grep -o '"pointer"' "$TMP/out" | wc -l)" = 2 ] \
+    && grep -q '^\[{"pointer":"/remote/https/port","begin":' "$TMP/out" \
+    && [ "$(bytes "$GEN_YML" "$(field 2 begin)" "$(field 2 end)")" = "\"$KEY\"" ] \
+    && [ "$(bytes "$GEN_YML" "$(field 1 begin)" "$(field 1 end)")" = "1517" ] \
+    && ! grep -q "$KEY" "$TMP/out"; then
+    pass cli_locate_ranges
+else
+    fail cli_locate_ranges "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+rc=$(run "$CLI" -f "$GEN_YML" locate /cluster/absent)
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "[]" ]; then
+    pass cli_locate_absent_pointer
+else
+    fail cli_locate_absent_pointer "exit $rc; out='$(cat "$TMP/out")'"
+fi
+
+printf 'cluster:\n  key: "%s"\n  name: [\n' "$KEY" > "$TMP/broken.yml"
+rc=$(run "$CLI" -f "$TMP/broken.yml" locate /cluster/key)
+if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -q "^(1244): Invalid configuration at '/': invalid YAML: line" "$TMP/err" \
+    && ! grep -q "$KEY" "$TMP/err"; then
+    pass cli_locate_invalid_yaml
+else
+    fail cli_locate_invalid_yaml "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+rc=$(run "$CLI" -f "$TMP/no-such.yml" locate /cluster/key)
+rc_usage=$(run "$CLI" -f "$GEN_YML" locate)
+if [ "$rc" = 1 ] && [ "$rc_usage" = 1 ] && grep -q "'locate' takes one or more JSON pointers" "$TMP/err"; then
+    pass cli_locate_missing_file_and_usage
+else
+    fail cli_locate_missing_file_and_usage "exit $rc / $rc_usage; err='$(cat "$TMP/err")'"
+fi
+
 # The default file is the fixed /etc/wazuh-manager/wazuh-manager.yml: a home (here one that does hold
 # an etc/wazuh-manager.yml) never moves it. Asserted on the error path when this host has no such file;
 # on one that does, only that the home's copy was not the file read.
