@@ -228,6 +228,19 @@ them in `/etc/wazuh-manager/wazuh-manager-internal-options.conf`; an absent key 
 below, and a value outside the range stops the daemon at start with
 `(2302): Invalid definition for <name>: '<value>'.`
 
+Every daemon reads that file many times, most of them before it gives up root, from a directory the
+`wazuh-manager` account can write. So no daemon follows a symbolic link at the file's name, and each
+only reads a regular file with a single link, owned by root and not writable by group or others. The
+shipped `640 root:wazuh-manager` file meets this. Any other file is ignored and the defaults apply.
+The C daemons report it once per process — so once by a daemon's configuration test (`-t`) and once
+by the daemon itself at each start:
+`Ignoring '/etc/wazuh-manager/wazuh-manager-internal-options.conf': it must be a lone regular file owned by root, not writable by group or others.`
+A file that cannot be opened at all (for example one only root can read, once the daemon has given up
+root) is reported once per process too, as `(1103): Could not open file …`. The engine applies the
+same rule with its own messages ([Engine configuration](../../modules/engine/configuration.md)), and so
+does `wazuh-manager-clusterd`, which reads `wazuh_clusterd.debug` from the file and says nothing when
+it ignores it.
+
 | Option | Default | Range | Effect on the manager |
 |---|---|---|---|
 | `wazuh_modules.debug` | `0` | `0`-`2` | Debug level of `wazuh-manager-modulesd` (the `-d` flag overrides it) |
