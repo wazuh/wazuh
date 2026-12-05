@@ -1007,6 +1007,14 @@ start_service()
     rm -f ${DIR}/var/run/*.start
 }
 
+pid_matches_daemon()
+{
+    # Linux task comm names are limited to 15 bytes plus the terminating null byte.
+    expected_comm=$(printf '%.15s' "$2")
+    actual_comm=$(cat "/proc/$1/comm" 2>/dev/null) || return 1
+    [ "${actual_comm}" = "${expected_comm}" ]
+}
+
 # var/run is writable by the wazuh-manager account, and this script signals as root what the pid files in
 # it name: a pid file is therefore a claim, checked before any signal is sent. The three functions below
 # are the only readers of the daemons' pid files.
@@ -1081,6 +1089,18 @@ daemon_pids()
             rm -f "${_dp_file}"
             continue
         fi
+
+        case "$1" in
+            wazuh-remoted|wazuh-manager-remoted)
+                if ! pid_matches_daemon "${_dp_pid}" "$1"; then
+                    if [ $USE_JSON = false ] && [ -z "${_pstatus_quiet}" ]; then
+                        echo "$1: Process ${_dp_pid} does not match $1, removing..." >&2
+                    fi
+                    rm -f "${_dp_file}"
+                    continue
+                fi
+                ;;
+        esac
 
         if may_signal "${_dp_pid}" "$1"; then
             if kill -0 "${_dp_pid}" > /dev/null 2>&1; then
