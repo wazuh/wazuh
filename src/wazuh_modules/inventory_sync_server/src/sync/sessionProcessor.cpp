@@ -440,8 +440,8 @@ namespace invsync::sync
                 }
                 stagedBytes += dataString.size();
 
-                // version > 0 rides the external_gte path (a scripted update that checks
-                // state.document_version); 0/absent uses plain indexing (as in the 5.0 facade).
+                // Both forms are scripted updates that keep the stored annotation. version > 0 also checks
+                // state.document_version (external_gte); 0/absent has no version guard.
                 if (const auto version = value->version(); version > 0)
                 {
                     connector.bulkIndex(elementId, rawIndex, dataString, std::to_string(version), unchanged);

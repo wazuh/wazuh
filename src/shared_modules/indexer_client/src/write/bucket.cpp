@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -33,6 +34,20 @@ namespace indexer_client::detail::write
     namespace
     {
         constexpr const char* TAG = "indexer-client";
+        /// Bytes of a caller's index or `_id` shown by the preserving fallback WARN (notePreservingFallback).
+        constexpr std::size_t FALLBACK_SHOWN_MAX = 64;
+
+        /// A caller's field for the fallback WARN: control bytes as '?', quoted, cut at FALLBACK_SHOWN_MAX bytes and
+        /// then marked truncated with its full size.
+        std::string shownField(std::string_view text)
+        {
+            std::string shown = "'" + logging::printable(text.substr(0, FALLBACK_SHOWN_MAX)) + "'";
+            if (text.size() > FALLBACK_SHOWN_MAX)
+            {
+                shown += " (truncated, " + std::to_string(text.size()) + " bytes)";
+            }
+            return shown;
+        }
 
         /// `percent` % of `value`, rounded down, without overflow.
         constexpr std::uint64_t percentOf(std::uint64_t value, std::uint64_t percent) noexcept
@@ -704,17 +719,19 @@ namespace indexer_client::detail::write
         }
     }
 
-    void Bucket::pushEdgeLocked(const EdgeLine& line) noexcept
+    bool Bucket::pushEdgeLocked(const EdgeLine& line) noexcept
     {
         // Queued under the mutex, after a charge already moved: a failed allocation loses the line, never the
-        // accounting (admit and the stripe flush stay all-or-nothing per op,.
+        // accounting (admit and the stripe flush stay all-or-nothing per op).
         try
         {
             m_edgeLines.push_back(line);
             m_edgePending.store(true);
+            return true;
         }
         catch (...)
         {
+            return false;
         }
     }
 
@@ -763,6 +780,18 @@ namespace indexer_client::detail::write
                                 m_consumer.c_str(),
                                 m_spec.name.c_str(),
                                 static_cast<unsigned long long>(line.charge));
+                    }
+                    else if (line.edge == Edge::PreservingFallback)
+                    {
+                        logWarn(TAG,
+                                "Indexer client bucket '%s/%s': %llu preserving write(s) did not fit bulk.maxBytes as "
+                                "a script and were admitted as a plain index, without keeping their preserved paths "
+                                "(the latest: index %s, _id %s).",
+                                m_consumer.c_str(),
+                                m_spec.name.c_str(),
+                                static_cast<unsigned long long>(line.charge),
+                                line.index.c_str(),
+                                line.id.c_str());
                     }
                     else if (line.edge == Edge::Quota80)
                     {
@@ -1999,6 +2028,42 @@ namespace indexer_client::detail::write
         m_lastDedup = m_lastDedup ? std::max(*m_lastDedup, now) : now;
     }
 
+    void Bucket::notePreservingFallback(std::string_view index, std::string_view id)
+    {
+        // The interval and the clock are read before the mutex (the runtime is reached through the client).
+        Duration interval {Duration {60000}};
+        if (auto client = m_client.lock())
+        {
+            if (const auto sources = runtimeLogSummarySources(client->runtime))
+            {
+                interval = sources->interval;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        EmitPendingOnExit emit {*this}; // Declared before the lock: the line is written once the mutex is dropped.
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_stats.preservingFallbacks;
+        ++m_fallbacksSinceWarn;
+        if (!m_lastFallbackWarn || now - *m_lastFallbackWarn >= interval)
+        {
+            try
+            {
+                // Neither is trusted text: both bounded (shownField), so one log line stays one bounded line.
+                if (pushEdgeLocked(EdgeLine {
+                        Edge::PreservingFallback, m_fallbacksSinceWarn, 0, false, shownField(index), shownField(id)}))
+                {
+                    m_fallbacksSinceWarn = 0;
+                    m_lastFallbackWarn = now;
+                }
+            }
+            catch (...)
+            {
+                // The line could not be built or queued: the counter moved, the WARN (with the whole pending count)
+                // waits for the next fallback.
+            }
+        }
+    }
+
     CancelResult Bucket::cancel(const std::string& tag, const std::shared_ptr<CancelState>& ticket)
     {
         CancelResult result;
@@ -2137,6 +2202,7 @@ namespace indexer_client::detail::write
         metrics.dropped = s.dropped;
         metrics.ok = s.resolvedOk;
         metrics.deduplicated = s.deduplicated;
+        metrics.preservingFallbacks = s.preservingFallbacks;
         metrics.failed = s.failed;
         metrics.retries = s.retries;
         metrics.lateResults = s.lateResults;
@@ -2259,12 +2325,19 @@ namespace indexer_client::detail::write
             const bool attemptsSpent = retry.maxAttempts && op->attempts >= *retry.maxAttempts;
             const bool durationSpent =
                 retry.maxDuration && op->firstAttempt != TimePoint {} && now - op->firstAttempt >= *retry.maxDuration;
-            if (attemptsSpent || durationSpent)
+            // ConflictPolicy::maxConflictRequeues: a surviving 409 past the op's cap ends it like the RetryPolicy.
+            const bool conflictsSpent =
+                entry.conflict && op->maxConflictRequeues && op->conflictRequeues >= *op->maxConflictRequeues;
+            if (attemptsSpent || durationSpent || conflictsSpent)
             {
                 result.exhaustedErrors.push_back(
                     LastError {op->lastCause, op->lastHttpStatus, op->lastItemErrorType, op->lastReason});
                 result.exhausted.push_back(std::move(op)); // Stays delivered until resolved.
                 continue;
+            }
+            if (entry.conflict)
+            {
+                ++op->conflictRequeues;
             }
             switch (spec.delay)
             {

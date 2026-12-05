@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace invsync::indexer
 {
@@ -37,18 +38,26 @@ namespace invsync::indexer
     /// Bytes the library charges per operation besides its payload (`IC/src/write/bucket.hpp` RESULT_RESERVE).
     constexpr std::size_t RESULT_RESERVE_BYTES {2048};
 
+    /// The only path of a stored inventory document an upsert keeps: the user's annotation, written by the indexer
+    /// side, never by the manager. Every upsert (plain or versioned) is a `ReplacePreserving` write of this path.
+    constexpr std::string_view PRESERVED_PATH {"wazuh.case"};
+
     /**
-     * @brief `retry_on_conflict` of a versioned sync value's scripted `update`: a concurrent
-     *        versioned upsert can hit a version conflict, so the update op retries on conflict.
+     * @brief `retry_on_conflict` of every inventory upsert: each one is a scripted `update` (it keeps
+     *        PRESERVED_PATH), so a concurrent write of the same document can make it answer 409.
      *
      * The update writes with the seq_no it read the document at, so a concurrent `_update_by_query` of the same
-     * agent (a group or metadata session applied by another manager node) makes the item answer 409 and drop its
-     * data. With it the indexer re-reads the document and re-runs the script; a 409 that still comes back is retried
-     * on the bucket's retry lane and, once that budget runs out, fails the session (`RetryExhausted`), so the agent
-     * sends it again instead of getting a 200 for data the index does not hold. Only the versioned upsert carries it:
-     * `index` and `delete` keep the bucket's `Success` policy for a 409.
+     * agent (a group or metadata session applied by another manager node) or a user editing the annotation makes
+     * the item answer 409 and drop its data. With it the indexer re-reads the document and re-runs the script; a 409
+     * that still comes back is requeued on the bucket's retry lane, at most CONFLICT_REQUEUE_CAP times and within the
+     * bucket's attempts and duration, and then fails the session (`RetryExhausted`), so the agent sends it again
+     * instead of getting a 200 for data the index does not hold. `delete` keeps the bucket's `Success` policy.
      */
     constexpr std::uint32_t UPDATE_RETRY_ON_CONFLICT {5};
+
+    /// How many times the client requeues an upsert whose own 409 survived UPDATE_RETRY_ON_CONFLICT; then the
+    /// session fails (`RetryExhausted`). The bucket's attempts and duration still apply and may end it earlier.
+    constexpr std::uint32_t CONFLICT_REQUEUE_CAP {3};
 
     /**
      * @brief Time budgets of the adapter's calls.
@@ -82,7 +91,7 @@ namespace invsync::indexer
      * `indexer_sync_connector_max_bulk_size` (<= 0 -> 10 MiB, the v1 default); retry.maxAttempts =
      * `indexer_sync_max_retry_attempts` (0 -> unlimited, < 0 -> 5); retry.maxDuration = Budgets::statefulRetry;
      * retry.cap = `indexer_sync_max_retry_delay_seconds` (<= 0 -> 15 s); overflow Block with `blockTimeout`; 409
-     * Success; ambiguous 5xx Retry; not ordered.
+     * Success (deletes; upserts override it per operation with Retry); ambiguous 5xx Retry; not ordered.
      *
      * @param config Module configuration.
      * @param quotaBudget What the runtime's `global_quota_bytes` leaves once `agent-state` took its quota:

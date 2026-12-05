@@ -153,7 +153,7 @@ the cause of the failure alone (the indexer's availability is not queried again 
 could not answer over every shard (a `5xx`, or a `200` that reports failed shards) fails with a
 transient cause once the indexer client's retries are spent, so the session is answered `503` with
 the generic body and no `Retry-After`, never `409`: no mismatch was calculated. Re-applying a session is
-idempotent (deterministic document ids, versioned upserts), which is what makes "just re-POST it"
+idempotent (deterministic document ids, upserts that replace the document (version-guarded when `version > 0`) and, as scripted updates, keep the stored `wazuh.case`; an over-size unversioned upsert written plain — only when its plain form fits, else it is refused — replaces it, and a stale versioned one changes nothing), which is what makes "just re-POST it"
 the whole recovery story.
 
 ### Failure causes and HTTP answers
@@ -164,7 +164,7 @@ the whole recovery story.
 | `VersionConflict` of a by-query (allowance exhausted) | `503` + `{"reason":"version_conflicts"}` + `Retry-After`; also counts `sync.indexer.conflict.exhausted` | `documents` |
 | `ItemPermanent`, `Client4xx`, `PayloadTooLarge`, `GroupTooLarge`, `Ambiguous` and any other cause | `500` | `documents` for the first four, `other` for the rest |
 
-A session whose operations failed with several classes is answered with the transient one (`503`).
+A session whose operations failed with several classes is answered with the transient one (`503`). A conflict on an upsert that survives its requeues is `RetryExhausted`.
 The metric suffix is the `sync.bulk.flush.failures.<suffix>` counter ([catalog](metrics.md#group-commit--syncbulk)),
 now counted per failed session.
 
@@ -511,7 +511,7 @@ by stage:
 | Pipeline | `sync.pipeline.shed.total` (byte-cap refusals), `sync.agent_busy.total` (per-agent cap refusals, pipeline and lane alike), `sync.shard.<i>.depth`/`.bytes` (live gauges per worker shard), `sync.session.duration.bulk`/`.immediate` (enqueue-to-response histograms, µs) |
 | Group commit | `sync.bulk.flushes`, `sync.bulk.bytes.total`, `sync.bulk.sessions.total`, `sync.bulk.sessions.failed`, `sync.bulk.flush.failures.{documents,exhausted,other}` |
 | Indexer requests | `sync.indexer.bulk.requests`, `sync.indexer.bulk.bytes.total`, `sync.indexer.conflict.retries`, `sync.indexer.conflict.exhausted` |
-| Indexer client buckets | `indexer_client.bucket.inventory_sync_server.inventory.*` and `….agent_state.*` — the library's 52 metrics per bucket, by pull |
+| Indexer client buckets | `indexer_client.bucket.inventory_sync_server.inventory.*` and `….agent_state.*` — the library's 53 metrics per bucket, by pull |
 | Deletion sweep | `sync.agent_delete.sweep.{runs,failures,residual,dropped,forgotten}` — the [post-deletion sweep](#the-post-deletion-sweep) |
 | Documents | `sync.docs.indexed`, `sync.docs.skipped`, `sync.bytes.ingested` |
 | VD lane | `vd.lane.depth` (gauge), `vd.lane.time` (enqueue-to-response histogram, all outcomes), `vd.capacity.503.total`, `vd.retry_after.total`, `vd.offset_mismatch.total`, `vd.scan.duration` (histogram), `vd.scans.ok`/`.failed`/`.skipped` |
@@ -531,7 +531,7 @@ answers to) lives in the module's in-tree developer README,
 |---|---|---|
 | 1 | **A whole session is ONE request** (`FullSession`). No chunking, no gap tracking, no retransmission protocol. | The transport (TCP + HTTP) already guarantees ordered, complete delivery; re-implementing it above would only add states that can desynchronize. |
 | 2 | **The HTTP response IS the result.** No acknowledgment messages, no out-of-band response channel. | Native request/response correlation: the agent always knows which session an answer belongs to, and a lost answer is just a retriable request. |
-| 3 | **Idempotency instead of deduplication.** No session ids; re-applying a session converges to the same state (deterministic `_id`s, versioned upserts). | Retry logic on the agent stays trivially simple, and the server needs no dedup state. |
+| 3 | **Idempotency instead of deduplication.** No session ids; re-applying a session converges to the same state (deterministic `_id`s, upserts that replace the document, version-guarded when `version > 0`). | Retry logic on the agent stays trivially simple, and the server needs no dedup state. |
 | 4 | **No local persistence.** Sessions are applied straight from the request body; the scan context for VD sessions is built from the body in RAM. | Nothing to recover, compact, or wipe; restart semantics are "the agent re-POSTs". |
 | 5 | **The in-flight byte budget is the size limit** — no per-request body cap by default. A session declaring more than the total budget answers `413`. | One limit that actually bounds memory, instead of two that can contradict each other. |
 | 6 | **Per-agent ordering by sharding**, not by locking: `hash(agentId) % workers`, one connector per worker, group commit. | Ordering becomes a topology property; the indexer sees few large bulks; no shared connector state on the hot path. |
@@ -550,15 +550,17 @@ answers to) lives in the module's in-tree developer README,
 Decision 3 is not a convenience — it is the load-bearing property the whole failure model stands
 on, so it is stated here as a contract: **every operation the pipeline applies must be
 idempotent.** The mechanisms that make it hold today: document ids are deterministic
-(`<cluster>_<agentId>_<documentId>`), upserts carry the agent's document version
-(a version-guarded scripted update with `external_gte` semantics: a replay of the same version is
-rewritten by the script and answered `200`; for vulnerability-detection sessions stored while the
-CVE feed is not ready, a replay of identical content is a no-op instead and the indexer stores no
-new version of the document; while a `409` on the update means a concurrent writer
-— a group or metadata by-query of the same agent applied by another node — refused it; the update
-carries `retry_on_conflict` (5), and a `409` that survives it is retried on the `inventory` bucket
-and, once that budget is spent, fails the sessions that staged that value with `503` so the agent
-sends them again; the batch deadline can answer that same `503` before the budget is spent),
+(`<cluster>_<agentId>_<documentId>`), every upsert is a scripted `update` that keeps the stored `wazuh.case` annotation (except an unversioned upsert too large for that form whose plain form fits, which the indexer client writes plain, replacing it — if neither form fits the write is refused: see its plain fallback in `src/shared_modules/indexer_client/README.md`), and a positive
+document version makes it version-guarded with `external_gte` semantics (a replay of the same
+version is rewritten by the script and answered `200`; for vulnerability-detection sessions stored
+while the CVE feed is not ready, a replay of identical content is a no-op instead and the indexer
+stores no new version of the document, whose annotation stays as it is; a version of 0 is an unversioned scripted
+update). A `409` on the update means a concurrent writer — a group or metadata by-query of the same
+agent applied by another node, or a user editing the annotation — refused it (the manager retries only its own writes: a user update that the indexer refuses because a manager write got there first is the editing client's to retry, for example the dashboard's); the update carries
+`retry_on_conflict` (5), and a `409` that survives it is requeued by the client up to three times,
+also bounded by the attempts option, the retry duration (15 s by default and at most, lower when configured lower) and the batch deadline (18 s at most, lowered with it; at the defaults,
+at most 4 sends for consecutive surviving `409`s). Once that budget is spent the sessions that staged
+that value fail with `503` so the agent sends them again (`RetryExhausted`); the batch deadline can answer first, through the `Unavailable` path: the same `503` with the generic body and no `Retry-After`, counted under the `unavailable` failure suffix instead of `exhausted`,
 deletes address those same ids, and the by-query
 paths (cleans, whole-agent deletion, metadata/group updates) are re-runnable by construction.
 That is what makes every recovery in this module safe: a `500`/`503` answered to a whole batch, a

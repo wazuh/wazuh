@@ -17,11 +17,14 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "bulkFixture.hpp"
 #include "indexer_client/chunking.hpp"
+#include "logSink.hpp"
 #include "writeFixture.hpp"
 
 using namespace write_component;
@@ -112,6 +115,13 @@ namespace
     ic::Op skippingUnchanged(ic::Op op)
     {
         op.mode.kind = ic::WriteMode::Kind::SkipUnchanged;
+        return op;
+    }
+
+    /// The skip request of a write that preserves paths (or of whatever mode `op` has, for the refusals).
+    ic::Op askingToSkip(ic::Op op)
+    {
+        op.mode.skipUnchanged = true;
         return op;
     }
 
@@ -438,7 +448,8 @@ TEST_F(WriteTest, EncodingDataStreamId)
 // The frozen wire vectors of ReplacePreserving: written out literally, byte for byte, except the script
 // sources, which are the exported constants (OpenSearch caches the compiled script per source; the OpenSearch suite
 // runs these same vectors against a real OpenSearch). Paths `case` and `a.b`, an `_id` that needs escaping (001"x),
-// version 42. External linkage: bulkConflict_test.cpp checks the body the fake receives against these same vectors.
+// version 42; the document travels once (params.doc) with an empty upsert. The `wazuh.case` vectors are the path the
+// consumers use. External linkage: bulkConflict_test.cpp checks the body the fake receives against these same vectors.
 namespace preserving_vectors
 {
     const std::string DOC_INDEX = "wazuh-states-a";
@@ -454,8 +465,7 @@ namespace preserving_vectors
                "\n" + R"({"script":{"source":")" + std::string(wr::PRESERVE_SOURCE) +
                R"(","lang":"painless","params":{"paths":[["case"],["a","b"]],)"
                R"("doc":{"case":{"status":"open"},"a":{"b":"agent","c":1},"state":{"document_version":7}}}},)"
-               R"("upsert":{"case":{"status":"open"},"a":{"b":"agent","c":1},"state":{"document_version":7}},)"
-               R"("scripted_upsert":true})"
+               R"("upsert":{},"scripted_upsert":true})"
                "\n";
     }
 
@@ -467,10 +477,65 @@ namespace preserving_vectors
                "\n" + R"({"script":{"source":")" + std::string(wr::PRESERVE_VERSIONED_SOURCE) +
                R"(","lang":"painless","params":{"doc_version":42,"paths":[["case"],["a","b"]],)"
                R"("doc":{"case":{"status":"open"},"a":{"b":"agent","c":1},"state":{"document_version":7}}}},)"
-               R"("upsert":{"case":{"status":"open"},"a":{"b":"agent","c":1},"state":{"document_version":7}},)"
-               R"("scripted_upsert":true})"
+               R"("upsert":{},"scripted_upsert":true})"
                "\n";
     }
+
+    /// The Painless sources written out byte for byte: the `wazuh.case` vectors below are literal down to the script.
+    const std::string PRESERVE_SOURCE_BYTES =
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }";
+    const std::string PRESERVE_VERSIONED_SOURCE_BYTES =
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "def o = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
+        "} else { ctx.op = 'none' }";
+
+    /// Index / IndexVersionedScript (version 42) + ReplacePreserving{wazuh.case}; `retry` = effective Retry{5}. Every
+    /// byte is a literal, the script sources included.
+    std::string wazuhCaseVector(bool versioned, bool retry)
+    {
+        return std::string(retry ? R"({"update":{"_index":"wazuh-states-a","_id":"001\"x","retry_on_conflict":5}})"
+                                 : R"({"update":{"_index":"wazuh-states-a","_id":"001\"x"}})") +
+               "\n" + R"({"script":{"source":")" +
+               (versioned ? PRESERVE_VERSIONED_SOURCE_BYTES : PRESERVE_SOURCE_BYTES) +
+               (versioned ? R"(","lang":"painless","params":{"doc_version":42,"paths":[["wazuh","case"]],)"
+                          : R"(","lang":"painless","params":{"paths":[["wazuh","case"]],)") +
+               R"("doc":{"case":{"status":"open"},"a":{"b":"agent","c":1},"state":{"document_version":7}}}},)"
+               R"("upsert":{},"scripted_upsert":true})"
+               "\n";
+    }
+
+    /// The plain wazuh.case vector without Retry as one literal line pair.
+    const std::string WAZUH_CASE_INDEX_LINES =
+        "{\"update\":{\"_index\":\"wazuh-states-a\",\"_id\":\"001\\\"x\"}}\n"
+        "{\"script\":{\"source\":\""
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }"
+        "\",\"lang\":\"painless\",\"params\":{\"paths\":[[\"wazuh\",\"case\"]],"
+        "\"doc\":{\"case\":{\"status\":\"open\"},\"a\":{\"b\":\"agent\",\"c\":1},"
+        "\"state\":{\"document_version\":7}}}},\"upsert\":{},\"scripted_upsert\":true}\n";
 
     /// The op of each vector (without onConflict).
     ic::Op op(bool versioned)
@@ -512,6 +577,32 @@ namespace
         return expected.substr(0, end) + R"(,"retry_on_conflict":)" + std::to_string(n) + expected.substr(end);
     }
 } // namespace
+
+// IndexVersionedScript + ReplacePreserving asked to skip unchanged documents: the same line with `"skip":true` after
+// the version, and nothing else; without the request the parameter is absent. Never above what estimateCharge reserves.
+TEST_F(WriteTest, EncodingPreservingSkipUnchanged)
+{
+    for (const bool retry : {false, true})
+    {
+        auto expected = preserving_vectors::wazuhCaseVector(true, retry);
+        ASSERT_EQ(occurrences(expected, R"("skip")"), 0u);
+        const std::string version = R"("doc_version":42,)";
+        const auto at = expected.find(version);
+        ASSERT_NE(at, std::string::npos);
+        expected.insert(at + version.size() - 1, R"(,"skip":true)");
+
+        auto op = askingToSkip(preserving(
+            make(ic::Op::Kind::IndexVersionedScript, "wazuh-states-a", "001\"x", preserving_vectors::DOC, "42"),
+            {"wazuh.case"}));
+        const auto charge = ic::estimateCharge(op, 0);
+        auto copy = op;
+        const auto encoded = wr::encode(std::move(copy), retry ? retryPolicy(5) : ic::ConflictPolicy {});
+        ASSERT_TRUE(encoded.ok()) << encoded.reason;
+        EXPECT_EQ(wireOf(encoded.value), expected);
+        EXPECT_EQ(encoded.value.wire(), expected.size());
+        EXPECT_GE(charge, expected.size()) << "the estimate (the frame bound plus CHUNK_SKIP_BYTES) is below the wire";
+    }
+}
 
 // IndexVersionedScript + SkipUnchanged: the versioned update with the other source, byte for byte, inside the frame
 // bound the consumers size their chunks with.
@@ -633,9 +724,10 @@ TEST_F(WriteTest, EncodingConflictRetryLine)
     expectInvariants(stats("retry"));
 }
 
-// Index / IndexVersionedScript + ReplacePreserving{case, a.b} ⇒ the frozen vectors (an `update` with the
-// constant source, the paths in params, the document as params.doc and as the upsert), with and without Retry; the
-// paths keep their given order; the charge is the vector's size. Mutant: the paths embedded in the source.
+// Index / IndexVersionedScript + ReplacePreserving{case, a.b} and {wazuh.case} ⇒ the frozen vectors (an `update`
+// with the constant source, the paths in params, the document once as params.doc and an empty upsert), with and
+// without Retry; the paths keep their given order; the charge is the vector's size. Mutants: the paths embedded in the
+// source; the document as the upsert.
 TEST_F(WriteTest, EncodingPreservingShapes)
 {
     for (const bool versioned : {false, true})
@@ -651,12 +743,33 @@ TEST_F(WriteTest, EncodingPreservingShapes)
             EXPECT_EQ(wireOf(encoded.value), expected);
             EXPECT_EQ(wireOf(encoded.value).size(), expected.size());
             EXPECT_TRUE(op.body.empty()) << "the body is moved into the lines";
-            EXPECT_EQ(occurrences(wireOf(encoded.value), preserving_vectors::DOC), 2u) << "params.doc and the upsert";
+            EXPECT_EQ(occurrences(wireOf(encoded.value), preserving_vectors::DOC), 1u) << "params.doc only";
+            EXPECT_NE(wireOf(encoded.value).find(R"(,"upsert":{},"scripted_upsert":true})"), std::string::npos);
             EXPECT_EQ(encoded.value.wire(), expected.size());
             EXPECT_TRUE(encoded.value.body.empty()) << "a script kind keeps every line in head";
             EXPECT_EQ(encoded.value.head, expected);
+
+            // The path the consumers use.
+            auto wazuhCase = preserving_vectors::op(versioned);
+            wazuhCase.mode.preservedPaths = {"wazuh.case"};
+            const auto expectedCase = preserving_vectors::wazuhCaseVector(versioned, retry);
+            const auto encodedCase = wr::encode(std::move(wazuhCase), retry ? retryPolicy(5) : ic::ConflictPolicy {});
+            ASSERT_TRUE(encodedCase.ok()) << encodedCase.reason;
+            EXPECT_EQ(wireOf(encodedCase.value), expectedCase);
+            EXPECT_EQ(encodedCase.value.wire(), expectedCase.size());
+            EXPECT_EQ(occurrences(wireOf(encodedCase.value), preserving_vectors::DOC), 1u) << "params.doc only";
+            EXPECT_EQ(occurrences(wireOf(encodedCase.value), R"("upsert":{})"), 1u);
+            if (!versioned && !retry)
+            {
+                EXPECT_EQ(wireOf(encodedCase.value), preserving_vectors::WAZUH_CASE_INDEX_LINES);
+            }
         }
     }
+    // The script sources are unchanged, byte for byte (OpenSearch caches the compiled script per source).
+    EXPECT_EQ(std::string(wr::PRESERVE_SOURCE), preserving_vectors::PRESERVE_SOURCE_BYTES);
+    EXPECT_EQ(std::string(wr::PRESERVE_VERSIONED_SOURCE), preserving_vectors::PRESERVE_VERSIONED_SOURCE_BYTES);
+    EXPECT_EQ(wr::PRESERVE_SOURCE.size(), 566u);
+    EXPECT_EQ(wr::PRESERVE_VERSIONED_SOURCE.size(), 833u);
     // The source is the same constant whatever the paths: only params.paths changes, in the given order.
     auto reordered = preserving(make(ic::Op::Kind::Index, "i", "1", "{}"), {"a.b", "case"});
     const auto encoded = wr::encode(std::move(reordered), ic::ConflictPolicy {});
@@ -740,6 +853,30 @@ TEST_F(WriteTest, EncodingPreservingRejects)
         {"SkipUnchanged + Index", skippingUnchanged(index), {}, "mode:"},
         {"SkipUnchanged + Delete", skippingUnchanged(make(ic::Op::Kind::Delete, "i", "1", "")), {}, "mode:"},
         {"SkipUnchanged with paths", skippingUnchanged(replaceWithPaths), {}, "mode:"},
+        {"skipUnchanged + Replace",
+         askingToSkip(make(ic::Op::Kind::IndexVersionedScript, "i", "1", "{}", "7")),
+         {},
+         "mode:"},
+        {"skipUnchanged + SkipUnchanged",
+         askingToSkip(skippingUnchanged(make(ic::Op::Kind::IndexVersionedScript, "i", "1", "{}", "7"))),
+         {},
+         "mode:"},
+        {"skipUnchanged + unversioned preservation", askingToSkip(preserving(index, {"a"})), {}, "mode:"},
+        {"skipUnchanged + Index", askingToSkip(index), {}, "mode:"},
+        {"skipUnchanged + Delete", askingToSkip(make(ic::Op::Kind::Delete, "i", "1", "")), {}, "mode:"},
+        {"skipUnchanged + IndexAutoId", askingToSkip(make(ic::Op::Kind::IndexAutoId, "i", "", "{}")), {}, "mode:"},
+        {"skipUnchanged + IndexDataStream",
+         askingToSkip(make(ic::Op::Kind::IndexDataStream, "i", "", "{}")),
+         {},
+         "mode:"},
+        {"skipUnchanged + preserving Delete",
+         askingToSkip(preserving(make(ic::Op::Kind::Delete, "i", "1", ""), {"a"})),
+         {},
+         "mode:"},
+        {"skipUnchanged + preserving IndexAutoId",
+         askingToSkip(preserving(make(ic::Op::Kind::IndexAutoId, "i", "", "{}"), {"a"})),
+         {},
+         "mode:"},
         {"no paths", preserving(index, {}), {}, "mode:"},
         {"17 paths", preserving(index, seventeen), {}, "mode:"},
         {"empty path", preserving(index, {""}), {}, "mode:"},
@@ -1300,4 +1437,805 @@ TEST_F(WriteInternalErrorTest, EncodeSizeMismatchRefusedNotAborted)
     ic::testing_hooks::setEncodeSizeSkew(0);
     EXPECT_TRUE(wr::encode(indexOp("x", 300), ic::ConflictPolicy {}).ok());
     EXPECT_EQ(ic::testing_hooks::internalErrors(), before + 2);
+}
+
+// ---- The size of the preserving writes, their too-large fallback and the versioned refusal.
+
+namespace
+{
+    /// The pieces of the scripted lines (src/write/encoding.cpp), written out: SCRIPT_OPEN, SCRIPT_PARAMS,
+    /// SCRIPT_VERSION, SCRIPT_PATHS, SCRIPT_DOC, SCRIPT_UPSERT, SCRIPT_TAIL, and the v1 guard source of
+    /// IndexVersionedScript.
+    constexpr std::size_t OPEN_BYTES = 21;
+    constexpr std::size_t PARAMS_BYTES = 30;
+    constexpr std::size_t VERSION_BYTES = 14;
+    constexpr std::size_t PATHS_BYTES = 8;
+    constexpr std::size_t DOC_BYTES = 7;
+    constexpr std::size_t UPSERT_BYTES = 12;
+    constexpr std::size_t TAIL_BYTES = 25;
+    constexpr std::size_t GUARD_SOURCE_BYTES = 163;
+    constexpr std::size_t PRESERVE_BYTES = 566;
+    constexpr std::size_t PRESERVE_VERSIONED_BYTES = 833;
+    /// `[["wazuh","case"]]`.
+    constexpr std::size_t WAZUH_CASE_PATHS_BYTES = 18;
+    /// The body size from which a versioned preserving write is no larger than the versioned Replace write.
+    constexpr std::size_t DELTA = 699;
+
+    /// The update action line of the vectors' op (wazuh-states-a, 001"x), without and with Retry{5}.
+    const std::string ACTION_LINE = R"({"update":{"_index":"wazuh-states-a","_id":"001\"x"}})"
+                                    "\n";
+    const std::string ACTION_LINE_RETRY =
+        R"({"update":{"_index":"wazuh-states-a","_id":"001\"x","retry_on_conflict":5}})"
+        "\n";
+
+    /// The vectors' op (`001"x`, version 42 when versioned) with `body`, preserving `wazuh.case` (or Replace).
+    ic::Op sizedOp(bool versioned, std::string body, bool preserve = true)
+    {
+        auto op = preserving_vectors::op(versioned);
+        op.body = std::move(body);
+        if (preserve)
+        {
+            op.mode.preservedPaths = {"wazuh.case"};
+        }
+        else
+        {
+            op.mode = ic::WriteMode {};
+        }
+        return op;
+    }
+
+    std::uint64_t encodedWire(ic::Op op, const ic::ConflictPolicy& policy = {})
+    {
+        const auto encoded = wr::encode(std::move(op), policy);
+        EXPECT_TRUE(encoded.ok()) << encoded.reason;
+        return encoded.value.wire();
+    }
+
+    /// Today's (pre-change) size of a preserving write: the body twice (params.doc and `"upsert":<body>`).
+    std::size_t oldPreservingSize(std::size_t action, bool versioned, std::size_t body)
+    {
+        return action + OPEN_BYTES + (versioned ? PRESERVE_VERSIONED_BYTES : PRESERVE_BYTES) + PARAMS_BYTES +
+               (versioned ? VERSION_BYTES + 2 + 1 : 0) + PATHS_BYTES + WAZUH_CASE_PATHS_BYTES + DOC_BYTES + body +
+               UPSERT_BYTES + body + TAIL_BYTES;
+    }
+
+    /// The size of a preserving write now: the body once and `"upsert":{}`.
+    std::size_t newPreservingSize(std::size_t action, bool versioned, std::size_t body)
+    {
+        return oldPreservingSize(action, versioned, body) - body + 2;
+    }
+
+    /// The versioned Replace write (unchanged): the v1 guard source and the body twice.
+    std::size_t versionedReplaceSize(std::size_t action, std::size_t body)
+    {
+        return action + OPEN_BYTES + GUARD_SOURCE_BYTES + PARAMS_BYTES + VERSION_BYTES + 2 + DOC_BYTES + body +
+               UPSERT_BYTES + body + TAIL_BYTES;
+    }
+} // namespace
+
+// The exact old and new sizes of the `wazuh.case` writes: the old one is computed (the body twice), the new one is
+// encode()'s and equals the formula; the four values of the vectors' op are pinned; a versioned preserving write is no
+// larger than the versioned Replace write exactly from a body of DELTA = 699 bytes (crossover pinned on both sides),
+// with and without Retry; the new write is always smaller than the old one. Mutant: the upsert carrying the body again.
+TEST_F(WriteTest, PreservingNotLargerThanTodayAboveDelta)
+{
+    // The vectors' op (81-byte body).
+    ASSERT_EQ(preserving_vectors::DOC.size(), 81u);
+    struct Pinned final
+    {
+        bool versioned;
+        bool retry;
+        std::size_t oldSize;
+        std::size_t newSize;
+    };
+    for (const auto& p : {Pinned {false, false, 903, 824},
+                          Pinned {true, false, 1187, 1108},
+                          Pinned {false, true, 925, 846},
+                          Pinned {true, true, 1209, 1130}})
+    {
+        SCOPED_TRACE(std::string(p.versioned ? "versioned" : "index") + (p.retry ? " + Retry{5}" : ""));
+        const auto action = p.retry ? ACTION_LINE_RETRY.size() : ACTION_LINE.size();
+        EXPECT_EQ(oldPreservingSize(action, p.versioned, 81), p.oldSize);
+        EXPECT_EQ(newPreservingSize(action, p.versioned, 81), p.newSize);
+        EXPECT_EQ(encodedWire(sizedOp(p.versioned, preserving_vectors::DOC),
+                              p.retry ? retryPolicy(5) : ic::ConflictPolicy {}),
+                  p.newSize);
+    }
+    EXPECT_EQ(encodedWire(sizedOp(true, preserving_vectors::DOC, false)), 490u) << "versioned Replace, unchanged";
+
+    for (const bool retry : {false, true})
+    {
+        const auto action = retry ? ACTION_LINE_RETRY.size() : ACTION_LINE.size();
+        const auto policy = retry ? retryPolicy(5) : ic::ConflictPolicy {};
+        for (const std::size_t b :
+             {std::size_t {8}, DELTA - 2, DELTA - 1, DELTA, DELTA + 1, DELTA + 2, std::size_t {65536}})
+        {
+            SCOPED_TRACE("body " + std::to_string(b) + (retry ? " + Retry{5}" : ""));
+            const auto preserving = encodedWire(sizedOp(true, body(b)), policy);
+            const auto replace = encodedWire(sizedOp(true, body(b), false), policy);
+            EXPECT_EQ(preserving, newPreservingSize(action, true, b));
+            EXPECT_EQ(replace, versionedReplaceSize(action, b));
+            EXPECT_EQ(preserving <= replace, b >= DELTA) << preserving << " vs " << replace;
+            EXPECT_LT(preserving, oldPreservingSize(action, true, b)) << "never larger than the old preserving write";
+            EXPECT_EQ(encodedWire(sizedOp(false, body(b)), policy), newPreservingSize(action, false, b));
+        }
+    }
+    // The crossover itself: one byte below DELTA the preserving write is one byte larger, at DELTA they are equal.
+    EXPECT_EQ(encodedWire(sizedOp(true, body(DELTA - 1))), encodedWire(sizedOp(true, body(DELTA - 1), false)) + 1);
+    EXPECT_EQ(encodedWire(sizedOp(true, body(DELTA))), encodedWire(sizedOp(true, body(DELTA), false)));
+}
+
+// Below DELTA, at one and the same cap — bulk.maxBytes, or the quota clipping it (maxBytes = quota - RESULT_RESERVE) —
+// the versioned Replace write is admitted and the versioned preserving write of the same op is refused
+// PayloadTooLarge, through submit, Group::add and post; it is never written plain (preservingFallbacks 0, nothing
+// dispatched for it). Mutant: a versioned op let into the fallback.
+TEST_F(WriteTest, VersionedBelowDeltaRefusedAtSameCap)
+{
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    struct Size final
+    {
+        const char* name;
+        std::string body;
+    };
+    const std::vector<Size> sizes {{"vectors", preserving_vectors::DOC}, {"delta1", body(DELTA - 1)}};
+    std::vector<ic::BucketSpec> specs;
+    std::vector<std::string> names;
+    for (const auto& size : sizes)
+    {
+        auto replace = sizedOp(true, size.body, false);
+        const auto encoded = wr::encode(ic::Op(replace), ic::ConflictPolicy {});
+        ASSERT_TRUE(encoded.ok()) << encoded.reason;
+        const auto replaceWire = encoded.value.wire();
+        const auto replaceCharge = encoded.value.charge();
+        ASSERT_LT(replaceWire, encodedWire(sizedOp(true, size.body))) << "below DELTA";
+        // bulk.maxBytes is the cap; the quota is clipped so that the quota is the cap.
+        specs.push_back(
+            bucketSpec(std::string("cap-") + size.name, 1u << 20, ic::Overflow::Kind::Reject, replaceWire, 1));
+        specs.push_back(bucketSpec(
+            std::string("quota-") + size.name, replaceCharge + wr::RESULT_RESERVE, ic::Overflow::Kind::Reject, 0, 1));
+        names.push_back(std::string("cap-") + size.name);
+        names.push_back(std::string("quota-") + size.name);
+    }
+    auto c = client("c", specs);
+    std::size_t dispatched = 0;
+    for (std::size_t i = 0; i < names.size(); ++i)
+    {
+        const auto& size = sizes[i / 2];
+        auto writer = c->writer(names[i]);
+        ASSERT_NE(writer, nullptr);
+        for (const char* path : {"submit", "group", "post"})
+        {
+            SCOPED_TRACE(names[i] + " " + path);
+            const auto through = [&](ic::Op op)
+            {
+                if (std::string(path) == "submit")
+                {
+                    const auto submit = writer->submit(std::move(op));
+                    return submit.accepted ? ic::Cause::None : submit.cause;
+                }
+                if (std::string(path) == "group")
+                {
+                    auto group = writer->group();
+                    const auto cause = group.add(std::move(op));
+                    if (cause == ic::Cause::None)
+                    {
+                        group.commit();
+                    }
+                    return cause;
+                }
+                const auto posted = writer->post(std::move(op));
+                return posted.accepted ? ic::Cause::None : posted.cause;
+            };
+            const auto before = stats(names[i]);
+            EXPECT_EQ(through(sizedOp(true, size.body, false)), ic::Cause::None) << "today's versioned write fits";
+            ASSERT_TRUE(sink->waitDispatched(++dispatched));
+            for (auto& batch : sink->take())
+            {
+                for (const auto& op : batch.ops)
+                {
+                    EXPECT_EQ(wireOf(*op).rfind(ACTION_LINE, 0), 0u);
+                    EXPECT_NE(wireOf(*op).find(R"(ctx._source = params.doc)"), std::string::npos) << "the Replace";
+                    m_path->resolve(batch.bucket, op, TestSink::ok());
+                }
+            }
+            EXPECT_EQ(through(sizedOp(true, size.body)), ic::Cause::PayloadTooLarge) << "the preserving one does not";
+            const auto after = stats(names[i]);
+            EXPECT_EQ(after.payloadTooLarge, before.payloadTooLarge + 1);
+            EXPECT_EQ(after.preservingFallbacks, 0u) << "a versioned op is never written plain";
+        }
+    }
+    EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "nothing else dispatched";
+    for (const auto& name : names)
+    {
+        expectInvariants(stats(name));
+    }
+}
+
+namespace
+{
+    enum class AdmissionPath
+    {
+        Submit,
+        Group,
+        Post,
+        PostStriped
+    };
+
+    /// What one admission through a path gave: the cause (None = accepted) and the handle for its result.
+    struct Admission final
+    {
+        ic::Cause cause {ic::Cause::None};
+        std::string reason;
+        ic::Ticket ticket;
+        ic::GroupTicket groupTicket;
+    };
+
+    Admission admitThrough(AdmissionPath path, ic::IWriter& writer, ic::Op op)
+    {
+        Admission admission;
+        switch (path)
+        {
+            case AdmissionPath::Submit:
+            {
+                auto submit = writer.submit(std::move(op));
+                admission.cause = submit.accepted ? ic::Cause::None : submit.cause;
+                admission.reason = submit.reason;
+                admission.ticket = submit.ticket;
+                break;
+            }
+            case AdmissionPath::Group:
+            {
+                auto group = writer.group();
+                admission.cause = group.add(std::move(op));
+                admission.reason = group.lastAddReason();
+                if (admission.cause == ic::Cause::None)
+                {
+                    admission.groupTicket = group.commit();
+                }
+                break;
+            }
+            case AdmissionPath::Post:
+            case AdmissionPath::PostStriped:
+            {
+                const auto posted = writer.post(std::move(op));
+                admission.cause = posted.accepted ? ic::Cause::None : posted.cause;
+                admission.reason = posted.reason;
+                break;
+            }
+        }
+        return admission;
+    }
+
+    /// Index / IndexVersionedScript + ReplacePreserving{wazuh.case} of index wazuh-states-a, `_id` 001_x, with
+    /// `bodyBytes` and onConflict Retry{5}.
+    ic::Op caseOp(bool versioned, std::size_t bodyBytes)
+    {
+        ic::Op op;
+        op.kind = versioned ? ic::Op::Kind::IndexVersionedScript : ic::Op::Kind::Index;
+        op.index = "wazuh-states-a";
+        op.id = "001_x";
+        op.body = body(bodyBytes);
+        op.version = versioned ? "42" : "";
+        op.mode.kind = ic::WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        op.onConflict = retryPolicy(5);
+        return op;
+    }
+
+    /// The plain `index` form of an op (WriteMode::Replace, as an Index).
+    ic::Op plainOf(ic::Op op)
+    {
+        op.kind = ic::Op::Kind::Index;
+        op.version.clear();
+        op.mode = ic::WriteMode {};
+        return op;
+    }
+
+    /// The value forEachMetric exports under `name` for `metrics`; nullopt when it emits no such name.
+    std::optional<double> exported(const ic::ClientMetrics& metrics, const std::string& name)
+    {
+        std::optional<double> value;
+        ic::forEachMetric(metrics,
+                          [&](std::string_view emitted, ic::MetricKind, double v)
+                          {
+                              if (emitted == name)
+                              {
+                                  value = v;
+                              }
+                          });
+        return value;
+    }
+
+    /// A preserved path of maximum size: 8 segments of 64 characters, the first one led by `lead`.
+    std::string maxPath(char lead)
+    {
+        std::string path;
+        for (int segment = 0; segment < 8; ++segment)
+        {
+            path += (segment == 0 ? "" : ".") + std::string(1, lead) + std::string(63, 'z');
+        }
+        return path;
+    }
+} // namespace
+
+/// WriteTest plus the log sink (installed before the runtime starts).
+class FallbackLogTest : public WriteTest
+{
+protected:
+    /// loggerHelper.h's LOGLEVEL_WARNING.
+    static constexpr int WARN = 2;
+    /// The fixed part of the fallback WARN (bucket.cpp).
+    static constexpr const char* FALLBACK = "were admitted as a plain index";
+
+    void SetUp() override
+    {
+        WriteTest::SetUp();
+        indexer_client::setLogFunction(m_logs.function());
+    }
+
+    void TearDown() override
+    {
+        WriteTest::TearDown();
+        indexer_client::setLogFunction({}); // The runtime is down: valid again.
+    }
+
+    std::size_t fallbackWarns() const
+    {
+        return m_logs.count(WARN, FALLBACK);
+    }
+
+    /// Waits for the next dispatch, returns the wire of its single op and resolves it Ok.
+    std::string takeOne(TestSink& sink, std::size_t& dispatched)
+    {
+        EXPECT_TRUE(sink.waitDispatched(++dispatched));
+        auto batches = sink.take();
+        EXPECT_EQ(batches.size(), 1u);
+        if (batches.size() != 1 || batches[0].ops.size() != 1)
+        {
+            return {};
+        }
+        auto wire = wireOf(*batches[0].ops[0]);
+        m_path->resolve(batches[0].bucket, batches[0].ops[0], TestSink::ok());
+        return wire;
+    }
+
+    log_component::Sink m_logs;
+};
+
+/// FallbackLogTest over each admission path.
+class PreservingFallbackTest
+    : public FallbackLogTest
+    , public ::testing::WithParamInterface<AdmissionPath>
+{
+protected:
+    /// A bucket of one-op batches; DropNewest (staging, not ordered) for PostStriped, Reject otherwise.
+    ic::BucketSpec spec(std::string name, std::size_t maxBytes, std::size_t quota = 1u << 20) const
+    {
+        const auto overflow =
+            GetParam() == AdmissionPath::PostStriped ? ic::Overflow::Kind::DropNewest : ic::Overflow::Kind::Reject;
+        return bucketSpec(std::move(name), quota, overflow, maxBytes, 1);
+    }
+
+    /// The accepted op's result is Ok (Ticket, GroupTicket, or the bucket's counter for post).
+    void expectOk(const Admission& admission, const std::string& bucket)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        switch (GetParam())
+        {
+            case AdmissionPath::Submit:
+            {
+                const auto result = admission.ticket.wait(deadline);
+                ASSERT_TRUE(result.ok()) << ic::toString(result.cause);
+                EXPECT_EQ(result.value.status, ic::Status::Ok);
+                break;
+            }
+            case AdmissionPath::Group:
+            {
+                const auto result = admission.groupTicket.wait(deadline);
+                ASSERT_TRUE(result.ok()) << ic::toString(result.cause);
+                ASSERT_EQ(result.value.size(), 1u);
+                EXPECT_EQ(result.value[0].status, ic::Status::Ok);
+                break;
+            }
+            default:
+                EXPECT_TRUE(component::eventually([&] { return stats(bucket).resolvedOk == 1; }, 5s))
+                    << describe(stats(bucket));
+                break;
+        }
+    }
+};
+
+// Index + ReplacePreserving{wazuh.case} with Retry{5}, through submit, Group::add, post and the striped post:
+// - scripted wire == bulk.maxBytes ⇒ the scripted update, no fallback;
+// - one byte over ⇒ the plain `index` line (no retry_on_conflict), result Ok, preservingFallbacks + 1 (also in
+//   Client::metrics() and in the value forEachMetric exports, 0 before), one WARN naming the bucket, index and `_id`;
+// - neither form fits ⇒ PayloadTooLarge, counter unchanged;
+// - the plain form fits bulk.maxBytes but its charge (a body with spare capacity) not the quota ⇒ PayloadTooLarge,
+//   counter unchanged;
+// - an invalid op (a path, a body with '\n') too large as a script ⇒ InvalidArgument naming the field.
+// Whether the plain form fits is the bucket's admission alone (encodeForAdmission does not pre-check it): both refusals
+// are PayloadTooLarge with the counter still 0. Mutants: the fallback not taken; the counter moved before the
+// admission; the body not validated; the exporter reporting 0.
+TEST_P(PreservingFallbackTest, PreservingTooLargeFallsBackPlain)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto scripted = encodedWire(caseOp(false, BODY), retryPolicy(5));
+    const auto plain = encodedWire(plainOf(caseOp(false, BODY)), retryPolicy(5));
+    ASSERT_LT(plain + 100, scripted);
+    const auto quotaCap = plain + 100; // Plain fits it, scripted does not.
+    const std::string OVER_FALLBACKS = "indexer_client.bucket.c.over.preserving_fallbacks";
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c",
+                    {spec("atcap", scripted),
+                     spec("over", scripted - 1),
+                     spec("neither", plain - 1),
+                     spec("quota", quotaCap, quotaCap + wr::RESULT_RESERVE),
+                     spec("invalid", scripted - 1)});
+    std::size_t dispatched = 0;
+
+    {
+        SCOPED_TRACE("at the cap");
+        const auto admission = admitThrough(GetParam(), *c->writer("atcap"), caseOp(false, BODY));
+        ASSERT_EQ(admission.cause, ic::Cause::None) << admission.reason;
+        const auto wire = takeOne(*sink, dispatched);
+        EXPECT_EQ(wire.size(), scripted);
+        EXPECT_EQ(wire.rfind(R"({"update":{"_index":"wazuh-states-a","_id":"001_x","retry_on_conflict":5}})", 0), 0u)
+            << wire.substr(0, 120);
+        expectOk(admission, "atcap");
+        EXPECT_EQ(stats("atcap").preservingFallbacks, 0u);
+    }
+    EXPECT_EQ(fallbackWarns(), 0u) << m_logs.dump();
+    EXPECT_EQ(exported(c->metrics(), OVER_FALLBACKS), std::optional<double>(0)) << "exported before any fallback";
+    {
+        SCOPED_TRACE("one byte over");
+        const auto admission = admitThrough(GetParam(), *c->writer("over"), caseOp(false, BODY));
+        ASSERT_EQ(admission.cause, ic::Cause::None) << admission.reason;
+        EXPECT_TRUE(admission.reason.empty()) << admission.reason;
+        const auto wire = takeOne(*sink, dispatched);
+        EXPECT_EQ(wire,
+                  std::string(R"({"index":{"_index":"wazuh-states-a","_id":"001_x"}})") + "\n" + body(BODY) + "\n");
+        EXPECT_EQ(wire.find("retry_on_conflict"), std::string::npos);
+        expectOk(admission, "over");
+        EXPECT_EQ(stats("over").preservingFallbacks, 1u);
+        for (const auto& b : c->metrics().buckets)
+        {
+            EXPECT_EQ(b.preservingFallbacks, b.bucket == "over" ? 1u : 0u) << b.bucket;
+        }
+        EXPECT_EQ(exported(c->metrics(), OVER_FALLBACKS), std::optional<double>(1)) << "exported after the fallback";
+        const auto warns = m_logs.atLeast(WARN, FALLBACK);
+        ASSERT_EQ(warns.size(), 1u) << m_logs.dump();
+        EXPECT_NE(warns[0].text.find("'c/over'"), std::string::npos) << warns[0].text;
+        EXPECT_NE(warns[0].text.find("index 'wazuh-states-a', _id '001_x'"), std::string::npos) << warns[0].text;
+    }
+    {
+        SCOPED_TRACE("neither fits");
+        const auto admission = admitThrough(GetParam(), *c->writer("neither"), caseOp(false, BODY));
+        EXPECT_EQ(admission.cause, ic::Cause::PayloadTooLarge) << admission.reason;
+        EXPECT_EQ(stats("neither").payloadTooLarge, 1u);
+        EXPECT_EQ(stats("neither").preservingFallbacks, 0u);
+    }
+    {
+        SCOPED_TRACE("the plain form fits the cap, not the quota");
+        auto op = caseOp(false, BODY);
+        op.body.reserve(64 * 1024);
+        const auto capacity = op.body.capacity();
+        ASSERT_GT(plain - BODY + capacity + wr::RESULT_RESERVE, quotaCap + wr::RESULT_RESERVE);
+        const auto admission = admitThrough(GetParam(), *c->writer("quota"), std::move(op));
+        EXPECT_EQ(admission.cause, ic::Cause::PayloadTooLarge) << admission.reason;
+        EXPECT_EQ(stats("quota").payloadTooLarge, 1u);
+        EXPECT_EQ(stats("quota").preservingFallbacks, 0u);
+    }
+    {
+        SCOPED_TRACE("invalid");
+        auto badPath = caseOp(false, BODY);
+        badPath.mode.preservedPaths = {"wazuh..case"};
+        const auto refusedPath = admitThrough(GetParam(), *c->writer("invalid"), std::move(badPath));
+        EXPECT_EQ(refusedPath.cause, ic::Cause::InvalidArgument);
+        EXPECT_EQ(refusedPath.reason.rfind("mode:", 0), 0u) << refusedPath.reason;
+        auto badBody = caseOp(false, BODY);
+        badBody.body[100] = '\n';
+        const auto refusedBody = admitThrough(GetParam(), *c->writer("invalid"), std::move(badBody));
+        EXPECT_EQ(refusedBody.cause, ic::Cause::InvalidArgument);
+        EXPECT_EQ(refusedBody.reason.rfind("body:", 0), 0u) << refusedBody.reason;
+        EXPECT_EQ(stats("invalid").invalidArgument, 2u);
+        EXPECT_EQ(stats("invalid").preservingFallbacks, 0u);
+    }
+    EXPECT_EQ(fallbackWarns(), 1u) << m_logs.dump();
+    EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "nothing else dispatched";
+    for (const char* name : {"atcap", "over", "neither", "quota", "invalid"})
+    {
+        expectInvariants(stats(name));
+    }
+}
+
+// IndexVersionedScript + ReplacePreserving{wazuh.case} one byte over bulk.maxBytes, while its plain `index` form would
+// fit, through every admission path ⇒ PayloadTooLarge, never written plain (counter 0, no WARN, nothing dispatched); at
+// the cap it is the scripted update. Mutant: the fallback for every kind.
+TEST_P(PreservingFallbackTest, VersionedPreservingNeverFallsBack)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto scripted = encodedWire(caseOp(true, BODY), retryPolicy(5));
+    ASSERT_LT(encodedWire(plainOf(caseOp(true, BODY)), retryPolicy(5)), scripted - 1) << "the plain form would fit";
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c", {spec("atcap", scripted), spec("over", scripted - 1)});
+    std::size_t dispatched = 0;
+
+    const auto atCap = admitThrough(GetParam(), *c->writer("atcap"), caseOp(true, BODY));
+    ASSERT_EQ(atCap.cause, ic::Cause::None) << atCap.reason;
+    const auto wire = takeOne(*sink, dispatched);
+    EXPECT_EQ(wire.size(), scripted);
+    EXPECT_EQ(wire.rfind(R"({"update":)", 0), 0u);
+    expectOk(atCap, "atcap");
+
+    const auto over = admitThrough(GetParam(), *c->writer("over"), caseOp(true, BODY));
+    EXPECT_EQ(over.cause, ic::Cause::PayloadTooLarge) << over.reason;
+    EXPECT_EQ(stats("over").payloadTooLarge, 1u);
+    EXPECT_EQ(stats("over").preservingFallbacks, 0u);
+    EXPECT_EQ(stats("atcap").preservingFallbacks, 0u);
+    EXPECT_EQ(fallbackWarns(), 0u) << m_logs.dump();
+    EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "nothing written plain";
+    expectInvariants(stats("atcap"));
+    expectInvariants(stats("over"));
+}
+
+// Index + ReplacePreserving with 16 preserved paths of maximum size (8 segments of 64 characters), through every
+// admission path: scripted wire == bulk.maxBytes ⇒ the scripted update, no fallback; one byte over ⇒ the plain `index`
+// line, result Ok, preservingFallbacks + 1. The paths are most of the scripted size, so the fast size bound must count
+// them to send this op through the size probe. Mutant: the paths left out of that bound (the op one byte over is then
+// encoded as a script and refused PayloadTooLarge).
+TEST_P(PreservingFallbackTest, MaxPathsFallbackBoundary)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto maxPathsOp = [&]
+    {
+        auto op = caseOp(false, BODY);
+        op.mode.preservedPaths.clear();
+        for (int i = 0; i < 16; ++i)
+        {
+            op.mode.preservedPaths.push_back(maxPath(static_cast<char>('a' + i)));
+        }
+        return op;
+    };
+    const auto scripted = encodedWire(maxPathsOp(), retryPolicy(5));
+    const auto plain = encodedWire(plainOf(maxPathsOp()), retryPolicy(5));
+    ASSERT_GT(scripted, plain + 16 * 8 * 64) << "the paths dominate the scripted size";
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c", {spec("atcap", scripted), spec("over", scripted - 1)});
+    std::size_t dispatched = 0;
+
+    {
+        SCOPED_TRACE("at the cap");
+        const auto admission = admitThrough(GetParam(), *c->writer("atcap"), maxPathsOp());
+        ASSERT_EQ(admission.cause, ic::Cause::None) << admission.reason;
+        const auto wire = takeOne(*sink, dispatched);
+        EXPECT_EQ(wire.size(), scripted);
+        EXPECT_EQ(wire.rfind(R"({"update":)", 0), 0u) << wire.substr(0, 120);
+        expectOk(admission, "atcap");
+        EXPECT_EQ(stats("atcap").preservingFallbacks, 0u);
+    }
+    {
+        SCOPED_TRACE("one byte over");
+        const auto admission = admitThrough(GetParam(), *c->writer("over"), maxPathsOp());
+        ASSERT_EQ(admission.cause, ic::Cause::None) << admission.reason;
+        const auto wire = takeOne(*sink, dispatched);
+        EXPECT_EQ(wire.size(), plain);
+        EXPECT_EQ(wire,
+                  std::string(R"({"index":{"_index":"wazuh-states-a","_id":"001_x"}})") + "\n" + body(BODY) + "\n");
+        expectOk(admission, "over");
+        EXPECT_EQ(stats("over").preservingFallbacks, 1u);
+    }
+    EXPECT_EQ(fallbackWarns(), 1u) << m_logs.dump();
+    EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "nothing else dispatched";
+    expectInvariants(stats("atcap"));
+    expectInvariants(stats("over"));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Paths,
+    PreservingFallbackTest,
+    ::testing::Values(AdmissionPath::Submit, AdmissionPath::Group, AdmissionPath::Post, AdmissionPath::PostStriped),
+    [](const ::testing::TestParamInfo<AdmissionPath>& info)
+    {
+        switch (info.param)
+        {
+            case AdmissionPath::Submit: return std::string("Submit");
+            case AdmissionPath::Group: return std::string("Group");
+            case AdmissionPath::Post: return std::string("Post");
+            case AdmissionPath::PostStriped: return std::string("PostStriped");
+        }
+        return std::string("Unknown");
+    });
+
+// The fallback WARN is rate-limited per bucket (log_summary_interval_ms = 1000): three fallbacks inside the interval
+// ⇒ one WARN (reporting 1, the latest op the first) and the counter at 3; once the interval has passed, a fourth ⇒ a
+// second WARN reporting 3 (the two not reported plus this one) and naming the fourth op, counter 4. Mutant: the WARN
+// not rate-limited (one per fallback).
+TEST_F(FallbackLogTest, PreservingFallbackWarnRateLimited)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto scripted = encodedWire(caseOp(false, BODY), retryPolicy(5));
+    ASSERT_NO_FATAL_FAILURE(start(1, 2, {{"log_summary_interval_ms", "1000"}}));
+    auto sink = installSink();
+    auto c = client("c", {bucketSpec("b", 1u << 20, ic::Overflow::Kind::Reject, scripted - 1, 1)});
+    auto writer = c->writer("b");
+    std::size_t dispatched = 0;
+    const auto fallback = [&](const std::string& docId)
+    {
+        auto op = caseOp(false, BODY);
+        op.id = docId;
+        const auto submit = writer->submit(std::move(op));
+        ASSERT_TRUE(submit.accepted) << submit.reason;
+        EXPECT_EQ(takeOne(*sink, dispatched).rfind(R"({"index":)", 0), 0u) << "written plain";
+    };
+
+    for (const char* docId : {"001_a", "001_b", "001_c"})
+    {
+        ASSERT_NO_FATAL_FAILURE(fallback(docId));
+    }
+    EXPECT_EQ(stats("b").preservingFallbacks, 3u);
+    auto warns = m_logs.atLeast(WARN, FALLBACK);
+    ASSERT_EQ(warns.size(), 1u) << m_logs.dump();
+    EXPECT_NE(warns[0].text.find(": 1 preserving write(s)"), std::string::npos) << warns[0].text;
+    EXPECT_NE(warns[0].text.find("_id '001_a'"), std::string::npos) << warns[0].text;
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100)); // Past the interval since the first WARN.
+    ASSERT_NO_FATAL_FAILURE(fallback("001_d"));
+    EXPECT_EQ(stats("b").preservingFallbacks, 4u);
+    warns = m_logs.atLeast(WARN, FALLBACK);
+    ASSERT_EQ(warns.size(), 2u) << m_logs.dump();
+    EXPECT_NE(warns[1].text.find(": 3 preserving write(s)"), std::string::npos) << warns[1].text;
+    EXPECT_NE(warns[1].text.find("_id '001_d'"), std::string::npos) << warns[1].text;
+    expectInvariants(stats("b"));
+}
+
+// The fallback WARN never prints a caller's index or `_id` raw: an `_id` with a newline and an escape byte is shown
+// with '?' for each (the line stays one line), and an `_id` or an index of 200 bytes is cut at 64 bytes and marked
+// truncated with its size. The ops are admitted and written plain with their index and `_id` intact. Mutants: the
+// `_id` logged as given; the index logged whole.
+TEST_F(FallbackLogTest, PreservingFallbackWarnIdPrintable)
+{
+    constexpr std::size_t BODY = 4000;
+    auto control = caseOp(false, BODY);
+    control.id = "001\nFORGED\x1b[0m";
+    auto longId = caseOp(false, BODY);
+    longId.id = std::string(200, 'z');
+    const std::string longIndexName = "wazuh-states-" + std::string(187, 'i');
+    auto longIndex = caseOp(false, BODY);
+    longIndex.index = longIndexName;
+    const auto controlScripted = encodedWire(ic::Op(control), retryPolicy(5));
+    const auto longScripted = encodedWire(ic::Op(longId), retryPolicy(5));
+    const auto longIndexScripted = encodedWire(ic::Op(longIndex), retryPolicy(5));
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c",
+                    {bucketSpec("ctl", 1u << 20, ic::Overflow::Kind::Reject, controlScripted - 1, 1),
+                     bucketSpec("long", 1u << 20, ic::Overflow::Kind::Reject, longScripted - 1, 1),
+                     bucketSpec("idx", 1u << 20, ic::Overflow::Kind::Reject, longIndexScripted - 1, 1)});
+    std::size_t dispatched = 0;
+
+    ASSERT_TRUE(c->writer("ctl")->submit(std::move(control)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(R"({"index":{"_index":"wazuh-states-a","_id":"001\nFORGED\u001b[0m"}})"),
+              std::string::npos)
+        << "written plain, the `_id` itself unchanged";
+    ASSERT_TRUE(c->writer("long")->submit(std::move(longId)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(std::string(R"("_id":")") + std::string(200, 'z') + "\""),
+              std::string::npos);
+    ASSERT_TRUE(c->writer("idx")->submit(std::move(longIndex)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(R"({"index":{"_index":")" + longIndexName + "\""), std::string::npos);
+    EXPECT_EQ(stats("ctl").preservingFallbacks, 1u);
+    EXPECT_EQ(stats("long").preservingFallbacks, 1u);
+    EXPECT_EQ(stats("idx").preservingFallbacks, 1u);
+
+    const auto warns = m_logs.atLeast(WARN, FALLBACK);
+    ASSERT_EQ(warns.size(), 3u) << m_logs.dump();
+    for (const auto& warn : warns)
+    {
+        for (const char byte : warn.text)
+        {
+            const auto value = static_cast<unsigned char>(byte);
+            EXPECT_FALSE(value < 0x20U || value == 0x7FU) << "a raw control byte in: " << warn.text;
+        }
+    }
+    EXPECT_NE(warns[0].text.find("'c/ctl'"), std::string::npos) << warns[0].text;
+    EXPECT_NE(warns[0].text.find("_id '001?FORGED?[0m')."), std::string::npos) << warns[0].text;
+    EXPECT_NE(warns[1].text.find("'c/long'"), std::string::npos) << warns[1].text;
+    EXPECT_NE(warns[1].text.find("_id '" + std::string(64, 'z') + "' (truncated, 200 bytes))."), std::string::npos)
+        << warns[1].text;
+    EXPECT_EQ(warns[1].text.find(std::string(65, 'z')), std::string::npos) << warns[1].text;
+    EXPECT_NE(warns[0].text.find("index 'wazuh-states-a', _id"), std::string::npos) << "a short index whole";
+    EXPECT_NE(warns[2].text.find("'c/idx'"), std::string::npos) << warns[2].text;
+    EXPECT_NE(warns[2].text.find("index '" + longIndexName.substr(0, 64) + "' (truncated, 200 bytes), _id '001_x')."),
+              std::string::npos)
+        << warns[2].text;
+    EXPECT_EQ(warns[2].text.find(longIndexName.substr(0, 65)), std::string::npos) << warns[2].text;
+    expectInvariants(stats("ctl"));
+    expectInvariants(stats("long"));
+    expectInvariants(stats("idx"));
+}
+
+// A full DropNewest bucket (a plain op held by the sink takes most of its quota) and an op that would be a fallback,
+// through submit, a tagged post and an untagged post (an op written plain is never staged, so all three reach
+// admit()): each is accepted and dropped (Dropped(QueueFull) on the ticket, droppedNewest + 1), preservingFallbacks
+// stays 0 and no fallback WARN is logged. Mutants: the fallback counted on a DropNewest drop; a plain op staged and
+// counted before the stripe flush drops it.
+TEST_F(FallbackLogTest, PreservingFallbackDroppedNewestNotCounted)
+{
+    constexpr std::size_t BODY = 4000;
+    const auto scripted = encodedWire(caseOp(false, BODY), retryPolicy(5));
+    const auto plainCharge = chargeOf(plainOf(caseOp(false, BODY)));
+    const auto quota = scripted - 1 + wr::RESULT_RESERVE; // The smallest quota bulk.maxBytes = scripted - 1 allows.
+    auto filler = plainOf(caseOp(false, BODY));
+    filler.id = "001_filler";
+    // The plain form alone fits the quota (it is not "never fits"), not next to the filler.
+    ASSERT_LE(plainCharge + wr::RESULT_RESERVE, quota);
+    ASSERT_GT(chargeOf(filler) + plainCharge + 2 * wr::RESULT_RESERVE, quota) << "the filler leaves no room";
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c", {bucketSpec("full", quota, ic::Overflow::Kind::DropNewest, scripted - 1, 1)});
+    auto writer = c->writer("full");
+    std::size_t dispatched = 0;
+    ASSERT_TRUE(writer->submit(std::move(filler)).accepted);
+    ASSERT_TRUE(sink->waitDispatched(++dispatched)); // Held: its charge stays.
+
+    const auto submit = writer->submit(caseOp(false, BODY));
+    ASSERT_TRUE(submit.accepted) << submit.reason;
+    const auto result = submit.ticket.wait(std::chrono::steady_clock::now() + 5s);
+    ASSERT_TRUE(result.ok()) << ic::toString(result.cause);
+    EXPECT_EQ(result.value.status, ic::Status::Dropped);
+    EXPECT_EQ(result.value.cause, ic::Cause::QueueFull);
+    auto tagged = caseOp(false, BODY);
+    tagged.tag = "agent-001";
+    EXPECT_TRUE(writer->post(std::move(tagged)).accepted);
+    // Untagged on an unordered DropNewest bucket: the staged path, whose flush would drop it after staging.
+    EXPECT_TRUE(writer->post(caseOp(false, BODY)).accepted);
+    ASSERT_TRUE(component::eventually([this] { return stats("full").droppedNewest == 3u; }, 5s))
+        << describe(stats("full"));
+    const auto s = stats("full");
+    EXPECT_EQ(s.droppedNewest, 3u) << describe(s);
+    EXPECT_EQ(s.preservingFallbacks, 0u) << "dropped, never admitted plain";
+    EXPECT_EQ(fallbackWarns(), 0u) << m_logs.dump();
+
+    auto batches = sink->take();
+    ASSERT_EQ(batches.size(), 1u);
+    ASSERT_EQ(batches[0].ops.size(), 1u);
+    m_path->resolve(batches[0].bucket, batches[0].ops[0], TestSink::ok());
+    EXPECT_FALSE(sink->waitDispatched(dispatched + 1, 100ms)) << "the dropped ops are never dispatched";
+    expectInvariants(stats("full"));
+}
+
+// A preserving op that fits as a script, answered by the node with a request-level 413 (one op) ⇒
+// Failed(PayloadTooLarge) with 413 after one request, never resent in its plain form (the fallback is decided at
+// admission only). Mutant: a plain resend after a 413.
+TEST_F(BulkTest, PreservingTooLargeFallsBackPlainNotAfter413)
+{
+    bulk_component::FakeIndexerOptions options;
+    options.recordBodies = true;
+    const auto a = startNode(bulk_component::BulkScript::tooLarge(), "green", options);
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {bucketSpec("b", 4u << 20, ic::Overflow::Kind::Reject, 0, 1)});
+    auto results = Results::create();
+    ASSERT_TRUE(c->writer("b")->submit(caseOp(false, 4000), results->callback(0)).accepted);
+    ASSERT_TRUE(results->waitTotal(1));
+    const auto result = results->result(0);
+    EXPECT_EQ(result->status, ic::Status::Failed);
+    EXPECT_EQ(result->cause, ic::Cause::PayloadTooLarge);
+    EXPECT_EQ(result->httpStatus, 413);
+    EXPECT_FALSE(component::eventually([&] { return a.bulk->answered() > 1; }, 200ms)) << "no replacement send";
+    std::size_t posts = 0;
+    for (const auto& request : a.fake->requests())
+    {
+        if (request.method == "POST")
+        {
+            ++posts;
+            EXPECT_EQ(request.body.rfind(R"({"update":)", 0), 0u) << request.body.substr(0, 120);
+            EXPECT_EQ(request.body.find(R"({"index":)"), std::string::npos);
+        }
+    }
+    EXPECT_EQ(posts, 1u);
+    EXPECT_EQ(stats("b").preservingFallbacks, 0u);
+    expectInvariants(stats("b"));
 }

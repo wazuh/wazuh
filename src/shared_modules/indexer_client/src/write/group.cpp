@@ -18,6 +18,7 @@
 #include <chrono>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -118,6 +119,51 @@ namespace indexer_client::detail::write
         }
     } // namespace
 
+    Outcome<Encoded>
+    encodeForAdmission(Op&& op, const ConflictPolicy& effective, const Bucket& bucket, HeadTable* heads, bool& plain)
+    {
+        plain = false;
+        const bool trustedBody = bucket.spec().trustedBodies;
+        const std::uint64_t maxWire = bucket.spec().bulk.maxBytes;
+        if (op.kind != Op::Kind::Index || op.mode.kind != WriteMode::Kind::ReplacePreserving)
+        {
+            return encode(std::move(op), effective, trustedBody, heads);
+        }
+        // An upper bound of the scripted size (the `_id` escaped at most 6 bytes per byte, each path at most 3 bytes
+        // per character plus its brackets, the fixed frames well under 512 bytes): at or below the cap it fits and
+        // the probe below is skipped, so only a large op pays for it.
+        std::uint64_t bound = op.body.size() + PRESERVE_SOURCE.size() + op.index.size() + 6 * op.id.size() + 512;
+        for (const auto& path : op.mode.preservedPaths)
+        {
+            bound += 3 * path.size() + 5;
+        }
+        if (bound <= maxWire)
+        {
+            return encode(std::move(op), effective, trustedBody, heads);
+        }
+
+        // The size probe: the same op with the smallest body. It validates everything but the body (an invalid op
+        // is left to encode(), which fails it as always) and, as the preserving lines carry the body once, gives the
+        // exact scripted size.
+        constexpr std::string_view PROBE_BODY = "{}";
+        std::string body = std::exchange(op.body, std::string(PROBE_BODY));
+        Op probe = op;
+        op.body = std::move(body);
+        const auto probed = encode(std::move(probe), effective, true);
+        if (!probed.ok() || probed.value.wire() - PROBE_BODY.size() + op.body.size() <= maxWire)
+        {
+            return encode(std::move(op), effective, trustedBody, heads);
+        }
+
+        // Too large as a script: the plain form, which validates the body as the original would. Whether it fits is
+        // the bucket's to say: one that does not fit bulk.maxBytes or the quota either is refused PayloadTooLarge as
+        // the scripted form would be, and the fallback is counted only once admitted.
+        op.mode = WriteMode {};
+        auto replaced = encode(std::move(op), effective, trustedBody, heads);
+        plain = replaced.ok();
+        return replaced;
+    }
+
     std::shared_ptr<GroupState>
     makeGroup(std::shared_ptr<ClientState> client, std::shared_ptr<Bucket> bucket, std::shared_ptr<WritePath> path)
     {
@@ -155,7 +201,8 @@ namespace indexer_client::detail::write
 
         // The effective conflict policy, exactly as submit.
         const ConflictPolicy effective = op.onConflict ? *op.onConflict : bucket->spec().onConflict;
-        auto outcome = encode(std::move(op), effective, bucket->spec().trustedBodies, &path->heads());
+        bool plain = false;
+        auto outcome = encodeForAdmission(std::move(op), effective, *bucket, &path->heads(), plain);
         if (!outcome.ok())
         {
             bucket->countInvalidArgument();
@@ -176,6 +223,10 @@ namespace indexer_client::detail::write
         {
             return refuse(*group, reservation.cause, refusalReason(reservation.cause));
         }
+        if (plain)
+        {
+            bucket->notePreservingFallback(op.index, op.id);
+        }
 
         // No ticket, no callback and no firstSubmit: enqueueGroup sets it (the age counts from the commit).
         auto state = std::make_shared<OpState>();
@@ -184,7 +235,7 @@ namespace indexer_client::detail::write
         state->cachedHead = outcome.value.cachedHead; // The write path's line, if any.
         state->body = std::move(outcome.value.body);
         state->reserveCharged = true;
-        state->conflictRetry = effective.kind == ConflictPolicy::Kind::Retry;
+        state->applyConflictPolicy(effective);
         state->tag = std::move(tag);
         state->hasKey = hasKey;
         state->keyHash = keyHash;

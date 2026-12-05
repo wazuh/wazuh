@@ -46,7 +46,7 @@ below. Status: **kept** = the module provides it; **superseded by D-n** = delibe
 | # | Requirement | Status |
 |---|---|---|
 | RF-1 | Ingest synchronizations from the 5 agent producers (syscollector, syscollector-VD, FIM, SCA, agent-info) across every `Mode` | kept |
-| RF-2 | Per-document Upsert/Delete with a mandatory `id` and optional external versioning (`version > 0` → versioned upsert) | kept |
+| RF-2 | Per-document Upsert/Delete with a mandatory `id` and optional external versioning (`version > 0` → versioned upsert, `version` 0 → unversioned upsert); a scripted upsert keeps the stored `wazuh.case`; an unversioned upsert too large for that form is written plain when its plain form fits (else refused) and replaces it, see [fallback](../../shared_modules/indexer_client/README.md#encoding-per-kind) | kept |
 | RF-3 | `ModuleFull` = delete-and-reindex per declared index; `ModuleDelta` = apply the delta | **superseded by D19** — no `ModuleFull`; a full resync is `Cleans` + `ModuleDelta` |
 | RF-4 | `DataClean`: per-index deletion on the agent's request — the ONLY cleanup path for `wazuh-states-vulnerabilities` | kept |
 | RF-5 | `DataContext`: session data for VD that is NEVER indexed | kept |
@@ -288,10 +288,21 @@ Sync I/O goes through `IndexerClientSyncAdapter` (`src/indexer/indexerClientSync
 - **Bucket spec** (`inventoryBucketSpec`): `bulk.maxBytes` = `indexer_sync_connector_max_bulk_size`;
   `quotaBytes = clamp(max(64 MiB, bulk + 2048 + 1 MiB), <= global quota)`, with the bulk clipped
   and a WARN when it does not fit; retry attempts/duration/delay from the `indexer_sync_max_retry_*`
-  options; overflow `Block` (2 s in production); 409 is success, except on the versioned upsert
-  (`IndexVersionedScript`), which carries its own `Retry` policy: `retry_on_conflict` =
-  `UPDATE_RETRY_ON_CONFLICT` (5) because a concurrent versioned upsert can hit a version conflict, so the update op retries on conflict; a 409 that survives it is requeued until the bucket's retry budget
-  fails the session; ambiguous 5xx is retried; not ordered.
+  options; overflow `Block` (2 s in production); 409 is success for deletes, but every upsert (plain `Index` and
+  `IndexVersionedScript`) overrides it per operation with `Retry`: each upsert is a scripted `update` that keeps the
+  stored `wazuh.case` (`PRESERVED_PATH`, `WriteMode::ReplacePreserving`), so a concurrent write of the same document
+  (a group or metadata by-query of the same agent, or a user editing the annotation) can make it answer 409.
+  `retry_on_conflict` = `UPDATE_RETRY_ON_CONFLICT` (5) retries inside the indexer; a 409 that survives it is requeued
+  by the client at most `CONFLICT_REQUEUE_CAP` (3) times, also bounded by `indexer_sync_max_retry_attempts`, the
+  bucket's retry duration (15 s by default and at most; a shorter configured duration lowers it) and the batch deadline (18 s at most; lowered with the retry duration: `clamp(d + 3 s, 5 s, 18 s)`), and then fails the session (`RetryExhausted`, `503`). Batch expiry is not `RetryExhausted`: it answers through the `Unavailable` path, the same `503` with the generic body and no `Retry-After`, counted under the `unavailable` failure suffix.
+  At the defaults that is at most 4 sends for consecutive surviving 409s, and a requeued operation holds its
+  worker's pending chunk for about 7 s of nominal backoff (varied by jitter and request time). Ambiguous 5xx is
+  retried; not ordered. The `agent-state` bucket (`POST /stats`, `POST /config`) keeps plain writes.
+  An unversioned upsert whose scripted form does not fit `indexer_sync_connector_max_bulk_size` while its plain form
+  fits is admitted as a plain `index` by the library; once applied, that write stores the incoming `wazuh.case` if the
+  document carries one and removes the stored one otherwise. It is counted per admission
+  in `indexer_client.bucket.inventory_sync_server.inventory.preserving_fallbacks` and reported by a rate-limited
+  WARN. A versioned upsert never falls back: it is refused (`DocumentRejected`).
 - **Chunks.** A worker stages adds in an open `Group`; before the add that would pass the per-worker
   cap (`chunkCap` = 0.8 * quota / (2 * (pipeline + lane workers)), defined in `indexer_client/chunking.hpp` and shared with the
   vulnerability scanner) the chunk is committed. At most one
@@ -341,7 +352,7 @@ Sync I/O goes through `IndexerClientSyncAdapter` (`src/indexer/indexerClientSync
 - **Health.** `IClient::health().anyUsable()` gates `/stateful`, `/stats`, `/config` and the deletion, and drives the
   heartbeat's availability transitions log. A `post` the bucket refuses (`QueueFull`, `Unavailable`, closing)
   answers `503` with a throttled log per cause; `/stats` and `/config` still have no `sync.requests.total.*`.
-- **Metrics.** The 52 metrics of each bucket (`…inventory.*` and `…agent_state.*`; the name is sanitized, `-` → `_`)
+- **Metrics.** The 53 metrics of each bucket (`…inventory.*` and `…agent_state.*`; the name is sanitized, `-` → `_`)
   are published by pull in the module's `GET /metrics`;
   `sync.indexer.bulk.*` come from the bucket (0 again if the Client is rebuilt) and
   `sync.indexer.conflict.retries` from the process-wide query metrics.
@@ -446,7 +457,7 @@ lock: two requests of the same agent traverse the same FIFO. Sessions classify i
   invalid operations (a bad enum is a `400` BEFORE anything is staged), skipping per-document
   problems with a WARN (a bad document never fails the request), building
   `_id = {cluster}_{agent}_{id}` (skipped when that exceeds the indexer's 512-byte limit — D27 — or when the agent's part is not valid UTF-8 — D36), overlaying authoritative `wazuh.*` fields so a payload cannot
-  impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0`.
+  impersonate another agent (a non-object value in the way is replaced, never thrown on — D29), and using the versioned-upsert form when `version > 0` (a `version` of 0 is an unversioned upsert, also a scripted update). An upsert keeps the stored `wazuh.case` when it is written as a scripted update; an unversioned upsert too large for that form is written plain, when its plain form fits (else refused), by the [indexer client fallback](../../shared_modules/indexer_client/README.md#encoding-per-kind) and replaces it, and a versioned upsert with an older version changes nothing at all. An agent must not send `wazuh.case`; if it does, it is kept as sent: stored whenever the stored document has no `wazuh.case` (on create, or later for a document written before or whose annotation was removed) and the write is applied, and preserved from then on like a user annotation under the same rules.
   An upsert whose `data` has a dotted member name that would expand into `wazuh.*` is skipped before
   the overlay (`common/jsonMemberNames.hpp`): the overlay rewrites the nested `wazuh.agent.id` only, a
   literal `"wazuh.agent.id"` (or `"agent.id"` inside `wazuh`) is a different key to nlohmann and survives
@@ -854,7 +865,7 @@ resurrect it.
 
 | `Start.mode` | Payload | Semantics |
 |---|---|---|
-| `ModuleDelta` | `SyncData` | apply the delta (upserts/deletes, optional versioning) |
+| `ModuleDelta` | `SyncData` | apply the delta (upserts/deletes, optional versioning; a scripted upsert keeps the stored `wazuh.case`; see the [fallback](../../shared_modules/indexer_client/README.md#encoding-per-kind) for the over-size case) |
 | `ModuleDelta` | `Cleans` | per-index cleanup — routed by PAYLOAD, the mode is non-significant here (D6) |
 | `ModuleCheck` | `ChecksumModule` | checksum-of-checksums verification, single attempt (D16) |
 | `MetadataDelta` / `MetadataCheck` / `GroupDelta` / `GroupCheck` | absent (`NONE`) | agent-info metadata/groups update or check-repair across the agent's documents |
