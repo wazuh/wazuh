@@ -9,7 +9,7 @@ import logging
 import os.path
 import shutil
 import zlib
-from asyncio import wait_for
+from asyncio import get_running_loop, wait_for
 from collections import defaultdict
 from functools import partial
 from operator import eq
@@ -388,7 +388,8 @@ async def async_decompress_files(zip_path, ko_files_name="files_metadata.json"):
     zip_dir : str
         Full path to unzipped directory.
     """
-    return decompress_files(zip_path, ko_files_name)
+    # In a thread: an archive may hold up to `max_zip_size` and the event loop serves every other node meanwhile.
+    return await get_running_loop().run_in_executor(None, decompress_files, zip_path, ko_files_name)
 
 
 def decompress_to_file(content, full_path, max_size):

@@ -785,17 +785,6 @@ def test_handler_data_received_payload_limit_warning():
         handler.transport.close.assert_called_once()
 
 
-def test_handler_receive_str_ko():
-    """Test if the proper error message is returned when requested size exceeds the maximum limit."""
-    handler = cluster_common.Handler(fernet_key, cluster_items)
-
-    requested_size = str(cluster_common.MAX_TOTAL_SIZE + 1).encode()
-    reply, name = handler.receive_str(requested_size)
-
-    assert reply == b"error"
-    assert name == b"Requested size exceeds maximum allowed limit"
-
-
 def test_handler_msg_parse_updated():
     """Test to validate parsing with struct pack according to the Handler requirements."""
     handler = cluster_common.Handler(fernet_key, cluster_items)
@@ -973,6 +962,15 @@ async def test_handler_send_string():
             logger_mock.assert_called_once_with(
                 'There was an error while trying to send a string: Error 3020 - Timeout sending request',
                 exc_info=False)
+
+    # The peer refusing the string: send_request() returns the error, it does not raise it
+    refusal = exception.WazuhClusterError(3000, extra_message="Requested size exceeds maximum allowed limit")
+    with patch('wazuh.core.cluster.common.Handler.send_request', return_value=refusal) as send_request_mock:
+        with patch.object(logging.getLogger("wazuh"), "error") as logger_mock:
+            result = await handler.send_string(b"something")
+    assert result.startswith(b'Error 3000') and b"Requested size exceeds maximum allowed limit" in result
+    logger_mock.assert_called_once()
+    assert [call.kwargs['command'] for call in send_request_mock.call_args_list] == [b'new_str', b'err_str']
 
 
 def test_handler_get_manager():
@@ -1669,8 +1667,167 @@ def test_handler_receive_str_ko():
     handler = cluster_common.Handler(fernet_key, cluster_items)
 
     reply, name = handler.receive_str(str(cluster_common.MAX_TOTAL_SIZE + 1).encode())
-    assert reply == b"error"
+    # `err`, the command the sender takes as a refusal
+    assert reply == b"err"
     assert name == b"Requested size exceeds maximum allowed limit"
+    assert handler.in_str == {}
+
+
+def test_handler_receive_str_limit():
+    """Past the limit of strings in progress, the oldest one makes room for the new one."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+
+    with patch('wazuh.core.cluster.common.MAX_INCOMING_STRINGS', 3):
+        names = [handler.receive_str(b"10")[1] for _ in range(3)]
+        assert list(handler.in_str) == names
+
+        reply, newest = handler.receive_str(b"10")
+        assert reply == b"ok"
+        assert list(handler.in_str) == names[1:] + [newest]
+
+
+@pytest.fixture
+def cluster_dir(tmp_path):
+    """A queue/cluster directory of its own for the handlers that receive files."""
+    directory = tmp_path / "queue" / "cluster"
+    directory.mkdir(parents=True)
+    with patch('wazuh.core.cluster.common.common.WAZUH_PATH', str(tmp_path)), \
+            patch('wazuh.core.cluster.common._ALLOWED_PREFIXES', (str(directory),)), \
+            patch('wazuh.core.cluster.common._incoming_file_paths', set()):
+        yield directory
+
+
+def test_handler_end_file_wrong_checksum_removes_the_file(cluster_dir):
+    """A file whose checksum does not match is closed and removed, and its path can be received again."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+    name = b"/queue/cluster/node/archive.zip"
+    (cluster_dir / "node").mkdir()
+
+    assert handler.receive_file(name)[0] == b"ok "
+    assert handler.update_file(name + b" content") == (b"ok", b"File updated")
+    descriptor = handler.in_file[name]["fd"]
+
+    assert handler.end_file(name + b" not the checksum")[0] == b"err"
+    assert descriptor.closed
+    assert not (cluster_dir / "node" / "archive.zip").exists()
+    assert handler.in_file == {} and handler.received_files == set()
+    assert cluster_common._incoming_file_paths == set()
+
+    # And a transfer that ends well keeps the file
+    assert handler.receive_file(name)[0] == b"ok "
+    handler.update_file(name + b" content")
+    assert handler.end_file(name + b" " + hashlib.sha256(b"content").digest())[0] == b"ok"
+    assert (cluster_dir / "node" / "archive.zip").read_bytes() == b"content"
+    assert handler.received_files == {str(cluster_dir / "node" / "archive.zip")}
+    # The path stays taken until a command claims the file
+    assert cluster_common._incoming_file_paths == {str(cluster_dir / "node" / "archive.zip")}
+
+
+def test_handler_receive_file_one_transfer_per_path(cluster_dir):
+    """A path being received is not opened by another connection, which would empty it under the transfer."""
+    first = cluster_common.Handler(fernet_key, cluster_items)
+    second = cluster_common.Handler(fernet_key, cluster_items)
+    name = b"/queue/cluster/archive.zip"
+
+    assert first.receive_file(name)[0] == b"ok "
+    first.update_file(name + b" content")
+    first.in_file[name]["fd"].flush()
+
+    assert second.receive_file(name) == (b"err", b"File is already being received")
+    assert second.in_file == {}
+    assert (cluster_dir / "archive.zip").read_bytes() == b"content"
+
+    # The same name again on the same connection starts the transfer over
+    previous = first.in_file[name]["fd"]
+    assert first.receive_file(name)[0] == b"ok "
+    assert previous.closed
+    assert (cluster_dir / "archive.zip").read_bytes() == b""
+
+    # Received whole and not claimed yet, the file still belongs to the first connection: another one that
+    # opened the path would have its file removed when the first connection is lost.
+    first.update_file(name + b" whole")
+    assert first.end_file(name + b" " + hashlib.sha256(b"whole").digest())[0] == b"ok"
+    assert second.receive_file(name) == (b"err", b"File is already being received")
+    assert (cluster_dir / "archive.zip").read_bytes() == b"whole"
+
+    # The connection that holds it may send it again
+    assert first.receive_file(name)[0] == b"ok "
+    assert first.received_files == set()
+    assert first.end_file(name + b" " + hashlib.sha256(b"").digest())[0] == b"ok"
+
+    # Once the first connection is lost, the path is free for anyone, and losing it removes nothing of theirs
+    first.discard_incoming_transfers()
+    assert not (cluster_dir / "archive.zip").exists()
+    assert second.receive_file(name)[0] == b"ok "
+    second.update_file(name + b" theirs")
+    first.discard_incoming_transfers()
+    assert second.end_file(name + b" " + hashlib.sha256(b"theirs").digest())[0] == b"ok"
+    assert (cluster_dir / "archive.zip").read_bytes() == b"theirs"
+    second.discard_incoming_transfers()
+
+
+def test_handler_receive_file_limit(cluster_dir):
+    """Past the limit of files in progress, the oldest one is given up to make room for the new one."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+
+    with patch('wazuh.core.cluster.common.MAX_INCOMING_FILES', 2):
+        for name in (b"/queue/cluster/a", b"/queue/cluster/b"):
+            assert handler.receive_file(name)[0] == b"ok "
+        oldest = handler.in_file[b"/queue/cluster/a"]["fd"]
+
+        assert handler.receive_file(b"/queue/cluster/c")[0] == b"ok "
+
+    assert list(handler.in_file) == [b"/queue/cluster/b", b"/queue/cluster/c"]
+    assert oldest.closed
+    assert not (cluster_dir / "a").exists()
+    assert cluster_common._incoming_file_paths == {str(cluster_dir / "b"), str(cluster_dir / "c")}
+    handler.discard_incoming_transfers()
+
+
+def test_handler_discard_incoming_transfers(cluster_dir):
+    """A lost connection leaves no descriptor open, no partial file, no path taken and no string."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+    names = (b"/queue/cluster/a", b"/queue/cluster/b")
+    for name in names:
+        assert handler.receive_file(name)[0] == b"ok "
+        handler.update_file(name + b" partial")
+    descriptors = [handler.in_file[name]["fd"] for name in names]
+    handler.receive_str(b"10")
+    handler.received_files.add(str(cluster_dir / "complete"))
+
+    handler.discard_incoming_transfers()
+
+    assert all(descriptor.closed for descriptor in descriptors)
+    assert list(cluster_dir.iterdir()) == []
+    assert handler.in_file == {} and handler.in_str == {} and handler.received_files == set()
+    assert cluster_common._incoming_file_paths == set()
+
+    # Nothing left to do a second time
+    handler.discard_incoming_transfers()
+
+
+def test_handler_discard_incoming_transfers_removes_unclaimed_files(cluster_dir):
+    """A file received whole that no command claimed before the connection was lost is removed too."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+    name = b"/queue/cluster/complete.zip"
+    assert handler.receive_file(name)[0] == b"ok "
+    handler.update_file(name + b" content")
+    assert handler.end_file(name + b" " + hashlib.sha256(b"content").digest())[0] == b"ok"
+    assert (cluster_dir / "complete.zip").exists()
+
+    handler.discard_incoming_transfers()
+
+    assert not (cluster_dir / "complete.zip").exists()
+    assert handler.received_files == set()
+
+
+def test_handler_unknown_transfer_is_answered_not_raised():
+    """A chunk or an end for a transfer that is not in progress (given up, or never started) is an `err` answer."""
+    handler = cluster_common.Handler(fernet_key, cluster_items)
+
+    assert handler.update_file(b"/queue/cluster/gone data") == (b"err", b"File is not being received")
+    assert handler.end_file(b"/queue/cluster/gone checksum") == (b"err", b"File is not being received")
+    assert handler.str_upd(b"12345 data") == (b"err", b"String is not being received")
 
 
 def test_handler_str_upd():
@@ -1956,12 +2113,14 @@ def test_wazuh_common_end_receiving_file_ok(logger_mock, wazuh_common_mock):
     with patch('wazuh.core.cluster.common.WazuhCommon.get_logger'):
         wazuh_common.sync_tasks = {'task_ID': file_task}
         wazuh_common.received_files = {received}
+        cluster_common._incoming_file_paths.add(received)
         # Use a path within queue/cluster to pass validation
         assert wazuh_common.end_receiving_file("task_ID queue/cluster/filepath") == (b'ok', b'File correctly received')
         assert isinstance(wazuh_common.sync_tasks["task_ID"], cluster_common.ReceiveFileTask)
         assert wazuh_common.sync_tasks["task_ID"].filename == received
-        # The path can be claimed once
+        # The path can be claimed once, and claiming it frees the path for another transfer
         assert wazuh_common.received_files == set()
+        assert received not in cluster_common._incoming_file_paths
 
 
 @pytest.mark.parametrize('filename', ['queue/cluster/c-internal.sock', 'queue/cluster/other-node/integrity.zip'])

@@ -187,6 +187,15 @@ constants of `framework/wazuh/core/cluster/`, not configuration:
 | Size of one frame of a divided message (senders use 5 MiB) | 10 MiB | error 3063, the connection is closed |
 | Divided message before the peer proved the key (a whole message of it decrypted) | none accepted | error 3063, the connection is closed at the first frame header |
 | Size of any frame before the peer proved the key (the hello is a single small frame) | 10 MiB | error 3063, the connection is closed at the frame header |
+| Files one connection is sending at once | 8 | the oldest one still in progress is given up (closed and removed) to make room for the new one |
+| Long strings one connection is sending at once (DAPI answers and sync data travel as strings) | 256 | the oldest one still in progress is dropped to make room for the new one |
+| Transfers holding one file path | 1 | a path another connection is still receiving, or has received and not used yet, is refused (`File is already being received`); the same name again on the same connection starts that transfer over |
+
+A file whose checksum does not match is removed, and when a connection is lost the files and strings
+it had not finished are discarded: their descriptors are closed and the partial files removed, and so
+is a file received whole that no command had claimed yet. Each discard is logged at debug level. A
+chunk for a transfer that is no longer in progress is answered with an error (`File is not being
+received`, `String is not being received`).
 
 ### What this does not provide
 
