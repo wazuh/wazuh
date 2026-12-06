@@ -121,14 +121,15 @@ int wm_syscollector_read(const OS_XML *xml, XML_NODE node, wmodule *module) {
             merror(XML_ELEMNULL);
             return OS_INVALID;
         } else if (!strcmp(node[i]->element, XML_INTERVAL)) {
-            if (!node[i]->content || !strlen(node[i]->content)) {
+            const char *content = node[i]->content;
+            if (!content || *content < '0' || *content > '9') {
                 merror("Invalid interval at module '%s'", WM_SYS_CONTEXT.name);
                 return OS_INVALID;
             }
             char *endptr;
-            unsigned long long interval = strtoull(node[i]->content, &endptr, 0);
+            unsigned long long interval = strtoull(content, &endptr, 10);
 
-            if (interval == 0 || interval >= UINT_MAX) {
+            if (interval == 0 || interval >= UINT_MAX || (*endptr && endptr[1])) {
                 merror("Invalid interval at module '%s'", WM_SYS_CONTEXT.name);
                 return OS_INVALID;
             }
