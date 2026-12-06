@@ -33,8 +33,8 @@ Enable or disable the Syscollector module.
 How frequently the module performs inventory scans.
 
 - **Default value:** `1h`
-- **Allowed values:** Positive time period up to `4294967294` seconds; `0` and larger values are rejected
-- **Note:** Accepts time suffixes: `s` (seconds), `m` (minutes), `h` (hours), `d` (days)
+- **Allowed values:** Positive decimal integer with an optional single suffix, up to `4294967294` seconds after conversion
+- **Note:** The supported suffixes are `s` (seconds), `m` (minutes), `h` (hours), and `d` (days). A value without a suffix is in seconds. Leading zeros do not affect the numeric base, so `010m` means ten minutes.
 
 #### scan_on_start
 

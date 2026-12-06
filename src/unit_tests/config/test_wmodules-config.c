@@ -6,6 +6,7 @@
  * Foundation.
  */
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <setjmp.h>
@@ -214,6 +215,62 @@ static void test_Read_WModule_syscollector_warns_without_agent_cfg(void **state)
     OS_ClearXML(&xml);
 }
 
+static int read_syscollector_interval(char *content, wm_sys_t *config) {
+    xml_node interval_node = {.element = "interval", .content = content};
+    xml_node *nodes[] = {&interval_node, NULL};
+    OS_XML xml = {0};
+    wmodule module = {.data = config};
+
+    return wm_syscollector_read(&xml, nodes, &module);
+}
+
+static void test_syscollector_interval_valid(void **state) {
+    const struct {
+        char *content;
+        unsigned int seconds;
+    } cases[] = {
+        {"09", 9},
+        {"0100", 100},
+        {"010m", 600},
+        {"9", 9},
+        {"10s", 10},
+        {"1h", 3600},
+        {"1d", 86400},
+        {"4294967294", UINT_MAX - 1},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        wm_sys_t config = {0};
+
+        assert_int_equal(read_syscollector_interval(cases[i].content, &config), 0);
+        assert_int_equal(config.interval, cases[i].seconds);
+    }
+}
+
+static void test_syscollector_interval_invalid(void **state) {
+    char *cases[] = {
+        NULL,
+        "",
+        "0",
+        "0x10",
+        "100mxyz",
+        "1ms",
+        "1w",
+        "-1",
+        "-18446744073709551615",
+        "4294967295",
+        "49711d",
+        "18446744073709551616",
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        wm_sys_t config = {0};
+
+        expect_string(__wrap__merror, formatted_msg, "Invalid interval at module 'syscollector'");
+        assert_int_equal(read_syscollector_interval(cases[i], &config), OS_INVALID);
+    }
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_Test_WModule_syscollector_no_warning, teardown_conf_file),
@@ -225,6 +282,8 @@ int main(void) {
         cmocka_unit_test_teardown(test_Test_WModule_sca_error_uses_program_tag, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_sca_agent_policy_path_no_warning, teardown_conf_file),
         cmocka_unit_test(test_Read_WModule_syscollector_warns_without_agent_cfg),
+        cmocka_unit_test(test_syscollector_interval_valid),
+        cmocka_unit_test(test_syscollector_interval_invalid),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }
