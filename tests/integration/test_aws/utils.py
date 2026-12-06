@@ -15,6 +15,8 @@ from os.path import join, dirname, realpath
 TEMPLATE_DIR = 'configuration_template'
 TEST_CASES_DIR = 'test_cases'
 WAZUH_MODULES_DEBUG = 'wazuh_modules.debug'
+# Printed by wodles/aws/services/cloudwatchlogs.py right before it deletes the stream
+REMOVE_LOG_STREAM = r'.*DEBUG: Removing log stream ".+" from log group ".+"'
 
 # DICTS
 ERROR_MESSAGE = {
@@ -42,7 +44,8 @@ ERROR_MESSAGE = {
                                        "did not process the expected amount of logs",
     "failed_sqs_message_retrieval": "The AWS module did not retrieve the expected message from the SQS Queue",
     "failed_message_handling": "The AWS module did not handle the expected message",
-    "file_not_removed": "The AWS did not show the expected removed file from S3 message"
+    "file_not_removed": "The AWS did not show the expected removed file from S3 message",
+    "log_stream_not_removed": "The AWS module did not show the expected log stream removal message"
 }
 
 TIMEOUT = {
