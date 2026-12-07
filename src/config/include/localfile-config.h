@@ -245,7 +245,7 @@ typedef struct _logreader {
     unsigned int age;
     char *age_str;
     char mysql_last_time[36];  ///< Timestamp of the last mysql_log entry, for the lines in the same second
-    bool delayed;              ///< The last read pass was refused a queue slot: lines may be waiting in the file
+    bool delayed;              ///< A read pass was refused a queue slot and none reached the end since: lines may be waiting
 
     void *(*read)(struct _logreader *lf, int *rc, int drop_it);
 

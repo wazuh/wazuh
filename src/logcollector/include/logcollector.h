@@ -37,6 +37,7 @@
 #define OS_LOGCOLLECTOR_JSON_PATH   "path"
 #define OS_LOGCOLLECTOR_JSON_HASH   "hash"
 #define OS_LOGCOLLECTOR_JSON_OFFSET "offset"
+#define OS_LOGCOLLECTOR_JSON_DELAYED "delayed"
 
 #include "config.h"
 #include "localfile-config.h"
@@ -279,7 +280,7 @@ typedef struct w_lc_slot_t
     w_msg_queue_t * queue;           ///< Agent queue of the reader's targets. NULL if the reader has no agent target: never gated
     bool held;                       ///< A slot is reserved and not pushed yet
     bool refused;                    ///< The reader was refused a slot during this pass
-    bool * delayed;                  ///< Flag of the file, set on release if the pass was refused. NULL if the slot is not tied to a file
+    bool * delayed;                  ///< Flag of the file, set on release if the pass was refused and never cleared here. NULL if the slot is not tied to a file
 } w_lc_slot_t;
 
 /* Hash table of queues */
@@ -312,6 +313,7 @@ typedef struct file_status
     os_sha1 hash;        ///< Content file SHA1 hash
     int64_t head_offset; ///< Bytes covered by head_hash, up to FILE_HEAD_SIZE
     os_sha1 head_hash;   ///< SHA1 hash of the first head_offset bytes
+    bool delayed;        ///< Lines may be waiting in the file: a pass was refused a queue slot and none reached the end since
 } os_file_status_t;
 
 extern w_input_range_t* w_input_threads_range;
@@ -341,8 +343,8 @@ void w_lc_slot_init(w_lc_slot_t * slot, logreader * lf);
 bool w_lc_slot_take(w_lc_slot_t * slot);
 
 /**
- * @brief Give back the slot if the reader still holds it, and record on the file whether this pass was refused.
- * Call once at the reader's exit
+ * @brief Give back the slot if the reader still holds it, and mark the file as delayed if this pass was refused.
+ * The mark stays until a pass reaches the end of the file. Call once at the reader's exit
  */
 void w_lc_slot_release(w_lc_slot_t * slot);
 
@@ -367,18 +369,32 @@ void w_input_room_signal(void);
  */
 void w_input_wait(unsigned int seconds, unsigned long generation);
 
+/* Why a file is left while its reader was delayed */
+typedef enum w_lc_unread_reason_t
+{
+    W_LC_UNREAD_ROTATED,             ///< The path holds another file now
+    W_LC_UNREAD_TRUNCATED,           ///< The file shrank
+    W_LC_UNREAD_REMOVED,             ///< The file is gone or can no longer be opened
+    W_LC_UNREAD_NEXT_DATE,           ///< The location carries a date and the day changed
+    W_LC_UNREAD_READ_ERROR           ///< A read error sent the reader to the end of the file
+} w_lc_unread_reason_t;
+
 /**
- * @brief Warn about the bytes of a file that were not read when it was rotated or truncated
+ * @brief Warn that a file is left with lines of it not read
  *
- * Warns only if the reader of the file was delayed, that is refused a slot in its last pass: bytes left by a reader
- * that was not held back are lost as they always were, and stay silent. Clears the delay of the file.
+ * Warns only if the reader of the file was delayed, that is refused a slot and not at the end of the file since: lines
+ * left by a reader that was not held back are lost as they always were, and stay silent. Clears the delay of the file.
  *
- * @param lf File that was rotated or truncated.
- * @param size Size of the file when it was left. Negative if unknown.
+ * With a rotation the size is the one of the file that was left: nothing is reported if it does not exceed the position.
+ * With a truncation the size is the last one seen, which can be stale: the warning does not depend on it, and gives the
+ * count, as a minimum, only if it exceeds the position. Other reasons give no count.
+ *
+ * @param lf File that was left.
+ * @param reason Why it was left.
+ * @param size Size of the file. Negative if unknown.
  * @param position Offset the reader reached. Negative if unknown.
- * @param truncated true for a truncation, false for a rotation.
  */
-void w_lc_warn_unread(logreader * lf, int64_t size, int64_t position, bool truncated);
+void w_lc_warn_unread(logreader * lf, w_lc_unread_reason_t reason, int64_t size, int64_t position);
 
 /* Push message into the queue */
 int w_msg_queue_push(

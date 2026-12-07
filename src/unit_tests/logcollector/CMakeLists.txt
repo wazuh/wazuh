@@ -38,7 +38,7 @@ if(${TARGET} STREQUAL "winagent")
 
     list(APPEND logcollector_names "test_read_ucs2")
     list(APPEND logcollector_flags "-Wl,--wrap,can_read -Wl,--wrap,w_get_hash_context -Wl,--wrap,w_update_file_status \
-                                    -Wl,--wrap,w_msg_hash_queues_push -Wl,--wrap=syscom_dispatch \
+                                    -Wl,--wrap,w_msg_hash_queues_push -Wl,--wrap,w_msg_hash_queues_push_slot -Wl,--wrap=syscom_dispatch \
                                     -Wl,--wrap=Start_win32_Syscheck -Wl,--wrap=is_fim_shutdown -Wl,--wrap,_merror")
 else()
     list(APPEND logcollector_names "test_logcollector")
@@ -56,7 +56,8 @@ else()
                                     -Wl,--wrap,cJSON_AddItemToObject -Wl,--wrap,wpclose -Wl,--wrap,kill \
                                     -Wl,--wrap,so_get_function_sym -Wl,--wrap,so_get_module_handle -Wl,--wrap,popen \
                                     -Wl,--wrap,rename -Wl,--wrap,unlink -Wl,--wrap,getpid -Wl,--wrap,FOREVER -Wl,--wrap,w_time_delay \
-                                    -Wl,--wrap,CreateThread ${DEBUG_OP_WRAPPERS} \
+                                    -Wl,--wrap,CreateThread -Wl,--wrap,cJSON_AddBoolToObject \
+                                    -Wl,--wrap,pthread_condattr_setclock -Wl,--wrap,w_fopen_vetted_follow ${DEBUG_OP_WRAPPERS} \
                                     ${HASH_OP_WRAPPERS}")
 
     list(APPEND logcollector_names "test_read_multiline_regex")

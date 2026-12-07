@@ -101,7 +101,10 @@ bool __wrap_w_lc_slot_take(w_lc_slot_t * slot) {
 }
 
 void __wrap_w_lc_slot_release(w_lc_slot_t * slot) {
-    *slot->delayed = slot->refused;
+    if (slot->refused) {
+        *slot->delayed = true;
+    }
+
     slot->held = false;
     slot_releases++;
 }
@@ -1097,7 +1100,7 @@ void test_drop_it_does_not_take_slot(void ** state) {
     logreader lf = { .file = "test", .linecount = 1 };
     int rc;
 
-    // A pass that was not refused clears the delay left by an earlier one
+    // A pass that was not refused leaves the delay of an earlier one: only reaching the end of the file clears it
     lf.delayed = true;
     maximum_lines = 0;
     slot_takes_left = 0;
@@ -1126,7 +1129,7 @@ void test_drop_it_does_not_take_slot(void ** state) {
     read_multiline(&lf, &rc, 1);
 
     assert_int_equal(slot_releases, 1);
-    assert_false(lf.delayed);
+    assert_true(lf.delayed);
 }
 
 int main(void) {
