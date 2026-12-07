@@ -907,19 +907,32 @@ unread result leaves it until a later result or its expiry). Limits an operator 
   resend loses what was kept.
 - An annotation written or edited less than one index refresh interval before the clean, or after the capture read it,
   is not the one restored; an item deleted less than a refresh interval before the clean may still be captured.
-- An annotation the user removes can come back only if a clean failed and left the document in place (or the result of
-  a restore was never read), the document is then deleted and created again within the hour, and the next clean's
-  capture completes.
+- An annotation the user removes can come back when the node still holds an entry for a document that exists again:
+  a clean failed and left the document in place, the result of a restore was never read, or the resend reached another
+  node. The old value is then restored when a later resend on the node that holds the entry creates the document before
+  the entry expires. A later clean of that index drops the carried entry only when its own capture stops early or skips
+  a value and the clean goes on to its delete; a complete capture, a failed one and a missing index keep it (a complete
+  capture keeps the carried entries it did not read again, which is what lets a retried clean restore).
 - A clean's delete that the manager stopped waiting for can still remove a document that was already sent again; a write
   that the manager stopped waiting for can still be applied after a later clean and create the document with an older
   annotation.
-- An empty `wazuh.case` object and an incomplete capture (its time, the cap, an oversized value or page — which also gives
-  up what was kept from an earlier attempt for that index) leave values unrestored.
+- An empty `wazuh.case` object is not captured. A capture that stops early (its time, the cap, an oversized page, a
+  hit it cannot use, a request answered with 400 or 405) keeps what it kept up to there (the usable hits of a page with
+  an unusable one included), gives up what was kept from an earlier attempt for that index, and leaves the rest
+  unrestored; the delete of that index is then attempted. A value over 64 KiB is skipped, the walk goes on, and the
+  entries carried for that index are given up too. After a time cut or a full stash the later indices of the clean are
+  not captured: each gives up its carried entries and has its delete attempted unless an earlier delete failed. A missing
+  index is an empty capture. Every open and page has one counted attempt: an answered refusal or failure fails the clean
+  (400, 405 and the cutoff aside); an attempt that reached no node may fail over, and only a 429 is sent again, within
+  the retry duration (half the time left at the capture's start) and the cutoff.
+- A 401 or 403 that arrives at the very moment the capture's time runs out is not seen: the capture counts as cut by
+  time and the delete is attempted with what was read.
 - The indexer must accept a point-in-time search sorted by `_shard_doc` (OpenSearch 3.3 or later; the wazuh-indexer 5.x
   is built on such a version). A node that rejects the request (OpenSearch 2.19 answers 400; a 400 or a 405 is taken as
-  a rejection) makes the clean delete without keeping annotations and count
+  a rejection) makes the clean delete with what was read before the rejection (nothing, when the first request is the one rejected) and count
   `sync.case_stash.captures.incomplete.rejected`.
-- `wazuh.case` must be indexed (a mapping that does not index it captures nothing) and each state alias must have one
+- The capture selects documents with an `exists` query on `wazuh.case`: the mapping must make it match every shape of
+  annotation in use (object, scalar, array); what it does not match is not captured. Each state alias must have one
   backing index; the manager's indexer role must allow point in time on the annotable state indices, or the clean fails
   and the agent retries it (`wazuh-states-vulnerabilities` is cleaned without a capture).
 - A document that does not fit with its annotation is retried without it (counted and warned): it stays a scripted

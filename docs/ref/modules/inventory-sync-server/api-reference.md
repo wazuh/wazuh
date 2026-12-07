@@ -347,17 +347,32 @@ same documents (a full resync) keeps it, within these limits:
 - **Indexer refresh.** An annotation written or edited less than one index refresh interval before the clean, or after the
   clean read it, is not the one restored; an item deleted less than a refresh interval before the clean may still be read
   and kept.
-- **A removed annotation can come back** only in this sequence: a clean failed and left the document in place (or the
-  result of a restore was never read), the user removes the annotation, the document is then deleted and created again
-  within the hour, and the next clean's read completes.
+- **A removed annotation can come back** when the node still holds the value kept by an earlier clean while the document
+  exists again: a clean failed and left the document in place, the result of a restore was never read, or the document
+  was sent again through another node of the cluster. If the user then removes the annotation, the old value is restored
+  when a later resend on the node that holds it creates the document within the hour of the clean that kept it. A later
+  clean of that index gives the held value up only when its own read stops early or skips a value and the clean goes on
+  to its delete; a read that completes, a read that fails, or an index that does not exist leaves the value held.
 - **A late delete.** A clean's delete that the manager stopped waiting for can still be applied by the indexer and remove a
   document that was already sent again.
 - **A late write.** A write that the manager stopped waiting for can still be applied after a later clean and create the
   document with an older annotation.
-- **Incomplete reads.** A read that hits a limit (its time, the 64 MiB cap, an oversized value or page) keeps nothing for
-  that index and gives up what was kept from an earlier clean of it; those values are not restored.
-- **Mapping and permissions.** `wazuh.case` must be indexed (a mapping that does not index it keeps nothing) and each state
-  alias must have one backing index. The manager's indexer role must allow point in time on the state indices that can
+- **Incomplete reads.** A read stops early when it runs out of time, the 64 MiB store fills, a page of results is too
+  large, a result cannot be used, or the indexer answers the request with a `400` or a `405` (as an OpenSearch older
+  than 3.3 does for this search). The clean then attempts the delete of that index: the annotations kept up to there
+  stay kept (from a page with a result that cannot be used, the usable ones), the ones not reached are not restored, and
+  what an earlier clean of that index had kept is given up. A value over 64 KiB is skipped and the read goes on; what an
+  earlier clean kept for that index is given up as well. After a read ran out of time or filled the store, the
+  following indices of the same clean are not read: each gives up what an earlier clean kept for it and has its delete
+  attempted, unless an earlier delete failed. An index that does not exist is read as empty, and its delete is attempted
+  as before. A delete can still fail after any of these; the clean then fails as it always did.
+- **A denial at the cutoff.** A `401` or `403` that arrives at the very moment the read's time runs out is not seen: the
+  read counts as cut by time and the clean attempts the delete with what it had read.
+- **Indexer version, mapping and permissions.** The read is a point-in-time search sorted by `_shard_doc`, which needs
+  OpenSearch 3.3 or later (an older node answers `400` to it, which is handled as an incomplete read: the clean attempts
+  the delete without keeping annotations). It selects documents with an `exists` query on `wazuh.case`, so the mapping
+  must make that query match every shape of annotation in use (an object, a scalar, an array). A value the query does not
+  match, such as an empty object, is not kept. Each state alias must have one backing index. The manager's indexer role must allow point in time on the state indices that can
   carry the annotation, or the clean fails (`503`) and the agent retries it; `wazuh-states-vulnerabilities` is cleaned
   without a read.
 - **Size.** A document that does not fit the bulk limit with its annotation is retried without it (counted in
