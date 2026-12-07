@@ -389,6 +389,13 @@ INVSYNC_METRICS = [
     ("vd_offset_mismatch_total", "VD Sessions Rejected (feed-offset mismatch)", "Count"),
     ("session_duration_bulk_p99",      "Session Duration p99 (bulk)",      "microseconds"),
     ("session_duration_immediate_p99", "Session Duration p99 (immediate)", "microseconds"),
+    ("case_stash_capture_duration_p99", "Annotation Capture p99 (per clean)", "microseconds"),
+    ("case_stash_entries",              "Annotations Held (entries)",        "Entries"),
+    ("case_stash_bytes",                "Annotations Held (bytes)",          "Bytes"),
+    ("case_stash_restores_applied",     "Annotations Restored",              "Count"),
+    ("case_stash_captures_failed",      "Annotation Captures Failed (clean failed)", "Count"),
+    ("case_stash_captures_incomplete_time", "Annotation Captures Cut by Time", "Count"),
+    ("case_stash_captures_incomplete_cap",  "Annotation Captures Cut by the Memory Cap", "Count"),
     ("vd_lane_time_p99",        "VD Lane Time p99 (all outcomes)",   "microseconds"),
     ("vd_scan_duration_p99",    "VD Scan Duration p99 (scanner only)", "microseconds"),
     # Transport of the shared UDS server. All gauges: instantaneous levels, not growth.
