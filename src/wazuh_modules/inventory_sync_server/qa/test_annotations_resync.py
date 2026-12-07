@@ -180,12 +180,13 @@ def test_a_later_update_never_touches_what_the_user_wrote_since(client, cluster,
     assert _case_of(indexer, FILES, doc_id) is None
 
 
-@pytest.mark.parametrize("since", [{"status": "newer"}, None], ids=["annotated-again", "left-without"])
+@pytest.mark.parametrize("since, removed", [({"status": "newer"}, False), (None, False), (None, True)],
+                         ids=["annotated-again", "left-without", "annotated-then-removed"])
 def test_a_kept_value_never_lands_on_a_document_that_already_exists(client, second_client, cluster, indexer,
-                                                                    agent_id, since):
-    """The document comes back through another node, without its annotation; the user annotates it again, or
-    leaves it as it is. The node that kept the old value then writes the same document: what the document
-    has now stays and the kept value is given up."""
+                                                                    agent_id, since, removed):
+    """The document comes back through another node, without its annotation; the user annotates it again,
+    leaves it as it is, or annotates it and removes that annotation. The node that kept the old value then
+    writes the same document: what the document has now stays and the kept value is given up."""
     doc_id = _doc_id(cluster, agent_id, "f1")
     _send(client, cluster, agent_id, _values(FILES, ["f1"]))
     indexer.refresh()
@@ -197,6 +198,9 @@ def test_a_kept_value_never_lands_on_a_document_that_already_exists(client, seco
     assert len(indexer.wait_for_docs(agent_id, 1)) == 1
     if since is not None:
         indexer.annotate(FILES, doc_id, since)
+    if removed:
+        indexer.annotate(FILES, doc_id, {"status": "short-lived"})
+        indexer.remove_annotation(FILES, doc_id)
 
     before = _metrics(client)
     _send(client, cluster, agent_id, _values(FILES, ["f1"]))

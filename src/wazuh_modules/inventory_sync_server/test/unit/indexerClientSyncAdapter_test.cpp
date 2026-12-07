@@ -2581,8 +2581,9 @@ namespace
     }
 } // namespace
 
-/// The mapping of a failed open or page, without a node: one assertion per row of the table. A returned denial
-/// (401, 403, exhausted) is a failure at any time; only the library's deadline outcome with a usable node is a cut.
+/// The mapping of a failed open or page, without a node: one assertion per row of the table. A denial (401, 403) is a
+/// failure the agent retries, at any time and under any cause the library reports it with; only the library's
+/// deadline outcome with a usable node and no denial is a cut.
 TEST_F(IndexerClientSyncAdapter, CaptureFailureMapping)
 {
     using C = indexer_client::Cause;
@@ -2601,7 +2602,12 @@ TEST_F(IndexerClientSyncAdapter, CaptureFailureMapping)
 
     EXPECT_EQ(End::PageTooLarge, map(C::ItemPermanent, 200, true, false, false).end);
     EXPECT_TRUE(failedWith(map(C::ItemPermanent, 200, true, true, false), S::DocumentRejected)) << "too large open";
-    EXPECT_TRUE(failedWith(map(C::ItemPermanent, 403, true, false, false), S::DocumentRejected)) << "403 too large";
+    for (const int denied : {401, 403})
+    {
+        EXPECT_TRUE(failedWith(map(C::ItemPermanent, denied, true, false, false), S::Unavailable)) << "too large";
+        EXPECT_TRUE(failedWith(map(C::ItemPermanent, denied, true, true, true), S::Unavailable)) << "too large open";
+        EXPECT_TRUE(failedWith(map(C::Client4xx, denied, false, true, false), S::Unavailable)) << "terminal";
+    }
 
     EXPECT_EQ(End::Rejected, map(C::Client4xx, 400, false, true, false).end);
     EXPECT_EQ(End::Rejected, map(C::Client4xx, 405, false, false, false).end);
@@ -2622,7 +2628,14 @@ TEST_F(IndexerClientSyncAdapter, CaptureFailureMapping)
     EXPECT_TRUE(failedWith(map(C::Unavailable, 0, false, false, false), S::Unavailable)) << "a page timeout";
     EXPECT_EQ(End::Cut, map(C::Unavailable, 0, false, false, true).end);
     EXPECT_EQ(End::Cut, map(C::Unavailable, 0, false, true, true).end);
-    EXPECT_EQ(End::Cut, map(C::Unavailable, 403, false, true, true).end) << "an earlier attempt's 403";
+    EXPECT_EQ(End::Cut, map(C::Unavailable, 429, false, true, true).end) << "a throttled request at the deadline";
+    for (const int denied : {401, 403})
+    {
+        EXPECT_TRUE(failedWith(map(C::Unavailable, denied, false, true, true), S::Unavailable))
+            << "open, the deadline after a " << denied;
+        EXPECT_TRUE(failedWith(map(C::Unavailable, denied, false, false, true), S::Unavailable))
+            << "page, the deadline after a " << denied;
+    }
     EXPECT_TRUE(failedWith(map(C::Unavailable, 0, false, true, true, false), S::Unavailable)) << "no usable node";
 
     EXPECT_TRUE(failedWith(map(C::QueueFull, 0, false, true, false), S::Unavailable));
@@ -2643,7 +2656,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureQueryOptions)
         const auto options = invsync::indexer::captureQueryOptions(row.left, 1234ms);
         SCOPED_TRACE(std::chrono::duration_cast<std::chrono::microseconds>(row.left).count());
         ASSERT_TRUE(options.retry.maxAttempts.has_value());
-        EXPECT_EQ(2U, *options.retry.maxAttempts);
+        EXPECT_EQ(1U, *options.retry.maxAttempts) << "a refusal must not be followed by another attempt";
         EXPECT_EQ(100ms, options.retry.base);
         EXPECT_EQ(100ms, options.retry.cap);
         EXPECT_EQ(0.0, options.retry.jitter);
@@ -2825,7 +2838,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
     }
     for (const int status : {401, 403, 408, 500})
     {
-        blocks.push_back({"open " + std::to_string(status) + " on both attempts",
+        blocks.push_back({"open " + std::to_string(status) + ", sent once",
                           0,
                           {},
                           4000ms,
@@ -2838,38 +2851,34 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
                           false,
                           [](PitNode& env, std::int64_t elapsed)
                           {
-                              EXPECT_EQ(2U, env.pit->openCount());
+                              EXPECT_EQ(1U, env.pit->openCount()) << "a refused open is not sent again";
                               EXPECT_LT(elapsed, 1500) << "a denial must fail well before the cutoff";
                           }});
     }
-    blocks.push_back({"open 403, then the second attempt held past the page deadline",
+    blocks.push_back({"open throttled, then denied: the denial ends it",
                       0,
                       {},
                       5000ms,
-                      400ms,
+                      30000ms,
                       [](PitNode& env)
                       {
                           env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
                           {
-                              if (call == Call::Open && ordinal == 1)
+                              if (call == Call::Open)
                               {
-                                  reply.status = 403;
+                                  reply.status = ordinal == 1 ? 429 : 403;
                                   reply.body = "{}";
-                              }
-                              else if (call == Call::Open)
-                              {
-                                  reply.latency = 2000ms;
                               }
                           };
                       },
                       {},
                       End::Failed,
-                      ConnectorError::Cause::Unavailable,
+                      ConnectorError::Cause::RetryExhausted,
                       {},
                       false,
                       [](PitNode& env, std::int64_t elapsed)
                       {
-                          EXPECT_EQ(2U, env.pit->openCount());
+                          EXPECT_EQ(2U, env.pit->openCount()) << "nothing is sent after the denial";
                           EXPECT_LT(elapsed, 1500);
                       }});
     for (const auto& [status, body] : std::vector<std::pair<int, std::string>> {
@@ -2973,7 +2982,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
                       {},
                       false,
                       {}});
-    blocks.push_back({"page 2: 403 on both attempts",
+    blocks.push_back({"page 2: 403, sent once",
                       40,
                       {},
                       3000ms,
@@ -2984,7 +2993,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
                       ConnectorError::Cause::RetryExhausted,
                       filled(1, 32),
                       true,
-                      [](PitNode& env, std::int64_t) { EXPECT_EQ(3U, env.pit->searchCount()); }});
+                      [](PitNode& env, std::int64_t) { EXPECT_EQ(2U, env.pit->searchCount()); }});
     blocks.push_back({"page 2: 403 over the wire cap",
                       40,
                       smallCap,
@@ -3003,7 +3012,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
                       },
                       {},
                       End::Failed,
-                      ConnectorError::Cause::DocumentRejected,
+                      ConnectorError::Cause::Unavailable,
                       filled(1, 32),
                       true,
                       {}});
@@ -3050,7 +3059,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
                       true,
                       {}});
     blocks.push_back(
-        {"page 2: 200 with a failed shard on both attempts",
+        {"page 2: 200 with a failed shard, sent once",
          40,
          {},
          3000ms,
@@ -3070,7 +3079,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
          ConnectorError::Cause::RetryExhausted,
          filled(1, 32),
          true,
-         [](PitNode& env, std::int64_t) { EXPECT_EQ(3U, env.pit->searchCount()); }});
+         [](PitNode& env, std::int64_t) { EXPECT_EQ(2U, env.pit->searchCount()); }});
     blocks.push_back({"page 2 held past a short page deadline",
                       40,
                       {},
@@ -3088,7 +3097,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureOutcomes)
                       },
                       {},
                       End::Failed,
-                      ConnectorError::Cause::Unavailable,
+                      ConnectorError::Cause::RetryExhausted,
                       filled(1, 32),
                       true,
                       [](PitNode&, std::int64_t elapsed) { EXPECT_LT(elapsed, 2000); }});
@@ -3496,7 +3505,7 @@ TEST_F(IndexerClientSyncAdapter, CaptureCutoff)
     }
 
     {
-        SCOPED_TRACE("open denied, its second attempt held across until");
+        SCOPED_TRACE("open denied, every later open held across until: the denial is the answer");
         resetAll();
         auto env = startPitNode();
         env.pit->intercept = [](Call call, std::size_t ordinal, const nlohmann::json&, Rule& reply)
@@ -3516,8 +3525,11 @@ TEST_F(IndexerClientSyncAdapter, CaptureCutoff)
         auto& adapter = makeAdapter(options(1 * MIB));
         Sunk sunk;
         const auto result = adapter.captureAnnotations(INDEX, "007", "c1", CASE_PATH, Clock::now() + 1s, sunk.sink());
-        EXPECT_EQ(End::Cut, result.end) << result.reason;
-        EXPECT_EQ(2U, env.pit->openCount());
+        EXPECT_EQ(End::Failed, result.end) << "a denied open is never a cut";
+        EXPECT_EQ(ConnectorError::Cause::RetryExhausted, result.cause);
+        EXPECT_FALSE(result.reason.empty());
+        EXPECT_TRUE(sunk.values.empty());
+        EXPECT_EQ(1U, env.pit->openCount()) << "a denied open is not sent again";
         EXPECT_EQ(0U, env.pit->searchCount());
     }
 

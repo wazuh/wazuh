@@ -158,9 +158,9 @@ namespace invsync::indexer
                                          bool nodeUsable);
 
     /**
-     * @brief The QueryOptions of a capture's open and pages, with @p left the time to its `until`: at most two
-     *        attempts 100 ms apart (no jitter) within half of @p left rounded up to a millisecond (at least 1 ms), and
-     *        @p pageDeadline.
+     * @brief The QueryOptions of a capture's open and pages, with @p left the time to its `until`: one counted
+     *        attempt (a throttled request is sent again 100 ms apart, no jitter) within half of @p left rounded up to a
+     *        millisecond (at least 1 ms), and @p pageDeadline.
      */
     indexer_client::QueryOptions captureQueryOptions(std::chrono::steady_clock::duration left,
                                                      std::chrono::milliseconds pageDeadline);
@@ -251,8 +251,9 @@ namespace invsync::indexer
                                 std::chrono::steady_clock::time_point until) override;
         /**
          * A point in time of @p index (keep-alive: the time left + 5 s, within 1-30 s) read by a cursor of
-         * CAPTURE_PAGE_SIZE hits with the delete's own filter plus `exists` on @p path, at most two attempts per
-         * request 100 ms apart within half the time left. Runs no barrier. The handles are released before it returns.
+         * CAPTURE_PAGE_SIZE hits with the delete's own filter plus `exists` on @p path, each request sent
+         * once (again only when throttled) within half the time left. Runs no barrier. The handles are released before
+         * it returns.
          */
         CaptureResult captureAnnotations(const std::string& index,
                                          const std::string& agentId,
