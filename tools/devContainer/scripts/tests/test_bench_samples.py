@@ -120,6 +120,17 @@ def test_metrics_array_extraction_keeps_unaliased_metrics(invsync_dump):
     assert "sync.brand.new.metric" not in aliased, "fixture must use a name with no alias"
 
 
+def test_case_stash_metrics_have_aliases():
+    """The annotation-stash metrics are part of the projection, each under its own column."""
+    scalars = dict(bs.INVSYNC_SCALARS)
+    stash = {name: alias for name, alias in scalars.items() if name.startswith("sync.case_stash.")}
+
+    assert len(stash) == 14
+    assert all(alias == name[len("sync."):].replace(".", "_") for name, alias in stash.items())
+    assert len(set(scalars.values())) == len(bs.INVSYNC_SCALARS), "two metrics must not share a column"
+    assert dict(bs.INVSYNC_HISTOGRAMS)["sync.case_stash.capture.duration"] == "case_stash_capture_duration"
+
+
 def test_metrics_array_extraction_keeps_per_shard_detail(invsync_dump):
     """Per-shard gauges have no alias on purpose, and must survive anyway."""
     metrics = bs.extract_metrics_array(invsync_dump).metrics
