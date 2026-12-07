@@ -278,8 +278,22 @@ namespace invsync::indexer
         {
             return {End::Rejected, ConnectorError::Cause::Other, {}};
         }
+        // A denial fails the read under whatever cause the library reports it (an oversized 403 body is an
+        // ItemPermanent there), and always as a failure the agent retries.
+        if (httpStatus == 401 || httpStatus == 403)
+        {
+            auto translated = translateCause(cause);
+            if (translated != ConnectorError::Cause::RetryExhausted)
+            {
+                translated = ConnectorError::Cause::Unavailable;
+            }
+            return {End::Failed,
+                    translated,
+                    std::string {"capture denied: "} +
+                        (reason.empty() ? std::string {indexer_client::toString(cause)} : reason)};
+        }
         // The library's own deadline outcome: the time ran out, not a refusal -- unless no node can be reached, which
-        // is a failure whatever the clock says. A returned denial (401, 403) is never a cut.
+        // is a failure whatever the clock says.
         if (cause == C::Unavailable && pastUntil && nodeUsable)
         {
             return {End::Cut, ConnectorError::Cause::Other, {}};
@@ -1187,7 +1201,10 @@ namespace invsync::indexer
     namespace
     {
         constexpr std::chrono::milliseconds CAPTURE_RETRY_DELAY {100};
-        constexpr std::uint32_t CAPTURE_ATTEMPTS {2};
+        /// One counted attempt per request: the first refusal or failure the indexer answers ends the request with
+        /// that answer, so a later attempt can never replace a denial with something milder. Only a throttled
+        /// request (429) is sent again, CAPTURE_RETRY_DELAY apart or what the indexer asks, within the retry duration.
+        constexpr std::uint32_t CAPTURE_ATTEMPTS {1};
         constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MARGIN {5000};
         constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MIN {1000};
         constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MAX {30000};
@@ -1237,7 +1254,7 @@ namespace invsync::indexer
     indexer_client::QueryOptions captureQueryOptions(const std::chrono::steady_clock::duration left,
                                                      const std::chrono::milliseconds pageDeadline)
     {
-        // A promptly refused read fails after one short retry, not at the cutoff.
+        // A refused read fails at once, not at the cutoff.
         indexer_client::QueryOptions options;
         options.retry.maxAttempts = CAPTURE_ATTEMPTS;
         options.retry.base = CAPTURE_RETRY_DELAY;

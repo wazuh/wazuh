@@ -202,6 +202,26 @@ TEST_F(CaseStashTest, ExpiryCountsFromCapture)
     EXPECT_EQ(0U, stats.bytes);
 }
 
+/// The limits production runs with: one hour, 64 MiB in all, 64 KiB per value.
+TEST_F(CaseStashTest, DefaultLimits)
+{
+    const CaseStash::Limits limits;
+    EXPECT_EQ(64U * 1024U * 1024U, limits.maxBytes);
+    EXPECT_EQ(64U * 1024U, limits.maxEntryBytes);
+
+    CaseStash stash {limits, clock()};
+    auto walk = stash.beginCapture(AGENT, INDEX);
+    ASSERT_EQ(AddResult::Kept, walk.add("x", "vx"));
+    EXPECT_EQ(AddResult::TooLarge, walk.add("big", std::string(64U * 1024U + 1U, 'v')));
+    stash.invalidate(walk, true);
+    stash.publish(std::move(walk));
+
+    at(t0 + std::chrono::hours {1} - std::chrono::nanoseconds {1});
+    EXPECT_TRUE(stash.find(AGENT, INDEX, "x").has_value()) << "held until the hour";
+    at(t0 + std::chrono::hours {1});
+    EXPECT_FALSE(stash.find(AGENT, INDEX, "x").has_value()) << "gone at the hour";
+}
+
 TEST_F(CaseStashTest, PressuredAddReclaimsExpired)
 {
     const auto old = chargeOf(AGENT, INDEX, "old", "value-of-the-old-entry");
