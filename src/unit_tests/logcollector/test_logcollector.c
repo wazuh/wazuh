@@ -1003,6 +1003,14 @@ void test_w_start_from_bookmark_future_not_delayed(void ** state) {
     assert_false(w_start_from_bookmark(&lf));
 }
 
+/* No file name: no bookmark to look up, the end of the input as before */
+void test_w_start_from_bookmark_future_without_file(void ** state) {
+    logreader lf = { .file = NULL, .future = 1 };
+
+    atomic_int_set(&_startup_completed, 0);
+    assert_false(w_start_from_bookmark(&lf));
+}
+
 /* only-future-events at startup, but the last run left lines waiting: they are read, not skipped */
 void test_w_start_from_bookmark_future_delayed(void ** state) {
     logreader lf = { .file = "test", .future = 1 };
@@ -5552,6 +5560,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_without_bookmark, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_not_delayed, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_without_file, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test(test_w_update_delayed_keeps_delay_and_saves_it),
         cmocka_unit_test(test_w_update_delayed_end_of_file_clears_it),
         cmocka_unit_test(test_w_update_delayed_without_bookmark),

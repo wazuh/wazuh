@@ -3657,6 +3657,10 @@ STATIC bool w_start_from_bookmark(logreader * lf) {
         return true;
     }
 
+    if (lf->file == NULL) {
+        return false;
+    }
+
     data = OSHash_Get_ex(files_status, lf->file);
 
     return data != NULL && data->delayed;
@@ -3667,6 +3671,10 @@ STATIC void w_update_delayed(logreader * lf, bool reached_eof) {
 
     if (reached_eof) {
         lf->delayed = false;
+    }
+
+    if (lf->file == NULL) {
+        return;
     }
 
     if (data = (os_file_status_t *) OSHash_Get_ex(files_status, lf->file), data != NULL) {
