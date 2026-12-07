@@ -191,6 +191,7 @@ Here you can find all the automation tools maintained by the Wazuh team.
 
 * [Full documentation](http://documentation.wazuh.com)
 * [Wazuh installation guide](https://documentation.wazuh.com/current/installation-guide/index.html)
+* [CISA KEV and NVD CVE Vulnerability MCP](https://mcpstamp.com/free-servers/cisa-kev-nvd-cve-vulnerability-mcp/) for free zero-key CVE severity and Known Exploited Vulnerabilities lookups in AI triage workflows
 
 ## Get involved
 
