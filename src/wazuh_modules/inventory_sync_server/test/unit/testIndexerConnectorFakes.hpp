@@ -29,9 +29,12 @@
 #include <json.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -82,6 +85,10 @@ namespace invsync::test
 
         indexer_client::CancelTicket cancel(std::string_view tag) override
         {
+            if (m_cancelHook)
+            {
+                m_cancelHook(tag);
+            }
             std::lock_guard<std::mutex> lock(m_mutex);
             m_calls.emplace_back("cancel:" + std::string {tag});
             m_cancelled.emplace_back(tag);
@@ -95,6 +102,13 @@ namespace invsync::test
             m_postResult.accepted = false;
             m_postResult.cause = cause;
             m_postResult.reason = std::move(reason);
+        }
+
+        /// Run at the entry of every cancel(), before it records anything: lets a test observe state at the moment
+        /// the caller reaches the writer. Set before the writer is used.
+        void onCancel(std::function<void(std::string_view tag)> hook)
+        {
+            m_cancelHook = std::move(hook);
         }
 
         /// From now on post() is accepted again.
@@ -131,6 +145,7 @@ namespace invsync::test
         std::vector<indexer_client::Op> m_posted;
         std::vector<std::string> m_cancelled;
         std::vector<std::string> m_calls;
+        std::function<void(std::string_view)> m_cancelHook;
     };
 
     /// Scripted query handle: records every delete-by-query and answers `{"deleted":N}` unless scripted.
@@ -245,6 +260,27 @@ namespace invsync::test
         /// (the fake sync factory records them). Guarded by m_mutex.
         std::vector<std::string> m_syncTags;
         std::vector<std::size_t> m_syncCaps;
+        /// The stash and the metrics manager of the AdapterOptions each sync connector was built with, in build order
+        /// (beside m_syncTags). Guarded by m_mutex.
+        std::vector<std::shared_ptr<invsync::sync::CaseStash>> m_syncStashes;
+        std::vector<std::shared_ptr<wazuh::metrics::IManager>> m_syncMetrics;
+        /// One bulkIndexRestoring() received by a sync fake: what it was given and the fake's tag.
+        struct RestoringCall
+        {
+            std::string id;
+            std::string index;
+            std::string data;
+            std::string version;
+            std::string agentId;
+            std::string tag;
+            indexer::UnchangedDocument unchanged {indexer::UnchangedDocument::Write};
+        };
+        /// Every bulkIndexRestoring() the sync fakes received, in call order (each one is also recorded as the
+        /// bulkIndex() it performs). Guarded by m_mutex.
+        std::vector<RestoringCall> m_restoringOps;
+        /// (connector tag, id, index) of every bulkDelete() a tagged sync fake received, in call order: which
+        /// worker's connector a delete reached. Guarded by m_mutex.
+        std::vector<std::tuple<std::string, std::string, std::string>> m_taggedDeletes;
         /// Times the sync fake's endSession() ran (one per staged session of a batch).
         std::atomic<int> m_endSessions {0};
         /// Times the sync fake's discard() ran (the poisoned-batch and failed-staging paths).
@@ -390,9 +426,55 @@ namespace invsync::test
 
         void recordSyncBuild(const std::string& tag, std::size_t capBytes)
         {
+            recordSyncBuild(tag, capBytes, nullptr, nullptr);
+        }
+
+        void recordSyncBuild(const std::string& tag,
+                             std::size_t capBytes,
+                             std::shared_ptr<invsync::sync::CaseStash> caseStash,
+                             std::shared_ptr<wazuh::metrics::IManager> metrics)
+        {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_syncTags.push_back(tag);
             m_syncCaps.push_back(capBytes);
+            m_syncStashes.push_back(std::move(caseStash));
+            m_syncMetrics.push_back(std::move(metrics));
+        }
+
+        std::vector<std::shared_ptr<invsync::sync::CaseStash>> syncStashes()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_syncStashes;
+        }
+
+        std::vector<std::shared_ptr<wazuh::metrics::IManager>> syncMetrics()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_syncMetrics;
+        }
+
+        void recordRestoringOp(RestoringCall call)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_restoringOps.push_back(std::move(call));
+        }
+
+        std::vector<RestoringCall> restoringOps()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_restoringOps;
+        }
+
+        std::vector<std::string> syncTags()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_syncTags;
+        }
+
+        std::vector<std::tuple<std::string, std::string, std::string>> taggedDeletes()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_taggedDeletes;
         }
 
         void throwIfInjected(const char* op, std::string_view id = {})
@@ -410,12 +492,30 @@ namespace invsync::test
                 {
                     m_syncAvailable.store(*m_syncAvailableOnThrow);
                 }
+                if (m_syncThrowOnce)
+                {
+                    m_syncThrowOn.clear();
+                    m_syncThrowOnce = false;
+                }
                 if (m_syncThrowCause)
                 {
                     throw invsync::indexer::ConnectorError {std::string {"injected failure in "} + op,
                                                             *m_syncThrowCause};
                 }
                 throw std::runtime_error {std::string {"injected failure in "} + op};
+            }
+        }
+
+        /// Run at the entry of the sync fake's bulkDelete(), deleteByQuery() and flush() with the method name, before
+        /// any injected failure: lets a test observe state at the moment the caller reaches the connector. Set before
+        /// the fake is used.
+        std::function<void(const std::string& op)> m_entryHook;
+
+        void enter(const char* op)
+        {
+            if (m_entryHook)
+            {
+                m_entryHook(op);
             }
         }
 
@@ -430,6 +530,101 @@ namespace invsync::test
         /// When set, m_syncAvailable takes this value right before the injected failure is thrown:
         /// the connector is available at dispatch and not after the failure. Guarded by m_mutex.
         std::optional<bool> m_syncAvailableOnThrow;
+
+        /// One-shot injection: the first matching call throws, then m_syncThrowOn is cleared and the next ones
+        /// succeed. Guarded by m_mutex.
+        bool m_syncThrowOnce {false};
+
+        // ---- Captures, settles and deadline deletes (the clean's calls) -------------------------------------
+
+        using TimePoint = std::chrono::steady_clock::time_point;
+
+        /// What captureAnnotations() does for one index: it calls `onEntry` (if any), feeds `hits` to the sink in
+        /// order and answers `end` -- or Stopped as soon as the sink returns false, whatever `end` says.
+        struct CaptureScript
+        {
+            invsync::indexer::CaptureResult::End end {invsync::indexer::CaptureResult::End::Complete};
+            std::vector<std::pair<std::string, std::string>> hits;
+            invsync::indexer::ConnectorError::Cause cause {invsync::indexer::ConnectorError::Cause::Unavailable};
+            std::function<void()> onEntry;
+        };
+
+        /// One captureAnnotations() call, recorded apart from m_syncOps.
+        struct CaptureCall
+        {
+            std::string index;
+            std::string agentId;
+            std::string clusterName;
+            std::string path;
+            TimePoint until;
+            std::string tag; ///< The tag the connector was built with.
+        };
+
+        /// One delete-by-query attempt (deleteByQuery, deleteByQueryUntil), recorded at entry before any injected
+        /// failure; `until` only for deleteByQueryUntil.
+        struct DeleteAttempt
+        {
+            std::string op;
+            std::string index;
+            std::string agentId;
+            std::optional<TimePoint> until;
+        };
+
+        /// Per index; an unscripted index answers Complete with no hits. Guarded by m_mutex.
+        std::map<std::string, CaptureScript> m_captureScripts;
+        /// What cleanBudget() answers, in milliseconds, and when it last ran (steady_clock ticks).
+        std::atomic<std::int64_t> m_cleanBudgetMs {18000};
+        std::atomic<std::chrono::steady_clock::rep> m_cleanBudgetAt {0};
+        /// When set, cleanBudget() throws instead of answering.
+        std::atomic<bool> m_cleanBudgetThrows {false};
+        /// Run inside settlePendingWrites() after it was recorded; may throw. Set before the fake is used.
+        std::function<void(TimePoint)> m_settleHook;
+        /// Guarded by m_mutex.
+        std::vector<CaptureCall> m_captures;
+        std::vector<TimePoint> m_settles;
+        std::vector<DeleteAttempt> m_deleteAttempts;
+        /// "settle", "capture <index>", "delete <index>" in call order. Guarded by m_mutex.
+        std::vector<std::string> m_cleanCalls;
+
+        void scriptCapture(const std::string& index, CaptureScript script)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_captureScripts[index] = std::move(script);
+        }
+
+        std::vector<CaptureCall> captures()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_captures;
+        }
+
+        std::vector<TimePoint> settles()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_settles;
+        }
+
+        std::vector<DeleteAttempt> deleteAttempts()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_deleteAttempts;
+        }
+
+        std::vector<std::string> cleanCalls()
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_cleanCalls;
+        }
+
+        void recordDeleteAttempt(const char* op,
+                                 const std::string& index,
+                                 const std::string& agentId,
+                                 std::optional<TimePoint> until)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_deleteAttempts.push_back({op, index, agentId, until});
+            m_cleanCalls.push_back("delete " + index);
+        }
 
         void closeFlushGate()
         {
@@ -508,9 +703,12 @@ namespace invsync::test
     class FakeIndexerConnectorSync final : public invsync::indexer::IIndexerConnectorSync
     {
     public:
-        FakeIndexerConnectorSync(std::shared_ptr<ConnectorEvents> events, const char* name)
+        /// @p tag, when given, is the cancellation tag the factory built it with ("w0", "vd0"...): its deletes
+        /// are also recorded in ConnectorEvents::m_taggedDeletes.
+        FakeIndexerConnectorSync(std::shared_ptr<ConnectorEvents> events, const char* name, std::string tag = {})
             : m_events {std::move(events)}
             , m_name {name}
+            , m_tag {std::move(tag)}
         {
         }
 
@@ -552,12 +750,47 @@ namespace invsync::test
             }
         }
 
+        /// Recorded in ConnectorEvents::m_restoringOps, then performed as the matching bulkIndex() (its tuple, its
+        /// failure injection).
+        void bulkIndexRestoring(std::string_view id,
+                                std::string_view index,
+                                std::string_view data,
+                                std::string_view version,
+                                std::string_view agentId,
+                                indexer::UnchangedDocument unchanged = indexer::UnchangedDocument::Write) override
+        {
+            if (m_events)
+            {
+                m_events->recordRestoringOp({std::string {id},
+                                             std::string {index},
+                                             std::string {data},
+                                             std::string {version},
+                                             std::string {agentId},
+                                             m_tag,
+                                             unchanged});
+            }
+            if (version.empty())
+            {
+                bulkIndex(id, index, data);
+            }
+            else
+            {
+                bulkIndex(id, index, data, version, unchanged);
+            }
+        }
+
         void bulkDelete(std::string_view id, std::string_view index) override
         {
             if (m_events)
             {
+                m_events->enter("bulkDelete");
                 m_events->throwIfInjected("bulkDelete", id);
                 m_events->recordSyncOp("bulkDelete", std::string {id}, std::string {index}, {}, {});
+                if (!m_tag.empty())
+                {
+                    std::lock_guard<std::mutex> lock(m_events->m_mutex);
+                    m_events->m_taggedDeletes.emplace_back(m_tag, std::string {id}, std::string {index});
+                }
             }
         }
 
@@ -566,10 +799,98 @@ namespace invsync::test
         {
             if (m_events)
             {
+                m_events->enter("deleteByQuery");
+                m_events->recordDeleteAttempt("deleteByQuery", index, agentId, std::nullopt);
                 m_events->throwIfInjected("deleteByQuery");
                 // agentId rides in the id column; clusterName in the data column.
                 m_events->recordSyncOp("deleteByQuery", agentId, index, clusterName, {});
             }
+        }
+
+        /// Recorded as deleteByQuery() (same tuple, same entry hook and injection) plus its `until`.
+        void deleteByQueryUntil(const std::string& index,
+                                const std::string& agentId,
+                                const std::string& clusterName,
+                                std::chrono::steady_clock::time_point until) override
+        {
+            if (m_events)
+            {
+                m_events->enter("deleteByQuery");
+                m_events->recordDeleteAttempt("deleteByQueryUntil", index, agentId, until);
+                m_events->throwIfInjected("deleteByQuery");
+                m_events->recordSyncOp("deleteByQuery", agentId, index, clusterName, {});
+            }
+        }
+
+        std::chrono::milliseconds cleanBudget() const override
+        {
+            if (!m_events)
+            {
+                return std::chrono::milliseconds {18000};
+            }
+            m_events->m_cleanBudgetAt.store(std::chrono::steady_clock::now().time_since_epoch().count());
+            if (m_events->m_cleanBudgetThrows.load())
+            {
+                throw std::runtime_error {"cleanBudget failed"};
+            }
+            return std::chrono::milliseconds {m_events->m_cleanBudgetMs.load()};
+        }
+
+        void settlePendingWrites(std::chrono::steady_clock::time_point until) override
+        {
+            if (!m_events)
+            {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(m_events->m_mutex);
+                m_events->m_settles.push_back(until);
+                m_events->m_cleanCalls.emplace_back("settle");
+            }
+            if (m_events->m_settleHook)
+            {
+                m_events->m_settleHook(until);
+            }
+        }
+
+        invsync::indexer::CaptureResult captureAnnotations(const std::string& index,
+                                                           const std::string& agentId,
+                                                           const std::string& clusterName,
+                                                           std::string_view path,
+                                                           std::chrono::steady_clock::time_point until,
+                                                           const invsync::indexer::CaptureSink& sink) override
+        {
+            using End = invsync::indexer::CaptureResult::End;
+            if (!m_events)
+            {
+                return {};
+            }
+            ConnectorEvents::CaptureScript script;
+            {
+                std::lock_guard<std::mutex> lock(m_events->m_mutex);
+                m_events->m_captures.push_back({index, agentId, clusterName, std::string {path}, until, m_tag});
+                m_events->m_cleanCalls.push_back("capture " + index);
+                if (const auto it = m_events->m_captureScripts.find(index); it != m_events->m_captureScripts.end())
+                {
+                    script = it->second;
+                }
+            }
+            if (script.onEntry)
+            {
+                script.onEntry();
+            }
+            for (auto& [id, value] : script.hits)
+            {
+                if (!sink(id, value))
+                {
+                    return {End::Stopped, invsync::indexer::ConnectorError::Cause::Other, {}};
+                }
+            }
+            if (script.end == End::Failed)
+            {
+                return {End::Failed, script.cause, "scripted capture failure on " + index};
+            }
+            return {script.end, invsync::indexer::ConnectorError::Cause::Other, {}};
         }
 
         void executeUpdateByQuery(const std::vector<std::string>& indices, const nlohmann::json& updateQuery) override
@@ -602,6 +923,7 @@ namespace invsync::test
             if (m_events)
             {
                 m_events->waitAtFlushGate();
+                m_events->enter("flush");
                 m_events->throwIfInjected("flush");
                 m_events->m_syncFlushes.fetch_add(1);
             }
@@ -658,6 +980,7 @@ namespace invsync::test
     private:
         std::shared_ptr<ConnectorEvents> m_events;
         const char* m_name;
+        std::string m_tag;
     };
 
     /**
@@ -867,8 +1190,8 @@ namespace invsync::test
                      const std::string& tag) -> std::unique_ptr<invsync::indexer::IIndexerConnectorSync>
             {
                 events->m_syncBuilds.fetch_add(1);
-                events->recordSyncBuild(tag, options.capBytes);
-                return std::make_unique<FakeIndexerConnectorSync>(events, "sync");
+                events->recordSyncBuild(tag, options.capBytes, options.caseStash, options.metrics);
+                return std::make_unique<FakeIndexerConnectorSync>(events, "sync", tag);
             });
 
         return events;

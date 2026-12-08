@@ -232,3 +232,54 @@ TEST_F(ChunkingCharge, FallbackForcedWithSpareCapacity)
     EXPECT_EQ(stats("b").charge, 0u);
     closeNow(*c);
 }
+
+// estimateCharge(op) >= the charge the group really takes for a ReplacePreserving op with create values: Index and
+// IndexVersionedScript (with Retry{100}) × one and sixteen paths of maximum size × a short value (its framing) and a
+// 4 KiB one (above the estimate's slack), with an `_id` that needs escaping and the widest version. Mutant: the values
+// left out of the estimate.
+TEST_F(ChunkingCharge, CreateValueNeverBelowActual)
+{
+    ASSERT_NO_FATAL_FAILURE(start());
+    installSink();
+    auto c = client("c", {bucketSpec("b", 8u << 20, ic::Overflow::Kind::Reject)});
+    auto writer = c->writer("b");
+    ASSERT_NE(writer, nullptr);
+
+    const std::string longValue = "\"" + std::string(4094, 'v') + "\"";
+    ASSERT_EQ(longValue.size(), 4096u);
+    for (const auto kind : {ic::Op::Kind::Index, ic::Op::Kind::IndexVersionedScript})
+    {
+        for (const int paths : {1, 16})
+        {
+            for (const std::string& value : {std::string("1"), longValue})
+            {
+                SCOPED_TRACE(std::string(kind == ic::Op::Kind::Index ? "Index" : "Versioned") + ", " +
+                             std::to_string(paths) + " paths, value of " + std::to_string(value.size()) + " B");
+                auto op = makeOp(kind, std::string("001\"x\\") + '\x01', 16, "wazuh-states-inventory-packages");
+                if (kind == ic::Op::Kind::IndexVersionedScript)
+                {
+                    op.version = "9223372036854775807";
+                    op.onConflict = maxRetry();
+                    op.mode.skipUnchanged = true; // The longest frame: the skip request and the create values.
+                }
+                op.mode.kind = ic::WriteMode::Kind::ReplacePreserving;
+                for (int i = 0; i < paths; ++i)
+                {
+                    op.mode.preservedPaths.push_back(maxPath(static_cast<char>('a' + i)));
+                    op.mode.createValues.push_back(value);
+                }
+                const auto estimate = ic::estimateCharge(op, wr::RESULT_RESERVE);
+                {
+                    ic::Group group(writer->group());
+                    ASSERT_EQ(group.add(std::move(op)), ic::Cause::None) << group.lastAddReason();
+                    const auto charged = stats("b").charge;
+                    EXPECT_GT(charged, wr::RESULT_RESERVE);
+                    EXPECT_LE(charged, estimate) << "the estimate is below the charge";
+                } // Abandoned: its reservation goes back.
+                EXPECT_EQ(stats("b").charge, 0u);
+            }
+        }
+    }
+    EXPECT_EQ(stats("b").preservingFallbacks, 0u) << "every op went as a script";
+    closeNow(*c);
+}

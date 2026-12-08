@@ -66,6 +66,44 @@ namespace invsync::metrics
     constexpr auto DOCS_SKIPPED {"sync.docs.skipped"};
     constexpr auto BYTES_INGESTED {"sync.bytes.ingested"};
 
+    // -- annotations kept across a clean (the case stash) -------------------------------------------
+    /// Captures that failed -- a read the indexer denied or could not serve, or a local failure of the capture (an
+    /// exception) -- and failed their clean (nothing deleted from that index on).
+    constexpr auto CASE_STASH_CAPTURES_FAILED {"sync.case_stash.captures.failed"};
+    /// Captures that ran and ended incomplete, by why: the deadline, the cursor, the stash's cap, the page size, a
+    /// refused read. Its stashed entries are dropped and its delete is then attempted (it may still fail).
+    constexpr auto CASE_STASH_INCOMPLETE_TIME {"sync.case_stash.captures.incomplete.time"};
+    constexpr auto CASE_STASH_INCOMPLETE_CURSOR {"sync.case_stash.captures.incomplete.cursor"};
+    constexpr auto CASE_STASH_INCOMPLETE_CAP {"sync.case_stash.captures.incomplete.cap"};
+    constexpr auto CASE_STASH_INCOMPLETE_SIZE {"sync.case_stash.captures.incomplete.size"};
+    constexpr auto CASE_STASH_INCOMPLETE_REJECTED {"sync.case_stash.captures.incomplete.rejected"};
+    /// Indices whose capture a clean skipped (after a cut or a full stash, or past the capture instant); their delete
+    /// is still attempted and may fail.
+    constexpr auto CASE_STASH_CAPTURES_SKIPPED {"sync.case_stash.captures.skipped"};
+    /// Values over the per-entry cap, not kept.
+    constexpr auto CASE_STASH_ENTRIES_OVERSIZE {"sync.case_stash.entries.oversize"};
+    /// Microseconds a clean spent in capture work, failed attempts included (one sample per clean that attempted a
+    /// capture); it can pass the request cutoff by the processing of the reply in hand.
+    constexpr auto CASE_STASH_CAPTURE_DURATION {"sync.case_stash.capture.duration"};
+    /// The stash's own levels, set after every clean and agent deletion.
+    constexpr auto CASE_STASH_ENTRIES {"sync.case_stash.entries"};
+    constexpr auto CASE_STASH_BYTES {"sync.case_stash.bytes"};
+    constexpr auto CASE_STASH_EXPIRED {"sync.case_stash.expired"};
+    /// Upserts that carried a kept value, by their item's result (registered by every inventory adapter): created with
+    /// it (applied); written over an existing document, which keeps what it has (settled); written without it because
+    /// the document did not fit with it, or refused by the indexer for size (skipped). Each one drops its entry.
+    constexpr auto CASE_STASH_RESTORES_APPLIED {"sync.case_stash.restores.applied"};
+    constexpr auto CASE_STASH_RESTORES_SETTLED {"sync.case_stash.restores.settled"};
+    constexpr auto CASE_STASH_RESTORES_SKIPPED {"sync.case_stash.restores.skipped"};
+    constexpr auto CASE_STASH_RESTORES_APPLIED_DESCRIPTION {
+        "Inventory upserts that created their document with the wazuh.case annotation kept across a clean"};
+    constexpr auto CASE_STASH_RESTORES_SETTLED_DESCRIPTION {
+        "Inventory upserts that carried a kept wazuh.case annotation and found their document present (it keeps "
+        "its own)"};
+    constexpr auto CASE_STASH_RESTORES_SKIPPED_DESCRIPTION {
+        "Kept wazuh.case annotations given up because their document did not fit with them or the indexer refused "
+        "it for size"};
+
     // -- transport diagnostics (pull metrics over IUdsHttpServer::diagnostics(), U10) --------
     constexpr auto SERVER_BUDGET_AVAILABLE_BYTES {"server.budget.available.bytes"};
     constexpr auto SERVER_BUDGET_IN_FLIGHT_BYTES {"server.budget.inflight.bytes"};

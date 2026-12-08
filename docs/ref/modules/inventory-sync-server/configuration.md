@@ -529,6 +529,17 @@ wazuh_modules.inventory_sync_server_indexer_sync_max_retry_duration_seconds=15
 
   When a budget expires, the sessions of the batch that were not yet resolved are answered `503`;
   those already resolved keep their code. Time spent queued does not count.
+  Before a clean deletes an index it reads the agent's `wazuh.case` annotations there (to restore
+  them on the resend). That read waits for the indexer up to half of the clean's budget (the
+  processing of a reply already received can run past it) and does not use the retry options above. Each
+  open and each page of the read has one counted attempt: once a node has answered it with a refusal
+  or a failure (a `401` or `403`, a `5xx`, the request's own timeout), the clean fails and the agent
+  retries it, so a transient failure is not recovered inside the read. An attempt that reached no
+  node can move to another one, and a throttled request (`429`) is sent again after the longer of
+  100 ms and a valid `Retry-After` (capped by the indexer client) while its retry budget lasts: half
+  of the time the read had left when it started, computed once and applied to each request, and
+  always bounded by the read's cutoff. A `400` or `405` and the cutoff itself do not fail the clean
+  (see the limits of the read in the API reference).
 
 #### wazuh_modules.inventory_sync_server_indexer_sync_max_retry_delay_seconds
 

@@ -65,6 +65,20 @@ class Indexer:
                                 json=document, timeout=10)
         response.raise_for_status()
 
+    def annotate(self, index, doc_id, case):
+        """What a user's annotation is to the indexer: a partial update that sets `wazuh.case` on a stored
+        document, refreshed. Fails the test when the document does not exist."""
+        response = requests.post(f"{self.base_url}/{index}/_update/{doc_id}?refresh=true",
+                                 json={"doc": {"wazuh": {"case": case}}}, timeout=10)
+        response.raise_for_status()
+
+    def remove_annotation(self, index, doc_id):
+        """The user removes the annotation: `wazuh.case` leaves the stored document, refreshed."""
+        response = requests.post(f"{self.base_url}/{index}/_update/{doc_id}?refresh=true",
+                                 json={"script": {"source": "ctx._source.wazuh.remove('case')", "lang": "painless"}},
+                                 timeout=10)
+        response.raise_for_status()
+
     def get(self, index, doc_id):
         response = requests.get(f"{self.base_url}/{index}/_doc/{doc_id}", timeout=10)
         if response.status_code == 404:

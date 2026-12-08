@@ -10,12 +10,18 @@
 
 #include "indexerClientSyncAdapter.hpp"
 
+#include "common/metricNames.hpp"
+#include "sync/caseStash.hpp"
+
+#include "loggerHelper.h"
+
 #include <algorithm>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace invsync::indexer
@@ -41,6 +47,47 @@ namespace invsync::indexer
         constexpr std::uint64_t DEFAULT_ASYNC_BULK_MAX_BYTES {4 * MIB};
         /// settleAbandoned()'s bound past the runtime's request timeout (as VD's abandon() and the sweeper's window).
         constexpr std::chrono::seconds ABANDON_MARGIN {5};
+
+        constexpr auto ADAPTER_LOGTAG {"wazuh-manager-modulesd:inventory-sync-server:indexer"};
+
+        const LogFn& logFn()
+        {
+            static const LogFn instance {ADAPTER_LOGTAG};
+            return instance;
+        }
+
+        /// Longest prefix of an index or `_id` a log line carries.
+        constexpr std::size_t MAX_LOGGED_BYTES {128};
+
+        /// An agent-supplied string made safe for a log line: every byte outside printable ASCII, and the backslash,
+        /// written as \xNN, the text cut at MAX_LOGGED_BYTES (as the session processor's forLog()).
+        std::string forLog(std::string_view text)
+        {
+            static constexpr char HEX[] {"0123456789abcdef"};
+
+            std::string out;
+            const auto shown = text.substr(0, MAX_LOGGED_BYTES);
+            out.reserve(shown.size() + 3);
+            for (const char raw : shown)
+            {
+                const auto c = static_cast<unsigned char>(raw);
+                if (c >= 0x20 && c < 0x7f && c != '\\')
+                {
+                    out.push_back(raw);
+                }
+                else
+                {
+                    out.append("\\x");
+                    out.push_back(HEX[c >> 4]);
+                    out.push_back(HEX[c & 0x0f]);
+                }
+            }
+            if (text.size() > shown.size())
+            {
+                out.append("...");
+            }
+            return out;
+        }
     } // namespace
 
     Budgets budgets(const inventory_sync_server_config_t& config)
@@ -208,6 +255,55 @@ namespace invsync::indexer
         return ConnectorError::Cause::Other; // LCOV_EXCL_LINE -- every enumerator is handled above
     }
 
+    CaptureResult classifyCaptureFailure(const indexer_client::Cause cause,
+                                         const int httpStatus,
+                                         const bool responseTooLarge,
+                                         const std::string& reason,
+                                         const bool onOpen,
+                                         const bool pastUntil,
+                                         const bool nodeUsable)
+    {
+        using C = indexer_client::Cause;
+        using End = CaptureResult::End;
+        if (onOpen && cause == C::NotFound)
+        {
+            return {End::Missing, ConnectorError::Cause::Other, {}};
+        }
+        // Only a page the indexer delivered (2xx) is "too large": an oversized error reply is still an error.
+        if (!onOpen && responseTooLarge && httpStatus >= 200 && httpStatus < 300)
+        {
+            return {End::PageTooLarge, ConnectorError::Cause::Other, {}};
+        }
+        if (cause == C::Client4xx && (httpStatus == 400 || httpStatus == 405))
+        {
+            return {End::Rejected, ConnectorError::Cause::Other, {}};
+        }
+        // A denial fails the read under whatever cause the library reports it (an oversized 403 body is an
+        // ItemPermanent there), and always as a failure the agent retries.
+        if (httpStatus == 401 || httpStatus == 403)
+        {
+            auto translated = translateCause(cause);
+            if (translated != ConnectorError::Cause::RetryExhausted)
+            {
+                translated = ConnectorError::Cause::Unavailable;
+            }
+            return {End::Failed,
+                    translated,
+                    std::string {"capture denied: "} +
+                        (reason.empty() ? std::string {indexer_client::toString(cause)} : reason)};
+        }
+        // The library's own deadline outcome: the time ran out, not a refusal -- unless no node can be reached, which
+        // is a failure whatever the clock says.
+        if (cause == C::Unavailable && pastUntil && nodeUsable)
+        {
+            return {End::Cut, ConnectorError::Cause::Other, {}};
+        }
+        return {End::Failed,
+                translateCause(cause),
+                std::string {"capture failed: "} +
+                    (reason.empty() ? std::string {indexer_client::toString(cause)} : reason)};
+    }
+
     namespace
     {
         using Clock = std::chrono::steady_clock;
@@ -286,12 +382,23 @@ namespace invsync::indexer
             bool ignoring {false};      ///< Failed while staging: its remaining ops are dropped.
         };
 
+        /// An add that carries a kept value: settled from the result at `position` of its chunk.
+        struct Restore
+        {
+            std::size_t position {0}; ///< The add's index in its chunk (its `sessions` entry).
+            std::string agentId;
+            std::string index;
+            std::string id;
+            std::uint64_t generation {0}; ///< Of the entry that was read: a later capture is never dropped.
+        };
+
         struct OpenChunk
         {
             std::optional<indexer_client::Group> group;
             std::vector<std::size_t> sessions; ///< Session of each op, in add order.
             std::unordered_set<std::string> keys;
             std::size_t bytes {0};
+            std::vector<Restore> restores; ///< Only the adds that carry a value; empty (unallocated) otherwise.
         };
 
         struct PendingChunk
@@ -302,6 +409,7 @@ namespace invsync::indexer
             indexer_client::GroupTicket ticket;
             std::vector<std::size_t> sessions;
             std::unordered_set<std::string> keys;
+            std::vector<Restore> restores;
         };
 
         std::shared_ptr<indexer_client::IClient> client;
@@ -317,6 +425,16 @@ namespace invsync::indexer
         std::uint64_t generation {0};
         OpenChunk open;
         PendingChunk pending;
+
+        std::shared_ptr<wazuh::metrics::ICounter> restoresApplied;
+        std::shared_ptr<wazuh::metrics::ICounter> restoresSettled;
+        std::shared_ptr<wazuh::metrics::ICounter> restoresSkipped;
+        /// The skip warning's rate limit: the last line, the skips since it and the first of them.
+        std::optional<Clock::time_point> lastSkipWarning;
+        std::size_t skipsUnreported {0};
+        std::string firstSkipIndex;
+        std::string firstSkipId;
+        bool firstSkipKnown {false};
 
         bool isClosing() const
         {
@@ -338,9 +456,118 @@ namespace invsync::indexer
             return *current;
         }
 
-        /// Copies a resolved chunk's results to its sessions and drops its ticket (and so its reserves).
+        static void count(const std::shared_ptr<wazuh::metrics::ICounter>& counter)
+        {
+            if (counter)
+            {
+                counter->add();
+            }
+        }
+
+        /// A kept value given up for a document that does not fit with it: counted, warned at most once per interval.
+        void noteSkip(std::string_view index, std::string_view id)
+        {
+            count(restoresSkipped);
+            // Counted first: a skip whose formatting throws is still in the next line's count.
+            ++skipsUnreported;
+            if (!firstSkipKnown)
+            {
+                auto shownIndex = forLog(index);
+                auto shownId = forLog(id);
+                firstSkipIndex = std::move(shownIndex);
+                firstSkipId = std::move(shownId);
+                firstSkipKnown = true;
+            }
+            const auto now = Clock::now();
+            if (lastSkipWarning && now - *lastSkipWarning < options.restoreWarnInterval)
+            {
+                return;
+            }
+            // Only a line actually written resets what it reports; a filtered one leaves it for the next.
+            if (!Log::isWarnEnabled())
+            {
+                return;
+            }
+            LOGFN_WARN(logFn(),
+                       "%zu kept wazuh.case annotation(s) not carried by the upsert of their document since the last "
+                       "warning: the document does not fit with its annotation (first: index '%s', _id '%s').",
+                       skipsUnreported,
+                       firstSkipIndex.c_str(),
+                       firstSkipId.c_str());
+            lastSkipWarning = now;
+            skipsUnreported = 0;
+            firstSkipKnown = false;
+        }
+
+        /// The fallback's add returned: the entry is given up, while it still has the generation that was read.
+        void skipRestore(std::string_view agentId,
+                         std::string_view index,
+                         std::string_view id,
+                         std::uint64_t entryGeneration) noexcept
+        {
+            options.caseStash->dropIf(agentId, index, id, entryGeneration);
+            try
+            {
+                noteSkip(index, id);
+            }
+            catch (...) // LCOV_EXCL_LINE -- telemetry never fails a write.
+            {
+            }
+        }
+
+        /// Settles the kept values a chunk carried from its item results; never throws.
+        void settleRestores(const std::vector<Restore>& restores,
+                            const indexer_client::Outcome<std::vector<indexer_client::OpResult>>& results) noexcept
+        {
+            if (restores.empty() || !results.ok() || !options.caseStash)
+            {
+                return;
+            }
+            for (const auto& restore : restores)
+            {
+                if (restore.position >= results.value.size())
+                {
+                    continue;
+                }
+                const auto& result = results.value[restore.position];
+                const auto drop = [&]
+                {
+                    options.caseStash->dropIf(restore.agentId, restore.index, restore.id, restore.generation);
+                };
+                try
+                {
+                    if (result.status == indexer_client::Status::Ok)
+                    {
+                        if (result.outcome == indexer_client::ItemOutcome::Created)
+                        {
+                            drop();
+                            count(restoresApplied);
+                        }
+                        else if (result.outcome == indexer_client::ItemOutcome::Updated ||
+                                 result.outcome == indexer_client::ItemOutcome::Noop)
+                        {
+                            drop();
+                            count(restoresSettled);
+                        }
+                    }
+                    else if (result.status == indexer_client::Status::Failed &&
+                             (result.httpStatus == 413 || result.cause == indexer_client::Cause::PayloadTooLarge))
+                    {
+                        drop();
+                        noteSkip(restore.index, restore.id);
+                    }
+                }
+                catch (...) // LCOV_EXCL_LINE -- telemetry never fails a write.
+                {
+                }
+            }
+        }
+
+        /// Copies a resolved chunk's results to its sessions and drops its ticket (and so its reserves). The kept
+        /// values it carried are settled first, whatever the sessions' generation.
         void harvest(const indexer_client::Outcome<std::vector<indexer_client::OpResult>>& results)
         {
+            settleRestores(std::exchange(pending.restores, {}), results);
             if (pending.generation == generation)
             {
                 for (std::size_t i = 0; i < pending.sessions.size(); ++i)
@@ -491,16 +718,19 @@ namespace invsync::indexer
             pending.generation = generation;
             pending.sessions = std::move(open.sessions);
             pending.keys = std::move(open.keys);
+            pending.restores = std::move(open.restores);
             open = OpenChunk {};
             return true;
         }
 
+        /// @param agentId Non-empty for bulkIndexRestoring(): the kept value of the document is looked up.
         void stage(indexer_client::Op::Kind kind,
                    std::string_view id,
                    std::string_view index,
                    std::string_view data,
                    std::string_view version,
-                   UnchangedDocument unchanged = UnchangedDocument::Write)
+                   UnchangedDocument unchanged = UnchangedDocument::Write,
+                   std::string_view agentId = {})
         {
             const auto session = currentSession();
             if (sessions[session].ignoring)
@@ -537,7 +767,14 @@ namespace invsync::indexer
                 return;
             }
 
-            const auto makeOp = [&]
+            // The one read of the stash on this path: after the wait, so what the wait settled is not carried again.
+            std::optional<invsync::sync::CaseStash::Found> found;
+            if (options.caseStash && !agentId.empty())
+            {
+                found = options.caseStash->find(agentId, index, id);
+            }
+
+            const auto makeOp = [&](const bool withValue)
             {
                 indexer_client::Op op;
                 op.kind = kind;
@@ -562,39 +799,80 @@ namespace invsync::indexer
                     // Asked only with a version: the script leaves a document untouched when, with its stored
                     // PRESERVED_PATH put back, the sent one equals it.
                     op.mode.skipUnchanged = unchanged == UnchangedDocument::Skip;
+                    if (withValue)
+                    {
+                        // Stored by the indexer only if this write creates the document.
+                        op.mode.createValues = {found->value};
+                    }
                 }
                 return op;
             };
 
-            auto op = makeOp();
-            // What the library will charge for it, never less (indexer_client/chunking.hpp).
-            const auto estimate = indexer_client::estimateCharge(op, RESULT_RESERVE_BYTES);
-            if (!open.sessions.empty() && open.bytes + estimate > options.capBytes && !commitOpen(*deadline, true))
+            // The add path of one op: the chunk-cap rule, the add and its retry in a fresh group. Nothing when it
+            // left before its last add (a commit failed: the batch expired or the module is closing).
+            std::size_t estimate {0};
+            const auto addOp = [&](const bool withValue) -> std::optional<indexer_client::Cause>
+            {
+                auto op = makeOp(withValue);
+                // What the library will charge for it, never less (indexer_client/chunking.hpp).
+                estimate = indexer_client::estimateCharge(op, RESULT_RESERVE_BYTES);
+                if (!open.sessions.empty() && open.bytes + estimate > options.capBytes && !commitOpen(*deadline, true))
+                {
+                    return std::nullopt;
+                }
+                if (!open.group)
+                {
+                    open.group.emplace(writer->group());
+                }
+                auto cause = open.group->add(std::move(op));
+                if (cause == indexer_client::Cause::GroupTooLarge && !open.sessions.empty())
+                {
+                    if (!commitOpen(*deadline, true))
+                    {
+                        return std::nullopt;
+                    }
+                    open.group.emplace(writer->group());
+                    cause = open.group->add(makeOp(withValue));
+                }
+                return cause;
+            };
+
+            std::optional<Restore> restore;
+            if (found)
+            {
+                restore = Restore {0, std::string {agentId}, std::string {index}, std::string {id}, found->generation};
+            }
+            auto cause = addOp(found.has_value());
+            if (!cause)
             {
                 return;
             }
-            if (!open.group)
+            if (restore &&
+                (*cause == indexer_client::Cause::PayloadTooLarge || *cause == indexer_client::Cause::GroupTooLarge))
             {
-                open.group.emplace(writer->group());
-            }
-            auto cause = open.group->add(std::move(op));
-            if (cause == indexer_client::Cause::GroupTooLarge && !open.sessions.empty())
-            {
-                if (!commitOpen(*deadline, true))
+                // It does not fit with the value: written without it, as bulkIndex() writes it (the plain fallback
+                // included). The entry is given up only once that add returned.
+                cause = addOp(false);
+                if (!cause)
                 {
                     return;
                 }
-                open.group.emplace(writer->group());
-                cause = open.group->add(makeOp());
+                skipRestore(restore->agentId, restore->index, restore->id, restore->generation);
+                restore.reset();
             }
-            if (cause != indexer_client::Cause::None)
+            if (*cause != indexer_client::Cause::None)
             {
                 markFailed(
-                    sessions[session].outcome, translateCause(cause), reasonOf(cause, open.group->lastAddReason()));
+                    sessions[session].outcome, translateCause(*cause), reasonOf(*cause, open.group->lastAddReason()));
                 sessions[session].ignoring = true;
                 return;
             }
 
+            if (restore)
+            {
+                restore->position = open.sessions.size();
+                open.restores.push_back(std::move(*restore));
+            }
             open.sessions.push_back(session);
             open.keys.insert(std::move(key));
             open.bytes += estimate;
@@ -616,6 +894,17 @@ namespace invsync::indexer
             {
                 if (pending.ticket.ready())
                 {
+                    // Its results are read only for the kept values it carried; its sessions were answered already.
+                    if (!pending.restores.empty())
+                    {
+                        try
+                        {
+                            settleRestores(std::exchange(pending.restores, {}), pending.ticket.wait(Clock::now()));
+                        }
+                        catch (...) // LCOV_EXCL_LINE -- the discard's cleanup below runs whatever happened.
+                        {
+                        }
+                    }
                     pending = PendingChunk {};
                 }
                 else if (!pending.abandoned)
@@ -801,6 +1090,21 @@ namespace invsync::indexer
         m_impl->options = std::move(options);
         m_impl->closing = std::move(closing);
         m_impl->tag = std::move(tag);
+        if (const auto& metrics = m_impl->options.metrics)
+        {
+            m_impl->restoresApplied =
+                metrics->getOrCreateCounter(invsync::metrics::CASE_STASH_RESTORES_APPLIED,
+                                            invsync::metrics::CASE_STASH_RESTORES_APPLIED_DESCRIPTION,
+                                            "count");
+            m_impl->restoresSettled =
+                metrics->getOrCreateCounter(invsync::metrics::CASE_STASH_RESTORES_SETTLED,
+                                            invsync::metrics::CASE_STASH_RESTORES_SETTLED_DESCRIPTION,
+                                            "count");
+            m_impl->restoresSkipped =
+                metrics->getOrCreateCounter(invsync::metrics::CASE_STASH_RESTORES_SKIPPED,
+                                            invsync::metrics::CASE_STASH_RESTORES_SKIPPED_DESCRIPTION,
+                                            "count");
+        }
     }
 
     IndexerClientSyncAdapter::~IndexerClientSyncAdapter()
@@ -833,6 +1137,24 @@ namespace invsync::indexer
         m_impl->stage(indexer_client::Op::Kind::IndexVersionedScript, id, index, data, version, unchanged);
     }
 
+    void IndexerClientSyncAdapter::bulkIndexRestoring(std::string_view id,
+                                                      std::string_view index,
+                                                      std::string_view data,
+                                                      std::string_view version,
+                                                      std::string_view agentId,
+                                                      UnchangedDocument unchanged)
+    {
+        // An unversioned upsert has no document to compare versions with: the choice applies to versioned ones only.
+        const bool versioned = !version.empty();
+        m_impl->stage(versioned ? indexer_client::Op::Kind::IndexVersionedScript : indexer_client::Op::Kind::Index,
+                      id,
+                      index,
+                      data,
+                      version,
+                      versioned ? unchanged : UnchangedDocument::Write,
+                      agentId);
+    }
+
     void IndexerClientSyncAdapter::bulkDelete(std::string_view id, std::string_view index)
     {
         m_impl->stage(indexer_client::Op::Kind::Delete, id, index, {}, {});
@@ -846,16 +1168,220 @@ namespace invsync::indexer
         m_impl->runDeleteByQuery(index, agentId, clusterName, Clock::now() + budgets.stateful, budgets.statefulRetry);
     }
 
-    void IndexerClientSyncAdapter::deleteByQueryAll(const std::set<std::string>& indices,
-                                                    const std::string& agentId,
-                                                    const std::string& clusterName)
+    std::chrono::milliseconds IndexerClientSyncAdapter::cleanBudget() const
     {
-        // One /stateful budget for the whole request: its caller's wait does not grow with the number of indices.
-        const auto& budgets = m_impl->options.budgets;
-        const auto until = Clock::now() + budgets.stateful;
-        for (const auto& index : indices)
+        return m_impl->options.budgets.stateful;
+    }
+
+    void IndexerClientSyncAdapter::settlePendingWrites(const Clock::time_point until)
+    {
+        m_impl->barrier(until, "settlePendingWrites");
+        // A ready ticket wins over the closing check inside the barrier: a module that began closing meanwhile must
+        // not let the clean go on to touch the stash.
+        if (m_impl->isClosing())
         {
-            m_impl->runDeleteByQuery(index, agentId, clusterName, until, budgets.statefulRetry);
+            throw ConnectorError("settlePendingWrites: the module is closing", ConnectorError::Cause::Unavailable);
+        }
+        // A write that resolved after the deadline did not settle in time: the caller's budget is already spent.
+        if (Clock::now() >= until)
+        {
+            throw ConnectorError("settlePendingWrites: pending writes did not resolve in time",
+                                 ConnectorError::Cause::Unavailable);
+        }
+    }
+
+    void IndexerClientSyncAdapter::deleteByQueryUntil(const std::string& index,
+                                                      const std::string& agentId,
+                                                      const std::string& clusterName,
+                                                      const Clock::time_point until)
+    {
+        m_impl->runDeleteByQuery(index, agentId, clusterName, until, m_impl->options.budgets.statefulRetry);
+    }
+
+    namespace
+    {
+        constexpr std::chrono::milliseconds CAPTURE_RETRY_DELAY {100};
+        /// One counted attempt per request: the first refusal or failure the indexer answers ends the request with
+        /// that answer, so a later attempt can never replace a denial with something milder. Only a throttled
+        /// request (429) is sent again, CAPTURE_RETRY_DELAY apart or what the indexer asks, within the retry duration.
+        constexpr std::uint32_t CAPTURE_ATTEMPTS {1};
+        constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MARGIN {5000};
+        constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MIN {1000};
+        constexpr std::chrono::milliseconds CAPTURE_KEEP_ALIVE_MAX {30000};
+
+        /// The node at the dot-separated @p path of @p source, through objects only; null when there is none.
+        const nlohmann::json* valueAt(const nlohmann::json& source, std::string_view path)
+        {
+            const nlohmann::json* node = &source;
+            while (true)
+            {
+                const auto dot = path.find('.');
+                const auto segment = path.substr(0, dot);
+                if (!node->is_object())
+                {
+                    return nullptr;
+                }
+                const auto it = node->find(std::string {segment});
+                if (it == node->end())
+                {
+                    return nullptr;
+                }
+                node = &*it;
+                if (dot == std::string_view::npos)
+                {
+                    return node;
+                }
+                path.remove_prefix(dot + 1);
+            }
+        }
+
+        /// The delete's own filter (agent, cluster when set) plus the presence of @p path.
+        nlohmann::json captureQuery(const std::string& agentId, const std::string& clusterName, std::string_view path)
+        {
+            auto filter = nlohmann::json::array();
+            filter.push_back({{"terms", {{"wazuh.agent.id", nlohmann::json::array({agentId})}}}});
+            if (!clusterName.empty())
+            {
+                filter.push_back({{"term", {{"wazuh.cluster.name", clusterName}}}});
+            }
+            filter.push_back({{"exists", {{"field", std::string {path}}}}});
+            nlohmann::json query;
+            query["bool"]["filter"] = std::move(filter);
+            return query;
+        }
+    } // namespace
+
+    indexer_client::QueryOptions captureQueryOptions(const std::chrono::steady_clock::duration left,
+                                                     const std::chrono::milliseconds pageDeadline)
+    {
+        // A refused read fails at once, not at the cutoff.
+        indexer_client::QueryOptions options;
+        options.retry.maxAttempts = CAPTURE_ATTEMPTS;
+        options.retry.base = CAPTURE_RETRY_DELAY;
+        options.retry.cap = CAPTURE_RETRY_DELAY;
+        options.retry.jitter = 0;
+        options.retry.maxDuration =
+            std::max(std::chrono::ceil<std::chrono::milliseconds>(left / 2), std::chrono::milliseconds {1});
+        options.pageDeadline = pageDeadline;
+        return options;
+    }
+
+    CaptureResult IndexerClientSyncAdapter::captureAnnotations(const std::string& index,
+                                                               const std::string& agentId,
+                                                               const std::string& clusterName,
+                                                               const std::string_view path,
+                                                               const Clock::time_point until,
+                                                               const CaptureSink& sink)
+    {
+        using End = CaptureResult::End;
+        if (m_impl->isClosing())
+        {
+            return {End::Failed, ConnectorError::Cause::Unavailable, "capture: the module is closing"};
+        }
+        if (!isAvailable())
+        {
+            return {End::Failed, ConnectorError::Cause::Unavailable, "capture: no usable indexer node"};
+        }
+        const auto now = Clock::now();
+        if (now >= until)
+        {
+            return {End::Cut, ConnectorError::Cause::Other, {}};
+        }
+        const auto left = until - now;
+
+        const auto options = captureQueryOptions(left, m_impl->options.pageDeadline);
+
+        indexer_client::PitOptions pitOptions;
+        pitOptions.keepAlive =
+            std::clamp(std::chrono::duration_cast<std::chrono::milliseconds>(left) + CAPTURE_KEEP_ALIVE_MARGIN,
+                       CAPTURE_KEEP_ALIVE_MIN,
+                       CAPTURE_KEEP_ALIVE_MAX);
+        pitOptions.expandWildcardsAll = false;
+        pitOptions.wholeResponseCap = false;
+
+        const auto failure = [this, until](const auto& outcome, bool onOpen)
+        {
+            return classifyCaptureFailure(outcome.cause,
+                                          outcome.httpStatus,
+                                          outcome.responseTooLarge,
+                                          outcome.reason,
+                                          onOpen,
+                                          Clock::now() >= until,
+                                          isAvailable());
+        };
+
+        auto opened = m_impl->query->pit({index}, pitOptions, options, until);
+        if (!opened.ok())
+        {
+            return failure(opened, true);
+        }
+        // Both handles are locals: the point in time is released (its DELETE queued) on every return below.
+        auto pit = std::move(opened.value);
+        if (Clock::now() >= until)
+        {
+            return {End::Cut, ConnectorError::Cause::Other, {}};
+        }
+
+        indexer_client::CursorQuery cursorQuery;
+        cursorQuery.query = captureQuery(agentId, clusterName, path);
+        cursorQuery.source = nlohmann::json::array({std::string {path}});
+        cursorQuery.pageSize = CAPTURE_PAGE_SIZE;
+        auto cursor = pit.cursor(std::move(cursorQuery));
+
+        while (true)
+        {
+            auto page = cursor.next(until);
+            if (!page.ok())
+            {
+                return failure(page, false);
+            }
+            const auto& hits = page.value.hits;
+            bool unusable = false;
+            if (hits.is_array())
+            {
+                for (const auto& hit : hits)
+                {
+                    const auto id = hit.is_object() ? hit.find("_id") : hit.end();
+                    const auto source = hit.is_object() ? hit.find("_source") : hit.end();
+                    const nlohmann::json* value = nullptr;
+                    if (source != hit.end())
+                    {
+                        value = valueAt(*source, path);
+                    }
+                    if (id == hit.end() || !id->is_string() || value == nullptr || value->is_null())
+                    {
+                        unusable = true;
+                        continue;
+                    }
+                    if (!sink(id->get_ref<const std::string&>(), value->dump()))
+                    {
+                        return {End::Stopped, ConnectorError::Cause::Other, {}};
+                    }
+                }
+            }
+            if (Clock::now() >= until)
+            {
+                return {End::Cut, ConnectorError::Cause::Other, {}};
+            }
+            if (unusable)
+            {
+                return {End::CursorIncomplete, ConnectorError::Cause::Other, {}};
+            }
+            if (page.value.last)
+            {
+                // A full page whose last hit carries no cursor token ends the library's cursor without proving that
+                // the point in time held nothing more.
+                if (hits.is_array() && hits.size() >= CAPTURE_PAGE_SIZE)
+                {
+                    const auto& tail = hits.back();
+                    const auto sort = tail.is_object() ? tail.find("sort") : tail.end();
+                    if (sort == tail.end() || !sort->is_array() || sort->empty())
+                    {
+                        return {End::CursorIncomplete, ConnectorError::Cause::Other, {}};
+                    }
+                }
+                return {End::Complete, ConnectorError::Cause::Other, {}};
+            }
         }
     }
 
@@ -950,6 +1476,16 @@ namespace invsync::indexer
     {
         const auto& pending = m_impl->pending;
         return pending.active && pending.abandoned && !pending.ticket.ready() && !m_impl->isClosing();
+    }
+
+    void IndexerClientSyncAdapter::setLogLevelForTests(int level)
+    {
+        Log::setLogLevel(level);
+    }
+
+    bool IndexerClientSyncAdapter::pendingReadyForTests() const
+    {
+        return m_impl->pending.active && m_impl->pending.ticket.ready();
     }
 
 } // namespace invsync::indexer
