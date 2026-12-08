@@ -164,6 +164,7 @@ static const auto INDEXER_TIMEOUT {0u};
 static const std::string INDEXER_HOSTNAME {"localhost"};
 static const auto INDEXER_NAME {"indexer_connector_test"}; // Should be in lowercase for a real indexer.
 static const auto MAX_INDEXER_INIT_TIME_MS {2000};
+static const auto CONNECTOR_INITIALIZED_LOG {"IndexerConnector initialized successfully"};
 static const auto MAX_INDEXER_PUBLISH_TIME_MS {7500};
 static const auto INDEX_ID_A {"A"};
 static const auto INDEX_ID_B {"B"};
@@ -2356,4 +2357,98 @@ TEST_F(IndexerConnectorTest, ABatchWithoutIndexerRequestsCountsAsApplied)
     ASSERT_NO_THROW(waitUntil([&indexerConnector]() { return indexerConnector.appliedMirrorWrites() == 1; },
                               MAX_INDEXER_PUBLISH_TIME_MS));
     EXPECT_EQ(indexerConnector.pendingMirrorWrites(), 0u);
+}
+
+namespace
+{
+    const auto TEMPLATE_PRIORITY_CONFLICT {
+        R"({"error":{"root_cause":[{"type":"illegal_argument_exception","reason":"index template )"
+        R"([indexer_connector_test_template] has index patterns [indexer_connector_test] matching patterns from )"
+        R"(existing templates [other_template] with patterns (other_template => [indexer_connector_*]) that have )"
+        R"(the same priority [10], multiple index templates may not match during index creation, please use a )"
+        R"(different priority"}],"type":"illegal_argument_exception","reason":"index template )"
+        R"([indexer_connector_test_template] has index patterns [indexer_connector_test] matching patterns from )"
+        R"(existing templates [other_template] with patterns (other_template => [indexer_connector_*]) that have )"
+        R"(the same priority [10], multiple index templates may not match during index creation, please use a )"
+        R"(different priority"},"status":400})"};
+} // namespace
+
+/**
+ * @brief Test that an exclusive template is scoped to the index name, above the priority of the wildcard templates.
+ *
+ */
+TEST_F(IndexerConnectorTest, ExclusiveTemplateTargetsOnlyTheIndex)
+{
+    std::mutex templateMutex;
+    nlohmann::json templateData;
+    m_indexerServers[A_IDX]->setInitTemplateCallback(
+        [&templateMutex, &templateData](const std::string& data)
+        {
+            std::lock_guard lock(templateMutex);
+            templateData = nlohmann::json::parse(data);
+        });
+
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    indexerConfig["exclusive_template"] = true;
+    auto indexerConnector {IndexerConnector(indexerConfig, TEMPLATE_FILE_PATH, "", true, nullptr, INDEXER_TIMEOUT)};
+    ASSERT_NO_THROW(waitUntil([this]() { return m_indexerServers[A_IDX]->initialized(); }, MAX_INDEXER_INIT_TIME_MS));
+
+    std::lock_guard lock(templateMutex);
+    EXPECT_EQ(templateData.at("index_patterns"), nlohmann::json::array({INDEXER_NAME}));
+    EXPECT_EQ(templateData.at("priority"), 10);
+    EXPECT_EQ(templateData.at("template"), TEMPLATE_DATA.at("template"));
+}
+
+/**
+ * @brief Test that a template rejected for its priority is reported as a warning when the template is exclusive, and
+ * that the initialization still completes.
+ *
+ */
+TEST_F(IndexerConnectorTest, TemplatePriorityConflictWarnedWhenExclusive)
+{
+    clearCapturedLogs();
+    m_indexerServers[A_IDX]->setInitTemplateResponseCallback([](const std::string&) -> std::pair<int, std::string>
+                                                             { return {400, TEMPLATE_PRIORITY_CONFLICT}; });
+
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    indexerConfig["exclusive_template"] = true;
+    auto indexerConnector {
+        IndexerConnector(indexerConfig, TEMPLATE_FILE_PATH, "", true, sharedTestLogFunction, INDEXER_TIMEOUT)};
+    ASSERT_NO_THROW(waitUntil([]() { return hasCapturedLog(Log::LOGLEVEL_INFO, CONNECTOR_INITIALIZED_LOG); },
+                              MAX_INDEXER_INIT_TIME_MS));
+
+    EXPECT_TRUE(hasCapturedLog(
+        Log::LOGLEVEL_WARNING,
+        "Index template 'indexer_connector_test_template' was rejected: index template "
+        "[indexer_connector_test_template] "
+        "has index patterns [indexer_connector_test] matching patterns from existing templates [other_template]"));
+    EXPECT_TRUE(hasCapturedLog(Log::LOGLEVEL_WARNING,
+                               "Another template with the same priority matches index 'indexer_connector_test'."));
+}
+
+/**
+ * @brief Test that a template rejected for its priority is only a debug message when the template is not exclusive.
+ *
+ */
+TEST_F(IndexerConnectorTest, TemplatePriorityConflictNotWarnedWhenNotExclusive)
+{
+    clearCapturedLogs();
+    m_indexerServers[A_IDX]->setInitTemplateResponseCallback([](const std::string&) -> std::pair<int, std::string>
+                                                             { return {400, TEMPLATE_PRIORITY_CONFLICT}; });
+
+    nlohmann::json indexerConfig;
+    indexerConfig["name"] = INDEXER_NAME;
+    indexerConfig["hosts"] = nlohmann::json::array({A_ADDRESS});
+    auto indexerConnector {
+        IndexerConnector(indexerConfig, TEMPLATE_FILE_PATH, "", true, sharedTestLogFunction, INDEXER_TIMEOUT)};
+    ASSERT_NO_THROW(waitUntil([]() { return hasCapturedLog(Log::LOGLEVEL_INFO, CONNECTOR_INITIALIZED_LOG); },
+                              MAX_INDEXER_INIT_TIME_MS));
+
+    EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_WARNING, "was rejected"));
+    EXPECT_TRUE(
+        hasCapturedLog(Log::LOGLEVEL_DEBUG_VERBOSE, "Index template 'indexer_connector_test_template' was rejected"));
 }
