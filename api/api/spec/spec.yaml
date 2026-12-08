@@ -3047,7 +3047,7 @@ components:
           type: string
 
     WazuhManagerConfiguration:
-      description: "Effective manager configuration (/etc/wazuh-manager/wazuh-manager.conf with the schema defaults applied). One property per top-level section of the schema."
+      description: "Effective manager configuration (/etc/wazuh-manager/wazuh-manager.yml with the schema defaults applied). One property per top-level section of the schema."
       type: object
       properties:
         global:
@@ -3309,17 +3309,17 @@ components:
         <tr>
         <td>auth</td>
         <td>auth</td>
-        <td><code>auth</code> section of <code>/etc/wazuh-manager/wazuh-manager.conf</code></td>
+        <td><code>auth</code> section of <code>/etc/wazuh-manager/wazuh-manager.yml</code></td>
         </tr>
         <tr>
         <td>request</td>
         <td>global</td>
-        <td><code>global</code> section of <code>/etc/wazuh-manager/wazuh-manager.conf</code></td>
+        <td><code>global</code> section of <code>/etc/wazuh-manager/wazuh-manager.yml</code></td>
         </tr>
         <tr>
         <td>request</td>
         <td>remote</td>
-        <td><code>remote</code> section of <code>/etc/wazuh-manager/wazuh-manager.conf</code></td>
+        <td><code>remote</code> section of <code>/etc/wazuh-manager/wazuh-manager.yml</code></td>
         </tr>
         <tr>
         <td>request</td>
@@ -3334,7 +3334,7 @@ components:
         <tr>
         <td>wazuh-manager-db</td>
         <td>wdb</td>
-        <td><code>wdb</code> section of <code>/etc/wazuh-manager/wazuh-manager.conf</code></td>
+        <td><code>wdb</code> section of <code>/etc/wazuh-manager/wazuh-manager.yml</code></td>
         </tr>
         <tr>
         <td>wmodules</td>
@@ -3839,7 +3839,7 @@ components:
     section:
       in: query
       name: section
-      description: "Indicates the manager configuration section (a top-level key of /etc/wazuh-manager/wazuh-manager.conf)"
+      description: "Indicates the manager configuration section (a top-level key of /etc/wazuh-manager/wazuh-manager.yml)"
       schema:
         type: string
         enum:
@@ -7015,8 +7015,9 @@ paths:
       tags:
         - Cluster
       summary: "Get node config"
-      description: "Return the manager configuration (/etc/wazuh-manager/wazuh-manager.conf) used in node {node_id}: the effective document
-      (schema defaults applied) as JSON, or the file as XML text with 'raw'. The 'section' and 'field' parameters will be
+      description: "Return the manager configuration (/etc/wazuh-manager/wazuh-manager.yml) used in node {node_id}: the effective document
+      (schema defaults applied) as JSON, or the file as YAML text (application/yaml) with 'raw', where a caller without
+      `cluster:read_secrets` gets the cluster key masked. The 'section' and 'field' parameters will be
       ignored if 'raw' parameter is provided. 'field' is looked up inside 'section': without it the request is refused
       with error 1103."
       operationId: api.controllers.cluster_controller.get_configuration_node
@@ -7085,6 +7086,19 @@ paths:
                   failed_items: []
                 message: "Configuration was successfully read in specified node"
                 error: 0
+            application/yaml:
+              schema:
+                type: string
+              example: |
+                global:
+                  agents_disconnection_time: "15m"
+                cluster:
+                  name: "wazuh"
+                  node_name: "master-node"
+                  key: "*****"
+                indexer:
+                  hosts:
+                    - "https://127.0.0.1:9200"
         '400':
           $ref: '#/components/responses/ResponseError'
         '401':
@@ -7101,7 +7115,7 @@ paths:
       tags:
         - Cluster
       summary: "Update node configuration"
-      description: "Replace the manager configuration (/etc/wazuh-manager/wazuh-manager.conf) of the given node with the XML text contained in the API request. The text is validated (syntax, schema, protected sections, secret options) before the file is written. A cluster key sent back masked (`*****`), as this API returns it to a caller without `cluster:read_secrets`, keeps the node's current key; changing the key to any other value requires `cluster:read_secrets` over that node and is refused with error 1132 otherwise. So is any change to the indexer section (hosts, TLS): every indexer host receives the manager's indexer credential. The node is resolved as every node-scoped request is, so `cluster:read` over it is needed too: without it the request is refused (403) on `node:id`. On a worker node, `vulnerability-detection.enabled` is accepted and stored but not applied: the master node's value is used on every node of the cluster."
+      description: "Replace the manager configuration (/etc/wazuh-manager/wazuh-manager.yml) of the given node with the YAML text contained in the API request, sent as `application/yaml` or `application/octet-stream` (an `application/xml` request is refused as an unsupported media type). The text is validated (syntax, schema, protected sections, secret options) before the file is written. A cluster key sent back masked (`\"*****\"`, quoted, as this API returns it to a caller without `cluster:read_secrets`, keeps the node's current key; changing the key to any other value requires `cluster:read_secrets` over that node and is refused with error 1132 otherwise. So is any change to the indexer section (hosts, TLS): every indexer host receives the manager's indexer credential. The node is resolved as every node-scoped request is, so `cluster:read` over it is needed too: without it the request is refused (403) on `node:id`. On a worker node, `vulnerability-detection.enabled` is accepted and stored but not applied: the master node's value is used on every node of the cluster."
       operationId: api.controllers.cluster_controller.update_configuration
       x-rbac-actions:
         - $ref: '#/x-rbac-catalog/actions/cluster:read'
@@ -7112,10 +7126,10 @@ paths:
         - $ref: '#/components/parameters/wait_for_complete'
         - $ref: '#/components/parameters/node_id'
       requestBody:
-        description: "Content of /etc/wazuh-manager/wazuh-manager.conf to be uploaded (XML text)"
+        description: "Content of /etc/wazuh-manager/wazuh-manager.yml to be uploaded (YAML text)"
         required: true
         content:
-          application/xml:
+          application/yaml:
             schema:
               type: string
               format: binary
