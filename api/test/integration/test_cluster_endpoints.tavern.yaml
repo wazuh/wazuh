@@ -532,6 +532,20 @@ stages:
           total_affected_items: 1
           total_failed_items: 0
 
+  - name: Request the file itself (master-node)
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/master-node/configuration"
+      method: GET
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      params:
+        raw: true
+    response:
+      status_code: 200
+      headers:
+        content-type: application/yaml
+
   - name: Request (worker)
     request:
       verify: False
@@ -734,7 +748,7 @@ stages:
       json:
         error: 0
         data:
-          # Asserts the SHAPE of the report -- the effective `remote` section of /etc/wazuh-manager/wazuh-manager.conf
+          # Asserts the SHAPE of the report -- the effective `remote` section of /etc/wazuh-manager/wazuh-manager.yml
           # (schema defaults applied): its three blocks are always present, with native types.
           affected_items:
             - remote:
@@ -1651,17 +1665,18 @@ stages:
           total_affected_items: 0
           total_failed_items: 1
 
-  # Only the five predefined entities are accepted (xmlToJson.cpp): any other reference is an XML syntax error
-  - name: A DOCTYPE with an external entity is refused, the file is never read
+  # The configuration is plain YAML: anchors, aliases and tags are refused for the whole text (a YAML syntax error,
+  # nothing is expanded or constructed), a duplicate key on the key itself.
+  - name: Anchors and aliases are refused
     request:
       verify: False
       url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
       method: PUT
       timeout: 15
-      data: '<?xml version="1.0"?><!DOCTYPE wazuh_config [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><wazuh_config><cluster><name>&xxe;</name></cluster></wazuh_config>'
+      data: "cluster: &c\n  name: \"wazuh\"\nglobal: *c\n"
       headers:
         Authorization: "Bearer {test_login_token}"
-        content-type: application/xml
+        content-type: application/yaml
     response: &configuration_refused
       status_code: 200
       json:
@@ -1676,18 +1691,81 @@ stages:
           total_affected_items: 0
           total_failed_items: 1
 
-  - name: Nested entities (billion laughs) are refused without being expanded
+  - name: Explicit tags are refused, nothing is constructed
     request:
       verify: False
       url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
       method: PUT
       timeout: 15
-      data: '<?xml version="1.0"?><!DOCTYPE wazuh_config [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;"><!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;"><!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;"><!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">]><wazuh_config><cluster><name>&e;</name></cluster></wazuh_config>'
+      data: "cluster:\n  name: !!python/object/apply:os.system [\"id\"]\n"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: application/yaml
+    response:
+      <<: *configuration_refused
+
+  # One line of XML is a valid YAML document holding a single string, which is not a configuration.
+  - name: XML text sent as YAML is refused
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
+      method: PUT
+      timeout: 15
+      data: "<wazuh_config><cluster><name>wazuh</name></cluster></wazuh_config>"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: application/yaml
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1130
+              id:
+                - 'worker1'
+          total_affected_items: 0
+          total_failed_items: 1
+
+  - name: A duplicate key is refused on that key
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
+      method: PUT
+      timeout: 15
+      data: "cluster:\n  name: \"wazuh\"\n  name: \"other\"\n"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: application/yaml
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1130
+              id:
+                - 'worker1'
+          total_affected_items: 0
+          total_failed_items: 1
+
+  - name: The configuration is not accepted as application/xml
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
+      method: PUT
+      data: "{valid_wazuh_conf:s}"
       headers:
         Authorization: "Bearer {test_login_token}"
         content-type: application/xml
     response:
-      <<: *configuration_refused
+      status_code: 415
+      json:
+        code: 6002
 
   - name: The node still answers after the refused uploads
     request:
