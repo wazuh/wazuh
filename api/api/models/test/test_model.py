@@ -195,13 +195,13 @@ def test_body_validate_content_type():
 
 def test_body_validate_content_type_collection():
     """Test class Body `validate_content_type` method with several accepted content types."""
-    accepted = ('application/octet-stream', 'application/xml')
+    accepted = ('application/octet-stream', 'application/yaml')
 
-    TestModel.validate_content_type(RequestMock('application/xml'), accepted)
+    TestModel.validate_content_type(RequestMock('application/yaml'), accepted)
     TestModel.validate_content_type(RequestMock('application/octet-stream'), accepted)
 
     with pytest.raises(ProblemException) as exc:
-        TestModel.validate_content_type(RequestMock('application/yaml'), accepted)
+        TestModel.validate_content_type(RequestMock('application/xml'), accepted)
 
     assert exc.value.ext['code'] == 6002
 
@@ -222,7 +222,7 @@ def test_body_validate_content_type_missing_when_octet_stream_is_accepted(conten
     """A body with no Content-Type is refused even by an operation that accepts `application/octet-stream`, the
     type the request object reports for a missing header."""
     with pytest.raises(ProblemException) as exc:
-        TestModel.validate_content_type(RequestMock(content_type), ('application/octet-stream', 'application/xml'))
+        TestModel.validate_content_type(RequestMock(content_type), ('application/octet-stream', 'application/yaml'))
 
     assert exc.value.status == 415
     assert exc.value.ext['code'] == 6002
