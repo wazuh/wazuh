@@ -26,8 +26,8 @@ set -euo pipefail
 #
 # Every daemon opens its pair after dropping privileges, through the group: the
 # files stay root-owned so the service user can read them but never rewrite them.
-# wazuh-manager.conf is NOT edited: the <remote><https> defaults already point at
-# these paths (the block is printed for review).
+# wazuh-manager.yml is NOT edited: the remote.https defaults already point at
+# these paths (the effective values are printed for review).
 #
 # The installation minted a CA of its own in /etc/wazuh-manager/ca. These pairs
 # come from the e2e CA, so that CA is replaced by the e2e CA's certificate alone
@@ -168,12 +168,13 @@ if [ -x "${RESOLVER}" ]; then
     "${RESOLVER}" --check -H "${WAZUH_MANAGER_HOME}" | sed 's/^/    /'
 fi
 
-CONF="${CONF_DIR}/wazuh-manager.conf"
-if [ -f "$CONF" ]; then
-    echo "==> <remote><https> certificate settings in ${CONF} (not edited):"
-    sed -n '/<remote>/,/<\/remote>/{/<https>/,/<\/https>/p}' "$CONF" \
-        | grep -E '<(certificate|key|ca_certificate)>' | sed 's/^[[:space:]]*/    /' || true
-    echo "    (keys not listed use the defaults: ${DEST_DIR}/remoted.pem, ${DEST_DIR}/remoted-key.pem, ${DEST_DIR}/root-ca.pem)"
+CONF="${CONF_DIR}/wazuh-manager.yml"
+CONF_TOOL="${WAZUH_MANAGER_HOME}/bin/wazuh-manager-conf"
+if [ -f "$CONF" ] && [ -x "$CONF_TOOL" ]; then
+    echo "==> remote.https certificate settings of ${CONF} (not edited; defaults included):"
+    for key in certificate key ca_certificate; do
+        echo "    ${key}: $("$CONF_TOOL" -f "$CONF" get "remote.https.${key}" 2>/dev/null || echo '(not readable)')"
+    done
 fi
 
 echo "==> Done. Start the manager to load them: ${CONTROL} start"

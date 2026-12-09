@@ -61,8 +61,8 @@ By default, the packages are downloaded from the staging nightly artifact URL
 manifests. If a package is missing from the primary manifest, the script tries
 the nightly backup manifest.
 
-Unless --no-listeners is given, the script also edits <remote> in
-/etc/wazuh-manager/wazuh-manager.conf so both agent listeners bind to
+Unless --no-listeners is given, the script also edits remote in
+/etc/wazuh-manager/wazuh-manager.yml so both agent listeners bind to
 0.0.0.0 (containerised agents reach the manager over the docker bridge) and
 resets the file's owner/group to root:wazuh-manager 660.
 
@@ -78,7 +78,7 @@ Options:
   --rotate-ca    Issue a new root CA instead of reusing certs/root-ca.{pem,key}.
                  Everything that trusts the current CA must be redeployed after
                  that (docker compose down -v && up -d, sudo ./wazuh_copy_certs.sh).
-  --no-listeners Do not touch /etc/wazuh-manager/wazuh-manager.conf.
+  --no-listeners Do not touch /etc/wazuh-manager/wazuh-manager.yml.
   --help, -h     Show this help.
 
 Required tools:
@@ -149,8 +149,66 @@ CERTS_DIR="${SCRIPT_DIR}/certs"
 # predating that default change may still carry the old 127.0.0.1 values.
 # Containerised agents reach the devContainer host over the docker bridge, so
 # loopback-only listeners refuse them with "Transport endpoint is not connected".
+# conf_edit <file> <python>: runs <python> on `doc`, the configuration loaded as a YAML mapping (values come in
+# through os.environ), writes the result next to the file and replaces the file only once wazuh-manager-conf
+# accepts it, so a refused edit leaves the configuration as it was; an edit that changes nothing leaves the
+# file alone. Every string is written double-quoted: PyYAML follows YAML 1.1 and would leave plain a string
+# the manager's YAML 1.2 reads as another type.
+function conf_edit() {
+  local conf="$1" new="$1.new" rc=0
+  "$CONF_PYTHON" - "$conf" "$new" "$2" <<'PY' || rc=$?
+import copy, os, sys
+
+import yaml
+
+path, new, edit = sys.argv[1:4]
+with open(path, encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh) or {}
+if not isinstance(doc, dict):
+    sys.exit(f"{path} is not a YAML mapping")
+before = copy.deepcopy(doc)
+exec(edit, {"doc": doc, "os": os})
+if doc == before:
+    sys.exit(3)
+
+
+class QuotedStrings(yaml.SafeDumper):
+    def represent_str(self, data):
+        return self.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+    def represent_dict(self, data):
+        return yaml.MappingNode("tag:yaml.org,2002:map",
+                                [(self.represent_scalar("tag:yaml.org,2002:str", key) if isinstance(key, str)
+                                  else self.represent_data(key), self.represent_data(value))
+                                 for key, value in data.items()])
+
+
+QuotedStrings.add_representer(str, QuotedStrings.represent_str)
+QuotedStrings.add_representer(dict, QuotedStrings.represent_dict)
+if os.path.lexists(new):
+    os.unlink(new)
+# Only root and the validator read it: it holds the cluster key.
+with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+    yaml.dump(doc, fh, Dumper=QuotedStrings, sort_keys=False, default_flow_style=False, width=float("inf"))
+PY
+  [[ $rc -eq 3 ]] && return 0
+  if [[ $rc -ne 0 ]]; then
+    rm -f "$new"
+    echo "ERROR: could not edit ${conf}; it was left unchanged." >&2
+    return 1
+  fi
+  if ! "$CONF_TOOL" -f "$new" validate; then
+    rm -f "$new"
+    echo "ERROR: the edited configuration does not validate; ${conf} was left unchanged." >&2
+    return 1
+  fi
+  cat "$new" > "$conf" && rm -f "$new"
+}
+
 function open_manager_listeners() {
-    local conf="${CONF_DIR}/wazuh-manager.conf"
+    local conf="${CONF_DIR}/wazuh-manager.yml"
+    local CONF_PYTHON="${WAZUH_MANAGER_HOME}/framework/python/bin/python3"
+    local CONF_TOOL="${WAZUH_MANAGER_HOME}/bin/wazuh-manager-conf"
 
     echo "==> Opening manager listeners for containerised agents..."
 
@@ -160,27 +218,24 @@ function open_manager_listeners() {
         return 0
     fi
 
-    # Scoped to <remote>: <cluster> carries its own <bind_addr>127.0.0.1</bind_addr>
-    # that must stay loopback for a single-node dev environment.
-    sed -i "/<remote>/,/<\/remote>/ {
-        s|<local_ip>127\.0\.0\.1</local_ip>|<local_ip>0.0.0.0</local_ip>|
-        s|<bind_addr>127\.0\.0\.1</bind_addr>|<bind_addr>0.0.0.0</bind_addr>|
-    }" "$conf"
+    # Only the remote listeners: cluster.bind_addr must stay loopback for a single-node dev environment.
+    conf_edit "$conf" '
+for section, key in (("legacy", "local_ip"), ("https", "bind_addr")):
+    listener = (doc.get("remote") or {}).get(section) or {}
+    if listener.get(key) == "127.0.0.1":
+        listener[key] = "0.0.0.0"
+' || return 1
 
     # Editors and package upgrades reset the group; remoted runs as wazuh-manager
-    # and reports a permission failure as "Error reading XML file (line 0)".
+    # and cannot load a configuration it cannot read.
     chown root:wazuh-manager "$conf"
     chmod 660 "$conf"
 
-    grep -nE "<local_ip>|<bind_addr>" "$conf" | sed 's/^/    /'
+    echo "    remote.legacy.local_ip: $("$CONF_TOOL" -f "$conf" get remote.legacy.local_ip)"
+    echo "    remote.https.bind_addr: $("$CONF_TOOL" -f "$conf" get remote.https.bind_addr)"
     echo "==> Restart the manager to apply: ${WAZUH_MANAGER_HOME}/bin/wazuh-manager-control restart"
 }
 
-# ==============================================================================
-#                          Certificates
-# ==============================================================================
-# First "- name:" under "manager:" in the certs YAML. awk rather than yq so the same
-# helper works under sudo in wazuh_copy_certs.sh; comments and blank lines skipped.
 function manager_node_name() {
   awk '
     function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
@@ -709,7 +764,7 @@ upsert_certs
 if (( NO_LISTENERS == 0 )); then
   open_manager_listeners
 else
-  echo "==> --no-listeners: leaving ${CONF_DIR}/wazuh-manager.conf untouched."
+  echo "==> --no-listeners: leaving ${CONF_DIR}/wazuh-manager.yml untouched."
 fi
 
 # Credentials file (.credentials.env, read by docker compose and wazuh_install_manager.sh)

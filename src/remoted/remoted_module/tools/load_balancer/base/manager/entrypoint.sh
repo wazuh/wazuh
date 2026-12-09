@@ -16,7 +16,66 @@ MASTER_ADDR="$3"
 DIR=/var/wazuh-manager
 # The manager configuration directory is fixed, outside the installation home.
 CONF_DIR=/etc/wazuh-manager
-CONF="$CONF_DIR/wazuh-manager.conf"
+CONF="$CONF_DIR/wazuh-manager.yml"
+# The manager's own interpreter carries PyYAML.
+CONF_PYTHON="$DIR/framework/python/bin/python3"
+CONF_TOOL="$DIR/bin/wazuh-manager-conf"
+
+# conf_edit <file> <python>: runs <python> on `doc`, the configuration loaded as a YAML mapping (values come in
+# through os.environ), writes the result next to the file and replaces the file only once wazuh-manager-conf
+# accepts it, so a refused edit leaves the configuration as it was; an edit that changes nothing leaves the
+# file alone. Every string is written double-quoted: PyYAML follows YAML 1.1 and would leave plain a string
+# the manager's YAML 1.2 reads as another type.
+function conf_edit() {
+    local conf="$1" new="$1.new" rc=0
+    "$CONF_PYTHON" - "$conf" "$new" "$2" <<'PY' || rc=$?
+import copy, os, sys
+
+import yaml
+
+path, new, edit = sys.argv[1:4]
+with open(path, encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh) or {}
+if not isinstance(doc, dict):
+    sys.exit(f"{path} is not a YAML mapping")
+before = copy.deepcopy(doc)
+exec(edit, {"doc": doc, "os": os})
+if doc == before:
+    sys.exit(3)
+
+
+class QuotedStrings(yaml.SafeDumper):
+    def represent_str(self, data):
+        return self.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+    def represent_dict(self, data):
+        return yaml.MappingNode("tag:yaml.org,2002:map",
+                                [(self.represent_scalar("tag:yaml.org,2002:str", key) if isinstance(key, str)
+                                  else self.represent_data(key), self.represent_data(value))
+                                 for key, value in data.items()])
+
+
+QuotedStrings.add_representer(str, QuotedStrings.represent_str)
+QuotedStrings.add_representer(dict, QuotedStrings.represent_dict)
+if os.path.lexists(new):
+    os.unlink(new)
+# Only root and the validator read it: it holds the cluster key.
+with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+    yaml.dump(doc, fh, Dumper=QuotedStrings, sort_keys=False, default_flow_style=False, width=float("inf"))
+PY
+    [[ $rc -eq 3 ]] && return 0
+    if [[ $rc -ne 0 ]]; then
+        rm -f "$new"
+        echo "ERROR: could not edit ${conf}; it was left unchanged." >&2
+        return 1
+    fi
+    if ! "$CONF_TOOL" -f "$new" validate; then
+        rm -f "$new"
+        echo "ERROR: the edited configuration does not validate; ${conf} was left unchanged." >&2
+        return 1
+    fi
+    cat "$new" > "$conf" && rm -f "$new"
+}
 
 echo "[entrypoint] $NODE_NAME ($NODE_TYPE), master at $MASTER_ADDR"
 
@@ -59,13 +118,8 @@ else
 fi
 
 # ---------------------------------------------------------------- cluster
-sed -i "s|<node_name>node01</node_name>|<node_name>$NODE_NAME</node_name>|" "$CONF"
-sed -i "/<cluster>/,/<\/cluster>/s|<bind_addr>127.0.0.1</bind_addr>|<bind_addr>0.0.0.0</bind_addr>|" "$CONF"
-sed -i "/<cluster>/,/<\/cluster>/s|<node>127.0.0.1</node>|<node>$MASTER_ADDR</node>|" "$CONF"
-sed -i "/<cluster>/,/<\/cluster>/s|<key>.*</key>|<key>9d273b53510fef702b54a92e9cffc82e</key>|" "$CONF"
-if [[ "$NODE_TYPE" != "master" ]]; then
-    sed -i "s|<node_type>master</node_type>|<node_type>worker</node_type>|" "$CONF"
-fi
+# This node's name and type, the master's address and the lab's key; written with the other
+# configuration edits once every certificate is staged (the edit is validated with file checks).
 
 # ---------------------------------------------------------------- remoted HTTPS
 # ca_certificate is NOT in the shipped configuration, so it falls back to the schema
@@ -75,11 +129,9 @@ fi
 # GUARDED BY THE SCHEMA ON PURPOSE: the option exists on the 5.0.0 branch but not in
 # every 5.0.0 package. Writing it blindly makes a slightly older build refuse to start
 # with error 1244 ("unknown option ... additionalProperties").
+SET_CA_CERTIFICATE=false
 if grep -q '"ca_certificate"' "$CONF_DIR/wazuh-manager.schema.json" 2>/dev/null; then
-    if ! grep -q '<ca_certificate>' "$CONF"; then
-        sed -i "s|\(<key>[^<]*remoted-key\.pem</key>\)|\1\n      <ca_certificate>$CONF_DIR/certs/root-ca.pem</ca_certificate>|" "$CONF"
-        echo "[entrypoint] remote.https.ca_certificate set explicitly"
-    fi
+    SET_CA_CERTIFICATE=true
 else
     echo "[entrypoint] this build has no remote.https.ca_certificate; leaving it unset"
 fi
@@ -108,12 +160,11 @@ INDEXER_HOST="${LAB_INDEXER:-https://wazuh-indexer:9200}"
 if [[ "$INDEXER_HOST" == "none" ]]; then
     INDEXER_HOST="https://wazuh-indexer.invalid:9200"
 fi
-sed -i "s|<host>https://127.0.0.1:9200</host>|<host>${INDEXER_HOST}</host>|" "$CONF"
 
 # The indexer trust is CONSUMED, never generated: every start is refused until
 # certs/indexer-ca.pem and WAZUH_INDEXER_MANAGER_PASSWORD resolve ("Unresolved credentials").
 # A single-host install imports both from /etc/wazuh-indexer/export/; the lab's indexer is
-# another container, so the CA is staged here under the name the generated <indexer><ssl>
+# another container, so the CA is staged here under the name the generated indexer.ssl
 # block already uses -- the operator-staged path of docs/ref/getting-started/installation.md
 # (no import marker: validated, never replaced).
 #
@@ -121,6 +172,7 @@ sed -i "s|<host>https://127.0.0.1:9200</host>|<host>${INDEXER_HOST}</host>|" "$C
 # the one opensearch.yml pins as plugins.security.authcz.admin_dn -- and the CA is the lab's.
 # The generated block names no client pair, so the staged one is added to it, once: this runs
 # on every boot.
+INDEXER_PAIR=false
 if [[ -d /lab-certs-indexer ]]; then
     install -o root -g wazuh-manager -m 640 /lab-certs-indexer/root-ca.pem \
         "$CONF_DIR/certs/indexer-ca.pem"
@@ -128,13 +180,30 @@ if [[ -d /lab-certs-indexer ]]; then
         "$CONF_DIR/certs/indexer-connector.pem"
     install -o root -g wazuh-manager -m 640 /lab-certs-indexer/admin-key.pem \
         "$CONF_DIR/certs/indexer-connector-key.pem"
-    if ! grep -q '<certificate>[^<]*indexer-connector\.pem</certificate>' "$CONF"; then
-        sed -i "/<indexer>/,/<\/indexer>/s|^\( *\)</certificate_authorities>|&\n\1<certificate>$CONF_DIR/certs/indexer-connector.pem</certificate>\n\1<key>$CONF_DIR/certs/indexer-connector-key.pem</key>|" "$CONF"
-    fi
+    INDEXER_PAIR=true
 else
     echo "[entrypoint] !! no /lab-certs-indexer: certs/indexer-ca.pem is missing," \
          "so the start will be refused" >&2
 fi
+
+# ---------------------------------------------------------------- configuration
+# Every edit above, in one validated write (the file checks need the staged certificates).
+NODE_NAME="$NODE_NAME" NODE_TYPE="$NODE_TYPE" MASTER_ADDR="$MASTER_ADDR" INDEXER_HOST="$INDEXER_HOST" \
+SET_CA_CERTIFICATE="$SET_CA_CERTIFICATE" INDEXER_PAIR="$INDEXER_PAIR" CONF_DIR="$CONF_DIR" conf_edit "$CONF" '
+certs = os.environ["CONF_DIR"] + "/certs"
+cluster = doc.setdefault("cluster", {})
+cluster.update(node_name=os.environ["NODE_NAME"], bind_addr="0.0.0.0", nodes=[os.environ["MASTER_ADDR"]],
+               key="9d273b53510fef702b54a92e9cffc82e")
+if os.environ["NODE_TYPE"] != "master":
+    cluster["node_type"] = "worker"
+if os.environ["SET_CA_CERTIFICATE"] == "true":
+    doc.setdefault("remote", {}).setdefault("https", {}).setdefault("ca_certificate", certs + "/root-ca.pem")
+indexer = doc.setdefault("indexer", {})
+indexer["hosts"] = [os.environ["INDEXER_HOST"]]
+if os.environ["INDEXER_PAIR"] == "true":
+    indexer.setdefault("ssl", {}).update(certificate=certs + "/indexer-connector.pem",
+                                         key=certs + "/indexer-connector-key.pem")
+' || exit 1
 
 # The password of the indexer's wazuh-manager user, through local.env (root, 0600, one link):
 # the resolver stores it in the keystore at the first start that finds none there, and never

@@ -3,10 +3,69 @@ set -euo pipefail
 
 # The manager configuration directory is fixed: it lives outside the installation home.
 CONF_DIR=/etc/wazuh-manager
-CONF="$CONF_DIR/wazuh-manager.conf"
+CONF="$CONF_DIR/wazuh-manager.yml"
 CERT_SRC=/certs
 CERT_DST="$CONF_DIR/certs"
 BIN=/var/wazuh-manager/bin
+# The manager's own interpreter carries PyYAML.
+CONF_PYTHON=/var/wazuh-manager/framework/python/bin/python3
+CONF_TOOL="$BIN/wazuh-manager-conf"
+
+# conf_edit <file> <python>: runs <python> on `doc`, the configuration loaded as a YAML mapping (values come in
+# through os.environ), writes the result next to the file and replaces the file only once wazuh-manager-conf
+# accepts it, so a refused edit leaves the configuration as it was; an edit that changes nothing leaves the
+# file alone. Every string is written double-quoted: PyYAML follows YAML 1.1 and would leave plain a string
+# the manager's YAML 1.2 reads as another type.
+function conf_edit() {
+  local conf="$1" new="$1.new" rc=0
+  "$CONF_PYTHON" - "$conf" "$new" "$2" <<'PY' || rc=$?
+import copy, os, sys
+
+import yaml
+
+path, new, edit = sys.argv[1:4]
+with open(path, encoding="utf-8") as fh:
+    doc = yaml.safe_load(fh) or {}
+if not isinstance(doc, dict):
+    sys.exit(f"{path} is not a YAML mapping")
+before = copy.deepcopy(doc)
+exec(edit, {"doc": doc, "os": os})
+if doc == before:
+    sys.exit(3)
+
+
+class QuotedStrings(yaml.SafeDumper):
+    def represent_str(self, data):
+        return self.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+    def represent_dict(self, data):
+        return yaml.MappingNode("tag:yaml.org,2002:map",
+                                [(self.represent_scalar("tag:yaml.org,2002:str", key) if isinstance(key, str)
+                                  else self.represent_data(key), self.represent_data(value))
+                                 for key, value in data.items()])
+
+
+QuotedStrings.add_representer(str, QuotedStrings.represent_str)
+QuotedStrings.add_representer(dict, QuotedStrings.represent_dict)
+if os.path.lexists(new):
+    os.unlink(new)
+# Only root and the validator read it: it holds the cluster key.
+with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+    yaml.dump(doc, fh, Dumper=QuotedStrings, sort_keys=False, default_flow_style=False, width=float("inf"))
+PY
+  [[ $rc -eq 3 ]] && return 0
+  if [[ $rc -ne 0 ]]; then
+    rm -f "$new"
+    echo "ERROR: could not edit ${conf}; it was left unchanged." >&2
+    return 1
+  fi
+  if ! "$CONF_TOOL" -f "$new" validate; then
+    rm -f "$new"
+    echo "ERROR: the edited configuration does not validate; ${conf} was left unchanged." >&2
+    return 1
+  fi
+  cat "$new" > "$conf" && rm -f "$new"
+}
 
 # The manager binaries resolve paths such as queue/keystore relative to the
 # working directory, not to an environment variable.
@@ -89,50 +148,15 @@ chown -R wazuh-manager:wazuh-manager queue/keystore
 # The image's export/ca.pem names whatever CA its installation had; the start publishes the
 # e2e CA staged above in its place.
 
-# Point the indexer connection at the indexer container.
-sed -i "s#<host>https://[^<]*</host>#<host>https://${INDEXER_HOST}:${INDEXER_PORT}</host>#" "$CONF"
-
-# Replace the <cluster> block with this node's definition (workers join the
-# master that runs on the host; no load balancer is involved).
-read -r -d '' BLOCK <<EOF || true
-  <cluster>
-    <name>${CLUSTER_NAME}</name>
-    <node_name>${NODE_NAME}</node_name>
-    <node_type>${NODE_TYPE}</node_type>
-    <key>${CLUSTER_KEY}</key>
-    <port>1516</port>
-    <bind_addr>0.0.0.0</bind_addr>
-    <nodes>
-        <node>${MASTER_ADDR}</node>
-    </nodes>
-  </cluster>
-EOF
-
-# Replace an existing <cluster> block, or insert one before the closing root tag
-# (the default config ships without <cluster>, so a plain replace would be a no-op).
-if grep -q '<cluster>' "$CONF"; then
-  # Only the first block is replaced, and a block opened and closed on the same
-  # line must not switch skipping on (it would drop the rest of the file).
-  awk -v block="$BLOCK" '
-    /<cluster>/ && !done { print block; done=1; if ($0 !~ /<\/cluster>/) skip=1; next }
-    skip && /<\/cluster>/ { skip=0; next }
-    skip                 { next }
-                         { print }
-  ' "$CONF" > "${CONF}.new"
-else
-  awk -v block="$BLOCK" '
-    /<\/wazuh_config>/ && !done { print block; done=1 }
-    { print }
-  ' "$CONF" > "${CONF}.new"
-fi
-# Validate the staged file (XML, schema, cross-field rules) before it replaces
-# the configuration; an invalid result leaves the original untouched.
-if ! "$BIN/wazuh-manager-conf" -f "${CONF}.new" validate; then
-  echo "ERROR: the new cluster configuration does not validate; ${CONF} left unchanged." >&2
-  rm -f "${CONF}.new"
-  exit 1
-fi
-cat "${CONF}.new" > "$CONF" && rm -f "${CONF}.new"
+# Point the indexer connection at the indexer container, and replace the cluster section with this node's
+# definition (workers join the master that runs on the host; no load balancer is involved).
+INDEXER_URL="https://${INDEXER_HOST}:${INDEXER_PORT}" CLUSTER_NAME="$CLUSTER_NAME" NODE_NAME="$NODE_NAME" \
+NODE_TYPE="$NODE_TYPE" CLUSTER_KEY="$CLUSTER_KEY" MASTER_ADDR="$MASTER_ADDR" conf_edit "$CONF" '
+doc.setdefault("indexer", {})["hosts"] = [os.environ["INDEXER_URL"]]
+doc["cluster"] = {"name": os.environ["CLUSTER_NAME"], "node_name": os.environ["NODE_NAME"],
+                  "node_type": os.environ["NODE_TYPE"], "key": os.environ["CLUSTER_KEY"], "port": 1516,
+                  "bind_addr": "0.0.0.0", "nodes": [os.environ["MASTER_ADDR"]]}
+' || exit 1
 
 # The shell supervises the manager from here on, startup included. tini forwards
 # docker stop's SIGTERM to this shell, and bash defers a trap while a foreground
