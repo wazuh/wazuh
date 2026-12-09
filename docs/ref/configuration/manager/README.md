@@ -207,9 +207,11 @@ validated. Comments (`# …`) are allowed anywhere and ignored.
 - The API serves the effective sections as JSON (`GET /cluster/{node_id}/configuration`, optional
   `section`/`field`) or, with `raw=true`, the file itself as `application/yaml`; it replaces the file with a YAML
   document (`PUT /cluster/{node_id}/configuration`, `application/yaml` or `application/octet-stream`;
-  `application/xml` is refused with error 6002, HTTP 415). A document that breaks the YAML rules above is refused
+  `application/xml` is refused with HTTP 415, `Unsupported Media Type`, before the request reaches the handler, so
+  the body carries no Wazuh error code). A document that breaks the YAML rules above is refused
   with error 1131, and an invalid one with error 1130 and the same JSON pointer; an XML text sent as YAML is one of
-  them, usually 1130. A new `cluster.key`, or any change to `indexer`, needs `cluster:read_secrets` over the
+  them: 1131 when it is not valid YAML (the file 5.0 generates is not, because of its header comment), 1130 when it
+  reads as a single string. A new `cluster.key`, or any change to `indexer`, needs `cluster:read_secrets` over the
   node (error 1132 otherwise); the `upload_configuration` block of the target node's `api.yaml` can
   also forbid changing `indexer` (error 1127) or `agents.allow_higher_versions` under `auth` or
   `remote` (error 1129) — see [Server API configuration](../../modules/server-api/configuration.md#upload_configuration).
