@@ -22,6 +22,8 @@ import tempfile
 
 import pytest
 
+import fake_conf_cli
+
 HERE = os.path.dirname(os.path.realpath(__file__))
 BENCH = os.path.join(HERE, '..')
 sys.path.insert(0, BENCH)
@@ -544,7 +546,7 @@ def fake_manager(tmp_path, v2_extra=()):
         f = home / "bin" / name
         f.write_text(f'#!/usr/bin/env bash\necho "{name} $*" >> "{log}"\n')
         f.chmod(0o755)
-    (conf / "wazuh-manager.conf").write_text("<x/>\n")
+    (conf / "wazuh-manager.yml").write_text("cluster:\n  name: \"x\"\n")
     (conf / "wazuh-manager-internal-options.conf").write_text("wazuh_modules.x=1\n")
     snaps = tmp_path / "snaps"
     for side, extra in (("v1", ["lib/libold.so"]), ("v2", list(v2_extra))):
@@ -670,7 +672,7 @@ def test_prepare_manager_side_dry_run_lists_the_whole_restore(tmp_path):
     assert "libindexer_connector.so" not in text.split("3. unpack")[0].split("2. delete")[1]
     assert "tar -xpf" in text and str(tmp_path / "v1" / "snapshot.tar") in text
     assert "ab_options/v1.conf" in text and "analysisd.indexer_queue_max_bytes=1073741824" in text
-    assert "wazuh-manager-conf -f /etc/wazuh-manager/wazuh-manager.conf" in text and "validate" in text
+    assert "wazuh-manager-conf -f /etc/wazuh-manager/wazuh-manager.yml" in text and "validate" in text
     assert not (tmp_path / "home").exists()
 
 
@@ -930,25 +932,34 @@ def print_url(env_extra):
 
 
 def test_the_probe_address_comes_from_the_manager_config_else_127_0_0_1(tmp_path):
-    """`localhost` is not in the e2e node's certificate (IP:127.0.0.1, DNS:wazuh-indexer)."""
-    conf = tmp_path / "wazuh-manager.conf"
-    conf.write_text("<wazuh_config><indexer><hosts><host>https://10.1.2.3:9200</host>"
-                    "<host>https://10.9.9.9:9200</host></hosts></indexer></wazuh_config>\n")
-    assert print_url({"WAZUH_MANAGER_CONF": str(conf)}) == "https://10.1.2.3:9200"
-    conf.write_text("<wazuh_config><indexer><hosts><host>wazuh-indexer:9200</host></hosts></indexer></wazuh_config>")
-    assert print_url({"WAZUH_MANAGER_CONF": str(conf)}) == "https://wazuh-indexer:9200"
-    assert print_url({"WAZUH_MANAGER_CONF": str(tmp_path / "none.conf")}) == "https://127.0.0.1:9200"
-    conf.write_text("<not xml")
-    assert print_url({"WAZUH_MANAGER_CONF": str(conf)}) == "https://127.0.0.1:9200"
-    assert print_url({"WAZUH_MANAGER_CONF": str(conf), "INDEXER_URL": "https://idx:9201/"}) == "https://idx:9201"
+    """`localhost` is not in the e2e node's certificate (IP:127.0.0.1, DNS:wazuh-indexer).
+
+    The address is what the manager's own wazuh-manager-conf answers for indexer.hosts (a stand-in here)."""
+    conf = tmp_path / "wazuh-manager.yml"
+    conf.write_text("indexer: {}\n")
+    home = tmp_path / "home"
+
+    def url_with(values, **extra):
+        fake_conf_cli.install(str(home), values=values)
+        return print_url(dict({"WAZUH_MANAGER_CONF": str(conf), "WAZUH_MANAGER_HOME": str(home)}, **extra))
+
+    assert url_with({"indexer.hosts": ["https://10.1.2.3:9200", "https://10.9.9.9:9200"]}) == "https://10.1.2.3:9200"
+    assert url_with({"indexer.hosts": ["wazuh-indexer:9200"]}) == "https://wazuh-indexer:9200"
+    assert url_with({"indexer.hosts": []}, WAZUH_MANAGER_CONF=str(tmp_path / "none.yml")) == "https://127.0.0.1:9200"
+    assert url_with({}) == "https://127.0.0.1:9200"                      # the tool refuses the file
+    assert print_url({"WAZUH_MANAGER_CONF": str(conf),
+                      "WAZUH_MANAGER_HOME": str(tmp_path / "no-manager")}) == "https://127.0.0.1:9200"
+    assert url_with({"indexer.hosts": ["https://10.1.2.3:9200"]},
+                    INDEXER_URL="https://idx:9201/") == "https://idx:9201"
     for script in ("indexer_ingest_probe.sh", "ab_indexer.sh"):
         assert "https://localhost:9200" not in open(os.path.join(BENCH, script)).read()
 
 
 def test_ab_indexer_uses_the_derived_address(tmp_path):
-    conf = tmp_path / "wazuh-manager.conf"
-    conf.write_text("<wazuh_config><indexer><hosts><host>https://10.1.2.3:9200</host></hosts></indexer></wazuh_config>")
-    env = dict(os.environ, PYTHON=sys.executable, WAZUH_MANAGER_CONF=str(conf))
+    conf = tmp_path / "wazuh-manager.yml"
+    conf.write_text("indexer: {}\n")
+    fake_conf_cli.install(str(tmp_path / "home"), values={"indexer.hosts": ["https://10.1.2.3:9200"]})
+    env = dict(os.environ, PYTHON=sys.executable, WAZUH_MANAGER_CONF=str(conf), WAZUH_MANAGER_HOME=str(tmp_path / "home"))
     env.pop("INDEXER_URL", None)
     out = subprocess.run(["bash", "-c", f'AB_SOURCE_ONLY=1 source "{BENCH}/ab_indexer.sh" --scenario drain-engine; '
                           'echo "URL=$INDEXER_URL"'], capture_output=True, text=True, env=env, timeout=30)
@@ -1135,7 +1146,8 @@ def test_syscollector_drain_scenario_never_abandons_a_session():
 def run_probe(tmp_path, env_extra, args=("--once", "--patterns", "wazuh-events*")):
     log = tmp_path / "curl.log"
     env = clean_env(PATH=f"{curl_stub(tmp_path)}:{os.environ['PATH']}", CURL_LOG=str(log), PYTHON=sys.executable,
-                    WAZUH_MANAGER_CONF=str(tmp_path / "no-manager.conf"),
+                    WAZUH_MANAGER_CONF=str(tmp_path / "no-manager.yml"),
+                    WAZUH_MANAGER_HOME=str(tmp_path / "no-manager-home"),
                     INDEXER_CREDENTIALS_FILE=str(tmp_path / "no-credentials.env"))
     env.update(env_extra)
     out = subprocess.run(["bash", os.path.join(BENCH, "indexer_ingest_probe.sh"), *args],
@@ -1183,9 +1195,12 @@ def test_the_default_ca_is_the_managers_indexer_ca_and_k_needs_insecure(tmp_path
     # the CA the manager's config names wins over the default
     ca = tmp_path / "configured-ca.pem"
     ca.write_text("ca\n")
-    conf = tmp_path / "wazuh-manager.conf"
-    conf.write_text("<wazuh_config><indexer><hosts><host>https://10.1.2.3:9200</host></hosts><ssl>"
-                    f"<certificate_authorities><ca>{ca}</ca></certificate_authorities></ssl></indexer></wazuh_config>")
+    conf = tmp_path / "wazuh-manager.yml"
+    conf.write_text("indexer: {}\n")
+    home = tmp_path / "home"
+    fake_conf_cli.install(str(home), values={"indexer.hosts": ["https://10.1.2.3:9200"],
+                                             "indexer.ssl.certificate_authorities": [str(ca)]})
+    creds = dict(creds, WAZUH_MANAGER_HOME=str(home))
     (tmp_path / "curl.log").unlink(missing_ok=True)
     out, log = run_probe(tmp_path, dict(creds, WAZUH_MANAGER_CONF=str(conf)))
     assert out.returncode == 0 and all(f"--cacert {ca}" in l for l in argv_lines(log)), out.stderr + log
