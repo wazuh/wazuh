@@ -11,6 +11,7 @@
 #include <gmock/gmock.h>
 #include <cstdio>
 #include <memory>
+#include <new>
 #include <string>
 #include <vector>
 #include "users_linux.hpp"
@@ -754,4 +755,48 @@ TEST(UsersProviderTest, CollectKeepsTheLocalSetWhenALocalLineIsLong)
     EXPECT_EQ(result[1]["is_remote"], 0);
     EXPECT_EQ(result[2]["is_remote"], 0) << "qa_after comes after the long line";
     EXPECT_EQ(result[3]["is_remote"], 1);
+}
+
+// Growing the buffer can fail to allocate; the exception still closes /etc/passwd.
+TEST(UsersProviderTest, CollectLocalClosesThePasswdFileWhenAReadThrows)
+{
+    auto mockPasswd = std::make_shared<MockPasswdWrapper>();
+    auto mockSys = std::make_shared<MockSystemWrapper>();
+
+    FILE* mockFile = reinterpret_cast<FILE*>(0x1234);
+    EXPECT_CALL(*mockSys, fopen(::testing::StrEq("/etc/passwd"), ::testing::StrEq("r")))
+    .WillOnce(::testing::Return(mockFile));
+    EXPECT_CALL(*mockSys, fclose(mockFile)).WillOnce(::testing::Return(0));
+
+    EXPECT_CALL(*mockPasswd, fgetpwent_r(mockFile, ::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillOnce(::testing::Throw(std::bad_alloc()));
+
+    UsersProvider provider(mockPasswd, mockSys);
+    EXPECT_THROW(provider.collect(false), std::bad_alloc);
+}
+
+// Same for the read that tells local accounts from directory ones.
+TEST(UsersProviderTest, CollectClosesThePasswdFileWhenTheLocalNameReadThrows)
+{
+    auto mockPasswd = std::make_shared<MockPasswdWrapper>();
+    auto mockSys = std::make_shared<MockSystemWrapper>();
+
+    FILE* mockFile = reinterpret_cast<FILE*>(0x1234);
+    EXPECT_CALL(*mockSys, fopen(::testing::StrEq("/etc/passwd"), ::testing::StrEq("r")))
+    .WillOnce(::testing::Return(mockFile));
+    EXPECT_CALL(*mockSys, fclose(mockFile)).WillOnce(::testing::Return(0));
+
+    EXPECT_CALL(*mockPasswd, fgetpwent_r(mockFile, ::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillOnce(::testing::Throw(std::bad_alloc()));
+
+    auto nssRows = std::make_shared<PasswdRows>();
+    nssRows->rows = {makePwd("root", 0)};
+
+    EXPECT_CALL(*mockPasswd, setpwent()).Times(1);
+    EXPECT_CALL(*mockPasswd, endpwent()).Times(1);
+    EXPECT_CALL(*mockPasswd, getpwent_r(::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke(serveGetpwent(nssRows)));
+
+    UsersProvider provider(mockPasswd, mockSys);
+    EXPECT_THROW(provider.collect(), std::bad_alloc);
 }

@@ -56,11 +56,19 @@ nlohmann::json UsersProvider::collectWithConstraints(const std::set<std::string>
     return collectLocalUsers(usernames, uids);
 }
 
+UsersProvider::PasswdFile UsersProvider::openPasswdFile() const
+{
+    return PasswdFile {m_sysWrapper->fopen(PASSWD_FILE_PATH, "r"), [this](FILE * file)
+    {
+        m_sysWrapper->fclose(file);
+    }};
+}
+
 std::set<std::string> UsersProvider::collectLocalUsernames()
 {
     std::set<std::string> localUsernames;
 
-    FILE* passwd_file = m_sysWrapper->fopen(PASSWD_FILE_PATH, "r");
+    const auto passwd_file = openPasswdFile();
 
     if (passwd_file == nullptr)
     {
@@ -85,7 +93,7 @@ std::set<std::string> UsersProvider::collectLocalUsernames()
     {
         ret = buf.call([&](char* data, size_t size)
         {
-            return m_passwdWrapper->fgetpwent_r(passwd_file, &pwd, data, size, &result);
+            return m_passwdWrapper->fgetpwent_r(passwd_file.get(), &pwd, data, size, &result);
         });
         return ret == 0 && result != nullptr;
     };
@@ -97,8 +105,6 @@ std::set<std::string> UsersProvider::collectLocalUsernames()
             localUsernames.emplace(result->pw_name);
         }
     }
-
-    m_sysWrapper->fclose(passwd_file);
 
     // ENOENT means end of file; anything else means it was not read to the end, and a partial set
     // would flag every name past that point as remote. Discard it and fall back to reporting local.
@@ -134,7 +140,7 @@ nlohmann::json UsersProvider::collectLocalUsers(const std::set<std::string>& use
 {
     nlohmann::json results = nlohmann::json::array();
 
-    FILE* passwd_file = m_sysWrapper->fopen(PASSWD_FILE_PATH, "r");
+    const auto passwd_file = openPasswdFile();
 
     if (passwd_file == nullptr)
     {
@@ -154,7 +160,7 @@ nlohmann::json UsersProvider::collectLocalUsers(const std::set<std::string>& use
     {
         return buf.call([&](char* data, size_t size)
         {
-            return m_passwdWrapper->fgetpwent_r(passwd_file, &pwd, data, size, &result);
+            return m_passwdWrapper->fgetpwent_r(passwd_file.get(), &pwd, data, size, &result);
         }) == 0 && result != nullptr;
     };
 
@@ -174,7 +180,6 @@ nlohmann::json UsersProvider::collectLocalUsers(const std::set<std::string>& use
         results.push_back(genUserJson(result, false));
     }
 
-    m_sysWrapper->fclose(passwd_file);
     return results;
 }
 
