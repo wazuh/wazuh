@@ -277,7 +277,7 @@ namespace indexer_client::detail
                 [curlCode = m_nodes.front().lastCurlCode]()
                 {
                     logWarn(TAG,
-                            "Every indexer node fails the TLS handshake (curl %d): check <indexer><ssl> (set "
+                            "Every indexer node fails the TLS handshake (curl %d): check indexer.ssl (set "
                             "certificate_authorities if no CA is configured; update it if the indexer CA was rotated) "
                             "and restart the manager.",
                             curlCode);

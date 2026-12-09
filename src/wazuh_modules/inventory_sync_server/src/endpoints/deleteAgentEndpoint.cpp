@@ -162,7 +162,7 @@ namespace invsync::endpoints::delete_agent
                 {
                     LOGFN_WARN(logFn(),
                                "Rejected %llu agent deletion(s) with 503 %s: no configured indexer "
-                               "host is currently healthy. Check the <indexer> hosts and that the indexer is "
+                               "host is currently healthy. Check indexer.hosts and that the indexer is "
                                "running.",
                                static_cast<unsigned long long>(decision.total),
                                decision.period().c_str());
