@@ -74,11 +74,36 @@ def get_token_login_api():
         raise Exception(f"Error obtaining login token: {response.json()}")
 
 
+def get_valid_token_login_api():
+    """Get an API token that the master node accepts.
+
+    The nodes of the environment share the security directory and each of them writes its own key pair there when
+    every token is revoked, so the two files can end up with the keys of different pairs. No token is valid from then
+    on, until a single node writes the pair again.
+
+    Returns
+    -------
+    str
+        API token
+    """
+    for _ in range(3):
+        token = get_token_login_api()
+        response = requests.get(f"{common['protocol']}://{common['host']}:{common['master_port']}/",
+                                headers={'Authorization': f'Bearer {token}'}, verify=False)
+        if response.status_code != 401:
+            break
+        subprocess.run(['docker', 'exec', 'env-wazuh-master-1', '/var/ossec/framework/python/bin/python3', '-c',
+                        'from api.authentication import change_keypair; change_keypair()'])
+        time.sleep(1)
+
+    return token
+
+
 @pytest.hookimpl(optionalhook=True)
 def pytest_tavern_beta_before_every_test_run(test_dict, variables):
     """Disable HTTPS verification warnings."""
     urllib3.disable_warnings()
-    variables["test_login_token"] = get_token_login_api()
+    variables["test_login_token"] = get_valid_token_login_api()
 
 
 def build_and_up(env_mode: str, interval: int = 10, build: bool = True):
