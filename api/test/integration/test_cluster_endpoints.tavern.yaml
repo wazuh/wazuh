@@ -1765,7 +1765,7 @@ stages:
     response:
       status_code: 415
       json:
-        code: 6002
+        title: Unsupported Media Type
 
   - name: The node still answers after the refused uploads
     request:
