@@ -5368,7 +5368,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.rules\" -o -name \"*.conf\" \\) -exec stat -Lc \"%U\" {} + -> !r:root|\\s*"
+      - "c:find /etc/audit/ -type f \\( -name \"*.rules\" -o -name \"*.conf\" \\) -exec stat -Lc \"%U\" {} + -> r:(?-i)^(?!root$)\\S+$"
 
   # 4.1.4.7 Ensure audit configuration files belong to group root. (Automated)
   - id: 31596
@@ -5430,7 +5430,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%U\" {} + -> !r:root|\\s*"
+      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%U\" {} + -> r:(?-i)^(?!root$)\\S+$"
 
   # 4.1.4.8 Ensure audit tools are 755 or more restrictive. (Automated)
   - id: 31597
