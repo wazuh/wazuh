@@ -6,7 +6,7 @@
 
 | Issue | Comment |
 |-------|---------|
-| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Added YAML support to the manager configuration library and the `wazuh-manager-conf migrate-to-yml` command, which converts `wazuh-manager.conf` to YAML (to standard output, to a new file, as a check, or as the upgrade step that writes `wazuh-manager.yml` and keeps the original as `wazuh-manager.conf.deprecated_backup`). The library also reports where each value sits in a YAML text, for masking secrets. The manager still reads `wazuh-manager.conf` |
+| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Added YAML support to the manager configuration library and the `wazuh-manager-conf migrate-to-yml` command, which converts `wazuh-manager.conf` to YAML (to standard output, to a new file, as a check, or as the upgrade step that writes `wazuh-manager.yml` and keeps the original as `wazuh-manager.conf.deprecated_backup`). The library also reports where each value sits in a YAML text, for masking secrets |
 
 #### Changed
 
@@ -16,6 +16,7 @@
 | [#35897](https://github.com/wazuh/wazuh/issues/35897) | Unified the Content Manager across the manager: the Engine's ruleset and IoC sync and the Vulnerability Scanner's feed now share one library that validates the CTI consumer inside the download snapshot; the `content_manager` modulesd module is removed |
 | [#38735](https://github.com/wazuh/wazuh/issues/38735) | Changed `POST /download` for `resource_type: config` to derive the configuration from the requesting agent's groups: `resource_id` becomes optional and, when sent, must equal that selector. Group names in a `resource_id` are limited to `A-Za-z0-9._-`. |
 | [#42058](https://github.com/wazuh/wazuh/issues/42058) | Updated the bundled libyaml to 0.2.5. |
+| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Changed the manager configuration to `/etc/wazuh-manager/wazuh-manager.yml` (YAML). Fresh installations generate it; an upgrade from 5.0 converts `wazuh-manager.conf`, keeps the original as `wazuh-manager.conf.deprecated_backup` and leaves the manager stopped when the conversion fails. Every daemon, the engine and `wazuh-manager-conf` read the YAML file; the Server API exchanges it as `application/yaml` and masks the cluster key in the raw file by position |
 
 #### Removed
 
