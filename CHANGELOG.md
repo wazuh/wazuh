@@ -105,6 +105,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
 
 ## Prior versions
 
