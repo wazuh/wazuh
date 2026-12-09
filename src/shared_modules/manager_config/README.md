@@ -35,9 +35,9 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 | RF-4 | Defaults declared in the schema are filled into the effective document (a missing section = its defaults) | `src/defaults.cpp` |
 | RF-5 | Uniform, fatal cross-field rules: certificate/key pairing, no `.`/`..` prefix segments, distinct listener ports, existence of the HTTPS/authd certificate files (relative to the manager home; nothing recreates them at start — the credential resolver issues them once at installation, or the operator provisions them, e.g. with wazuh-certs-tool — so the `file not found` verdict carries that hint; the existence of `indexer.ssl.*` is not checked here: the credential resolver owns those files — imported from the indexer's export or staged by the operator — and refuses the start itself, before any daemon runs, when they are missing), the location of `indexer.ssl.*` (directly in `/etc/wazuh-manager/certs`, the resolver's rule), and a system CA bundle when an `https` indexer host has no `indexer.ssl.certificate_authorities` (the indexer client's, `indexer_client`, own rule: `checkIndexerSystemCa`) | `src/semantics.cpp` |
 | RF-6 | `sectionJson()` / `documentJson()` canonical JSON (cJSON-parseable); C API without exceptions or C++ types across the boundary | `src/manager_config.cpp`, `src/manager_config_c.cpp` |
-| RF-7 | YAML reader (`LoadOptions::format = Format::Yaml`): the same canonical document as the XML step, typed by the YAML 1.2 core schema alone (`yes`/`no` are strings); anchors, aliases, merge keys, tags, a second document and directives other than `%YAML 1.2` rejected for the whole file; a duplicate key or a key that is not a string reported on its pointer while the rest is still validated | `src/yamlToJson.cpp` |
+| RF-7 | YAML reader (`LoadOptions::format = Format::Yaml`): the same canonical document as the XML step, typed by the YAML 1.2 core schema alone (`yes`/`no` are strings); anchors, aliases, merge keys, tags, a second document and directives other than `%YAML 1.2` rejected for the whole file; a duplicate key, a key that is not a string or U+0000 in a value or key reported on its pointer while the rest is still validated | `src/yamlToJson.cpp` |
 | RF-8 | XML → YAML conversion: only the values the file sets, in its order, every string double-quoted, under a header naming the source; the text is read back and must give the identical document, or nothing is returned | `src/jsonToYaml.cpp`, `src/manager_config.cpp` |
-| RF-9 | `wazuh-manager-conf migrate-to-yml`: standard output, a new file (`-o`), a check (`--check`) or the upgrade step (`--replace`: `wazuh-manager.yml` beside the file with its owner and mode, the original kept as `.deprecated_backup`, nothing overwritten, nothing changed on failure); no message prints an option value | `cli/manager-conf.cpp` |
+| RF-9 | `wazuh-manager-conf migrate-to-yml`: standard output, a new file (`-o`), a check (`--check`) or the upgrade step (`--replace`: `wazuh-manager.yml` beside the file with its owner and mode, the original kept as `.deprecated_backup`, nothing overwritten, nothing changed on failure); no message prints a secret: errors name pointers, and only the certificate, key and port rules quote the path or port they are about | `cli/manager-conf.cpp` |
 | RF-10 | Byte range, line and column of every value a JSON pointer names in a YAML text | `src/yamlToJson.cpp` |
 | RNF-1 | C++17, STATIC, manager only, pugixml + libyaml + rapidjson PRIVATE | `CMakeLists.txt` |
 | RNF-2 | Schema embedded at build time (`generated/embeddedSchema.hpp`) | `CMakeLists.txt` |
@@ -148,7 +148,8 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   nothing else reported): libyaml's syntax and encoding errors, the size and depth limits, a directive other than
   `%YAML 1.2` (any `%TAG` included), a tag (`!` included), an anchor, an alias, a merge key, a second document.
   Element-level (on a pointer, the rest still validated): a duplicate key (the first occurrence kept, the message
-  naming both lines) and a key that is not a string (the pair left out, reported on its mapping). The depth limit is
+  naming both lines), a key that is not a string (the pair left out, reported on its mapping) and U+0000 in a quoted
+  value or key (the consumers read values as C strings, so they would see only the text before it). The depth limit is
   enforced on the start events, before libyaml reads further: past a few thousand open collections its cost grows
   quadratically. libyaml's own encoding detection is kept, so a UTF-8 byte order mark is skipped; a stream it detects
   as UTF-16 is refused.
@@ -156,7 +157,8 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   *before* the defaults are filled (the same raw copy the semantics read), so the YAML carries the administrator's
   values and nothing else, in the file's order. Comments are not carried. The writer is hand-written for the
   schema's shapes (objects, scalar lists, strings, booleans, integers); anything else is an internal error on its
-  pointer. Strings are always double-quoted and escape every character YAML would not keep as written (controls,
+  pointer. A value that is not valid UTF-8 passes the XML reader, which does not check the encoding, but YAML cannot
+  carry it: it is refused on its pointer as a problem of the file, with the hint to re-encode it. Strings are always double-quoted and escape every character YAML would not keep as written (controls,
   DEL, NEL — which libyaml folds into a space inside a quoted string — LS, PS, the byte order mark); keys are quoted
   unless they can only be read as a string. Every conversion reads its own output back with `yamlToJson()` and
   compares it with the source document member by member — names, order, JSON types, values — so the writer and the
@@ -338,6 +340,8 @@ parses the file itself, it runs `bin/wazuh-manager-conf dump`/`validate` (`frame
 | malformed XML, raw `&`, `--` in a comment, second root, wrong root | `invalid XML: … (line N)` / specific message with the line, empty JSON pointer |
 | malformed YAML or a construct the file may not use (tag, anchor, alias, merge key, directive other than `%YAML 1.2`, second document, too deep) | `invalid YAML: line L, column C: <reason>`, empty JSON pointer (`(1244): Invalid configuration at '/': …` in the CLI) |
 | duplicate YAML key, key that is not a string | on the pointer of the duplicate or of its mapping: `duplicate key '<key>' (lines A and B)`, `key '<key>' is not a string; quote it to use it as a name (line N)` |
+| conversion of a value that is not valid UTF-8 | `the value is not valid UTF-8, which YAML cannot carry: re-encode the file as UTF-8`, on its pointer |
+| a quoted YAML value or key holding U+0000 (written `\0`, `\x00` or `\u0000`) | `a value may not contain the NUL character (line N)` on its pointer; `a key may not contain the NUL character (line N)` on its mapping |
 | conversion that does not read back identically (a bug, never a property of the file) | `internal error: the converted text does not read back as the same configuration`, on the pointer of the first difference |
 | `migrate-to-yml -o` on an existing file, or a file that cannot be written | `wazuh-manager-conf: <file>: the output file already exists` / `<file>: <step>: <system error>`, exit `1`, nothing left behind |
 | `migrate-to-yml --replace` with nothing to do but something to say | `wazuh-manager-conf: WARNING: <conf> is ignored: <yml> is the active configuration.` / `WARNING: <backup> already exists: <conf> was left in place.` on stderr, exit `0` |
