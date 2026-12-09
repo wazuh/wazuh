@@ -12054,7 +12054,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%U\" {} + -> r:(?-i)^(?!root$)\\S+$"
+      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%G\" {} + -> r:(?-i)^(?!root$)\\S+$"
 
   # 6.3.4.8 Ensure audit tools mode is configured. (Automated)
   - id: 28610
