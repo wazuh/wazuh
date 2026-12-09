@@ -18,7 +18,6 @@
 
 /* Read ucs2 files */
 void *read_ucs2_le(logreader *lf, int *rc, int drop_it) {
-    int __ms = 0;
     int __ms_reported = 0;
     wchar_t str[OS_MAXSTR + 1];
     int lines = 0;
@@ -33,7 +32,7 @@ void *read_ucs2_le(logreader *lf, int *rc, int drop_it) {
     int64_t current_position = w_ftell(lf->fp);
     bool is_valid_context_file = w_get_hash_context(lf, &context, current_position);
 
-    for (offset = w_ftell(lf->fp); can_read() && fgetws(str, OS_MAXSTR - OS_LOG_HEADER, lf->fp) != NULL && (!maximum_lines || lines < maximum_lines) && offset >= 0; offset += rbytes) {
+    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines) && offset >= 0 && fgetws(str, OS_MAXSTR - OS_LOG_HEADER, lf->fp); offset += rbytes) {
         rbytes = w_ftell(lf->fp) - offset;
         lines++;
 
@@ -44,33 +43,64 @@ void *read_ucs2_le(logreader *lf, int *rc, int drop_it) {
             break;
         }
 
-        wchar_t * n;
-        /* Get the last occurrence of \n */
-        if ((n = wcsrchr(str, L'\n')) != NULL) {
-            if (is_valid_context_file) {
-                OS_SHA1_Stream(context, NULL, (char *) str);
-            }
-            *n = '\0';
+        /* fgetws() stores one wchar_t per two bytes read, so lengths in str are wide characters */
+        size_t wchars = (size_t) rbytes / sizeof(wchar_t);
+        bool newline = wchars > 0 && str[wchars - 1] == L'\n';
+        bool truncated = !newline && wchars >= OS_MAXSTR - OS_LOG_HEADER - 1;
+
+        /* We may not have gotten a line feed because we reached EOF */
+        if (!newline && !truncated && feof(lf->fp)) {
+            /* Message not complete. Return. */
+            mdebug2("Message not complete from '%s'. Trying again: '%.*s'%s", lf->file, sample_log_length,(char* ) str, rbytes > sample_log_length ? "..." : "");
+            w_fseek(lf->fp, current_position, SEEK_SET);
+            break;
         }
-        /* If we didn't get the new line, because the
-         * size is large, send what we got so far.
-         */
-        if (rbytes == OS_MAXSTR - OS_LOG_HEADER - 1) {
-            /* Message size > maximum allowed */
-            if (is_valid_context_file) {
-                OS_SHA1_Stream(context, NULL, (char *) str);
+
+        /* Every byte the read moves past is part of the stored hash */
+        if (is_valid_context_file) {
+            OS_SHA1_Stream_Bytes(context, (const char *) str, (size_t) rbytes);
+        }
+
+        if (newline) {
+            str[wchars - 1] = L'\0';
+        } else if (truncated) {
+            /* Message size > maximum allowed: send what we got so far */
+            str[wchars - 1] = L'\0';
+
+            /* Discard the rest of the line now, before any continue below can skip it */
+            wchar_t rest[OS_SIZE_1024];
+            int64_t rest_offset = offset + rbytes;
+            int64_t rest_bytes;
+
+            while (fgetws(rest, OS_SIZE_1024, lf->fp) != NULL) {
+                rest_bytes = w_ftell(lf->fp) - rest_offset;
+
+                /* Flow control */
+                if (rest_bytes <= 1) {
+                    rest_offset += rest_bytes;
+                    break;
+                }
+
+                if (is_valid_context_file) {
+                    OS_SHA1_Stream_Bytes(context, (const char *) rest, (size_t) rest_bytes);
+                }
+
+                rest_offset += rest_bytes;
+
+                /* Stop at the end of the line */
+                size_t rest_wchars = (size_t) rest_bytes / sizeof(wchar_t);
+                if (rest_wchars > 0 && rest[rest_wchars - 1] == L'\n') {
+                    break;
+                }
             }
-            __ms = 1;
-            str[rbytes - 1] = '\0';
-        } else {
-            /* We may not have gotten a line feed
-             * because we reached EOF.
-             */
-            if (lf->ucs2 == UCS2_LE && feof(lf->fp)) {
-                /* Message not complete. Return. */
-                mdebug2("Message not complete from '%s'. Trying again: '%.*s'%s", lf->file, sample_log_length,(char* ) str, rbytes > sample_log_length ? "..." : "");
-                w_fseek(lf->fp, current_position, SEEK_SET);
-                break;
+
+            rbytes = rest_offset - offset;
+
+            if (!__ms_reported) {
+                merror("Large message size from file '%s' (length = %lld): '%.*s'...", lf->file, rbytes, sample_log_length, (char* ) str);
+                __ms_reported = 1;
+            } else {
+                mdebug2("Large message size from file '%s' (length = %lld): '%.*s'...", lf->file, rbytes, sample_log_length, (char* ) str);
             }
         }
 
@@ -110,6 +140,7 @@ void *read_ucs2_le(logreader *lf, int *rc, int drop_it) {
             if (!utf8_bytes) {
                 mdebug1("Couldn't transform read line to UTF-8: %lu.", GetLastError());
                 os_free(utf8_string);
+                current_position = w_ftell(lf->fp);
                 continue;
             }
 
@@ -118,37 +149,6 @@ void *read_ucs2_le(logreader *lf, int *rc, int drop_it) {
             }
 
             os_free(utf8_string);
-        }
-        /* Incorrect message size */
-        if (__ms) {
-            // strlen(str) >= (OS_MAXSTR - OS_LOG_HEADER - 2)
-            // truncate str before logging to ossec.log
-
-            if (!__ms_reported) {
-                merror("Large message size from file '%s' (length = %lld): '%.*s'...", lf->file, rbytes, sample_log_length, (char* ) str);
-                __ms_reported = 1;
-            } else {
-                mdebug2("Large message size from file '%s' (length = %lld): '%.*s'...", lf->file, rbytes, sample_log_length, (char* ) str);
-            }
-
-            for (offset += rbytes; fgetws(str, OS_MAXSTR - 2, lf->fp) != NULL; offset += rbytes) {
-                rbytes = w_ftell(lf->fp) - offset;
-
-                /* Flow control */
-                if (rbytes <= 1) {
-                    break;
-                }
-
-                if (is_valid_context_file) {
-                    OS_SHA1_Stream(context, NULL, (char *) str);
-                }
-
-                /* Get the last occurrence of \n */
-                if (str[rbytes - 2] == '\n') {
-                    break;
-                }
-            }
-            __ms = 0;
         }
 
         current_position = w_ftell(lf->fp);
