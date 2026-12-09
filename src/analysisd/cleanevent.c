@@ -339,7 +339,10 @@ int OS_CleanMSG(char *msg, Eventinfo *lf)
                 /* Going after the ] */
                 pieces = strchr(pieces, ']');
                 if (pieces) {
-                    pieces += 2;
+                    pieces++;
+
+                    // The space after ']' is optional
+                    pieces += *pieces == ' ';
                     lf->log = pieces;
                 }
             }
@@ -387,7 +390,7 @@ int OS_CleanMSG(char *msg, Eventinfo *lf)
     /* Check for suricata (new) date format
      * ex: 01/28/1979-09:13:16.240702  [**]
      */
-    else if ( (loglen > 26) &&
+    else if ( (loglen > 28) &&
               (pieces[2] == '/') &&
               (pieces[5] == '/') &&
               (pieces[10] == '-') &&
