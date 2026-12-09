@@ -660,6 +660,209 @@ time_t fim_scan() {
     return end_of_scan;
 }
 
+/**
+ * @brief Processes a path that does not exist: an event reports the entry stored for it as deleted.
+ *
+ * @param path Path that does not exist.
+ * @param evt_data Event the path comes from.
+ * @param configuration Configuration of the monitored directory that holds the path.
+ */
+static void fim_process_missing(const char *path, event_data_t *evt_data, const directory_t *configuration) {
+    if((evt_data->mode == FIM_REALTIME && !(configuration->options & REALTIME_ACTIVE)) ||
+       (evt_data->mode == FIM_WHODATA && !(configuration->options & WHODATA_ACTIVE))) {
+        /* Don't send alert if received mode and mode in configuration aren't the same.
+        Scheduled mode events must always be processed to preserve the state of the agent's DB.
+        */
+        return;
+    }
+
+    // Delete alerts in scheduled scan is triggered in the transaction delete rows operation.
+    if (evt_data->mode != FIM_SCHEDULED) {
+        evt_data->type = FIM_DELETE;
+        get_data_ctx ctx = {
+            .event = (event_data_t *)evt_data,
+            .config = configuration,
+            .path = path
+        };
+        callback_context_t callback_data;
+        callback_data.callback = process_delete_event;
+        callback_data.context = &ctx;
+        fim_db_get_path(path, callback_data);
+
+        if (configuration->options & CHECK_SEECHANGES)
+        {
+            fim_diff_process_delete_file(path);
+        }
+    }
+}
+
+#ifdef WIN32
+/**
+ * @brief Callback that reports an entry stored below a path that now goes through a link.
+ *
+ * An entry under a directory configured on its own is left alone: that directory is monitored on its own terms,
+ * even when the link is on its way.
+ *
+ * @param data Path of the entry.
+ * @param ctx Context of the path that goes through the link.
+ */
+void fim_db_remove_link_entry(void * data, void * ctx) {
+    const char *path = (const char *)data;
+    get_data_ctx *ctx_data = (get_data_ctx *)ctx;
+    const size_t len = strlen(ctx_data->path);
+
+    // Only entries below the link: the link itself is reported by the caller. The search already returns only
+    // those; this guards the delete events.
+    if (strncasecmp(path, ctx_data->path, len) != 0 || path[len] != PATH_SEP) {
+        return;
+    }
+
+    if (fim_configuration_directory(path) != ctx_data->config) {
+        return;
+    }
+
+    fim_generate_delete_event(path, ctx_data->event, ctx_data->config);
+}
+
+/**
+ * @brief Skips a directory below a monitored one that is a link, that is no longer at its path, or that could not
+ * be checked.
+ *
+ * Its entries are not synced, so a scan reports those it stored as deleted, as for a directory it cannot open.
+ *
+ * @param dir Directory to skip.
+ * @param link 1 if the directory is a link, 2 if it or a directory above it is gone, -1 if it could not be checked
+ *             (errno set).
+ * @return 0 for a link, OS_INVALID otherwise.
+ */
+static int fim_directory_skip(const char *dir, int link) {
+    if (link == 1) {
+        mdebug2(FIM_LINK_SKIPPED, dir);
+        return 0;
+    }
+
+    if (link == 2) {
+        mdebug1(FIM_DIR_CHANGED, dir);
+    } else {
+        mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
+    }
+
+    return OS_INVALID;
+}
+
+/**
+ * @brief Tells whether a directory path still leads to the directory that is being listed.
+ *
+ * @param dir Path of the directory.
+ * @param dir_id Identity of the directory when its listing was checked.
+ * @return true if it does, false otherwise (the directory, or one above it, was moved or replaced, or it could not
+ *         be checked).
+ */
+static bool fim_directory_unchanged(const char *dir, const w_win_file_id_t *dir_id) {
+    w_win_file_id_t now;
+
+    if (w_win_dir_id(dir, &now) < 0) {
+        // Gone, or replaced by a file. Any other error is warned about as before the listing: the entries not
+        // checked yet are reported as deleted.
+        if (errno == ENOENT || errno == ENOTDIR) {
+            mdebug1(FIM_DIR_CHANGED, dir);
+        } else {
+            mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
+        }
+
+        return false;
+    }
+
+    // A link set at the path is another object, and a directory turned into one in place gains the reparse point.
+    if (now.volume == dir_id->volume && now.index_high == dir_id->index_high &&
+        now.index_low == dir_id->index_low && now.reparse == dir_id->reparse) {
+        return true;
+    }
+
+    mdebug1(FIM_DIR_CHANGED, dir);
+    return false;
+}
+
+static pthread_mutex_t fim_event_warn_mutex = PTHREAD_MUTEX_INITIALIZER;
+static time_t fim_event_warn_last = 0;
+
+/**
+ * @brief Logs that an event path could not be checked for links.
+ *
+ * A user who keeps SYSTEM from listing a folder of theirs makes every change in it fail the check, so the warning
+ * is logged at most once a minute and the others at debug level. The scan warns about that folder on its own.
+ *
+ * @param path Path of the event.
+ */
+static void fim_warn_event_not_checked(const char *path) {
+    const int error = errno;
+    const time_t now = time(NULL);
+    bool warn;
+
+    w_mutex_lock(&fim_event_warn_mutex);
+    warn = (now - fim_event_warn_last >= 60 || now < fim_event_warn_last);
+    if (warn) {
+        fim_event_warn_last = now;
+    }
+    w_mutex_unlock(&fim_event_warn_mutex);
+
+    if (warn) {
+        mwarn(FIM_WARN_EVENT_NOT_CHECKED, path, error, strerror(error));
+    } else {
+        mdebug1(FIM_WARN_EVENT_NOT_CHECKED, path, error, strerror(error));
+    }
+}
+
+/**
+ * @brief Checks whether a path goes through a junction or a symbolic link below its monitored directory, which
+ * scans do not walk into. The monitored directory itself may be a link.
+ *
+ * Entries stored for the path, or below it, were reached before it went through a link (a directory replaced by a
+ * junction, for instance), so they are reported as deleted now instead of on the next scan. A missing path, or one
+ * with a missing directory on the way, is processed as missing here, without being looked up. A path that cannot
+ * be checked is skipped with a warning.
+ *
+ * @param path Path to check.
+ * @param evt_data Event the path comes from.
+ * @param configuration Configuration of the monitored directory that holds the path.
+ * @return true if the path has been dealt with or must be skipped, false if the caller processes it.
+ */
+static bool fim_path_through_link(const char *path, event_data_t *evt_data, const directory_t *configuration) {
+    const int result = w_win_path_has_link(path, strlen(configuration->path));
+    char pattern[PATH_MAX];
+
+    if (result < 0) {
+        fim_warn_event_not_checked(path);
+        return true;
+    }
+
+    if (result == 0) {
+        return false;
+    }
+
+    if (result == 2) {
+        // The path, or a directory on the way, is missing. It is not looked up: it could be created as a link
+        // meanwhile.
+        fim_process_missing(path, evt_data, configuration);
+        return true;
+    }
+
+    mdebug2(FIM_LINK_SKIPPED, path);
+
+    evt_data->type = FIM_DELETE;
+    get_data_ctx ctx = { .event = evt_data, .config = configuration, .path = path };
+    callback_context_t callback_data = { .callback = fim_db_remove_link_entry, .context = &ctx };
+
+    fim_generate_delete_event(path, evt_data, configuration);
+
+    // Prefix pattern: <path><sep>%
+    snprintf(pattern, sizeof(pattern), "%s%c%%", path, PATH_SEP);
+    fim_db_file_pattern_search(pattern, callback_data);
+
+    return true;
+}
+#endif
+
 void fim_checker(const char *path,
                  event_data_t *evt_data,
                  const directory_t *parent_configuration,
@@ -688,6 +891,11 @@ void fim_checker(const char *path,
         return;
     }
 
+#ifdef WIN32
+    // Realtime and whodata report paths that no walk of the monitored directory has vetted.
+    const bool from_event = parent_configuration == NULL;
+#endif
+
     if (parent_configuration == NULL) {
         // First time entering fim_checker
         // It's dangerous to go alone! Take this.
@@ -712,6 +920,12 @@ void fim_checker(const char *path,
         return;
     }
 
+#ifdef WIN32
+    if (from_event && fim_path_through_link(path, evt_data, configuration)) {
+        return;
+    }
+#endif
+
     // Deleted file. Sending alert.
     if (w_lstat(path, &(evt_data->statbuf)) == -1) {
         if(errno != ENOENT) {
@@ -719,44 +933,19 @@ void fim_checker(const char *path,
             return;
         }
 
-        if((evt_data->mode == FIM_REALTIME && !(configuration->options & REALTIME_ACTIVE)) ||
-           (evt_data->mode == FIM_WHODATA && !(configuration->options & WHODATA_ACTIVE))) {
-            /* Don't send alert if received mode and mode in configuration aren't the same.
-            Scheduled mode events must always be processed to preserve the state of the agent's DB.
-            */
-            return;
-        }
-
-        // Delete alerts in scheduled scan is triggered in the transaction delete rows operation.
-        if (evt_data->mode != FIM_SCHEDULED) {
-            evt_data->type = FIM_DELETE;
-            get_data_ctx ctx = {
-                .event = (event_data_t *)evt_data,
-                .config = configuration,
-                .path = path
-            };
-            callback_context_t callback_data;
-            callback_data.callback = process_delete_event;
-            callback_data.context = &ctx;
-            fim_db_get_path(path, callback_data);
-
-            if (configuration->options & CHECK_SEECHANGES)
-            {
-                fim_diff_process_delete_file(path);
-            }
-        }
-
+        fim_process_missing(path, evt_data, configuration);
         return;
     }
 
+    mode_t path_type = evt_data->statbuf.st_mode & S_IFMT;
+
 #ifdef WIN_WHODATA
     if (evt_data->w_evt && evt_data->w_evt->scan_directory == 1) {
-        if (w_update_sacl(path)) {
+        if (w_update_sacl(path, path_type != FIM_DIRECTORY)) {
             mdebug1(FIM_SCAL_NOREFRESH, path);
         }
     }
 #endif
-    mode_t path_type = evt_data->statbuf.st_mode & S_IFMT;
 
     if (HasFilesystem(path, syscheck.skip_fs)) {
         return;
@@ -798,6 +987,7 @@ void fim_checker(const char *path,
 
 static void fim_process_dir_entry(const char *dir,
                                   const char *name,
+                                  bool is_link,
                                   char *f_name,
                                   event_data_t *evt_data,
                                   const directory_t *configuration,
@@ -829,6 +1019,12 @@ static void fim_process_dir_entry(const char *dir,
 #endif
 
     snprintf(s_name, PATH_MAX + 2 - path_size, "%s", name);
+
+    // A link could lead outside the monitored directory.
+    if (is_link) {
+        mdebug2(FIM_LINK_SKIPPED, f_name);
+        return;
+    }
 
     fim_checker(f_name, evt_data, configuration, dbsync_txn, ctx);
 }
@@ -875,6 +1071,30 @@ int fim_directory(const char *dir,
         return OS_INVALID;
     }
 
+    // A directory below the monitored one was checked when its parent was listed, but it, or a directory above it,
+    // may have been replaced by a link since. Its entries are opened by path, so the path is checked again once the
+    // listing is open: a listing taken through a link is dropped before any entry is read. The identity of the
+    // directory is kept to check, before each entry, that the path still leads to it.
+    w_win_file_id_t dir_id = { 0 };
+    bool anchored = false;
+
+    if (configuration != NULL && strlen(dir) > strlen(configuration->path)) {
+        int link = w_win_path_has_link(dir, strlen(configuration->path));
+
+        if (link == 0 && w_win_dir_id(dir, &dir_id) < 0) {
+            // Gone, or replaced by a file.
+            link = (errno == ENOENT || errno == ENOTDIR) ? 2 : -1;
+        }
+
+        if (link != 0) {
+            FindClose(hFind);
+            os_free(f_name);
+            return fim_directory_skip(dir, link);
+        }
+
+        anchored = true;
+    }
+
     do {
         char *name = wide_to_utf8(fd.cFileName);
 
@@ -891,7 +1111,13 @@ int fim_directory(const char *dir,
             }
         }
 
-        fim_process_dir_entry(dir, name, f_name, evt_data, configuration, dbsync_txn, ctx);
+        // A directory renamed, with a link created at its old path, would send the rest of the entries elsewhere.
+        if (anchored && strcmp(name, ".") != 0 && strcmp(name, "..") != 0 && !fim_directory_unchanged(dir, &dir_id)) {
+            os_free(name);
+            break;
+        }
+
+        fim_process_dir_entry(dir, name, w_win_entry_is_link(&fd), f_name, evt_data, configuration, dbsync_txn, ctx);
         os_free(name);
     } while (FindNextFileW(hFind, &fd));
 
@@ -909,7 +1135,7 @@ int fim_directory(const char *dir,
     }
 
     while ((entry = readdir(dp)) != NULL) {
-        fim_process_dir_entry(dir, entry->d_name, f_name, evt_data, configuration, dbsync_txn, ctx);
+        fim_process_dir_entry(dir, entry->d_name, false, f_name, evt_data, configuration, dbsync_txn, ctx);
     }
 
     closedir(dp);
@@ -1136,10 +1362,12 @@ void fim_process_wildcard_removed(directory_t *configuration) {
 // Callback
 void fim_db_process_missing_entry(void * data, void * ctx)
 {
-    fim_entry *new_entry = (fim_entry *)data;
     struct get_data_ctx *ctx_data = (struct get_data_ctx *)ctx;
+    (void)data;
 
-    fim_checker(new_entry->file_entry.path, ctx_data->event, NULL, NULL, NULL);
+    // The stored entry is the event path itself; its path comes back in the ANSI code page, which loses the
+    // characters outside it, so the event path is used.
+    fim_checker(ctx_data->path, ctx_data->event, NULL, NULL, NULL);
 }
 
 void fim_process_missing_entry(char * pathname, fim_event_mode mode, whodata_evt * w_evt) {

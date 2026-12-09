@@ -26,6 +26,8 @@ if [ $? = 0 ]; then
 fi
 
 AUTHOR="Wazuh Inc."
+# Set by check: a failing test leaves the lock and the var/run markers alone, since a check owns none of them
+CHECK_ONLY=false
 DAEMONS="wazuh-modulesd wazuh-monitord wazuh-logcollector wazuh-syscheckd wazuh-analysisd wazuh-maild wazuh-execd wazuh-db wazuh-agentlessd wazuh-integratord wazuh-csyslogd"
 
 # Reverse order of daemons
@@ -103,7 +105,7 @@ help()
 {
     # Help message
     echo ""
-    echo "Usage: $0 {start|stop|restart|status|enable|disable|info [-v -r -t]}";
+    echo "Usage: $0 {start|stop|restart|check|status|enable|disable|info [-v -r -t]}";
     exit 1;
 }
 
@@ -203,13 +205,15 @@ testconfig()
     for i in ${SDAEMONS}; do
         ${DIR}/bin/${i} -t ${DEBUG_CLI};
         if [ $? != 0 ]; then
-            if [ ! -f ${DIR}/var/run/.restart ]; then
-                touch ${DIR}/var/run/${i}.failed
-            fi
             echo "${i}: Configuration error. Exiting"
-            rm -f ${DIR}/var/run/*.start
-            rm -f ${DIR}/var/run/.restart
-            unlock;
+            if [ "${CHECK_ONLY}" != true ]; then
+                if [ ! -f ${DIR}/var/run/.restart ]; then
+                    touch ${DIR}/var/run/${i}.failed
+                fi
+                rm -f ${DIR}/var/run/*.start
+                rm -f ${DIR}/var/run/.restart
+                unlock;
+            fi
             exit 1;
         fi
     done
@@ -403,6 +407,10 @@ restart)
 reload)
     DAEMONS=$(echo $DAEMONS | sed 's/wazuh-execd//')
     restart_service
+    ;;
+check)
+    CHECK_ONLY=true
+    testconfig
     ;;
 status)
     lock

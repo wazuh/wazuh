@@ -257,6 +257,7 @@
 #define WPOPENV_ERROR   "(1974): An error ocurred while calling wpopenv(): %s (%d)."
 #define LF_LOG_REGEX    "(1975): Syntax error on regex %s: '%s'"
 #define LF_MATCH_REGEX  "(1976): Ignoring the log line '%s' due to %s config: '%s'"
+#define NOT_REGULAR_FILE "(1977): '%s' is not a regular file, it will not be read."
 
 /* Encryption/auth errors */
 #define INVALID_KEY     "(1401): Error reading authentication key: '%s'."

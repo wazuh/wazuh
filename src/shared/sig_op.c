@@ -22,6 +22,7 @@
 
 #include "shared.h"
 #include "sig_op.h"
+#include "shutdown_watchdog.h"
 #include "file_op.h"
 #include "debug_op.h"
 #include "error_messages/error_messages.h"
@@ -40,6 +41,9 @@ STATIC int sig_pipe_rd = -1;
 STATIC volatile int sig_pipe_wr = -1;
 STATIC volatile sig_atomic_t sig_received = 0;
 STATIC void (*volatile sig_shutdown_func)(void) = NULL;
+/* Seconds the shutdown work gets before the process exits without it; 0 is no limit */
+STATIC volatile unsigned int sig_shutdown_time_limit = 0;
+STATIC pthread_once_t sig_exit_once = PTHREAD_ONCE_INIT;
 
 /* To avoid hp-ux requirement of strsignal */
 #ifdef __hpux
@@ -61,8 +65,8 @@ void HandleExit() {
 
 /* Legacy exit() path unless StartSIGShutdownThread() ran; then it only wakes the thread, since exit() here
  * would run atexit handlers under threads still using their resources.
- * A second termination signal is ignored so the shutdown work can finish; a stuck shutdown is escalated to
- * SIGKILL by the service manager or wazuh-control. */
+ * A second termination signal is ignored so the shutdown work can finish; a stuck shutdown ends at the time
+ * limit when one is set, and otherwise is escalated to SIGKILL by the service manager or wazuh-control. */
 void HandleSIG(int sig)
 {
     int saved_errno = errno;
@@ -81,6 +85,14 @@ void HandleSIG(int sig)
     errno = saved_errno;
 }
 
+/* Ends the process without running the atexit handlers. The shutdown thread and its watchdog can both get here:
+ * the PID file is removed once. */
+STATIC void SIGExit(void)
+{
+    pthread_once(&sig_exit_once, HandleExit);
+    _exit(1);
+}
+
 /* Runs the shutdown work outside signal context, then ends the process without running the atexit handlers */
 STATIC void SIGShutdown(void)
 {
@@ -90,11 +102,13 @@ STATIC void SIGShutdown(void)
     minfo(SIGNAL_RECV, sig, strsignal(sig));
 
     if (func) {
+        if (sig_shutdown_time_limit > 0 && !w_start_shutdown_watchdog(sig_shutdown_time_limit, SIGExit)) {
+            merror("Could not start the shutdown watchdog: the shutdown work has no time limit.");
+        }
         func();
     }
 
-    HandleExit();
-    _exit(1);
+    SIGExit();
 }
 
 STATIC void *SIGShutdownThread(__attribute__((unused)) void *arg)
@@ -178,6 +192,16 @@ void StartSIGShutdownThread()
 void SetSIGShutdownFunc(void (*func)(void))
 {
     sig_shutdown_func = func;
+}
+
+void SetSIGShutdownTimeLimit(unsigned int seconds)
+{
+    sig_shutdown_time_limit = seconds;
+}
+
+bool SIGShutdownRequested(void)
+{
+    return sig_received != 0;
 }
 
 #endif /* !WIN32 */

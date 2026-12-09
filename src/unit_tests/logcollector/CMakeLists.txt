@@ -47,8 +47,8 @@ else()
                                     -Wl,--wrap,stat -Wl,--wrap=fgetc -Wl,--wrap=w_fseek -Wl,--wrap,w_ftell \
                                     -Wl,--wrap,OS_SHA1_File_Nbytes_with_fp_check -Wl,--wrap,cJSON_CreateString \
                                     -Wl,--wrap,cJSON_AddItemToObject -Wl,--wrap,wpclose -Wl,--wrap,kill \
-                                    -Wl,--wrap,so_get_function_sym -Wl,--wrap,so_get_module_handle -Wl,--wrap,popen -Wl,--wrap,FOREVER -Wl,--wrap,w_time_delay ${DEBUG_OP_WRAPPERS} \
-                                    ${HASH_OP_WRAPPERS}")
+                                    -Wl,--wrap,so_get_function_sym -Wl,--wrap,so_get_module_handle -Wl,--wrap,popen -Wl,--wrap,FOREVER -Wl,--wrap,w_time_delay -Wl,--wrap,CreateThread ${DEBUG_OP_WRAPPERS} \
+                                    -Wl,--wrap,w_fopen_vetted_follow ${HASH_OP_WRAPPERS}")
 
     list(APPEND logcollector_names "test_read_multiline_regex")
     list(APPEND logcollector_flags "-Wl,--wrap,fopen -Wl,--wrap,fclose -Wl,--wrap,fflush -Wl,--wrap,fgets -Wl,--wrap,popen \
@@ -197,6 +197,18 @@ else()
                                     -Wl,--wrap=w_get_hash_context -Wl,--wrap=OS_SHA1_Stream_Bytes -Wl,--wrap=w_fseek \
                                     -Wl,--wrap,wfopen -Wl,--wrap,w_msg_hash_queues_push -Wl,--wrap,check_ignore_and_restrict \
                                     -Wl,--wrap,_merror ${DEBUG_OP_WRAPPERS}")
+
+    list(APPEND logcollector_names "test_read_command")
+    list(APPEND logcollector_flags "-Wl,--wrap,fopen -Wl,--wrap,popen -Wl,--wrap,pclose -Wl,--wrap,fclose -Wl,--wrap,fflush \
+                                    -Wl,--wrap,fgets -Wl,--wrap,fread -Wl,--wrap,fwrite -Wl,--wrap,remove -Wl,--wrap,fseek \
+                                    -Wl,--wrap=fgetc -Wl,--wrap,fgetpos -Wl,--wrap,can_read -Wl,--wrap,wfopen \
+                                    -Wl,--wrap,w_msg_hash_queues_push -Wl,--wrap,check_ignore_and_restrict")
+
+    list(APPEND logcollector_names "test_read_fullcommand")
+    list(APPEND logcollector_flags "-Wl,--wrap,fopen -Wl,--wrap,popen -Wl,--wrap,pclose -Wl,--wrap,fclose -Wl,--wrap,fflush \
+                                    -Wl,--wrap,fgets -Wl,--wrap,fread -Wl,--wrap,fwrite -Wl,--wrap,remove -Wl,--wrap,fseek \
+                                    -Wl,--wrap=fgetc -Wl,--wrap,fgetpos -Wl,--wrap,wfopen \
+                                    -Wl,--wrap,w_msg_hash_queues_push -Wl,--wrap,check_ignore_and_restrict")
 
 endif()
 

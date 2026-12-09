@@ -33,8 +33,9 @@ void load_limits(unsigned int eps, unsigned int timeframe, bool maximum_found);
 
 /**
  * @brief Update and validate limits
+ * @return credits consumed in the cell that this call closes, 0 if the limit is disabled
  */
-void update_limits(void);
+unsigned int update_limits(void);
 
 /**
  * @brief Get a credit to process an event

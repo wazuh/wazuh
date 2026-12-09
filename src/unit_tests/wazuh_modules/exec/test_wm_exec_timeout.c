@@ -8,7 +8,8 @@
  *
  * Test corresponding to how wm_exec() stops a command that outlives its timeout. These tests
  * run real commands: only kill() is wrapped, to record the signals sent before delivering them,
- * and setpgid(), to make a child block or get a signal before exec.
+ * setpgid(), to make a child block or get a signal before exec, and clock_gettime(), to step
+ * the wall clock.
  */
 
 #include <stdarg.h>
@@ -69,16 +70,82 @@ int __wrap_setpgid(pid_t pid, pid_t pgid) {
     return __real_setpgid(pid, pgid);
 }
 
+int __real_clock_gettime(clockid_t clock_id, struct timespec *tp);
+
+// Seconds added to the CLOCK_REALTIME reads made from user space: always (skew), or from a given
+// moment on (step). The kernel's own clock is not shifted, so a deadline handed to
+// pthread_cond_timedwait() sees a skew as a step made right after the deadline was read: a
+// negative skew is a forward step, a positive one a backward step. A step reaches the deadlines
+// compared in user space.
+static time_t realtime_skew;
+static time_t realtime_step;
+static struct timespec realtime_step_at;    // CLOCK_MONOTONIC time the step applies from, or zero
+
+int __wrap_clock_gettime(clockid_t clock_id, struct timespec *tp) {
+    const int ret = __real_clock_gettime(clock_id, tp);
+
+    if (ret == 0 && clock_id == CLOCK_REALTIME) {
+        tp->tv_sec += realtime_skew;
+
+        if (realtime_step_at.tv_sec != 0) {
+            struct timespec now;
+            __real_clock_gettime(CLOCK_MONOTONIC, &now);
+
+            if (now.tv_sec > realtime_step_at.tv_sec ||
+                (now.tv_sec == realtime_step_at.tv_sec && now.tv_nsec >= realtime_step_at.tv_nsec)) {
+                tp->tv_sec += realtime_step;
+            }
+        }
+    }
+
+    return ret;
+}
+
+static struct timespec monotonic_now(void) {
+    struct timespec now;
+    __real_clock_gettime(CLOCK_MONOTONIC, &now);
+    return now;
+}
+
+static long elapsed_ms_since(const struct timespec *start) {
+    const struct timespec now = monotonic_now();
+    return (now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000;
+}
+
+// Step the wall clock by seconds, ms milliseconds from now
+static void step_realtime_in(long ms, time_t seconds) {
+    struct timespec at = monotonic_now();
+
+    at.tv_sec += ms / 1000;
+    at.tv_nsec += (ms % 1000) * 1000000;
+
+    if (at.tv_nsec >= 1000000000) {
+        at.tv_sec++;
+        at.tv_nsec -= 1000000000;
+    }
+
+    realtime_step = seconds;
+    realtime_step_at = at;
+}
+
+static void reset_realtime(void) {
+    realtime_skew = 0;
+    realtime_step = 0;
+    memset(&realtime_step_at, 0, sizeof(realtime_step_at));
+}
+
 static int setup(void **state) {
     (void)state;
     kills_count = 0;
     wm_kill_timeout = 1;
+    reset_realtime();
     return 0;
 }
 
 static int teardown(void **state) {
     (void)state;
     wm_kill_timeout = 0;
+    reset_realtime();
     return 0;
 }
 
@@ -494,6 +561,92 @@ static void test_wm_exec_command_does_not_inherit_blocked_signals(void **state) 
     os_free(output);
 }
 
+// A forward step of the wall clock while a command runs does not cut it short.
+static void test_wm_exec_forward_clock_step_does_not_time_out_command(void **state) {
+    (void)state;
+    char command[] = "sh -c \"sleep 1; echo done\"";
+    char *output = NULL;
+    int status = -1;
+
+    realtime_skew = -120;
+
+    const int ret = wm_exec(command, &output, &status, 60, NULL);
+
+    assert_int_equal(ret, 0);
+    assert_non_null(output);
+    assert_string_equal(last_line(output), "done\n");
+    assert_int_equal(status, 0);
+    assert_int_equal(kills_count, 0);
+
+    os_free(output);
+}
+
+// Same while the command is reaped: one that closed its output early is waited for until its
+// timeout, whatever the wall clock does meanwhile.
+static void test_wm_exec_forward_clock_step_does_not_time_out_command_being_reaped(void **state) {
+    (void)state;
+    char command[] = "sh -c \"exec >/dev/null 2>&1; sleep 2\"";
+    char *output = NULL;
+    int status = -1;
+
+    step_realtime_in(500, 120);
+
+    const int ret = wm_exec(command, &output, &status, 60, NULL);
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(status, 0);
+    assert_int_equal(kills_count, 0);
+
+    os_free(output);
+}
+
+// A backward step of the wall clock does not let a hung command run past its timeout.
+static void test_wm_exec_backward_clock_step_does_not_extend_timeout(void **state) {
+    (void)state;
+    char command[] = "sleep 30";
+    char *output = NULL;
+    int status = 0;
+    const struct timespec start = monotonic_now();
+
+    realtime_skew = 8;
+
+    const int ret = wm_exec(command, &output, &status, 1, NULL);
+
+    assert_int_equal(ret, WM_ERROR_TIMEOUT);
+    assert_true(elapsed_ms_since(&start) < 5000);
+    assert_int_equal(status, 128 + SIGTERM);
+    assert_group_terminated();
+
+    os_free(output);
+}
+
+// A forward step does not shorten the time a command gets between SIGTERM and SIGKILL.
+static void test_wm_exec_forward_clock_step_keeps_kill_timeout(void **state) {
+    (void)state;
+    char command[] = "sh -c \"trap '' TERM; echo started; sleep 60\"";
+    char *output = NULL;
+    int status = 0;
+    const struct timespec start = monotonic_now();
+
+    wm_kill_timeout = 2;
+    realtime_skew = -120;
+
+    expect_any(__wrap__mdebug1, formatted_msg); // Did not stop after SIGTERM
+
+    const int ret = wm_exec(command, &output, &status, 1, NULL);
+    const long elapsed = elapsed_ms_since(&start);
+
+    assert_int_equal(ret, WM_ERROR_TIMEOUT);
+    assert_true(elapsed >= 2500);   // 1 s timeout, then 2 s before SIGKILL
+    assert_true(elapsed < 10000);
+    assert_non_null(output);
+    assert_string_equal(last_line(output), "started\n");
+    assert_int_equal(status, 128 + SIGKILL);
+    assert_group_terminated_then_killed();
+
+    os_free(output);
+}
+
 // add_path goes before PATH for the command only: the caller's environment does not change.
 static void test_wm_exec_add_path_only_for_command(void **state) {
     (void)state;
@@ -597,6 +750,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_wm_exec_in_dir_does_not_run_command_from_a_file, setup, teardown),
         cmocka_unit_test_setup_teardown(test_wm_exec_rejects_empty_command, setup, teardown),
         cmocka_unit_test_setup_teardown(test_wm_exec_command_does_not_inherit_blocked_signals, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wm_exec_forward_clock_step_does_not_time_out_command, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wm_exec_forward_clock_step_does_not_time_out_command_being_reaped, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wm_exec_backward_clock_step_does_not_extend_timeout, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_wm_exec_forward_clock_step_keeps_kill_timeout, setup, teardown),
         cmocka_unit_test_setup_teardown(test_wm_exec_add_path_only_for_command, setup, teardown),
         cmocka_unit_test_setup_teardown(test_wm_exec_add_path_keeps_environment_if_too_large, setup, teardown),
     };

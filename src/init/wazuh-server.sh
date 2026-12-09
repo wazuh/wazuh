@@ -27,6 +27,8 @@ fi
 
 AUTHOR="Wazuh Inc."
 USE_JSON=false
+# Set by check: a failing test leaves the lock and the var/run markers alone, since a check owns none of them
+CHECK_ONLY=false
 DAEMONS="wazuh-clusterd wazuh-modulesd wazuh-monitord wazuh-logcollector wazuh-remoted wazuh-syscheckd wazuh-analysisd wazuh-maild wazuh-execd wazuh-db wazuh-authd wazuh-agentlessd wazuh-integratord wazuh-csyslogd wazuh-apid"
 OP_DAEMONS="wazuh-clusterd wazuh-maild wazuh-agentlessd wazuh-integratord wazuh-csyslogd"
 DEPRECATED_DAEMONS="ossec-authd"
@@ -62,6 +64,24 @@ checkpid()
     done
 }
 
+# Succeed when the lock owner $1 is still running. The lock outlives a reboot, so a live process with its
+# PID is not enough: it must be a wazuh-control (or older ossec-control) run other than this one. If ps
+# cannot tell, assume it is.
+lock_owner_running()
+{
+    [ "$1" = "$$" ] && return 1
+    kill -0 $1 > /dev/null 2>&1 || return 1
+    lor_args=`UNIX95= ps -p $1 -o args= 2>/dev/null`
+    case " ${lor_args} " in
+        "  "|*/wazuh-control\ *|*\ wazuh-control\ *|*/ossec-control\ *|*\ ossec-control\ *) return 0 ;;
+    esac
+    # Solaris and HP-UX cut the command line (80 and 64 characters), which can hide the script name
+    case `uname -s` in
+        SunOS|HP-UX) [ ${#lor_args} -ge 63 ] && return 0 ;;
+    esac
+    return 1
+}
+
 lock()
 {
     i=0;
@@ -83,14 +103,17 @@ lock()
 
         if [ $? = 0 ]
         then
-            kill -0 ${pid} >/dev/null 2>&1
-            if [ ! $? = 0 ]; then
-                # Pid is not present.
-                # Unlocking and executing
-                unlock;
-                mkdir ${LOCK} > /dev/null 2>&1
-                echo "$$" > ${LOCK_PID}
-                return;
+            if ! lock_owner_running ${pid}; then
+                # The lock owner is gone. Take the lock by moving its PID file aside: the rename is atomic, so
+                # only one waiting run gets it, and the file goes back if another run has taken the lock since
+                if mv ${LOCK_PID} ${LOCK_PID}.$$ > /dev/null 2>&1; then
+                    if [ "`cat ${LOCK_PID}.$$ 2>/dev/null`" = "${pid}" ]; then
+                        rm -f ${LOCK_PID}.$$
+                        echo "$$" > ${LOCK_PID}
+                        return;
+                    fi
+                    mv ${LOCK_PID}.$$ ${LOCK_PID} > /dev/null 2>&1
+                fi
             fi
         fi
 
@@ -112,7 +135,7 @@ help()
 {
     # Help message
     echo ""
-    echo "Usage: $0 [-j] {start|stop|restart|status|enable|disable|info [-v -r -t]}";
+    echo "Usage: $0 [-j] {start|stop|restart|check|status|enable|disable|info [-v -r -t]}";
     echo ""
     echo "    -j    Use JSON output."
     exit 1;
@@ -244,12 +267,14 @@ testconfig()
             else
                 echo "${i}: Configuration error. Exiting"
             fi
-            if [ ! -f ${DIR}/var/run/.restart ]; then
-                touch ${DIR}/var/run/${i}.failed
+            if [ "${CHECK_ONLY}" != true ]; then
+                if [ ! -f ${DIR}/var/run/.restart ]; then
+                    touch ${DIR}/var/run/${i}.failed
+                fi
+                rm -f ${DIR}/var/run/*.start
+                rm -f ${DIR}/var/run/.restart
+                unlock;
             fi
-            rm -f ${DIR}/var/run/*.start
-            rm -f ${DIR}/var/run/.restart
-            unlock;
             exit 1;
         fi
     done
@@ -263,11 +288,12 @@ is_systemd() {
 add_to_cgroup()
 {
     EXECD_PID=$(head -n 1 ${DIR}/var/run/wazuh-execd-*.pid 2>/dev/null)
-    CGROUP_PATH="/sys/fs/cgroup/systemd/system.slice/wazuh-manager.service/cgroup.procs"
+    # ls lists unified/systemd last: they must be written last, or systemd leaves the scope cgroups behind
+    CGROUP_PATHS=$(ls /sys/fs/cgroup/*/system.slice/wazuh-manager.service/cgroup.procs \
+        /sys/fs/cgroup/system.slice/wazuh-manager.service/cgroup.procs 2>/dev/null)
 
-    # Check if cgroup path exists
-    if [ ! -f "$CGROUP_PATH" ]; then
-        echo "Warning: cgroup path does not exist: $CGROUP_PATH" >&2
+    if [ -z "$CGROUP_PATHS" ]; then
+        echo "Warning: cgroup path does not exist for wazuh-manager.service" >&2
     else
         for pidfile in ${DIR}/var/run/wazuh-*-*.pid; do
             [ -f "$pidfile" ] || continue
@@ -275,10 +301,11 @@ add_to_cgroup()
             [ -z "$pid" ] && continue
             [ "$pid" = "$EXECD_PID" ] && continue
 
-            # Try to write to cgroup, capture any errors
-            if ! echo "$pid" >> "$CGROUP_PATH" 2>/dev/null; then
-                echo "Warning: Failed to add PID $pid to cgroup ($(basename "$pidfile"))" >&2
-            fi
+            for path in $CGROUP_PATHS; do
+                if ! echo "$pid" >> "$path" 2>/dev/null; then
+                    echo "Warning: Failed to add PID $pid to $path ($(basename "$pidfile"))" >&2
+                fi
+            done
         done
     fi
 }
@@ -653,6 +680,10 @@ reload)
         fi
     fi
     restart_service
+    ;;
+check)
+    CHECK_ONLY=true
+    testconfig
     ;;
 status)
     lock

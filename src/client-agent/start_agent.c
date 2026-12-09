@@ -154,6 +154,7 @@ bool connect_server(int server_id, bool verbose)
             }
         #endif
         int send_poll_timeout = 0;
+        int send_timeout = 0;
         atomic_int_set(&recv_poll_timeout, 0);
 
         if (agt->server[server_id].protocol != IPPROTO_UDP) {
@@ -177,7 +178,7 @@ bool connect_server(int server_id, bool verbose)
 #endif
             }
 
-            int send_timeout = getDefine_Int("agent", "send_timeout", 1, 600);
+            send_timeout = getDefine_Int("agent", "send_timeout", 1, 600);
             if (OS_SetSendTimeout(new_sock, send_timeout) < 0) {
                 if (sockopt_unsupported()) {
                     send_poll_timeout = send_timeout;
@@ -214,6 +215,7 @@ bool connect_server(int server_id, bool verbose)
          * server's rip_id. */
         send_mutex_lock();
         send_set_poll_timeout(send_poll_timeout);
+        send_set_timeout(send_timeout);
         agt->rip_id = server_id;
         atomic_int_set(&agt->sock, new_sock);
         send_mutex_unlock();
@@ -231,6 +233,10 @@ bool connect_server(int server_id, bool verbose)
  * agent link, while start_agent.o is shared by every build target -- notify.c
  * and receiver.c (the Windows receive loop) both call this too. */
 void reconnect_to_server(void) {
+#ifndef WIN32
+    /* A reconnect closes the connection the stop message goes on */
+    wait_for_stop_to_exit();
+#endif
     os_setwait();
     w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     start_agent(0);
@@ -530,13 +536,21 @@ STATIC void send_msg_on_startup(void) {
 }
 
 /**
- * @brief Send agent stopped message to server before exit
+ * @brief Send agent stopped message to server
+ * @return What send_msg() returns: 0 on success
  * */
-void send_agent_stopped_message() {
+int try_send_agent_stopped_message(void) {
     char msg[OS_SIZE_32] = { '\0' };
 
     snprintf(msg, OS_SIZE_32, "%s%s", CONTROL_HEADER, HC_SHUTDOWN);
 
     /* Send shutdown message */
-    send_msg(msg, -1);
+    return send_msg(msg, -1);
+}
+
+/**
+ * @brief Send agent stopped message to server before exit
+ * */
+void send_agent_stopped_message() {
+    try_send_agent_stopped_message();
 }

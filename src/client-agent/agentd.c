@@ -156,9 +156,11 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
     req_init();
     w_create_thread(req_receiver, NULL);
 
-    /* Send agent stopped message at exit, and on a termination signal, which skips the atexit handlers */
+    /* Send agent stopped message at exit, and on a termination signal, which skips the atexit handlers.
+     * The signal path also waits for the manager to read the message. */
     atexit(send_agent_stopped_message);
-    SetSIGShutdownFunc(send_agent_stopped_message);
+    SetSIGShutdownTimeLimit(AGENT_STOP_TIME_LIMIT_S);
+    SetSIGShutdownFunc(notify_server_of_agent_stop);
 
     /* Send first notification */
     run_notify();
@@ -168,6 +170,8 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
 
     /* Monitor loop */
     while (1) {
+        /* Once stopping, this thread leaves the connection to the shutdown thread */
+        wait_for_stop_to_exit();
 
 #ifndef ONEWAY_ENABLED
         /* A sender thread (send_msg(), possibly on a blocked TCP send that hit
@@ -268,6 +272,7 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
                 minfo("Buffer agent.conf updated, enable: %i size: %i ", agt->buffer, agt->buflength);
                 w_agentd_reload_force_reconnect_interval(AGENTCONFIG);
             }
+            AntiTamperingConf(cfg);
             #endif
 
             // Swap labels and free old ones
@@ -300,7 +305,11 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
 
         /* For the receiver */
         if (FD_ISSET(sock, &fdset)) {
+            /* Once stopping, the shutdown thread reads the socket to wait for the manager to close it */
+            wait_for_stop_to_exit();
             if (receive_msg() < 0) {
+                /* The termination signal interrupts the read: that is not a lost connection */
+                wait_for_stop_to_exit();
                 merror(LOST_ERROR);
                 reconnect_to_server();
                 minfo(SERVER_UP);

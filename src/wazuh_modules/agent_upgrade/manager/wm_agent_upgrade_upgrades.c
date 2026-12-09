@@ -398,6 +398,11 @@ STATIC int wm_agent_upgrade_send_open(int agent_id, int wpk_message_format, cons
     }
 
     for (open_retries = 0; open_retries < WM_UPGRADE_WPK_OPEN_ATTEMPTS; ++open_retries) {
+        if (open_retries > 0) {
+            // The agent rejects upgrade commands for 30 seconds after its upgrade module starts
+            sleep(WM_UPGRADE_WPK_OPEN_WAIT_TIME);
+        }
+
         os_free(response);
         response = wm_agent_upgrade_send_command_to_agent(command, strlen(command));
 

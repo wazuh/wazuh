@@ -213,7 +213,8 @@ void test_update_limits_current_cell_less_than_timeframe(void ** state)
     limits.circ_buf[1] = 10;
     limits.circ_buf[limits.current_cell] = 25;
 
-    update_limits();
+    // It returns the credits consumed in the cell it closes
+    assert_int_equal(25, update_limits());
 
     assert_int_equal(limits.eps, 10);
     assert_int_equal(limits.timeframe, 10);
@@ -231,7 +232,7 @@ void test_update_limits_current_cell_timeframe_limit(void ** state)
     limits.circ_buf[1] = 10;
     limits.circ_buf[limits.current_cell] = 25;
 
-    update_limits();
+    assert_int_equal(25, update_limits());
 
     assert_int_equal(limits.eps, 10);
     assert_int_equal(limits.timeframe, 10);
@@ -240,6 +241,17 @@ void test_update_limits_current_cell_timeframe_limit(void ** state)
     assert_int_equal(limits.circ_buf[1], 0);
     assert_int_equal(limits.circ_buf[limits.current_cell - 1], 25);
     assert_int_equal(limits.circ_buf[limits.current_cell], 0);
+}
+
+void test_update_limits_disabled(void ** state)
+{
+    limits.enabled = false;
+    limits.current_cell = 3;
+    limits.circ_buf[3] = 42;
+
+    assert_int_equal(0, update_limits());
+    assert_int_equal(limits.current_cell, 3);
+    assert_int_equal(limits.circ_buf[3], 42);
 }
 
 int main(void)
@@ -266,6 +278,7 @@ int main(void)
         // // Test update_limits
         cmocka_unit_test_setup_teardown(test_update_limits_current_cell_less_than_timeframe, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_update_limits_current_cell_timeframe_limit, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_update_limits_disabled, test_setup, test_teardown),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

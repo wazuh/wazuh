@@ -2066,6 +2066,21 @@ async def test_send_data_to_wdb(WazuhDBConnection_mock):
         assert result['error_messages']['others'] == ['Error while processing agent-groups chunks: ']
 
 
+@patch("wazuh.core.cluster.common.get_wdb_http_client")
+async def test_send_data_to_wdb_agent_info(get_wdb_http_client_mock):
+    """Check that the agent-info batch is sent with the task timeout as the client timeout."""
+    wdb_client = AsyncMock()
+    get_wdb_http_client_mock.return_value.__aenter__.return_value = wdb_client
+    agents_sync = {'syncreq': [{'id': 1}], 'syncreq_keepalive': [], 'syncreq_status': []}
+
+    result = await cluster_common.send_data_to_wdb(data={'chunks': agents_sync}, timeout=40, info_type='agent-info')
+
+    get_wdb_http_client_mock.assert_called_once_with(timeout=40)
+    wdb_client.set_agents_sync.assert_awaited_once_with(agents_sync)
+    assert result['updated_chunks'] == 3
+    assert result['error_messages']['others'] == []
+
+
 @patch.object(logging, "error")
 @patch('asyncio.new_event_loop')
 @patch('traceback.format_tb', return_value="traceback")

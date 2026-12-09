@@ -55,13 +55,29 @@ int __wrap_accept(__attribute__((unused))int __fd, struct sockaddr * __addr, __a
 }
 
 int wrap_send_errno = 0;
+char *wrap_send_capture = NULL;
+size_t wrap_send_capture_size = 0;
+size_t wrap_send_captured = 0;
 
-ssize_t __wrap_send(__attribute__((unused))int __fd, __attribute__((unused))const void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags) {
+ssize_t __wrap_send(__attribute__((unused))int __fd, const void *__buf, size_t __n, __attribute__((unused))int __flags) {
+    ssize_t ret;
+
     if (wrap_send_errno) {
         errno = wrap_send_errno;
     }
 
-    return mock();
+    ret = mock();
+
+    if (wrap_send_capture && ret > 0) {
+        size_t len = (size_t)ret < __n ? (size_t)ret : __n;
+
+        if (len <= wrap_send_capture_size - wrap_send_captured) {
+            memcpy(wrap_send_capture + wrap_send_captured, __buf, len);
+            wrap_send_captured += len;
+        }
+    }
+
+    return ret;
 }
 
 ssize_t __wrap_sendto(__attribute__((unused)) int __fd, __attribute__((unused)) const void *__buf, __attribute__((unused)) size_t __n, __attribute__((unused)) int __flags,
@@ -69,7 +85,15 @@ ssize_t __wrap_sendto(__attribute__((unused)) int __fd, __attribute__((unused)) 
     return mock();
 }
 
+const char *wrap_recv_payload = NULL;
+
 ssize_t __wrap_recv(__attribute__((unused))int __fd, __attribute__((unused))void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags) {
+
+    if (wrap_recv_payload) {
+        size_t length = strlen(wrap_recv_payload);
+        memcpy(__buf, wrap_recv_payload, length < __n ? length : __n);
+        return mock();
+    }
 
     if(__fd == -1) {
         return mock();

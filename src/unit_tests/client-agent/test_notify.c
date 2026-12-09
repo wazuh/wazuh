@@ -36,7 +36,7 @@ void __wrap_w_agentd_state_update(w_agentd_state_update_t type, void *data) {
 }
 
 /* Reset file-scope statics in notify.c for test isolation */
-extern void notify_reset_saved_time(void);
+extern void notify_reset_state(void);
 
 static int setup(void **state) {
     static agent global_config;
@@ -68,7 +68,12 @@ static int setup_run_notify(void **state) {
     agt->labels = NULL;
     available_server = 2000;
     errno = 0;
-    notify_reset_saved_time();
+    notify_reset_state();
+    clear_merged_hash_cache();
+    return 0;
+}
+
+static int teardown_run_notify(void **state) {
     clear_merged_hash_cache();
     return 0;
 }
@@ -161,28 +166,106 @@ static void get_agent_ip_ipv6_updated_successfully(void **state) {
 
 #ifdef TEST_AGENT
 
-/* run_notify scheduling tests — monotonic clock fix (issue #36260) */
+/* run_notify scheduling tests */
 
-static void test_run_notify_skips_when_not_enough_time(void **state) {
-    /* First call: g_saved_time is 0, gets set to mono_now=1000.
-     * Elapsed = 0 < notify_time=60 → early return, no keepalive. */
+#define TEST_AGENT_IP "10.1.2.3"
+
+static int check_keepalive_has_ip(const LargestIntegralType value, const LargestIntegralType check_value) {
+    const char *msg = (const char *)value;
+    const char *ip_field = (const char *)check_value;
+    return strstr(msg, ip_field) != NULL;
+}
+
+/* Expect run_notify() to read the agent IP and send one keep-alive carrying it. */
+static void expect_keepalive_sent(void) {
+    expect_string(__wrap__mdebug1, formatted_msg, "Sending agent notification.");
+
+    will_return(__wrap_getsockname, 0);
+    will_return(__wrap_getsockname, AF_INET);
+    expect_any(__wrap_get_ipv4_string, address_size);
+    will_return(__wrap_get_ipv4_string, OS_SUCCESS);
+    will_return(__wrap_get_ipv4_string, TEST_AGENT_IP);
+
+    expect_any(__wrap__mdebug2, formatted_msg);
+    expect_check(__wrap_send_msg, msg, check_keepalive_has_ip, "#\"_agent_ip\":" TEST_AGENT_IP);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_KEEPALIVE);
+}
+
+/* Expect a keep-alive that reuses the stored IP (no IP refresh). */
+static void expect_keepalive_sent_without_ip_refresh(void) {
+    expect_string(__wrap__mdebug1, formatted_msg, "Sending agent notification.");
+    expect_any(__wrap__mdebug2, formatted_msg);
+    expect_check(__wrap_send_msg, msg, check_keepalive_has_ip, "#\"_agent_ip\":" TEST_AGENT_IP);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_KEEPALIVE);
+}
+
+static void test_run_notify_sends_first_notification(void **state) {
+    /* The first call sends right away instead of waiting notify_time. */
     will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_time, (time_t)2000);
+    expect_keepalive_sent();
 
     run_notify();
 }
 
-static void test_run_notify_skips_on_clock_rollback(void **state) {
-    /* Initialize g_saved_time to 1000. */
+static void test_run_notify_sends_first_notification_right_after_boot(void **state) {
+    /* The monotonic clock counts from boot: an uptime of 5 s is below both
+     * notify_time (60) and main_ip_update_interval (3600). The first
+     * keep-alive must still be sent, and must carry the agent IP. */
+    will_return(__wrap_w_get_monotonic_time, (time_t)5);
+    will_return(__wrap_time, (time_t)2000);
+    expect_keepalive_sent();
+
+    run_notify();
+}
+
+static void test_run_notify_waits_notify_time_after_first(void **state) {
+    /* First keep-alive at 1000. */
     will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_time, (time_t)2000);
+    expect_keepalive_sent();
     run_notify();
 
-    /* Simulate wall-clock rollback: w_get_monotonic_time() returns 500 < 1000.
-     * (mono_now - g_saved_time) = -500 < notify_time=60 → early return.
-     * This proves the guard is safe against backwards values. */
+    /* 59 s later: below notify_time=60, nothing is sent. */
+    will_return(__wrap_w_get_monotonic_time, (time_t)1059);
+    will_return(__wrap_time, (time_t)2059);
+    run_notify();
+
+    /* 60 s later: the next keep-alive goes out. The IP is not re-read before
+     * main_ip_update_interval=3600 elapses. */
+    will_return(__wrap_w_get_monotonic_time, (time_t)1060);
+    will_return(__wrap_time, (time_t)2060);
+    expect_keepalive_sent_without_ip_refresh();
+    run_notify();
+}
+
+static void test_run_notify_skips_on_clock_rollback(void **state) {
+    /* First keep-alive at 1000. */
+    will_return(__wrap_w_get_monotonic_time, (time_t)1000);
+    will_return(__wrap_time, (time_t)2000);
+    expect_keepalive_sent();
+    run_notify();
+
+    /* A backwards value: (mono_now - g_saved_time) = -500 < notify_time=60,
+     * so nothing is sent. This proves the guard is safe against backwards
+     * values. */
     will_return(__wrap_w_get_monotonic_time, (time_t)500);
     will_return(__wrap_time, (time_t)2000);
+    run_notify();
+}
+
+static void test_run_notify_ignores_wall_clock_rollback(void **state) {
+    /* First keep-alive at monotonic 1000, wall clock 2000. */
+    will_return(__wrap_w_get_monotonic_time, (time_t)1000);
+    will_return(__wrap_time, (time_t)2000);
+    expect_keepalive_sent();
+    run_notify();
+
+    /* The system clock goes back 1000 s while 60 s of monotonic time pass:
+     * the interval follows the monotonic clock, so the keep-alive is sent. */
+    will_return(__wrap_w_get_monotonic_time, (time_t)1060);
+    will_return(__wrap_time, (time_t)1000);
+    expect_keepalive_sent_without_ip_refresh();
     run_notify();
 }
 
@@ -196,8 +279,11 @@ int main(void) {
         cmocka_unit_test_setup(get_agent_ip_unknown_address_family, setup),
         cmocka_unit_test_setup(get_agent_ip_ipv4_updated_successfully, setup),
         cmocka_unit_test_setup(get_agent_ip_ipv6_updated_successfully, setup),
-        cmocka_unit_test_setup(test_run_notify_skips_when_not_enough_time, setup_run_notify),
-        cmocka_unit_test_setup(test_run_notify_skips_on_clock_rollback, setup_run_notify),
+        cmocka_unit_test_setup_teardown(test_run_notify_sends_first_notification, setup_run_notify, teardown_run_notify),
+        cmocka_unit_test_setup_teardown(test_run_notify_sends_first_notification_right_after_boot, setup_run_notify, teardown_run_notify),
+        cmocka_unit_test_setup_teardown(test_run_notify_waits_notify_time_after_first, setup_run_notify, teardown_run_notify),
+        cmocka_unit_test_setup_teardown(test_run_notify_skips_on_clock_rollback, setup_run_notify, teardown_run_notify),
+        cmocka_unit_test_setup_teardown(test_run_notify_ignores_wall_clock_rollback, setup_run_notify, teardown_run_notify),
 #endif // TEST_AGENT
     };
 

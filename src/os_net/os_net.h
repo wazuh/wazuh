@@ -135,6 +135,26 @@ int OS_SendSecureTCP(int sock, uint32_t size, const void * msg);
  */
 int OS_SendSecureTCPTimeout(int sock, uint32_t size, const void * msg, int timeout);
 
+/**
+ * @brief Send secure TCP message, finishing it when a signal interrupts the send
+ *
+ * For blocking sockets with SO_SNDTIMEO set, which bounds the first send(). A signal the process handles
+ * interrupts that send() instead of restarting it; the rest of the message is then written within the time
+ * left, as OS_SendSecureTCPTimeout() does, so the framing of the connection stays intact. Same as
+ * OS_SendSecureTCP() on Windows.
+ *
+ * @param sock Socket file descriptor.
+ * @param size Message length, in bytes.
+ * @param msg Pointer to the message content.
+ * @param timeout Seconds, counted from the start of the send, in which an interrupted send may be finished (whole
+ *                seconds, so up to one is lost). How long the first send() may block depends on SO_SNDTIMEO and the
+ *                platform. If it is not positive, same as OS_SendSecureTCP().
+ * @retval 0 on success.
+ * @retval OS_SOCKTERR on error. errno is 0 when the time ran out after a short write, EPIPE when the rest of an
+ *         interrupted message could not be written, and EAGAIN when that write timed out.
+ */
+int OS_SendSecureTCPComplete(int sock, uint32_t size, const void * msg, int timeout);
+
 /* Receive secure TCP message
  * This function reads a header containing message size as 4-byte little-endian unsigned integer.
  * Return recvval on success or OS_SOCKTERR on error.

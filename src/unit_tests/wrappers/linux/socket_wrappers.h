@@ -31,10 +31,19 @@ int __wrap_accept(__attribute__((unused))int __fd, struct sockaddr * __addr, __a
 /* When not 0, the next __wrap_send() calls set errno to this value before returning */
 extern int wrap_send_errno;
 
-ssize_t __wrap_send(__attribute__((unused))int __fd, __attribute__((unused))const void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags);
+/* When not NULL, each __wrap_send() call that reports bytes sent appends them here, up to wrap_send_capture_size;
+ * wrap_send_captured counts them */
+extern char *wrap_send_capture;
+extern size_t wrap_send_capture_size;
+extern size_t wrap_send_captured;
+
+ssize_t __wrap_send(__attribute__((unused))int __fd, const void *__buf, size_t __n, __attribute__((unused))int __flags);
 
 ssize_t __wrap_sendto(__attribute__((unused))int __fd, __attribute__((unused))const void *__buf, __attribute__((unused))size_t __n, __attribute__((unused)) int __flags,
                       __attribute__((unused)) __CONST_SOCKADDR_ARG __addr, __attribute__((unused))socklen_t __len);
+
+/* When not NULL, the next __wrap_recv() calls copy this text, without its terminator, into the buffer */
+extern const char *wrap_recv_payload;
 
 ssize_t __wrap_recv(__attribute__((unused))int __fd, __attribute__((unused))void *__buf, __attribute__((unused))size_t __n, __attribute__((unused))int __flags);
 

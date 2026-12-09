@@ -2722,6 +2722,49 @@ components:
               format: int32
               description: "Current active TCP sessions not yet associated with an agent (subset of tcp_sessions)"
 
+    AnalysisdEPSEpisode:
+      type: object
+      properties:
+        dropped:
+          type: integer
+          format: int64
+          description: "Events dropped during the episode, whether or not the EPS limit caused the drop"
+        end:
+          type: integer
+          format: int64
+          description: "Unix time of the last sample with drops"
+        peak_received:
+          type: integer
+          format: int32
+          description: "Highest events received in one sample, among the samples with drops"
+        seconds:
+          type: integer
+          format: int32
+          description: "One-second samples from the first to the last one with drops, both included"
+        start:
+          type: integer
+          format: int64
+          description: "Unix time of the first sample with drops"
+    AnalysisdEPSPeak:
+      type: object
+      properties:
+        timestamp:
+          type: integer
+          format: int64
+          description: "Unix time of the sample with the highest value, 0 if the value is 0"
+        value:
+          type: integer
+          format: int32
+          description: "Highest value in one sample"
+    AnalysisdEPSPeaks:
+      type: object
+      properties:
+        admitted:
+          $ref: '#/components/schemas/AnalysisdEPSPeak'
+        dropped:
+          $ref: '#/components/schemas/AnalysisdEPSPeak'
+        received:
+          $ref: '#/components/schemas/AnalysisdEPSPeak'
     WazuhAnalysisdStatsItem:
       type: object
       properties:
@@ -2759,6 +2802,19 @@ components:
                   type: integer
                   format: int32
                   description: "Available credits to process events in the previous timeframe"
+                current_episode:
+                  allOf:
+                    - $ref: '#/components/schemas/AnalysisdEPSEpisode'
+                  description: "Episode of dropped events that is still open. Only present while there is one: it shows drops that have not stopped yet"
+                episodes:
+                  type: array
+                  description: "Last 10 closed episodes of dropped events, oldest first. An episode starts with a sample with drops and closes after 5 samples in a row without drops. Drops not caused by the EPS limit count too"
+                  items:
+                    $ref: '#/components/schemas/AnalysisdEPSEpisode'
+                episodes_total:
+                  type: integer
+                  format: int64
+                  description: "Episodes closed since the daemon started. If it grows by more than 10 between two reads, `episodes` no longer holds some of them"
                 events_dropped:
                   type: integer
                   format: int32
@@ -2767,10 +2823,52 @@ components:
                   type: integer
                   format: int32
                   description: "Events discarded due to causes unrelated to EPS limit"
+                maximum:
+                  type: integer
+                  format: int32
+                  description: "Configured EPS maximum"
+                peaks:
+                  type: object
+                  description: "Highest values of one sample in the last minute, 5 minutes and hour, kept for the last hour. A sample covers one iteration of the one-second loop of the daemon, stamped with the Unix second in which it ended. `received` is every message received by the daemon (`events.received`), including database synchronization and upgrade messages. A collector must poll more often than the window it reads, or read the next window"
+                  properties:
+                    1m:
+                      $ref: '#/components/schemas/AnalysisdEPSPeaks'
+                    5m:
+                      $ref: '#/components/schemas/AnalysisdEPSPeaks'
+                    1h:
+                      $ref: '#/components/schemas/AnalysisdEPSPeaks'
+                per_second:
+                  type: object
+                  description: "Events received and dropped in each of the last seconds, up to 120: one sample per Unix second from `start`, ending at the last second sampled. Seconds before the first sample of the daemon are not included. Nodes can be added second by second to get the cluster peak. A collector that reads a second twice keeps the highest value"
+                  properties:
+                    dropped:
+                      type: array
+                      description: "Events dropped in each second, oldest first"
+                      items:
+                        type: integer
+                        format: int32
+                    received:
+                      type: array
+                      description: "Events received in each second, oldest first"
+                      items:
+                        type: integer
+                        format: int32
+                    start:
+                      type: integer
+                      format: int64
+                      description: "Unix time of the first value, or the request time if there are no values"
                 seconds_over_limit:
                   type: integer
                   format: int32
                   description: "Time in seconds the EPS limit was exceeded"
+                seconds_with_drops:
+                  type: integer
+                  format: int32
+                  description: "One-second samples in which at least one event was dropped"
+                timeframe:
+                  type: integer
+                  format: int32
+                  description: "Configured EPS timeframe in seconds"
             events:
               type: object
               properties:

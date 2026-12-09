@@ -1124,7 +1124,12 @@ void OS_ReadMSG_analysisd(int m_queue)
         }
         w_set_available_credits_prev(credits);
 
-        update_limits();
+        // Refill the credits first: the sampler may write to the log
+        unsigned int consumed = update_limits();
+
+        if (Config.eps.maximum > 0 && Config.eps.timeframe > 0) {
+            w_eps_sample_second(time(NULL), consumed);
+        }
     }
 }
 

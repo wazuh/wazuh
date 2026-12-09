@@ -1864,7 +1864,8 @@ async def send_data_to_wdb(data, timeout, info_type='agent-info'):
         with utils.Timeout(timeout):
             if info_type == 'agent-info':
                 agents_sync = data['chunks']
-                async with get_wdb_http_client() as wdb_client:
+                # wazuh-db applies the batch even if the client gives up, which the worker would take as not applied.
+                async with get_wdb_http_client(timeout=timeout) as wdb_client:
                     await wdb_client.set_agents_sync(agents_sync)
 
                 result['updated_chunks'] += len(agents_sync)

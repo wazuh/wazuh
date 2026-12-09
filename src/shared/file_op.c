@@ -3041,7 +3041,8 @@ static int w_win32_to_errno(DWORD error) {
  * @param disposition OPEN_EXISTING for reading, or OPEN_ALWAYS for writing. OPEN_ALWAYS never truncates
  *                     by itself: the caller must only truncate after the handle has been vetted here,
  *                     since truncating up front would destroy the target of a hard link before it could
- *                     be told apart from a regular file.
+ *                     be told apart from a regular file. CREATE_NEW for an exclusive write: it fails if
+ *                     the name exists, even as a symlink.
  * @return A vetted handle on success, or INVALID_HANDLE_VALUE on error (sets errno).
  */
 static HANDLE w_createfile_nofollow_vetted(const char * basedir, const char * filename, DWORD access, DWORD disposition) {
@@ -3112,19 +3113,26 @@ static HANDLE w_createfile_nofollow_vetted(const char * basedir, const char * fi
 /**
  * open() without O_NOFOLLOW: lstat() the path, open it, and require the descriptor to match the lstat() identity. A
  * symlink swapped in after the lstat() has its target opened (never created: O_CREAT is dropped when the path exists)
- * before the identity check rejects it; nothing is read from it. A missing path is only created with O_EXCL.
+ * before the identity check rejects it; nothing is read from it. A missing path is only created with O_EXCL. With
+ * O_EXCL from the caller, an existing path is refused, as open() does.
  *
  * @return A descriptor, or -1 on error (sets errno; ELOOP for a symlink or an entry swapped in during the open, EAGAIN
- *         if the missing path appeared meanwhile).
+ *         if the missing path appeared meanwhile, EEXIST instead of both when the caller passed O_EXCL).
  */
 static int w_open_nofollow_emulated(const char * path, int oflags, mode_t mode) {
     struct stat listed;
     struct stat opened;
+    const bool exclusive = (oflags & O_EXCL) != 0;
     bool existed = lstat(path, &listed) == 0;
     int saved_errno;
     int fd;
 
     if (existed) {
+        if (exclusive) {
+            errno = EEXIST;
+            return -1;
+        }
+
         if (S_ISLNK(listed.st_mode)) {
             errno = ELOOP;
             return -1;
@@ -3138,7 +3146,7 @@ static int w_open_nofollow_emulated(const char * path, int oflags, mode_t mode) 
     }
 
     if (fd = open(path, oflags, mode), fd < 0) {
-        if (errno == EEXIST) {
+        if (errno == EEXIST && !exclusive) {
             errno = EAGAIN;
         }
 
@@ -3174,7 +3182,7 @@ static int w_open_nofollow_emulated(const char * path, int oflags, mode_t mode) 
  * @param filename Bare file name inside @p basedir.
  * @param oflags open()/openat() flags; must include O_CLOEXEC | O_NONBLOCK | O_NOCTTY (the last two so
  *               a FIFO cannot block the open and a terminal cannot become the daemon's controlling tty)
- *               on top of whichever of O_RDONLY/O_WRONLY/O_CREAT the caller needs.
+ *               on top of whichever of O_RDONLY/O_WRONLY/O_CREAT/O_EXCL the caller needs.
  *               O_NOFOLLOW is added here, or emulated where the platform lacks it (AIX 6.1). Deliberately
  *               never includes O_TRUNC: truncating at open time would destroy the target before
  *               anything about it can be checked, which is precisely how a hard link slips through —
@@ -3262,22 +3270,28 @@ static int w_openat_nofollow_vetted(const char * basedir, const char * filename,
 
 
 FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char * mode) {
-    if (!basedir || !mode || (strcmp(mode, "w") && strcmp(mode, "wb") && strcmp(mode, "a") && strcmp(mode, "ab"))
+    if (!basedir || !mode
+        || (strcmp(mode, "w") && strcmp(mode, "wb") && strcmp(mode, "wx") && strcmp(mode, "wbx") && strcmp(mode, "a")
+            && strcmp(mode, "ab"))
         || !w_is_bare_filename(filename)) {
         errno = EINVAL;
         return NULL;
     }
 
     const bool append = mode[0] == 'a';
+    const bool binary = strchr(mode, 'b') != NULL;
+    const bool exclusive = strchr(mode, 'x') != NULL;
+    // Not every fdopen() knows the 'x' flag, and it means nothing once the file is open.
+    const char * fdopen_mode = exclusive ? (binary ? "wb" : "w") : mode;
 
 #ifdef WIN32
-    int flags = (strchr(mode, 'b') ? 0 : _O_TEXT) | (append ? _O_APPEND : 0);
+    int flags = (binary ? 0 : _O_TEXT) | (append ? _O_APPEND : 0);
     int fd;
     FILE * fp;
 
     // OPEN_ALWAYS rather than CREATE_ALWAYS: the file must not be truncated before the handle has been
-    // confirmed to be a regular file.
-    HANDLE hFile = w_createfile_nofollow_vetted(basedir, filename, GENERIC_WRITE, OPEN_ALWAYS);
+    // confirmed to be a regular file. CREATE_NEW for 'x' fails on any existing name.
+    HANDLE hFile = w_createfile_nofollow_vetted(basedir, filename, GENERIC_WRITE, exclusive ? CREATE_NEW : OPEN_ALWAYS);
 
     if (hFile == INVALID_HANDLE_VALUE) {
         return NULL;
@@ -3300,7 +3314,7 @@ FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char 
 
     // From here on the descriptor owns the handle, so it has to be closed through the CRT: calling
     // CloseHandle() would release the handle while leaving the descriptor allocated forever.
-    if (fp = _fdopen(fd, mode), fp == NULL) {
+    if (fp = _fdopen(fd, fdopen_mode), fp == NULL) {
         const int fdopen_errno = errno;
         _close(fd);
         errno = fdopen_errno;
@@ -3312,7 +3326,8 @@ FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char 
     FILE * fp;
     int saved_errno;
     int fd = w_openat_nofollow_vetted(basedir, filename,
-                                      O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (append ? O_APPEND : 0),
+                                      O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (append ? O_APPEND : 0)
+                                          | (exclusive ? O_EXCL : 0),
                                       0640);
 
     if (fd < 0) {
@@ -3328,7 +3343,7 @@ FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char 
         return NULL;
     }
 
-    if (fp = fdopen(fd, mode), fp == NULL) {
+    if (fp = fdopen(fd, fdopen_mode), fp == NULL) {
         saved_errno = errno;
         close(fd);
         errno = saved_errno;
@@ -4733,6 +4748,149 @@ bool w_win_reparse_tag_is_plain(DWORD tag) {
     return IsReparseTagMicrosoft(tag) && !IsReparseTagNameSurrogate(tag);
 }
 
+bool w_win_entry_is_link(const WIN32_FIND_DATAW * fd) {
+    if (!(fd->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return false;
+    }
+
+    // A directory is walked only through the Microsoft tags that hold their own content, as cldir_ex_ignore()
+    // does: a third-party filter could redirect one without setting the name surrogate bit.
+    if (fd->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        return !w_win_reparse_tag_is_plain(fd->dwReserved0);
+    }
+
+    // The name surrogate bit is what marks a tag as standing for another named entity.
+    return IsReparseTagNameSurrogate(fd->dwReserved0);
+}
+
+// Lookup errors after which nothing is behind the name: missing, a file where a directory is expected, or a name
+// the file system refuses (an alternate data stream, a path past MAX_PATH).
+static bool w_win_lookup_missing(DWORD error) {
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND || error == ERROR_DIRECTORY ||
+           error == ERROR_BAD_PATHNAME || error == ERROR_INVALID_NAME || error == ERROR_FILENAME_EXCED_RANGE;
+}
+
+int w_win_path_has_link(const char * path, size_t skip) {
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind;
+    DWORD error;
+    wchar_t * wide;
+    char * prefix;
+    const size_t len = strlen(path);
+    size_t start;
+    size_t end = skip;
+    int result = 0;
+
+    if (skip > len) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    os_strdup(path, prefix);
+
+    while (end < len) {
+        while (end < len && (path[end] == '\\' || path[end] == '/')) {
+            end++;
+        }
+
+        start = end;
+
+        while (end < len && path[end] != '\\' && path[end] != '/') {
+            end++;
+        }
+
+        if (start == end) {
+            break;
+        }
+
+        prefix[end] = '\0';
+
+        // FindFirstFileW() takes these as wildcards and could report another entry.
+        if (strpbrk(prefix + start, "*?<>\"")) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        if (wide = auto_to_wide(prefix), !wide) {
+            errno = EINVAL;
+            result = -1;
+            break;
+        }
+
+        // Without wildcards it returns the entry itself, as its parent lists it, without following it.
+        hFind = FindFirstFileW(wide, &fd);
+        error = GetLastError();
+        os_free(wide);
+        prefix[end] = path[end];
+
+        if (hFind == INVALID_HANDLE_VALUE) {
+            if (!w_win_lookup_missing(error)) {
+                errno = w_win32_to_errno(error);
+                result = -1;
+            } else {
+                // A missing component could be created as a link before the path is opened, so the caller is told.
+                result = 2;
+            }
+
+            break;
+        }
+
+        FindClose(hFind);
+
+        if (w_win_entry_is_link(&fd)) {
+            result = 1;
+            break;
+        }
+    }
+
+    os_free(prefix);
+    return result;
+}
+
+int w_win_dir_id(const char * path, w_win_file_id_t * id) {
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD error;
+    HANDLE hDir;
+    wchar_t * wide;
+
+    if (wide = auto_to_wide(path), !wide) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Attribute access only, shared in full: nobody else is kept from renaming or deleting the directory. A reparse
+    // point at the path is opened itself, not followed.
+    hDir = CreateFileW(wide, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    os_free(wide);
+
+    if (hDir == INVALID_HANDLE_VALUE) {
+        errno = w_win32_to_errno(GetLastError());
+        return -1;
+    }
+
+    if (!GetFileInformationByHandle(hDir, &info)) {
+        error = GetLastError();
+        CloseHandle(hDir);
+        errno = w_win32_to_errno(error);
+        return -1;
+    }
+
+    CloseHandle(hDir);
+
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+
+    id->volume = info.dwVolumeSerialNumber;
+    id->index_high = info.nFileIndexHigh;
+    id->index_low = info.nFileIndexLow;
+    id->reparse = (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    return 0;
+}
+
 /**
  * Length of the volume root at the start of a prefix-less path: 3 for "X:\", 45 for "Volume{GUID}\", or 0
  * for anything else. The second form is how a mounted-folder junction names its target.
@@ -5397,7 +5555,8 @@ static HANDLE w_open_vetted_follow_handle(const char * path) {
     PSECURITY_DESCRIPTOR sd = NULL;
     w_win_admins_t admins;
     BY_HANDLE_FILE_INFORMATION info;
-    BY_HANDLE_FILE_INFORMATION info_again;
+    // Every path that compares it fills it first; zeroed so the static analyzer can tell.
+    BY_HANDLE_FILE_INFORMATION info_again = { 0 };
     PSID file_owner = NULL;
     wchar_t * converted;
     HANDLE hFile;
@@ -5694,15 +5853,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
 
     /* Read file */
 #ifdef WIN32
-    fd = wfopen(filesrc, "rb");
-
-    if (!fd) {
-        merror("in w_compress_gzfile(): cannot open %s (%d):'%s'",
-                filesrc,
-                errno,
-                strerror(errno));
-        return -1;
-    }
+    fd = w_fopen_vetted_follow(filesrc, "rb");
 #else
     struct stat statbuf;
     int saved_errno;
@@ -5725,6 +5876,7 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
             errno = saved_errno;
         }
     }
+#endif
 
     if (!fd) {
         if (errno == ELOOP || errno == EINVAL || errno == ENXIO || errno == EMLINK || errno == EPERM
@@ -5742,7 +5894,6 @@ int w_compress_gzfile(const char *filesrc, const char *filedst) {
                 strerror(errno));
         return -1;
     }
-#endif
 
     /* Open compressed file */
     gz_fd = w_gzopen_private(filedst, "w");

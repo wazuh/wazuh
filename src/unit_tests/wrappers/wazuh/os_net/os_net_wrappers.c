@@ -75,6 +75,15 @@ int __wrap_OS_SendSecureTCPTimeout(int sock, uint32_t size, const void * msg, in
     return mock();
 }
 
+int __wrap_OS_SendSecureTCPComplete(int sock, uint32_t size, const void * msg, int timeout) {
+    check_expected(sock);
+    check_expected(size);
+    check_expected(msg);
+    check_expected(timeout);
+
+    return mock();
+}
+
 int __wrap_OS_SendUnix(int socket, const char *msg, int size) {
     check_expected(socket);
     check_expected(msg);

@@ -163,7 +163,7 @@ TEST_F(PublisherTest, TestPublishSocketWithoutP)
     int32_t onReadCallCount = 0;
 
     socketClient->connect(
-        [&onReadCallCount, &cv](const char* body, uint32_t bodySize, const char*, uint32_t)
+        [&onReadCallCount, &cv, &cvMutex](const char* body, uint32_t bodySize, const char*, uint32_t)
         {
             nlohmann::json result;
             EXPECT_NO_THROW(result = nlohmann::json::parse(body, body + bodySize));
@@ -177,7 +177,10 @@ TEST_F(PublisherTest, TestPublishSocketWithoutP)
                     result.dump(),
                     R"({"offset":57000,"paths":["GracefulShutdown.json"],"stageStatus":[{"stage":"download","status":"ok"}],"type":"offsets"})");
             }
-            onReadCallCount++;
+            {
+                std::lock_guard<std::mutex> lock(cvMutex);
+                onReadCallCount++;
+            }
             cv.notify_all();
         },
         [&jsonMessageString, &socketClient]()
@@ -185,8 +188,7 @@ TEST_F(PublisherTest, TestPublishSocketWithoutP)
 
     {
         std::unique_lock<std::mutex> lk(cvMutex);
-        std::cv_status result = cv.wait_for(lk, std::chrono::seconds(5));
-        EXPECT_EQ(result, std::cv_status::no_timeout);
+        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&onReadCallCount]() { return onReadCallCount >= 1; }));
     }
 
     auto routerMessageJson = R"(
@@ -212,10 +214,9 @@ TEST_F(PublisherTest, TestPublishSocketWithoutP)
 
     {
         std::unique_lock<std::mutex> lk(cvMutex);
-        std::cv_status result = cv.wait_for(lk, std::chrono::seconds(5));
-        EXPECT_EQ(result, std::cv_status::no_timeout);
+        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&onReadCallCount]() { return onReadCallCount >= 2; }));
+        EXPECT_EQ(onReadCallCount, 2);
     }
-    EXPECT_EQ(onReadCallCount, 2);
 }
 
 /*
@@ -249,18 +250,22 @@ TEST_F(PublisherTest, TestPublishSocketP)
     }
     )"_json;
     const auto routerMessagePayload = routerMessageJson.dump();
+    bool connected = false;
 
     socketClient->connect([](const char* body, uint32_t bodySize, const char*, uint32_t) {},
-                          [&cv, &routerMessagePayload, &socketClient]()
+                          [&cv, &cvMutex, &connected, &routerMessagePayload, &socketClient]()
                           {
                               EXPECT_NO_THROW(
                                   socketClient->send(routerMessagePayload.data(), routerMessagePayload.size(), "P", 1));
+                              {
+                                  std::lock_guard<std::mutex> lock(cvMutex);
+                                  connected = true;
+                              }
                               cv.notify_all();
                           });
 
     {
         std::unique_lock<std::mutex> lk(cvMutex);
-        std::cv_status result = cv.wait_for(lk, std::chrono::seconds(5));
-        EXPECT_EQ(result, std::cv_status::no_timeout);
+        EXPECT_TRUE(cv.wait_for(lk, std::chrono::seconds(5), [&connected]() { return connected; }));
     }
 }

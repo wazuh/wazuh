@@ -87,7 +87,7 @@ static void test_send_msg_create_sec_msg_fail(void **state) {
 
 /* Socket already invalidated (-1) by another thread: send_mutex is still
  * taken (unlike an ad-hoc check before locking) so the check itself can't
- * race with a concurrent sender, but OS_SendSecureTCP is never reached. */
+ * race with a concurrent sender, but the send is never reached. */
 static void test_send_msg_socket_already_invalid(void **state) {
     atomic_int_set(&agt->sock, -1);
     expect_create_sec_msg_ok();
@@ -99,18 +99,41 @@ static void test_send_msg_socket_already_invalid(void **state) {
     assert_int_equal(atomic_int_get(&agt->sock), -1);
 }
 
-/* Successful send -> returns 0, state updated, socket stays open. */
+/* Successful send -> returns 0, state updated, socket stays open. The send
+ * timeout of the connection also bounds finishing a send that a signal
+ * interrupts. */
 static void test_send_msg_success(void **state) {
+    send_set_timeout(30);
     expect_create_sec_msg_ok();
-    expect_any(__wrap_OS_SendSecureTCP, sock);
-    expect_any(__wrap_OS_SendSecureTCP, size);
-    expect_any(__wrap_OS_SendSecureTCP, msg);
-    will_return(__wrap_OS_SendSecureTCP, 0);
+    expect_value(__wrap_OS_SendSecureTCPComplete, sock, DUMMY_VALID_SOCKET_FD);
+    expect_any(__wrap_OS_SendSecureTCPComplete, size);
+    expect_any(__wrap_OS_SendSecureTCPComplete, msg);
+    expect_value(__wrap_OS_SendSecureTCPComplete, timeout, 30);
+    will_return(__wrap_OS_SendSecureTCPComplete, 0);
     expect_value(__wrap_w_agentd_state_update, type, INCREMENT_MSG_SEND);
 
     int ret = send_msg("hello", -1);
     assert_int_equal(ret, 0);
     assert_int_equal(atomic_int_get(&agt->sock), DUMMY_VALID_SOCKET_FD);
+}
+
+/* The stop handler sends while it holds the mutex. alarm() ends the test if that send blocks on it. */
+static void test_send_msg_with_send_mutex_held(void **state) {
+    expect_create_sec_msg_ok();
+    expect_any(__wrap_OS_SendSecureTCPComplete, sock);
+    expect_any(__wrap_OS_SendSecureTCPComplete, size);
+    expect_any(__wrap_OS_SendSecureTCPComplete, msg);
+    expect_any(__wrap_OS_SendSecureTCPComplete, timeout);
+    will_return(__wrap_OS_SendSecureTCPComplete, 0);
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_MSG_SEND);
+
+    send_mutex_lock();
+    alarm(5);
+    int ret = send_msg("hello", -1);
+    alarm(0);
+    send_mutex_unlock();
+
+    assert_int_equal(ret, 0);
 }
 
 /* Socket without SO_SNDTIMEO: the send is bounded with poll() instead. */
@@ -128,15 +151,16 @@ static void test_send_msg_poll_timeout(void **state) {
     assert_int_equal(atomic_int_get(&agt->sock), DUMMY_VALID_SOCKET_FD);
 }
 
-/* Shared body for the "fatal" errno cases: OS_SendSecureTCP fails, the
+/* Shared body for the "fatal" errno cases: OS_SendSecureTCPComplete fails, the
  * socket is closed and invalidated, and the failure is logged. */
 static void run_fatal_error_case(int err, void (*expect_log)(void)) {
     expect_create_sec_msg_ok();
     errno = err;
-    expect_any(__wrap_OS_SendSecureTCP, sock);
-    expect_any(__wrap_OS_SendSecureTCP, size);
-    expect_any(__wrap_OS_SendSecureTCP, msg);
-    will_return(__wrap_OS_SendSecureTCP, -1);
+    expect_any(__wrap_OS_SendSecureTCPComplete, sock);
+    expect_any(__wrap_OS_SendSecureTCPComplete, size);
+    expect_any(__wrap_OS_SendSecureTCPComplete, msg);
+    expect_any(__wrap_OS_SendSecureTCPComplete, timeout);
+    will_return(__wrap_OS_SendSecureTCPComplete, -1);
     expect_value(__wrap_OS_CloseSocket, sock, DUMMY_VALID_SOCKET_FD);
     will_return(__wrap_OS_CloseSocket, 0);
     expect_log();
@@ -182,9 +206,10 @@ static void test_send_msg_ebadf(void **state) {
     run_fatal_error_case(EBADF, expect_mdebug2_any);
 }
 
-/* errno == 0 with retval != 0: OS_SendSecureTCP() zeroes errno right before
- * send(), so this means send() returned a short/partial write, not a hard
- * error (SO_SNDTIMEO can expire mid-write on a large message). The
+/* errno == 0 with retval != 0: OS_SendSecureTCPComplete() zeroes errno right
+ * before send(), so this means send() returned a short/partial write that
+ * could not be finished in time, not a hard error (SO_SNDTIMEO can expire
+ * mid-write on a large message). The
  * length-prefixed framing on this connection is now corrupted regardless of
  * how many bytes got through, so this must be treated as fatal too. */
 static void test_send_msg_partial_write(void **state) {
@@ -227,10 +252,11 @@ static void test_send_msg_poll_timeout_expired(void **state) {
 static void test_send_msg_unknown_error_keeps_socket(void **state) {
     expect_create_sec_msg_ok();
     errno = ENOMEM;
-    expect_any(__wrap_OS_SendSecureTCP, sock);
-    expect_any(__wrap_OS_SendSecureTCP, size);
-    expect_any(__wrap_OS_SendSecureTCP, msg);
-    will_return(__wrap_OS_SendSecureTCP, -1);
+    expect_any(__wrap_OS_SendSecureTCPComplete, sock);
+    expect_any(__wrap_OS_SendSecureTCPComplete, size);
+    expect_any(__wrap_OS_SendSecureTCPComplete, msg);
+    expect_any(__wrap_OS_SendSecureTCPComplete, timeout);
+    will_return(__wrap_OS_SendSecureTCPComplete, -1);
     expect_any(__wrap__mwarn, formatted_msg);
     expect_value(__wrap_sleep, seconds, 1);
 
@@ -278,6 +304,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_send_msg_create_sec_msg_fail, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_socket_already_invalid, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_success, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_send_msg_with_send_mutex_held, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_poll_timeout, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_epipe, setup, teardown),
         cmocka_unit_test_setup_teardown(test_send_msg_econnreset, setup, teardown),

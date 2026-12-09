@@ -30,7 +30,7 @@
 #include "../unit_tests/wrappers/windows/wincrypt_wrappers.h"
 #endif
 
-DWORD verify_pe_signature(const wchar_t *path, char* error_message, int error_message_size)
+DWORD verify_pe_signature(const wchar_t *path, char* error_message, int error_message_size, bool *no_signature)
 {
     // Get full path if path is a relative path.
     // This is needed because WinVerifyTrust only accepts full paths.
@@ -38,6 +38,10 @@ DWORD verify_pe_signature(const wchar_t *path, char* error_message, int error_me
 
     wchar_t full_path[MAX_PATH];
     DWORD last_error = ERROR_SUCCESS;
+
+    if (no_signature) {
+        *no_signature = false;
+    }
 
     if (!GetFullPathNameW(path, MAX_PATH, full_path, NULL)) {
         last_error = GetLastError();
@@ -87,6 +91,9 @@ DWORD verify_pe_signature(const wchar_t *path, char* error_message, int error_me
             (DWORD)TRUST_E_SUBJECT_FORM_UNKNOWN == last_error ||
             (DWORD)TRUST_E_PROVIDER_UNKNOWN == last_error) {
             // The file was not signed.
+            if (no_signature) {
+                *no_signature = true;
+            }
             snprintf(error_message,
                     error_message_size,
                     "No signature found for '%S'.",
@@ -484,7 +491,7 @@ DWORD check_ca_available() {
         DWORD length = GetModuleFileNameW(NULL, self_path, MAX_PATH);
 
         if (length > 0 && length < MAX_PATH) {
-            if (verify_pe_signature(self_path, error_message, sizeof(error_message)) != ERROR_SUCCESS) {
+            if (verify_pe_signature(self_path, error_message, sizeof(error_message), NULL) != ERROR_SUCCESS) {
                 plain_mwarn("%s", error_message);
             }
             result = find_ca_in_root_store();
@@ -543,18 +550,54 @@ DWORD verify_hash_catalog(wchar_t *file_path, char* error_message, int error_mes
     return result;
 }
 
-w_err_t verify_hash_and_pe_signature(wchar_t *file_path) {
+bool is_catalog_unavailable_error(DWORD error) {
+    // The catalog API may report a Win32 error wrapped in an HRESULT.
+    if (HRESULT_FACILITY(error) == FACILITY_WIN32 && FAILED((HRESULT)error)) {
+        error = HRESULT_CODE(error);
+    }
+
+    switch (error) {
+    case RPC_S_SERVER_UNAVAILABLE:
+    case RPC_S_SERVER_TOO_BUSY:
+    case RPC_S_UNKNOWN_IF:
+    case RPC_S_CALL_FAILED:
+    case RPC_S_CALL_FAILED_DNE:
+    case RPC_S_CALL_CANCELLED:
+    case RPC_S_COMM_FAILURE:
+    case EPT_S_NOT_REGISTERED:
+    case ERROR_SERVICE_NOT_ACTIVE:
+    case ERROR_SHUTDOWN_IN_PROGRESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+w_err_t verify_hash_and_pe_signature(wchar_t *file_path, DWORD *catalog_error) {
     DWORD pe_result  = ERROR_SUCCESS;
     DWORD hash_result = ERROR_SUCCESS;
     w_err_t retval = OS_SUCCESS;
     char pe_error_message[OS_SIZE_1024] = {0};
     char hash_error_message[OS_SIZE_1024] = {0};
+    bool no_signature = false;
 
-    pe_result = verify_pe_signature(file_path, pe_error_message, OS_SIZE_1024);
+    pe_result = verify_pe_signature(file_path, pe_error_message, OS_SIZE_1024, &no_signature);
 
     if (ERROR_SUCCESS != pe_result) {
         hash_result = verify_hash_catalog(file_path, hash_error_message, OS_SIZE_1024);
         if (ERROR_SUCCESS != hash_result) {
+            // A file without an embedded signature can only be trusted through the catalog. If the catalog could not
+            // be queried, the file was never checked, so it must not be reported as unsigned. Any other signature
+            // failure (bad digest, revoked or distrusted certificate, a signature that is present but invalid...) is
+            // still a definitive failure.
+            if (no_signature && is_catalog_unavailable_error(hash_result)) {
+                plain_mdebug1("Trust verification of a module failed by using the signature method. %s", pe_error_message);
+                plain_mdebug1("Trust verification of a module failed by using the hash method. %s", hash_error_message);
+                if (catalog_error) {
+                    *catalog_error = hash_result;
+                }
+                return OS_CONNERR;
+            }
             plain_minfo("Trust verification of a module failed by using the signature method. %s", pe_error_message);
             plain_minfo("Trust verification of a module failed by using the hash method. %s", hash_error_message);
             retval = OS_INVALID;
