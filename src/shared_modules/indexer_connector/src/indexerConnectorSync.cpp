@@ -135,7 +135,7 @@ public:
         m_impl.trackStored();
     }
 
-    bool takeStored()
+    std::unordered_set<std::string> takeStored()
     {
         return m_impl.takeStored();
     }
@@ -275,7 +275,7 @@ void IndexerConnectorSync::trackStored()
     m_impl->trackStored();
 }
 
-bool IndexerConnectorSync::takeStored()
+std::unordered_set<std::string> IndexerConnectorSync::takeStored()
 {
     return m_impl->takeStored();
 }

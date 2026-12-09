@@ -8780,46 +8780,57 @@ TEST_F(IndexerConnectorSyncTest, SearchAnswerIsNotWrittenRawToTheLog)
     EXPECT_FALSE(logs.contains("},\n\"hits\"")) << "a raw newline of the answer was written to the log";
 }
 
-// Only the items a failed bulk would not fail for count as stored, and only for a caller that asks.
-TEST(IndexerConnectorSyncBulkResponseTest, ValidateBulkResponseReportsWhetherAnyItemIsDone)
+namespace
 {
-    bool stored = false;
+    using StoredIds = std::unordered_set<std::string>;
+}
+
+// Only the items a failed bulk would not fail for count as stored, and only for a caller that asks.
+TEST(IndexerConnectorSyncBulkResponseTest, ValidateBulkResponseReportsTheItemsThatAreDone)
+{
+    std::unordered_set<std::string> stored;
     const std::string mixed = R"({"errors":true,"items":[
         {"index":{"_id":"rejected","status":400,"error":{"type":"mapper_parsing_exception"}}},
         {"index":{"_id":"created","status":201}}
     ]})";
     EXPECT_FALSE(validateBulkResponse(mixed, "test", &stored));
-    EXPECT_TRUE(stored);
+    EXPECT_EQ(stored, StoredIds({"created"}));
     EXPECT_FALSE(validateBulkResponse(mixed, "test"));
 
     // Each kind of item that counts as done, on its own next to a rejected one.
-    for (const auto* done :
-         {R"({"delete":{"_id":"deleted","status":200}})",
-          R"({"index":{"_id":"same-version","status":409,"error":{"type":"version_conflict_engine_exception"}}})",
-          R"({"delete":{"_id":"already-absent","status":404,"result":"not_found"}})"})
+    for (const auto& [id, done] : std::map<std::string, std::string> {
+             {"deleted", R"({"delete":{"_id":"deleted","status":200}})"},
+             {"same-version",
+              R"({"index":{"_id":"same-version","status":409,"error":{"type":"version_conflict_engine_exception"}}})"},
+             {"already-absent", R"({"delete":{"_id":"already-absent","status":404,"result":"not_found"}})"}})
     {
-        stored = false;
+        stored.clear();
         const auto answer =
             std::string(R"({"errors":true,"items":[)") + done +
             R"(,{"index":{"_id":"rejected","status":400,"error":{"type":"mapper_parsing_exception"}}}]})";
         EXPECT_FALSE(validateBulkResponse(answer, "test", &stored));
-        EXPECT_TRUE(stored) << done;
+        EXPECT_EQ(stored, StoredIds({id}));
     }
 
     // Failures that are not done: a refused update, a delete on a missing index, a rejected document.
-    stored = false;
+    stored.clear();
     const std::string rejected = R"({"errors":true,"items":[
         {"update":{"_id":"update-conflict","status":409,"error":{"type":"version_conflict_engine_exception"}}},
         {"delete":{"_id":"no-index","status":404,"error":{"type":"index_not_found_exception"}}},
         {"index":{"_id":"rejected","status":400,"error":{"type":"mapper_parsing_exception"}}}
     ]})";
     EXPECT_FALSE(validateBulkResponse(rejected, "test", &stored));
-    EXPECT_FALSE(stored);
+    EXPECT_TRUE(stored.empty());
 
-    const std::string clean = R"({"errors":false,"items":[{"index":{"_id":"a","status":201}}]})";
-    stored = false;
+    const std::string clean =
+        R"({"errors":false,"items":[{"index":{"_id":"a","status":201}},{"delete":{"_id":"b","status":200}}]})";
     EXPECT_TRUE(validateBulkResponse(clean, "test", &stored));
-    EXPECT_TRUE(stored);
+    EXPECT_EQ(stored, StoredIds({"a", "b"}));
+
+    // A clean answer without its items confirms no id, and is still a success.
+    stored.clear();
+    EXPECT_TRUE(validateBulkResponse(R"({"errors":false})", "test", &stored));
+    EXPECT_TRUE(stored.empty());
 }
 
 namespace
@@ -8879,7 +8890,7 @@ TEST_F(IndexerConnectorSyncTest, TrackStoredSeesTheStoredItemsOfAPartlyRejectedF
     const auto e = captureException([&connector]() { connector.flush(); });
     EXPECT_EQ(std::string(e.what()), "Bulk operation had indexing failures");
     EXPECT_EQ(e.category(), IndexerConnectorException::Category::DocumentRejected);
-    EXPECT_TRUE(connector.takeStored());
+    EXPECT_EQ(connector.takeStored(), StoredIds({"CVE-1", "CVE-2", "CVE-4"}));
 }
 
 // The first chunk of a 413 split answers `errors:false` and is stored before the second one is rejected whole.
@@ -8915,7 +8926,7 @@ TEST_F(IndexerConnectorSyncTest, TrackStoredKeepsAChunkStoredBeforeARejectedChun
     EXPECT_EQ(postCount.load(), 3);
     EXPECT_EQ(std::string(e.what()), "Bulk chunk operation had indexing failures");
     EXPECT_EQ(e.category(), IndexerConnectorException::Category::DocumentRejected);
-    EXPECT_TRUE(connector.takeStored());
+    EXPECT_EQ(connector.takeStored(), StoredIds({"CVE-a1", "CVE-a2"}));
 }
 
 // A flush that staging triggers at the bulk size stores its part before the caller's own flush fails.
@@ -8941,7 +8952,7 @@ TEST_F(IndexerConnectorSyncTest, TrackStoredKeepsASizeTriggeredFlushWhenTheFinal
 
     const auto e = captureException([&connector]() { connector.flush(); });
     EXPECT_EQ(std::string(e.what()), "Bulk operation had indexing failures");
-    EXPECT_TRUE(connector.takeStored());
+    EXPECT_EQ(connector.takeStored(), StoredIds({"CVE-s1"}));
 }
 
 // The size-triggered flush that fails throws from bulkIndex(), inside the caller's staging.
@@ -8967,7 +8978,7 @@ TEST_F(IndexerConnectorSyncTest, TrackStoredKeepsAnEarlierSizeTriggeredFlushWhen
         EXPECT_EQ(std::string(e.what()), "Bulk operation had indexing failures");
     }
 
-    EXPECT_TRUE(connector.takeStored());
+    EXPECT_EQ(connector.takeStored(), StoredIds({"CVE-s1"}));
 }
 
 // Without trackStored() a flush tracks nothing and fails exactly as it always did.
@@ -8990,11 +9001,11 @@ TEST_F(IndexerConnectorSyncTest, StoredIsNotTrackedWithoutTrackStored)
     const auto e = captureException([&connector]() { connector.flush(); });
     EXPECT_EQ(std::string(e.what()), "Bulk operation had indexing failures");
     EXPECT_EQ(e.category(), IndexerConnectorException::Category::DocumentRejected);
-    EXPECT_FALSE(connector.takeStored());
+    EXPECT_TRUE(connector.takeStored().empty());
 }
 
 // A bulk the indexer rejects whole stored nothing.
-TEST_F(IndexerConnectorSyncTest, TrackStoredIsFalseWhenEveryItemIsRejected)
+TEST_F(IndexerConnectorSyncTest, TrackStoredIsEmptyWhenEveryItemIsRejected)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
@@ -9015,7 +9026,7 @@ TEST_F(IndexerConnectorSyncTest, TrackStoredIsFalseWhenEveryItemIsRejected)
 
     const auto e = captureException([&connector]() { connector.flush(); });
     EXPECT_EQ(std::string(e.what()), "Bulk operation had indexing failures");
-    EXPECT_FALSE(connector.takeStored());
+    EXPECT_TRUE(connector.takeStored().empty());
 }
 
 // takeStored() ends the tracking: the next scan on the connector, or its flush thread, does not set it.
@@ -9036,12 +9047,12 @@ TEST_F(IndexerConnectorSyncTest, TakeStoredStopsTracking)
         connector.bulkIndex("CVE-1", "wazuh-states-vulnerabilities", R"({"v":"1"})");
     }
     connector.flush();
-    EXPECT_TRUE(connector.takeStored());
+    EXPECT_EQ(connector.takeStored(), StoredIds({"CVE-1"}));
 
     {
         auto lock = connector.scopeLock();
         connector.bulkIndex("CVE-2", "wazuh-states-vulnerabilities", R"({"v":"2"})");
     }
     connector.flush();
-    EXPECT_FALSE(connector.takeStored());
+    EXPECT_TRUE(connector.takeStored().empty());
 }

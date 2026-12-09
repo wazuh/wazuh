@@ -21,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #if __GNUC__ >= 4
@@ -465,9 +466,9 @@ public:
     void registerNotify(std::function<void()> callback);
 
     /**
-     * @brief Start tracking whether a bulk confirms any document as stored.
+     * @brief Start tracking the documents that a bulk confirms as stored.
      *
-     * For a caller that must act when a failed flush stored part of what was staged anyway: a
+     * For a caller that must act on the part a failed flush stored anyway: a
      * response that rejects some items, the chunks of a 413 split before one of them fails, or a
      * flush that staging triggered at `max_bulk_size`. Every bulk this connector sends counts, the
      * background flush thread's included, until takeStored(). An item counts as stored when a bulk
@@ -479,11 +480,11 @@ public:
     void trackStored();
 
     /**
-     * @brief Stop tracking and return whether a bulk confirmed any document since trackStored().
+     * @brief Stop tracking and return the `_id` of every document a bulk confirmed since trackStored().
      *
-     * Takes the internal mutex. Returns false when nothing was being tracked.
+     * Takes the internal mutex. Returns an empty set when nothing was being tracked.
      */
-    bool takeStored();
+    std::unordered_set<std::string> takeStored();
 
     /**
      * @brief Force a refresh on one or more indices so recently indexed documents
