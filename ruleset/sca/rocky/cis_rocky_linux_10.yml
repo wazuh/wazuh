@@ -5430,7 +5430,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%U\" {} + -> r:(?-i)^(?!root$)\\S+$"
+      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%G\" {} + -> r:(?-i)^(?!root$)\\S+$"
 
   # 4.1.4.8 Ensure audit tools are 755 or more restrictive. (Automated)
   - id: 40096
