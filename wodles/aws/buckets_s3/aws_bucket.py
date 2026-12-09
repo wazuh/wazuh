@@ -23,8 +23,6 @@ import botocore
 MAX_RECORD_RETENTION = 500
 DB_DATE_FORMAT = "%Y%m%d"
 DEFAULT_DATABASE_NAME = "s3_cloudtrail"
-# Marker of the first fetch of each prefix, the rewound marker never goes before the day before it
-START_MARKER_TABLE = "start_marker"
 # Date of the folder or name right after the full prefix of a key, as the markers are built, with the separator of
 # each bucket type. The month and day have two digits, or a key such as 2026/9/9/ would sort after the logs of the
 # following months, and a key with the other separator would sort before or after all of them
@@ -222,8 +220,9 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
                 aws_account_id=:aws_account_id AND
                 aws_region=:aws_region;"""
 
-        self.sql_create_start_marker_table = f"""
-            CREATE TABLE IF NOT EXISTS {START_MARKER_TABLE} (
+        # Marker of the first fetch of each prefix, the rewound marker never goes before the day before it
+        self.sql_create_start_marker_table = """
+            CREATE TABLE IF NOT EXISTS start_marker (
                 table_name 'text' NOT NULL,
                 bucket_path 'text' NOT NULL,
                 aws_account_id 'text' NOT NULL,
@@ -232,11 +231,11 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
                 marker 'text' NOT NULL,
                 PRIMARY KEY (table_name, bucket_path, aws_account_id, prefix, flow_log_id));"""
 
-        self.sql_find_start_marker = f"""
+        self.sql_find_start_marker = """
             SELECT
                 marker
             FROM
-                {START_MARKER_TABLE}
+                start_marker
             WHERE
                 table_name=:table_name AND
                 bucket_path=:bucket_path AND
@@ -244,8 +243,8 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
                 prefix=:prefix AND
                 flow_log_id=:flow_log_id;"""
 
-        self.sql_insert_start_marker = f"""
-            INSERT OR IGNORE INTO {START_MARKER_TABLE} (
+        self.sql_insert_start_marker = """
+            INSERT OR IGNORE INTO start_marker (
                 table_name,
                 bucket_path,
                 aws_account_id,
