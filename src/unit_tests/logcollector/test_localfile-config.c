@@ -1453,6 +1453,38 @@ void test_Read_Localfile_target_empty_names_keep_others(void ** state) {
     free_test_nodes(nodes);
 }
 
+void test_Read_Localfile_target_trailing_comma_line_break(void ** state) {
+    const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                  "target", "agent,\n    ", NULL};
+    xml_node ** nodes = build_test_nodes(pairs);
+    logreader_config config = { .agent_cfg = 0, .accept_remote = 0 };
+
+    expect_string(__wrap__mwarn, formatted_msg, "Ignoring empty socket name in <target>: 'agent,\n    '");
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_string_equal(config.config[0].target[0], "agent");
+    assert_null(config.config[0].target[1]);
+
+    Free_Localfile(&config);
+    free_test_nodes(nodes);
+}
+
+void test_Read_Localfile_target_only_whitespace(void ** state) {
+    const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                  "target", "\r\n\t", NULL};
+    xml_node ** nodes = build_test_nodes(pairs);
+    logreader_config config = { .agent_cfg = 0, .accept_remote = 0 };
+
+    expect_string(__wrap__mwarn, formatted_msg, "Ignoring empty socket name in <target>: '\r\n\t'");
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_string_equal(config.config[0].target[0], "agent");
+    assert_null(config.config[0].target[1]);
+
+    Free_Localfile(&config);
+    free_test_nodes(nodes);
+}
+
 void test_Read_Localfile_remote_target_trailing_comma(void ** state) {
     const char * const pairs[] = {"location", "/var/log/test.log", "log_format", "syslog",
                                   "target", "agent,", NULL};
@@ -1586,6 +1618,8 @@ int main(void) {
         cmocka_unit_test(test_Read_Localfile_target_trailing_comma),
         cmocka_unit_test(test_Read_Localfile_target_empty),
         cmocka_unit_test(test_Read_Localfile_target_empty_names_keep_others),
+        cmocka_unit_test(test_Read_Localfile_target_trailing_comma_line_break),
+        cmocka_unit_test(test_Read_Localfile_target_only_whitespace),
         cmocka_unit_test(test_Read_Localfile_remote_target_trailing_comma),
 
     };

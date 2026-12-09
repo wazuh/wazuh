@@ -186,8 +186,9 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
                     free(logf[pl].target[n]);
                     logf[pl].target[n] = NULL;
 
-                    /* An empty list or a stray comma gives an empty name, which no socket has */
-                    if (*tmp == '\0') {
+                    /* An empty list or a stray comma gives a name that is empty or only
+                     * whitespace, such as the line break before </target>. No socket has it. */
+                    if (tmp[strspn(tmp, " \t\n\v\f\r")] == '\0') {
                         free(tmp);
                         continue;
                     }
