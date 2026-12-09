@@ -99,6 +99,7 @@ Database updates are applied without restarting the engine:
 
 1. Download and parse the manifest JSON (`generated_at`, `city.url`, `city.md5`, `asn.url`, `asn.md5`).
    On failure both types are marked `FAILED` in the status snapshot and the run ends (a WARNING is logged).
+   Exception: if shutdown has been requested, a cut-off manifest download is discarded without a WARNING and without changing any state.
 2. For each database type (City, then ASN):
    - Skip with a WARNING if the manifest has no `url`/`md5` for the type.
    - Skip if the stored hash equals the manifest MD5 **and** the stored file still exists (`needsUpdate()`).
@@ -106,14 +107,20 @@ Database updates are applied without restarting the engine:
      (nothing is downloaded; a previously loaded version stays available).
    - Mark the type `UPDATING`, download the `.gz` and compare its MD5 with the manifest; a download error
      or a mismatch is retried, for **at most `MAX_RETRIES` = 3 attempts** in total.
+     Failed intermediate attempts are logged at DEBUG; a WARNING (`Failed to process <type> database`) is logged only after the last one.
    - Extract `.mmdb` from the gz (`Downloader` writes `tmp_download.mmdb.gz` next to the target and
      decompresses it with `Utils::ZlibHelper::gzipDecompress`).
    - Rename `<path>.tmp` → `<path>` and set its permissions to 0640.
    - Hot-load a new `DbInstance` into the type's `DbHandle`.
    - Persist `path`, `hash`, `generated_at` and `last_successful_update` to the internal store.
-   - Mark the type `READY` (or `FAILED` on any error, keeping the previously loaded version available).
+   - Mark the type `READY` (or `FAILED` when any other error occurs, keeping the previously loaded version available); any error while
+     shutdown has been requested leaves the type with the status it had before the run: it is never left `UPDATING` and
+     never newly marked `FAILED` (only `status` is restored; `available` and `hash` keep whatever the run left).
 3. The shutdown flag (`m_shouldRun`) is checked before the run, before each download attempt and
-   between the two types; `Downloader` also passes it to the HTTP client to cancel an in-flight transfer.
+   between the two types, and again right after `downloadManifest()` and after each `downloadHTTPS()`. `Downloader` also passes it
+   to the HTTP client to cancel an in-flight transfer, but the client ends a transfer cut off by shutdown as a success carrying the
+   partial (or empty) body received so far; that is why the flag is checked after the download. If it is down, the run ends with a
+   DEBUG line and the manifest or database is discarded without a WARNING.
 
 ### Sync Status (`getGeoStatus`)
 
@@ -213,7 +220,7 @@ With the sync disabled, the manager still serves whatever databases the store po
 - **Status**: `m_typeState` is touched only by the sync thread; readers get the published `StatusSnapshot` copy.
 - **DbHandle**: Lock-free atomic swap of `shared_ptr<const DbInstance>` via `std::atomic_load`/`std::atomic_store`.
 - **Locator**: Not thread-safe per-instance (each consumer should hold its own `Locator`). IP lookup result is cached per-locator.
-- **Shutdown**: `std::shared_ptr<std::atomic<bool>>` flag shared between Manager and Downloader (`shouldRunFlag()` / `setShouldRun()`) for mid-transfer cancellation.
+- **Shutdown**: `std::shared_ptr<std::atomic<bool>>` flag shared between Manager and Downloader (`shouldRunFlag()` / `setShouldRun()`) for mid-transfer cancellation (the cut-off transfer reaches the caller as a partial success, which the manager discards after the download).
 
 ## Persistence
 
@@ -285,8 +292,8 @@ geo/
 
 | File | Covers |
 |------|--------|
-| `manager_test.cpp` | Construction from the store (including store errors and incomplete documents), getLocator, remoteUpsert with the mocked downloader (up to date, manifest error, download failure, MD5 mismatch, extraction failure, missing url/md5, missing `generated_at`, shutdown before and between types), `getGeoStatus()`, `ErrorCode` descriptions and `Result<T>` |
-| `locator_test.cpp` | IP lookup (getString, getUint32, getDouble, getAsJson, getAll), cache invalidation, reload after `remoteUpsert()`, expired handle (manager or DB gone), error codes for invalid IPs/paths |
+| `manager_test.cpp` | Construction from the store (including store errors and incomplete documents), getLocator, remoteUpsert with the mocked downloader (up to date, manifest error, download failure, MD5 mismatch, extraction failure, missing url/md5, missing `generated_at`, retry log levels, shutdown before and between types, shutdown during the manifest or a database download), `getGeoStatus()`, `ErrorCode` descriptions and `Result<T>` |
+| `locator_test.cpp` | IP lookup (getString, getUint32, getDouble, getAsJson, getAll), cache invalidation,  reload after `remoteUpsert()`, expired handle (manager or DB gone), error codes for invalid IPs/paths |
 
 ### Component Tests (`geo_ctest`)
 
