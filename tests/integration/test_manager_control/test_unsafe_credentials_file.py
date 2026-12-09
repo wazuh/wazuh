@@ -53,6 +53,7 @@ import time
 from pathlib import Path
 
 import pytest
+import yaml
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -62,6 +63,7 @@ from wazuh_testing.constants.paths import MANAGER_CONF_DIR
 from wazuh_testing.constants.paths.binaries import WAZUH_CONTROL_PATH
 from wazuh_testing.constants.paths.logs import WAZUH_LOG_PATH
 from wazuh_testing.constants.paths.variables import VAR_PATH
+from wazuh_testing.utils.configuration import set_manager_conf
 
 # Marks
 pytestmark = [pytest.mark.server, pytest.mark.linux, pytest.mark.tier(level=0)]
@@ -612,8 +614,8 @@ def _prepare(action):
 
 def _env_with_config_copy(old, new):
     """An environment whose WAZUH_CONF names a copy of the installed configuration with 'old' replaced by 'new'.
-    The control script validates WAZUH_CONF; the resolver always reads the installed wazuh-manager.conf."""
-    text = (CONF_DIR / 'wazuh-manager.conf').read_text()
+    The control script validates WAZUH_CONF; the resolver always reads the installed wazuh-manager.yml."""
+    text = (CONF_DIR / 'wazuh-manager.yml').read_text()
     assert text.count(old) == 1, f"'{old}' is not in the installed configuration exactly once"
     CONF_COPY.write_text(text.replace(old, new))
     os.chown(CONF_COPY, 0, grp.getgrnam(ACCOUNT).gr_gid)
@@ -654,8 +656,8 @@ def test_check_runs_before_the_file_checks(action, breaker):
     _prepare(action)
     breaker('local_env_group_writable')
     before = _alive_pids()
-    env = _env_with_config_copy(f'<certificate>{CONF_DIR}/certs/remoted.pem</certificate>',
-                                f'<certificate>{CONF_DIR}/certs/missing-for-this-test.pem</certificate>')
+    env = _env_with_config_copy(f'certificate: "{CONF_DIR}/certs/remoted.pem"',
+                                f'certificate: "{CONF_DIR}/certs/missing-for-this-test.pem"')
 
     result = _control(action, env=env)
 
@@ -699,7 +701,7 @@ def test_configuration_is_validated_before_the_credentials(action, breaker):
     _prepare(action)
     breaker('local_env_group_writable')
     before = _alive_pids()
-    env = _env_with_config_copy('<port>1517</port>', '<port>not-a-port</port>')
+    env = _env_with_config_copy('port: 1517', 'port: "not-a-port"')
     offset = MANAGER_LOG.stat().st_size
 
     result = _control(action, env=env)
@@ -771,10 +773,11 @@ def _stage_indexer_trust(leaf_days, key_mismatch=False):
     between `leaf_days` (days from now), owned and moded as the installer leaves them."""
     # The generated configuration names no client pair, and the resolver checks only one it names: the pair is
     # configured below. Checked before anything is replaced, so a configuration this cannot edit fails here.
-    conf = CONF_DIR / 'wazuh-manager.conf'
+    conf = CONF_DIR / 'wazuh-manager.yml'
     text = conf.read_text()
-    anchor = '</certificate_authorities>'
-    assert text.count(anchor) == 1, f"'{anchor}' is not in the installed configuration exactly once"
+    indexer = yaml.safe_load(text)['indexer']
+    assert 'certificate_authorities' in indexer.get('ssl', {}), \
+        f"no indexer CA in the installed configuration: {indexer}"
     now = datetime.datetime.now(datetime.timezone.utc)
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, 'test-indexer-ca')])
@@ -809,15 +812,15 @@ def _stage_indexer_trust(leaf_days, key_mismatch=False):
     for marker in INDEXER_IMPORT_MARKERS:
         if marker.exists():
             marker.unlink()
-    conf.write_text(text.replace(anchor, f'{anchor}<certificate>{INDEXER_TRUST[1]}</certificate>'
-                                         f'<key>{INDEXER_TRUST[2]}</key>'))
+    indexer['ssl'].update(certificate=str(INDEXER_TRUST[1]), key=str(INDEXER_TRUST[2]))
+    conf.write_text(''.join(set_manager_conf({'indexer': indexer}, template=text)))
 
 
 @pytest.fixture
 def indexer_trust():
     """Swap the indexer CA for test material and configure a client pair it issued, staged (no import marker); put
     the originals, their markers and the configuration back and restart on them."""
-    snapshots = [_Snapshot(path) for path in (*INDEXER_TRUST, *INDEXER_IMPORT_MARKERS, CONF_DIR / 'wazuh-manager.conf')]
+    snapshots = [_Snapshot(path) for path in (*INDEXER_TRUST, *INDEXER_IMPORT_MARKERS, CONF_DIR / 'wazuh-manager.yml')]
     try:
         yield _stage_indexer_trust
     finally:
