@@ -291,6 +291,23 @@ TEST_F(StatefulStreamTest, SessionQueuedBeforeAnIdChangeIsNotSent)
     EXPECT_FALSE(fileExists(path));
 }
 
+TEST_F(StatefulStreamTest, AdoptedSessionQueuedBeforeAnIdChangeIsNotSent)
+{
+    const std::string path = ::testing::TempDir() + "hc_intake_old_id.bin";
+    {
+        std::ofstream file {path, std::ios::binary};
+        file << "body";
+    }
+    ASSERT_TRUE(m_stream.submitFile("intake-old", path, 4));
+    m_signer.setAgentId("002");
+
+    expectNoSend();
+    EXPECT_CALL(m_sink, onSyncResponse("intake-old", 0, ""));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+    EXPECT_FALSE(m_stream.hasPending());
+    EXPECT_FALSE(fileExists(path));
+}
+
 TEST_F(StatefulStreamTest, SessionQueuedAfterAnIdChangeIsSent)
 {
     m_signer.setAgentId("002");
@@ -303,8 +320,10 @@ TEST_F(StatefulStreamTest, SessionQueuedAfterAnIdChangeIsSent)
 
 TEST_F(StatefulStreamTest, SessionIsSentWhenReenrollmentKeepsTheId)
 {
+    m_authGate.reportAuthFailure();
     ASSERT_TRUE(submit("sess-same", "body"));
     m_signer.setAgentId("001");
+    m_authGate.release();
 
     EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
     EXPECT_CALL(m_sink, onSyncResponse("sess-same", 200, "{}"));

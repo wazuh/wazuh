@@ -698,7 +698,7 @@ follows its own rules (see [Re-enrollment](#re-enrollment)).
 
 | Answer | Retry loop | Afterwards |
 |---|---|---|
-| No HTTP status (timeout, connect, DNS or TLS failure) | Retried with backoff | `/stateless` keeps the batch. On `/control` it counts toward pausing the event producers (`agent.https_producer_pause_threshold`). |
+| No HTTP status (timeout, connect, DNS or TLS failure), or a `2xx` whose body cannot be decoded | Retried with backoff | `/stateless` keeps the batch. On `/control` it counts toward pausing the event producers (`agent.https_producer_pause_threshold`). |
 | `2xx` | Done, backoff reset | - |
 | `401` | One immediate retry with a fresh token, after correcting the clock from the manager's `Date` header if it is skewed. A second `unknown_agent` is retried with the current credential for `agent.https_unknown_agent_retry`; if it persists, every stream pauses and the agent re-enrolls. Any other class is logged as an `ERROR` and the identity is kept. | `/stateless` keeps the batch and backs off. On `/control` it counts toward the producer pause. |
 | `429`, `503` | Retried; each wait is the longer of `Retry-After` and the backoff | `/stateless` keeps the batch. |
@@ -707,7 +707,7 @@ follows its own rules (see [Re-enrollment](#re-enrollment)).
 | `409` | Not retried | On `/control` the version is rejected: Startup is retried every `agent.https_rejected_retry_interval` and it counts toward the producer pause. |
 | `413` | Not retried | `/stateless` splits the batch and sends it again. A single event that still gets `413` is dropped and counted. |
 | `415` | One immediate retry without compression; compression stays off on the agent for the rest of the run | - |
-| Any other `4xx` (`400`...) | Not retried | `/stateless` drops the batch: the same bytes cannot succeed. It keeps it when the agent ID changed while the batch was in flight. |
+| `3xx` (redirects are not followed) and any other `4xx` (`400`...) | Not retried | `/stateless` drops the batch: the same bytes cannot succeed. It keeps it when the agent ID changed while the batch was in flight. |
 
 `/stateful` passes the final status and body to the module that built the session, which decides
 what to do (see the sync protocol's [result handling](../utils/sync-protocol/lifecycle.md)). A
