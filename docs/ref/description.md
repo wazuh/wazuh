@@ -27,6 +27,6 @@ Its main responsibilities are:
   (see [Wazuh server cluster](modules/cluster/README.md)).
 
 The manager is a multi-daemon system installed under `/var/wazuh-manager` and
-configured through `/etc/wazuh-manager/wazuh-manager.conf`. See the
+configured through `/etc/wazuh-manager/wazuh-manager.yml`. See the
 [Architecture](architecture.md) page for the full component breakdown and the
 [Modules](modules/README.md) section for per-module documentation.

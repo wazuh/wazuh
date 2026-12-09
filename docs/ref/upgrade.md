@@ -48,6 +48,7 @@ The package manager will automatically:
 - Stop the current service
 - Preserve your configuration and runtime data (see [File preservation](#file-preservation))
 - Install the new binaries
+- On an upgrade from 5.0, convert `wazuh-manager.conf` to `wazuh-manager.yml` (see [Upgrading from 5.0](#upgrading-from-50-the-configuration-file))
 - Resolve credentials with `bin/wazuh-manager-resolve-credentials --upgrade`, which fills in a missing password or keystore entry, imports the indexer's CA (and a configured client pair) when they changed, and validates the manager's CA and server pairs without ever minting or issuing one (see [The resolver and its modes](getting-started/credentials.md#the-resolver-and-its-modes))
 - Restart the service, only if it was running before the upgrade
 
@@ -62,7 +63,7 @@ During a 5.x to 5.x upgrade, the package and source upgrade scripts apply a **pr
 
 | Path | Result after upgrade |
 |---|---|
-| `/etc/wazuh-manager` | Preserved from the previous installation: the whole directory is copied back over the newly installed files, except `wazuh-manager.schema.json`, which is part of the product and always the new version's copy. `shared/` comes back exactly as it was: the update moves nothing between `shared/` and its groups, so a customised `shared/agent-template.conf` stays the template and is never sent to agents. |
+| `/etc/wazuh-manager` | Preserved from the previous installation: the whole directory is copied back over the newly installed files, except `wazuh-manager.schema.json`, which is part of the product and always the new version's copy. An upgrade from 5.0 then converts `wazuh-manager.conf` to `wazuh-manager.yml` ([Upgrading from 5.0](#upgrading-from-50-the-configuration-file)). `shared/` comes back exactly as it was: the update moves nothing between `shared/` and its groups, so a customised `shared/agent-template.conf` stays the template and is never sent to agents. |
 | `data/*` (except `data/tzdb`) | Preserved from the previous installation: copied back over the newly installed files. |
 | `data/tzdb` | Not preserved by the upgrade backup/restore flow; updated from the new package or source timezone database. |
 | `bin/`, libraries, assets | Replaced by the new package. |
@@ -74,13 +75,13 @@ File contents are preserved for the paths listed above. Ownership and modes depe
 - **DEB and RPM** copy the preserved files back with `cp -a --remove-destination`, so their ownership and modes come back as they were. Both then re-own `data/ruleset/` and `data/kvdb-ioc/` to `wazuh-manager:wazuh-manager`, reset `/etc/wazuh-manager/certs/*.pem` to `root:wazuh-manager` `0640`, and the DEB `postinst` additionally re-applies the package's own ownership and modes to every path the package ships, with one script for the installation directory (`restore-permissions.sh`) and one for the configuration directory (`restore-permissions-conf.sh`). Below a directory `wazuh-manager` can write (such as `/etc/wazuh-manager`, `logs/` or `queue/`), a path that is, or passes through, a symbolic link is left untouched, and so is a file with a second hard link.
 - **Source** (`install.sh`) copies them back with `cp -a --remove-destination`, so their ownership and modes come back as they were, and then re-owns `data/ruleset/` and `data/kvdb-ioc/` to `wazuh-manager:wazuh-manager` as the packages do. Each destination is removed before it is created again: `/etc/wazuh-manager` and `data/` are writable by `wazuh-manager`, and a name there that became a symbolic or hard link during the update is replaced, never written through. A preserved directory whose destination has become a link is not replaced: the copy fails and the update stops, leaving the preserved files in the temporary directory it reports. A file the installer has just written therefore gets back the owner and mode it had before the update, not the ones the installer gave it; the start that follows judges the credential files' owners and modes (`Unsafe credentials. Exiting` on a mismatch — see [Credentials](getting-started/credentials.md)).
 
-**Seeing new defaults.** Because `/etc/wazuh-manager` and `data/*` are restored after the new files are installed, a file the new version ships under them that the previous installation also had — the configuration with its new default values, the engine outputs under `outputs/default/`, the metrics templates under `indexer-plugins/`, the engine store documents under `data/store/` — comes back with its previous content, so a change to it reaches fresh installations only. The `wazuh-manager.schema.json` copy is the exception: every installation and upgrade leaves the new version's copy (`root:wazuh-manager`, `0640`). On DEB manager upgrades a `wazuh-manager.conf.new` side-file is written alongside the live config so you can compare changes manually. It is written before the preserved `/etc/wazuh-manager` is copied back, so a `wazuh-manager.conf.new` left there by an earlier upgrade replaces it: delete the old side-file before upgrading. It is generated as for a fresh installation, so it carries a newly generated random `<cluster><key>`: keep the live configuration's key when you adopt anything from it, since every node of a cluster must share the same key. On RPM no equivalent side-file is generated for the preserved paths; compare against the package defaults manually if needed.
+**Seeing new defaults.** Because `/etc/wazuh-manager` and `data/*` are restored after the new files are installed, a file the new version ships under them that the previous installation also had — the configuration with its new default values, the engine outputs under `outputs/default/`, the metrics templates under `indexer-plugins/`, the engine store documents under `data/store/` — comes back with its previous content, so a change to it reaches fresh installations only. The `wazuh-manager.schema.json` copy is the exception: every installation and upgrade leaves the new version's copy (`root:wazuh-manager`, `0640`). On DEB manager upgrades a `wazuh-manager.yml.new` side-file (`root:wazuh-manager`, `0660`) is written alongside the live config so you can compare changes manually; nothing reads it. It is written before the preserved `/etc/wazuh-manager` is copied back, so a `wazuh-manager.yml.new` left there by an earlier upgrade replaces it: delete the old side-file before upgrading. It is generated as for a fresh installation and validated before it is written, so it carries a newly generated random `cluster.key`: keep the live configuration's key when you adopt anything from it, since every node of a cluster must share the same key. On RPM no equivalent side-file is generated for the preserved paths; compare against the package defaults manually if needed.
 
-The `WAZUH_REMOTE_*` installation variables described in [Installation](getting-started/installation.md) also shape that `wazuh-manager.conf.new`, so an upgrade run with them exported produces a side-file that already carries those values. If one of them holds an invalid value the side-file is not written and the upgrade continues after printing both
+The `WAZUH_REMOTE_*` installation variables described in [Installation](getting-started/installation.md) also shape that `wazuh-manager.yml.new`, so an upgrade run with them exported produces a side-file that already carries those values. If one of them holds an invalid value the side-file is not written and the upgrade continues after printing both
 
 ```text
 ERROR: Invalid value '<value>' for installation variable <NAME>: <reason>
-WARNING: could not generate /etc/wazuh-manager/wazuh-manager.conf.new. The current configuration is unchanged.
+WARNING: could not generate /etc/wazuh-manager/wazuh-manager.yml.new. The current configuration is unchanged.
 ```
 
 The `ERROR:` line does not fail the upgrade: the live configuration is preserved either way.
@@ -96,6 +97,18 @@ The `ERROR:` line does not fail the upgrade: the live configuration is preserved
 The package preserve directories are root's and outside `/var/wazuh-manager/tmp/`, which every start of the manager empties, so starting the manager does not remove them. A source preserve directory lives in the system temporary directory, which the operating system may clean at boot: recover from it before rebooting.
 
 Once you have recovered the data, remove the preserve directory before retrying. DEB and RPM upgrades abort if they find an existing preserve backup. Source upgrades create a new temporary preserve directory for each attempt, so an older source preserve directory does not block a retry, but it should still be removed after manual recovery.
+
+#### Upgrading from 5.0: the configuration file
+
+5.0 reads the XML `/etc/wazuh-manager/wazuh-manager.conf`; this version reads the YAML `/etc/wazuh-manager/wazuh-manager.yml` (see [YAML rules](configuration/manager/README.md#yaml-rules)). An upgrade from 5.0, DEB, RPM or `install.sh`, converts the file for you:
+
+1. **Before anything is stopped**, it checks `wazuh-manager.conf`. An invalid file aborts the upgrade with nothing stopped or changed (`ERROR: /etc/wazuh-manager/wazuh-manager.conf is not a valid manager configuration (see above). …` from the packages, `… cannot be converted to wazuh-manager.yml (see above).` from `install.sh`): fix it and upgrade again.
+2. **After the configuration directory is restored**, it runs `wazuh-manager-conf migrate-to-yml --replace`, which writes `wazuh-manager.yml` with the original file's owner and mode and renames `wazuh-manager.conf` to `wazuh-manager.conf.deprecated_backup`. The backup is kept unchanged and never read.
+3. **If the conversion fails**, nothing changes: `wazuh-manager.conf` stays as it was, no `wazuh-manager.yml` is written, and the manager is not started. The upgrade prints the commands that finish the job once the file is fixed (`dpkg --configure -a` on DEB; `wazuh-manager-conf --skip-file-checks migrate-to-yml --replace` and `wazuh-manager-resolve-credentials --upgrade` on RPM and `install.sh`).
+
+`--replace` publishes `wazuh-manager.yml` with a hard link (`link()`), so `/etc/wazuh-manager` must be on a file system that supports hard links. A conversion killed halfway can leave a temporary file named `.wazuh-manager.yml.XXXXXX` (mode no wider than the original's) in `/etc/wazuh-manager`; nothing removes it, so delete it by hand.
+
+The conversion keeps every value and only changes how it is written (booleans as `true`/`false`, lists as YAML sequences, enumerated values in the schema's spelling). Check the result with `sudo /var/wazuh-manager/bin/wazuh-manager-conf validate`, and see [Upgrading from 5.0](../guide/migration/manager-configuration-migration.md#upgrading-from-50-wazuh-managerconf--wazuh-manageryml) for what changes from the XML file.
 
 ### Verify upgrade
 
@@ -409,7 +422,7 @@ Install the previous version's package. A fresh package installation does not st
 
 **Step 4: Restore from backup**
 
-Follow [Full Manager Restore](backup-restore.md#full-manager-restore) from its Step 2 on, with `BACKUP_DIR` set to the backup taken before the upgrade. Its last steps start the manager and verify the restore.
+Follow [Full Manager Restore](backup-restore.md#full-manager-restore) from its Step 2 on, with `BACKUP_DIR` set to the backup taken before the upgrade. Its last steps start the manager and verify the restore. A rollback to 5.0 brings back the XML `wazuh-manager.conf` from that backup: 5.0 reads neither `wazuh-manager.yml` nor `wazuh-manager.conf.deprecated_backup`.
 
 ### Cluster rollback
 
@@ -471,7 +484,7 @@ sudo ls -l /etc/wazuh-manager/client.keys
 
 ```bash
 # Check cluster configuration
-sudo grep -A10 "<cluster>" /etc/wazuh-manager/wazuh-manager.conf
+sudo /var/wazuh-manager/bin/wazuh-manager-conf get cluster
 
 # Verify network connectivity
 ping <master_node_ip>

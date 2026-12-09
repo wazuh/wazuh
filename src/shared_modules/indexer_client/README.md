@@ -48,7 +48,7 @@ Headers are in `include/indexer_client/`; `indexerClient.hpp` is the umbrella.
 | | `MetricKind`, `forEachMetric`, `sanitizeMetricName` | The catalog of canonical names |
 | `iConfigSource.hpp` | `IConfigSource` | The only way configuration and credentials reach the library |
 | `types.hpp` | `Credentials` | Indexer `user` and `password`; no `operator<<` |
-| `keyValueConfigSource.hpp` | `KeyValueConfigSource` | `IConfigSource` over `key=value` text plus an `<indexer>` JSON string |
+| `keyValueConfigSource.hpp` | `KeyValueConfigSource` | `IConfigSource` over `key=value` text plus an `indexer` JSON string |
 | `runtimeConfig.hpp` | `SslConfig`, `RuntimeConfig` | Typed, validated configuration; `prefixFor()` and `from()` |
 | `runtime.hpp` | `LogFunction`, `setLogFunction` | Log sink of the library; valid only while no runtime runs (see [Logging](#logging)) |
 | | `RuntimeOwner` | Single owner of the process runtime: `start`, `beginShutdown`, `shutdown`, `running` |
@@ -164,7 +164,7 @@ The library **never opens a file**. All configuration arrives through `IConfigSo
 | `raw(key)` | Raw value of an internal option, or `nullopt` when unset |
 | `keysWithPrefix(prefix)` | Every key of the source that starts with `prefix` (including the ones `problem()` reports); used to reject unknown keys |
 | `problem(key)` | Why a present key is unusable (malformed line, empty value), or `nullopt`; defaults to `nullopt` |
-| `indexerSectionJson()` | The `<indexer>` section as canonical JSON |
+| `indexerSectionJson()` | The `indexer` section as canonical JSON |
 | `credentials()` | The indexer `Credentials{user, password}` (pure virtual; see [Credentials](#tls-and-credentials)) |
 
 `KeyValueConfigSource::parse(text, indexerSectionJson, Credentials)` is the stock implementation (the `Credentials` are returned as is by `credentials()`): `key=value`
@@ -194,14 +194,14 @@ expected to wrap its own `conf` in its own `IConfigSource`.
 
 `RuntimeConfig::from(process, source)` builds the typed configuration. Unknown keys under the
 prefix, keys under the prefix that `problem()` reports, non-decimal values, out-of-range values,
-`uint64` overflow and an invalid `<indexer>` JSON are all `Cause::InvalidConfig`, with the
+`uint64` overflow and an invalid `indexer` JSON are all `Cause::InvalidConfig`, with the
 offending key in `reason`. Values are strict unsigned
 decimal integers (surrounding blanks allowed).
 
-**`<indexer>` section.** `indexerSectionJson()` must return exactly the `indexer` section of
-`wazuh-manager.conf` as `manager_config`'s `sectionJson("indexer")` produces it: an object with
+**`indexer` section.** `indexerSectionJson()` must return exactly the `indexer` section of
+`wazuh-manager.yml` as `manager_config`'s `sectionJson("indexer")` produces it: an object with
 `hosts` and, optionally, `ssl`; any other member is rejected. The engine builds it from its
-`<indexer>` section (manager) or from `wiconnector::Config::toJson()` (standalone), which emit
+`indexer` section (manager) or from `wiconnector::Config::toJson()` (standalone), which emit
 exactly those two members.
 
 | Path | Type | Rule |
@@ -1764,7 +1764,7 @@ unknown, so its first state is reported. Lines emitted by `src/health/nodeSet.cp
 | INFO | `Indexer cluster is no longer red.` | The first round that is not red |
 | ERROR | `Indexer client local fault: <reason>` | `localFault` appears |
 | INFO | `Indexer client local fault cleared.` | `localFault` disappears |
-| WARN | `Every indexer node fails the TLS handshake (curl <code>): check <indexer><ssl> (set certificate_authorities if no CA is configured; update it if the indexer CA was rotated) and restart the manager.` | Every node is Down with cause `Tls`; once per episode |
+| WARN | `Every indexer node fails the TLS handshake (curl <code>): check indexer.ssl (set certificate_authorities if no CA is configured; update it if the indexer CA was rotated) and restart the manager.` | Every node is Down with cause `Tls`; once per episode |
 
 ## Metrics
 
@@ -1806,7 +1806,7 @@ responses: the gauge makes the question observable instead of adding a cap.
 
 **Names.** Lowercase, dotted, no labels (`.claude/docs/metrics.md`). `<consumer>` and `<bucket>` are sanitized: lowercased, every character outside
 `[a-z0-9_]` becomes `_`, and a result that is empty or only `_` becomes `_` (`VD-Scanner` / `states.v2` give `vd_scanner` / `states_v2`; `---` gives `_`;
-`sanitizeMetricName()` is public). `<i>` of a node is its position in `<indexer><hosts>`; the host is in `NodeMetrics::host`.
+`sanitizeMetricName()` is public). `<i>` of a node is its position in `indexer.hosts`; the host is in `NodeMetrics::host`.
 `RuntimeRef::client()` refuses with `InvalidArgument`, naming the field, a consumer whose sanitized name equals another live consumer's and two
 buckets of one client whose sanitized names are equal. The set of names is therefore **fixed for the life of the runtime** (buckets from
 `RuntimeRef::client()`, nodes from `start()`) and an adapter registers its pull metrics once. All values are doubles; byte counters are cast from `uint64`.

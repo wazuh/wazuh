@@ -211,7 +211,7 @@ src/http_server/
 
 - **Endpoint registration:** `addRoute(Method, path, handler)` before `start()`. Paths are
   **logical**: the transport serves every route under `HttpServerConfig::globalPrefix`
-  (`<remote><https><global_prefix>`, schema default `/wazuh-manager/`; `/` means no prefix — the
+  (`remote.https.global_prefix`, schema default `/wazuh-manager/`; `/` means no prefix — the
   transport also treats `""` so, but the config reader rejects an empty value). With a prefix in effect the
   unprefixed paths answer `404`, and the health route `"/"` is registered as the bare prefix so
   `GET /<prefix>` and `GET /<prefix>/` both answer. `request.target` is **never rewritten** — the
@@ -365,7 +365,7 @@ src/http_server/
        on it, and without the delay the copy lands while the first one is still being applied, the
        two race on the same documents and the loser is answered `503 indexer contention`.
 
-       Both options are internal options rather than XML, because they bound a misbehaving agent,
+       Both options are internal options rather than `wazuh-manager.yml` options, because they bound a misbehaving agent,
        which is not something an operator tunes per deployment.
 - **Single-copy payload + early release:** the payload is copied exactly **once** — into the shared
   `RequestContext`. RESTinio's original buffer is freed on the I/O thread right after (the responder
@@ -399,7 +399,7 @@ src/http_server/
        on Linux) in `httpServerConfig.cpp::resolveThreadCount()` -- see *Request lifecycle
        example* below for the exact multiplier per pool; `http_concurrent_accepts` resolves the
        same way, with a floor of 2 (`MIN_CONCURRENT_ACCEPTS`).
-    2. `<remote><https>` settings, wired from the parsed config in `secure.c`'s
+    2. `remote.https` settings, wired from the parsed config in `secure.c`'s
        `w_remoted_build_module_config()`: `port`, `bind_address`, `global_prefix`,
        `http_max_body_size`, `ca_path`, `ca_certificate_path` (the CA published on `/cacerts`),
        `ciphers`, `groups` (TLS key exchange groups; empty leaves OpenSSL's, or what `OPENSSL_CONF` sets,
@@ -1089,7 +1089,7 @@ operator reference ([Remoted configuration](../../../docs/ref/modules/remoted/co
 | `Config` field | Default | Internal option (`wazuh-manager-internal-options.conf`) |
 |---|---|---|
 | `managerVersion` | `__wazuh_version` | — (manager's own version, for comparison) |
-| `allowHigherVersions` | from XML | `<remote><agents><allow_higher_versions>` |
+| `allowHigherVersions` | from `wazuh-manager.yml` | `remote.agents.allow_higher_versions` |
 | `isWorkerNode` | from cluster config | — |
 | `groupsRefreshIntervalSec` | 1 s | `remoted.control_groups_refresh_interval` |
 | `wdbRequestConnections` | 4 | `remoted.control_wdb_request_connections` |
@@ -1662,7 +1662,7 @@ still waiting.
 
 **`force`, `id`, and `key` are never sent** — self-enrollment always gets an auto-assigned ID and an
 authd-generated key, never a caller-supplied one; `force` stays a manager-config decision, exactly as
-authd's local path already falls back to `config.force_options` from `wazuh-manager.conf` when it's absent.
+authd's local path already falls back to `config.force_options` from `wazuh-manager.yml` when it's absent.
 This matches 1515's own agent-facing protocol exactly, not a new restriction: `w_auth_parse_data`
 (`os_auth/src/auth.c`) recognizes only `PASS:`, `A:` (name), `V:` (version), `G:` (groups), `IP:`, and
 `K:` — a **key hash**, feeding only the force/key-mismatch decision, never a raw key. There is no
@@ -1812,19 +1812,19 @@ fixing authd once.
 
 ### Enrollment scoping — independent of legacy 1515
 
-Three flags in the existing `<auth>` config block, in order of precedence:
+Three flags in the existing `auth` config section, in order of precedence:
 
 | `disabled` | `remote_enrollment` | `legacy_enrollment` | Port 1515 | `/enroll` |
 |---|---|---|---|---|
 | yes | – | – | off | off |
 | no | no | – | off | off |
-| no | yes | yes, or unset with `<remote><legacy>` enabled | on | on |
-| no | yes | no, or unset with `<remote><legacy>` absent/disabled | off | **on** |
+| no | yes | yes, or unset with `remote.legacy` enabled | on | on |
+| no | yes | no, or unset with `remote.legacy` absent/disabled | off | **on** |
 
-`<remote_enrollment>` is broadened from its current, narrower meaning ("start authd's TCP 1515
+`auth.remote_enrollment` is broadened from its current, narrower meaning ("start authd's TCP 1515
 listener") to a master switch for **all** remote self-enrollment, `/enroll` included — a deliberate,
 release-noted behavior change for any deployment already running with `remote_enrollment=no`. The new
-`<legacy_enrollment>` flag (no default of its own: unset, it follows `remote.legacy.enabled`) is what
+`auth.legacy_enrollment` flag (no default of its own: unset, it follows `remote.legacy.enabled`) is what
 lets an operator retire 1515 specifically while keeping HTTPS enrollment: `main-server.c`'s
 `thread_remote_server` (the 1515 listener) becomes gated by `remote_enrollment && legacy_enrollment`;
 `thread_local_server` (the UDS socket this bridge uses) stays gated only by `disabled`, unconditional
@@ -1833,10 +1833,10 @@ otherwise — the bridge always has something to talk to as long as authd is run
 no bearing on it whatsoever, and neither flag ever unregisters the route (see above) — only its `403`.
 
 `authd_config_t.flags.disabled` is a 3-bit bitfield the reader only ever sets to `0` or `1`, defaulting to enabled (`0`) unless
-`<disabled>yes</disabled>` is explicit. It used to look tri-state in its header
+`auth.disabled: true` is explicit. It used to look tri-state in its header
 (`AD_CONF_UNPARSED`/`AD_CONF_UNDEFINED` sentinels) with a resolution switch in `os_auth/src/config.c`,
 but nothing ever assigned those values, so both were removed. `secure.c` needs no special resolution logic: zero-initialize a local `authd_config_t` the
-normal way, feed it the `auth` section of `wazuh-manager.conf` (`w_mconf_section("auth")` →
+normal way, feed it the `auth` section of `wazuh-manager.yml` (`w_mconf_section("auth")` →
 `Read_Authd_JSON()`), and read `flags.disabled` directly.
 
 ### Manager certificate unification
@@ -1847,9 +1847,9 @@ manager identity from the one this module's HTTPS server presents (`/etc/wazuh-m
 listener requires one) treats "this certificate validated" as an enrollment credential, both
 listeners now present the *same* identity: the install-time generation step
 (`GenerateAuthCert()` in `init/inst-functions.sh`, plus its RPM/DEB packaging equivalents) that used
-to create `authd.pem`/`authd-key.pem` has been removed, and the generated `<auth>` config
-(`auth.template`, and the `<disabled>yes</disabled>` fallback written by `DisableAuthd()`) now
-points `<ssl_manager_cert>`/`<ssl_manager_key>` at `remoted.pem`/`remoted-key.pem` instead — the
+to create `authd.pem`/`authd-key.pem` has been removed, and the generated `auth` config
+(`auth.yml.template`, and the `disabled: true` fallback written by `DisableAuthd()`) now
+points `auth.ssl_manager_cert`/`auth.ssl_manager_key` at `remoted.pem`/`remoted-key.pem` instead — the
 listener pair. No installer step writes a certificate itself any more: the pair (and the manager CA)
 is issued once, at installation, by the credential resolver
 (`wazuh-manager-resolve-credentials --install`, [its README](../../init/credentials/README.md)) or
@@ -1864,32 +1864,32 @@ start`) rejects a missing file with `(1244) … file not found`, and remoted its
 after the privilege drop and before remoted writes its PID file) and exits with a deterministic message, so this module's own
 exception on an unreadable pair is the last resort, not the first line (see
 [Certificate provisioning and fail-closed start](../../../docs/ref/modules/remoted/https-events-api.md#certificate-provisioning-and-fail-closed-start)).
-Explicit `<auth>` certificate overrides in `wazuh-manager.conf` keep working unchanged — only the generated
+Explicit `auth` certificate overrides in `wazuh-manager.yml` keep working unchanged — only the generated
 defaults change. Port 1515 keeps running with the unified certificate.
 
 One compiled-in default exists alongside the generated config: `shared/include/ssl_op.h`'s
 `CERTFILE`/`KEYFILE` macros (absolute, under `WAZUH_MANAGER_CONF_DIR`), read by `main-server.c`'s `-h`
 help text, by `config/src/authd-config.c`'s `w_authd_json_defaults()` — the runtime default
-`<ssl_manager_cert>`/`<ssl_manager_key>` fall back to when absent from `wazuh-manager.conf` — and by
+`auth.ssl_manager_cert`/`auth.ssl_manager_key` fall back to when absent from `wazuh-manager.yml` — and by
 `os_ssl_keys()`'s fallback. All are manager-only in practice: `os_auth/CMakeLists.txt` builds exactly one
 executable (`wazuh-manager-authd`) from this module -- there is no separate agent-side `authd`
 binary, despite the CMake project name still being spelled `wazuh-authd` as a historical label
 (its `ARGV0` is `wazuh-manager-authd`), and every caller of `Read_Authd_JSON()` (`os_auth/src/config.c`,
 `remoted/src/secure.c`) is itself a manager-only binary. So there was no agent-vs-manager
 conflict to avoid here, and no reason to leave a stale default in place. In practice this fallback
-is never reached on a fresh manager install anyway: `auth.template` always writes
-`<ssl_manager_cert>`/`<ssl_manager_key>` explicitly.
+is never reached on a fresh manager install anyway: `auth.yml.template` always writes
+`auth.ssl_manager_cert`/`auth.ssl_manager_key` explicitly.
 
 ### Configuration
 
 Unlike every other subsystem's tunables in this module, enrollment's *behavioral* flags do not come
-from a new `<https>` block or a new internal option: remoted's C side reads the `auth` section of
-`wazuh-manager.conf` through the manager config module (`w_mconf_section("auth")` +
+from a new `remote.https` option or a new internal option: remoted's C side reads the `auth` section of
+`wazuh-manager.yml` through the manager config module (`w_mconf_section("auth")` +
 `Read_Authd_JSON()` in `secure.c` — the `config` library is already linked into `remoted_lib`) and
-copies fields straight out of authd's own `<auth>` config (`use_password`, `use_source_ip`,
+copies fields straight out of authd's own `auth` config (`use_password`, `use_source_ip`,
 `allow_higher_versions`, `remote_enrollment`). This is deliberate: `/enroll` and 1515 must agree on
 whether password auth is required and which versions are acceptable, and reading the *same* config
-block is what guarantees that rather than two settings that can drift apart. Only operational knobs
+section is what guarantees that rather than two settings that can drift apart. Only operational knobs
 (the secret files' poll interval, authd-socket connect/response timeouts, queue size, worker threads) are new C-ABI
 fields with their own defaults, following this module's usual "`<=0` means default" convention.
 `enrollment_enabled` gates only the response the endpoint gives, never whether the route exists (see
@@ -3254,7 +3254,7 @@ Use an account that can read the manager's files. `--agent-id` must name an exis
 `client.keys`: most senders default to `1001`, while `send_download.py` defaults to `001`.
 
 Every sender resolves `--global-prefix` the way `run_benchmark.sh` resolves `--cluster`: when the
-flag is absent it reads `<remote><https><global_prefix>` from the local manager's configuration, so
+flag is absent it reads `remote.https.global_prefix` from the local manager's configuration, so
 a default installation needs no flag. The prefix is a routing matter only (the bearer does not bind
 the target; a mismatch is a `404`); pass `/` to force the unprefixed paths.
 

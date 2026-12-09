@@ -46,7 +46,7 @@ of its identity path while leaving generic JSON Pointer and merge semantics unch
 
 Header: [include/base/managerConfig.hpp](include/base/managerConfig.hpp). Implementation: [src/managerConfig.cpp](src/managerConfig.cpp). Namespace `base::managerConfig`.
 
-A process-wide, read-only wrapper over `src/shared_modules/manager_config` (linked as the `manager_config` target of the same CMake tree). `main()` calls `load(home)` once in manager mode, before any thread starts, on `/etc/wazuh-manager/wazuh-manager.conf` (`MANAGER_CONF_DIR` + `FILE_NAME`; relative paths inside it resolve against the home); `-t` calls `validate(home)` instead, which also checks that the referenced files exist and returns the first problem as `"<pointer>: <message>"`. In standalone mode nothing is loaded and every getter answers "no document".
+A process-wide, read-only wrapper over `src/shared_modules/manager_config` (linked as the `manager_config` target of the same CMake tree). `main()` calls `load(home)` once in manager mode, before any thread starts, on `/etc/wazuh-manager/wazuh-manager.yml` (`MANAGER_CONF_DIR` + `manager_config::CONFIG_FILE_NAME`; relative paths inside it resolve against the home); `-t` calls `validate(home)` instead, which also checks that the referenced files exist and returns the first problem as `"<pointer>: <message>"`. In standalone mode nothing is loaded and every getter answers "no document".
 
 | Function | Consumer |
 |---|---|

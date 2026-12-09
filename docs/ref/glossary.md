@@ -38,8 +38,8 @@ pipeline; detection rules are no longer evaluated on the manager (see **Rule**).
 obtains its key, and declares its agent group. A 5.x agent enrolls over HTTPS
 (`POST /enroll` on Remoted's port 1517), which bridges to `wazuh-manager-authd`;
 `authd` owns the registration logic either way. Its own TLS listener on port 1515
-remains only for 4.x agents, gated by `<auth><legacy_enrollment>` (which follows
-`<remote><legacy><enabled>` when unset).
+remains only for 4.x agents, gated by `auth.legacy_enrollment` (which follows
+`remote.legacy.enabled` when unset).
 
 **Event** — Normalized record produced by the Engine from raw input. Decoded
 events are indexed under `wazuh-events-v5-<category>`, the category being the
@@ -100,11 +100,16 @@ gone).
 across 5.0 indices and event payloads, e.g. `source.ip`, `user.name`,
 `wazuh.integration.category`.
 
-**`wazuh-manager.conf`** — Main manager configuration file
-(`/etc/wazuh-manager/wazuh-manager.conf`, root tag `<wazuh_config>`); the
-5.0 rename of the manager-side `ossec.conf`.
+**`wazuh-manager.conf`** — The 5.0 manager configuration file (XML, root tag
+`<wazuh_config>`); the 5.0 rename of the manager-side `ossec.conf`. An upgrade
+from 5.0 converts it to `wazuh-manager.yml` and keeps the original as
+`wazuh-manager.conf.deprecated_backup`, which nothing reads.
+
+**`wazuh-manager.yml`** — Main manager configuration file
+(`/etc/wazuh-manager/wazuh-manager.yml`), a YAML document with one top-level
+key per section; see [Manager Configuration](configuration/manager/README.md).
 
 **Wodle** — Agent module configured as `<wodle name="...">` in the agent's
 `ossec.conf` or a group's `agent.conf` and run by the agent's `wazuh-modulesd`,
 e.g. `command`, `syscollector`, `aws-s3`. The manager's configuration has no
-`<wodle>` element.
+`wodle` section.

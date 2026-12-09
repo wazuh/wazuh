@@ -7,7 +7,7 @@ evaluating the cluster surface.
 ## Overview
 
 The Manager Cluster uses a dedicated transport protocol over TCP port 1516 (the
-default of `<cluster><port>`; every statement about port 1516 below applies to
+default of `cluster.port`; every statement about port 1516 below applies to
 the configured port). The distributed API (DAPI), which executes API operations
 on other nodes, runs over it. This protocol is an **internal control plane**
 between manager nodes, not a user-facing API. It is distinct from the RESTful API (port 55000), which is
@@ -20,10 +20,10 @@ bound to its connection, its position in that connection and its header (see
 [Transport Protection](#transport-protection)). Possession of the cluster key is
 what defines membership in the cluster.
 
-> **Note:** The `<cluster>` XML section (where the key and other cluster
+> **Note:** The `cluster` section (where the key and other cluster
 > settings are configured) is validated against the manager configuration
-> schema like every other section of `wazuh-manager.conf`. `key` is a
-> **required** field there — a missing or malformed `<key>` (it must match
+> schema like every other section of `wazuh-manager.yml`. `key` is a
+> **required** option there — a missing or malformed `cluster.key` (it must match
 > `^[A-Za-z0-9]{32}$`) fails configuration validation outright rather than
 > falling back to a hardcoded or shared value; see
 > [Cluster Configuration](../modules/cluster/configuration.md).
@@ -104,7 +104,7 @@ k_c2s  = HKDF-SHA256(ikm = cluster key, salt, info = "wazuh-cluster/1 c2s", L = 
 k_s2c  = HKDF-SHA256(ikm = cluster key, salt, info = "wazuh-cluster/1 s2c", L = 32)
 ```
 
-`ikm` is the 32-character `<cluster><key>`, encoded as ASCII. Each 32-byte output
+`ikm` is the 32-character `cluster.key`, encoded as ASCII. Each 32-byte output
 is a Fernet key (16 bytes for HMAC-SHA256, 16 bytes for AES-128-CBC), passed to
 `Fernet` base64url-encoded. A side encrypts with its sending key and decrypts
 with its receiving key. The keys live only in the handler object and are
@@ -223,7 +223,7 @@ Independently of the trust model, the DAPI does enforce a small set of
 restrictions on operations between nodes:
 
 - **Local configuration**: cluster file synchronization never replicates a
-  node's `wazuh-manager.conf`; it is on the cluster's excluded-files list, so
+  node's `wazuh-manager.yml`; it is on the cluster's excluded-files list, so
   no node's copy overwrites another's. This is the restriction: no cluster
   synchronization writes that file. It can still be changed remotely through
   the API: `PUT /cluster/{node_id}/configuration` on the master is forwarded
@@ -234,7 +234,7 @@ restrictions on operations between nodes:
   call and sent along with the forwarded request, and a request that carries
   none is run unrestricted. A node holding the cluster key can therefore send
   that request itself, as the trust boundary above already implies. The node
-  checks the new text before writing it — XML syntax and schema; changes to
+  checks the new text before writing it — YAML syntax and schema; changes to
   the `indexer` section or to `agents.allow_higher_versions` (under `auth` or
   `remote`) are refused unless `upload_configuration` in `api.yaml` allows
   them, which it does by default; and a change to the cluster key or to the
@@ -264,7 +264,7 @@ segmentation (dedicated subnet, VLAN, security group, firewall rules, etc.).
 **Unsupported deployment**: Port 1516 exposed to untrusted networks, the
 Internet, agent networks, or user networks.
 
-Only the master listens on the cluster port, on `<cluster><bind_addr>`, whose
+Only the master listens on the cluster port, on `cluster.bind_addr`, whose
 default is `127.0.0.1`: a single-node manager accepts no cluster connection from
 the network. A multi-node cluster needs an address the workers can reach; choose
 one on the management network rather than `0.0.0.0` on a host whose other
@@ -373,7 +373,7 @@ cluster surface:
   without possession of the cluster key — including by replaying, reordering,
   reflecting or relabelling captured cluster traffic.
 - Bypassing the explicit restrictions listed above (cluster file
-  synchronization writing a node's `wazuh-manager.conf`, an API user changing
+  synchronization writing a node's `wazuh-manager.yml`, an API user changing
   that file without the RBAC actions it requires, or executing operations
   outside the Wazuh authority context through the DAPI).
 - Any vector that allows a principal outside the cluster authority context to
