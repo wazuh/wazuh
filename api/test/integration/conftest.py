@@ -192,6 +192,68 @@ def check_health(node_type: str = 'manager', agents: list = None,
     return True
 
 
+def get_pending_readiness(env_mode: str, module: str, packages_totals: dict) -> list:
+    """Check what the tests need from the environment beyond the containers healthchecks.
+
+    Parameters
+    ----------
+    env_mode : str
+        Environment mode, 'cluster' or 'standalone'.
+    module : str
+        Module of the test file.
+    packages_totals : dict
+        Syscollector packages of each agent in the previous check. It is updated with the current ones.
+
+    Returns
+    -------
+    list
+        Descriptions of the conditions that are not met yet.
+    """
+    def master_exec(*command: str) -> list:
+        return subprocess.run(['docker', 'exec', 'env-wazuh-master-1', *command],
+                              capture_output=True, text=True).stdout.splitlines()
+
+    pending = []
+    # The manager tests disable the cluster in the master, so the workers and their agents never connect
+    if module == 'manager':
+        return pending
+
+    if env_mode == cluster_env_mode:
+        connected_nodes = {line.split()[0] for line in master_exec('/var/ossec/bin/cluster_control', '-l')
+                           if line.strip()}
+        pending += [f'{worker} not connected to the cluster' for worker in ('worker1', 'worker2')
+                    if worker not in connected_nodes]
+
+    # The agents restart or reload once per shared configuration change, so being active once is not enough
+    agents_state = master_exec('sqlite3', '-readonly', '/var/ossec/queue/db/global.db',
+                               "SELECT 'ok'; SELECT printf('agent %03d is %s, %s, disconnection_time %d', id, "
+                               "connection_status, group_config_status, disconnection_time) FROM agent "
+                               "WHERE id BETWEEN 1 AND 8 AND (connection_status != 'active' "
+                               "OR group_config_status != 'synced' OR disconnection_time != 0);")
+    if agents_state[:1] != ['ok']:
+        pending.append('agents database not available')
+    pending += agents_state[1:]
+
+    # The syscollector tests read the inventory of the new agents, so it must be stored and stable
+    if module == 'syscollector' and not pending:
+        try:
+            headers = {'Authorization': f'Bearer {get_token_login_api()}'}
+            for agent_id in ('001', '002', '003', '004'):
+                response = requests.get(f"{common['protocol']}://{common['host']}:{common['master_port']}"
+                                        f"/syscollector/{agent_id}/packages?limit=1", headers=headers, verify=False)
+                # The RBAC tests deny the testing user some of these agents
+                if response.status_code == 403:
+                    continue
+                total = response.json()['data']['total_affected_items'] if response.status_code == 200 else 0
+                if total == 0 or total != packages_totals.get(agent_id):
+                    pending.append(f'syscollector packages of agent {agent_id} not synced')
+                packages_totals[agent_id] = total
+        except Exception as e:
+            pending.append(f'syscollector packages not available ({e})')
+
+    return pending
+
+
 def general_procedure(module: str):
     """Copy the configurations files of the specified module to temporal folder.
     The temporal folder will be processed in the environments' entrypoints.
@@ -395,13 +457,14 @@ def api_test(request: _pytest.fixtures.SubRequest):
     general_procedure(module)
     build_and_up(build=request.config.getoption('--nobuild'), env_mode=env_mode)
 
-    max_retries = 30
-    retries = 0
+    max_retries = 60
+    packages_totals = {}
 
-    while retries < max_retries:
-        managers_health = check_health(only_check_master_health=env_mode == standalone_env_mode)
-        agents_health = check_health(node_type='agent', agents=list(range(1, 9)))
-        haproxy_health = check_health(node_type='haproxy-lb')
+    for _ in range(max_retries):
+        unhealthy = [name for name, healthy in (
+            ('managers', check_health(only_check_master_health=env_mode == standalone_env_mode)),
+            ('agents', check_health(node_type='agent', agents=list(range(1, 9)))),
+            ('haproxy-lb', check_health(node_type='haproxy-lb'))) if not healthy]
 
         # Check if entrypoint was successful
         try:
@@ -411,11 +474,14 @@ def api_test(request: _pytest.fixtures.SubRequest):
         except subprocess.CalledProcessError:
             pass
 
-        if managers_health and agents_health and haproxy_health:
+        pending = [f'{name} not healthy' for name in unhealthy] or \
+            get_pending_readiness(env_mode, module, packages_totals)
+        if not pending:
             return
 
-        retries += 1
         time.sleep(10)
+
+    pytest.fail(f"The environment is not ready after {max_retries * 10} seconds: {', '.join(pending)}")
 
 
 def get_health():
