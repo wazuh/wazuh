@@ -99,7 +99,7 @@ integration test, for both **white** and **black** modes.
 
 The [`4_testintegration_api-endpoints.yml`](../../../.github/workflows/4_testintegration_api-endpoints.yml) workflow
 runs these tests in GitHub Actions. It builds the environment images once, runs `_test_smoke.tavern.yaml` and then
-runs each test file in its own job, retrying failed tests up to three times. The run summary shows the results of each
+runs each test file in its own job. The run summary shows the results of each
 test file.
 
 - Pull requests that are not drafts and modify `api/**` or `framework/**` run every test file except

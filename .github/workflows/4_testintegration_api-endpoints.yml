@@ -112,6 +112,18 @@ jobs:
       id-token: write
 
     steps:
+      - name: Reserve the host ports of the test environment
+        # Outgoing connections take ephemeral ports from 32768-60999, which would keep docker from binding them
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+          # The reservation does not release the ports of the connections opened before it
+          for attempt in $(seq 1 30); do
+            busy=$(sudo ss -Htanp | awk '{print $4, $5, $NF}' | grep -E '^[^ ]*:(151[45]|5500[0-9]|55010) ' || true)
+            [ -z "${busy}" ] && break
+            echo "Waiting for the ports in use: ${busy}"
+            sleep 10
+          done
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -124,7 +136,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip wheel setuptools
-          pip install -r framework/requirements-dev.txt pytest-rerunfailures==13.0 --no-build-isolation
+          pip install -r framework/requirements-dev.txt --no-build-isolation
 
       - name: Download Docker images
         uses: ./.github/actions/download_s3_artifact
@@ -172,6 +184,18 @@ jobs:
       TEST_FILE: ${{ matrix.test_file }}
 
     steps:
+      - name: Reserve the host ports of the test environment
+        # Outgoing connections take ephemeral ports from 32768-60999, which would keep docker from binding them
+        run: |
+          sudo sysctl -w net.ipv4.ip_local_reserved_ports=1514-1515,55000-55010
+          # The reservation does not release the ports of the connections opened before it
+          for attempt in $(seq 1 30); do
+            busy=$(sudo ss -Htanp | awk '{print $4, $5, $NF}' | grep -E '^[^ ]*:(151[45]|5500[0-9]|55010) ' || true)
+            [ -z "${busy}" ] && break
+            echo "Waiting for the ports in use: ${busy}"
+            sleep 10
+          done
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -184,7 +208,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip wheel setuptools
-          pip install -r framework/requirements-dev.txt pytest-rerunfailures==13.0 --no-build-isolation
+          pip install -r framework/requirements-dev.txt --no-build-isolation
 
       - name: Download Docker images
         uses: ./.github/actions/download_s3_artifact
@@ -209,7 +233,7 @@ jobs:
           name="${TEST_FILE%.tavern.yaml}"
           mkdir -p /tmp/results
           cd api/test/integration
-          pytest --nobuild -v --tb=short --reruns 3 --reruns-delay 5 ${EXTRA_ARGS} "${TEST_FILE}" \
+          pytest --nobuild -v --tb=short ${EXTRA_ARGS} "${TEST_FILE}" \
             --html="/tmp/results/${name}.html" --self-contained-html | tee "/tmp/results/${name}.txt"
 
       - name: Collect environment logs
