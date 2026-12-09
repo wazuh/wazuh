@@ -91,6 +91,22 @@ public:
     virtual std::optional<json::Json> get(std::string_view dbName, std::string_view key) const = 0;
 
     /**
+     * @brief Get a single value while loading a database, without caching the blocks read.
+     *
+     * Same result and errors as get(). A load reads each key once (to merge a repeated IOC into the
+     * existing value), so keeping the blocks it reads would only push out of the shared block cache the
+     * blocks that serve enrichment lookups.
+     *
+     * @param dbName Database identifier
+     * @param key Key to retrieve
+     * @return Optional JSON value if key exists, std::nullopt otherwise
+     * @throws std::runtime_error if DB doesn't exist or on RocksDB errors
+     *
+     * Use case: Bulk loads that upsert every IOC of a feed.
+     */
+    virtual std::optional<json::Json> getForLoad(std::string_view dbName, std::string_view key) const = 0;
+
+    /**
      * @brief Get multiple values from the database in a single operation.
      *
      * @param dbName Database identifier

@@ -43,8 +43,8 @@ The module is purpose-built for the IOC enrichment pipeline: each IOC type (conn
 
 | Operation | Lock Acquired | Contention |
 |-----------|---------------|------------|
-| `KVDBManager::get()` / `multiGet()` | Registry shared_lock (handle lookup only), then atomic load | Readers-only |
-| `DbHandle::get()` / `multiGet()` (`IReadOnlyKVDBHandler`) | None (atomic load) | Lock-free |
+| `KVDBManager::get()` / `getForLoad()` / `multiGet()` | Registry shared_lock (handle lookup only), then atomic load | Readers-only |
+| `DbHandle::get()` / `multiGet()` (`IReadOnlyKVDBHandler`), `DbHandle::getForLoad()` | None (atomic load) | Lock-free |
 | `exists()` | Registry shared_lock | Readers-only |
 | `add()` | Registry shared_lock check, unique_lock insert, then structural mutex | Serialized per-DB |
 | `put()` | Registry shared_lock + structural mutex | Serialized per-DB |
@@ -117,8 +117,8 @@ iockvdb/
 │   └── dbInstance.hpp               # DbInstance — RocksDB wrapper with lifecycle
 ├── src/
 │   ├── manager.cpp                  # Manager lifecycle, persistence, retired queue
-│   ├── dbHandle.cpp                 # Lock-free get/multiGet/put delegation
-│   └── dbInstance.cpp               # RocksDB get/multiGet/put, JSON parsing
+│   ├── dbHandle.cpp                 # Lock-free get/getForLoad/multiGet/put delegation
+│   └── dbInstance.cpp               # RocksDB get/getForLoad/multiGet/put, JSON parsing
 └── test/
     ├── mocks/iockvdb/
     │   ├── mockManager.hpp          # GMock of IKVDBManager
@@ -145,12 +145,19 @@ class IKVDBManager {
     virtual void put(std::string_view dbName, std::string_view key, std::string_view value) = 0;
     virtual void hotSwap(std::string_view sourceDb, std::string_view targetDb) = 0;
     virtual std::optional<json::Json> get(std::string_view dbName, std::string_view key) const = 0;
+    virtual std::optional<json::Json> getForLoad(std::string_view dbName, std::string_view key) const = 0;
     virtual std::vector<std::optional<json::Json>> multiGet(
         std::string_view dbName, const std::vector<std::string_view>& keys) const = 0;
     virtual void remove(std::string_view dbName) = 0;
 };
 }
 ```
+
+`getForLoad()` returns what `get()` returns and throws the same errors (same messages), but its RocksDB read uses
+`ReadOptions::fill_cache = false`, so the data blocks it touches are not inserted into the shared block cache. It is the
+read of the loaders, which read each key once (`updateValueInDB()`): a full load through `get()` would fill the cache with
+blocks nobody reads again and evict the ones that serve enrichment lookups. Enrichment keeps reading with `get()` /
+`multiGet()`, which fill the cache.
 
 ### `IReadOnlyKVDBHandler` (iReadOnlyHandler.hpp)
 
@@ -179,7 +186,7 @@ Namespace `ioc::kvdb::details`:
 | `getDbAndKeyFromIOC(json)` | Returns `(dbName, key)` pair from an IOC document (throws on an unknown type) |
 | `getDbNameFromType(typeStr)` | Maps a type string to its database name (throws on an unknown type) |
 | `initializeDBs(manager, suffix = "")` | Creates all 6 IOC databases (name + `suffix`) if they don't exist |
-| `updateValueInDB(manager, db, key, value)` | Upserts a value, appending to arrays if key exists |
+| `updateValueInDB(manager, db, key, value)` | Upserts a value, appending to arrays if key exists; reads the previous value with `getForLoad()`, so a load does not fill the block cache |
 | `getSupportedIocTypes()` | Returns all supported IOC type strings |
 | `findIOCTypeInfo(key)` | Looks up `IOCTypeInfo` for a type string |
 | `parseIOCType(key)` | Maps a type string to `IOCType` (`UNKNOWN` if unsupported) |
@@ -193,17 +200,18 @@ Namespace `ioc::kvdb::details`:
 
 ### `KVDBManager` (manager.hpp / manager.cpp)
 
-- **Constructor**: Takes `filesystem::path rootDir` + `shared_ptr<store::IStore>`. Creates root directory, loads persisted state from store if available.
+- **Constructor**: Takes `filesystem::path rootDir` + `shared_ptr<store::IStore>` + an optional `size_t blockCacheBytes` (default `kDefaultBlockCacheBytes`, 64 MiB, in `types.hpp`). Creates the shared block cache, logs its capacity, creates the root directory and loads persisted state from store if available.
 - **Registry**: `unordered_map<string, shared_ptr<DbHandle>>` protected by `shared_mutex`. Read operations use shared locks; structural operations use unique locks.
 - **`add()`**: Creates a new `DbHandle` and `DbInstance` with a fresh RocksDB at a new instance path (`makeNextInstancePath()`, below). RAII rollback guard removes the handle if creation fails. It is not idempotent: a name already in the registry throws, even when its handle has no instance (`exists()` is `false` for such a handle).
 - **`hotSwap(source, target)`**: Rejects a swap onto itself or from a source without an instance. Locks both structural mutexes atomically (deadlock-free via `std::lock`). Transfers the instance pointer from source to target (zero-copy: the target now serves from the source's directory), enqueues the old target instance for retirement, removes source from registry.
 - **Path generation**: `makeNextInstancePath()` creates `rootDir/dbName/<8 random hex chars>` (`base::utils::generators::randomHexString(8)`; a timestamp-derived suffix collided under rapid `add()`/`hotSwap()` cycles).
-- **RocksDB tuning**: `applyIocStoreTuning()` is applied when a store is created (`add()`) and when it is reopened at start-up (`loadStateFromStore()`). It sets `write_buffer_size` to 8 MiB and `manifest_preallocation_size` to 64 KiB, so each store does not preallocate a ~70 MB WAL and a 4 MiB manifest. It also installs a block-based table factory with a whole-key bloom filter (`NewBloomFilterPolicy(10)`: 10 bits per key, ~1% false positives, no prefix extractor). Enrichment reads are whole-key `Get`/`MultiGet` lookups that mostly miss, and the filter answers a miss without reading a data block. The filter costs ~1.25 bytes per key, held in memory with each open table (`cache_index_and_filter_blocks` keeps its default, `false`). Only tables written with these options carry a filter; stores written before it are migrated on load, see [Bloom filter migration](#bloom-filter-migration).
+- **RocksDB tuning**: `applyIocStoreTuning()` is applied when a store is created (`add()`) and when it is reopened at start-up (`loadStateFromStore()`). It sets `write_buffer_size` to 8 MiB and `manifest_preallocation_size` to 64 KiB, so each store does not preallocate a ~70 MB WAL and a 4 MiB manifest. It also installs a block-based table factory with a whole-key bloom filter (`NewBloomFilterPolicy(10)`: 10 bits per key, ~1% false positives, no prefix extractor). Enrichment reads are whole-key `Get`/`MultiGet` lookups that mostly miss, and the filter answers a miss without reading a data block. The filter costs ~1.25 bytes per key, held in memory with each open table (`cache_index_and_filter_blocks` keeps its default, `false`). Only tables written with these options carry a filter; stores written before it are migrated on load, see [Bloom filter migration](#bloom-filter-migration). Every store also gets the manager's **shared block cache**: one LRU of `blockCacheBytes` (`rocksdb::NewLRUCache`) created by the constructor and set as `block_cache` of each store's table options — the live stores, the temporary ones a load writes before `hotSwap()` and the ones reopened at start-up — so the data blocks of all IOC stores are bounded by one capacity instead of RocksDB's default 32 MiB per store. The capacity is the engine option `analysisd.ioc_kvdb_block_cache_bytes` (`main.cpp` passes it to the constructor; see the [engine settings](../../../../docs/ref/modules/engine/configuration.md#synchronization)). A capacity of `0` disables block caching for every store (`no_block_cache = true`; leaving `block_cache` unset would bring the per-store default back). Closing a retired store does not evict its blocks (RocksDB drops only its table readers): after a `hotSwap()` they stay in the shared cache, unreachable, until newer lookups push them out, so the capacity also bounds what a swap leaves behind. The cache is not flushed at the swap: `EraseUnRefEntries()` would drop the warm blocks of every other store too. The constructor logs `[IOC::KVDB] block cache: <N> bytes shared by all IoC stores` or `[IOC::KVDB] block cache: disabled (capacity 0)` at INFO, also on a first start with no persisted state. For tests and diagnostics, `blockCache()` returns the shared cache, `blockCacheOf(name)` the cache a store's live instance was opened with and `blockCacheCapacityOf(name)` its `rocksdb.block-cache-capacity` property (`std::nullopt` without a cache).
 - **Persistence**: `saveStateToStore()` / `loadStateFromStore()` serialize the registry to a JSON array in the store.
 
 ### `DbHandle` (dbHandle.hpp / dbHandle.cpp)
 
 - Implements `IReadOnlyKVDBHandler` for transparent read access.
+- **`getForLoad(key)`**: the load-time read behind `KVDBManager::getForLoad()`. It is public but outside `IReadOnlyKVDBHandler`, which serves readers, not loaders; it shares with `get()`/`multiGet()` the "no instance / being deleted" checks.
 - **Atomic instance pointer**: `shared_ptr<DbInstance> m_current` accessed via `atomic_load_explicit` / `atomic_exchange_explicit` with acquire/release semantics.
 - **State machine**: Atomic `DbState` with `tryEnterDeleting()` using `compare_exchange_strong`.
 - **Structural mutex**: Per-handle `std::mutex` serializes `add`/`put`/`hotSwap`/`remove` without blocking readers.
@@ -212,6 +220,7 @@ Namespace `ioc::kvdb::details`:
 
 - Wraps a raw `rocksdb::DB*` pointer with a custom deleter (`DbDeleter`).
 - **`get(key)`**: Reads from RocksDB, parses result as JSON. Returns `std::nullopt` if not found.
+- **`getForLoad(key)`**: Same read and parsing as `get()` (one shared private helper) with `fill_cache = false`: the blocks read are not kept in the block cache.
 - **`multiGet(keys)`**: Batch-reads via `rocksdb::DB::MultiGet()`, returns vector of optional JSON values.
 - **`put(key, value)`**: Writes directly to RocksDB.
 - **Destruction**: `~DbInstance` flushes the memtable; the custom `DbDeleter` then cancels background work, flushes again and closes. If `markForDeletion()` was called, the directory (and its parent, if empty) is removed from disk.
@@ -228,15 +237,8 @@ Namespace `ioc::kvdb::details`:
 
 ## Testing
 
-- **Unit tests** (`iockvdb_utest`: `kvdb_handler_test.cpp`, `kvdb_manager_test.cpp`): exercise the interfaces through
-  `MockReadOnlyKVDBHandler` and `MockKVDBManager` (`HandlerUnitTest`, `HandlerMultiThreadTest`, `ManagerUnitTest`, the
-  `*StrictTest` cases), plus `DbHandleTest`, the only cases on a real `DbHandle` (`get()`/`multiGet()` throw without an
-  instance or while deleting, `name()`). No unit test runs `KVDBManager`.
-- **Component tests** (`iockvdb_ctest`: `kvdb_test.cpp`, `KVDBComponentTest.*`): `KVDBManager` on real RocksDB
-  instances with a mocked store: concurrent reads, puts and hot-swaps, persistence across restarts and its failure
-  paths (`DBState::fromJson` rejections, unopenable or missing instances), `add()` rollback, and the rejections of
-  `put()`, `hotSwap()` and `remove()`.
-  The bloom filter and migration tests check a new store's OPTIONS file, the table properties of a reloaded store, that a store written without a filter gets its tables rewritten with one on reload (data unchanged), and that a store whose tables all carry a filter is left untouched on the next reload.
+- **Unit tests** (`iockvdb_utest`: `kvdb_handler_test.cpp`, `kvdb_manager_test.cpp`): exercise the interfaces through `MockReadOnlyKVDBHandler` and `MockKVDBManager` (`HandlerUnitTest`, `HandlerMultiThreadTest`, `ManagerUnitTest`, the `*StrictTest` cases), plus `DbHandleTest`, the only cases on a real `DbHandle` (`get()`/`multiGet()` throw without an instance or while deleting, `name()`). No unit test runs `KVDBManager`.
+- **Component tests** (`iockvdb_ctest`: `kvdb_test.cpp`, `KVDBComponentTest.*`): `KVDBManager` on real RocksDB instances with a mocked store: concurrent reads, puts and hot-swaps, persistence across restarts and its failure paths (`DBState::fromJson` rejections, unopenable or missing instances), `add()` rollback, and the rejections of `put()`, `hotSwap()` and `remove()`. `LoadReadsDoNotFillBlockCache` loads every key of a reopened store with `updateValueInDB()` and checks that no data block is cached before any `get()`; `GetForLoadMatchesGet` and `GetForLoadMatchesGetWithoutInstance` check that `getForLoad()` returns and throws exactly what `get()` does. The bloom filter and migration tests check a new store's OPTIONS file, the table properties of a reloaded store, that a store written without a filter gets its tables rewritten with one on reload (data unchanged), and that a store whose tables all carry a filter is left untouched on the next reload.
 
 ## Consumers
 
@@ -245,4 +247,5 @@ Namespace `ioc::kvdb::details`:
 | **builder** | `iockvdb::ikvdb` | IOC enrichment builders use `IKVDBManager` + helpers to look up IOCs during event processing |
 | **iocsync** | `iockvdb::ikvdb` | Synchronization module that downloads IOCs from the indexer, populates temp DBs, and hot-swaps into live databases |
 | **api/ioccrud** | `iockvdb::ikvdb` | API handlers for IOC CRUD operations via `IKVDBManager` |
+| **conf** | `iockvdb::ikvdb` | Takes `kDefaultBlockCacheBytes` as the default of `analysisd.ioc_kvdb_block_cache_bytes` |
 | **main.cpp** | `iockvdb::kvdb` | Instantiates `KVDBManager`, calls `initializeDBs()`, passes manager to dependents |

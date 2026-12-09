@@ -35,6 +35,7 @@ if(ENGINE_BUILD_TEST)
 
 set(TEST_SRC_DIR   ${CMAKE_CURRENT_LIST_DIR}/test/src)
 set(UNIT_SRC_DIR   ${TEST_SRC_DIR}/unit)
+set(COMPONENT_SRC_DIR ${TEST_SRC_DIR}/component)
 
 # Unit tests
 add_executable(iocsync_utest
@@ -52,6 +53,22 @@ target_link_libraries(iocsync_utest
 )
 target_include_directories(iocsync_utest PRIVATE ${SRC_DIR})
 gtest_discover_tests(iocsync_utest)
+
+# Component tests (real KVDBManager over RocksDB, mocked indexer and store)
+add_executable(iocsync_ctest
+    ${COMPONENT_SRC_DIR}/iocsync_load_test.cpp
+)
+target_link_libraries(iocsync_ctest
+    PRIVATE
+        GTest::gtest_main
+        GTest::gmock
+        iocsync::iocsync
+        iockvdb::kvdb
+        store::mocks
+        wIndexerConnector::mocks
+        rocksdb
+)
+gtest_discover_tests(iocsync_ctest)
 
 endif(ENGINE_BUILD_TEST)
 
