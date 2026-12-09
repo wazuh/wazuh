@@ -44,7 +44,7 @@
 
 | Issue | Comment |
 |-------|---------|
-| [#41680](https://github.com/wazuh/wazuh/issues/41680) | Fixed the agent sending sync sessions built under its previous ID after re-enrolling with a new one. |
+| [#41680](https://github.com/wazuh/wazuh/issues/41680) | Fixed the agent sending sync sessions built for a previous agent ID or cluster name. |
 
 ## Prior versions
 

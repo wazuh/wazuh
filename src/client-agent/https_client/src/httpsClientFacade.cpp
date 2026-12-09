@@ -89,7 +89,8 @@ HttpsClientFacade::HttpsClientFacade(const hc_config_t& config, const hc_callbac
                  m_dispatcher,
                  m_authGate,
                  m_compressionGate,
-                 m_fileCompressor)
+                 m_fileCompressor,
+                 &m_cluster)
     , m_control(m_config,
                 m_performer,
                 m_signer,

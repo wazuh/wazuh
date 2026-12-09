@@ -72,7 +72,8 @@ namespace
                        m_sink,
                        m_authGate,
                        m_compressionGate,
-                       m_fileCompressor)
+                       m_fileCompressor,
+                       &m_cluster)
             {
                 // By default the spool factory writes the bytes to a unique temp
                 // file (submit spools now, so every submit needs a real file).
@@ -112,6 +113,7 @@ namespace
             CompressionGate m_compressionGate;
             NiceMock<MockFileCompressor> m_fileCompressor;
             FakeWaiter m_waiter;
+            ClusterIdentity m_cluster;
             StatefulStream m_stream;
             int m_spoolCounter {0};
 
@@ -312,16 +314,69 @@ TEST_F(StatefulStreamTest, SessionIsSentWhenReenrollmentKeepsTheId)
 TEST_F(StatefulStreamTest, RetryStopsWhenTheIdChangesBetweenAttempts)
 {
     EXPECT_CALL(m_performer, perform(_))
-        .WillOnce(Invoke(
-            [this](const HttpRequestSpec&)
-            {
-                m_signer.setAgentId("002");
-                return response(TransportStatus::Ok, 503);
-            }));
+    .WillOnce(Invoke(
+                  [this](const HttpRequestSpec&)
+    {
+        m_signer.setAgentId("002");
+        return response(TransportStatus::Ok, 503);
+    }));
     EXPECT_CALL(m_sink, onSyncResponse("sess-retry-id", 0, ""));
     m_waiter.script({true});
 
     ASSERT_TRUE(submit("sess-retry-id", "body"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, SessionQueuedBeforeAClusterRenameIsNotSent)
+{
+    const std::string path = ::testing::TempDir() + "hc_stateful_old_cluster.tmp";
+    EXPECT_CALL(m_spoolFactory, spool(_, _)).WillOnce(Return(ByMove(makeSpoolAt(path, "body"))));
+    m_cluster.set("wazuh");
+    ASSERT_TRUE(submit("sess-old-cluster", "body"));
+    m_cluster.set("wazuh2");
+
+    expectNoSend();
+    EXPECT_CALL(m_sink, onSyncResponse("sess-old-cluster", 0, ""));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+    EXPECT_FALSE(m_stream.hasPending());
+    EXPECT_FALSE(fileExists(path));
+}
+
+TEST_F(StatefulStreamTest, SessionIsSentWhenTheClusterKeepsItsName)
+{
+    m_cluster.set("wazuh");
+    ASSERT_TRUE(submit("sess-same-cluster", "body"));
+    m_cluster.set("wazuh");
+
+    EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-same-cluster", 200, "{}"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, SessionQueuedBeforeTheClusterIsKnownIsSent)
+{
+    ASSERT_TRUE(submit("sess-no-cluster", "body"));
+    m_cluster.set("wazuh");
+
+    EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-no-cluster", 200, "{}"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, RetryStopsWhenTheClusterIsRenamedBetweenAttempts)
+{
+    m_cluster.set("wazuh");
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Invoke(
+                  [this](const HttpRequestSpec&)
+    {
+        m_cluster.set("wazuh2");
+        return response(TransportStatus::Ok, 503);
+    }));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-retry-cluster", 0, ""));
+    m_waiter.script({true});
+
+    ASSERT_TRUE(submit("sess-retry-cluster", "body"));
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 
