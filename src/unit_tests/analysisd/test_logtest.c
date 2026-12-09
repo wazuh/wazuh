@@ -15,6 +15,7 @@
 
 #include "../../headers/shared.h"
 #include "../../analysisd/logtest.h"
+#include "../../analysisd/rule_ignore.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 #include "../wrappers/wazuh/os_xml/os_xml_wrappers.h"
 
@@ -532,6 +533,12 @@ RuleInfo * __wrap_OS_CheckIfRuleMatch(struct _Eventinfo *lf, EventList *last_eve
                                       regex_matching *rule_match, OSList **fts_list,
                                       OSHash **fts_store) {
     return mock_type(RuleInfo *);
+}
+
+bool __wrap_w_rule_ignore_in_window(RuleInfo *rule, const Eventinfo *lf, w_ignore_expire_t mode) {
+    check_expected_ptr(rule);
+    check_expected(mode);
+    return mock_type(bool);
 }
 
 void __wrap_OS_AddEvent(Eventinfo *lf, EventList *list) {
@@ -3637,6 +3644,9 @@ void test_w_logtest_rulesmatching_phase_match_dont_ignore_first_time(void ** sta
     session.rule_list->ruleinfo = &ruleinfo;
 
     will_return(__wrap_OS_CheckIfRuleMatch, &ruleinfo);
+    expect_value(__wrap_w_rule_ignore_in_window, rule, &ruleinfo);
+    expect_value(__wrap_w_rule_ignore_in_window, mode, W_IGNORE_EXPIRE_RESET);
+    will_return(__wrap_w_rule_ignore_in_window, false);
 
     cJSON * rules_debug_list = NULL;
 
@@ -3644,7 +3654,6 @@ void test_w_logtest_rulesmatching_phase_match_dont_ignore_first_time(void ** sta
 
     assert_int_equal(retval, expect_retval);
     assert_ptr_equal(lf.generated_rule, &ruleinfo);
-    assert_ptr_equal(lf.generated_rule->time_ignored, (time_t) 2020);
 
     os_free(session.rule_list);
 
@@ -3669,7 +3678,6 @@ void test_w_logtest_rulesmatching_phase_match_ignore_time_ignore(void ** state)
     ruleinfo.level = 5;
     ruleinfo.category = SYSLOG;
     ruleinfo.ignore_time = 10; // ignore
-    ruleinfo.time_ignored = (time_t) 2015;
 
     assert_int_equal(ruleinfo.category, decoder_info.type);
 
@@ -3678,6 +3686,9 @@ void test_w_logtest_rulesmatching_phase_match_ignore_time_ignore(void ** state)
     session.rule_list->ruleinfo = &ruleinfo;
 
     will_return(__wrap_OS_CheckIfRuleMatch, &ruleinfo);
+    expect_value(__wrap_w_rule_ignore_in_window, rule, &ruleinfo);
+    expect_value(__wrap_w_rule_ignore_in_window, mode, W_IGNORE_EXPIRE_RESET);
+    will_return(__wrap_w_rule_ignore_in_window, true);
 
     cJSON * rules_debug_list = NULL;
 
@@ -3709,7 +3720,6 @@ void test_w_logtest_rulesmatching_phase_match_dont_ignore_time_out_windows(void 
     ruleinfo.level = 5;
     ruleinfo.category = SYSLOG;
     ruleinfo.ignore_time = 3; // Dont ignore
-    ruleinfo.time_ignored = (time_t) 2015;
 
     assert_int_equal(ruleinfo.category, decoder_info.type);
 
@@ -3718,6 +3728,9 @@ void test_w_logtest_rulesmatching_phase_match_dont_ignore_time_out_windows(void 
     session.rule_list->ruleinfo = &ruleinfo;
 
     will_return(__wrap_OS_CheckIfRuleMatch, &ruleinfo);
+    expect_value(__wrap_w_rule_ignore_in_window, rule, &ruleinfo);
+    expect_value(__wrap_w_rule_ignore_in_window, mode, W_IGNORE_EXPIRE_RESET);
+    will_return(__wrap_w_rule_ignore_in_window, false);
 
     cJSON * rules_debug_list = NULL;
 
@@ -3725,7 +3738,6 @@ void test_w_logtest_rulesmatching_phase_match_dont_ignore_time_out_windows(void 
 
     assert_int_equal(retval, expect_retval);
     assert_ptr_equal(lf.generated_rule, &ruleinfo);
-    assert_ptr_equal(lf.generated_rule->time_ignored, (time_t) 0);
 
     os_free(session.rule_list);
 

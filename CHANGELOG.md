@@ -38,6 +38,7 @@ All notable changes to this project will be documented in this file.
 #### Changed
 
 - Enabled lz4 and zstd compression for the vulnerability detection feed database, which is now compacted once after it is unpacked, and for the local database and queue that the vulnerability detection uses to index its states, and made that queue give back the disk space of documents already sent. ([#41581](https://github.com/wazuh/wazuh/pull/41581))
+- Fixed analysisd silencing every source of a correlation rule with `ignore` once it alerted for one of them. A rule with `frequency` and `same_*` options, such as the sshd brute-force rule 5712 with `same_source_ip`, now keeps one ignore window per agent and `same_*` values, so an attack from another source or agent during the window raises its own alert and active response instead of being reported as the parent rule or dropped. Rules without `same_*` options keep a single window, `global_frequency` rules keep one window per `same_*` values across agents, and a rule keeps at most 1024 windows, falling back to a single window when they are all in use. wazuh-logtest applies the same windows. ([#42128](https://github.com/wazuh/wazuh/pull/42128))
 
 ### Agent
 
