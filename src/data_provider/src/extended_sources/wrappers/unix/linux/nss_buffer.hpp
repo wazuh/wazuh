@@ -14,7 +14,8 @@
 #include <cstddef>
 #include <memory>
 
-/// Starting size for the buffer of a reentrant passwd/group call. NssBuffer grows past it.
+/// Default starting size for the buffer of a reentrant passwd/group call, and the largest start a
+/// caller takes from sysconf(). NssBuffer grows past it.
 constexpr size_t NSS_BUF_START_SIZE = 16 * 1024;
 
 /// glibc reports 1024 for _SC_GETPW_R_SIZE_MAX and _SC_GETGR_R_SIZE_MAX, which a long GECOS
@@ -33,9 +34,11 @@ class NssBuffer
         }
 
         /// @brief Calls a reentrant passwd/group function, doubling the buffer while it answers
-        /// ERANGE. The enumeration functions keep their position on ERANGE, and the file
-        /// wrappers go back to the start of the line where glibc does not, so the retry reads
-        /// the same entry.
+        /// ERANGE. Most enumeration modules keep their position on ERANGE (glibc files before
+        /// 2.22 and from 2.28, compat, sssd), and the file wrappers go back to the start of the
+        /// line where glibc does not, so the retry reads the same entry. Some move past it: glibc
+        /// files 2.22-2.27, nss-systemd, and compat for a +user line. There the retry returns the
+        /// next entry and the long one is lost.
         /// @param lookup Called with the buffer and its size, returns 0 or an error number.
         /// @return What the last lookup returned: ERANGE only once the buffer is MAX_NSS_BUF_SIZE.
         template<typename Lookup>
