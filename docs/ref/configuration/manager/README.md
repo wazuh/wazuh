@@ -142,7 +142,8 @@ element is rejected as a duplicate.
     the file sets (no defaults), in the file's order, every string in double quotes and booleans as `true`/`false`,
     under a two-line comment naming the converted file; comments in the XML file are not carried over. Before it
     is printed or written, the YAML is read back and must give exactly the same configuration. An invalid file
-    prints every problem as `validate` does, exits `1` and writes nothing. No message prints an option value.
+    prints every problem as `validate` does, exits `1` and writes nothing. No message prints a secret: problems
+    name the option's pointer, and only the certificate, key and port rules quote the path or port they are about.
     - Without options, the YAML goes to standard output.
     - `-o <file>` writes it to a new file instead, never over an existing one
       (`wazuh-manager-conf: <file>: the output file already exists`, exit `1`). The file gets the source's
