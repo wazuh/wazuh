@@ -24,6 +24,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42237](https://github.com/wazuh/wazuh/issues/42237) | Fixed the CIS audit file/tool ownership SCA checks in the Alma Linux 9/10, Rocky Linux 9/10 and Ubuntu 22.04 policies, which always passed regardless of ownership because the degenerate `!r:root|\s*` pattern under `condition: none` matched every output line. They now fail when an audit configuration file or tool is not owned by `root`. The five group-ownership checks also now query the group with `stat %G` instead of the owner (`%U`), matching their stated intent and remediation. |
 
 ### Agent
 
