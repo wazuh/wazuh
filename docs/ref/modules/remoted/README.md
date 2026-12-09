@@ -6,9 +6,9 @@ It serves two channels at once, and they share almost nothing:
 
 - The **HTTPS agent API** on port `1517` — the transport in 5.0. A 5.x agent enrolls, reports and receives work over it exclusively.
 - The **legacy encrypted TCP/UDP channel** on port `1514` (AES, or Blowfish when the 4.x agent is set to it) — kept only to serve 4.x agents. The
-  schema leaves it off when `<remote><legacy>` is absent, but the installer writes
-  `<legacy><enabled>yes</enabled>` into `/etc/wazuh-manager/wazuh-manager.conf`, so an installed manager listens on
-  `1514` until an operator sets it to `no` (see [`legacy.enabled`](configuration.md#legacyenabled)).
+  schema leaves it off when `remote.legacy` is absent, but the installer writes
+  `remote.legacy.enabled: true` into `/etc/wazuh-manager/wazuh-manager.yml`, so an installed manager listens on
+  `1514` until an operator sets it to `false` (see [`legacy.enabled`](configuration.md#legacyenabled)).
 
 Every HTTPS route is served under the [`https.global_prefix`](configuration.md#httpsglobal_prefix),
 `/wazuh-manager/` by default: `POST /stateless` below is `POST /wazuh-manager/stateless` on the wire,
@@ -119,15 +119,15 @@ delivered is answered `err Cannot send request`, `err Maximum attempts exceeded`
 `wazuh-manager` systemd unit runs that command), which passes no option except `-d` after
 `wazuh-manager-control enable debug`, and runs `-t` on it before every start. `wazuh-manager-control
 reload` restarts every daemon **except** remoted, so agents stay connected — it still runs remoted's
-`-t`, but a changed `<remote>` option or `remoted.*` internal option takes effect only on `restart`.
+`-t`, but a changed `remote` option or `remoted.*` internal option takes effect only on `restart`.
 The other options are for running the daemon by hand.
 
 | Option | Effect |
 |---|---|
-| `-t` | Test the configuration and exit: validates `wazuh-manager.conf` with file checks on (the TLS files must exist) and every `remoted.*` internal option, including the HTTPS agent server's, then loads `remote.https.certificate` and `key` (which must match) and, when `verification_mode` is `certificate` or `full`, `remote.https.ca` the way the listener does, so a file that does not hold a PEM certificate or key fails here instead of at the next start; exits non-zero on the first error |
+| `-t` | Test the configuration and exit: validates `wazuh-manager.yml` with file checks on (the TLS files must exist) and every `remoted.*` internal option, including the HTTPS agent server's, then loads `remote.https.certificate` and `key` (which must match) and, when `verification_mode` is `certificate` or `full`, `remote.https.ca` the way the listener does, so a file that does not hold a PEM certificate or key fails here instead of at the next start; exits non-zero on the first error |
 | `-d` | Debug logging; repeat to raise the level. When given, the [`remoted.debug`](configuration.md#remoteddebug) internal option is not read |
 | `-f` | Run in the foreground instead of detaching |
-| `-c <config>` | Configuration file to read instead of `/etc/wazuh-manager/wazuh-manager.conf`; the enrollment policy remoted takes from its `auth` section comes from the same file. A relative path is resolved against the directory the command runs from |
+| `-c <config>` | Configuration file to read instead of `/etc/wazuh-manager/wazuh-manager.yml`; the enrollment policy remoted takes from its `auth` section comes from the same file. A relative path is resolved against the directory the command runs from |
 | `-D <dir>` | Home directory to change into instead of `/var/wazuh-manager`; it wins over the `WAZUH_MANAGER_FORCE_HOME` and `WAZUH_MANAGER_HOME` environment variables |
 | `-u <user>` / `-g <group>` | User and group to run as, `wazuh-manager` by default |
 | `-m` | Do not build the groups' `merged.mg` files, as if [`remoted.merge_shared`](configuration.md#remotedmerge_shared) were `0` |

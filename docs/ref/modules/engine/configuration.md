@@ -3,8 +3,8 @@
 Complete configuration reference for the Wazuh Engine, the `wazuh-manager-analysisd` daemon (manager only).
 
 The engine has no configuration section of its own: its connection to `wazuh-indexer` comes from the manager's
-shared `<indexer>` section, its credentials from the keystore, the cluster and node names it stamps on events from
-`<cluster>`, its log format from `<logging>`, and every other setting from `analysisd.*` internal
+shared `indexer` section, its credentials from the keystore, the cluster and node names it stamps on events from
+`cluster`, its log format from `logging`, and every other setting from `analysisd.*` internal
 options, each of which can be overridden by an environment variable. For what the engine does with them, see
 [Engine](README.md) and [Architecture](architecture.md).
 
@@ -12,9 +12,9 @@ options, each of which can be overridden by an environment variable. For what th
 
 | What | Where it comes from |
 |------|---------------------|
-| Indexer hosts and TLS material | The `<indexer>` section of `/etc/wazuh-manager/wazuh-manager.conf` (`hosts` and `ssl`). See [`indexer`](../../configuration/manager/reference.md#indexer). |
-| Cluster and node name | `name` and `node_name` of the `<cluster>` section of `wazuh-manager.conf`, written into `wazuh.cluster.name` and `wazuh.cluster.node` of every event. See [`cluster`](../../configuration/manager/reference.md#cluster). |
-| Log format | `log_format` of the `<logging>` section of `wazuh-manager.conf`: `plain` (the default) writes `/var/wazuh-manager/logs/wazuh-manager.log`, `json` writes `/var/wazuh-manager/logs/wazuh-manager.json`. See [`logging`](../../configuration/manager/reference.md#logging). |
+| Indexer hosts and TLS material | The `indexer` section of `/etc/wazuh-manager/wazuh-manager.yml` (`hosts` and `ssl`). See [`indexer`](../../configuration/manager/reference.md#indexer). |
+| Cluster and node name | `name` and `node_name` of the `cluster` section of `wazuh-manager.yml`, written into `wazuh.cluster.name` and `wazuh.cluster.node` of every event. See [`cluster`](../../configuration/manager/reference.md#cluster). |
+| Log format | `log_format` of the `logging` section of `wazuh-manager.yml`: `plain` (the default) writes `/var/wazuh-manager/logs/wazuh-manager.log`, `json` writes `/var/wazuh-manager/logs/wazuh-manager.json`. See [`logging`](../../configuration/manager/reference.md#logging). |
 | Indexer username and password | The manager keystore only (entries `username` and `password` in family `indexer`; read one with `wazuh-manager-keystore -f indexer -k username -g`, write with the forms in the [Keystore](../keystore/README.md) page — a command without `-g` and without `-v`/`-vp` **writes** whatever arrives on stdin). See [Store the credentials in the keystore](../../../guide/migration/filebeat-to-indexer-connector.md#3-store-the-credentials-in-the-keystore). Read once at start-up by the engine's indexer client, which serves both the event writes and the reads; never logged. |
 | Every other engine setting | `analysisd.*` lines in `/etc/wazuh-manager/wazuh-manager-internal-options.conf` — see [Settings reference](#settings-reference). |
 | Overrides | Each `analysisd.*` setting has a `WAZUH_*` environment variable that takes precedence over the file. |
@@ -25,9 +25,9 @@ the internal options file is ignored; set the credentials in the keystore.
 
 When the engine runs standalone (`WAZUH_ENGINE_STANDALONE=true`, as inside `wazuh-indexer`), it does not read the
 internal options file at all: only environment variables and built-in defaults apply, and the indexer connection
-comes from the `WAZUH_INDEXER_HOSTS` and `WAZUH_INDEXER_SSL_*` variables instead of `<indexer>`.
+comes from the `WAZUH_INDEXER_HOSTS` and `WAZUH_INDEXER_SSL_*` variables instead of the `indexer` section.
 `WAZUH_INDEXER_SSL_VERIFY_CERTIFICATES` (`true`/`false`, default `true`; key `analysisd.indexer_ssl_verify_certificates`)
-is the equivalent of `<verify_certificates>`: see [verify_certificates](../indexer_client/configuration.md#verify_certificates).
+is the equivalent of `indexer.ssl.verify_certificates`: see [verify_certificates](../indexer_client/configuration.md#verify_certificates).
 
 ## How values are resolved
 
@@ -92,7 +92,7 @@ wazuh-manager-analysisd [-f] [-t] [-d [-d]] [-h] [-V]
 | Option | Effect |
 |--------|--------|
 | `-f` | Run in the foreground instead of daemonizing. |
-| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), and exits `0`, or prints `Error loading configuration: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
+| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.yml`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), and exits `0`, or prints `Error loading configuration: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
 | `-d` | Debug logging for this run: once for debug, twice or more for trace. It takes priority over `analysisd.debug` (`analysisd.logging_level` in standalone mode). |
 | `-h` | Print the usage to stdout and exit `0`. An unknown option prints the error and the usage to stderr and exits `1`. |
 | `-V` | Print the version (`Wazuh v<version> - Wazuh Inc.`) to stderr, as the other manager daemons do, and exit `0`. |
@@ -325,7 +325,7 @@ environment variable (`WAZUH_INDEXER_CLIENT_<NAME>`, the name after the prefix i
 an empty value, a value that is not an unsigned decimal integer or a value outside its range stops the engine at
 start-up with the offending key named; `wazuh-manager-analysisd -t` refuses it with the same reason (`Error loading
 configuration: indexer client: … (invalid_config)`), so `wazuh-manager-control restart` does not stop the manager
-for it. Hosts and TLS material are the same as for the writes (the `<indexer>` section
+for it. Hosts and TLS material are the same as for the writes (the `indexer` section
 in manager mode, `WAZUH_INDEXER_HOSTS` and `WAZUH_INDEXER_SSL_*` standalone); the user and password come from the
 manager keystore (`indexer` / `username` and `password`) in both modes and are never logged.
 
@@ -391,7 +391,7 @@ the `... <count> dropped.` total of the informational line that follows. The who
 ### Indexer connection (standalone only)
 
 These keys configure the `wazuh-indexer` connection used by the standalone engine process only. In manager mode
-they are not read at all — hosts and TLS material come from the `<indexer>` section of `wazuh-manager.conf`, and
+they are not read at all — hosts and TLS material come from the `indexer` section of `wazuh-manager.yml`, and
 credentials from the keystore (see [Configuration sources](#configuration-sources)).
 
 | Setting | Env var | Description | Default | Mode |
@@ -730,7 +730,7 @@ the memory cost described in [Indexer connector settings](#indexer-connector-set
    ```bash
    grep -E "CMSync|CM::Sync|IOC::Sync" /var/wazuh-manager/logs/wazuh-manager.log
    ```
-2. Check the `<indexer>` section of `wazuh-manager.conf` and the indexer credentials in the keystore (see
+2. Check the `indexer` section of `wazuh-manager.yml` and the indexer credentials in the keystore (see
    [Configuration sources](#configuration-sources)).
 3. Check the per-space state with `GET /status`.
 4. Attempts that fail with `Search request failed with status 500: … search_phase_execution_exception`,

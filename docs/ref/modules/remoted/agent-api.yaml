@@ -7,7 +7,7 @@ info:
     The agent-facing HTTPS API exposed by `wazuh-manager-remoted`. This is the agent-manager
     transport in 5.0: a 5.x agent enrolls, reports and receives work over these routes exclusively.
     The legacy encrypted (AES or Blowfish) TCP/UDP channel on port 1514 is a separate compatibility path for 4.x
-    agents (`<remote><legacy><enabled>`: off in the schema, written as `yes` by the installer) and is
+    agents (`remote.legacy.enabled`: off in the schema, written as `true` by the installer) and is
     not described here.
 
     The listener only runs when a TLS certificate and key are present on disk and readable by the
@@ -24,7 +24,7 @@ info:
     `jti` per request) — not the method, the request target or the body, which TLS protects.
 
     Every path below is the endpoint's logical path, served under the configured
-    `<remote><https><global_prefix>` (the `globalPrefix` server variable). With a prefix in
+    `remote.https.global_prefix` (the `globalPrefix` server variable). With a prefix in
     effect the unprefixed paths answer `404`, and any proxy in between must forward the path
     untouched: a rewritten path reaches no route and is answered `404` (the token does not bind it).
 
@@ -40,7 +40,7 @@ info:
     Capacity is shed with `503`. An agent that receives a `429` from any other route, or a `426`
     from any route, has been answered by an intermediary, not by remoted.
 
-    With `<remote><https><verification_mode>full`, any route (including `GET /` and `GET /cacerts`)
+    With `remote.https.verification_mode: full`, any route (including `GET /` and `GET /cacerts`)
     answers `403` `{"error":"Client certificate does not match the peer address","code":403}` when
     the client certificate does not carry the connecting peer's address. A path that matches no
     route -- or a known path with the wrong method: no route answers `405` -- answers `404`
@@ -55,7 +55,7 @@ info:
 
 servers:
   - url: "https://{host}:{port}{globalPrefix}"
-    description: The manager's listener (bind address `0.0.0.0` by default; configurable via <remote><https>)
+    description: The manager's listener (bind address `0.0.0.0` by default; configurable via `remote.https`)
     variables:
       host:
         default: "127.0.0.1"
@@ -64,9 +64,9 @@ servers:
       globalPrefix:
         default: "/wazuh-manager"
         description: >
-          Value of <remote><https><global_prefix> without its trailing slash. The default is
-          /wazuh-manager, materialised by the schema, so an absent tag means the prefix IS
-          applied. Serving unprefixed endpoints requires setting the tag to / explicitly.
+          Value of `remote.https.global_prefix` without its trailing slash. The default is
+          /wazuh-manager, materialised by the schema, so an absent option means the prefix IS
+          applied. Serving unprefixed endpoints requires setting the option to / explicitly.
           Agents must send the full prefixed target; the token does not sign it.
 
 tags:
@@ -112,7 +112,7 @@ paths:
       summary: The CA that signs the listener certificate (unauthenticated)
       description: |
         Returns the `CERTIFICATE` blocks found in the file configured as
-        `<remote><https><ca_certificate>` (by default `/etc/wazuh-manager/certs/root-ca.pem`: the CA that signs the
+        `remote.https.ca_certificate` (by default `/etc/wazuh-manager/certs/root-ca.pem`: the CA that signs the
         listener certificate, both installed at installation by the credential resolver or
         provided by the operator), re-serialised by the manager -- never the file's raw bytes, and never a private
         key or any other non-certificate material the file might also carry --
@@ -122,7 +122,7 @@ paths:
         construction the caller holds no credential yet; a body or an `Authorization` header, if
         sent, is ignored. Exempt from the server's in-flight byte budget like `GET /`, so the trust
         bootstrap is never shed with `503` under memory pressure. It is NOT exempt from the route's
-        own rate limit (`<remote><https><cacerts_rate_limit>`, 50/s with a burst of 100 by default),
+        own rate limit (`remote.https.cacerts_rate_limit`, 50/s with a burst of 100 by default),
         which caps how fast this endpoint is served at all. That limit is a ceiling for the whole
         fleet, not an allowance per agent.
 
@@ -227,7 +227,7 @@ paths:
                   value: { error: "ca_mismatch" }
         "429":
           description: |
-            The endpoint was asked faster than `<remote><https><cacerts_rate_limit>` allows. The
+            The endpoint was asked faster than `remote.https.cacerts_rate_limit` allows. The
             bucket belongs to the route, so this ceiling is shared by every caller: it is not a
             statement about this particular client. Carries `Retry-After` in whole seconds; retry
             with backoff.
@@ -581,7 +581,7 @@ paths:
         "409":
           description: |
             The agent's version is well-formed but higher than this manager's, and
-            `<remote><agents><allow_higher_versions>` is `no`. `startup` only.
+            `remote.agents.allow_higher_versions` is `false`. `startup` only.
 
             A conflict rather than a bad request: it can start succeeding without the agent changing
             anything it sends -- an operator flips `allow_higher_versions`, or the manager is
@@ -1332,7 +1332,7 @@ paths:
                   value: { error: { code: 0, message: "Unsupported Content-Encoding" } }
         "429":
           description: |
-            The endpoint was asked faster than `<remote><https><enroll_rate_limit>` allows (100/s
+            The endpoint was asked faster than `remote.https.enroll_rate_limit` allows (100/s
             with a burst of 200 by default). Decided **after** the credential check and **before**
             `authd` is contacted -- so a request that fails its credential is answered 401 without
             spending the allowance, and one that passes it does not cost the manager an `authd`
@@ -1523,7 +1523,7 @@ components:
         `remoted.auth_max_decoded_body_size` (32 MiB default; on `/stateful`, the agent's byte share
         `remoted.max_inflight_bytes_per_agent`), the frame declares a window over 8 MiB, or it did
         not fit in the server's live in-flight memory capacity. Retryable. A body over the transport cap
-        (`<remote><https><max_body_size>`, 10 MiB by default) gets no response at all: the
+        (`remote.https.max_body_size`, 10 MiB by default) gets no response at all: the
         connection is closed.
       content:
         application/json:
@@ -1699,7 +1699,7 @@ components:
           type: string
           description: |
             The agent's product version. Rejected with `409 invalid_version` if its major or minor
-            is higher than the manager's and `<remote><agents><allow_higher_versions>` is `no`, or
+            is higher than the manager's and `remote.agents.allow_higher_versions` is `false`, or
             with `400 invalid_version` if it is malformed (empty, over 64 characters, or not
             `[v]MAJOR[.MINOR[.PATCH[.EXTRA]]]` with an optional `+`/`-` suffix). `5.0.0`, `v5.0.0` and
             `V5.0.0` are all accepted; the manager stores the version as `v5.0.0`.
@@ -1845,7 +1845,7 @@ components:
           type: string
           description: |
             Rejected with `400` if its major or minor is higher than the manager's (a higher patch
-            alone is accepted) unless `authd`'s `<auth><agents><allow_higher_versions>` is `yes` --
+            alone is accepted) unless `authd`'s `auth.agents.allow_higher_versions` is `true` --
             not `remote`'s, which governs `/control`. `authd`'s local socket performs no version
             check of its own, so this endpoint enforces it.
           example: "v5.0.0"

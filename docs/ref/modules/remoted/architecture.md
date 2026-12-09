@@ -14,14 +14,14 @@ authentication, their threading, nor their code:
 | Transport | TLS 1.3 over TCP | TCP or UDP, payloads encrypted with AES (or Blowfish, when the 4.x agent is set to it) |
 | Authentication | per-request `wazuh-agent+jwt` bearer token (HS256) self-signed with the agent's pre-shared key | encryption key derived from the agent's `client.keys` entry |
 | Direction | agent-initiated requests only; work is handed back in responses | the manager can send to the agent unprompted (requests, shared files) |
-| Enabled | always | only when `<remote><legacy>` is present and enabled — an absent `<legacy>` block is off, the installer writes it on ([`legacy.enabled`](configuration.md#legacyenabled)) |
+| Enabled | always | only when `remote.legacy` is present and enabled — an absent `remote.legacy` section is off, the installer writes it on ([`legacy.enabled`](configuration.md#legacyenabled)) |
 | Serves | 5.x agents | 4.x agents |
 | Implemented in | C++ (`remoted_module`) | C |
 
 A 5.x agent uses the HTTPS API exclusively — it has no legacy code path at all. The legacy channel
 exists to keep 4.x agents working during a migration. The installer writes
-`<legacy><enabled>yes</enabled>`, so it runs on an installed manager until an operator turns it off;
-when `<remote><legacy>` is absent or disabled, `start_legacy_subsystems()` is a no-op: no listener is bound, and the legacy keystore,
+`remote.legacy.enabled: true`, so it runs on an installed manager until an operator turns it off;
+when `remote.legacy` is absent or disabled, `start_legacy_subsystems()` is a no-op: no listener is bound, and the legacy keystore,
 metadata cache, event queue and dispatcher threads are never created.
 
 ## High-Level Architecture
@@ -157,7 +157,7 @@ The module's own metrics are served on a manager-local Unix socket
 
 ## Legacy pipeline
 
-Everything in this section runs **only** when `<remote><legacy>` is present and enabled (as the
+Everything in this section runs **only** when `remote.legacy` is present and enabled (as the
 installer writes it). It exists to serve 4.x agents.
 
 ### 1. Network listener
@@ -222,9 +222,9 @@ Agent sends event → listener → decrypt and validate → classify:
 
 ## Configuration
 
-The `<remote>` section of `/etc/wazuh-manager/wazuh-manager.conf` holds the listeners (`<https>`,
-`<legacy>`), the HTTPS body cap and the rate limits of the two unauthenticated routes, and the agent
-version policy (`<agents>`); the block the installer writes is in
+The `remote` section of `/etc/wazuh-manager/wazuh-manager.yml` holds the listeners (`https`,
+`legacy`), the HTTPS body cap and the rate limits of the two unauthenticated routes, and the agent
+version policy (`agents`); the section the installer writes is in
 [Configuration — Installed Configuration](configuration.md#installed-configuration). Everything
 else is an internal option in `/etc/wazuh-manager/wazuh-manager-internal-options.conf`: the HTTPS
 server's transport, capacity and downstream knobs (`remoted.http_*`, `remoted.max_*`,

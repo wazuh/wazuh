@@ -10,9 +10,9 @@ For module overview and architecture, see [Remoted Module](README.md).
 
 ## Main Configuration
 
-**Configuration file:** `/etc/wazuh-manager/wazuh-manager.conf`
+**Configuration file:** `/etc/wazuh-manager/wazuh-manager.yml`
 
-**XML Section:** `<remote>`
+**YAML Section:** `remote`
 
 **Module:** Manager-only
 
@@ -22,8 +22,8 @@ The remoted module configuration controls how the manager listens for and proces
 
 ### When changes take effect
 
-`wazuh-manager-remoted` reads `<remote>`, `<global>` and its internal options once, when it starts.
-It also reads `<auth>` then, for the policy of `POST /enroll` (whether HTTPS enrollment is open, and
+`wazuh-manager-remoted` reads `remote`, `global` and its internal options once, when it starts.
+It also reads `auth` then, for the policy of `POST /enroll` (whether HTTPS enrollment is open, and
 whether it requires the password or the source IP, and which agent versions it admits): a changed
 `auth.disabled`, `auth.remote_enrollment`, `auth.use_password`, `auth.use_source_ip` or
 `auth.agents.allow_higher_versions` reaches `POST /enroll` only on a restart. The `auth.force` policy
@@ -33,7 +33,7 @@ changed `remote.*` value: use `wazuh-manager-control restart`. A reload still ru
 `wazuh-manager-remoted -t`, so a value that `-t` refuses fails the reload rather than the next
 restart (what remoted finds only at run time, such as a port it cannot bind, still shows at the restart).
 
-Other daemons, which a reload *does* restart, read parts of `<remote>` too, so after a reload they
+Other daemons, which a reload *does* restart, read parts of `remote` too, so after a reload they
 follow the new value while remoted keeps running with the old one until the next restart:
 `wazuh-manager-modulesd` reads [`legacy.enabled`](#legacyenabled) and
 [`https.verification_mode`](#httpsverification_mode) for its upgrade checks, and
@@ -43,7 +43,7 @@ follow the new value while remoted keeps running with the old one until the next
 ### Listener ports must not collide
 
 The configuration check refuses two active listeners on the same port, before any daemon starts. It
-compares `remote.legacy.port` (only while `legacy.enabled` is `yes`), `remote.https.port`, `auth.port`
+compares `remote.legacy.port` (only while `legacy.enabled` is `true`), `remote.https.port`, `auth.port`
 (only while authd binds it for legacy enrollment) and `cluster.port`, and names the later of the two
 in that order:
 
@@ -61,13 +61,13 @@ Enable the classic TCP/UDP listener and every subsystem that only serves 4.x age
 control/event dispatch threads, the per-agent metadata cache cleanup thread, the
 message-handler worker pool, and the fd closer thread).
 
-- **Default value:** `yes` when `<legacy>` is present; absence of the whole `<legacy>`
-  block is equivalent to `no`. The installer writes the block with `<enabled>yes</enabled>` (set
-  `WAZUH_REMOTE_LEGACY_ENABLED=no` at install time to write `no`), so an installed manager serves
+- **Default value:** `true` when `remote.legacy` is present; absence of the whole `remote.legacy`
+  section is equivalent to `false`. The installer writes the section with `enabled: true` (set
+  `WAZUH_REMOTE_LEGACY_ENABLED=no` at install time to write `false`), so an installed manager serves
   the legacy channel until this is changed
-- **Allowed values:** `yes`, `no`
-- **Note:** With `no`, remoted binds no legacy socket and starts no legacy thread; only
-  5.x agents (served over `<https>`) can connect. `merged.mg`/group generation stays on
+- **Allowed values:** `true`, `false`
+- **Note:** With `false`, remoted binds no legacy socket and starts no legacy thread; only
+  5.x agents (served over `remote.https`) can connect. `merged.mg`/group generation stays on
   regardless, since the HTTPS `/download` endpoint also serves it to 5.x agents.
   Disabling this also causes `remote_upgrade` task creation for agents below v5.0.0 to be
   rejected at creation time, since there is no delivery path for them anymore.
@@ -88,12 +88,12 @@ With this enabled, remoted pushes `remote.https.ca_certificate` to the agent's `
 `root-ca.pem` over the same encrypted, integrity-protected channel it uses for the WPK, immediately
 before issuing the `upgrade` command. The agent's installer picks it up from there.
 
-- **Default value:** `yes`
-- **Allowed values:** `yes`, `no`
+- **Default value:** `true`
+- **Allowed values:** `true`, `false`
 - **Note:** Disable when a corporate PKI or a configuration-management tool distributes the anchor
-  by its own means. With `no`, the upgrade push is byte-for-byte what it was before this option
+  by its own means. With `false`, the upgrade push is byte-for-byte what it was before this option
   existed — no file is read and no additional command is sent.
-- **Note:** With `yes` and a `remote.https.ca_certificate` bundle carrying more than one CA (a
+- **Note:** With `true` and a `remote.https.ca_certificate` bundle carrying more than one CA (a
   rotation in progress), the bytes pushed are **not** the file as it sits on disk. remoted picks,
   from the bundle, the certificate the HTTPS listener's leaf is currently served under: the first
   one that the leaf **actually chains to** and that is **an anchor
@@ -143,15 +143,15 @@ Listening port of the legacy listener, the one 4.x agents connect to.
 
 - **Default value:** `1514`
 - **Allowed values:** Integer from `1` to `65535`
-- **Note:** Bound only while `legacy.enabled` is `yes`. It must differ from the other active
+- **Note:** Bound only while `legacy.enabled` is `true`. It must differ from the other active
   listener ports; see [Listener ports must not collide](#listener-ports-must-not-collide).
 
 ### legacy.protocol
 
 Communication protocol(s) to accept from agents.
 
-- **Default value:** `tcp`
-- **Allowed values:** `tcp`, `udp`, or both (`tcp,udp`)
+- **Default value:** `[tcp]`
+- **Allowed values:** a list holding `tcp`, `udp`, or both (`[tcp, udp]`)
 
 ### legacy.queue_size
 
@@ -175,8 +175,8 @@ workers ([`remoted.worker_pool`](#remotedworker_pool)).
 
 Accept connections from agents running a Wazuh version higher than the manager.
 
-- **Default value:** `no`
-- **Allowed values:** `yes`, `no`
+- **Default value:** `false`
+- **Allowed values:** `true`, `false`
 - **Note:** "Higher" means a higher major or minor version: an agent one patch release ahead (5.0.1
   against a 5.0.0 manager) is always accepted, on the HTTPS and the legacy paths alike. Enable when
   upgrading agents to a new minor or major before the manager
@@ -185,23 +185,23 @@ Accept connections from agents running a Wazuh version higher than the manager.
   already connected keeps sending them whatever its version, and is checked again only on its next
   startup. It does **not**
   govern enrollment: `POST /enroll` follows authd's own
-  [`<auth><agents><allow_higher_versions>`](../authd/configuration.md#agents--allow_higher_versions),
+  [`auth.agents.allow_higher_versions`](../authd/configuration.md#agents--allow_higher_versions),
   so the two must be raised together for a newer agent to both enroll and connect
 
 ### legacy.ipv6
 
 Enable IPv6 support for agent connections.
 
-- **Default value:** `no`
-- **Allowed values:** `yes`, `no`
+- **Default value:** `false`
+- **Allowed values:** `true`, `false`
 - **Note:** Allows agents to connect using IPv6 addresses
 
 ### legacy.local_ip
 
 Bind remoted to a specific local IP address.
 
-- **Default value:** `0.0.0.0` (all IPv4 interfaces) when `ipv6` is `no`; all IPv6 interfaces (`::`)
-  when `ipv6` is `yes` (the `0.0.0.0` default only applies in IPv4 mode)
+- **Default value:** `0.0.0.0` (all IPv4 interfaces) when `ipv6` is `false`; all IPv6 interfaces (`::`)
+  when `ipv6` is `true` (the `0.0.0.0` default only applies in IPv4 mode)
 - **Allowed values:** One IPv4 or IPv6 address, without a CIDR prefix, netmask or host name
 - **Note:** Restricts remoted to listen only on the specified interface. The installer writes the
   `0.0.0.0` default explicitly (and leaves the option out when it is told to enable `ipv6` without
@@ -282,9 +282,9 @@ connection from the same agent may take it over.
 
 ## HTTPS Configuration
 
-**XML Section:** `<remote><https>`
+**YAML Section:** `remote.https`
 
-Configuration for the RESTinio-based HTTPS listener. All options are optional; an absent `<https>` block (or an absent individual option) takes the defaults listed below, so the listener is usable without configuring anything here. There is no `enabled` toggle: the listener always starts, and the manager fails closed without a readable certificate/key — it issues them at installation and never reissues them; a deployment on its own PKI overwrites them (see [Certificate provisioning and fail-closed start](https-events-api.md#certificate-provisioning-and-fail-closed-start)).
+Configuration for the RESTinio-based HTTPS listener. All options are optional; an absent `remote.https` section (or an absent individual option) takes the defaults listed below, so the listener is usable without configuring anything here. There is no `enabled` toggle: the listener always starts, and the manager fails closed without a readable certificate/key — it issues them at installation and never reissues them; a deployment on its own PKI overwrites them (see [Certificate provisioning and fail-closed start](https-events-api.md#certificate-provisioning-and-fail-closed-start)).
 
 ### https.port
 
@@ -302,7 +302,7 @@ Address the HTTPS listener binds to.
 - **Default value:** `0.0.0.0` (all IPv4 interfaces)
 - **Allowed values:** Valid IPv4 or IPv6 address, at most 255 characters
 - **Note:** `0.0.0.0` is IPv4-only. `::` listens on IPv6 only by default -- it does **not** also
-  accept IPv4 connections unless `dual_stack` is explicitly set to `yes` -- see
+  accept IPv4 connections unless `dual_stack` is explicitly set to `true` -- see
   [HTTPS Agent API: Bind address](https-events-api.md#bind-address-ipv4-ipv6-and-dual-stack)
   for the full explanation.
 
@@ -316,7 +316,7 @@ This is a **URL path**, unrelated to the installation directory `/var/wazuh-mana
 similar spelling: nothing on disk is looked up under it.
 
 - **Default value:** `/wazuh-manager/`. The schema materialises it into the effective
-  configuration, so an absent tag means the prefix is applied, not that it is skipped. Serving
+  configuration, so an absent option means the prefix is applied, not that it is skipped. Serving
   unprefixed endpoints requires writing `/` explicitly.
 - **Allowed values:** `/` (explicit "no prefix"), or `/segment[/segment...]` with an optional
   trailing slash. Characters `A-Z a-z 0-9 . _ ~ -` and `/`; no empty (`//`) or `.`/`..`
@@ -336,11 +336,11 @@ similar spelling: nothing on disk is looked up under it.
 Whether an IPv6 `bind_addr` (e.g. `::`) also accepts IPv4 clients on the same socket
 (the `IPV6_V6ONLY` socket option).
 
-- **Default value:** `no` (IPv6-only).
-- **Allowed values:** `yes` (force dual-stack on), `no` (force IPv6-only); any other value is
+- **Default value:** `false` (IPv6-only).
+- **Allowed values:** `true` (force dual-stack on), `false` (force IPv6-only); any other value is
   rejected as a configuration error
 - **Note:** Only meaningful when `bind_addr` is IPv6; ignored for an IPv4 `bind_addr` (with a
-  warning when set to `yes`). See [HTTPS Agent API: Bind address](https-events-api.md#bind-address-ipv4-ipv6-and-dual-stack).
+  warning when set to `true`). See [HTTPS Agent API: Bind address](https-events-api.md#bind-address-ipv4-ipv6-and-dual-stack).
 
 ### https.certificate
 
@@ -446,7 +446,7 @@ Client-certificate verification strictness.
   carry the agent's address in its SAN, which has to be reissued whenever that address changes.
 - **Note:** any other value is rejected as a configuration error (the config test fails), so a
   typo cannot silently leave client-certificate verification disabled.
-- **Special case:** if `ca` is set to a non-empty path but `verification_mode` is not, the manager defaults `verification_mode` to `certificate` instead of `none`, and logs `The 'remote.https.ca' option is configured but 'verification_mode' is not; defaulting 'verification_mode' to 'certificate'.` An explicit `<verification_mode>` (including `none`) always wins over this inference.
+- **Special case:** if `ca` is set to a non-empty path but `verification_mode` is not, the manager defaults `verification_mode` to `certificate` instead of `none`, and logs `The 'remote.https.ca' option is configured but 'verification_mode' is not; defaulting 'verification_mode' to 'certificate'.` An explicit `verification_mode` (including `none`) always wins over this inference.
 - **Effect on agent upgrades:** anything other than `none` (or unset) blocks upgrading an agent
   *to* v5.0.0 or newer, because the freshly upgraded agent comes back speaking HTTPS and may not be
   able to re-establish a connection; remoted logs a warning saying so at startup. `PUT /agents/upgrade` can override that with `force`, accepting
@@ -486,7 +486,7 @@ Key exchange groups the HTTPS listener offers in the TLS 1.3 handshake, in order
   `-`, `/`) is not accepted. Any other name is rejected by the configuration validator, and a name
   the library cannot use makes `wazuh-manager-remoted -t` and the start fail with `Unable to
   configure the requested TLS key exchange groups '<value>'`.
-- **Example:** `<groups>X25519:P-256:P-384:P-521</groups>`
+- **Example:** `groups: "X25519:P-256:P-384:P-521"`
 
 ### https.max_body_size
 
@@ -515,8 +515,8 @@ yet have the credential it verifies: `POST /enroll` (an enrolling agent has no `
 yet) and `GET /cacerts` (a caller fetching the trust anchor does not have one yet by definition).
 For those two, these two options cap how fast the manager serves the route at all.
 
-**Neither is written into the shipped `wazuh-manager.conf`** — the defaults below apply without any
-`<https>` block, and an operator only adds a line to change one.
+**Neither is written into the shipped `wazuh-manager.yml`** — the defaults below apply without any
+`remote.https` section, and an operator only adds a line to change one.
 
 What is being bounded is the **work behind the route**, not the transport. A `/enroll` request costs
 the manager a round trip to authd over its local socket and, on a cluster worker, a further round
@@ -594,19 +594,17 @@ whole.
 
 **Example — raising the enrollment ceiling for a wide rollout:**
 
-```xml
-<remote>
-  <https>
-    <enroll_rate_limit>500</enroll_rate_limit>
-  </https>
-</remote>
+```yaml
+remote:
+  https:
+    enroll_rate_limit: 500
 ```
 
 ---
 
 ## Global Configuration
 
-**XML Section:** `<global>`
+**YAML Section:** `global`
 
 ### agents_disconnection_time
 
@@ -1149,8 +1147,8 @@ FIM enforces its three limits is in [FIM document limits](../fim/architecture.md
 Advanced tuning for the HTTPS agent server (see
 [HTTPS Agent API](https-events-api.md)): RESTinio transport settings (`remoted.http_*`) plus the
 downstream UDS client and auth middleware tunables (`remoted.downstream_*`, `remoted.auth_*`,
-further down this section). None of these are part of the regular `<remote>` configuration --
-bind address, port and max body size are regular `<remote>` settings instead (see
+further down this section). None of these are part of the regular `remote` configuration --
+bind address, port and max body size are regular `remote` settings instead (see
 [HTTPS Agent API](https-events-api.md#configuration)). An option present in
 `wazuh-manager-internal-options.conf` but out of its allowed range (or non-numeric) prevents
 `remoted` from starting, same as every other internal option.
@@ -1590,7 +1588,7 @@ between the two hosts is compensated for here.
 
 Hard cap on the authenticated request body size, in bytes (checked by the auth middleware,
 independent of the transport's own body cap -- [`https.max_body_size`](#httpsmax_body_size), a
-regular `<remote>` setting, not an internal option).
+regular `remote` setting, not an internal option).
 
 Applies to the body **as received on the wire**. A `Content-Encoding: zstd` body, once
 decompressed, is bounded by [`remoted.auth_max_decoded_body_size`](#remotedauth_max_decoded_body_size)
@@ -1653,8 +1651,8 @@ database.
   ignore the window: the first host-carrying notify, and the first notify after a `startup`
   (which must lift the agent out of the `pending` state a startup leaves in wazuh-db).
 - **Note:** Keep it below half of
-  [`<global><agents_disconnection_time>`](#agents_disconnection_time)
-  (default `15m`), the one `<global>` option remoted reads; remoted
+  [`global.agents_disconnection_time`](#agents_disconnection_time)
+  (default `15m`), the one `global` option remoted reads; remoted
   warns at startup from half upward. The staleness the disconnection sweep compares against the
   threshold is the throttle plus the agent's notify interval, so any value at or above half can
   disconnect agents that are answering normally. Half rather than just below the threshold also
@@ -1923,34 +1921,27 @@ Seconds to wait for the write side of the same inline `POST /scan/vd` relay to V
 
 ### Installed Configuration
 
-The `<remote>` block the installer writes into `/etc/wazuh-manager/wazuh-manager.conf` (every value can be changed
+The `remote` section the installer writes into `/etc/wazuh-manager/wazuh-manager.yml` (every value can be changed
 at install time through the matching `WAZUH_REMOTE_*` variable):
 
-```xml
-<wazuh_config>
-  <remote>
-    <https>
-      <port>1517</port>
-      <bind_addr>0.0.0.0</bind_addr>
-      <global_prefix>/wazuh-manager/</global_prefix>
-      <certificate>/etc/wazuh-manager/certs/remoted.pem</certificate>
-      <key>/etc/wazuh-manager/certs/remoted-key.pem</key>
-      <ca_certificate>/etc/wazuh-manager/certs/root-ca.pem</ca_certificate>
-    </https>
-
-    <legacy>
-      <enabled>yes</enabled>
-      <port>1514</port>
-      <protocol>tcp</protocol>
-      <local_ip>0.0.0.0</local_ip>
-      <queue_size>131072</queue_size>
-    </legacy>
-
-    <agents>
-      <allow_higher_versions>no</allow_higher_versions>
-    </agents>
-  </remote>
-</wazuh_config>
+```yaml
+remote:
+  https:
+    port: 1517
+    bind_addr: "0.0.0.0"
+    global_prefix: "/wazuh-manager/"
+    certificate: "/etc/wazuh-manager/certs/remoted.pem"
+    key: "/etc/wazuh-manager/certs/remoted-key.pem"
+    ca_certificate: "/etc/wazuh-manager/certs/root-ca.pem"
+  legacy:
+    enabled: true
+    port: 1514
+    protocol:
+      - "tcp"
+    local_ip: "0.0.0.0"
+    queue_size: 131072
+  agents:
+    allow_higher_versions: false
 ```
 
 The other sections the installer writes are omitted here.
@@ -1960,26 +1951,24 @@ The other sections the installer writes are omitted here.
 Turn the legacy channel off once no 4.x agent is left; nothing is bound on `1514` afterwards, and
 remote upgrades of agents below v5.0.0 are refused:
 
-```xml,fragment
-<remote>
-  <legacy>
-    <enabled>no</enabled>
-  </legacy>
-</remote>
+```yaml,fragment
+remote:
+  legacy:
+    enabled: false
 ```
 
 ### UDP and TCP Support
 
 Accept 4.x agents over both TCP and UDP:
 
-```xml,fragment
-<remote>
-  <legacy>
-    <enabled>yes</enabled>
-    <port>1514</port>
-    <protocol>tcp,udp</protocol>
-  </legacy>
-</remote>
+```yaml,fragment
+remote:
+  legacy:
+    enabled: true
+    port: 1514
+    protocol:
+      - "tcp"
+      - "udp"
 ```
 
 ### Allow Higher Agent Versions
@@ -1987,12 +1976,10 @@ Accept 4.x agents over both TCP and UDP:
 Accept agents whose version is higher than the manager's on `POST /control` and on the legacy
 channel:
 
-```xml,fragment
-<remote>
-  <agents>
-    <allow_higher_versions>yes</allow_higher_versions>
-  </agents>
-</remote>
+```yaml,fragment
+remote:
+  agents:
+    allow_higher_versions: true
 ```
 
 ### HTTPS with Client Certificates
@@ -2000,21 +1987,19 @@ channel:
 Require and validate agent client certificates (`full` would additionally require the peer address
 among the certificate's SAN entries):
 
-```xml,fragment
-<remote>
-  <https>
-    <port>1517</port>
-    <bind_addr>0.0.0.0</bind_addr>
-    <global_prefix>/wazuh-manager/</global_prefix>
-    <certificate>/etc/wazuh-manager/certs/remoted.pem</certificate>
-    <key>/etc/wazuh-manager/certs/remoted-key.pem</key>
-    <ca_certificate>/etc/wazuh-manager/certs/root-ca.pem</ca_certificate>
-    <ca>/etc/wazuh-manager/certs/root-ca.pem</ca>
-    <verification_mode>certificate</verification_mode>
-    <ciphers>TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256</ciphers>
-    <max_body_size>20M</max_body_size>
-  </https>
-</remote>
+```yaml,fragment
+remote:
+  https:
+    port: 1517
+    bind_addr: "0.0.0.0"
+    global_prefix: "/wazuh-manager/"
+    certificate: "/etc/wazuh-manager/certs/remoted.pem"
+    key: "/etc/wazuh-manager/certs/remoted-key.pem"
+    ca_certificate: "/etc/wazuh-manager/certs/root-ca.pem"
+    ca: "/etc/wazuh-manager/certs/root-ca.pem"
+    verification_mode: "certificate"
+    ciphers: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
+    max_body_size: "20M"
 ```
 
 ### Memory-Capped Legacy Queues
@@ -2120,7 +2105,7 @@ The response carries **both** channels:
 - The keys directly under `metrics` — `bytes`, `tcp_sessions`, `messages`, `queues`,
   `control_messages_queue_*` — count the **legacy** TCP/UDP channel (remoted answers them on
   `queue/sockets/remote.sock`, see [the local request socket](README.md#local-request-socket)).
-  With [`legacy.enabled`](#legacyenabled) set to `no` every one of them reports `0`. In particular
+  With [`legacy.enabled`](#legacyenabled) set to `false` every one of them reports `0`. In particular
   `metrics.bytes` and `metrics.tcp_sessions` are **not** byte and session counts for HTTPS
   traffic — the HTTPS transport keeps neither.
 - `metrics.http_server` reports the HTTPS agent server, projected from the same registry the

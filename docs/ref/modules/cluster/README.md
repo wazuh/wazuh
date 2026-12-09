@@ -2,9 +2,9 @@
 
 For the full per-option reference (all options, defaults and allowed values verified against the parser) see [Cluster Configuration](configuration.md).
 
-> **Note:** The `<cluster>` XML section is **mandatory**: every 5.x manager is a cluster node, even a
+> **Note:** The `cluster` section is **mandatory**: every 5.x manager is a cluster node, even a
 > single one. It is validated against the manager configuration schema like every other section of
-> `wazuh-manager.conf`: `key` is required and pattern-checked, and `port` must be within
+> `wazuh-manager.yml`: `key` is required and pattern-checked, and `port` must be within
 > `1025`–`65534`. See [Cluster Configuration](configuration.md) for details.
 
 ## Introduction
@@ -17,13 +17,13 @@ The Wazuh server cluster consists of one **master node** and any number of **wor
 
 ## Architecture
 
-There are two types of nodes in a Wazuh server cluster: **master nodes** and **worker nodes**, selected by `<cluster><node_type>`. These roles define the responsibilities of each node and establish a hierarchy used during synchronization processes.
+There are two types of nodes in a Wazuh server cluster: **master nodes** and **worker nodes**, selected by `cluster.node_type`. These roles define the responsibilities of each node and establish a hierarchy used during synchronization processes.
 
 A Wazuh server cluster can have only one master node. During synchronization, data from the master node always takes precedence over data from worker nodes. This ensures consistency and uniformity across the cluster.
 
 > **Note**
 > Configuration changes applied to the file
-> `/etc/wazuh-manager/wazuh-manager.conf`
+> `/etc/wazuh-manager/wazuh-manager.yml`
 > on the master node are **not synchronized** to worker nodes (the file is on the cluster's
 > exclusion list). Apply them on each node — by hand, or through the Server API on the master with
 > `PUT /cluster/{node_id}/configuration`, which replaces the named node's file — and restart that
@@ -66,7 +66,8 @@ the master to the workers:
 | `/etc/wazuh-manager/shared/` | everything, recursively (group configuration) | `0660` |
 | `var/multigroups/` | `merged.mg`, recursively | `0660` |
 
-`wazuh-manager.conf` is excluded, and so are files ending in `~`, `.tmp`, `.lock` or `.swp`. Nothing
+`wazuh-manager.yml` is excluded (each node keeps its own), as are the XML `wazuh-manager.conf` and
+`wazuh-manager.conf.deprecated_backup` an upgrade from 5.0 can leave, and files ending in `~`, `.tmp`, `.lock` or `.swp`. Nothing
 else is synchronized: not `/etc/wazuh-manager/certs/`, not the RBAC database, not `var/upgrade/`, not
 `queue/tasks/`. In particular the CA bundle a worker publishes to agents
 (`/etc/wazuh-manager/certs/root-ca.pem`) does not follow the master's: a worker pulls it with
@@ -78,7 +79,7 @@ cluster through a load balancer is described in [What the cluster replicates, an
 
 ## Settings a worker takes from the master
 
-`wazuh-manager.conf` is not synchronized: each node is configured on its own. One setting is the
+`wazuh-manager.yml` is not synchronized: each node is configured on its own. One setting is the
 exception, because it must be the same on every node.
 
 | Setting | Why it must match | How a worker gets it |
@@ -98,7 +99,7 @@ What an operator sees:
 - The value in effect is the `enabled` field the node's scanner reports: in the Server API's
   `GET /cluster/{node_id}/status` (under `wazuh-manager-modulesd` → `modules` → `vulnerability-detector`), or
   locally in [`GET /vulnerability-detector/status`](../vulnerability-scanner/api-reference.md).
-  Reading the worker's `wazuh-manager.conf`, directly or through the API, shows its local value.
+  Reading the worker's `wazuh-manager.yml`, directly or through the API, shows its local value.
 - To switch vulnerability detection for the cluster, change it on the master and reload every node
   (`PUT /cluster/reload`). Each worker restarts twice: the reload starts it with the value it had
   stored, and once it reconnects and learns the new one it reloads itself. Every daemon but
@@ -117,13 +118,13 @@ vulnerability scanner does when it is disabled and when it is enabled again.
 
 The Wazuh server cluster is managed by the `wazuh-manager-clusterd` daemon, which runs on **every**
 node and implements a master–worker architecture. Every connection is opened by a worker to the
-address in `<cluster><nodes>`; the master answers and pushes data over those connections. The
-cluster traffic is encrypted with per-connection keys derived from `<cluster><key>` (see
+address in `cluster.nodes`; the master answers and pushes data over those connections. The
+cluster traffic is encrypted with per-connection keys derived from `cluster.key` (see
 [Transport Protection](../../security/cluster-model.md#transport-protection)).
 
 When a worker connects, the master refuses it if its node name is not made of letters, digits, `_`
 and `-` (error `3060`), is already connected (`3028`) or equals the master's own (`3029`), if its
-`<cluster><name>` differs (`3030`), or if its Wazuh version differs (`3031`); the worker logs each of
+`cluster.name` differs (`3030`), or if its Wazuh version differs (`3031`); the worker logs each of
 these refusals as `Could not connect to master: <error>`. A worker whose key does not match is not told
 why: the master cannot decrypt its messages, logs `3025` (`Could not decrypt message`) in its own
 `cluster.log` and closes the connection. The worker logs `The master closed the connection` (INFO) on
@@ -172,25 +173,25 @@ membership without querying the database.
 `wazuh-manager-clusterd` also runs indexer-dependent tasks, started only while the indexer is
 reachable: on every node, the [active-response](../active-response/README.md) fetch task; on the
 master, the group and cluster-name synchronization of disconnected agents' indexed documents, and a
-periodic metrics snapshot. `<indexer><hosts>` is mandatory, so these tasks are always set up; only
-when the daemon cannot read the `<indexer>` section at its start does it log the WARNING
+periodic metrics snapshot. `indexer.hosts` is mandatory, so these tasks are always set up; only
+when the daemon cannot read the `indexer` section at its start does it log the WARNING
 `Indexer configuration is unavailable; Indexer tasks will not be started.` (the master logs
 `Error loading indexer configuration: <reason>` before it), and then it runs none of them until it
 is restarted.
 
-The indexer is checked every 300 s while it is reachable. The scheme of `<indexer><hosts>` decides
-TLS: `https://` hosts use `<ssl>`, `http://` hosts ignore it, and a list mixing both is refused. Two
+The indexer is checked every 300 s while it is reachable. The scheme of `indexer.hosts` decides
+TLS: `https://` hosts use `indexer.ssl`, `http://` hosts ignore it, and a list mixing both is refused. Two
 kinds of failure are told apart:
 
-- **A configuration that cannot work** — an `<indexer>` section that does not parse, mixed schemes, a
-  `<certificate>` without its `<key>`, a TLS file that cannot be loaded, or a missing indexer
+- **A configuration that cannot work** — an `indexer` section that does not parse, mixed schemes, an
+  `indexer.ssl.certificate` without its `indexer.ssl.key`, a TLS file that cannot be loaded, or a missing indexer
   credential in the keystore — is logged once, as an error: `Indexer tasks cannot start, the indexer
   configuration is not usable: <reason>`. It is logged again only when the reason changes, and is
   checked again every 300 s.
 - **An unreachable indexer** is logged as a warning on every check, and checked again with an
   exponential backoff from 300 s, capped at 3600 s.
 
-Either wait ends within 10 s of a change to `wazuh-manager.conf`, so a corrected configuration is
+Either wait ends within 10 s of a change to `wazuh-manager.yml`, so a corrected configuration is
 picked up without a restart. A change to the keystore alone is picked up at the next check.
 
 ---
@@ -231,8 +232,8 @@ command-line options, for running it by hand:
 | `-d` | Enable debug messages; repeat (`-dd`) for more verbosity |
 | `-V` | Print the version and exit |
 | `-r` | Run as root instead of dropping privileges to `wazuh-manager`. `wazuh-manager-control` only acts on processes that run as `wazuh-manager`: `status` reports a daemon started this way as not running and `stop` leaves it running (`<daemon>: Process <pid> does not run as wazuh-manager, left running.`), so stop it by hand |
-| `-t` | Read and check the cluster configuration, then exit (`0` when valid, `1` otherwise). A valid configuration prints nothing; a refused one prints `ERROR: <reason>` on standard error (schema violations read `ERROR: Error 3006 - Error reading cluster configuration: ...`, a bad `nodes` entry `Error 3004`), and also writes it to `logs/cluster.log` only when the file checked is the live configuration (a copy named with `-c` reports refusals on standard error only; a non-fatal warning, such as more than one `<node>`, is written to the live `logs/cluster.log` even for a copy) |
-| `-c <file>` | Configuration file to read the `<cluster>` section from (default `/etc/wazuh-manager/wazuh-manager.conf`) |
+| `-t` | Read and check the cluster configuration, then exit (`0` when valid, `1` otherwise). A valid configuration prints nothing; a refused one prints `ERROR: <reason>` on standard error (schema violations read `ERROR: Error 3006 - Error reading cluster configuration: ...`, a bad `nodes` entry `Error 3004`), and also writes it to `logs/cluster.log` only when the file checked is the live configuration (a copy named with `-c` reports refusals on standard error only; a non-fatal warning, such as more than one entry of `cluster.nodes`, is written to the live `logs/cluster.log` even for a copy) |
+| `-c <file>` | Configuration file to read the `cluster` section from (default `/etc/wazuh-manager/wazuh-manager.yml`) |
 | `-h` | Print the help and exit |
 
 The debug level can also be set with the `wazuh_clusterd.debug` internal option (see

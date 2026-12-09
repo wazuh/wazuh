@@ -182,7 +182,7 @@ equivalent option on an AWS NLB target group.
 
 remoted has two body caps. An authenticated request body over `remoted.auth_max_body_size` (5 MiB
 by default) is answered with a JSON `413`, which the agent acts on. A body over
-`<remote><https><max_body_size>` (10 MiB by default) makes remoted close the connection without an
+`remote.https.max_body_size` (10 MiB by default) makes remoted close the connection without an
 answer, which a proxy reports as `502`. Set the proxy's limit at or above `max_body_size` so that
 the manager decides: a proxy with a smaller limit answers `413` to events the manager would have
 accepted. NGINX defaults to 1 MB and must be raised; HAProxy has no limit by default.
@@ -293,9 +293,9 @@ flowchart LR
 
 ## 6. `verification_mode`: read this before enabling it
 
-[`<remote><https><verification_mode>`](../configuration.md#httpsverification_mode) controls whether
+[`remote.https.verification_mode`](../configuration.md#httpsverification_mode) controls whether
 remoted requires a **client certificate**. It has three values: `none`, `certificate` and `full`; when
-it is absent, it is `certificate` if `<remote><https><ca>` is set and `none` otherwise. All three are meant for a manager that
+it is absent, it is `certificate` if `remote.https.ca` is set and `none` otherwise. All three are meant for a manager that
 agents reach **directly**; this section is about what changes once a balancer sits in between.
 
 The key to understanding it: **remoted demands the certificate from whoever opens the connection.**
@@ -399,7 +399,7 @@ Everything else about a balanced cluster is on the cluster pages, which own it:
 * the brief `401`s after enrollment, configuration downloads on a node the agent has not contacted
   (served from that node's own `wazuh-manager-db`; a `503` while it has no row for the agent yet),
   and the values that must match across nodes (`global_prefix`, the `limits` internal options,
-  `<cluster><name>`, clocks) —
+  `cluster.name`, clocks) —
   [What an agent observes while the cluster catches up](../../cluster/lb.md#7-what-an-agent-observes-while-the-cluster-catches-up);
 * which CA agents trust, and why `GET /cacerts` must not bootstrap trust under termination with a
   balancer certificate from another CA — [What agents trust](../../cluster/lb.md#what-agents-trust);
@@ -415,7 +415,7 @@ Everything else about a balanced cluster is on the cluster pages, which own it:
 - [ ] The proxy forwards the request target unchanged
 - [ ] Backend connections negotiate TLS 1.3
 - [ ] Backend certificate verification is enabled, and the certificate has a matching SAN
-- [ ] Body size limit at or above the manager's `<remote><https><max_body_size>` (10 MiB by default)
+- [ ] Body size limit at or above the manager's `remote.https.max_body_size` (10 MiB by default)
 - [ ] Response timeout above 30 s (`remoted.http_request_timeout`)
 - [ ] Idle time of reusable backend connections below 10 s (`remoted.http_read_timeout`)
 - [ ] Health check against `GET <global_prefix>` (`GET /wazuh-manager/` by default); under

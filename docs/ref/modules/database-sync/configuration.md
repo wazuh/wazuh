@@ -14,7 +14,7 @@ is described in [Database Sync](README.md).
 
 **Configuration file:** `/etc/wazuh-manager/wazuh-manager-internal-options.conf`
 
-**XML Section:** None
+**Manager configuration section:** None
 
 **Internal Options:** `wazuh_database.*`
 

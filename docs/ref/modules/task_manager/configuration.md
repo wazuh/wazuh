@@ -8,17 +8,17 @@ The Task Manager stores tasks addressed to agents (agent upgrades, active respon
 
 ## Manager Configuration
 
-**Configuration file:** `/etc/wazuh-manager/wazuh-manager.conf`
+**Configuration file:** `/etc/wazuh-manager/wazuh-manager.yml`
 
-**XML Section:** `<task-manager>`
+**YAML Section:** `task-manager`
 
 **Internal Options:** many — see [Recurring manager tasks](#recurring-manager-tasks),
 [Agent upgrades](#agent-upgrades) and [Manager tasks](manager-tasks.md#configuration). Everything in
-the `<task-manager>` block below is XML; everything that tunes the queue, the schedules or the
+the `task-manager` section below is YAML; everything that tunes the queue, the schedules or the
 upgrade path is an internal option.
 
-The `<task-manager>` block accepts the four queue options below and the two
-[agent-upgrade options](#xml-options). The four below are non-negative integers (seconds unless noted);
+The `task-manager` section accepts the four queue options below and the two
+[agent-upgrade options](#agent-upgrade-options). The four below are non-negative integers (seconds unless noted);
 a value of `0` — or omitting the option — makes the module fall back to its built-in default. The
 largest accepted value is `2147483647`: a larger one is logged as an error, the module keeps its
 default, and `wazuh-manager-control check` (and so `start`) refuses the configuration. They are read
@@ -81,7 +81,7 @@ Maximum number of tasks returned by one `POST /v1/tasks/pending` call, oldest fi
 
 ## Manager Configuration Examples
 
-Each example shows only its section, which goes inside `<wazuh_config>` next to the required
+Each example shows only its section, which goes at the top level of `wazuh-manager.yml` next to the required
 `cluster` and `indexer` sections.
 
 ### Default Configuration
@@ -89,42 +89,38 @@ Each example shows only its section, which goes inside `<wazuh_config>` next to 
 The section can be omitted entirely — the module runs with all built-in defaults, on every manager
 node in the cluster:
 
-```xml,fragment
-<task-manager>
-</task-manager>
+```yaml,fragment
+task-manager: {}
 ```
 
 Or explicit:
 
-```xml,fragment
-<task-manager>
-  <task_ttl>3600</task_ttl>
-  <cleanup_interval>300</cleanup_interval>
-  <max_payload_bytes>1048576</max_payload_bytes>
-  <max_tasks_per_poll>100</max_tasks_per_poll>
-</task-manager>
+```yaml,fragment
+task-manager:
+  task_ttl: 3600
+  cleanup_interval: 300
+  max_payload_bytes: 1048576
+  max_tasks_per_poll: 100
 ```
 
 ### High-Volume Environment
 
 For deployments with many agents and frequent task creation, enlarge the response batch size and give tasks more time before they are considered expired:
 
-```xml,fragment
-<task-manager>
-  <task_ttl>7200</task_ttl>
-  <cleanup_interval>600</cleanup_interval>
-  <max_tasks_per_poll>500</max_tasks_per_poll>
-</task-manager>
+```yaml,fragment
+task-manager:
+  task_ttl: 7200
+  cleanup_interval: 600
+  max_tasks_per_poll: 500
 ```
 
 ### Larger Active Response Payloads
 
 The default 1 MiB limit is enough for the majority of tasks. Raise it only if the payload the producer is attaching is legitimately large (e.g. an Active Response event with rich context):
 
-```xml,fragment
-<task-manager>
-  <max_payload_bytes>4194304</max_payload_bytes>
-</task-manager>
+```yaml,fragment
+task-manager:
+  max_payload_bytes: 4194304
 ```
 
 ---
@@ -246,13 +242,13 @@ database`, the `tasks.db-wal` file is what is growing.
 ## Recurring manager tasks
 
 The Task Manager's three recurring jobs — the agent disconnection sweep, the retention deletion of
-long-disconnected agents and log rotation — have **no `<task-manager>` options of their own**. They
-take their window from `<global><agents_disconnection_time>` and everything else from the internal
+long-disconnected agents and log rotation — have **no `task-manager` options of their own**. They
+take their window from `global.agents_disconnection_time` and everything else from the internal
 options below; their behaviour is described in [Recurring manager tasks](schedules.md).
 
 ### agents_disconnection_time
 
-`<global>` holds this one option. It is shared configuration rather than the Task Manager's own:
+`global` holds this one option. It is shared configuration rather than the Task Manager's own:
 the disconnection sweep uses it as its window, and `wazuh-manager-remoted` reads the same value (it
 stops pushing to an agent silent for longer, and warns when `remoted.control_keepalive_throttle` is
 at or above half of it — see [remoted's use of it](../remoted/configuration.md#agents_disconnection_time)).
@@ -272,17 +268,16 @@ at or above half of it — see [remoted's use of it](../remoted/configuration.md
   the global configuration; the agent disconnection sweep will use its default window.`, uses
   900 s, and fails `wazuh-manager-modulesd -t` — so `wazuh-manager-control` refuses the start.
 
-```xml,fragment
-<global>
-  <agents_disconnection_time>15m</agents_disconnection_time>
-</global>
+```yaml,fragment
+global:
+  agents_disconnection_time: "15m"
 ```
 
 ### Where their settings come from
 
 | Setting | Where it lives | Default | Range | Governs |
 | --- | --- | --- | --- | --- |
-| `agents_disconnection_time` | `<global>` in `wazuh-manager.conf` | `15m` | ≥ 1 s | how long an agent must be silent before it is marked `disconnected` |
+| `agents_disconnection_time` | `global` in `wazuh-manager.yml` | `15m` | ≥ 1 s | how long an agent must be silent before it is marked `disconnected` |
 | `wazuh_modules.manager_task_delete_old_agents` | internal option | 0 (disabled) | 0–9600 | retention window in minutes, on top of `agents_disconnection_time` |
 | `wazuh_modules.manager_task_monitor_agents` | internal option | 1 | 0–1 | whether the disconnection sweep runs at all (the retention sweep is governed by `manager_task_delete_old_agents`) |
 | `wazuh_modules.manager_task_log_rotate` | internal option | 1 | 0–1 | whether either kind of log rotation happens — `0` disables the daily schedule *and* the size-triggered one |
@@ -308,10 +303,10 @@ number](schedules.md#window-and-interval-are-not-the-same-number).
 
 ### Reading back what modulesd read
 
-Because these are internal options with no XML element, configuration on disk does not show what is
+Because these are internal options with no key in `wazuh-manager.yml`, configuration on disk does not show what is
 in effect. The values `wazuh-manager-modulesd` read at start-up are reported by the node's
 active-configuration endpoint, in the `task-manager` entry of `wmodules`, under `recurring_tasks`
-(and, under `agent_upgrade`, only the two XML options `enabled` and `wpk_repository` — the
+(and, under `agent_upgrade`, only the two `task-manager` options `enabled` and `wpk_repository` — the
 `upgrade_*` internal options are not reported):
 
 ```bash
@@ -363,25 +358,24 @@ Remote agent upgrades are served by this module, on `POST /v1/agents/upgrade` an
 `POST /v1/agents/upgrade-custom`. It validates each agent, fetches and verifies the WPK, and writes
 one `remote_upgrade` agent task per agent.
 
-### XML options
+### Agent-upgrade options
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `<upgrade_enabled>` | `yes` | `no` refuses every upgrade request, per agent, with *Upgrade procedure could not start* (Server API error 1827); modulesd says so once at start, at INFO: `Agent upgrades are disabled by configuration; the upgrade routes will refuse every request.` |
-| `<wpk_repository>` | none | Non-empty string (an empty element fails validation). Repository to fetch WPKs from, `host/path` with or without a scheme; with no scheme, `https://` is prepended; plain HTTP is used only when this value is an `http://` URL. A request's own `wpk_repo` must name this same repository, and its `use_http` is accepted only when this is an `http://` URL (otherwise refused, Server API error 1829), so set the same value on every node of a cluster. Unset, the repository is derived from the target version: `packages.wazuh.com/<major>.x/wpk/`, or `packages.wazuh.com/wpk/` for a target below v4.0.0 |
+| `upgrade_enabled` | `true` | `false` refuses every upgrade request, per agent, with *Upgrade procedure could not start* (Server API error 1827); modulesd says so once at start, at INFO: `Agent upgrades are disabled by configuration; the upgrade routes will refuse every request.` |
+| `wpk_repository` | none | Non-empty string (an empty string fails validation). Repository to fetch WPKs from, `host/path` with or without a scheme; with no scheme, `https://` is prepended; plain HTTP is used only when this value is an `http://` URL. A request's own `wpk_repo` must name this same repository, and its `use_http` is accepted only when this is an `http://` URL (otherwise refused, Server API error 1829), so set the same value on every node of a cluster. Unset, the repository is derived from the target version: `packages.wazuh.com/<major>.x/wpk/`, or `packages.wazuh.com/wpk/` for a target below v4.0.0 |
 
-```xml,fragment
-<task-manager>
-  <wpk_repository>https://packages.internal.company.com/wazuh/wpk/</wpk_repository>
-</task-manager>
+```yaml,fragment
+task-manager:
+  wpk_repository: "https://packages.internal.company.com/wazuh/wpk/"
 ```
 
-**`<agent-upgrade>` is not a manager section, and the schema rejects it.** A manager configuration
+**`agent-upgrade` is not a manager section, and the schema rejects it.** A manager configuration
 carrying one is refused with `Invalid configuration at '/agent-upgrade'`, and the manager will not
 start. That module and its settings exist only on an agent, where they control what that agent
 accepts; the two settings above are the manager's half.
 
-Two settings outside `<task-manager>` also matter: `remote.legacy.enabled` decides whether a pre-v5.0.0
+Two settings outside `task-manager` also matter: `remote.legacy.enabled` decides whether a pre-v5.0.0
 agent can be reached at all, and `remote.https.verification_mode` decides whether an agent that
 is about to become v5.x will be able to reconnect afterwards. The Task Manager reads both **once, when
 `wazuh-manager-modulesd` starts**, so after changing either run `wazuh-manager-control restart`
@@ -455,11 +449,11 @@ the agent's own log — the manager is never told the outcome.
 
 ### Troubleshooting agent upgrades
 
-**Requests are rejected.** Check `<upgrade_enabled>`, then the per-agent code in the response: the
+**Requests are rejected.** Check `task-manager.upgrade_enabled`, then the per-agent code in the response: the
 version gates are listed under
 [Version constraints](agent-upgrades.md#version-constraints).
 
-**WPK downloads fail.** Confirm outbound HTTPS access to `<wpk_repository>`, or place the WPK under
+**WPK downloads fail.** Confirm outbound HTTPS access to `task-manager.wpk_repository`, or place the WPK under
 `/var/wazuh-manager/var/upgrade/` and use the custom-upgrade endpoint. A custom WPK **must** be
 inside that directory; anything else is refused with *The WPK file does not exist*.
 Both the `versions` fetch and the WPK download send `User-Agent: wazuh-manager/<version>` (for
@@ -485,7 +479,7 @@ No CA bundle was found on this host. HTTPS requests to the WPK repository will f
 agent upgrades over https are unavailable until one is installed.
 ```
 
-Install the distribution's CA certificates package. Pointing `<wpk_repository>` at an `http://` URL
+Install the distribution's CA certificates package. Pointing `task-manager.wpk_repository` at an `http://` URL
 does not work around it: without a bundle the client refuses every repository request, whatever the
 scheme.
 

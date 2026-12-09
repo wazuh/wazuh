@@ -14,7 +14,7 @@ curl -s --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock 
 
 ## Names
 
-Lowercase, dotted, no labels. `<consumer>` and `<bucket>` are sanitized: lowercased, every character outside `[a-z0-9_]` becomes `_` (`vulnerability_scanner` and `vd-states` give `vulnerability_scanner` and `vd_states`; `agent-state` gives `agent_state`). `<i>` of a node is its position in `<indexer><hosts>`, counting from 0.
+Lowercase, dotted, no labels. `<consumer>` and `<bucket>` are sanitized: lowercased, every character outside `[a-z0-9_]` becomes `_` (`vulnerability_scanner` and `vd-states` give `vulnerability_scanner` and `vd_states`; `agent-state` gives `agent_state`). `<i>` of a node is its position in `indexer.hosts`, counting from 0.
 
 | Prefix | Published by | Scope | Count |
 |---|---|---|---|

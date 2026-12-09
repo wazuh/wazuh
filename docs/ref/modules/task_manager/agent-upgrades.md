@@ -7,7 +7,7 @@ for the agent to pick up.
 The agent's half — verifying the WPK's signature and running the installer — belongs to the
 [Agent Upgrade module](../agent_upgrade/README.md), which exists only on an agent.
 
-**Configuration:** [`<task-manager>`](configuration.md#agent-upgrades)
+**Configuration:** [`task-manager`](configuration.md#agent-upgrades)
 
 ---
 
@@ -82,7 +82,7 @@ forwarded by the API, so the same request reaching several cluster nodes produce
 | Target version ≤ current agent version | Rejected (error 10) unless `force_upgrade` is set; repository path only |
 | Target version > manager version | Rejected (error 11) unless `force_upgrade` is set; repository path only |
 | Upgrade target ≥ `v5.0.0` and the resolved `remote.https.verification_mode` is not `none` (it is `certificate` when `remote.https.ca` is set and the mode is not) | Rejected (error 16). The repository path allows `force_upgrade` to override, with a logged warning; the custom-WPK path treats every file as a 5.x target, has no `force` parameter and so cannot be overridden |
-| Agent below `v5.0.0` and `remote.legacy.enabled` false (also when the `<legacy>` block is absent, which disables it) | Rejected (error 18) — there would be no way to deliver the task. Not overridable |
+| Agent below `v5.0.0` and `remote.legacy.enabled` false (also when the `remote.legacy` section is absent, which disables it) | Rejected (error 18) — there would be no way to deliver the task. Not overridable |
 
 The two `remote` checks are skipped for every agent when modulesd could not read the `remote`
 section at start-up.
@@ -97,12 +97,12 @@ published alongside a SHA-1 checksum used to validate it end to end.
 
 The repository URL defaults to `packages.wazuh.com/<major>.x/wpk/`, derived from the target version
 (`packages.wazuh.com/wpk/` below v4.0.0), and is overridden with
-[`<wpk_repository>`](configuration.md#xml-options). A request's `wpk_repo` must name that same
+[`task-manager.wpk_repository`](configuration.md#agent-upgrade-options). A request's `wpk_repo` must name that same
 repository: any other value is refused per agent (error 19). The scheme follows the same rule: a
 repository with no scheme is fetched over `https://`, and a request's `use_http` is accepted only when the
-node's `<wpk_repository>` names its scheme (`http://` or `https://`), where it changes nothing; otherwise every agent of the
+node's `task-manager.wpk_repository` names its scheme (`http://` or `https://`), where it changes nothing; otherwise every agent of the
 request is refused with error 19. In a cluster each node compares both with its own configuration, so set
-the same `<wpk_repository>` on every node.
+the same `task-manager.wpk_repository` on every node.
 
 **Downloads are staged, verified, then renamed into place**, so a partially written file is never
 visible at the path agents fetch from. The partial file is `var/upgrade/.staging/<sha1>.part`; the

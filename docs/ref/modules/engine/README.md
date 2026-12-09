@@ -121,7 +121,7 @@ Each event travels through the following ordered stages inside a policy:
 The following examples illustrate how the Engine transforms a raw log into a fully structured and enriched event.
 The raw log is collected by the agent and forwarded to `wazuh-manager-remoted`, which adds the agent and cluster
 metadata; on a manager the engine then overwrites `wazuh.cluster.name` and `wazuh.cluster.node` with the `name` and
-`node_name` of its own `<cluster>` section.
+`node_name` of its own `cluster` section.
 The Engine then decodes, normalizes, and enriches it into the final schema-conformant JSON document.
 
 Event collected on agent:
@@ -2673,7 +2673,7 @@ Next to the five indexer metrics above, the engine publishes the indexer client 
 | `indexer_client.bucket.analysisd.events.` | The `events` bucket (processed events) | 52 |
 | `indexer_client.bucket.analysisd.raw.` | The `raw` bucket (`wazuh-events-raw-v5`) | 52 |
 | `indexer_client.runtime.` | The engine's indexer runtime | 7 |
-| `indexer_client.node.<i>.` | One host of the `<indexer>` section, `<i>` counting from 0 | 31 per host |
+| `indexer_client.node.<i>.` | One entry of `indexer.hosts`, `<i>` counting from 0 | 31 per host |
 | `indexer_client.query.` | Every query of the engine (remote configuration, content downloads) | 8 |
 | `indexer_client.pit.` | Every point in time of the engine (content downloads) | 10 |
 
@@ -3086,7 +3086,7 @@ Wazuh components:
 /var/wazuh-manager/logs/wazuh-manager.log
 ```
 
-When the `log_format` option of the [`<logging>`](../../configuration/manager/reference.md#logging) section
+When the `log_format` option of the [`logging`](../../configuration/manager/reference.md#logging) section
 includes `json`, the same messages are written as JSON objects to `/var/wazuh-manager/logs/wazuh-manager.json`
 (without `plain`, only there).
 

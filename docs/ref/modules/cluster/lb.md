@@ -24,7 +24,7 @@ Placeholders in the commands and configuration on this page are upper case: `<AG
 `<WORKER2_NODE_IP>` are each node's own address, and `<NODE>` names a node's certificate file.
 Lower-case `<…>` inside a quoted log line stands for a value the program prints there.
 
-> **Note:** `<cluster>` is part of the manager configuration schema: it is validated at startup and
+> **Note:** `cluster` is part of the manager configuration schema: it is validated at startup and
 > every consumer receives the same effective section, with defaults applied. See
 > [Cluster Configuration](configuration.md).
 
@@ -63,7 +63,7 @@ operation that creates or changes identity.
 | Port | Channel | Balanced to | Notes |
 |---|---|---|---|
 | `1517` | HTTPS agent API (5.x) | **every node** | The only channel a 5.x agent uses |
-| `1514` | Legacy agent traffic (4.x) | **every node** | Only when a `<remote><legacy>` block is present and not `<enabled>no` |
+| `1514` | Legacy agent traffic (4.x) | **every node** | Only when a `remote.legacy` block is present and not `enabled: false` |
 | `1515` | Legacy enrollment (4.x) | **every node** | Only when `auth.legacy_enrollment` (which follows the legacy listener when unset) and `auth.remote_enrollment` are on; workers forward to the master |
 | `1516` | Cluster transport | not balanced | Node to node; never exposed to agents |
 | `55000` | Server API | not covered here | Runs on the master only; different API and authentication model |
@@ -214,7 +214,7 @@ CA certificates, which is what makes a rotation possible without downtime.
 > talking to, and an agent that adopts it loses the connection it had.
 >
 > An enrollment token does not rescue that case either: it pins the master's
-> `<remote><https><ca_certificate>`. **Signing the balancer leaf with the same CA as the nodes is
+> `remote.https.ca_certificate`. **Signing the balancer leaf with the same CA as the nodes is
 > what makes either mechanism work** — which is what §8.2's termination recipe does. Otherwise
 > distribute the anchor out of band.
 
@@ -364,9 +364,9 @@ Two further properties worth knowing:
 | `vd_feed_offset` | only when feeds are level | Read from each node's local vulnerability module. Whether the module runs at all is not per node: every worker applies the master's `vulnerability-detection.enabled` (see [Settings a worker takes from the master](README.md#settings-a-worker-takes-from-the-master)) |
 
 `settings_hash` is the one an operator can break. Its `limits` inputs are **internal options**, not
-a section of `wazuh-manager.conf`: `fim.file_limit`, `syscollector.*_limit`, `sca.checks_limit` and
+a section of `wazuh-manager.yml`: `fim.file_limit`, `syscollector.*_limit`, `sca.checks_limit` and
 their siblings, read from `/etc/wazuh-manager/wazuh-manager-internal-options.conf`. A node whose values differ, or
-whose `<cluster><name>` differs, reports a different value for the same agent.
+whose `cluster.name` differs, reports a different value for the same agent.
 
 ---
 
@@ -517,17 +517,15 @@ for the full certificate-tool reference.
 
 ### 8.3 Configure every manager node identically where it matters
 
-```xml
-<remote>
-  <https>
-    <port>1517</port>
-    <bind_addr>0.0.0.0</bind_addr>
-    <global_prefix>/wazuh-manager/</global_prefix>
-    <certificate>/etc/wazuh-manager/certs/remoted.pem</certificate>
-    <key>/etc/wazuh-manager/certs/remoted-key.pem</key>
-    <ca_certificate>/etc/wazuh-manager/certs/root-ca.pem</ca_certificate>
-  </https>
-</remote>
+```yaml
+remote:
+  https:
+    port: 1517
+    bind_addr: "0.0.0.0"
+    global_prefix: "/wazuh-manager/"
+    certificate: "/etc/wazuh-manager/certs/remoted.pem"
+    key: "/etc/wazuh-manager/certs/remoted-key.pem"
+    ca_certificate: "/etc/wazuh-manager/certs/root-ca.pem"
 ```
 
 Three settings **must be identical on every node**, and none of them is validated across the
@@ -535,9 +533,9 @@ cluster:
 
 | Setting | If it differs |
 |---|---|
-| `<remote><https><global_prefix>` | That node answers `404` to every agent request |
+| `remote.https.global_prefix` | That node answers `404` to every agent request |
 | The `limits` internal options (`fim.file_limit`, `syscollector.*_limit`, …) | That node reports a different `settings_hash` |
-| `<cluster><name>` | Same |
+| `cluster.name` | Same |
 
 Verify the effective value per node rather than trusting the file:
 
@@ -630,7 +628,7 @@ Two conditions apply, and both are properties of the certificates rather than of
   master's certificate as well as the worker's; the shared agent-facing address avoids the issue.
   Under termination the agent-facing address is on the *balancer's* leaf, not on the nodes', so mint
   against a name the node certificates do carry, or add the agent-facing address to them as well.
-* **The CA it pins is the master's** `<remote><https><ca_certificate>`. It is only a usable anchor
+* **The CA it pins is the master's** `remote.https.ca_certificate`. It is only a usable anchor
   for the agent when the certificate the agent actually validates chains to that same CA — which,
   under termination, means issuing the balancer leaf from it.
 
@@ -665,21 +663,26 @@ flowchart LR
     L4 -.->|"1515: any node, forwarded to the master"| C
 ```
 
-Enable the legacy listener on every manager node. It is off while the `<remote><legacy>` block is
-absent; a present block is enabled unless it says `<enabled>no</enabled>`:
+Enable the legacy listener on every manager node. It is off while the `remote.legacy` block is
+absent; a present block is enabled unless it says `enabled: false`:
 
-```xml,fragment
-<remote><legacy><enabled>yes</enabled></legacy></remote>
+```yaml,fragment
+remote:
+  legacy:
+    enabled: true
 ```
 
-`<auth><legacy_enrollment>` has no default of its own: when absent it **follows
+`auth.legacy_enrollment` has no default of its own: when absent it **follows
 `remote.legacy.enabled`**, so enabling the listener enables legacy enrollment with it. Set it
 explicitly only to diverge from that — for instance to keep the `1514` channel open while refusing
 new 4.x registrations:
 
-```xml,fragment
-<remote><legacy><enabled>yes</enabled></legacy></remote>
-<auth><legacy_enrollment>no</legacy_enrollment></auth>
+```yaml,fragment
+remote:
+  legacy:
+    enabled: true
+auth:
+  legacy_enrollment: false
 ```
 
 An agent upgraded in place **keeps its identity and does not re-enrol**. An upgrade never rewrites
@@ -714,7 +717,7 @@ Certificates:
 Configuration:
 
 - [ ] `global_prefix` identical on every node and on every agent; the balancer never rewrites paths.
-- [ ] The `limits` internal options and `<cluster><name>` identical on every node.
+- [ ] The `limits` internal options and `cluster.name` identical on every node.
 - [ ] Clocks synchronised (NTP). Token freshness is judged against each node's own clock.
 
 Balancer:

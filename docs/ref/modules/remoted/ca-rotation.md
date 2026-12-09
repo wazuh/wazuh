@@ -33,7 +33,7 @@ wazuh-manager-certs [-f <file>] [-H <home>] --from-master [--master <host>] [--p
 | `stamp` | master, root | Publishes the bundle's certificates unchanged under a new generation: the first publication of a hand-placed or freshly installed bundle, and the fix for the "changed outside the tool" WARN | `stamped N certificate(s); published generation G` |
 | `--from-master` | worker, root | Downloads the master's published bundle and installs it under the master's generation (see [Pulling the bundle on a worker](#pulling-the-bundle-on-a-worker)) | `installed N certificate(s) from <url>; published generation G`, or `already at generation G; nothing to do` |
 
-`-f` names the configuration file (default `/etc/wazuh-manager/wazuh-manager.conf`), from which the tool
+`-f` names the configuration file (default `/etc/wazuh-manager/wazuh-manager.yml`), from which the tool
 reads `remote.https.ca_certificate` (the bundle) and `remote.https.certificate` (the leaf); `-H`
 overrides the manager home that relative paths resolve against. The writing commands serialize on a
 lock file next to the bundle (`<bundle>.lock`) and never create the bundle: a missing one is exit 2

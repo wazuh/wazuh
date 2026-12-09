@@ -91,7 +91,7 @@ The diagram shows the engine boundary and its relationships with the outside wor
 | Indexer Connector | Engine's own `wazuh-indexer` channel: outbound events (the remote configuration is read through the `analysisd` indexer client) | [Output process](./README.md#output-process) |
 | Content Manager (shared library) | Downloads ruleset and IoC content from `wazuh-indexer`; linked in-process, shared with Vulnerability Detection | `src/engine/source/cmcontent/README.md` |
 | Stream Log | Async rotating log channels backing file outputs and the event dumper | [Output directory structure](./README.md#output-directory-structure) |
-| Configuration | Local settings (`analysisd.*` internal options, `WAZUH_*` environment variables, the `<indexer>`, `<cluster>` and `<logging>` sections of `wazuh-manager.conf`) plus runtime settings pulled from `wazuh-indexer` | [Engine configuration](./configuration.md) |
+| Configuration | Local settings (`analysisd.*` internal options, `WAZUH_*` environment variables, the `indexer`, `cluster` and `logging` sections of `wazuh-manager.yml`) plus runtime settings pulled from `wazuh-indexer` | [Engine configuration](./configuration.md) |
 
 ---
 
@@ -151,7 +151,7 @@ Stream Log provides asynchronous, rotating log channels with size-based and time
 
 ### Configuration
 
-The local configuration is loaded once at startup — `analysisd.*` internal options overridable by `WAZUH_*` environment variables, the `<indexer>`, `<cluster>` (cluster and node names stamped on every event) and `<logging>` (log format) sections of the XML `wazuh-manager.conf`, and the indexer credentials from the keystore (see [Engine configuration](./configuration.md#configuration-sources)); every module reads from it. Runtime parameters are also pulled periodically (`analysisd.remote_conf_sync_interval`) from `wazuh-indexer` as **remote configuration**, so operators can tune behaviour without restarting the engine; in this version the only one is `index_raw_events` (the `engine` section of the `.wazuh-settings` index, default `false`), which switches the raw-event indexer on or off. When it is on, every input event is also indexed unprocessed, with its `@timestamp` and `wazuh.event.id`, into the `wazuh-events-raw-v5` index; `POST /_internal/raweventindexer/status` reports the current state. A value the consuming module rejects is discarded and the previous one kept.
+The local configuration is loaded once at startup — `analysisd.*` internal options overridable by `WAZUH_*` environment variables, the `indexer`, `cluster` (cluster and node names stamped on every event) and `logging` (log format) sections of the YAML `wazuh-manager.yml`, and the indexer credentials from the keystore (see [Engine configuration](./configuration.md#configuration-sources)); every module reads from it. Runtime parameters are also pulled periodically (`analysisd.remote_conf_sync_interval`) from `wazuh-indexer` as **remote configuration**, so operators can tune behaviour without restarting the engine; in this version the only one is `index_raw_events` (the `engine` section of the `.wazuh-settings` index, default `false`), which switches the raw-event indexer on or off. When it is on, every input event is also indexed unprocessed, with its `@timestamp` and `wazuh.event.id`, into the `wazuh-events-raw-v5` index; `POST /_internal/raweventindexer/status` reports the current state. A value the consuming module rejects is discarded and the previous one kept.
 
 ---
 

@@ -175,7 +175,7 @@ backend remoted_nodes_http
 Note what the configuration does **not** contain: there is no body-size limit (HAProxy has none by
 default, so remoted's own caps apply: its JSON `413` above `remoted.auth_max_body_size`, 5 MiB by
 default, and a dropped connection — logged by HAProxy as `502` — above
-`<remote><https><max_body_size>`, 10 MiB by default) and no path handling, because HAProxy forwards
+`remote.https.max_body_size`, 10 MiB by default) and no path handling, because HAProxy forwards
 the request target unchanged unless you explicitly tell it not to.
 
 ## 3. HAProxy specifics
@@ -274,8 +274,8 @@ connect succeeds and the balancer keeps sending it agent connections that time o
 in the passthrough backend of [§2](#2-complete-configuration).
 
 **When remoted requires client certificates, the passthrough probe must present one.** With
-[`<remote><https><verification_mode>`](../configuration.md#httpsverification_mode) `certificate` or `full`
-(or a `<ca>` set without a mode, which infers `certificate`), remoted demands a client certificate in every
+[`remote.https.verification_mode`](../configuration.md#httpsverification_mode) `certificate` or `full`
+(or a `remote.https.ca` set without a mode, which infers `certificate`), remoted demands a client certificate in every
 TLS handshake — it cannot tell HAProxy's probe from an agent. `check check-ssl verify none` alone sends
 none: the handshake fails, HAProxy logs an SSL error for the check, **every server is marked DOWN**, and
 the agents, whose connections now have nowhere to go, fail with TLS errors. Add `crt` to the
@@ -287,8 +287,8 @@ passthrough server lines:
 ```
 
 - The certificate must be issued by a CA remoted trusts for client certificates: one in
-  [`<remote><https><ca>`](../configuration.md#httpsca), or in `/etc/wazuh-manager/certs/root-ca.pem`
-  when a mode is set without a `<ca>`. The file must hold the certificate and its key (see
+  [`remote.https.ca`](../configuration.md#httpsca), or in `/etc/wazuh-manager/certs/root-ca.pem`
+  when a mode is set without a `remote.https.ca`. The file must hold the certificate and its key (see
   [3.1](#31-certificate-and-key-go-in-one-file)).
 - Under passthrough, `crt` serves only the probe: without `ssl` on the line, agent connections are
   still relayed untouched and remoted still verifies each **agent's** certificate.
