@@ -276,8 +276,16 @@ Notes:
 - An agent of one address family never matches an entry of the other.
 - An IPv6 zone id is ignored on both sides: a peer reported as `fe80::1%eth0` matches an entry written
   as `fe80::1`, and vice versa. The zone names a local interface, not the address being compared.
-- A line whose `ip` column is not a valid address or range is **skipped**, with a warning naming the
-  line number, and that agent is then treated as unknown. The rest of the file still loads.
+- A line whose `ip` column is not a valid address or range is **skipped** by the HTTPS listener, with a
+  warning naming the line number, and that agent is then treated as unknown. The rest of the file still
+  loads. **While the legacy channel is enabled** (what the installer writes), the same line is fatal:
+  the legacy key loader accepts no such address, an IPv6 address with a zone id included, and
+  `wazuh-manager-remoted` exits with `CRITICAL: (1237): Invalid ip address: '<value>'.` at its next key
+  reload and at every later start, closing ports 1514 and 1517. `client.keys` is replicated by the
+  cluster, so every node follows (on a worker `wazuh-manager-modulesd` exits with the same message), and
+  `wazuh-manager-control check` does not detect the line. Remove or correct the line on every node and
+  restart the manager. Enrollment and the Server API refuse such an address, so only a hand-edited or
+  restored file carries one.
 - The peer address is **not** part of the token. A NAT rewrite between agent and manager therefore
   does not invalidate it; the address gates authorization on top of authentication, it is not part
   of it.
@@ -639,7 +647,9 @@ Two more, about a registered address that no longer matches:
 - **`client.keys line N: the address '<value>' registered for agent M is not a valid address or
   range`** (WARNING) means that line was skipped, so that agent is now treated as unknown. Fix the
   column or re-enroll the agent. Not throttled: logged once per offending line each time
-  `client.keys` is (re)loaded.
+  `client.keys` is (re)loaded. With the legacy channel enabled it is followed by `CRITICAL: (1237):
+  Invalid ip address` and `wazuh-manager-remoted` exits (see
+  [the `ip` column rules](#registered-address-ip-column)).
 
 Seven more that are not about tuning:
 
