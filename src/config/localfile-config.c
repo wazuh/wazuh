@@ -43,6 +43,7 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
     unsigned int pl = 0;
     unsigned int gl = 0;
     unsigned int i = 0;
+    const char *empty_target = NULL;
 
     /* XML Definitions */
     const char *xml_localfile_location = "location";
@@ -196,9 +197,8 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
                     logf[pl].target[kept++] = tmp;
                 }
 
-                if (kept < count) {
-                    mwarn("Ignoring empty socket name in <%s>: '%s'", xml_localfile_target, node[i]->content);
-                }
+                /* Warned once the location is known */
+                empty_target = kept < count ? node[i]->content : NULL;
 
                 /* Nothing left: the default 'agent' target applies */
                 if (kept == 0) {
@@ -605,6 +605,11 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
             os_strdup("", logf[pl].file);
             return (OS_INVALID);
         }
+    }
+
+    if (empty_target) {
+        mwarn("Ignoring empty socket name in <%s> of localfile '%s': '%s'",
+              xml_localfile_target, logf[pl].file, empty_target);
     }
 
     /* Targets from the manager may only name sockets defined in the local configuration */
