@@ -314,8 +314,8 @@ class AWSCloudWatchLogs(aws_service.AWSService):
                             aws_tools.debug(
                                 f'+++ The "{self.discard_regex.pattern}" regex did not find a match in the '
                                 f'"{self.discard_field}" field. The event will be processed.', 3)
-                    except ValueError:
-                        # event_msg is not a JSON object, check if discard_regex.pattern matches the given string
+                    except (ValueError, RecursionError):
+                        # Not JSON, or nested too deeply to parse: check whether discard_regex matches the text
                         aws_tools.debug(f"+++ Retrieved log event is not a JSON object.", 3)
                         if self.text_event_should_be_skipped(event_msg):
                             aws_tools.debug(

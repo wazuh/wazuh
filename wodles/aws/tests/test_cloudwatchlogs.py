@@ -260,8 +260,10 @@ def test_aws_cloudwatchlogs_get_alerts_within_range_plain_text_discard(mock_debu
 
 
 @pytest.mark.parametrize('discard_field, discard_regex, message', [
+    (None, None, '[' * 10000),
+    ('source', '^drop', '[' * 10000),
     ('source', '^drop', '[' * 1000 + ']' * 1000),
-], ids=['too-deep-to-check-discard-field'])
+], ids=['too-deep-to-parse', 'too-deep-to-parse-discard-regex', 'too-deep-to-check-discard-field'])
 @patch('wazuh_integration.WazuhIntegration.send_msg')
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')
 @patch('cloudwatchlogs.aws_tools.debug')
