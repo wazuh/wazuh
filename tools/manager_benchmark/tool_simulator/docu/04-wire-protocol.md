@@ -11,7 +11,7 @@ The fleet's identities come from **`POST /enroll` on the HTTPS listener** with a
 bearer (`--bootstrap enroll-token`, the default): the contract is
 [16-enroll-https.md](16-enroll-https.md), and the sender **MUST** keep the `id` and `key` of the
 `200` record as this agent's identity for the rest of the run. That is the only bootstrap that works
-against a manager whose `<use_password>` is the installed default (`yes`: the schema default is
+against a manager whose `use_password` is the installed default (`yes`: the schema default is
 `true`, and the installer's `etc/templates/config/generic/auth.template` writes it explicitly), so
 it is what the harness uses.
 
@@ -24,16 +24,16 @@ authd listens on **TCP/1515** with TLS. The protocol is one line in, one line ou
 ←  OSSEC K:'<id> <name> <ip> <key>'\n
 ```
 
-The sender **MUST** parse the four fields of the answer and keep `<id>` and `<key>`: the key is the
+The sender **MUST** parse the four fields of the answer and keep `id` and `key`: the key is the
 64-hex secret (32 bytes) every later request's bearer token is signed with. It **MUST** treat the TLS certificate as
 untrusted-but-accepted (the manager's certificate is self-signed in test environments).
 
 A password-protected authd expects `OSSEC PASS: <password> OSSEC A:'<name>'` instead. The sender
 **SHOULD NOT** implement that: this path carries no credential at all, and the answer to a manager
 that wants one is the token bootstrap above, not a shared secret in the benchmark. So `--bootstrap
-1515` requires an authd opened with `<auth><use_password>no</use_password></auth>`
-(`prepare_manager.sh --open-1515`), and a listener that is up: `<auth><legacy_enrollment>`, which
-follows `<remote><legacy><enabled>` when unset. If the manager rejects enrollment, the run **MUST**
+1515` requires an authd opened with `auth.use_password: false`
+(`prepare_manager.sh --open-1515`), and a listener that is up: `auth.legacy_enrollment`, which
+follows `remote.legacy.enabled` when unset. If the manager rejects enrollment, the run **MUST**
 fail loudly with the manager's own answer rather than retrying blindly (it does: exit `2`, with
 authd's `ERROR` line).
 
@@ -109,11 +109,11 @@ which is the interoperability proof — no manager needed.
   and, when a scenario has the matching step, `POST /scan/vd` ([14](14-scan-vd.md)),
   `GET /cacerts` ([15](15-cacerts.md)) and `POST /enroll` ([16](16-enroll-https.md)).
 - All of those routes are served under the manager's global endpoint prefix
-  (`<remote><https><global_prefix>`, default `/wazuh-manager/`), and `--global-prefix` **MUST**
+  (`remote.https.global_prefix`, default `/wazuh-manager/`), and `--global-prefix` **MUST**
   match it exactly (a mismatch is a `404`, see above). The sender normalizes the value once (`""`
   and `/` mean none; otherwise one leading `/`, no trailing one, as `meta.global_prefix` records)
   and only warns about a prefix the manager would refuse (`internal/wire/prefix.go`). The sender's
-  own default is no prefix; `run_benchmark.sh` fills the flag from `<global_prefix>` in the local
+  own default is no prefix; `run_benchmark.sh` fills the flag from `global_prefix` in the local
   manager's configuration only when that tag is present — against a manager relying on the default
   `/wazuh-manager/`, pass it explicitly. The uds transport is never prefixed: the module's socket is
   not published under the manager's prefix, so `NewUDSClient` takes no prefix at all.
@@ -147,7 +147,7 @@ per-transport default, `"none"` = off, `"zstd"` = forced); `meta.compression` re
 This is not an optimization detail: the full-fidelity Windows FIM first sync (~27 MB of JSON in one
 session, a few MB compressed) exceeds both of remoted's wire caps uncompressed. Over the 5 MiB
 authenticated-body cap (`remoted.auth_max_body_size`) remoted answers `413`; over the transport cap
-(`<remote><https><max_body_size>`, 10 MiB by default) it closes the connection without a response,
+(`remote.https.max_body_size`, 10 MiB by default) it closes the connection without a response,
 which the sender records in `transport_errors`. Compressed, the same session is under both, and its
 decoded size is under remoted's separate decoded-body cap (`remoted.auth_max_decoded_body_size`,
 32 MiB by default).

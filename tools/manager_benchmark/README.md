@@ -37,8 +37,8 @@ sudo ./prepare_manager.sh                                    # one-time: reachab
 **The cluster name is read from the manager's own config.** The server answers `403` to any session
 whose `cluster_name` is not its own, and the scenarios only ship a placeholder, so getting this wrong
 means 100 % `403` and a run that measures nothing. Rather than make every caller repeat it,
-`run_benchmark.sh` reads `<cluster><name>` from
-`/etc/wazuh-manager/wazuh-manager.conf` — `--conf` points it elsewhere — and prints which value it
+`run_benchmark.sh` asks the manager's own `wazuh-manager-conf get cluster.name` about
+`/etc/wazuh-manager/wazuh-manager.yml` — `--conf` points it elsewhere — and prints which value it
 used. `--cluster` overrides it. A session declares no cluster **node**: the `Start` table of
 `inventorySync.fbs` has no such field, so there is nothing to pass or detect.
 
@@ -47,10 +47,10 @@ different manager, and silently declaring the wrong cluster is worse than stoppi
 `--cluster` explicitly; the effective value is recorded in each run's `params.json`.
 
 Every HTTPS route of the manager lives under a **global endpoint prefix**
-(`<remote><https><global_prefix>`, default `/wazuh-manager/`), and agent mode must send it too.
+(`remote.https.global_prefix`, default `/wazuh-manager/`), and agent mode must send it too.
 Exactly like the cluster name, it is read from the local manager's config when `--global-prefix` is
 not given. The installer always writes the tag, so a default installation needs no flag. One case is
-not covered: the script reads only the tag. If an operator deletes `<global_prefix>`, the manager
+not covered: the script reads only the tag. If an operator deletes `global_prefix`, the manager
 falls back to the schema default `/wazuh-manager/` while the script finds nothing and sends bare
 paths, so pass `--global-prefix /wazuh-manager/` in that case. A **remote** `--manager` is not
 auto-detected, for the same reason as the cluster name, and `/` forces the unprefixed paths. Getting
@@ -223,18 +223,18 @@ Agent-mode runs enroll a synthetic fleet the way a 5.x agent handed an enrollmen
 policy it was installed with**. `prepare_manager.sh` does three things; the first two soften
 nothing, and the third removes a rate ceiling deliberately:
 
-1. makes remote enrollment reachable: `<auth>` gets `disabled=no`, `remote_enrollment=yes`. The
+1. makes remote enrollment reachable: `auth` gets `disabled=no`, `remote_enrollment=yes`. The
    `/enroll` route is always registered, but it answers `403` unless both hold. The enrollment
    cap is not a configuration-file option but the internal option `authd.max_agents` (an integer
    in `[0, 2147483647]`, `0` = no limit, the default): `--max-agents N` writes
    `authd.max_agents=N` to `/etc/wazuh-manager/wazuh-manager-internal-options.conf`
    (`--internal-options PATH` names another file), replacing an earlier value. Every run also
-   deletes any `<max_agents>` element inside `<auth>`, because the schema refuses it and the
+   deletes any `auth.max_agents` option, because the schema refuses it and the
    manager would not start;
 2. mints **one multi-use enrollment token** for the fleet (`wazuh-manager-authd
    --create-enrollment-token`, authd's defaults: 30 days, unlimited uses) and writes it to
    `.enrollment_token` next to the script, which `run_benchmark.sh` picks up by itself;
-3. sets `<remote><https>`'s `enroll_rate_limit` and `cacerts_rate_limit` to `0` — the documented
+3. sets `remote.https`'s `enroll_rate_limit` and `cacerts_rate_limit` to `0` — the documented
    "no limit". Those two routes ship with a rate limit (100 and 50 req/s), counted
    **for the node as a whole rather than per agent** (`/enroll` keeps two buckets of that rate,
    one for verified enrollments and one for the rest), so a harness asking faster than a fleet's
@@ -244,22 +244,23 @@ nothing, and the third removes a rate ceiling deliberately:
    limiter itself; the sender counts a `429` as an ordinary outcome either way (`cacerts_429`,
    `enroll_https_429`, assertable as `s429`).
 
-`<use_password>` and `/etc/wazuh-manager/authd.pass` are left exactly as installed: the
+`auth.use_password` and `/etc/wazuh-manager/authd.pass` are left exactly as installed: the
 enrollment-token bootstrap works whatever they say.
 
 The mint is validated against the running listener certificate, so its `--address` must be one of
 that certificate's SANs; the default is read from the certificate itself. `--address` overrides it,
 and `--no-mint` skips minting (bring your own token with `run_benchmark.sh --enroll-token-file`;
 `--token-file` changes where the script writes the minted one). It **edits the live
-`/etc/wazuh-manager/wazuh-manager.conf` in place** (`--conf` names another file; a one-time `.bak` is
-written next to it), is idempotent, and **restarts the manager** with `wazuh-manager-control restart`
+`/etc/wazuh-manager/wazuh-manager.yml`** (`--conf` names another file): the edited copy replaces it only
+once `wazuh-manager-conf validate` accepts it, a one-time `.bak` is written next to it, and comments in
+the file are not kept. It is idempotent, and **restarts the manager** with `wazuh-manager-control restart`
 unless `--no-restart` is given.
 
 ### Bootstrapping over the legacy 1515 listener
 
 `--bootstrap 1515` enrolls the fleet through authd's plaintext-inside-TLS listener instead, which is
-kept for comparing the two first-contact paths. The listener must be up: `<auth><legacy_enrollment>`
-follows `<remote><legacy><enabled>` when it is not set, and the installer enables the legacy
+kept for comparing the two first-contact paths. The listener must be up: `auth.legacy_enrollment`
+follows `remote.legacy.enabled` when it is not set, and the installer enables the legacy
 block. The sender's 1515 request carries no password, so authd must not require one, and that
 flip is explicit:
 
@@ -270,7 +271,7 @@ sudo ./prepare_manager.sh --open-1515      # ALSO sets use_password=no and remov
 
 It opens unauthenticated enrollment to anything that can reach port 1515, which is why it is not the
 default, and a later `prepare_manager.sh` **without** the flag does not undo it: put
-`<use_password>` back by hand (the one-time `.bak` has the original) when done comparing. Each run
+`use_password` back by hand (the one-time `.bak` has the original) when done comparing. Each run
 records which bootstrap it used in `sender_summary.json` (`meta.bootstrap`) and `params.json`, so two
 runs are never confused for one another.
 
@@ -291,7 +292,7 @@ export WAZUH_API_PASS="$(sudo sed -n 's/^WAZUH_MANAGER_API_PASSWORD=//p' /etc/wa
 Without a password, with one the API refuses (`401`), or with the API down, the script prints why
 and exits 1; `run_benchmark.sh` and `run_matrix.sh` then print a `WARNING: pre-run cleanup FAILED`
 on stderr and run anyway. The previous run's `bench-*` agents then stay, so re-enrolling the same
-names fails with "Duplicate agent name" (authd's `<auth><force>` policy refuses to replace an agent
+names fails with "Duplicate agent name" (authd's `auth.force` policy refuses to replace an agent
 registered less than `after_registration_time`, 1 h by default, ago).
 
 ## Inspecting a run's indexed data (agent mode)
@@ -356,7 +357,7 @@ one **whole**: it stops the manager, deletes what the other side added, unpacks 
 side's internal-options (the snapshot's file plus `ab_options/<side>.conf`, which gives both sides the
 same queue capacity, so the comparison is of senders and not of queue sizes), runs
 `wazuh-manager-conf validate` and restarts. A partial swap crashes at startup, so there is no partial
-mode. The shared `/etc/wazuh-manager/wazuh-manager.conf` is not touched; prepare it once with
+mode. The shared `/etc/wazuh-manager/wazuh-manager.yml` is not touched; prepare it once with
 `sudo ./prepare_manager.sh` for agent-mode scenarios.
 
 **Scenarios** (`./ab_indexer.sh --list`):
@@ -484,11 +485,11 @@ else the `WAZUH_INDEXER_ADMIN_PASSWORD` line (user `admin`) parsed, never source
 `INDEXER_CREDENTIALS_FILE`, else from the e2e stack's `tools/devContainer/e2e/.credentials.env` of this
 checkout or the indexer's `/etc/wazuh-indexer/export/credentials.env` (root-only). Without one a real
 campaign exits 1 before taking the lock (a dry run needs none). The certificate is verified with
-`INDEXER_CACERT`, else the `<indexer><ssl><certificate_authorities><ca>` of the manager's config, else
+`INDEXER_CACERT`, else the first `indexer.ssl.certificate_authorities` entry of the manager's config, else
 `/etc/wazuh-manager/certs/indexer-ca.pem`; `-k` only with `INDEXER_INSECURE=1`. A stack whose
 `.credentials.env` lives in another worktree: `export INDEXER_CREDENTIALS_FILE=<that worktree>/tools/devContainer/e2e/.credentials.env`.
 Nothing is stored or printed. Without `INDEXER_URL` the address is
-the first `<indexer><hosts><host>` of `/etc/wazuh-manager/wazuh-manager.conf` (`WAZUH_MANAGER_CONF`), the
+the first `indexer.hosts` entry of `/etc/wazuh-manager/wazuh-manager.yml` (`WAZUH_MANAGER_CONF`), the
 one the manager writes to, else `https://127.0.0.1:9200` (never `localhost`: the e2e node's certificate
 names `IP:127.0.0.1` and `DNS:wazuh-indexer` only).
 
