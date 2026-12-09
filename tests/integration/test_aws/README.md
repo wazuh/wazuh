@@ -13,6 +13,7 @@ wazuh/tests/integration/test_aws
 │   ├── configuration_template
 │   │   ├── basic_test_module
 │   │   ├── custom_bucket_test_module
+│   │   ├── deeply_nested_events_test_module
 │   │   ├── discard_regex_test_module
 │   │   ├── log_groups_test_module
 │   │   ├── only_logs_after_test_module
@@ -24,6 +25,7 @@ wazuh/tests/integration/test_aws
 │   └── test_cases
 │       ├── basic_test_module
 │       ├── custom_bucket_test_module
+│       ├── deeply_nested_events_test_module
 │       ├── discard_regex_test_module
 │       ├── log_groups_test_module
 │       ├── only_logs_after_test_module
@@ -37,6 +39,7 @@ wazuh/tests/integration/test_aws
 ├── conftest.py
 ├── test_basic.py
 ├── test_custom_bucket.py
+├── test_deeply_nested_events.py
 ├── test_discard_regex.py
 ├── test_log_groups.py
 ├── test_only_logs_after.py
