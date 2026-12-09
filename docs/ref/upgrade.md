@@ -422,7 +422,7 @@ Install the previous version's package. A fresh package installation does not st
 
 **Step 4: Restore from backup**
 
-Follow [Full Manager Restore](backup-restore.md#full-manager-restore) from its Step 2 on, with `BACKUP_DIR` set to the backup taken before the upgrade. Its last steps start the manager and verify the restore. A rollback to 5.0 brings back the XML `wazuh-manager.conf` from that backup: 5.0 reads neither `wazuh-manager.yml` nor `wazuh-manager.conf.deprecated_backup`.
+Follow [Full Manager Restore](backup-restore.md#full-manager-restore) from its Step 2 on, with `BACKUP_DIR` set to the backup taken before the upgrade. Its last steps start the manager and verify the restore. A rollback to 5.0 brings back the XML `wazuh-manager.conf` from that backup: 5.0 reads neither `wazuh-manager.yml` nor `wazuh-manager.conf.deprecated_backup`, and Step 2 moves both aside with the rest of the configuration directory. In Step 4, write `wazuh-manager.conf` where the `chmod` names `wazuh-manager.yml`.
 
 ### Cluster rollback
 
