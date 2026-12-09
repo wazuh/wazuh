@@ -46,13 +46,7 @@ def wait_for_tcp_port(port, host='localhost', timeout=30, interval=0.5):
 def configure_for_api_test():
     """Write an auth-enabled configuration so authd is running when daemons restart for API tests."""
     backup = wazuh_config.get_wazuh_conf()
-    config_with_auth = wazuh_config.set_section_wazuh_conf([{
-        'section': 'auth',
-        'elements': [
-            {'disabled': {'value': 'no'}},
-            {'remote_enrollment': {'value': 'yes'}},
-        ]
-    }])
+    config_with_auth = wazuh_config.set_manager_conf({'auth': {'disabled': False, 'remote_enrollment': True}})
     wazuh_config.write_wazuh_conf(config_with_auth)
     yield
     wazuh_config.write_wazuh_conf(backup)

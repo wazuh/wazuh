@@ -146,7 +146,7 @@ def test_https_cert_missing(test_configuration, test_metadata, configure_local_i
     parameters:
         - test_configuration
             type: dict
-            brief: Configuration applied to wazuh-manager.conf.
+            brief: Configuration applied to wazuh-manager.yml.
         - test_metadata:
             type: dict
             brief: Test case metadata.
@@ -158,7 +158,7 @@ def test_https_cert_missing(test_configuration, test_metadata, configure_local_i
             brief: Truncate all the log files and json alerts files before and after the test execution.
         - set_wazuh_configuration:
             type: fixture
-            brief: Apply the test configuration to wazuh-manager.conf and restore the original afterwards.
+            brief: Apply the test configuration to wazuh-manager.yml and restore the original afterwards.
         - break_listener_tls_files:
             type: fixture
             brief: Stop the manager, apply the case's mutation and undo it afterwards.
@@ -191,7 +191,7 @@ def test_https_cert_unreadable_by_service_user(test_configuration, test_metadata
     parameters:
         - test_configuration
             type: dict
-            brief: Configuration applied to wazuh-manager.conf.
+            brief: Configuration applied to wazuh-manager.yml.
         - test_metadata:
             type: dict
             brief: Test case metadata.
@@ -203,7 +203,7 @@ def test_https_cert_unreadable_by_service_user(test_configuration, test_metadata
             brief: Truncate all the log files and json alerts files before and after the test execution.
         - set_wazuh_configuration:
             type: fixture
-            brief: Apply the test configuration to wazuh-manager.conf and restore the original afterwards.
+            brief: Apply the test configuration to wazuh-manager.yml and restore the original afterwards.
         - break_listener_tls_files:
             type: fixture
             brief: Stop the manager, apply the case's mutation and undo it afterwards.

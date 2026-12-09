@@ -60,10 +60,10 @@ UNIT = WAZUH_MANAGER
 # Daemon PID files only: 'wazuh-manager-apid_auth-<pid>.pid' and the cluster children are helpers.
 PIDFILE = re.compile(r'^(wazuh-manager-[a-z]+)-(\d+)\.pid$')
 START_TIMEOUT_SECONDS = 180
-CONF = Path(MANAGER_CONF_DIR, 'wazuh-manager.conf')
-CONF_BACKUP = Path(MANAGER_CONF_DIR, 'wazuh-manager.conf.test-refused-start')
+CONF = Path(MANAGER_CONF_DIR, 'wazuh-manager.yml')
+CONF_BACKUP = Path(MANAGER_CONF_DIR, 'wazuh-manager.yml.test-refused-start')
 # A value the configuration check refuses: the listener port is not a number.
-GOOD_PORT, BAD_PORT = '<port>1517</port>', '<port>not-a-port</port>'
+GOOD_PORT, BAD_PORT = 'port: 1517', 'port: "not-a-port"'
 
 
 def _daemon_pids():
@@ -113,7 +113,7 @@ def test_refused_restart_keeps_a_manager_running_outside_the_unit(manager_outsid
         - setup:
             - Stop the unit and start the manager with 'wazuh-manager-control start'.
         - test:
-            - Make the listener port in wazuh-manager.conf not a number and run
+            - Make the listener port in wazuh-manager.yml not a number and run
               'systemctl restart wazuh-manager'.
         - teardown:
             - Put the configuration back, stop the manager and restart it under systemd.
