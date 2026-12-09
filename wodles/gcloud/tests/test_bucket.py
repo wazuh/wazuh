@@ -481,6 +481,20 @@ def test_WazuhGCloudBucket_process_blob_charset(mock_client, mock_socket, mock_s
     mock_send_msg.assert_called_once_with(bucket.format_msg(json.dumps({'field': 'value ñ', 'source': 'gcp_bucket'})))
 
 
+@patch('buckets.access_logs.GCSAccessLogs.send_msg')
+@patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
+@patch('buckets.bucket.storage.client.Client.from_service_account_json')
+def test_WazuhGCloudBucket_process_blob_invalid_content(mock_client, mock_socket, mock_send_msg):
+    """Test process_blob sends no event of a blob that fails to decode past its first lines."""
+    blob = create_mocked_blob("blob")
+    blob.content_type = None
+    blob.download_to_file.side_effect = lambda file: file.write(b'field\n' + b'value\n' * 10000 + b'\xe9\n')
+    bucket = GCSAccessLogs(**get_wodle_config())
+    with pytest.raises(UnicodeDecodeError):
+        bucket.process_blob(blob)
+    mock_send_msg.assert_not_called()
+
+
 @patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
 @patch('buckets.access_logs.GCSAccessLogs.load_information_from_file', return_value=iter([]))
 @patch('buckets.bucket.storage.client.Client.from_service_account_json')

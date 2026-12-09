@@ -324,8 +324,12 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 content_type['Content-Type'] = blob.content_type or ''
                 encoding = content_type.get_content_charset('utf-8')
                 # Lines end only at \n, so a \r inside a value does not split its line
-                events = self.load_information_from_file(TextIOWrapper(file, encoding=encoding, newline='\n'),
-                                                         blob.name)
+                text = TextIOWrapper(file, encoding=encoding, newline='\n')
+                # Fail on invalid content before anything is sent, as decoding the whole blob did
+                for _ in text:
+                    pass
+                text.seek(0)
+                events = self.load_information_from_file(text, blob.name)
                 if first_event := next(events, None):
                     with self.initialize_socket():
                         for event in chain([first_event], events):
