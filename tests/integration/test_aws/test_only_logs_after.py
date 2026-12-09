@@ -917,19 +917,28 @@ def test_bucket_multiple_calls(
     # The module rewinds the marker to the day before the last processed key, to read the files of that day written
     # after a greater key of the same prefix, but without only_logs_after never before the day before the first fetch.
     # The date of the key is the first one, with '/' or '-' as separator
+    floor_day = None
     if bucket_type not in YEAR_MARKER_BUCKET_TYPES:
         date_match = re.search(r'\d{4}([/-])\d{2}\1\d{2}', last_marker_key)
         date_format = f'%Y{date_match.group(1)}%m{date_match.group(1)}%d'
-        rewind_day = max(datetime.strptime(date_match.group(), date_format) - timedelta(days=1),
-                         datetime(first_fetch_day.year, first_fetch_day.month, first_fetch_day.day) - timedelta(days=1))
+        floor_day = datetime(first_fetch_day.year, first_fetch_day.month, first_fetch_day.day) - timedelta(days=1)
+        rewind_day = max(datetime.strptime(date_match.group(), date_format) - timedelta(days=1), floor_day)
         last_marker_key = f'{last_marker_key[:date_match.start()]}{rewind_day.strftime(date_format)}'
 
     pattern = fr"{MARKER}{last_marker_key}"
+    command_output = call_aws_module(*base_parameters)
+
+    # For VPC the module logs the marker of each flow log ID. The flow logs without logs start at the day before their
+    # first fetch too, so when that day is the marker, every flow log must use it
+    expected_markers = 1
+    if bucket_type == VPC_FLOW_TYPE and rewind_day == floor_day:
+        expected_markers = sum(1 for line in command_output.splitlines() if re.match(MARKER, line))
+        assert expected_markers, ERROR_MESSAGE['incorrect_marker']
 
     analyze_command_output(
-        command_output=call_aws_module(*base_parameters),
+        command_output=command_output,
         callback=event_monitor.make_aws_callback(pattern),
-        expected_results=1,
+        expected_results=expected_markers,
         error_message=ERROR_MESSAGE['incorrect_marker']
     )
 
