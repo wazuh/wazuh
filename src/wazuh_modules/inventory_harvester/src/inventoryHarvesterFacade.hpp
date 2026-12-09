@@ -15,6 +15,7 @@
 #include "flatbuffers/include/messageBuffer_generated.h"
 #include "routerSubscriber.hpp"
 #include "singleton.hpp"
+#include "socketDBWrapper.hpp"
 #include "threadEventDispatcher.hpp"
 #include "timeHelper.h"
 #include <functional>
@@ -104,6 +105,8 @@ private:
     std::unique_ptr<RouterSubscriber> m_wdbInventoryEventsSubscription;
     bool m_noWaitToStop {true};
     std::shared_ptr<EventDispatcher> m_eventSystemInventoryDispatcher;
+    // wazuh-db client of the index sync. Owned here, not the process-wide singleton the vulnerability scanner uses.
+    std::unique_ptr<SocketDBWrapper> m_wdb;
     // std::shared_ptr<EventDispatcher> m_eventFimInventoryDispatcher; // DISABLED: FIM events are no longer processed.
 
     void initInventoryDeltasSubscription();

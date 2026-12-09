@@ -32,6 +32,7 @@ All notable changes to this project will be documented in this file.
 - Fixed commands run with a timeout, such as those of the `command` module, being stopped early or running past their timeout when the system clock was changed while they ran. On Linux, the timeout no longer follows changes to the system clock. ([#42016](https://github.com/wazuh/wazuh/pull/42016))
 - Fixed `wazuh-clusterd` logging the duration of the Agent-info sync on workers and of the Agent-groups send on the master shifted by the offset of the local time zone when the node was not in UTC, such as `Finished in 3600.010s` for a task that took milliseconds in UTC+1. ([#42066](https://github.com/wazuh/wazuh/pull/42066))
 - Fixed the pre-decoder reading past the end of a syslog line that ends at the closing bracket of its `[ID n facility.severity]` tag, and dropping the first character of the log when no space follows the tag. ([#42158](https://github.com/wazuh/wazuh/pull/42158))
+- Fixed the inventory indices losing part of an agent's inventory when the local mirror of the cluster node serving the agent lacked items that its wazuh-db held. The node no longer deletes the documents of those items when it reconciles the index with its mirror, and if they are still missing at the next synchronization of the agent, it asks the agent to send that inventory again. ([#41973](https://github.com/wazuh/wazuh/pull/41973))
 
 #### Changed
 
