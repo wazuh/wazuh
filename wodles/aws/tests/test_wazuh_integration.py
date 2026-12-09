@@ -12,7 +12,7 @@ import sys
 import zipfile
 import zlib
 from datetime import datetime, timedelta, timezone
-from json import dumps
+from json import dumps, loads
 from unittest.mock import MagicMock, patch, call
 
 import pytest
@@ -99,6 +99,17 @@ def test_wazuh_integration_event_should_be_skipped(discard_field, discard_regex,
     integration = utils.get_mocked_wazuh_integration(discard_field=discard_field, discard_regex=discard_regex)
 
     assert bool(integration.event_should_be_skipped(event)) is expected
+
+
+@pytest.mark.parametrize('discard_field, event', [
+    ('source', loads('[' * 1000 + ']' * 1000)),
+    ('detail.source', {'detail': loads('[' * 1000 + ']' * 1000)}),
+], ids=['top-level', 'nested-field'])
+def test_wazuh_integration_event_should_be_skipped_keeps_events_too_deep_to_check(discard_field, event):
+    """Test 'event_should_be_skipped' keeps an event nested too deeply to check the discard field instead of raising."""
+    integration = utils.get_mocked_wazuh_integration(discard_field=discard_field, discard_regex='^drop')
+
+    assert integration.event_should_be_skipped(event) is False
 
 
 @patch('wazuh_integration.config')
