@@ -757,6 +757,41 @@ TEST(UsersProviderTest, CollectKeepsTheLocalSetWhenALocalLineIsLong)
     EXPECT_EQ(result[3]["is_remote"], 1);
 }
 
+// A local line larger than the buffer cap still ends the read before the end of the file, so the
+// partial set is discarded and every account, the directory one included, is reported local.
+TEST(UsersProviderTest, CollectReportsEveryAccountLocalWhenALocalLineExceedsTheCap)
+{
+    auto mockPasswd = std::make_shared<MockPasswdWrapper>();
+    auto mockSys = std::make_shared<MockSystemWrapper>();
+
+    FILE* mockFile = reinterpret_cast<FILE*>(0x1234);
+    EXPECT_CALL(*mockSys, fopen(::testing::StrEq("/etc/passwd"), ::testing::StrEq("r")))
+    .WillOnce(::testing::Return(mockFile));
+    EXPECT_CALL(*mockSys, fclose(mockFile)).WillOnce(::testing::Return(0));
+
+    auto localRows = std::make_shared<PasswdRows>();
+    localRows->rows = {makePwd("root", 0), makePwd("qa_huge", 1002), makePwd("qa_after", 1003)};
+    localRows->needs = {0, 64 * 1024 * 1024};
+
+    auto nssRows = std::make_shared<PasswdRows>();
+    nssRows->rows = {makePwd("root", 0), makePwd("bob", 200001)};
+
+    EXPECT_CALL(*mockPasswd, fgetpwent_r(mockFile, ::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke(serveFgetpwent(localRows)));
+
+    EXPECT_CALL(*mockPasswd, setpwent()).Times(1);
+    EXPECT_CALL(*mockPasswd, endpwent()).Times(1);
+    EXPECT_CALL(*mockPasswd, getpwent_r(::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke(serveGetpwent(nssRows)));
+
+    UsersProvider provider(mockPasswd, mockSys);
+    auto result = provider.collect();
+
+    ASSERT_EQ(result.size(), static_cast<size_t>(2));
+    EXPECT_EQ(result[0]["is_remote"], 0);
+    EXPECT_EQ(result[1]["is_remote"], 0) << "bob is a directory account, reported local once the set is discarded";
+}
+
 // Growing the buffer can fail to allocate; the exception still closes /etc/passwd.
 TEST(UsersProviderTest, CollectLocalClosesThePasswdFileWhenAReadThrows)
 {
