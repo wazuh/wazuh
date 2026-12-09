@@ -156,8 +156,15 @@ void RSyncImplementation::registerSyncId(const RSYNC_HANDLE handle,
 
     const auto registerCallback
     {
-        [spDBSyncWrapper, syncConfiguration, callbackWrapper, handle] (const SyncInputData & syncData)
+        [spDBSyncWrapper, syncConfiguration, callbackWrapper, handle, messageHeaderID] (const SyncInputData & syncData)
         {
+            // Releasing the context unregisters the component before it drains the queue. The requests still queued
+            // then would be answered to no one, so they are dropped instead of being computed.
+            if (!RSyncImplementation::instance().isComponentRegistered(messageHeaderID))
+            {
+                return;
+            }
+
             try
             {
                 m_synchronizationController.checkId(handle, syncConfiguration.at("table"), syncData.id);
@@ -183,8 +190,9 @@ void RSyncImplementation::registerSyncId(const RSYNC_HANDLE handle,
         }
     };
 
-    ctx->m_msgDispatcher->addCallback(messageHeaderID, registerCallback);
+    // Registered before the callback is added, so that no request reaching the callback is dropped as unregistered.
     m_registrationController.initComponentByHandle(handle, messageHeaderID);
+    ctx->m_msgDispatcher->addCallback(messageHeaderID, registerCallback);
 }
 
 
