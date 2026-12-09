@@ -23,7 +23,7 @@ import botocore
 MAX_RECORD_RETENTION = 500
 DB_DATE_FORMAT = "%Y%m%d"
 DEFAULT_DATABASE_NAME = "s3_cloudtrail"
-# Marker of the first fetch of each prefix, the rewound marker never goes before it
+# Marker of the first fetch of each prefix, the rewound marker never goes before the day before it
 START_MARKER_TABLE = "start_marker"
 # Date of the folder or name right after the full prefix of a key, as the markers are built, with the separator of
 # each bucket type. The month and day have two digits, or a key such as 2026/9/9/ would sort after the logs of the
@@ -855,7 +855,11 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
     def iter_bucket(self, account_id, regions):
         self.init_db(self.sql_create_table.format(table_name=self.db_table_name))
         if self.rewinds_marker:
-            self.db_cursor.execute(self.sql_create_start_marker_table)
+            try:
+                self.db_cursor.execute(self.sql_create_start_marker_table)
+            except Exception as e:
+                aws_tools.error("Unable to create SQLite DB: {}".format(e))
+                sys.exit(6)
         self.iter_regions_and_accounts(account_id, regions)
         self.db_connector.commit()
         self.db_cursor.execute(self.sql_db_optimize)

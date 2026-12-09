@@ -735,6 +735,21 @@ def test_aws_bucket_iter_bucket(mock_init, mock_iter):
 
 @patch('aws_bucket.AWSBucket.iter_regions_and_accounts')
 @patch('aws_bucket.AWSBucket.init_db')
+def test_aws_bucket_iter_bucket_exits_when_the_start_marker_table_cannot_be_created(mock_init, mock_iter):
+    """Test 'iter_bucket' exits with the expected code when the start marker table cannot be created."""
+    bucket = utils.get_mocked_aws_bucket()
+    bucket.db_connector = MagicMock()
+    bucket.db_cursor = MagicMock()
+    bucket.db_cursor.execute.side_effect = sqlite3.OperationalError('attempt to write a readonly database')
+
+    with pytest.raises(SystemExit) as e:
+        bucket.iter_bucket(utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
+    assert e.value.code == utils.UNABLE_TO_CREATE_DB
+    mock_iter.assert_not_called()
+
+
+@patch('aws_bucket.AWSBucket.iter_regions_and_accounts')
+@patch('aws_bucket.AWSBucket.init_db')
 def test_aws_bucket_iter_bucket_without_rewind_does_not_create_the_start_marker_table(mock_init, mock_iter):
     """Test 'iter_bucket' does not create the start marker table for a bucket whose marker is not rewound."""
     bucket = utils.get_mocked_aws_bucket()
