@@ -5478,8 +5478,19 @@ static void test_wm_ms_graph_ensure_valid_token_token_renewal_failed(void **stat
     os_free(auth.access_token);
 }
 
+void test_audit_relationship_filter_selection(void **state) {
+    (void)state;
+    assert_true(wm_ms_graph_is_provisioning("auditLogs", "provisioning"));
+    assert_false(wm_ms_graph_is_provisioning("auditLogs", "directoryAudits"));
+    assert_false(wm_ms_graph_is_provisioning("other", "provisioning"));
+    assert_true(wm_ms_graph_is_directory_audit("auditLogs", "directoryAudits"));
+    assert_false(wm_ms_graph_is_directory_audit("auditLogs", "signIns"));
+    assert_false(wm_ms_graph_is_directory_audit("other", "directoryAudits"));
+}
+
 int main(void) {
     const struct CMUnitTest tests_without_startup[] = {
+        cmocka_unit_test(test_audit_relationship_filter_selection),
         cmocka_unit_test(test_cleanup),
         cmocka_unit_test_setup_teardown(test_bad_tag, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_empty_module, setup_test_read, teardown_test_read),
