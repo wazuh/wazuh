@@ -40,9 +40,14 @@
 static wmodule *ms_graph_module;
 static OS_XML *lxml;
 static bool use_real_gmtime_for_filter_test;
+static time_t filter_test_seen[2];
+static size_t filter_test_seen_count;
 
 unsigned int __wrap_gmtime_r(const time_t *t, struct tm *tm) {
     if (use_real_gmtime_for_filter_test) {
+        if (filter_test_seen_count < 2) {
+            filter_test_seen[filter_test_seen_count++] = *t;
+        }
         struct tm *value = gmtime(t);
         if (!value) {
             return 0;
@@ -5502,10 +5507,19 @@ void test_provisioning_filter_window_boundary(void **state) {
     char provisioning[WM_MS_GRAPH_TIMESTAMP_SIZE_80] = {0};
     char ordinary[WM_MS_GRAPH_TIMESTAMP_SIZE_80] = {0};
     // 2026-01-01T00:00:00Z: exercise both an exact second and a year boundary.
+    filter_test_seen_count = 0;
+    // strftime is wrapped by the existing Wazuh test harness.
+    will_return(__wrap_strftime, "2025-12-31T23:59:59.9999999Z");
+    will_return(__wrap_strftime, 28);
+    will_return(__wrap_strftime, "2026-01-01T00:00:00Z");
+    will_return(__wrap_strftime, 20);
     use_real_gmtime_for_filter_test = true;
     wm_ms_graph_format_start_time((time_t)1767225600, true, provisioning, sizeof(provisioning));
     wm_ms_graph_format_start_time((time_t)1767225600, false, ordinary, sizeof(ordinary));
     use_real_gmtime_for_filter_test = false;
+    assert_int_equal(filter_test_seen_count, 2);
+    assert_int_equal(filter_test_seen[0], (time_t)1767225599);
+    assert_int_equal(filter_test_seen[1], (time_t)1767225600);
     assert_string_equal(provisioning, "2025-12-31T23:59:59.9999999Z");
     assert_string_equal(ordinary, "2026-01-01T00:00:00Z");
     assert_non_null(strstr(WM_MS_GRAPH_API_URL_FILTER_PROVISIONING_DATE, "activityDateTime+gt+%s"));
