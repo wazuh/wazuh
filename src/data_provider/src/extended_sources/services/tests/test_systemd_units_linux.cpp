@@ -38,6 +38,15 @@ using ::testing::SetArgReferee;
 class MockDBusWrapper : public IDBusWrapper
 {
     public:
+        MockDBusWrapper()
+        {
+            // Like dbus_error_init: the provider reads err.name when the bus call fails.
+            ON_CALL(*this, error_init(::testing::_)).WillByDefault([](DBusError * err)
+            {
+                *err = DBusError {};
+            });
+        }
+
         MOCK_METHOD(void, error_init, (DBusError*), (override));
         MOCK_METHOD(bool, error_is_set, (const DBusError*), (override));
         MOCK_METHOD(void, error_free, (DBusError*), (override));

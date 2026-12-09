@@ -9,6 +9,7 @@
 
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
+#include "integrity_progress_printer.hpp"
 
 #include "ipersistent_queue_storage.hpp"
 #include "persistent_queue.hpp"
