@@ -218,10 +218,16 @@ role is reserved and cannot be edited).
 ### Asset example
 
 An output that writes to a data stream of its own; `wazuh-events-v5-${wazuh.integration.category}-custom` must be
-prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)):
+prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)).
+The `enabled` key is required in every output file: a file without it does not build, and then no output of that
+space is loaded. The configuration checks do not build the outputs, so the manager starts, logs
+`[CM::Sync] Failed to sync namespace in route for space '<space>': … Resource is missing the 'enabled' field` in
+`logs/wazuh-manager.log`, and discards the events of that space until the file is fixed and the manager restarted.
+After adding or changing an output file, look for that line:
 
 ```yaml
 name: output/custom-indexer/0
+enabled: true
 
 metadata:
   module: wazuh
