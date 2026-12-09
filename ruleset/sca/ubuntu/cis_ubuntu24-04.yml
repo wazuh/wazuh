@@ -3260,8 +3260,8 @@ checks:
           - "Exfiltration over USB"
     condition: all
     rules:
-      - 'd:/etc/dconf/db/local.d/locks -> r:. -> r:^org/gnome/desktop/media-handling/automount'
-      - 'd:/etc/dconf/db/local.d/locks -> r:. -> r:^org/gnome/desktop/media-handling/automount-open'
+      - 'd:/etc/dconf/db/local.d/locks -> r:. -> r:^/org/gnome/desktop/media-handling/automount'
+      - 'd:/etc/dconf/db/local.d/locks -> r:. -> r:^/org/gnome/desktop/media-handling/automount-open'
 
   # 1.7.8 Ensure GDM autorun-never is enabled. (Automated)
   - id: 35558
@@ -5751,12 +5751,10 @@ checks:
         name:
           - "Exfiltration Over Unencrypted Non-C2 Protocol"
           - "Credentials In Files"
-    condition: all
+    condition: any
     rules:
-      - "f:/etc/at.allow"
-      - 'c:stat -Lc "%a" /etc/at.allow -> r:640|600|400'
-      - 'c:stat -Lc "%U %G" /etc/at.allow -> r:^root root$|^root daemon$'
-      - "c:dpkg-query -s at -> r:Status: install ok installed"
+      - "not c:dpkg-query -s at -> r:install ok installed"
+      - 'c:stat -Lc "%a %U %G" /etc/at.allow -> r:^(640|600|400) (root root|root daemon)$'
 
   # 3.1.1 Ensure IPv6 status is identified. (Manual) - Not Implemented
 
@@ -10493,7 +10491,7 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - 'f:/etc/pam.d/common-password -> !r:^# && r:password\s*\t*required\s*\t*pam_pwhistory\.so && n:remember\s*\t*=\s*\t*(\d+) compare >= 5'
+      - 'f:/etc/pam.d/common-password -> !r:^# && r:password\s*\t*(required|requisite)\s*\t*pam_pwhistory\.so && n:remember\s*\t*=\s*\t*(\d+) compare >= 5'
       - 'f:/etc/pam.d/common-password -> !r:^# && r:password && r:success && r:default\s*=\s*ignore && r:pam_unix\.so && r:use_authtok'
 
   # 5.3.3.1.1 Ensure password failed attempts lockout is configured. (Automated)
