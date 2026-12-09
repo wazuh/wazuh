@@ -11992,7 +11992,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.rules\" -o -name \"*.conf\" \\) -exec stat -Lc \"%U\" {} + -> !r:root|\\s*"
+      - "c:find /etc/audit/ -type f \\( -name \"*.rules\" -o -name \"*.conf\" \\) -exec stat -Lc \"%U\" {} + -> r:(?-i)^(?!root$)\\S+$"
 
   # 6.3.4.7 Ensure audit configuration files group owner is configured. (Automated)
   - id: 28609
@@ -12054,7 +12054,7 @@ checks:
           - "Credentials In Files"
     condition: none
     rules:
-      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%U\" {} + -> !r:root|\\s*"
+      - "c:find /etc/audit/ -type f \\( -name \"*.conf\" -o -name \"*.rules\" \\) -exec stat -Lc \"%U\" {} + -> r:(?-i)^(?!root$)\\S+$"
 
   # 6.3.4.8 Ensure audit tools mode is configured. (Automated)
   - id: 28610
