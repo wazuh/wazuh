@@ -8,7 +8,7 @@ moved across. This does that, and checks the result.
 
 It implements the identity half of
 [Migrating a Wazuh manager from 4.x to 5.0](../../docs/guide/migration/manager-4x-to-5x.md). It does
-not touch the configuration: `ossec.conf` has no mechanical translation to `wazuh-manager.conf`, and
+not touch the configuration: `ossec.conf` has no mechanical translation to `wazuh-manager.yml`, and
 that guide covers it separately.
 
 Standard library only, so it runs on either host without installing anything: with the system

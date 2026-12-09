@@ -14,7 +14,8 @@ The following components should be included in your Wazuh manager backup strateg
 
 - **Configuration files**: `/etc/wazuh-manager/`
   - Outside the installation directory: a custom installation directory moves `/var/wazuh-manager` only, never the configuration
-  - `wazuh-manager.conf` - Main configuration file
+  - `wazuh-manager.yml` - Main configuration file
+  - `wazuh-manager.conf.deprecated_backup` - Present only after an upgrade from 5.0: the XML file that was converted to `wazuh-manager.yml`, kept unchanged and never read
   - `wazuh-manager-internal-options.conf` - Internal configuration overrides
 
 - **Agent keys**: `/etc/wazuh-manager/client.keys`
@@ -428,7 +429,7 @@ sudo sh -c 'cd /etc/wazuh-manager || exit 1
     for F in client.keys enrollment_tokens.json authd.pass; do
         [ -f "$F" ] && chown wazuh-manager:wazuh-manager "$F"
     done
-    chmod 660 client.keys wazuh-manager.conf'
+    chmod 660 client.keys wazuh-manager.yml'
 
 # Credentials: the manager's CA (with its private key), what it publishes and your
 # local.env are root's alone. The chown above handed them to the service group, and
@@ -602,8 +603,8 @@ sudo mkdir -p $BACKUP_DIR
 # Run as root, tar keeps their owners and modes. Optional entries are archived
 # only when present.
 sudo sh -c 'cd / || exit 1
-    P="etc/wazuh-manager/wazuh-manager.conf etc/wazuh-manager/wazuh-manager-internal-options.conf"
-    for E in certs ca export local.env; do
+    P="etc/wazuh-manager/wazuh-manager.yml etc/wazuh-manager/wazuh-manager-internal-options.conf"
+    for E in certs ca export local.env wazuh-manager.conf.deprecated_backup; do
         [ -e "etc/wazuh-manager/$E" ] && P="$P etc/wazuh-manager/$E"
     done
     tar -czf "$1/wazuh-worker-config.tar.gz" $P' sh "$BACKUP_DIR"
@@ -621,7 +622,7 @@ sudo chmod -R go-rwx $BACKUP_DIR
 #### Restore Master Node
 
 1. Follow the [full manager restore procedure](#full-manager-restore) with `BACKUP_DIR` set to the master backup directory. It produces the same `wazuh-etc.tar.gz`, `wazuh-state.tar.gz` and `db/` layout Step 3 expects.
-2. Verify the cluster configuration survived the configuration restore: `sudo grep -A10 "<cluster>" /etc/wazuh-manager/wazuh-manager.conf`
+2. Verify the cluster configuration survived the configuration restore: `sudo /var/wazuh-manager/bin/wazuh-manager-conf get cluster`
 3. Start the manager and verify cluster status: `sudo /var/wazuh-manager/bin/cluster_control -l`
 
 #### Restore Worker Node
@@ -649,7 +650,7 @@ sudo chown -R wazuh-manager:wazuh-manager /var/wazuh-manager/queue/keystore
 
 # The configuration and the certificates are root-owned and group-readable, as
 # the installer leaves them.
-sudo chown root:wazuh-manager /etc/wazuh-manager/wazuh-manager.conf \
+sudo chown root:wazuh-manager /etc/wazuh-manager/wazuh-manager.yml \
     /etc/wazuh-manager/wazuh-manager-internal-options.conf
 sudo sh -c 'cd /etc/wazuh-manager/certs || exit 1
     chown -R root:wazuh-manager . && chmod 750 . && chmod 640 *'
@@ -746,7 +747,7 @@ docker compose exec -u root wazuh.manager sh -c '
     for F in client.keys enrollment_tokens.json authd.pass; do
         [ -f "/etc/wazuh-manager/$F" ] && chown wazuh-manager:wazuh-manager "/etc/wazuh-manager/$F"
     done
-    chmod 660 /etc/wazuh-manager/wazuh-manager.conf
+    chmod 660 /etc/wazuh-manager/wazuh-manager.yml
     chown -R wazuh-manager:wazuh-manager \
         /var/wazuh-manager/queue/db \
         /var/wazuh-manager/queue/tasks \
@@ -979,7 +980,7 @@ sudo sh -c 'cd /etc/wazuh-manager || exit 1
     for F in client.keys enrollment_tokens.json authd.pass; do
         [ -f "$F" ] && chown wazuh-manager:wazuh-manager "$F"
     done
-    chmod 660 client.keys wazuh-manager.conf
+    chmod 660 client.keys wazuh-manager.yml
     chmod 750 certs && chmod 640 certs/*
     for D in ca export; do [ -d "$D" ] && chown -R root:root "$D" && chmod 700 "$D"; done
     [ -f local.env ] && chown root:root local.env && chmod 600 local.env
@@ -1046,7 +1047,7 @@ sudo systemctl start wazuh-manager
 
 ```bash
 # Verify cluster configuration
-sudo grep -A10 "<cluster>" /etc/wazuh-manager/wazuh-manager.conf
+sudo /var/wazuh-manager/bin/wazuh-manager-conf get cluster
 
 # Restart the manager (check first: a refused start would leave it down)
 sudo /var/wazuh-manager/bin/wazuh-manager-control check && sudo systemctl restart wazuh-manager
