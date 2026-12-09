@@ -8,6 +8,7 @@
  */
 
 #include "users_linux.hpp"
+#include "nss_buffer.hpp"
 #include "passwd_wrapper.hpp"
 #include "system_wrapper.hpp"
 
@@ -18,9 +19,6 @@
 #include <cstring>
 #include <sstream>
 #include <fstream>
-
-// Reasonable upper bound for getpw_r buffer
-constexpr size_t MAX_GETPW_R_BUF_SIZE = 16 * 1024;
 
 constexpr auto PASSWD_FILE_PATH {"/etc/passwd"};
 
@@ -64,9 +62,9 @@ size_t UsersProvider::passwdBufferSize() const
     // whereas a signed type would let -1 reach make_unique.
     size_t bufsize = m_sysWrapper->sysconf(_SC_GETPW_R_SIZE_MAX);
 
-    if (bufsize > MAX_GETPW_R_BUF_SIZE)
+    if (bufsize > NSS_BUF_START_SIZE)
     {
-        bufsize = MAX_GETPW_R_BUF_SIZE;
+        bufsize = NSS_BUF_START_SIZE;
     }
 
     return bufsize;
@@ -87,7 +85,7 @@ std::set<std::string> UsersProvider::collectLocalUsernames()
 
     // The upper bound rather than passwdBufferSize(): glibc's _SC_GETPW_R_SIZE_MAX is 1024, and one
     // longer line returns ERANGE, which discards the whole set (see below). A long GECOS triggers it.
-    constexpr size_t bufsize = MAX_GETPW_R_BUF_SIZE;
+    constexpr size_t bufsize = NSS_BUF_START_SIZE;
     auto buf = std::make_unique<char[]>(bufsize);
 
     struct passwd pwd;
