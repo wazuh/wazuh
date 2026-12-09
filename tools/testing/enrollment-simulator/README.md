@@ -12,8 +12,8 @@ registration counts as successful when the answer starts with `OSSEC K:`. It doe
 5.x path (`POST /enroll` on the HTTPS listener, port 1517). For that path, use the
 `enroll_https` step of [`tools/manager_benchmark`](../../manager_benchmark/README.md).
 
-Against a 5.x manager the legacy listener must be up (`<auth><legacy_enrollment>`, which follows
-`<remote><legacy><enabled>` when unset), and `<auth><use_password>` is `yes` by default (the schema
+Against a 5.x manager the legacy listener must be up (`auth.legacy_enrollment`, which follows
+`remote.legacy.enabled` when unset), and `auth.use_password` is `true` by default (the schema
 default, also written by the installer's configuration), so pass the password from
 `/etc/wazuh-manager/authd.pass` with `--password`. Every successful registration creates a real agent (random 12-character names);
 the simulator never deletes them, so remove them afterwards (for example through the server API's
@@ -90,7 +90,7 @@ The executable `enrollment-simulator` will be created in the `build/` directory.
 The `--password` option is optional. When it is omitted, requests drawn as "correct password" are
 sent without an `OSSEC PASS:` field. The `--incorrect-pass-ratio` share still sends
 `OSSEC PASS: wrongpass`, whether or not `--password` is given; set the ratio to `0` for a run with
-no password at all. Without `--password`, a manager with `<use_password>yes</use_password>` (the
+no password at all. Without `--password`, a manager with `auth.use_password: true` (the
 default) refuses every request.
 
 Unrecognized options are ignored, and a malformed number aborts with an exception. A completed run
@@ -198,14 +198,14 @@ When using `--csv-file`, detailed metrics are exported including:
 ## Troubleshooting
 
 ### SSL Connection Issues
-- Ensure wazuh-manager-authd is running and its legacy listener is enabled (`<auth><legacy_enrollment>`, or `<remote><legacy><enabled>` when it is unset)
+- Ensure wazuh-manager-authd is running and its legacy listener is enabled (`auth.legacy_enrollment`, or `remote.legacy.enabled` when it is unset)
 - Check firewall settings for the target port
 - Verify SSL certificate configuration (simulator uses `SSL_VERIFY_NONE` for testing)
 
 ### High Error Rates
 - Check `/var/wazuh-manager/logs/wazuh-manager.log` (lines tagged `wazuh-manager-authd`) for error details
 - Verify the correct password is configured
-- Repeated names (`--new-ratio` below 1.0) re-register a name this run already enrolled, so they go through authd's duplicate-name policy (`<auth><force>`): depending on it they replace the earlier agent or are refused
+- Repeated names (`--new-ratio` below 1.0) re-register a name this run already enrolled, so they go through authd's duplicate-name policy (`auth.force`): depending on it they replace the earlier agent or are refused
 - Ensure sufficient system resources on both client and server
 
 ### Performance Issues

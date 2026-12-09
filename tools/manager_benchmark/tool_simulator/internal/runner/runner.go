@@ -35,7 +35,7 @@ const (
 	BootstrapEnrollToken = "enroll-token"
 	// Bootstrap1515 is authd's legacy TCP listener, kept for comparing the two
 	// first-contact paths. It carries no credential, so it needs an authd opened
-	// with <use_password>no</use_password> (prepare_manager.sh --open-1515).
+	// with auth.use_password: false (prepare_manager.sh --open-1515).
 	Bootstrap1515 = "1515"
 )
 

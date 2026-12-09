@@ -318,7 +318,7 @@ Initializes the E2E environment by running these steps in order:
 
 1. **Package download** (skipped with `--certs-only`) — downloads the Wazuh Indexer and Dashboard `.deb` packages for this machine's architecture (`WAZUH_ARCH=amd64|arm64` overrides the detection) into `wazuh-indexer/` and `wazuh-dashboard/`, as `wazuh-indexer_5.0.0-latest.deb` and `wazuh-dashboard_5.0.0-latest.deb`. By default, package URLs are resolved from the staging nightly manifest (`WAZUH_5X_PRIMARY_MANIFEST_URL`), falling back to the nightly backup manifest (`WAZUH_5X_FALLBACK_MANIFEST_URL`) when a package is missing. Use `--from-wf` to download from the latest successful `main` runs of the indexer and dashboard package workflows instead.
 2. **Certificate generation** — runs `scripts/wazuh-certs-tool.sh -A -v -c scripts/wazuh-certs-tool.yml -o certs/` (see [wazuh-certs-tool.sh](#wazuh-certs-toolsh--wazuh-certs-toolyml)) and post-checks the result: the files the docker entrypoints and `wazuh_copy_certs.sh` copy by name exist, every leaf passes `openssl verify -CAfile certs/root-ca.pem`, and the SAN/EKU/KU/BC of the agent-listener leaf are printed. If `certs/` already exists the script prompts before replacing it (`--regen-certs` skips the prompt). The existing `certs/root-ca.pem` / `root-ca.key` are **reused** so the indexer/dashboard containers and the installed manager keep trusting the same CA; `--rotate-ca` issues a new CA instead, after which everything that trusted the old one must be redeployed (`docker compose down -v && docker compose up -d`, `sudo ./wazuh_copy_certs.sh`).
-3. **Manager listeners** — unless `--no-listeners` is given, and only when `/etc/wazuh-manager/wazuh-manager.conf` exists (a fixed path, whatever `WAZUH_MANAGER_HOME` says), replaces a `127.0.0.1` `<local_ip>` or `<bind_addr>` inside `<remote>` with `0.0.0.0` so containerised agents can reach the listeners (both already default to `0.0.0.0`; `<cluster>` is not touched), resets the file to `root:wazuh-manager 660`, and prints the restart command: the change applies on the next `wazuh-manager-control restart`.
+3. **Manager listeners** — unless `--no-listeners` is given, and only when `/etc/wazuh-manager/wazuh-manager.yml` exists (a fixed path, whatever `WAZUH_MANAGER_HOME` says), replaces a `127.0.0.1` `remote.legacy.local_ip` or `remote.https.bind_addr` with `0.0.0.0` so containerised agents can reach the listeners (both already default to `0.0.0.0`; `cluster` is not touched). The edited file replaces the configuration only once `wazuh-manager-conf validate` accepts it (comments in the file are not kept). The script then resets the file to `root:wazuh-manager 660` and prints the two values and the restart command: the change applies on the next `wazuh-manager-control restart`.
 4. **Credentials** — runs `wazuh_credentials.sh`, which creates `.credentials.env` when it is missing, also on `--certs-only` re-runs; see [e2e/README.md](e2e/README.md).
 5. **Logging** — all output is appended to `init.log` in the same directory.
 
@@ -336,7 +336,7 @@ cd e2e
 ./init.sh --from-wf
 ./init.sh --certs-only --regen-certs   # re-issue every leaf, keep the CA (VS Code task "E2E Scripts: [Manager] Regenerate certs (keep CA)")
 ./init.sh --certs-only --rotate-ca     # new CA: redeploy everything that trusts it afterwards
-./init.sh --certs-only --no-listeners  # certificates only; never edits /etc/wazuh-manager/wazuh-manager.conf
+./init.sh --certs-only --no-listeners  # certificates only; never edits /etc/wazuh-manager/wazuh-manager.yml
 ```
 
 VS Code tasks: "E2E Scripts: [Manager] Init setup (certs && pkg)" runs `./init.sh`; "E2E Scripts: [Manager] Up (reset & start containers)" runs `docker compose down -v && docker compose up -d`.
@@ -397,7 +397,7 @@ Deploys the certificates issued by `init.sh` into an existing wazuh-manager inst
 1. replaces the installation's CA: `/etc/wazuh-manager/ca/root-ca.pem` becomes the e2e CA's certificate (`root:root 644` in a `root:root 700` directory) and the installation's `ca/root-ca.key` is deleted, so this node can no longer issue pairs; `root-ca.key` of `e2e/certs/` is never copied;
 2. verifies the deployed files (`openssl verify`, an expiry check of `remoted.pem`);
 3. runs `bin/wazuh-manager-resolve-credentials --install` (which republishes the new CA in `export/ca.pem`) and `--check`;
-4. prints the `<remote><https>` certificate settings of `/etc/wazuh-manager/wazuh-manager.conf` for review — it **does not edit** the configuration: the defaults already point at `/etc/wazuh-manager/certs/remoted.pem`, `/etc/wazuh-manager/certs/remoted-key.pem` and `/etc/wazuh-manager/certs/root-ca.pem`.
+4. prints the effective `remote.https` certificate settings of `/etc/wazuh-manager/wazuh-manager.yml` (`certificate`, `key`, `ca_certificate`, read with `wazuh-manager-conf get`) for review — it **does not edit** the configuration: the defaults already point at `/etc/wazuh-manager/certs/remoted.pem`, `/etc/wazuh-manager/certs/remoted-key.pem` and `/etc/wazuh-manager/certs/root-ca.pem`.
 
 Which files a manager needs and how the start checks them: [Provision certificates](../../docs/dev/run-sources.md#provision-certificates) and [Credentials](../../docs/ref/getting-started/credentials.md).
 

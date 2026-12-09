@@ -174,7 +174,7 @@ def main():
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default=DEFAULT_URL, help="Base URL of the HTTPS listener.")
     parser.add_argument("--global-prefix", default=DEFAULT_GLOBAL_PREFIX,
-                        help="<remote><https><global_prefix> of the manager under test.")
+                        help="remote.https.global_prefix of the manager under test.")
     parser.add_argument("--auth-sock", default=DEFAULT_AUTH_SOCK, help="authd's local socket.")
     parser.add_argument("--password-file", default=DEFAULT_PASSWORD_FILE,
                         help="File holding the shared enrollment password.")
