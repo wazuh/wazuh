@@ -1,21 +1,23 @@
-# Migrating Manager Configuration to Wazuh 5.0
+# Migrating Manager Configuration to Wazuh 5.x
 
-Wazuh 5.0 introduces breaking changes to the manager configuration that require manual migration. **There is no in-place upgrade path from a 4.x manager to 5.0.** You must uninstall the 4.x manager, perform a fresh Wazuh 5.0 installation, and then restore your customizations from a pre-migration backup.
+Wazuh 5.x introduces breaking changes to the manager configuration that require manual migration from 4.x. **There is no in-place upgrade path from a 4.x manager to 5.x.** You must uninstall the 4.x manager, perform a fresh Wazuh 5.x installation, and then restore your customizations from a pre-migration backup.
+
+Within 5.x, the manager configuration file changed format: 5.0 reads the XML file `wazuh-manager.conf`, and 5.1 reads the YAML file `wazuh-manager.yml`. An upgrade from 5.0 converts the file for you; see [Upgrading from 5.0](#upgrading-from-50-wazuh-managerconf--wazuh-manageryml).
 
 This guide covers the four configuration files that changed between versions:
 
-- [`ossec.conf`](#ossecconf--wazuh-managerconf) → `wazuh-manager.conf`
+- [`ossec.conf`](#ossecconf--wazuh-manageryml) → `wazuh-manager.yml`
 - [`internal_options.conf`](#internal_optionsconf--wazuh-manager-internal-optionsconf) → `wazuh-manager-internal-options.conf`
 - [`api.yaml`](#apiyaml)
 - [`cluster.json`](#clusterjson)
 
 ## Migration overview
 
-| Area | 4.x | 5.0 |
+| Area | 4.x | 5.x |
 |------|-----|-----|
 | Installation path | `/var/ossec/` | `/var/wazuh-manager/` |
-| Main configuration file | `etc/ossec.conf` | `/etc/wazuh-manager/wazuh-manager.conf` |
-| Root XML element | `<ossec_config>` | `<wazuh_config>` |
+| Main configuration file | `etc/ossec.conf` | `/etc/wazuh-manager/wazuh-manager.yml` (5.0: `/etc/wazuh-manager/wazuh-manager.conf`) |
+| Format | XML, root element `<ossec_config>` | YAML, one top-level key per section (5.0: XML, root element `<wazuh_config>`) |
 | Internal options file | `etc/internal_options.conf` + `etc/local_internal_options.conf` | `/etc/wazuh-manager/wazuh-manager-internal-options.conf` |
 | System user / group | `wazuh` | `wazuh-manager` |
 | Manager log file | `logs/ossec.log` | `logs/wazuh-manager.log` |
@@ -24,76 +26,147 @@ This guide covers the four configuration files that changed between versions:
 ## Where this fits
 
 This page is Step 4 of [Manager migration from 4.x to 5.0](manager-4x-to-5x.md), which backs up the 4.x
-files (`ossec.conf`, `local_internal_options.conf`, `api.yaml`), uninstalls 4.x and installs 5.0. The 5.0
-installation generates its own `wazuh-manager.conf` (and ships `api.yaml` and
+files (`ossec.conf`, `local_internal_options.conf`, `api.yaml`), uninstalls 4.x and installs 5.x. The 5.x
+installation generates its own `wazuh-manager.yml` (and ships `api.yaml` and
 `wazuh-manager-internal-options.conf` as comment-only templates). Do not copy the 4.x files over them: use
-the backed-up files as a reference and apply your customizations to the 5.0 files, section by section as
+the backed-up files as a reference and apply your customizations to the 5.x files, section by section as
 described below, then check the result with `/var/wazuh-manager/bin/wazuh-manager-conf validate` before
 starting the manager.
 
+## Upgrading from 5.0: `wazuh-manager.conf` → `wazuh-manager.yml`
+
+A 5.0 manager is upgraded in place, like any other 5.x upgrade (see [Upgrade](../../ref/upgrade.md)). The
+packages (DEB and RPM) and `install.sh` convert the XML `wazuh-manager.conf` to `wazuh-manager.yml` on their own:
+
+1. **Before anything is stopped**, they check that the XML file can be converted. An invalid file aborts the
+   upgrade, and the 5.0 manager keeps running with nothing changed. Fix the problems the upgrade prints, then
+   run it again.
+2. **After the configuration directory is restored**, they run
+   `/var/wazuh-manager/bin/wazuh-manager-conf migrate-to-yml --replace`. It writes
+   `/etc/wazuh-manager/wazuh-manager.yml` with the original's owner and mode, and renames the original to
+   `wazuh-manager.conf.deprecated_backup`. That file is kept for reference; nothing reads it.
+3. **If the conversion fails**, no file changes and the manager is not started. The upgrade prints the
+   commands that finish the job once the problem is fixed.
+
+The YAML holds only the options your file sets, in the same order, with every string in double quotes and
+booleans as `true`/`false`. The comments of the XML file are not carried over. The conversion reads its own
+output back and refuses to write anything that would not give exactly the same configuration. A value that
+is not valid UTF-8 (a Latin-1 byte in a path, for example) is refused: re-encode the file as UTF-8 first.
+
+To preview the result, or to convert a copy kept elsewhere, run the same command by hand:
+
+```bash
+# Print the YAML the upgrade would write
+sudo /var/wazuh-manager/bin/wazuh-manager-conf migrate-to-yml
+# Write it to a new file instead (never over an existing one)
+sudo /var/wazuh-manager/bin/wazuh-manager-conf -f /path/to/wazuh-manager.conf -o /tmp/wazuh-manager.yml migrate-to-yml
+# Only check that the file converts
+sudo /var/wazuh-manager/bin/wazuh-manager-conf migrate-to-yml --check
+```
+
+`--replace` publishes the new file with a hard link, so `/etc/wazuh-manager` must be on a file system that
+supports them. A conversion interrupted between its two steps (the process killed) can leave a temporary
+`.wazuh-manager.yml.XXXXXX` file in `/etc/wazuh-manager`, with a mode no wider than the original's; nothing
+removes it, so delete it by hand.
+
+What changes when you edit the configuration after the upgrade (the full list is in
+[YAML rules](../../ref/configuration/manager/README.md#yaml-rules)):
+
+- **Booleans are `true` and `false`.** `yes` and `no` are strings in YAML and are refused.
+- **Quoting decides the type.** `port: 1514` is a number and `port: "1514"` a string, which is refused; write
+  durations and sizes either way (`interval: 300`, `interval: "5m"`). Quote any value YAML would read as
+  another type, such as a 32-digit `cluster.key`.
+- **Enumerated values use the schema's spelling.** `protocol: ["tcp"]` is valid and `TCP` is refused. 5.0's
+  XML accepted any case; the converted file already uses the right spelling.
+- **Lists are YAML sequences.** `<hosts><host>…</host></hosts>` becomes `hosts:` followed by `- "…"` items,
+  and a comma-separated `<protocol>tcp,udp</protocol>` becomes `protocol: ["tcp", "udp"]`.
+- **Some YAML features are refused**: anchors and aliases, merge keys, tags, a second document, and
+  directives other than `%YAML 1.2`. Duplicate keys and keys that are not strings are reported on their
+  pointer.
+- **The Server API exchanges YAML**: `PUT /cluster/{node_id}/configuration` takes `application/yaml` or
+  `application/octet-stream` and refuses `application/xml`, and `GET …?raw=true` returns the YAML file.
+
 ---
 
-## `ossec.conf` → `wazuh-manager.conf`
+## `ossec.conf` → `wazuh-manager.yml`
 
-The main configuration file is renamed and its XML root element changed. Several sections that were manager-side in 4.x have been removed; their functionality either moved to the agent, was replaced by a new subsystem, or was deprecated.
+The main configuration file is renamed and its format changed from XML to YAML. Several sections that were
+manager-side in 4.x have been removed; their functionality either moved to the agent, was replaced by a new
+subsystem, or was deprecated.
 
-### Root element
+### From XML to YAML
 
-Replace `<ossec_config>` with `<wazuh_config>` throughout the file.
+Each top-level element of `<ossec_config>` that 5.x still knows becomes a top-level key of
+`wazuh-manager.yml`; nested elements become nested keys, a repeated or comma-separated value becomes a list,
+and `yes`/`no` become `true`/`false`. `migrate-to-yml` converts only a 5.0 `wazuh-manager.conf` (root `<wazuh_config>`) and refuses a 4.x
+`ossec.conf`: rewrite your customizations by hand, section by section, as shown below.
 
 **4.x:**
 ```xml
 <ossec_config>
-  ...
+  <global>
+    <agents_disconnection_time>15m</agents_disconnection_time>
+  </global>
+  <remote>
+    <port>1514</port>
+    <protocol>tcp</protocol>
+  </remote>
 </ossec_config>
 ```
 
-**5.0:**
-```xml
-<wazuh_config>
-  ...
-</wazuh_config>
+**5.x:**
+```yaml
+global:
+  agents_disconnection_time: "15m"
+remote:
+  legacy:
+    port: 1514
+    protocol:
+      - "tcp"
 ```
 
-### Strict XML
+### Validation
 
-5.0 parses `wazuh-manager.conf` as **well-formed XML** validated against a JSON Schema
-(`/etc/wazuh-manager/wazuh-manager.schema.json`; `bin/wazuh-manager-conf validate` reports the verdict the
-daemons apply to the file, durations and sizes included; `bin/wazuh-manager-control check` adds the credential
-check and every daemon's own `-t`, which is everything a start checks). Constructs the 4.x parser tolerated are now rejected at startup, each reported as
-`(1244): Invalid configuration at '<pointer or file>': <detail>`:
+5.x validates `wazuh-manager.yml` against a JSON Schema (`/etc/wazuh-manager/wazuh-manager.schema.json`;
+`bin/wazuh-manager-conf validate` reports the verdict the daemons apply to the file, durations and sizes
+included; `bin/wazuh-manager-control check` adds the credential check and every daemon's own `-t`, which is
+everything a start checks). Constructs the 4.x parser tolerated are now rejected at startup, each reported as
+`(1244): Invalid configuration at '<pointer>': <detail>`:
 
-- **A single root.** Multiple sibling `<wazuh_config>` blocks are no longer merged — keep one root.
-- **No raw `&` or `<` in values.** Escape them as `&amp;` and `&lt;`. XML entities are now **decoded**:
-  a value written `&amp;` reaches the daemons as `&` (4.x delivered the literal `&amp;`).
-- **`<!-- -->` comments only.** The legacy `<! ... !>` comment form is a syntax error, and `--` inside
-  a comment is rejected.
-- **No `<var>` definitions** (they had no effect on the manager's own configuration in 4.x).
+- **The YAML rules apply** — see [YAML rules](../../ref/configuration/manager/README.md#yaml-rules) for typing,
+  quoting and the constructs the file may not use.
 - **Unknown options are fatal**, reported with their JSON pointer
-  (`/remote/connection: unknown option`), as are duplicated elements the schema declares unique.
-- **Booleans are `yes`/`no`**, checked strictly; numbers must be digits; every option is typed by the
-  schema (see the [generated reference](../../ref/configuration/manager/reference.md)).
+  (`/remote/connection: unknown option`), and so is a key repeated in the same section.
+- **Every option is typed by the schema** (see the
+  [generated reference](../../ref/configuration/manager/reference.md)).
 - **Durations and sizes are bounded.** A size is at least one byte in any unit (`0K` is refused), a
   duration or size has at most as many digits as its unit allows (a duration at most 999999999 seconds:
-  9 digits in seconds, 7 in minutes, 5 in hours, 4 in days, 3 in weeks), and `<remote><legacy><rids_closing_time>`
-  is at least 1 second — 4.x fell back to its default on `0`, 5.0 refuses it.
-- **Addresses are checked.** `<cluster><bind_addr>` must be a host name or an IP address, and every
-  `<indexer><hosts><host>` an `http://` or `https://` URL that names a host (an IPv6 address in brackets).
-- **`<cluster>` and `<indexer>` are required sections**, and `<cluster><key>` and `<indexer><hosts>`
+  9 digits in seconds, 7 in minutes, 5 in hours, 4 in days, 3 in weeks), and `remote.legacy.rids_closing_time`
+  is at least 1 second — 4.x fell back to its default on `0`, 5.x refuses it.
+- **Addresses are checked.** `cluster.bind_addr` must be a host name or an IP address, and every
+  `indexer.hosts` entry an `http://` or `https://` URL that names a host (an IPv6 address in brackets).
+- **`cluster` and `indexer` are required sections**, and `cluster.key` and `indexer.hosts`
   cannot be omitted within them: every manager runs as a cluster node and needs at least one indexer
   host to start `wazuh-manager-analysisd` (the installer always generates both). The 4.x
-  `<cluster><disabled>` option is gone — see [`<cluster>` section](#cluster-section).
+  `<cluster><disabled>` option is gone — see [`cluster` section](#cluster-section).
 - The **minimal valid document** is
-  `<wazuh_config><cluster><key>...32 alphanumeric...</key></cluster><indexer><hosts><host>scheme://host:port</host></hosts></indexer></wazuh_config>`:
+
+  ```yaml
+  cluster:
+    key: "...32 alphanumeric..."
+  indexer:
+    hosts:
+      - "scheme://host:port"
+  ```
+
   every other option then takes its schema default (`bin/wazuh-manager-conf dump` prints the resulting
-  effective document). A genuinely empty (zero-byte) file is NOT valid — it is rejected as malformed
-  XML at startup.
+  effective document). An empty file is NOT valid: it has neither required section.
 
-### `<global>` section
+### `global` section
 
-In 5.0 the `<global>` parser accepts exactly one element: `<agents_disconnection_time>`. **Every other element causes a startup error.** Remove all email, logging, and alert options before starting the manager.
+In 5.x the `global` section accepts exactly one option: `agents_disconnection_time`. **Every other option causes a startup error.** Leave all 4.x email, logging, and alert options out.
 
-**4.x options that must be removed (cause startup error in 5.0):**
+**4.x options that must not be carried over (startup error in 5.x):**
 
 | Option | Notes |
 |--------|-------|
@@ -108,7 +181,7 @@ In 5.0 the `<global>` parser accepts exactly one element: `<agents_disconnection
 | `<email_maxperhour>` | Email functionality removed |
 | `<email_log_source>` | Email functionality removed |
 | `<update_check>` | Removed |
-| `<agents_disconnection_alert_time>` | Removed; no replacement. In 4.x it delayed the agent-disconnection *alert*; 5.0 raises no such alert. Agents are still marked `disconnected` after `<agents_disconnection_time>` |
+| `<agents_disconnection_alert_time>` | Removed; no replacement. In 4.x it delayed the agent-disconnection *alert*; 5.x raises no such alert. Agents are still marked `disconnected` after `global.agents_disconnection_time` |
 
 **4.x:**
 ```xml
@@ -133,38 +206,37 @@ In 5.0 the `<global>` parser accepts exactly one element: `<agents_disconnection
 </alerts>
 ```
 
-**5.0:**
-```xml
-<global>
-  <agents_disconnection_time>15m</agents_disconnection_time>
-</global>
+**5.x:**
+```yaml
+global:
+  agents_disconnection_time: "15m"
 ```
 
 > [!IMPORTANT]
-> Remove the second `<global>` block that 4.x configurations used for active-response whitelisting
-> (`<white_list>`). 5.0 rejects it at startup: a repeated section is reported as
-> `(1244): Invalid configuration at '/global': duplicate element <global>`, and `<white_list>` is not
-> a 5.0 option either. Its replacement is `<allowlist>` in the `<active-response>` block of each
+> Do not carry over the second `<global>` block that 4.x configurations used for active-response
+> whitelisting (`<white_list>`). `white_list` is not a 5.x option, and a second `global` key in
+> `wazuh-manager.yml` is refused as a duplicate key
+> (`(1244): Invalid configuration at '/global': duplicate key 'global' (lines A and B)`). Its replacement is `<allowlist>` in the `<active-response>` block of each
 > agent's `ossec.conf`; the manager and loopback are always protected. See
 > [Active Response configuration](../../ref/modules/active-response/configuration.md#allowlist).
 
-### `<remote>` section
+### `remote` section
 
-The `<connection>`, `<allowed-ips>`, and `<denied-ips>` elements have been removed. Leaving any of
-them in the configuration **causes a startup error** in 5.0. All agent-manager communication uses
+The 4.x `<connection>`, `<allowed-ips>`, and `<denied-ips>` options have been removed. Carrying any of
+them over **causes a startup error** in 5.x. All agent-manager communication uses
 the secure protocol by default.
 
-In addition, `<remote>`'s options are now grouped under nested blocks: the classic TCP/UDP listener
+In addition, the `remote` options are now grouped under nested sections: the classic TCP/UDP listener
 options (`port`, `protocol`, `queue_size`, `ipv6`, `local_ip`, `rids_closing_time`,
-`connection_overtake_time`) move under a new `<legacy>` block, and a new `<https>` block configures
+`connection_overtake_time`) move under a new `legacy` section, and a new `https` section configures
 the RESTinio-based HTTPS listener (see
 [Remoted Configuration Reference](../../ref/modules/remoted/configuration.md#https-configuration)).
-`<agents>` is unchanged. Options placed directly under `<remote>` (the pre-5.0 flat layout) are
+`agents` is unchanged. Options placed directly under `remote` (the 4.x flat layout) are
 rejected and the manager will not start; there is no automatic migration.
 
-> `local_ip` keeps its 4.x effective default: an absent `<local_ip>` means `0.0.0.0` (accept agent
-> connections from any IPv4 interface; with `<ipv6>yes</ipv6>` remoted listens on every IPv6
-> interface instead). If your 4.x configuration set `<local_ip>`, move that value under `<legacy>`
+> `local_ip` keeps its 4.x effective default: an absent `local_ip` means `0.0.0.0` (accept agent
+> connections from any IPv4 interface; with `ipv6: true` remoted listens on every IPv6
+> interface instead). If your 4.x configuration set `<local_ip>`, move that value under `remote.legacy`
 > as shown below. See
 > [`legacy.local_ip`](../../ref/modules/remoted/configuration.md#legacylocal_ip) for details.
 
@@ -177,24 +249,23 @@ rejected and the manager will not start; there is no automatic migration.
 </remote>
 ```
 
-**5.0:**
-```xml
-<remote>
-  <legacy>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-    <local_ip>0.0.0.0</local_ip>
-  </legacy>
-</remote>
+**5.x:**
+```yaml
+remote:
+  legacy:
+    port: 1514
+    protocol:
+      - "tcp"
+    local_ip: "0.0.0.0"
 ```
 
-### `<auth>` section
+### `auth` section
 
 The section is preserved, but `wazuh-manager-authd` now enforces TLS 1.3 as the minimum protocol version for agent enrollment. Besides updating the certificate paths to the manager's configuration directory, review these changes:
 
-- `<ciphers>` must be a colon-separated list of TLS 1.3 ciphersuite names (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`). A 4.x-style OpenSSL cipher-list string does not match the schema's pattern, so the configuration is rejected (`(1244): Invalid configuration at '/auth/ciphers': does not satisfy 'pattern' [...]`) and the manager does not start. Any other name, a `TLS_`-prefixed one included, is the same schema error: the pattern lists exactly these five suites.
-- `<ssl_auto_negotiate>` was removed entirely. Leaving it in place is now an unknown option (`ERROR: (1244): Invalid configuration at '/auth/ssl_auto_negotiate': unknown option (does not satisfy 'additionalProperties') [...]`) and blocks the manager from starting.
-- `<use_password>` now defaults to `yes` (it was `no` in 4.x). A migrated `<auth>` section that does not set it starts requiring the shared enrollment password: the master generates one in `/etc/wazuh-manager/authd.pass` at its first start when the file does not exist, and agents enrolling on port 1515 must present it. Set `<use_password>no</use_password>` explicitly to keep enrolling without a password.
+- `ciphers` must be a colon-separated list of TLS 1.3 ciphersuite names (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`). A 4.x-style OpenSSL cipher-list string does not match the schema's pattern, so the configuration is rejected (`(1244): Invalid configuration at '/auth/ciphers': does not satisfy 'pattern' [...]`) and the manager does not start. Any other name, a `TLS_`-prefixed one included, is the same schema error: the pattern lists exactly these five suites.
+- `<ssl_auto_negotiate>` was removed entirely. Carried over, it is an unknown option (`ERROR: (1244): Invalid configuration at '/auth/ssl_auto_negotiate': unknown option (does not satisfy 'additionalProperties') [...]`) and blocks the manager from starting.
+- `use_password` now defaults to `true` (it was `no` in 4.x). A migrated `auth` section that does not set it starts requiring the shared enrollment password: the master generates one in `/etc/wazuh-manager/authd.pass` at its first start when the file does not exist, and agents enrolling on port 1515 must present it. Set `use_password: false` explicitly to keep enrolling without a password.
 
 **4.x:**
 ```xml
@@ -208,15 +279,14 @@ The section is preserved, but `wazuh-manager-authd` now enforces TLS 1.3 as the 
 </auth>
 ```
 
-**5.0:**
-```xml
-<auth>
-  ...
-  <ssl_manager_cert>/etc/wazuh-manager/certs/remoted.pem</ssl_manager_cert>
-  <ssl_manager_key>/etc/wazuh-manager/certs/remoted-key.pem</ssl_manager_key>
-  <ciphers>TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256</ciphers>
-  ...
-</auth>
+**5.x:**
+```yaml
+auth:
+  # ...
+  ssl_manager_cert: "/etc/wazuh-manager/certs/remoted.pem"
+  ssl_manager_key: "/etc/wazuh-manager/certs/remoted-key.pem"
+  ciphers: "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256"
+  # ...
 ```
 
 `ssl_manager_cert`/`ssl_manager_key` now point at the same certificate the HTTPS agent listener of
@@ -229,15 +299,13 @@ or you supply it from your own PKI (see
 and `ssl_manager_cert` in [authd/configuration.md](../../ref/modules/authd/configuration.md#ssl_manager_cert)).
 If you do not override these two options, omit them and the defaults apply.
 
-### Sections to remove from `wazuh-manager.conf`
+### Sections not to carry over to `wazuh-manager.yml`
 
-The following 4.x sections must be removed. The 5.0 schema admits only the sections `global`,
-`logging`, `remote`, `auth`, `wdb`, `vulnerability-detection`, `indexer`, `task-manager` and
-`cluster`, so leaving any of these in place is a **startup error**:
-`(1244): Invalid configuration at '/<section>': unknown option (does not satisfy 'additionalProperties') [...]`
-(the same message when the block is repeated, as `<localfile>` and `<wodle>` usually are;
-`duplicate element <section>` is reported only for a repeated section 5.0 does know, such as
-`<global>`), and `wazuh-manager-control start` starts nothing.
+The following 4.x sections have no 5.x counterpart in the manager configuration. The 5.x schema admits only the
+sections `global`, `logging`, `remote`, `auth`, `wdb`, `vulnerability-detection`, `indexer`, `task-manager` and
+`cluster`, so any of these written into `wazuh-manager.yml` is a **startup error**:
+`(1244): Invalid configuration at '/<section>': unknown option (does not satisfy 'additionalProperties') [...]`,
+and `wazuh-manager-control start` starts nothing.
 
 | Section | Notes |
 |---------|-------|
@@ -249,22 +317,22 @@ The following 4.x sections must be removed. The 5.0 schema admits only the secti
 | `<wodle name="syscollector">` | Agent-side only; configure it in the agent's `ossec.conf` |
 | `<localfile>` blocks | Log collection is an agent-side function |
 | `<wodle name="open-scap">` | Replaced by SCA — see [CIS-CAT/OpenSCAP to SCA migration](ciscat-openscap-to-sca.md) |
-| `<agent-upgrade>` | Its manager options moved into `<task-manager>` — see [Remote Agent Upgrade Migration](remote-agent-upgrade.md#configuration-changes) |
+| `<agent-upgrade>` | Its manager options moved into `task-manager` — see [Remote Agent Upgrade Migration](remote-agent-upgrade.md#configuration-changes) |
 | `<active-response>` | Rebuilt in 5.0 — see [Active Response](active-response.md) |
 | `<email_alerts>`, `<reports>` | Email removed — see [Mail forwarding and reporting](mail-forwarding-reporting.md) |
 | `<syslog_output>` | Removed — see [Remote syslog output](remote-syslog-output.md) |
 | `<integration>` | Integrations daemon removed — see [Integratord to notifications plugin](integratord-notifications.md) |
 | `<agentless>` | Removed — see [Agentless to supported alternatives](agentless-4x-to-5x.md) |
 
-The table names the common ones; the rule covers every top-level element not in the list above.
+The table names the common ones; the rule covers every top-level key not in the list above.
 
 > [!IMPORTANT]
 > Custom rules and decoders from 4.x **cannot** be migrated by copying XML files to the manager. Content is managed through the engine's content management system. See [Migrating rules from 4.x to 5.x](rules-4x-to-5x.md), [Migrating decoders from XML to YAML](xml-decoders-migration.md) and [Migrating CDB lists to KVDB lists](cdb-to-kvdb-migration.md).
 
 
-### `<vulnerability-detection>` section
+### `vulnerability-detection` section
 
-The `<vulnerability-detection>` section is preserved in 5.0 but the `<index-status>` option has been removed.
+The `vulnerability-detection` section is preserved in 5.x but the 4.x `<index-status>` option has been removed.
 
 **4.x:**
 ```xml
@@ -275,28 +343,27 @@ The `<vulnerability-detection>` section is preserved in 5.0 but the `<index-stat
 </vulnerability-detection>
 ```
 
-**5.0:**
-```xml
-<vulnerability-detection>
-  <enabled>yes</enabled>
-  <feed-update-interval>60m</feed-update-interval>
-</vulnerability-detection>
+**5.x:**
+```yaml
+vulnerability-detection:
+  enabled: true
+  feed-update-interval: "60m"
 ```
 
-Remove the `<index-status>` element from your configuration: left in place it is an unknown option and
-the manager does not start. `<enabled>` and `<feed-update-interval>` carry over unchanged, except that an interval of zero (in any unit) is now rejected.
+Do not carry `<index-status>` over: it is an unknown option and the manager does not start. `enabled` and
+`feed-update-interval` carry over unchanged, except that an interval of zero (in any unit) is now rejected.
 
-### `<indexer>` section
+### `indexer` section
 
-The `<indexer>` section exists in both 4.x and 5.0 but has two changes.
+The `indexer` section exists in both 4.x and 5.x but has two changes.
 
 **`<enabled>` removed**
 
-In 4.x the section had an `<enabled>` flag. In 5.0 the indexer connection is always active and the flag has been removed; left in place it is an unknown option and the manager does not start.
+In 4.x the section had an `<enabled>` flag. In 5.x the indexer connection is always active and the flag has been removed; carried over, it is an unknown option and the manager does not start.
 
 **Certificate paths changed**
 
-In 4.x the certificates pointed to Filebeat's certificate directory. In 5.0, Filebeat is no longer used, the manager connects to the indexer directly, so the paths must point to the manager's own certificates. The 5.0 manager needs only the indexer's CA: it authenticates with the `wazuh-manager` user and the indexer password from the keystore, so `<certificate>` and `<key>` are left out unless the indexer requires client certificates ([Indexer Client configuration](../../ref/modules/indexer_client/configuration.md#client-certificate)).
+In 4.x the certificates pointed to Filebeat's certificate directory. In 5.x, Filebeat is no longer used, the manager connects to the indexer directly, so the paths must point to the manager's own certificates. The 5.x manager needs only the indexer's CA: it authenticates with the `wazuh-manager` user and the indexer password from the keystore, so `indexer.ssl.certificate` and `indexer.ssl.key` are left out unless the indexer requires client certificates ([Indexer Client configuration](../../ref/modules/indexer_client/configuration.md#client-certificate)).
 
 **4.x:**
 ```xml
@@ -315,22 +382,18 @@ In 4.x the certificates pointed to Filebeat's certificate directory. In 5.0, Fil
 </indexer>
 ```
 
-**5.0:**
-```xml
-<indexer>
-  <hosts>
-    <host>https://127.0.0.1:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
-    </certificate_authorities>
-  </ssl>
-</indexer>
+**5.x:**
+```yaml
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/indexer-ca.pem"
 ```
 
 > [!NOTE]
-> The 5.0 installer generates the `<indexer>` section with this absolute path, in the manager's
+> The 5.x installer generates the `indexer` section with this absolute path, in the manager's
 > configuration directory `/etc/wazuh-manager`. Keep it there: every TLS path the manager is configured
 > with must name a file directly inside `/etc/wazuh-manager/certs`. A relative path resolves against the
 > installation directory `/var/wazuh-manager`, so it is outside `certs/`, and the start is refused
@@ -338,31 +401,31 @@ In 4.x the certificates pointed to Filebeat's certificate directory. In 5.0, Fil
 > [Configure the indexer address](../../ref/getting-started/installation.md#configure-the-indexer-address)
 > and [Configured file names](../../ref/getting-started/credentials.md#configured-file-names).
 
-### `<cluster>` section
+### `cluster` section
 
-The `<cluster>` section exists in both 4.x and 5.0, but **`<disabled>` has been removed**. Every 4.x
+The `cluster` section exists in both 4.x and 5.x, but **`disabled` has been removed**. Every 4.x
 `<cluster>` block carries it (`<disabled>yes</disabled>` on a standalone manager, `<disabled>no</disabled>`
-on a cluster node), and 5.0 rejects it whatever its value:
+on a cluster node), and 5.x rejects it whatever its value:
 
 ```
 (1244): Invalid configuration at '/cluster/disabled': unknown option (does not satisfy 'additionalProperties') [schema /properties/cluster]
 ```
 
-so a 4.x cluster block copied as-is stops the manager. In 5.0 every manager is a cluster node and the
+so a 4.x cluster block carried over as-is stops the manager. In 5.x every manager is a cluster node and the
 cluster is always active: a 4.x standalone manager (`<disabled>yes</disabled>`) becomes a single
 `master` node, which needs no configuration beyond the generated defaults.
 
-The other 4.x options carry over: `<name>`, `<node_name>`, `<node_type>`, `<key>`, `<port>`,
-`<bind_addr>`, `<nodes>` and `<hidden>`. `<key>` is now mandatory and must be exactly 32 alphanumeric
-characters; `<hidden>` is still accepted but has no effect.
+The other 4.x options carry over as keys of `cluster`: `name`, `node_name`, `node_type`, `key`, `port`,
+`bind_addr`, `nodes` (a list) and `hidden`. `key` is now mandatory and must be exactly 32 alphanumeric
+characters (quote it: digits alone would be read as a number); `hidden` is still accepted but has no effect.
 
-> **Warning: set `<bind_addr>` and `<nodes>` explicitly.** Their 5.0 defaults are loopback:
+> **Warning: set `bind_addr` and `nodes` explicitly.** Their 5.x defaults are loopback:
 > `bind_addr` defaults to `127.0.0.1` and `nodes` to a single `127.0.0.1`, and the generated
-> configuration of a fresh 5.0 install writes the same values. A 4.x block that relied on 4.x
-> defaults by leaving either out gets these instead: a master without `<bind_addr>` listens on
-> loopback only, so no worker on another host can join, and a worker without `<nodes>` dials
-> `127.0.0.1` instead of the master. Write the master's address in `<bind_addr>` on the master and
-> in `<nodes>` on every node.
+> configuration of a fresh 5.x install writes the same values. A 4.x block that relied on 4.x
+> defaults by leaving either out gets these instead: a master without `bind_addr` listens on
+> loopback only, so no worker on another host can join, and a worker without `nodes` dials
+> `127.0.0.1` instead of the master. Write the master's address in `bind_addr` on the master and
+> in `nodes` on every node.
 
 **4.x:**
 ```xml
@@ -381,23 +444,21 @@ characters; `<hidden>` is still accepted but has no effect.
 </cluster>
 ```
 
-**5.0:**
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>node01</node_name>
-  <node_type>master</node_type>
-  <key>c98b62a9b6169ac5f67dae55ae4a9088</key>
-  <port>1516</port>
-  <bind_addr>0.0.0.0</bind_addr>
-  <nodes>
-    <node>NODE_IP</node>
-  </nodes>
-  <hidden>no</hidden>
-</cluster>
+**5.x:**
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "node01"
+  node_type: "master"
+  key: "c98b62a9b6169ac5f67dae55ae4a9088"
+  port: 1516
+  bind_addr: "0.0.0.0"
+  nodes:
+    - "NODE_IP"
+  hidden: false
 ```
 
-See the [generated reference](../../ref/configuration/manager/reference.md) for the 5.0 defaults.
+See the [generated reference](../../ref/configuration/manager/reference.md) for the 5.x defaults.
 
 ---
 
@@ -526,7 +587,7 @@ namespace; their 5.0 ranges and defaults are in
 > their `local_internal_options.conf` needs no change — see
 > [Agent upgrade 4.x to 5.x](upgrade-4x-to-5x.md#local_internal_optionsconf-migration-notes).
 
-`<global><agents_disconnection_time>` is unchanged and stays in `wazuh-manager.conf`: it is read by
+`global.agents_disconnection_time` is unchanged and stays in `wazuh-manager.yml`: it is read by
 both `remoted` and the disconnection sweep.
 
 ---
@@ -570,7 +631,7 @@ does not start.
 #  ssl_ciphers: ""
 ```
 
-**5.0:**
+**5.x:**
 ```yaml
 # https:
 #  enabled: yes
@@ -608,7 +669,7 @@ upload_configuration:
 
 ### `upload_configuration`
 
-`upload_configuration` decides which parts of `wazuh-manager.conf` the API may change through
+`upload_configuration` decides which parts of `wazuh-manager.yml` the API may change through
 `PUT /cluster/{node_id}/configuration`. In 5.0 two switches are enforced, both `yes` by default; a
 change to a section whose switch is `no` is refused with error `1127` (indexer) or `1129`
 (`allow_higher_versions`):
@@ -650,9 +711,9 @@ under `/etc/wazuh-manager/shared/`, and `var/multigroups/merged.mg` files.
 
 **`excluded_files` list updated:**
 
-| 4.x | 5.0 |
+| 4.x | 5.x |
 |-----|-----|
-| `ar.conf`, `ossec.conf` | `wazuh-manager.conf` |
+| `ar.conf`, `ossec.conf` | `wazuh-manager.yml`, and `wazuh-manager.conf` and `wazuh-manager.conf.deprecated_backup` (5.0's file, which an upgrade can leave) |
 
 ### Removed worker interval
 
@@ -674,7 +735,7 @@ The following interval settings are new in 5.0 and appear in the `intervals.mast
 
 `metrics_frequency` and `metrics_bulk_size` are internal `cluster.json` intervals like the others in this
 table, read by the master's metrics snapshot task: they are not operator options, have no
-`wazuh-manager.conf` or `api.yaml` counterpart, and the installed `cluster.json` is replaced on every
+`wazuh-manager.yml` or `api.yaml` counterpart, and the installed `cluster.json` is replaced on every
 installation and upgrade.
 
 ### New `common` section

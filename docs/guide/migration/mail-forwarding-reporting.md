@@ -2,7 +2,7 @@
 
 In previous Wazuh versions (4.x), email alerts and reporting were configured directly in the Wazuh manager's `ossec.conf` file using the `<email_alerts>`, `<reports>`, and related global SMTP configuration blocks.
 
-Starting with Wazuh 5.0, these backend mail forwarding capabilities have been removed from the manager: it runs no mail or reporting daemon (the 4.x `wazuh-maild` and `wazuh-reportd`), and its configuration file, `wazuh-manager.conf`, has no `<email_alerts>`, `<reports>` or `<alerts>` section and no SMTP option under `<global>`. A leftover block is rejected as an unknown option and the manager does not start. Mail forwarding and scheduled reporting must now be configured directly through the Wazuh dashboard using the **Notifications**, **Alerting**, and **Reporting** dashboard plugins.
+Starting with Wazuh 5.0, these backend mail forwarding capabilities have been removed from the manager: it runs no mail or reporting daemon (the 4.x `wazuh-maild` and `wazuh-reportd`), and its configuration file, `wazuh-manager.yml`, has no `email_alerts`, `reports` or `alerts` section and no SMTP option under `global`. A leftover section is rejected as an unknown option and the manager does not start. Mail forwarding and scheduled reporting must now be configured directly through the Wazuh dashboard using the **Notifications**, **Alerting**, and **Reporting** dashboard plugins.
 
 > **Note:** There is no automatic upgrade tooling to migrate your existing Wazuh 4.x email configurations. You must manually recreate your alerting and reporting logic in the Wazuh dashboard. Use the mapping tables below to identify which Wazuh 5.x feature corresponds to each element in your `ossec.conf`.
 

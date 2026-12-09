@@ -239,9 +239,9 @@ After upgrading and cleaning configuration, verify:
 2. Agent and manager versions are both compatible with 5.0 communication protocol.
 3. The agent holds a trust anchor at `/var/ossec/etc/certs/root-ca.pem` and verifies the manager. A remote upgrade delivers one — see [Trust anchor delivery to legacy agents](remote-agent-upgrade.md#trust-anchor-delivery-to-legacy-agents). A local Linux package upgrade (`.deb` or `.rpm`) installs one only when `WAZUH_ENROLLMENT_TOKEN` is set; otherwise stop the agent (`systemctl stop wazuh-agent`) and run `wazuh-agent-auth --token-file <file> --certs-only`, which refuses while `wazuh-agentd` is running, then start it again. On Linux, a `(4126)` in `ossec.log` means one was delivered but never installed, usually because the `openssl` command is missing — see [When the CA cannot be validated on the agent](remote-agent-upgrade.md#when-the-ca-cannot-be-validated-on-the-agent).
 
-Port `1515` is the legacy enrollment listener, used only by 4.x agents, and `1514` is the legacy session listener that 4.x agents (and the remote upgrade of a 4.x agent) use. A 5.0 manager opens `1514` only when `<remote><legacy>` is present and enabled (the installer writes it with `<enabled>yes</enabled>` unless `WAZUH_REMOTE_LEGACY_ENABLED=no`), and `1515` follows it unless `<auth><legacy_enrollment>` is set explicitly. An upgraded agent never uses either: it keeps the identity it already has and does not enroll again, and a 5.0 agent registering for the first time does so over `POST /enroll` on `1517`, with an enrollment token.
+Port `1515` is the legacy enrollment listener, used only by 4.x agents, and `1514` is the legacy session listener that 4.x agents (and the remote upgrade of a 4.x agent) use. A 5.0 manager opens `1514` only when `remote.legacy` is present and enabled (the installer writes it with `enabled: true` unless `WAZUH_REMOTE_LEGACY_ENABLED=no`), and `1515` follows it unless `auth.legacy_enrollment` is set explicitly. An upgraded agent never uses either: it keeps the identity it already has and does not enroll again, and a 5.0 agent registering for the first time does so over `POST /enroll` on `1517`, with an enrollment token.
 
-The following are the messages of an agent still running **4.x** (not yet upgraded, or whose upgrade aborted) that cannot reach those legacy listeners, for example because the 5.0 manager runs with `<remote><legacy><enabled>no</enabled>`. A 5.0 agent does not log them (`(4101)` names the agent's own version, `v4.14.0` here):
+The following are the messages of an agent still running **4.x** (not yet upgraded, or whose upgrade aborted) that cannot reach those legacy listeners, for example because the 5.0 manager runs with `remote.legacy.enabled: false`. A 5.0 agent does not log them (`(4101)` names the agent's own version, `v4.14.0` here):
 
 ```console
 ERROR: (1208): Unable to connect to enrollment service at '[MANAGER_IP]:1515'
@@ -356,7 +356,7 @@ This matters most for a fleet whose manager certificate is issued by the deploym
 
 ## TLS 1.3 enrollment enforcement (`wazuh-manager-authd`)
 
-Wazuh 5.0 raises the minimum TLS protocol version of the manager's legacy enrollment listener (`wazuh-manager-authd`, port `1515`) to TLS 1.3 and removes the `ssl_auto_negotiate` fallback that previously allowed negotiating down to TLS 1.0. That listener serves only agents still on 4.x, and only while it is open (see [Connectivity and interoperability checks](#connectivity-and-interoperability-checks)); a 5.0 agent enrolls over `POST /enroll` on `1517`, whose TLS settings are `<remote><https>`'s.
+Wazuh 5.0 raises the minimum TLS protocol version of the manager's legacy enrollment listener (`wazuh-manager-authd`, port `1515`) to TLS 1.3 and removes the `ssl_auto_negotiate` fallback that previously allowed negotiating down to TLS 1.0. That listener serves only agents still on 4.x, and only while it is open (see [Connectivity and interoperability checks](#connectivity-and-interoperability-checks)); a 5.0 agent enrolls over `POST /enroll` on `1517`, whose TLS settings are those of `remote.https`.
 
 ### Manager: `<auth><ciphers>` and `<ssl_auto_negotiate>`
 
@@ -372,7 +372,7 @@ ERROR: Invalid TLS 1.3 cipher suite 'HIGH' in the 'ciphers' option.
 
 ### Agents not yet upgraded past 4.14.x
 
-A 4.x agent that enrolls against a 5.0 manager does so on `1515`, which negotiates TLS 1.3 only, with the ciphersuites `<auth><ciphers>` allows.
+A 4.x agent that enrolls against a 5.0 manager does so on `1515`, which negotiates TLS 1.3 only, with the ciphersuites `auth.ciphers` allows.
 
 ## Validation checklist
 

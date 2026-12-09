@@ -19,7 +19,7 @@ indexer.
 | The `default` group's `agent.conf` | Not overwritten: the 5.0 package ships its own. A customized 4.x one is appended to it, or its settings stop applying to every agent. | [Step 1](#1-back-up-the-4x-manager), [Step 3](#groups) |
 | Enrollment password (`authd.pass`) | Kept on the manager only if 4.x agents still have to enroll. 5.0 agents enroll with a token; the 5.0 package upgrade deletes the endpoint's default copy, and an agent uses a password only from a file placed there by hand. | [Step 3](#enrollment-password) |
 | API users, roles and policies (`rbac.db`) | Kept, including passwords, which then replace the ones the 5.0 install generated. | [Step 3](#api-users-roles-and-policies) |
-| Manager configuration | Rewritten by hand into `wazuh-manager.conf`. | Step 4 |
+| Manager configuration | Rewritten by hand into `wazuh-manager.yml`. | Step 4 |
 | TLS material | Not carried automatically. 5.0 needs a CA and an agent-listener certificate issued from it, minted by the manager at install or given to it, and every agent ends up verifying the manager against that CA. | [Step 2](#certificates-and-credentials), [Step 7](#7-upgrade-the-agents-to-50) |
 | Alerts, inventory, vulnerability and SCA history in the indexer | Not read by 5.0. The 4.x indices stay in the 4.x indexer for consultation; inventory, FIM, SCA and vulnerability state is rebuilt by each agent once it runs 5.0. | Section [Historical data](#historical-data) |
 | Agent labels | Removed in 5.0 on both sides. A `<labels>` block in an `agent.conf` is carried with the file but ignored, and `agent.labels.*` no longer reaches events, rules or dashboards. Group membership (`wazuh.agent.groups`) is the closest replacement. | [Groups](#groups) |
@@ -244,7 +244,7 @@ get right.
 
 **The indexer password.** The one credential the manager cannot invent is its `wazuh-manager` account on the
 indexer. When a 5.0 indexer runs on the same host it publishes the password and the manager reads it; for a
-5.0 indexer on another host, name it in `<indexer><hosts>`
+5.0 indexer on another host, name it in `indexer.hosts`
 ([Configure the indexer address](../../ref/getting-started/installation.md#configure-the-indexer-address)), copy
 the value from its `/etc/wazuh-indexer/export/credentials.env` and write it to `local.env` after installing the
 package and before the first start (the package leaves the manager stopped):
@@ -423,7 +423,7 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='127.0.0.1' \
 The manager comes up complete — it creates its databases, the API answers, and every step below
 works against it — while no agent can reach it on `1514`, `1515` or `1517`. In
 [Step 5](#5-start-the-manager-open-it-to-the-fleet-and-verify-the-registry) you set
-`<remote><https><bind_addr>` back to `0.0.0.0` and `<remote><legacy><enabled>` back to `yes`, and the
+`remote.https.bind_addr` back to `0.0.0.0` and `remote.legacy.enabled` back to `true`, and the
 fleet reconnects against a registry that already knows it. It is also what the
 [migration tool](#3-restore-the-identity-data) wants: it talks to the API, which answers on loopback
 throughout.
@@ -432,8 +432,8 @@ Stopping the agents works too. On a fleet of any size the two variables are the 
 and they need nothing of the endpoints.
 
 A manager that is already installed and running, as on the OVA and the AMI, cannot take the variables.
-Set `<remote><https><bind_addr>` to `127.0.0.1` and `<remote><legacy><enabled>` to `no` in
-`/etc/wazuh-manager/wazuh-manager.conf` and restart it, or keep the host on a network the fleet does
+Set `remote.https.bind_addr` to `127.0.0.1` and `remote.legacy.enabled` to `false` in
+`/etc/wazuh-manager/wazuh-manager.yml` and restart it, or keep the host on a network the fleet does
 not reach until [Step 5](#5-start-the-manager-open-it-to-the-fleet-and-verify-the-registry).
 
 **An agent on the server host waits until the end.** An agent installed on the manager's own host
@@ -591,7 +591,7 @@ guide arranges, nothing enrolls and the file buys you nothing.
 
 The asymmetry is the reason to think about it rather than copy it by reflex:
 
-- **The manager still uses it.** The installer writes `<auth><use_password>yes</use_password>` (see
+- **The manager still uses it.** The installer writes `auth.use_password: true` (see
   [authd](../../ref/modules/authd/configuration.md#use_password)), so legacy enrollment on `1515`
   demands a password. Skip this step and `wazuh-manager-authd` generates a new random one on its
   first start, which rejects every 4.x agent still holding the old one. In a cluster the file
@@ -607,7 +607,7 @@ nothing once the last 4.x agent is gone: an upgraded agent keeps the key it has 
 and anything an operator needs is done with a token, as
 [What the upgrade does to the agent's credentials](#what-the-upgrade-does-to-the-agents-credentials)
 explains. Drop it at that point: delete `/etc/wazuh-manager/authd.pass` and restart
-`wazuh-manager-authd` to get a fresh one, or set `<auth><use_password>no</use_password>` once
+`wazuh-manager-authd` to get a fresh one, or set `auth.use_password: false` once
 nothing enrolls over `1515` any more.
 
 New 5.0 agents are covered in [After the migration](#after-the-migration-enrolling-new-agents).
@@ -668,29 +668,27 @@ prints this same warning when it installs `rbac.db`.
 ## 4. Migrate the configuration
 
 Follow [Manager configuration migration](manager-configuration-migration.md) to carry your
-`ossec.conf`, internal options and `api.yaml` customizations into `wazuh-manager.conf`,
+`ossec.conf`, internal options and `api.yaml` customizations into `wazuh-manager.yml`,
 `wazuh-manager-internal-options.conf` and `api.yaml`. Do not copy the 4.x files over the 5.0
 ones.
 
 While any 4.x agent remains, the manager needs the legacy channel and legacy enrollment
-listening. The installer writes `<remote><legacy><enabled>yes</enabled>` and
-`<auth><disabled>no</disabled>`, and `<auth><legacy_enrollment>`, which the installer does not write,
-has no default of its own and follows `<remote><legacy><enabled>`, so a default installation already
+listening. The installer writes `remote.legacy.enabled: true` and
+`auth.disabled: false`, and `auth.legacy_enrollment`, which the installer does not write,
+has no default of its own and follows `remote.legacy.enabled`, so a default installation already
 accepts 4.x agents:
 
-```xml,fragment
-<remote>
-  <legacy>
-    <enabled>yes</enabled>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-  </legacy>
-  ...
-</remote>
-<auth>
-  <use_password>yes</use_password>
-  ...
-</auth>
+```yaml,fragment
+remote:
+  legacy:
+    enabled: true
+    port: 1514
+    protocol:
+      - "tcp"
+  # ...
+auth:
+  use_password: true
+  # ...
 ```
 
 Validate before starting:
@@ -704,17 +702,14 @@ Validate before starting:
 If you installed with the listeners pointed away from the fleet, put them back now that the registry
 knows every agent:
 
-```xml,fragment
-<remote>
-  <https>
-    <bind_addr>0.0.0.0</bind_addr>
-    ...
-  </https>
-  <legacy>
-    <enabled>yes</enabled>
-    ...
-  </legacy>
-</remote>
+```yaml,fragment
+remote:
+  https:
+    bind_addr: "0.0.0.0"
+    # ...
+  legacy:
+    enabled: true
+    # ...
 ```
 
 Then start it, or restart it if you left it running for the migration tool, and enable it, which
@@ -788,7 +783,7 @@ migrated fleet:
   the way a fresh agent does. Which path you use decides who closes that gap:
   - **Remote upgrade (WPK).** The manager pushes `root-ca.pem` to the agent's `var/incoming/` over
     the upgrade channel, immediately before the `upgrade` command, and the agent's installer picks
-    it up. On by default (`<remote><legacy><ca_delivery>`). It never fails an upgrade: if the CA
+    it up. On by default (`remote.legacy.ca_delivery`). It never fails an upgrade: if the CA
     cannot be sent the upgrade proceeds and the manager logs that step alone, which is worth
     checking before declaring the migration done. A listener certificate without the address the
     agents dial is another matter, so check its subjectAltName before upgrading the fleet. On
@@ -931,8 +926,8 @@ behind the keys and sends a fleet down the second path for no reason.
 
 ## 8. Retire the legacy channel
 
-Once no 4.x agent remains, set `<remote><legacy><enabled>no</enabled>` (legacy enrollment on `1515`
-follows it unless `<auth><legacy_enrollment>` is set explicitly) and close `1514` and `1515`, as
+Once no 4.x agent remains, set `remote.legacy.enabled: false` (legacy enrollment on `1515`
+follows it unless `auth.legacy_enrollment` is set explicitly) and close `1514` and `1515`, as
 described in
 [Retiring the legacy channel](agent-manager-protocol.md#retiring-the-legacy-channel).
 
