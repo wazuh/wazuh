@@ -56,20 +56,6 @@ nlohmann::json UsersProvider::collectWithConstraints(const std::set<std::string>
     return collectLocalUsers(usernames, uids);
 }
 
-size_t UsersProvider::passwdBufferSize() const
-{
-    // size_t is deliberate: sysconf() returns -1 for "no limit", which wraps and gets clamped below,
-    // whereas a signed type would let -1 reach make_unique.
-    size_t bufsize = m_sysWrapper->sysconf(_SC_GETPW_R_SIZE_MAX);
-
-    if (bufsize > NSS_BUF_START_SIZE)
-    {
-        bufsize = NSS_BUF_START_SIZE;
-    }
-
-    return bufsize;
-}
-
 std::set<std::string> UsersProvider::collectLocalUsernames()
 {
     std::set<std::string> localUsernames;
@@ -83,8 +69,8 @@ std::set<std::string> UsersProvider::collectLocalUsernames()
         return localUsernames;
     }
 
-    // The upper bound rather than passwdBufferSize(): glibc's _SC_GETPW_R_SIZE_MAX is 1024, and one
-    // longer line returns ERANGE, which discards the whole set (see below). A long GECOS triggers it.
+    // 16 KiB rather than sysconf(_SC_GETPW_R_SIZE_MAX), which glibc answers with 1024: one longer
+    // line returns ERANGE, which discards the whole set (see below). A long GECOS triggers it.
     constexpr size_t bufsize = NSS_BUF_START_SIZE;
     auto buf = std::make_unique<char[]>(bufsize);
 
@@ -149,16 +135,24 @@ nlohmann::json UsersProvider::collectLocalUsers(const std::set<std::string>& use
         return results;
     }
 
-    const auto bufsize = passwdBufferSize();
-    auto buf = std::make_unique<char[]>(bufsize);
-
+    NssBuffer buf {NSS_BUF_START_SIZE};
     struct passwd pwd;
     struct passwd* result
     {
         nullptr
     };
 
-    while (m_passwdWrapper->fgetpwent_r(passwd_file, &pwd, buf.get(), bufsize, &result) == 0 && result != nullptr)
+    // A line too long for the buffer answers ERANGE; it is read again with a larger one instead of
+    // ending the loop, which dropped that user and every one after it.
+    const auto nextUser = [&]()
+    {
+        return buf.call([&](char* data, size_t size)
+        {
+            return m_passwdWrapper->fgetpwent_r(passwd_file, &pwd, data, size, &result);
+        }) == 0 && result != nullptr;
+    };
+
+    while (nextUser())
     {
         if (!usernames.empty()
                 && (result->pw_name == nullptr || usernames.find(result->pw_name) == usernames.end()))
@@ -183,18 +177,27 @@ nlohmann::json UsersProvider::collectRemoteUsers(const std::set<std::string>& us
 {
     nlohmann::json results = nlohmann::json::array();
 
-    const auto bufsize = passwdBufferSize();
-    auto buf = std::make_unique<char[]>(bufsize);
-
+    NssBuffer buf {NSS_BUF_START_SIZE};
     struct passwd pwd;
     struct passwd* pwd_results
     {
         nullptr
     };
 
+    // Same as collectLocalUsers(): an entry too long for the buffer is read again with a larger one.
+    // glibc does not go on to the next nsswitch source after ERANGE, so ending the loop there also
+    // dropped every directory account.
+    const auto nextUser = [&]()
+    {
+        return buf.call([&](char* data, size_t size)
+        {
+            return m_passwdWrapper->getpwent_r(&pwd, data, size, &pwd_results);
+        }) == 0 && pwd_results != nullptr;
+    };
+
     m_passwdWrapper->setpwent();
 
-    while (m_passwdWrapper->getpwent_r(&pwd, buf.get(), bufsize, &pwd_results) == 0 && pwd_results != nullptr)
+    while (nextUser())
     {
         if (!usernames.empty()
                 && (pwd_results->pw_name == nullptr || usernames.find(pwd_results->pw_name) == usernames.end()))
