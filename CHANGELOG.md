@@ -60,6 +60,8 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41739](https://github.com/wazuh/wazuh/issues/41739) | Changed logcollector so that `syslog`, `json`, `multi-line` and `snort-full` files wait for room when the `agent` queue is full, instead of dropping their lines. |
+| [#41739](https://github.com/wazuh/wazuh/issues/41739) | Changed logcollector to warn when a file whose reading was delayed by a full queue is rotated, truncated, removed or closed with lines still unread, since those lines are not collected. |
 | [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it no longer says that the packages and OS inventory will be synchronized later, and only states that the synchronization will complete on a later cycle, so the message stays accurate whichever manager version answers. |
 
 #### Removed

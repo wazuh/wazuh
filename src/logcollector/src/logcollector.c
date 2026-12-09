@@ -34,7 +34,7 @@
 #define RELOAD_EAGAIN_DELAY_MS 50   ///< Wait between those retries
 
 /* Prototypes */
-static int update_fname(int i, int j);
+STATIC int update_fname(int i, int j);
 static int update_current(logreader **current, int *i, int *j);
 static void set_read(logreader *current, int i, int j);
 static IT_control remove_duplicates(logreader *current, int i, int j);
@@ -111,6 +111,32 @@ STATIC int64_t w_set_to_pos(logreader *lf, int64_t pos, int mode);
 STATIC int w_update_hash_node(char * path, int64_t pos);
 
 /**
+ * @brief Whether a file that was just opened starts from its bookmark instead of its end
+ *
+ * It does, unless only future events are wanted and startup is not over: then only if its last run left it delayed
+ * @param lf logreader to check
+ * @return true to start from the bookmark, false to start from the end
+ */
+STATIC bool w_start_from_bookmark(logreader * lf);
+
+/**
+ * @brief Record on the bookmark of a file whether lines are waiting in it
+ * @param lf logreader of the file
+ * @param reached_eof true if the last pass reached the end of the file, which leaves nothing waiting
+ */
+STATIC void w_update_delayed(logreader * lf, bool reached_eof);
+
+/**
+ * @brief Whether a reader that stopped has nothing complete left to read in its file
+ *
+ * True if its position reached the size of the file, or only a last line without its line feed is left, which readers
+ * leave for the next pass. Leaves the position as it was
+ * @param lf logreader of the file
+ * @return true if no complete line is waiting
+ */
+STATIC bool w_file_at_end(logreader * lf);
+
+/**
  * @brief Check whether any configured localfile uses $(host_ip) in its output format
  *
  * @retval true At least one localfile uses $(host_ip).
@@ -149,6 +175,18 @@ logtarget default_target[2] = { { .log_socket = &default_agent } };
 
 /* Output thread variables */
 static pthread_mutex_t mutex;
+
+/* Wakes the input threads when the sender makes room for file readers that were refused a slot */
+STATIC pthread_mutex_t room_mutex = PTHREAD_MUTEX_INITIALIZER;
+STATIC pthread_cond_t room_cond;
+static pthread_once_t room_once = PTHREAD_ONCE_INIT;
+static unsigned long room_generation = 0;
+
+/* The wait of the input threads must not follow the wall clock, which NTP or a VM resume can step */
+#if defined(__linux__) && defined(CLOCK_MONOTONIC)
+#define W_INPUT_WAIT_MONOTONIC_COND
+STATIC bool room_cond_monotonic = false; ///< room_cond runs on CLOCK_MONOTONIC. If not, the wait goes in slices of a second
+#endif
 #ifdef WIN32
 static pthread_mutex_t win_el_mutex;
 static pthread_mutexattr_t win_el_mutex_attr;
@@ -465,7 +503,7 @@ void LogCollectorStart()
              */
 #ifdef WIN32
             if (current->fp) {
-                if (current->future == 0 || atomic_int_get(&_startup_completed)) {
+                if (w_start_from_bookmark(current)) {
                     w_set_to_last_line_read(current);
                 } else {
                     int64_t offset = w_set_to_pos(current, 0, SEEK_END);
@@ -484,7 +522,7 @@ void LogCollectorStart()
         /* On Windows we need to forward the seek for wildcard files */
 #ifdef WIN32
             if (current->fp) {
-                if (current->future == 0 || atomic_int_get(&_startup_completed)) {
+                if (w_start_from_bookmark(current)) {
                     w_set_to_last_line_read(current);
                 } else {
                     int64_t offset = w_set_to_pos(current, 0, SEEK_END);
@@ -624,6 +662,7 @@ void LogCollectorStart()
 
                         if (reloaded == -1) {
                             minfo(FORGET_FILE, current->file);
+                            w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
                             os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
                             free_files_status_data(old_file_status);
                             w_logcollector_state_delete_file(current->file);
@@ -708,6 +747,8 @@ void LogCollectorStart()
 
                             // Only expanded files that have been deleted will be forgotten
                             if (j >= 0) {
+                                w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
+
                                 if (Remove_Localfile(&(globs[j].gfiles), i, 1, 0,&globs[j])) {
                                     merror(REM_ERROR, current->file);
                                 } else {
@@ -733,6 +774,7 @@ void LogCollectorStart()
                                 w_logcollector_state_delete_file(current->file);
                                 current->exists = 0;
                             }
+                            w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
                             fclose(current->fp);
                             current->fp = NULL;
                             current->ign++;
@@ -770,6 +812,8 @@ void LogCollectorStart()
                     }
 
                     if (!current->fp) {
+                        w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
+
                         if(current->exists==1){
                             minfo(FORGET_FILE, current->file);
                             os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
@@ -816,6 +860,17 @@ void LogCollectorStart()
                         mdebug1("File inode changed. %s",
                                current->file);
 
+#ifndef WIN32
+                        struct stat old_stat;
+                        int64_t old_size = fstat(fileno(current->fp), &old_stat) == 0 ? (int64_t) old_stat.st_size : -1;
+#else
+                        BY_HANDLE_FILE_INFORMATION old_info;
+                        int64_t old_size = get_fp_file_information(current->fp, &old_info) ?
+                                           (((int64_t) old_info.nFileSizeHigh << 32) | old_info.nFileSizeLow) : -1;
+#endif
+
+                        w_lc_warn_unread(current, W_LC_UNREAD_ROTATED, old_size, w_ftell(current->fp));
+
                         os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
                         free_files_status_data(old_file_status);
                         w_logcollector_state_delete_file(current->file);
@@ -849,6 +904,8 @@ void LogCollectorStart()
 
                         mdebug1("File size reduced. %s",
                                 current->file);
+
+                        w_lc_warn_unread(current, W_LC_UNREAD_TRUNCATED, (int64_t) current->size, w_ftell(current->fp));
 
                         /* Get new file */
                         os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
@@ -938,6 +995,7 @@ void LogCollectorStart()
                     }
 
                     if (current->fp) {
+                        w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
                         fclose(current->fp);
                     }
 
@@ -1071,6 +1129,7 @@ int update_fname(int i, int j)
 
     /* Update the filename */
     if (strcmp(lfile, lf->file)) {
+        w_lc_warn_unread(lf, W_LC_UNREAD_NEXT_DATE, -1, -1);
         os_free(lf->file);
         os_strdup(lfile, lf->file);
         minfo(VAR_LOG_MON, lf->file);
@@ -1195,7 +1254,7 @@ int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
 /* Windows and fseek causes some weird issues */
 #ifndef WIN32
     if (do_fseek == 1 && S_ISREG(stat_fd.st_mode)) {
-        if (lf->future == 0 || atomic_int_get(&_startup_completed)) {
+        if (w_start_from_bookmark(lf)) {
             if (w_set_to_last_line_read(lf) < 0) {
                 goto error;
             }
@@ -1950,6 +2009,13 @@ void w_set_file_mutexes(){
     w_mutexattr_destroy(&attr);
 }
 
+/* Share of the queue, as 1/N, that file readers leave to the producers that cannot wait: commands, journald, macOS
+ * unified logging, the readers outside the delayed ones, and the logcollector's own messages. */
+#define W_MSG_QUEUE_HEADROOM_DIVISOR 8
+
+static int w_msg_queue_push_ex(w_msg_queue_t * msg, const char * buffer, char * file, unsigned long size,
+                               logtarget * log_target, char queue_mq, bool reserved);
+
 void free_msg_queue(w_msg_queue_t *msg) {
     if (msg->msg_queue) queue_free(msg->msg_queue);
     free(msg);
@@ -1973,6 +2039,7 @@ int w_msg_hash_queues_add_entry(const char *key){
 
     os_calloc(1,sizeof(w_msg_queue_t), msg);
     msg->msg_queue = queue_init(OUTPUT_QUEUE_SIZE);
+    msg->file_limit = (size_t) OUTPUT_QUEUE_SIZE - 1 - (size_t) OUTPUT_QUEUE_SIZE / W_MSG_QUEUE_HEADROOM_DIVISOR;
     w_mutex_init(&msg->mutex, NULL);
     w_cond_init(&msg->available, NULL);
 
@@ -1986,11 +2053,13 @@ int w_msg_hash_queues_add_entry(const char *key){
     return result;
 }
 
-int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget * targets, char queue_mq) {
+static int w_msg_hash_queues_push_ex(const char * str, char * file, unsigned long size, logtarget * targets,
+                                     char queue_mq, w_lc_slot_t * slot) {
     w_msg_queue_t *msg;
     int i;
     char *file_cpy;
     int result;
+    bool reserved;
 
     w_logcollector_state_update_file(file, size);
 
@@ -2003,8 +2072,13 @@ int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logt
         w_mutex_unlock(&mutex);
 
         if (msg) {
+            reserved = slot != NULL && slot->held && msg == slot->queue;
             os_strdup(file, file_cpy);
-            result = w_msg_queue_push(msg, str, file_cpy, size, &targets[i], queue_mq);
+            result = w_msg_queue_push_ex(msg, str, file_cpy, size, &targets[i], queue_mq, reserved);
+
+            if (reserved) {
+                slot->held = false;
+            }
 
             if (result < 0) {
                 w_logcollector_state_update_target(file,targets[i].log_socket->name, true);
@@ -2013,6 +2087,15 @@ int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logt
     }
 
     return 0;
+}
+
+int w_msg_hash_queues_push(const char *str, char *file, unsigned long size, logtarget * targets, char queue_mq) {
+    return w_msg_hash_queues_push_ex(str, file, size, targets, queue_mq, NULL);
+}
+
+int w_msg_hash_queues_push_slot(const char * str, char * file, unsigned long size, logtarget * targets, char queue_mq,
+                                w_lc_slot_t * slot) {
+    return w_msg_hash_queues_push_ex(str, file, size, targets, queue_mq, slot);
 }
 
 /* Minimum time between two warnings (queue full or recovered) for the same target, so a sustained
@@ -2040,11 +2123,15 @@ static unsigned long w_msg_queue_take_drops(w_msg_queue_t * msg) {
     return lost;
 }
 
-int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsigned long size, logtarget * log_target, char queue_mq) {
+/* Slots held by file readers are not available to a push that holds none, so such a push never takes the room a
+ * reader reserved. A reserved push uses its own slot and cannot fail. */
+static int w_msg_queue_push_ex(w_msg_queue_t * msg, const char * buffer, char * file, unsigned long size,
+                               logtarget * log_target, char queue_mq, bool reserved) {
     w_message_t *message;
     int result;
     unsigned long lost;
     size_t queue_size;
+    bool full;
 
     w_mutex_lock(&msg->mutex);
 
@@ -2059,7 +2146,16 @@ int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsig
     msg->target_name = log_target->log_socket->name;
     queue_size = msg->msg_queue->size;
 
-    if (result = queue_push(msg->msg_queue, message), result == 0) {
+    if (reserved && msg->reserved > 0) {
+        msg->reserved--;
+        full = false;
+    } else {
+        full = msg->msg_queue->elements + msg->reserved >= queue_size - 1;
+    }
+
+    result = full ? -1 : queue_push(msg->msg_queue, message);
+
+    if (result == 0) {
         w_cond_signal(&msg->available);
     } else {
         msg->dropped_since_warning++;
@@ -2094,9 +2190,305 @@ int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsig
     return result;
 }
 
+int w_msg_queue_push(w_msg_queue_t * msg, const char * buffer, char *file, unsigned long size, logtarget * log_target, char queue_mq) {
+    return w_msg_queue_push_ex(msg, buffer, file, size, log_target, queue_mq, false);
+}
+
+void w_lc_slot_init(w_lc_slot_t * slot, logreader * lf) {
+    logtarget * targets = lf->log_target;
+    int i;
+
+    slot->queue = NULL;
+    slot->held = false;
+    slot->refused = false;
+    slot->delayed = &lf->delayed;
+
+    if (msg_queues_table == NULL) {
+        return;
+    }
+
+    for (i = 0; targets[i].log_socket; i++) {
+        if (strcmp(targets[i].log_socket->name, "agent") == 0) {
+            w_mutex_lock(&mutex);
+            slot->queue = (w_msg_queue_t *) OSHash_Get(msg_queues_table, "agent");
+            w_mutex_unlock(&mutex);
+            break;
+        }
+    }
+}
+
+bool w_lc_slot_take(w_lc_slot_t * slot) {
+    w_msg_queue_t * msg = slot->queue;
+    bool taken = true;
+    bool warn = false;
+    size_t queue_size = 0;
+
+    if (slot->held || msg == NULL) {
+        return true;
+    }
+
+    w_mutex_lock(&msg->mutex);
+
+    if (msg->msg_queue->elements + msg->reserved < msg->file_limit) {
+        msg->reserved++;
+        slot->held = true;
+    } else {
+        taken = false;
+        slot->refused = true;
+        msg->readers_waiting = true;
+
+        /* Repeated while readers are refused, so a sender that stays stuck does not go quiet in the log */
+        time_t now = time(NULL);
+
+        if (now - msg->delay_warned >= W_MSG_QUEUE_WARN_INTERVAL) {
+            msg->delay_reported = true;
+            msg->delay_warned = now;
+            queue_size = msg->msg_queue->size;
+            warn = true;
+        }
+    }
+
+    w_mutex_unlock(&msg->mutex);
+
+    if (warn) {
+        mwarn("Reading log files for target 'agent' is delayed: its message queue (%lu) has no room left for file readers. "
+              "The lines stay in the files until it has room.", (unsigned long) queue_size);
+    }
+
+    return taken;
+}
+
+/* With msg->mutex held: whether readers that were refused a slot may resume, which they do once the queue fell to half
+ * of what they may use, not on every pop. Clears the wait and tells if its "delayed" warning needs the "resumed" one. */
+static bool w_msg_queue_readers_may_resume(w_msg_queue_t * msg, bool * room_reported, const char ** name) {
+    if (!msg->readers_waiting || msg->msg_queue->elements + msg->reserved > msg->file_limit / 2) {
+        return false;
+    }
+
+    msg->readers_waiting = false;
+    *room_reported = msg->delay_reported;
+    msg->delay_reported = false;
+    *name = msg->target_name ? msg->target_name : "agent";
+
+    return true;
+}
+
+/* With no queue lock held: room_mutex is only taken after msg->mutex is released */
+static void w_msg_queue_wake_readers(bool room_reported, const char * name) {
+    w_input_room_signal();
+
+    if (room_reported) {
+        mwarn("Target '%s' message queue fell to half of what file readers may use. Delayed log files are read again.",
+              name);
+    }
+}
+
+void w_lc_slot_release(w_lc_slot_t * slot) {
+    bool wake;
+    bool room_reported = false;
+    const char * name = NULL;
+
+    /* Only an end of file clears it, see w_update_delayed() */
+    if (slot->refused && slot->delayed) {
+        *slot->delayed = true;
+    }
+
+    if (!slot->held) {
+        return;
+    }
+
+    w_mutex_lock(&slot->queue->mutex);
+    if (slot->queue->reserved > 0) {
+        slot->queue->reserved--;
+    }
+    wake = w_msg_queue_readers_may_resume(slot->queue, &room_reported, &name);
+    w_mutex_unlock(&slot->queue->mutex);
+
+    slot->held = false;
+
+    if (wake) {
+        w_msg_queue_wake_readers(room_reported, name);
+    }
+}
+
+STATIC void w_input_room_init(void) {
+#ifdef W_INPUT_WAIT_MONOTONIC_COND
+    pthread_condattr_t attr;
+    int error = pthread_condattr_init(&attr);
+
+    if (!error) {
+        error = pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    }
+    if (!error) {
+        error = pthread_cond_init(&room_cond, &attr);
+    }
+
+    pthread_condattr_destroy(&attr);
+
+    if (!error) {
+        room_cond_monotonic = true;
+        return;
+    }
+
+    mwarn("Cannot set up a monotonic wake-up condition for the log readers (%s). Waiting in slices of one second.",
+          strerror(error));
+#endif
+    w_cond_init(&room_cond, NULL);
+}
+
+unsigned long w_input_room_generation(void) {
+    unsigned long generation;
+
+    w_mutex_lock(&room_mutex);
+    generation = room_generation;
+    w_mutex_unlock(&room_mutex);
+
+    return generation;
+}
+
+void w_input_room_signal(void) {
+    pthread_once(&room_once, w_input_room_init);
+
+    w_mutex_lock(&room_mutex);
+    room_generation++;
+    pthread_cond_broadcast(&room_cond);
+    w_mutex_unlock(&room_mutex);
+}
+
+/* Monotonic now. Whole seconds where no monotonic clock with finer resolution is used */
+static void w_input_monotonic_now(struct timespec * ts) {
+#ifdef W_INPUT_WAIT_MONOTONIC_COND
+    clock_gettime(CLOCK_MONOTONIC, ts);
+#else
+    ts->tv_sec = w_get_monotonic_time();
+    ts->tv_nsec = 0;
+#endif
+}
+
+#ifndef __MACH__
+/* One slice of a second of the wait, for where room_cond cannot run on the monotonic clock. winpthreads turns the
+ * absolute time into a relative timeout when the wait starts, so a clock step only matters between taking it and that
+ * call: slices bound that to a second, while the total is kept on the monotonic clock by the caller. */
+static int w_input_cond_wait_slice(void) {
+    struct timespec ts;
+    int error;
+
+    gettime(&ts);
+    ts.tv_sec += 1;
+    error = pthread_cond_timedwait(&room_cond, &room_mutex, &ts);
+
+    return error == ETIMEDOUT ? 0 : error;
+}
+#endif
+
+/* One wait on room_cond, with room_mutex held, until the monotonic deadline at most. Returns ETIMEDOUT if the deadline
+ * passed, 0 on a wake-up, a slice that ended or a spurious return, or another error. */
+static int w_input_cond_wait(const struct timespec * deadline) {
+#if defined(W_INPUT_WAIT_MONOTONIC_COND)
+    if (room_cond_monotonic) {
+        return pthread_cond_timedwait(&room_cond, &room_mutex, deadline);
+    }
+
+    return w_input_cond_wait_slice();
+#elif defined(__MACH__)
+    struct timespec now;
+    struct timespec remaining;
+
+    w_input_monotonic_now(&now);
+
+    if (deadline->tv_sec <= now.tv_sec) {
+        return ETIMEDOUT;
+    }
+
+    remaining.tv_sec = deadline->tv_sec - now.tv_sec;
+    remaining.tv_nsec = 0;
+
+    return pthread_cond_timedwait_relative_np(&room_cond, &room_mutex, &remaining);
+#else
+    (void) deadline;
+
+    return w_input_cond_wait_slice();
+#endif
+}
+
+static bool w_input_deadline_passed(const struct timespec * deadline) {
+    struct timespec now;
+
+    w_input_monotonic_now(&now);
+
+    return now.tv_sec > deadline->tv_sec || (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec);
+}
+
+void w_input_wait(unsigned int seconds, unsigned long generation) {
+    struct timespec deadline;
+
+    w_input_monotonic_now(&deadline);
+    deadline.tv_sec += seconds;
+
+    pthread_once(&room_once, w_input_room_init);
+
+    w_mutex_lock(&room_mutex);
+    while (room_generation == generation) {
+        int error = w_input_cond_wait(&deadline);
+
+        if (error == ETIMEDOUT || (!error && w_input_deadline_passed(&deadline))) {
+            break;
+        }
+
+        if (error) {
+            /* Neither a deadline nor a wake-up: sleep out the rest instead of spinning */
+            struct timespec now;
+
+            w_mutex_unlock(&room_mutex);
+            w_input_monotonic_now(&now);
+
+            if (deadline.tv_sec > now.tv_sec) {
+                sleep((unsigned int) (deadline.tv_sec - now.tv_sec));
+            }
+
+            return;
+        }
+    }
+    w_mutex_unlock(&room_mutex);
+}
+
+void w_lc_warn_unread(logreader * lf, w_lc_unread_reason_t reason, int64_t size, int64_t position) {
+    static const char * const left_as[] = {
+        [W_LC_UNREAD_ROTATED] = "rotated",
+        [W_LC_UNREAD_TRUNCATED] = "truncated",
+        [W_LC_UNREAD_REMOVED] = "removed or can no longer be opened",
+        [W_LC_UNREAD_NEXT_DATE] = "replaced by the file of the next date",
+        [W_LC_UNREAD_READ_ERROR] = "skipped to its end after a read error",
+    };
+    bool delayed = lf->delayed;
+    bool known = size >= 0 && position >= 0;
+    bool counted = (reason == W_LC_UNREAD_ROTATED || reason == W_LC_UNREAD_TRUNCATED) && known && size > position;
+
+    if (!delayed) {
+        return;
+    }
+
+    /* The file is left: whatever was waiting in it is gone with it */
+    w_update_delayed(lf, true);
+
+    if (reason == W_LC_UNREAD_ROTATED && known && !counted) {
+        return;
+    }
+
+    if (counted) {
+        mwarn("File '%s' was %s before %s" FTELL_TT " byte(s) of it were read. They will not be collected.",
+              lf->file, left_as[reason], reason == W_LC_UNREAD_TRUNCATED ? "at least " : "", FTELL_INT64 (size - position));
+    } else {
+        mwarn("File '%s' was %s with unread lines still in it. They will not be collected.", lf->file, left_as[reason]);
+    }
+}
+
 w_message_t * w_msg_queue_pop(w_msg_queue_t * msg){
     w_message_t *message;
     unsigned long lost;
+    bool wake;
+    bool room_reported = false;
+    const char * name = NULL;
 
     w_mutex_lock(&msg->mutex);
 
@@ -2118,7 +2510,14 @@ w_message_t * w_msg_queue_pop(w_msg_queue_t * msg){
         }
     }
 
+    wake = w_msg_queue_readers_may_resume(msg, &room_reported, &name);
+
     w_mutex_unlock(&msg->mutex);
+
+    if (wake) {
+        w_msg_queue_wake_readers(room_reported, name);
+    }
+
     return message;
 }
 
@@ -2257,9 +2656,13 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
     memset(&lpFileInformation, 0, sizeof(BY_HANDLE_FILE_INFORMATION));
 #endif
 
+    unsigned long generation = w_input_room_generation();
+
     /* Daemon loop */
     while (1) {
-        sleep(loop_timeout);
+        /* Sleeps loop_timeout, or less if the sender made room for readers that were refused a slot */
+        w_input_wait(loop_timeout, generation);
+        generation = w_input_room_generation();
 
 #ifdef WIN32
         /* Check for messages in the event viewer */
@@ -2317,7 +2720,8 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
                 */
     #ifndef WIN32
 
-                if(current->age) {
+                /* A delayed file still has lines to read: it is not aged out until they are */
+                if(current->age && !current->delayed) {
                     if ((fstat(fileno(current->fp), &tmp_stat)) == -1) {
                         merror(FSTAT_ERROR, current->file, errno, strerror(errno));
 
@@ -2344,6 +2748,9 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
                if (current->multiline == NULL) {
                    if ((r = fgetc(current->fp)) == EOF) {
                        clearerr(current->fp);
+                       if (current->delayed) {
+                           w_update_delayed(current, true);
+                       }
                        w_mutex_unlock(&current->mutex);
                        rwlock_unlock(&files_update_rwlock);
                        continue;
@@ -2355,7 +2762,7 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
     #endif
 
 #ifdef WIN32
-            if(current->age) {
+            if(current->age && !current->delayed) {
                 if (current->fp == NULL || (get_fp_file_information(current->fp, &lpFileInformation) == 0)) {
                     merror("Unable to get file information.");
                     w_mutex_unlock(&current->mutex);
@@ -2430,6 +2837,11 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
                 current->read(current, &r, 0);
                 /* Check for error */
                 if (!ferror(current->fp)) {
+                    /* A pass that reached the end of the file leaves no lines waiting in it */
+                    if (current->delayed) {
+                        w_update_delayed(current, w_file_at_end(current));
+                    }
+
                     /* Clear EOF */
                     clearerr(current->fp);
 
@@ -2472,7 +2884,7 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
                         }
 #ifdef WIN32
                         if (current->fp != NULL) {
-                            if (current->future == 0 || atomic_int_get(&_startup_completed)) {
+                            if (w_start_from_bookmark(current)) {
                                 w_set_to_last_line_read(current);
                             } else {
                                 int64_t offset = w_set_to_pos(current, 0, SEEK_END);
@@ -2481,6 +2893,12 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
                         }
 #endif
                     }
+#ifndef WIN32
+                    else {
+                        /* The file was left at its end: whatever was waiting in it is skipped */
+                        w_lc_warn_unread(current, W_LC_UNREAD_READ_ERROR, -1, -1);
+                    }
+#endif
                     /* Increase the error count  */
                     current->ign++;
 
@@ -2794,6 +3212,7 @@ static void w_set_file_head(const char * path, os_file_status_t * data, const os
 int w_update_file_status(const char * path, int64_t pos, EVP_MD_CTX * context) {
 
     os_file_status_t * data;
+    const os_file_status_t * old;
     os_malloc(sizeof(os_file_status_t), data);
 
     data->context = context;
@@ -2803,7 +3222,9 @@ int w_update_file_status(const char * path, int64_t pos, EVP_MD_CTX * context) {
     memcpy(data->hash, output, sizeof(os_sha1));
 
     data->offset = pos;
-    w_set_file_head(path, data, OSHash_Get_ex(files_status, path), NULL);
+    old = OSHash_Get_ex(files_status, path);
+    data->delayed = old ? old->delayed : false;
+    w_set_file_head(path, data, old, NULL);
 
     if (OSHash_Update_ex(files_status, path, data) != 1) {
         if (OSHash_Add_ex(files_status, path, data) != 2) {
@@ -2997,12 +3418,19 @@ STATIC void w_load_files_status(cJSON * global_json) {
         os_malloc(sizeof(os_file_status_t), data);
         memcpy(data->hash, hash_str, sizeof(os_sha1));
         data->offset = value_offset;
+        data->delayed = cJSON_IsTrue(cJSON_GetObjectItem(localfile_item, OS_LOGCOLLECTOR_JSON_DELAYED));
 
         EVP_MD_CTX *context = EVP_MD_CTX_new();
         os_sha1 output;
 
         if (OS_SHA1_File_Nbytes(path_str, &context, output, OS_BINARY, value_offset) < 0) {
             mdebug1(LOGCOLLECTOR_FILE_NOT_EXIST, path_str);
+
+            if (data->delayed) {
+                mwarn("File '%s' could not be read up to the position saved by the last run (it was truncated or replaced "
+                      "while the agent was stopped), and lines were still waiting in it. They will not be collected.", path_str);
+            }
+
             EVP_MD_CTX_free(context);
             os_free(data);
             continue;
@@ -3060,6 +3488,11 @@ STATIC char * w_save_files_status_to_cJSON() {
             cJSON_AddStringToObject(item, OS_LOGCOLLECTOR_JSON_PATH, path);
             cJSON_AddStringToObject(item, OS_LOGCOLLECTOR_JSON_HASH, data->hash);
             cJSON_AddStringToObject(item, OS_LOGCOLLECTOR_JSON_OFFSET, offset);
+
+            if (data->delayed) {
+                cJSON_AddBoolToObject(item, OS_LOGCOLLECTOR_JSON_DELAYED, true);
+            }
+
             cJSON_AddItemToArray(array, item);
 
             hash_node = OSHash_Next(files_status, &index, hash_node);
@@ -3105,6 +3538,8 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         return 0;
     }
 
+    lf->delayed = false;
+
     if (data = (os_file_status_t *)OSHash_Get_ex(files_status, lf->file), data == NULL) {
         if (atomic_int_get(&_startup_completed)) {
             mdebug1("New file '%s' discovered at runtime with no bookmark. Reading from beginning.", lf->file);
@@ -3143,12 +3578,28 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         return -1;
     }
 
+    /* Without an <only-future-events> element the limit is not set: a delayed file is still given the default one */
+    long max_size = data->delayed && lf->diff_max_size <= 0 ? DIFF_DEFAULT_SIZE : lf->diff_max_size;
+
     if (strcmp(output, data->hash)) {
+        if (data->delayed) {
+            mwarn("File '%s' was replaced while the agent was stopped, with lines from the last run still waiting in it. "
+                  "They will not be collected.", lf->file);
+        }
+
         result = w_set_to_pos(lf, 0, SEEK_SET);
-    } else if (stat_fd.st_size - data->offset > lf->diff_max_size) {
+    } else if (stat_fd.st_size - data->offset > max_size) {
+        if (data->delayed) {
+            mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the only-future-events "
+                  "max-size (" FTELL_TT " byte(s)). They will not be collected.",
+                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 max_size);
+        }
+
         result = w_set_to_pos(lf, 0, SEEK_END);
     } else {
         EVP_MD_CTX_free(context);
+        /* The lines the last run left waiting are still after the bookmark */
+        lf->delayed = data->delayed;
         return w_set_to_pos(lf, data->offset, SEEK_SET);
     }
 
@@ -3173,6 +3624,7 @@ STATIC int w_update_hash_node(char * path, int64_t pos) {
     os_malloc(sizeof(os_file_status_t), data);
 
     data->offset = pos;
+    data->delayed = false;
 
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     os_sha1 output;
@@ -3196,6 +3648,83 @@ STATIC int w_update_hash_node(char * path, int64_t pos) {
     }
 
     return 0;
+}
+
+STATIC bool w_start_from_bookmark(logreader * lf) {
+    const os_file_status_t * data;
+
+    if (lf->future == 0 || atomic_int_get(&_startup_completed)) {
+        return true;
+    }
+
+    if (lf->file == NULL) {
+        return false;
+    }
+
+    data = OSHash_Get_ex(files_status, lf->file);
+
+    return data != NULL && data->delayed;
+}
+
+STATIC void w_update_delayed(logreader * lf, bool reached_eof) {
+    os_file_status_t * data;
+
+    if (reached_eof) {
+        lf->delayed = false;
+    }
+
+    if (lf->file == NULL) {
+        return;
+    }
+
+    if (data = (os_file_status_t *) OSHash_Get_ex(files_status, lf->file), data != NULL) {
+        data->delayed = lf->delayed;
+    }
+}
+
+STATIC bool w_file_at_end(logreader * lf) {
+    int64_t size;
+    int64_t position = w_ftell(lf->fp);
+    int c = 0;
+    int scanned = 0;
+    bool failed;
+#ifndef WIN32
+    struct stat stat_fd;
+
+    if (position < 0 || fstat(fileno(lf->fp), &stat_fd) == -1) {
+        return false;
+    }
+
+    size = stat_fd.st_size;
+#else
+    BY_HANDLE_FILE_INFORMATION info;
+
+    if (position < 0 || !get_fp_file_information(lf->fp, &info)) {
+        return false;
+    }
+
+    size = ((int64_t) info.nFileSizeHigh << 32) | info.nFileSizeLow;
+#endif
+
+    if (position >= size) {
+        return true;
+    }
+
+    /* The readers stop before a last line that has no line feed yet and wait for the rest of it */
+    while (scanned < OS_MAXSTR && (c = fgetc(lf->fp)) != EOF && c != '\n') {
+        scanned++;
+    }
+
+    /* A read error or a position that cannot be restored says nothing about the end of the file: it stays delayed */
+    failed = c == EOF && ferror(lf->fp);
+
+    if (w_fseek(lf->fp, position, SEEK_SET) < 0 || failed) {
+        return false;
+    }
+
+    clearerr(lf->fp);
+
+    return c == EOF;
 }
 
 STATIC int64_t w_set_to_pos(logreader * lf, int64_t pos, int mode) {

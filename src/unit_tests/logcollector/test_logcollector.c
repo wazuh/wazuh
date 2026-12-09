@@ -24,6 +24,7 @@
 #include "../wrappers/libc/stdio_wrappers.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 #include "../wrappers/externals/cJSON/cJSON_wrappers.h"
+#include <fcntl.h>
 #include "../wrappers/wazuh/shared/file_op_wrappers.h"
 #include "../wrappers/wazuh/os_crypto/sha1_op_wrappers.h"
 #include "../wrappers/posix/pthread_wrappers.h"
@@ -44,6 +45,16 @@ void w_load_files_status(cJSON *global_json);
 void w_initialize_file_status();
 int w_update_hash_node(char * path, int64_t pos);
 int w_set_to_last_line_read(logreader *lf);
+bool w_start_from_bookmark(logreader * lf);
+void w_update_delayed(logreader * lf, bool reached_eof);
+bool w_file_at_end(logreader * lf);
+int update_fname(int i, int j);
+int __real_fclose(FILE * stream);
+void w_input_room_init(void);
+extern pthread_cond_t room_cond;
+extern pthread_mutex_t room_mutex;
+extern bool room_cond_monotonic;
+int __real_pthread_condattr_setclock(pthread_condattr_t * attr, clockid_t clock_id);
 void free_files_status_data(os_file_status_t *data);
 bool host_ip_in_formats();
 
@@ -63,6 +74,24 @@ static wfd_t * show_backup;
 // Aux functions
 void set_gs_journald_ofe(bool exist, bool ofe, uint64_t timestamp);
 int check_pattern_expand(int do_seek);
+
+/* Makes the monotonic condition of the input threads fail to set up */
+static bool setclock_fails = false;
+
+int __wrap_pthread_condattr_setclock(pthread_condattr_t * attr, clockid_t clock_id) {
+    if (setclock_fails) {
+        return EINVAL;
+    }
+
+    return __real_pthread_condattr_setclock(attr, clock_id);
+}
+
+/* The lookup of the bookmark of a file */
+static void expect_status_lookup(const char * path, os_file_status_t * node) {
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, path);
+    will_return(__wrap_OSHash_Get_ex, node);
+}
 
 /* setup/teardown */
 
@@ -429,6 +458,56 @@ void test_w_update_file_status_update_OK(void ** state) {
     assert_int_equal(retval,0);;
 }
 
+/* The flag of a file that was left delayed survives the update of its position */
+void test_w_update_file_status_keeps_delayed(void ** state) {
+    char * path = "test/test.log";
+
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    os_file_status_t * old;
+    os_calloc(1, sizeof(os_file_status_t), old);
+    old->context = EVP_MD_CTX_new();
+    old->delayed = true;
+
+    __real_OSHash_Add_ex(mock_hashmap, path, old);
+
+    expect_value(__wrap_OS_SHA1_Stream, buf, NULL);
+    will_return(__wrap_OS_SHA1_Stream, "a7a899f25aeda32989d1029839ef2e594835c211");
+
+    expect_status_lookup(path, old);
+    will_return(__wrap_OSHash_Update_ex, 1);
+
+    assert_int_equal(w_update_file_status(path, 0, EVP_MD_CTX_new()), 0);
+
+    os_file_status_t * updated = __real_OSHash_Get(mock_hashmap, path);
+
+    assert_non_null(updated);
+    assert_true(updated->delayed);
+}
+
+void test_w_update_file_status_new_file_not_delayed(void ** state) {
+    char * path = "test/test.log";
+
+    expect_value(__wrap_OS_SHA1_Stream, buf, NULL);
+    will_return(__wrap_OS_SHA1_Stream, "a7a899f25aeda32989d1029839ef2e594835c211");
+
+    expect_status_lookup(path, NULL);
+    will_return(__wrap_OSHash_Update_ex, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, files_status);
+    expect_string(__wrap_OSHash_Add_ex, key, path);
+    will_return(__wrap_OSHash_Add_ex, 2);
+
+    assert_int_equal(w_update_file_status(path, 0, EVP_MD_CTX_new()), 0);
+
+    os_file_status_t * added = __real_OSHash_Get(mock_hashmap, path);
+
+    assert_non_null(added);
+    assert_false(added->delayed);
+}
+
 /* w_set_to_pos */
 
 void test_w_set_to_pos_localfile_NULL(void ** state) {
@@ -553,6 +632,75 @@ void test_w_save_files_status_to_cJSON_OK(void ** state) {
     expect_string(__wrap_cJSON_AddStringToObject, name, "offset");
     expect_string(__wrap_cJSON_AddStringToObject, string, "5");
     will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
+
+    expect_function_call(__wrap_cJSON_AddItemToArray);
+    will_return(__wrap_cJSON_AddItemToArray, true);
+
+    expect_value(__wrap_OSHash_Next, self, files_status);
+    will_return(__wrap_OSHash_Next, NULL);
+
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    expect_function_call(__wrap_pthread_rwlock_rdlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    expect_function_call(__wrap_pthread_rwlock_rdlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    expect_function_call(__wrap_pthread_rwlock_rdlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    will_return(__wrap_cJSON_PrintUnformatted, "test_1234");
+
+    expect_function_call(__wrap_cJSON_Delete);
+
+    char * ret = w_save_files_status_to_cJSON();
+
+    assert_string_equal(ret, "test_1234");
+}
+
+/* A delayed file is saved with its flag, so the next run can resume it */
+void test_w_save_files_status_to_cJSON_delayed(void ** state) {
+    test_logcollector_t *test_data = *state;
+
+    os_file_status_t * data = test_data->status;
+    OSHashNode *hash_node = test_data->node;
+
+    strcpy(data->hash,"test1234");
+    data->offset = 5;
+    data->delayed = true;
+
+    hash_node->key = "test";
+    hash_node->data = data;
+
+    expect_function_call(__wrap_pthread_rwlock_rdlock);
+    strcpy(macos_log_vault.timestamp,"hi 123");
+    macos_log_vault.settings = "my settings";
+
+    expect_value(__wrap_OSHash_Begin, self, files_status);
+    will_return(__wrap_OSHash_Begin, hash_node);
+
+    will_return(__wrap_cJSON_CreateObject, (cJSON *) 1);
+
+    expect_string(__wrap_cJSON_AddArrayToObject, name, "files");
+    will_return(__wrap_cJSON_AddArrayToObject, (cJSON *) 1);
+
+    will_return(__wrap_cJSON_CreateObject, (cJSON *) 1);
+
+    expect_string(__wrap_cJSON_AddStringToObject, name, "path");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "test");
+    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
+
+    expect_string(__wrap_cJSON_AddStringToObject, name, "hash");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "test1234");
+    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
+
+    expect_string(__wrap_cJSON_AddStringToObject, name, "offset");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "5");
+    will_return(__wrap_cJSON_AddStringToObject, (cJSON *)1);
+
+    // Only a delayed file carries the flag
+    will_return(__wrap_cJSON_AddBoolToObject, (cJSON *)1);
 
     expect_function_call(__wrap_cJSON_AddItemToArray);
     will_return(__wrap_cJSON_AddItemToArray, true);
@@ -819,6 +967,411 @@ void test_w_save_files_status_to_cJSON_data(void ** state) {
     os_free(data);
     os_free(hash_node);
 
+}
+
+/* w_start_from_bookmark */
+
+void test_w_start_from_bookmark_not_future(void ** state) {
+    logreader lf = { .file = "test", .future = 0 };
+
+    atomic_int_set(&_startup_completed, 0);
+    assert_true(w_start_from_bookmark(&lf));
+}
+
+void test_w_start_from_bookmark_startup_completed(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+
+    atomic_int_set(&_startup_completed, 1);
+    assert_true(w_start_from_bookmark(&lf));
+}
+
+/* only-future-events at startup: the end of the file, as before */
+void test_w_start_from_bookmark_future_without_bookmark(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+
+    atomic_int_set(&_startup_completed, 0);
+    expect_status_lookup("test", NULL);
+    assert_false(w_start_from_bookmark(&lf));
+}
+
+void test_w_start_from_bookmark_future_not_delayed(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+    os_file_status_t data = { .offset = 10, .delayed = false };
+
+    atomic_int_set(&_startup_completed, 0);
+    expect_status_lookup("test", &data);
+    assert_false(w_start_from_bookmark(&lf));
+}
+
+/* No file name: no bookmark to look up, the end of the input as before */
+void test_w_start_from_bookmark_future_without_file(void ** state) {
+    logreader lf = { .file = NULL, .future = 1 };
+
+    atomic_int_set(&_startup_completed, 0);
+    assert_false(w_start_from_bookmark(&lf));
+}
+
+/* only-future-events at startup, but the last run left lines waiting: they are read, not skipped */
+void test_w_start_from_bookmark_future_delayed(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+    os_file_status_t data = { .offset = 10, .delayed = true };
+
+    atomic_int_set(&_startup_completed, 0);
+    expect_status_lookup("test", &data);
+    assert_true(w_start_from_bookmark(&lf));
+}
+
+/* w_update_delayed */
+
+void test_w_update_delayed_keeps_delay_and_saves_it(void ** state) {
+    logreader lf = { .file = "test", .delayed = true };
+    os_file_status_t data = { .delayed = false };
+
+    expect_status_lookup("test", &data);
+    w_update_delayed(&lf, false);
+
+    assert_true(lf.delayed);
+    assert_true(data.delayed);
+}
+
+/* Only a pass that reached the end of the file clears it */
+void test_w_update_delayed_end_of_file_clears_it(void ** state) {
+    logreader lf = { .file = "test", .delayed = true };
+    os_file_status_t data = { .delayed = true };
+
+    expect_status_lookup("test", &data);
+    w_update_delayed(&lf, true);
+
+    assert_false(lf.delayed);
+    assert_false(data.delayed);
+}
+
+void test_w_update_delayed_without_bookmark(void ** state) {
+    logreader lf = { .file = "test", .delayed = true };
+
+    expect_status_lookup("test", NULL);
+    w_update_delayed(&lf, true);
+
+    assert_false(lf.delayed);
+}
+
+/* w_file_at_end */
+
+static void expect_position_and_size(FILE * fp, int64_t position, int size) {
+    expect_value(__wrap_w_ftell, x, fp);
+    will_return(__wrap_w_ftell, position);
+
+    expect_value(__wrap_fileno, __stream, fp);
+    will_return(__wrap_fileno, 1);
+
+    expect_value(__wrap_fstat, __fd, 1);
+    will_return(__wrap_fstat, 0100000);
+    will_return(__wrap_fstat, size);
+    will_return(__wrap_fstat, 0);
+}
+
+/* The position is put back after looking for a line feed */
+static void expect_position_restored(FILE * fp, int64_t position) {
+    expect_value(__wrap_w_fseek, x, fp);
+    expect_value(__wrap_w_fseek, pos, position);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_function_call(__wrap_clearerr);
+    expect_value(__wrap_clearerr, __stream, fp);
+}
+
+void test_w_file_at_end_position_reached_size(void ** state) {
+    logreader lf = { .fp = (FILE *) 1 };
+
+    expect_position_and_size(lf.fp, 10, 10);
+    assert_true(w_file_at_end(&lf));
+}
+
+/* Readers stop before a last line without its line feed: nothing complete is waiting */
+void test_w_file_at_end_partial_last_line(void ** state) {
+    logreader lf = { .fp = fdopen(open("/dev/null", O_RDONLY), "r") };
+
+    assert_non_null(lf.fp);
+
+    expect_position_and_size(lf.fp, 5, 8);
+    will_return(__wrap_fgetc, 'a');
+    will_return(__wrap_fgetc, 'b');
+    will_return(__wrap_fgetc, 'c');
+    will_return(__wrap_fgetc, EOF);
+    expect_position_restored(lf.fp, 5);
+
+    assert_true(w_file_at_end(&lf));
+
+    __real_fclose(lf.fp);
+}
+
+void test_w_file_at_end_complete_line_waiting(void ** state) {
+    logreader lf = { .fp = (FILE *) 1 };
+
+    expect_position_and_size(lf.fp, 5, 40);
+    will_return(__wrap_fgetc, 'a');
+    will_return(__wrap_fgetc, '\n');
+    expect_position_restored(lf.fp, 5);
+
+    assert_false(w_file_at_end(&lf));
+}
+
+void test_w_file_at_end_unknown_size_or_position(void ** state) {
+    logreader lf = { .fp = (FILE *) 1 };
+
+    // A failed ftell or fstat is not an end of file
+    expect_value(__wrap_w_ftell, x, lf.fp);
+    will_return(__wrap_w_ftell, -1);
+    assert_false(w_file_at_end(&lf));
+
+    expect_value(__wrap_w_ftell, x, lf.fp);
+    will_return(__wrap_w_ftell, 5);
+    expect_value(__wrap_fileno, __stream, lf.fp);
+    will_return(__wrap_fileno, 1);
+    expect_value(__wrap_fstat, __fd, 1);
+    will_return(__wrap_fstat, 0100000);
+    will_return(__wrap_fstat, 0);
+    will_return(__wrap_fstat, -1);
+    assert_false(w_file_at_end(&lf));
+}
+
+/* A position that cannot be put back says nothing about the end: the file stays delayed */
+void test_w_file_at_end_seek_back_fails(void ** state) {
+    logreader lf = { .fp = (FILE *) 1 };
+
+    expect_position_and_size(lf.fp, 5, 40);
+    will_return(__wrap_fgetc, 'a');
+    will_return(__wrap_fgetc, '\n');
+
+    expect_value(__wrap_w_fseek, x, lf.fp);
+    expect_value(__wrap_w_fseek, pos, 5);
+    will_return(__wrap_w_fseek, -1);
+
+    assert_false(w_file_at_end(&lf));
+}
+
+/* The same for a read error, which ends the scan like an end of file does */
+void test_w_file_at_end_read_error(void ** state) {
+    int fd = open("/dev/null", O_RDONLY);
+    logreader lf = { .fp = fdopen(fd, "r") };
+
+    assert_non_null(lf.fp);
+    // Writing to a stream open for reading sets its error flag
+    fputc('x', lf.fp);
+    assert_true(ferror(lf.fp));
+
+    expect_position_and_size(lf.fp, 5, 8);
+    will_return(__wrap_fgetc, EOF);
+
+    expect_value(__wrap_w_fseek, x, lf.fp);
+    expect_value(__wrap_w_fseek, pos, 5);
+    will_return(__wrap_w_fseek, 0);
+
+    assert_false(w_file_at_end(&lf));
+
+    __real_fclose(lf.fp);
+    errno = 0;
+}
+
+/* update_fname: a date-named location that moves to the next day closes the file it was reading */
+
+static logreader * fname_logff_bak;
+
+static int setup_update_fname(void ** state) {
+    logreader * list = calloc(2, sizeof(logreader));
+
+    if (list == NULL) {
+        return -1;
+    }
+
+    fname_logff_bak = logff;
+    logff = list;
+    logff[0].logformat = "syslog";
+    logff[0].ffile = "/var/log/fixed.log";
+    os_strdup("/var/log/old.log", logff[0].file);
+    *state = list;
+    return 0;
+}
+
+static int teardown_update_fname(void ** state) {
+    logff = fname_logff_bak;
+    free(((logreader *) *state)[0].file);
+    free(*state);
+    return 0;
+}
+
+void test_update_fname_next_date_warns_if_delayed(void ** state) {
+    logreader * lf = *state;
+
+    lf->delayed = true;
+
+    expect_status_lookup("/var/log/old.log", NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/old.log' was replaced by the file of the next date with unread lines still in it. "
+                  "They will not be collected.");
+    expect_string(__wrap__minfo, formatted_msg, "(1952): Monitoring variable log file: '/var/log/fixed.log'.");
+
+    assert_int_equal(update_fname(0, -1), 1);
+
+    assert_false(lf->delayed);
+    assert_string_equal(lf->file, "/var/log/fixed.log");
+}
+
+void test_update_fname_next_date_silent_if_not_delayed(void ** state) {
+    logreader * lf = *state;
+
+    expect_string(__wrap__minfo, formatted_msg, "(1952): Monitoring variable log file: '/var/log/fixed.log'.");
+
+    assert_int_equal(update_fname(0, -1), 1);
+
+    assert_string_equal(lf->file, "/var/log/fixed.log");
+}
+
+/* handle_file: a file opened at startup with only-future-events */
+
+static logreader * handle_logff_bak;
+
+typedef struct {
+    char * path;
+    FILE * fp;
+} handle_file_ctx_t;
+
+static int setup_handle_file(void ** state) {
+    handle_file_ctx_t * ctx = calloc(1, sizeof(handle_file_ctx_t));
+
+    if (ctx == NULL) {
+        return -1;
+    }
+
+    if (setup_local_hashmap(state) != 0) {
+        free(ctx);
+        return -1;
+    }
+
+    ctx->path = "/var/log/handle_file.log";
+    ctx->fp = tmpfile();
+
+    if (ctx->fp == NULL) {
+        free(ctx);
+        return -1;
+    }
+
+    handle_logff_bak = logff;
+    logff = calloc(2, sizeof(logreader));
+    logff[0].logformat = "syslog";
+    logff[0].file = ctx->path;
+    logff[0].future = 1;
+    *state = ctx;
+    return 0;
+}
+
+static int teardown_handle_file(void ** state) {
+    handle_file_ctx_t * ctx = *state;
+
+    __real_fclose(ctx->fp);
+    free(logff);
+    logff = handle_logff_bak;
+    free(ctx);
+    *state = NULL;
+    return teardown_local_hashmap(state);
+}
+
+static void expect_vetted_open(handle_file_ctx_t * ctx) {
+    expect_w_fopen_vetted_follow(ctx->path, "rb", ctx->fp);
+}
+
+/* What handle_file reads of the opened file before it decides where to start */
+static void expect_handle_file_stat(void) {
+    expect_any(__wrap_fileno, __stream);
+    will_return(__wrap_fileno, 1);
+
+    expect_any(__wrap_fstat, __fd);
+    will_return(__wrap_fstat, 0100000);
+    will_return(__wrap_fstat, 10);
+    will_return(__wrap_fstat, 0);
+}
+
+/* The last run left the file delayed: it resumes at its bookmark, not at its end */
+void test_handle_file_future_resumes_delayed_bookmark(void ** state) {
+    handle_file_ctx_t * ctx = *state;
+    os_file_status_t data = {.hash = "1234", .offset = 4, .delayed = true};
+    int mode = OS_BINARY;
+
+    atomic_int_set(&_startup_completed, 0);
+
+    expect_vetted_open(ctx);
+    expect_handle_file_stat();
+
+    // w_start_from_bookmark, then w_set_to_last_line_read
+    expect_status_lookup(ctx->path, &data);
+    expect_status_lookup(ctx->path, &data);
+
+    expect_any(__wrap_fileno, __stream);
+    will_return(__wrap_fileno, 1);
+    expect_any(__wrap_fstat, __fd);
+    will_return(__wrap_fstat, 0100000);
+    will_return(__wrap_fstat, 10);
+    will_return(__wrap_fstat, 0);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, ctx->path);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 4);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 4);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, 4);
+
+    assert_int_equal(handle_file(0, -1, 1, 1), 0);
+
+    assert_true(logff[0].delayed);
+}
+
+/* A file that was not delayed still starts at its end */
+void test_handle_file_future_not_delayed_starts_at_end(void ** state) {
+    handle_file_ctx_t * ctx = *state;
+    os_file_status_t data = {.hash = "1234", .offset = 4, .delayed = false};
+    os_file_status_t * stored;
+    int mode = OS_BINARY;
+
+    atomic_int_set(&_startup_completed, 0);
+
+    // The bookmark in the table, which the update of the position replaces
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+    os_calloc(1, sizeof(os_file_status_t), stored);
+    stored->context = EVP_MD_CTX_new();
+    __real_OSHash_Add_ex(mock_hashmap, ctx->path, stored);
+
+    expect_vetted_open(ctx);
+    expect_handle_file_stat();
+
+    // w_start_from_bookmark
+    expect_status_lookup(ctx->path, &data);
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 0);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, 10);
+
+    // w_update_hash_node
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, ctx->path);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 10);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    will_return(__wrap_OSHash_Update_ex, 1);
+
+    assert_int_equal(handle_file(0, -1, 1, 1), 0);
+
+    assert_false(logff[0].delayed);
 }
 
 /* w_save_file_status */
@@ -1602,6 +2155,9 @@ void test_w_load_files_status_update_add_fail(void ** state) {
 
     will_return(__wrap_cJSON_GetStringValue, "1");
 
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
     expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
@@ -1680,6 +2236,9 @@ void test_w_load_files_status_update_hash_fail (void ** state) {
 
     will_return(__wrap_cJSON_GetStringValue, "1");
 
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
     expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
@@ -1706,6 +2265,9 @@ void test_w_load_files_status_update_hash_fail (void ** state) {
     will_return(__wrap_cJSON_GetObjectItem, 1);
 
     will_return(__wrap_cJSON_GetStringValue, "1");
+
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
 
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file2);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
@@ -1770,6 +2332,9 @@ void test_w_load_files_status_update_fail(void ** state) {
     will_return(__wrap_cJSON_GetObjectItem, 1);
 
     will_return(__wrap_cJSON_GetStringValue, "1");
+
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
 
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
@@ -1842,6 +2407,9 @@ void test_w_load_files_status_OK(void ** state) {
 
     will_return(__wrap_cJSON_GetStringValue, "1");
 
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
     expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
@@ -1868,6 +2436,157 @@ void test_w_load_files_status_OK(void ** state) {
 
     w_load_files_status(global_json);
 
+    // No "delayed" field: a file saved by an agent without this flag loads as not delayed
+    os_file_status_t * loaded = __real_OSHash_Get(mock_hashmap, file);
+    assert_non_null(loaded);
+    assert_false(loaded->delayed);
+}
+
+/* The flag a previous run saved is restored */
+void test_w_load_files_status_delayed(void ** state) {
+    char * file = "test";
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    os_file_status_t * data;
+    os_malloc(sizeof(os_file_status_t), data);
+    data->context = EVP_MD_CTX_new();
+
+    __real_OSHash_Add_ex(mock_hashmap, file, data);
+    cJSON *global_json = (cJSON*)1;
+
+    int mode = OS_BINARY;
+    struct stat stat_buf = { .st_mode = 0040000 };
+
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
+    will_return(__wrap_cJSON_GetArraySize, 1);
+
+    will_return(__wrap_cJSON_GetArrayItem, NULL);
+
+    //Path
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+
+    will_return(__wrap_cJSON_GetStringValue, "test");
+
+    expect_string(__wrap_stat, __file, file);
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    //Hash
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+
+    will_return(__wrap_cJSON_GetStringValue, "32bb98743e298dee0a654a654765c765d765ae80");
+
+    //Offset
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+
+    will_return(__wrap_cJSON_GetStringValue, "1");
+
+    // delayed
+    cJSON * delayed_item = cJSON_CreateTrue();
+    will_return(__wrap_cJSON_GetObjectItem, delayed_item);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "32bb98743e298dee0a654a654765c765d765ae80");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    will_return(__wrap_OSHash_Update_ex, 1);
+
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+
+    // << w_macos_set_status_from_JSON
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+    // >> w_journald_set_status_from_JSON
+
+    w_load_files_status(global_json);
+
+    os_file_status_t * loaded = __real_OSHash_Get(mock_hashmap, file);
+    assert_non_null(loaded);
+    assert_true(loaded->delayed);
+    free(delayed_item);
+}
+
+/* A file that is shorter than the saved position (truncated or replaced while stopped) is not loaded: a delayed one says so */
+static void load_files_status_unreadable(bool delayed) {
+    char * file = "test";
+    cJSON * delayed_item = delayed ? cJSON_CreateTrue() : NULL;
+    int mode = OS_BINARY;
+    struct stat stat_buf = { .st_mode = 0040000 };
+
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetArraySize, 1);
+    will_return(__wrap_cJSON_GetArrayItem, NULL);
+
+    //Path
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+    will_return(__wrap_cJSON_GetStringValue, file);
+
+    expect_string(__wrap_stat, __file, file);
+    will_return(__wrap_stat, &stat_buf);
+    will_return(__wrap_stat, 0);
+
+    //Hash
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+    will_return(__wrap_cJSON_GetStringValue, "32bb98743e298dee0a654a654765c765d765ae80");
+
+    //Offset
+    will_return(__wrap_cJSON_GetObjectItem, 1);
+    will_return(__wrap_cJSON_GetStringValue, "1");
+
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, delayed_item);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "32bb98743e298dee0a654a654765c765d765ae80");
+    will_return(__wrap_OS_SHA1_File_Nbytes, -1);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "(9000): File 'test' no longer exists.");
+
+    if (delayed) {
+        expect_string(__wrap__mwarn, formatted_msg,
+                      "File 'test' could not be read up to the position saved by the last run (it was truncated or replaced "
+                      "while the agent was stopped), and lines were still waiting in it. They will not be collected.");
+    }
+
+    //w_macos_set_status_from_JSON
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+
+    //w_journald_set_status_from_JSON
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+    will_return(__wrap_cJSON_GetStringValue, NULL);
+
+    w_load_files_status((cJSON *) 1);
+
+    assert_null(__real_OSHash_Get(mock_hashmap, file));
+    free(delayed_item);
+}
+
+void test_w_load_files_status_delayed_unreadable_warns(void ** state) {
+    load_files_status_unreadable(true);
+}
+
+void test_w_load_files_status_not_delayed_unreadable_silent(void ** state) {
+    load_files_status_unreadable(false);
 }
 
 void test_w_load_files_status_valid_timestamp_only(void ** state) {
@@ -2352,6 +3071,9 @@ void test_w_initialize_file_status_OK(void ** state) {
 
     will_return(__wrap_cJSON_GetStringValue, "1");
 
+    // delayed
+    will_return(__wrap_cJSON_GetObjectItem, NULL);
+
     expect_string(__wrap_OS_SHA1_File_Nbytes, fname, file);
     expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
     expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
@@ -2828,6 +3550,199 @@ void test_w_set_to_last_line_read_same_file(void ** state) {
     int ret = w_set_to_last_line_read(&log_reader);
 
     assert_int_equal(ret, -1);
+}
+
+/* A bookmark that still matches the file hands over the lines the last run left waiting */
+static void set_to_last_line_read_matching(bool saved_delayed, bool reader_delayed) {
+    int mode = OS_BINARY;
+
+    os_file_status_t data = {.hash = "1234", .offset = 1, .delayed = saved_delayed};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0, .delayed = reader_delayed};
+
+    expect_any(__wrap_OSHash_Get_ex, self);
+    expect_string(__wrap_OSHash_Get_ex, key, "test");
+    will_return(__wrap_OSHash_Get_ex, &data);
+
+    expect_value(__wrap_fileno, __stream, log_reader.fp);
+    will_return(__wrap_fileno, 1);
+
+    expect_value(__wrap_fstat, __fd, 1);
+    will_return(__wrap_fstat, 0040000);
+    will_return(__wrap_fstat, 1);
+    will_return(__wrap_fstat, 1);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, "test");
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 1);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_value(__wrap_w_ftell, x, 1);
+    will_return(__wrap_w_ftell, 1);
+
+    assert_int_equal(w_set_to_last_line_read(&log_reader), 1);
+    assert_int_equal(log_reader.delayed, saved_delayed);
+}
+
+void test_w_set_to_last_line_read_restores_delayed(void ** state) {
+    set_to_last_line_read_matching(true, false);
+}
+
+void test_w_set_to_last_line_read_not_delayed(void ** state) {
+    set_to_last_line_read_matching(false, true);
+}
+
+/* A matching bookmark with a backlog: a delayed file resumes up to the limit, whatever the configuration set. Over it,
+ * or without a limit for a file that was not delayed, the file skips to its end, and only a delayed one says so */
+static void set_to_last_line_read_backlog(bool delayed, long max_size, long file_size, bool skips, const char * warning) {
+    int mode = OS_BINARY;
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = max_size};
+    os_file_status_t data = {.hash = "1234", .offset = 1, .delayed = delayed};
+
+    if (skips) {
+        // The bookmark in the table, which the update of the position replaces
+        os_file_status_t * stored;
+
+        expect_function_call(__wrap_pthread_rwlock_wrlock);
+        expect_function_call(__wrap_pthread_rwlock_unlock);
+        os_calloc(1, sizeof(os_file_status_t), stored);
+        stored->context = EVP_MD_CTX_new();
+        __real_OSHash_Add_ex(mock_hashmap, "test", stored);
+    }
+
+    expect_status_lookup("test", &data);
+
+    expect_value(__wrap_fileno, __stream, log_reader.fp);
+    will_return(__wrap_fileno, 1);
+
+    expect_value(__wrap_fstat, __fd, 1);
+    will_return(__wrap_fstat, 0040000);
+    will_return(__wrap_fstat, file_size);
+    will_return(__wrap_fstat, 1);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, "test");
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    if (warning) {
+        expect_string(__wrap__mwarn, formatted_msg, warning);
+    }
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, skips ? 0 : 1);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_value(__wrap_w_ftell, x, 1);
+    will_return(__wrap_w_ftell, 1);
+
+    if (skips) {
+        // w_update_hash_node
+        expect_string(__wrap_OS_SHA1_File_Nbytes, fname, "test");
+        expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+        expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
+        will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+        will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+        will_return(__wrap_OSHash_Update_ex, 1);
+    }
+
+    assert_int_equal(w_set_to_last_line_read(&log_reader), 1);
+    assert_int_equal(log_reader.delayed, skips ? false : delayed);
+}
+
+/* Without an <only-future-events> element the limit is 0: a delayed file gets the default one */
+void test_w_set_to_last_line_read_delayed_without_limit_resumes(void ** state) {
+    set_to_last_line_read_backlog(true, 0, 10, false, NULL);
+}
+
+void test_w_set_to_last_line_read_delayed_over_default_limit_warns(void ** state) {
+    set_to_last_line_read_backlog(true, 0, 1 + DIFF_DEFAULT_SIZE + 4, true,
+                                  "File 'test' still had 10485764 byte(s) waiting from the last run, more than the "
+                                  "only-future-events max-size (10485760 byte(s)). They will not be collected.");
+}
+
+void test_w_set_to_last_line_read_delayed_over_configured_limit_warns(void ** state) {
+    set_to_last_line_read_backlog(true, 4, 10, true,
+                                  "File 'test' still had 9 byte(s) waiting from the last run, more than the "
+                                  "only-future-events max-size (4 byte(s)). They will not be collected.");
+}
+
+/* A file that was not delayed keeps the behaviour it had */
+void test_w_set_to_last_line_read_not_delayed_without_limit_unchanged(void ** state) {
+    set_to_last_line_read_backlog(false, 0, 10, true, NULL);
+}
+
+void test_w_set_to_last_line_read_not_delayed_over_limit_silent(void ** state) {
+    set_to_last_line_read_backlog(false, 4, 10, true, NULL);
+}
+
+/* The file was replaced while the agent was stopped: it is read from its start, and a delayed one says what it lost */
+static void set_to_last_line_read_replaced(bool delayed) {
+    int mode = OS_BINARY;
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0};
+    os_file_status_t data = {.hash = "1234", .offset = 1, .delayed = delayed};
+    os_file_status_t * stored;
+
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+    os_calloc(1, sizeof(os_file_status_t), stored);
+    stored->context = EVP_MD_CTX_new();
+    __real_OSHash_Add_ex(mock_hashmap, "test", stored);
+
+    expect_status_lookup("test", &data);
+
+    expect_value(__wrap_fileno, __stream, log_reader.fp);
+    will_return(__wrap_fileno, 1);
+
+    expect_value(__wrap_fstat, __fd, 1);
+    will_return(__wrap_fstat, 0040000);
+    will_return(__wrap_fstat, 10);
+    will_return(__wrap_fstat, 1);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, "test");
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "32bb98743e298dee0a654a654765c765d765ae80");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    if (delayed) {
+        expect_string(__wrap__mwarn, formatted_msg,
+                      "File 'test' was replaced while the agent was stopped, with lines from the last run still waiting in it. "
+                      "They will not be collected.");
+    }
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, 0);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_value(__wrap_w_ftell, x, 1);
+    will_return(__wrap_w_ftell, 0);
+
+    // w_update_hash_node
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, "test");
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 0);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    will_return(__wrap_OSHash_Update_ex, 1);
+
+    assert_int_equal(w_set_to_last_line_read(&log_reader), 0);
+    assert_false(log_reader.delayed);
+}
+
+void test_w_set_to_last_line_read_delayed_replaced_warns(void ** state) {
+    set_to_last_line_read_replaced(true);
+}
+
+void test_w_set_to_last_line_read_not_delayed_replaced_silent(void ** state) {
+    set_to_last_line_read_replaced(false);
 }
 
 void test_w_set_to_last_line_read_same_file_rotate(void ** state) {
@@ -3377,6 +4292,7 @@ static void free_msg_queue_push(w_msg_queue_t * msg_queue) {
     w_message_t * message;
 
     while (message = (w_message_t *) queue_pop(msg_queue->msg_queue), message) {
+        free(message->file);
         free(message->buffer);
         free(message);
     }
@@ -3534,6 +4450,753 @@ void test_w_msg_queue_push_no_summary_without_drops(void ** state) {
     assert_int_equal(msg_queue.dropped_since_warning, 0);
 
     free_msg_queue_push(&msg_queue);
+}
+
+/* File readers' slots on the agent queue */
+
+#define SLOT_QUEUE_SIZE 16 /* Holds 15 lines: file readers may reach 13, the last 2 are headroom */
+
+static OSHash slot_table_stub;
+static OSHash * slot_table_bak;
+
+static int setup_slot_table(void ** state) {
+    slot_table_bak = msg_queues_table;
+    msg_queues_table = &slot_table_stub;
+    return 0;
+}
+
+static int teardown_slot_table(void ** state) {
+    msg_queues_table = slot_table_bak;
+    return 0;
+}
+
+static void init_slot_queue(w_msg_queue_t * msg_queue, logtarget * target, socket_forwarder * forwarder) {
+    init_msg_queue_push(msg_queue, target, forwarder, SLOT_QUEUE_SIZE);
+    forwarder->name = "agent";
+    msg_queue->target_name = "agent";
+    msg_queue->file_limit = SLOT_QUEUE_SIZE - 1 - SLOT_QUEUE_SIZE / 8;
+}
+
+/* Lines of other producers, which hold no slot */
+static void fill_queue(w_msg_queue_t * msg_queue, logtarget * target, int lines) {
+    for (int i = 0; i < lines; i++) {
+        assert_int_equal(w_msg_queue_push(msg_queue, "a", NULL, 2, target, 0), 0);
+    }
+}
+
+#define DELAY_WARNING "Reading log files for target 'agent' is delayed: its message queue (16) has no room left for file readers. " \
+                      "The lines stay in the files until it has room."
+
+/* Pushes the line of a reader through the table, the way a reader does */
+static int push_with_slot(w_msg_queue_t * msg_queue, logtarget * targets, w_lc_slot_t * slot) {
+    expect_any(__wrap_OSHash_Get, self);
+    expect_string(__wrap_OSHash_Get, key, "agent");
+    will_return(__wrap_OSHash_Get, msg_queue);
+
+    return w_msg_hash_queues_push_slot("a", "test.log", 2, targets, 0, slot);
+}
+
+void test_w_lc_slot_init_agent_target(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget targets[2];
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { .queue = (w_msg_queue_t *) 1, .held = true, .refused = true };
+    logreader lf = { .log_target = targets, .delayed = true };
+
+    init_slot_queue(&msg_queue, targets, &forwarder);
+    targets[1].log_socket = NULL;
+
+    expect_value(__wrap_OSHash_Get, self, msg_queues_table);
+    expect_string(__wrap_OSHash_Get, key, "agent");
+    will_return(__wrap_OSHash_Get, &msg_queue);
+
+    w_lc_slot_init(&slot, &lf);
+
+    assert_ptr_equal(slot.queue, &msg_queue);
+    assert_false(slot.held);
+    assert_false(slot.refused);
+    assert_ptr_equal(slot.delayed, &lf.delayed);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_init_without_agent_target(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget targets[2];
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { .queue = (w_msg_queue_t *) 1, .held = true };
+    logreader lf = { .log_target = targets };
+
+    init_slot_queue(&msg_queue, targets, &forwarder);
+    forwarder.name = "custom";
+    targets[1].log_socket = NULL;
+
+    // The table is not looked up: such a reader is never gated
+    w_lc_slot_init(&slot, &lf);
+
+    assert_null(slot.queue);
+    assert_false(slot.held);
+    assert_true(w_lc_slot_take(&slot));
+    assert_int_equal(msg_queue.reserved, 0);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_take_reserves_one_slot(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+
+    assert_true(w_lc_slot_take(&slot));
+    assert_true(slot.held);
+    assert_int_equal(msg_queue.reserved, 1);
+
+    // A reader that holds a slot is not charged twice
+    assert_true(w_lc_slot_take(&slot));
+    assert_int_equal(msg_queue.reserved, 1);
+    assert_false(msg_queue.readers_waiting);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_take_refused_at_file_limit(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+    fill_queue(&msg_queue, &target, 13);
+
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slot));
+
+    assert_false(slot.held);
+    assert_true(slot.refused);
+    assert_int_equal(msg_queue.reserved, 0);
+    assert_int_equal(msg_queue.msg_queue->elements, 13);
+    assert_true(msg_queue.readers_waiting);
+    assert_true(msg_queue.delay_reported);
+
+    // Refused again in the same episode: no second warning
+    assert_false(w_lc_slot_take(&slot));
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_take_counts_reservations_against_limit(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slots[4] = { { 0 } };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    fill_queue(&msg_queue, &target, 11);
+
+    // 11 lines and 2 reservations reach the limit of 13
+    for (int i = 0; i < 4; i++) {
+        slots[i].queue = &msg_queue;
+    }
+    assert_true(w_lc_slot_take(&slots[0]));
+    assert_true(w_lc_slot_take(&slots[1]));
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slots[2]));
+    assert_int_equal(msg_queue.reserved, 2);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_take_delay_warning_throttled(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+    fill_queue(&msg_queue, &target, 13);
+
+    // A new episode within the interval of the last warning stays silent, but still holds the readers back
+    msg_queue.delay_warned = time(NULL);
+    assert_false(w_lc_slot_take(&slot));
+    assert_false(msg_queue.delay_reported);
+    assert_true(msg_queue.readers_waiting);
+
+    // Once the interval elapsed it warns again
+    msg_queue.delay_warned = time(NULL) - 61;
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slot));
+    assert_true(msg_queue.delay_reported);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+/* A sender that stays stuck keeps showing in the log, at most once per interval */
+void test_w_lc_slot_take_delay_warning_repeats_while_refused(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+    fill_queue(&msg_queue, &target, 13);
+
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slot));
+    assert_true(msg_queue.delay_reported);
+
+    // Same episode, inside the interval: silent
+    assert_false(w_lc_slot_take(&slot));
+    assert_false(w_lc_slot_take(&slot));
+
+    // Still refused once the interval elapsed: the warning is repeated, once
+    msg_queue.delay_warned = time(NULL) - 61;
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slot));
+    assert_false(w_lc_slot_take(&slot));
+    assert_true(msg_queue.delay_reported);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_release(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+
+    // Nothing held: nothing to give back
+    w_lc_slot_release(&slot);
+    assert_int_equal(msg_queue.reserved, 0);
+
+    assert_true(w_lc_slot_take(&slot));
+    w_lc_slot_release(&slot);
+    assert_false(slot.held);
+    assert_int_equal(msg_queue.reserved, 0);
+
+    // Released twice: still zero
+    w_lc_slot_release(&slot);
+    assert_int_equal(msg_queue.reserved, 0);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+/* A refusal marks the file delayed. A later pass that was not refused leaves the mark: only the end of the file clears it */
+void test_w_lc_slot_release_marks_file_delayed(void ** state) {
+    w_lc_slot_t slot = { .refused = true };
+    bool delayed = false;
+
+    slot.delayed = &delayed;
+    w_lc_slot_release(&slot);
+    assert_true(delayed);
+
+    slot.refused = false;
+    w_lc_slot_release(&slot);
+    assert_true(delayed);
+}
+
+void test_w_lc_slot_release_not_refused_keeps_file_not_delayed(void ** state) {
+    w_lc_slot_t slot = { .refused = false };
+    bool delayed = false;
+
+    slot.delayed = &delayed;
+    w_lc_slot_release(&slot);
+    assert_false(delayed);
+}
+
+/* A reader refused because of the reservations of the others is woken when they are released, with the queue empty */
+void test_w_lc_slot_release_wakes_readers_at_half(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slots[14] = { { 0 } };
+    unsigned long generation;
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+
+    for (int i = 0; i < 14; i++) {
+        slots[i].queue = &msg_queue;
+    }
+
+    for (int i = 0; i < 13; i++) {
+        assert_true(w_lc_slot_take(&slots[i]));
+    }
+
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slots[13]));
+    assert_int_equal(msg_queue.msg_queue->elements, 0);
+    assert_true(msg_queue.readers_waiting);
+    generation = w_input_room_generation();
+
+    // file_limit / 2 is 6: no wake-up until the reservations fall to 6
+    for (int i = 0; i < 6; i++) {
+        w_lc_slot_release(&slots[i]);
+        assert_int_equal(w_input_room_generation(), generation);
+        assert_true(msg_queue.readers_waiting);
+    }
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'agent' message queue fell to half of what file readers may use. Delayed log files are read again.");
+    w_lc_slot_release(&slots[6]);
+    assert_int_equal(msg_queue.reserved, 6);
+    assert_int_equal(w_input_room_generation(), generation + 1);
+    assert_false(msg_queue.readers_waiting);
+    assert_false(msg_queue.delay_reported);
+
+    // Once only
+    w_lc_slot_release(&slots[7]);
+    assert_int_equal(w_input_room_generation(), generation + 1);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_lc_slot_release_no_wake_without_waiting_readers(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+    unsigned long generation;
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+    assert_true(w_lc_slot_take(&slot));
+    generation = w_input_room_generation();
+
+    w_lc_slot_release(&slot);
+
+    assert_int_equal(w_input_room_generation(), generation);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+/* Producers without a slot keep the headroom, and never take room a reader reserved */
+void test_w_msg_queue_push_headroom_for_other_producers(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    slot.queue = &msg_queue;
+    fill_queue(&msg_queue, &target, 13);
+
+    // File readers are at their limit, the other producers still have the last two places
+    expect_string(__wrap__mwarn, formatted_msg, DELAY_WARNING);
+    assert_false(w_lc_slot_take(&slot));
+    fill_queue(&msg_queue, &target, 2);
+    assert_int_equal(msg_queue.msg_queue->elements, 15);
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'agent' message queue is full (16). 1 log line(s) lost since the last warning.");
+    expect_string(__wrap__mdebug2, formatted_msg, "Discarding log line for target 'agent'");
+    assert_int_equal(w_msg_queue_push(&msg_queue, "b", NULL, 2, &target, 0), -1);
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_msg_queue_push_respects_reservations(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_lc_slot_t slots[3] = { { 0 } };
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    fill_queue(&msg_queue, &target, 10);
+
+    for (int i = 0; i < 3; i++) {
+        slots[i].queue = &msg_queue;
+        assert_true(w_lc_slot_take(&slots[i]));
+    }
+    assert_int_equal(msg_queue.reserved, 3);
+
+    // 10 lines + 3 reservations: two more places before the 15 that fit, then a push without a slot is dropped
+    fill_queue(&msg_queue, &target, 2);
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'agent' message queue is full (16). 1 log line(s) lost since the last warning.");
+    expect_string(__wrap__mdebug2, formatted_msg, "Discarding log line for target 'agent'");
+    assert_int_equal(w_msg_queue_push(&msg_queue, "b", NULL, 2, &target, 0), -1);
+    assert_int_equal(msg_queue.msg_queue->elements, 12);
+    assert_int_equal(msg_queue.reserved, 3);
+
+    // The readers' pushes use their own places and cannot fail
+    for (int i = 0; i < 3; i++) {
+        logtarget targets[2] = { target, { .log_socket = NULL } };
+
+        assert_int_equal(push_with_slot(&msg_queue, targets, &slots[i]), 0);
+        assert_false(slots[i].held);
+    }
+    assert_int_equal(msg_queue.msg_queue->elements, 15);
+    assert_int_equal(msg_queue.reserved, 0);
+    assert_int_equal(msg_queue.dropped_since_warning, 0);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+/* A reserved line goes to the agent queue even when a <socket> target of the same localfile is full */
+void test_w_msg_hash_queues_push_slot_multiple_targets(void ** state) {
+    w_msg_queue_t agent_queue;
+    w_msg_queue_t socket_queue;
+    logtarget targets[3];
+    socket_forwarder agent_forwarder;
+    socket_forwarder socket_forwarder_cfg;
+    w_lc_slot_t slot = { 0 };
+
+    init_slot_queue(&agent_queue, &targets[0], &agent_forwarder);
+    init_msg_queue_push(&socket_queue, &targets[1], &socket_forwarder_cfg, 2);
+    socket_forwarder_cfg.name = "custom";
+    targets[2].log_socket = NULL;
+    slot.queue = &agent_queue;
+
+    assert_int_equal(w_msg_queue_push(&socket_queue, "a", NULL, 2, &targets[1], 0), 0);
+    assert_true(w_lc_slot_take(&slot));
+
+    expect_any(__wrap_OSHash_Get, self);
+    expect_string(__wrap_OSHash_Get, key, "agent");
+    will_return(__wrap_OSHash_Get, &agent_queue);
+    expect_any(__wrap_OSHash_Get, self);
+    expect_string(__wrap_OSHash_Get, key, "custom");
+    will_return(__wrap_OSHash_Get, &socket_queue);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Target 'custom' message queue is full (2). 1 log line(s) lost since the last warning.");
+    expect_string(__wrap__mdebug2, formatted_msg, "Discarding log line for target 'custom'");
+
+    assert_int_equal(w_msg_hash_queues_push_slot("a", "test.log", 2, targets, 0, &slot), 0);
+
+    assert_int_equal(agent_queue.msg_queue->elements, 1);
+    assert_int_equal(agent_queue.reserved, 0);
+    assert_false(slot.held);
+    assert_int_equal(socket_queue.msg_queue->elements, 1);
+
+    free_msg_queue_push(&agent_queue);
+    free_msg_queue_push(&socket_queue);
+}
+
+/* The sender wakes the readers once, when the queue falls to half of what they may use */
+static void pop_with_waiting_readers(int lines, bool delay_reported, bool expect_wake) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_message_t * message;
+    unsigned long generation;
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    fill_queue(&msg_queue, &target, lines);
+    msg_queue.readers_waiting = true;
+    msg_queue.delay_reported = delay_reported;
+    generation = w_input_room_generation();
+
+    if (expect_wake && delay_reported) {
+        expect_string(__wrap__mwarn, formatted_msg,
+                      "Target 'agent' message queue fell to half of what file readers may use. Delayed log files are read again.");
+    }
+    message = w_msg_queue_pop(&msg_queue);
+    assert_non_null(message);
+    free(message->buffer);
+    free(message);
+
+    assert_int_equal(w_input_room_generation(), generation + (expect_wake ? 1 : 0));
+    assert_int_equal(msg_queue.readers_waiting, !expect_wake);
+    assert_false(expect_wake && msg_queue.delay_reported);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+void test_w_msg_queue_pop_wakes_readers_at_half(void ** state) {
+    // file_limit / 2 is 6: from 7 lines the pop leaves 6
+    pop_with_waiting_readers(7, true, true);
+}
+
+void test_w_msg_queue_pop_wakes_readers_silently_if_not_reported(void ** state) {
+    pop_with_waiting_readers(7, false, true);
+}
+
+void test_w_msg_queue_pop_keeps_readers_waiting_above_half(void ** state) {
+    pop_with_waiting_readers(8, true, false);
+}
+
+void test_w_msg_queue_pop_no_wake_without_waiting_readers(void ** state) {
+    w_msg_queue_t msg_queue;
+    logtarget target;
+    socket_forwarder forwarder;
+    w_message_t * message;
+    unsigned long generation;
+
+    init_slot_queue(&msg_queue, &target, &forwarder);
+    fill_queue(&msg_queue, &target, 2);
+    generation = w_input_room_generation();
+
+    message = w_msg_queue_pop(&msg_queue);
+    assert_non_null(message);
+    free(message->buffer);
+    free(message);
+
+    assert_int_equal(w_input_room_generation(), generation);
+
+    free_msg_queue_push(&msg_queue);
+}
+
+/* w_input_wait */
+
+static void * signal_after_delay(void * arg) {
+    sleep(1);
+    w_input_room_signal();
+    return NULL;
+}
+
+void test_w_input_wait_returns_when_generation_moved(void ** state) {
+    unsigned long generation = w_input_room_generation();
+    time_t start = time(NULL);
+
+    w_input_room_signal();
+    w_input_wait(5, generation);
+
+    assert_true(time(NULL) - start < 2);
+}
+
+void test_w_input_wait_returns_at_deadline(void ** state) {
+    unsigned long generation = w_input_room_generation();
+    time_t start = time(NULL);
+
+    w_input_wait(1, generation);
+
+    assert_true(time(NULL) - start >= 1);
+    assert_true(time(NULL) - start <= 2);
+}
+
+void test_w_input_wait_woken_by_signal(void ** state) {
+    unsigned long generation = w_input_room_generation();
+    pthread_t thread;
+    time_t start = time(NULL);
+
+    assert_int_equal(pthread_create(&thread, NULL, signal_after_delay, NULL), 0);
+    w_input_wait(10, generation);
+    pthread_join(thread, NULL);
+
+    assert_true(time(NULL) - start < 5);
+    assert_int_not_equal(w_input_room_generation(), generation);
+}
+
+/* A wake-up that moves no generation, as a spurious return does, must not stretch the wait */
+static void * broadcast_without_signal(void * arg) {
+    usleep(500000);
+    pthread_mutex_lock(&room_mutex);
+    pthread_cond_broadcast(&room_cond);
+    pthread_mutex_unlock(&room_mutex);
+
+    return NULL;
+}
+
+static double seconds_since(const struct timespec * start) {
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    return (double) (now.tv_sec - start->tv_sec) + (double) (now.tv_nsec - start->tv_nsec) / 1e9;
+}
+
+void test_w_input_wait_spurious_wakeups_keep_the_deadline(void ** state) {
+    unsigned long generation = w_input_room_generation();
+    struct timespec start;
+    pthread_t thread;
+    double elapsed;
+
+    // Sets up the condition
+    w_input_wait(0, generation);
+
+    assert_int_equal(pthread_create(&thread, NULL, broadcast_without_signal, NULL), 0);
+    clock_gettime(CLOCK_MONOTONIC, &start);
+
+    w_input_wait(2, generation);
+
+    elapsed = seconds_since(&start);
+    pthread_join(thread, NULL);
+
+    // Ends at the deadline, not 2 s after the wake-up at 0.5 s, as the whole-second wait that this replaced did
+    assert_true(elapsed >= 1.9);
+    assert_true(elapsed < 2.4);
+    assert_int_equal(w_input_room_generation(), generation);
+}
+
+/* Without a monotonic condition the readers go on, waiting in slices of a second */
+void test_w_input_room_init_falls_back_to_slices(void ** state) {
+    unsigned long generation = w_input_room_generation();
+    struct timespec start;
+    double elapsed;
+
+    // As before the first set-up
+    pthread_cond_destroy(&room_cond);
+    room_cond_monotonic = false;
+
+    setclock_fails = true;
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot set up a monotonic wake-up condition for the log readers (Invalid argument). "
+                  "Waiting in slices of one second.");
+    w_input_room_init();
+    setclock_fails = false;
+
+    assert_false(room_cond_monotonic);
+
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    w_input_wait(2, generation);
+    elapsed = seconds_since(&start);
+
+    assert_true(elapsed >= 1.9);
+    assert_true(elapsed < 3.5);
+
+    // A wake-up still ends it
+    generation = w_input_room_generation();
+    w_input_room_signal();
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    w_input_wait(5, generation);
+    assert_true(seconds_since(&start) < 2.0);
+
+    // Back to the monotonic condition for the other tests
+    pthread_cond_destroy(&room_cond);
+    w_input_room_init();
+    assert_true(room_cond_monotonic);
+}
+
+/* w_lc_warn_unread */
+
+#define UNREAD_FILE "/var/log/a.log"
+
+/* A delayed reader looks up the bookmark of the file to clear the flag it saved */
+static void expect_delay_cleared(os_file_status_t * node) {
+    expect_status_lookup(UNREAD_FILE, node);
+}
+
+void test_w_lc_warn_unread_rotated(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+    os_file_status_t node = { .delayed = true };
+
+    expect_delay_cleared(&node);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was rotated before 120 byte(s) of it were read. They will not be collected.");
+
+    w_lc_warn_unread(&lf, W_LC_UNREAD_ROTATED, 520, 400);
+
+    assert_false(lf.delayed);
+    assert_false(node.delayed);
+}
+
+void test_w_lc_warn_unread_truncated(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was truncated before at least 7 byte(s) of it were read. They will not be collected.");
+
+    w_lc_warn_unread(&lf, W_LC_UNREAD_TRUNCATED, 107, 100);
+
+    assert_false(lf.delayed);
+}
+
+/* The size of a truncated file is the last one seen: below the position it says nothing about what was left */
+void test_w_lc_warn_unread_truncated_without_count(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was truncated with unread lines still in it. They will not be collected.");
+    w_lc_warn_unread(&lf, W_LC_UNREAD_TRUNCATED, 100, 105);
+    assert_false(lf.delayed);
+
+    lf.delayed = true;
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was truncated with unread lines still in it. They will not be collected.");
+    w_lc_warn_unread(&lf, W_LC_UNREAD_TRUNCATED, 100, 100);
+    assert_false(lf.delayed);
+
+    lf.delayed = true;
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was truncated with unread lines still in it. They will not be collected.");
+    w_lc_warn_unread(&lf, W_LC_UNREAD_TRUNCATED, -1, 100);
+    assert_false(lf.delayed);
+}
+
+/* The size of a rotated file is read from the file that was left: nothing past the position, nothing lost */
+void test_w_lc_warn_unread_rotated_nothing_unread(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+
+    expect_delay_cleared(NULL);
+    w_lc_warn_unread(&lf, W_LC_UNREAD_ROTATED, 100, 100);
+    assert_false(lf.delayed);
+
+    lf.delayed = true;
+    expect_delay_cleared(NULL);
+    w_lc_warn_unread(&lf, W_LC_UNREAD_ROTATED, 100, 105);
+    assert_false(lf.delayed);
+}
+
+/* A failed fstat or ftell is -1: it must not read as a count, and a delayed file is still reported */
+void test_w_lc_warn_unread_rotated_unknown_size_or_position(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was rotated with unread lines still in it. They will not be collected.");
+    w_lc_warn_unread(&lf, W_LC_UNREAD_ROTATED, -1, 400);
+    assert_false(lf.delayed);
+
+    lf.delayed = true;
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was rotated with unread lines still in it. They will not be collected.");
+    w_lc_warn_unread(&lf, W_LC_UNREAD_ROTATED, 520, -1);
+    assert_false(lf.delayed);
+}
+
+void test_w_lc_warn_unread_removed(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was removed or can no longer be opened with unread lines still in it. "
+                  "They will not be collected.");
+
+    w_lc_warn_unread(&lf, W_LC_UNREAD_REMOVED, -1, -1);
+
+    assert_false(lf.delayed);
+}
+
+void test_w_lc_warn_unread_next_date(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = true };
+
+    expect_delay_cleared(NULL);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "File '/var/log/a.log' was replaced by the file of the next date with unread lines still in it. "
+                  "They will not be collected.");
+
+    w_lc_warn_unread(&lf, W_LC_UNREAD_NEXT_DATE, -1, -1);
+
+    assert_false(lf.delayed);
+}
+
+/* A reader that was not held back loses the same bytes as before the delay existed, and says nothing */
+void test_w_lc_warn_unread_silent_if_not_delayed(void ** state) {
+    logreader lf = { .file = UNREAD_FILE, .delayed = false };
+
+    w_lc_warn_unread(&lf, W_LC_UNREAD_ROTATED, 520, 400);
+    w_lc_warn_unread(&lf, W_LC_UNREAD_TRUNCATED, 107, 100);
+    w_lc_warn_unread(&lf, W_LC_UNREAD_TRUNCATED, 100, 105);
+    w_lc_warn_unread(&lf, W_LC_UNREAD_REMOVED, -1, -1);
+    w_lc_warn_unread(&lf, W_LC_UNREAD_NEXT_DATE, -1, -1);
+
+    assert_false(lf.delayed);
 }
 
 /* host_ip_in_formats */
@@ -3798,6 +5461,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_update_file_status_fail_update_add_table_hash, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_update_file_status_update_fail_add_OK, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_update_file_status_update_OK, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_update_file_status_keeps_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_update_file_status_new_file_not_delayed, setup_local_hashmap, teardown_local_hashmap),
 
         // Test w_set_to_pos
         cmocka_unit_test_setup_teardown(test_w_set_to_pos_localfile_NULL, setup_local_hashmap, teardown_local_hashmap),
@@ -3808,6 +5473,7 @@ int main(void) {
         // Related only to files
         cmocka_unit_test_setup_teardown(test_w_save_files_status_to_cJSON_begin_NULL, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_save_files_status_to_cJSON_OK, setup_log_context, teardown_log_context),
+        cmocka_unit_test_setup_teardown(test_w_save_files_status_to_cJSON_delayed, setup_log_context, teardown_log_context),
         // Related only to macos
         cmocka_unit_test(test_w_save_files_status_to_cJSON_macos_invalid_vault),
         cmocka_unit_test(test_w_save_files_status_to_cJSON_macos_valid_vault),
@@ -3838,6 +5504,9 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_load_files_status_update_hash_fail, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_load_files_status_update_fail, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_load_files_status_OK, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_load_files_status_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_load_files_status_delayed_unreadable_warns, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_load_files_status_not_delayed_unreadable_silent, setup_local_hashmap, teardown_local_hashmap),
         // Related only to macos
         cmocka_unit_test(test_w_load_files_status_valid_timestamp_only),
         cmocka_unit_test(test_w_load_files_status_valid_settings_only),
@@ -3877,6 +5546,34 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_OS_SHA1_File_Nbytes_fail, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_diferent_file, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_same_file, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_restores_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_without_limit_resumes, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_over_default_limit_warns, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_over_configured_limit_warns, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_without_limit_unchanged, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_over_limit_silent, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_replaced_warns, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_replaced_silent, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_not_future, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_startup_completed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_without_bookmark, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_not_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_without_file, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test(test_w_update_delayed_keeps_delay_and_saves_it),
+        cmocka_unit_test(test_w_update_delayed_end_of_file_clears_it),
+        cmocka_unit_test(test_w_update_delayed_without_bookmark),
+        cmocka_unit_test(test_w_file_at_end_position_reached_size),
+        cmocka_unit_test(test_w_file_at_end_partial_last_line),
+        cmocka_unit_test(test_w_file_at_end_complete_line_waiting),
+        cmocka_unit_test(test_w_file_at_end_unknown_size_or_position),
+        cmocka_unit_test(test_w_file_at_end_seek_back_fails),
+        cmocka_unit_test(test_w_file_at_end_read_error),
+        cmocka_unit_test_setup_teardown(test_update_fname_next_date_warns_if_delayed, setup_update_fname, teardown_update_fname),
+        cmocka_unit_test_setup_teardown(test_update_fname_next_date_silent_if_not_delayed, setup_update_fname, teardown_update_fname),
+        cmocka_unit_test_setup_teardown(test_handle_file_future_resumes_delayed_bookmark, setup_handle_file, teardown_handle_file),
+        cmocka_unit_test_setup_teardown(test_handle_file_future_not_delayed_starts_at_end, setup_handle_file, teardown_handle_file),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_same_file_rotate, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_update_hash_node_error, setup_local_hashmap, teardown_local_hashmap),
 
@@ -3921,6 +5618,40 @@ int main(void) {
         cmocka_unit_test(test_w_msg_queue_pop_reports_pending_drops_when_drained),
         cmocka_unit_test(test_w_msg_queue_pop_waits_for_interval_before_reporting),
         cmocka_unit_test(test_w_msg_queue_push_no_summary_without_drops),
+
+        // Test the slots of file readers on the agent queue
+        cmocka_unit_test_setup_teardown(test_w_lc_slot_init_agent_target, setup_slot_table, teardown_slot_table),
+        cmocka_unit_test(test_w_lc_slot_init_without_agent_target),
+        cmocka_unit_test(test_w_lc_slot_take_reserves_one_slot),
+        cmocka_unit_test(test_w_lc_slot_take_refused_at_file_limit),
+        cmocka_unit_test(test_w_lc_slot_take_counts_reservations_against_limit),
+        cmocka_unit_test(test_w_lc_slot_take_delay_warning_throttled),
+        cmocka_unit_test(test_w_lc_slot_take_delay_warning_repeats_while_refused),
+        cmocka_unit_test(test_w_lc_slot_release),
+        cmocka_unit_test(test_w_lc_slot_release_marks_file_delayed),
+        cmocka_unit_test(test_w_lc_slot_release_not_refused_keeps_file_not_delayed),
+        cmocka_unit_test(test_w_lc_slot_release_wakes_readers_at_half),
+        cmocka_unit_test(test_w_lc_slot_release_no_wake_without_waiting_readers),
+        cmocka_unit_test(test_w_msg_queue_push_headroom_for_other_producers),
+        cmocka_unit_test(test_w_msg_queue_push_respects_reservations),
+        cmocka_unit_test(test_w_msg_hash_queues_push_slot_multiple_targets),
+        cmocka_unit_test(test_w_msg_queue_pop_wakes_readers_at_half),
+        cmocka_unit_test(test_w_msg_queue_pop_wakes_readers_silently_if_not_reported),
+        cmocka_unit_test(test_w_msg_queue_pop_keeps_readers_waiting_above_half),
+        cmocka_unit_test(test_w_msg_queue_pop_no_wake_without_waiting_readers),
+        cmocka_unit_test(test_w_input_wait_returns_when_generation_moved),
+        cmocka_unit_test(test_w_input_wait_returns_at_deadline),
+        cmocka_unit_test(test_w_input_wait_woken_by_signal),
+        cmocka_unit_test(test_w_input_wait_spurious_wakeups_keep_the_deadline),
+        cmocka_unit_test(test_w_input_room_init_falls_back_to_slices),
+        cmocka_unit_test(test_w_lc_warn_unread_rotated),
+        cmocka_unit_test(test_w_lc_warn_unread_truncated),
+        cmocka_unit_test(test_w_lc_warn_unread_truncated_without_count),
+        cmocka_unit_test(test_w_lc_warn_unread_rotated_nothing_unread),
+        cmocka_unit_test(test_w_lc_warn_unread_rotated_unknown_size_or_position),
+        cmocka_unit_test(test_w_lc_warn_unread_removed),
+        cmocka_unit_test(test_w_lc_warn_unread_next_date),
+        cmocka_unit_test(test_w_lc_warn_unread_silent_if_not_delayed),
 
         // Test host_ip_in_formats
         cmocka_unit_test_setup_teardown(test_host_ip_in_formats_no_localfiles, setup_host_ip_formats, teardown_host_ip_formats),
