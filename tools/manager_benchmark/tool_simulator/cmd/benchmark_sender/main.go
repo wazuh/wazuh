@@ -51,7 +51,7 @@ func run() int {
 		enrollSettle = flag.Duration("enroll-settle", 12*time.Second,
 			"agent mode: wait after enrollment for remoted to reload client.keys (remoted.keyupdate_interval, 10s default)")
 		cluster      = flag.String("cluster", "", "cluster name the sessions declare (overrides the scenario; the server 403s a foreign cluster)")
-		globalPrefix = flag.String("global-prefix", "", "agent mode: the manager's <remote><https><global_prefix>. "+
+		globalPrefix = flag.String("global-prefix", "", "agent mode: the manager's remote.https.global_prefix. "+
 			"It is part of the request target (sent, not signed) and must match the manager "+
 			"exactly -- against a prefixed manager without it every request answers 404. \"\" and \"/\" both "+
 			"mean no prefix. Never applied in uds mode: the module socket is not published under the prefix")

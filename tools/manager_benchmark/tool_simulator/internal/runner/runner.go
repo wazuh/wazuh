@@ -61,7 +61,7 @@ type Config struct {
 	Reuse       bool
 	Seed        uint64
 	SenderVer   string
-	// GlobalPrefix is the manager's <remote><https><global_prefix>, already normalized
+	// GlobalPrefix is the manager's remote.https.global_prefix, already normalized
 	// in main(). "" means unprefixed. Agent mode only: NewUDSClient takes no prefix, so
 	// a uds run ignores it by construction.
 	GlobalPrefix string

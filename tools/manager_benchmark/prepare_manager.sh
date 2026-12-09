@@ -10,11 +10,11 @@ set -euo pipefail
 # says so:
 #
 #   1. makes remote enrollment reachable:
-#          <disabled>no</disabled>
-#          <remote_enrollment>yes</remote_enrollment>
+#          auth.disabled: false
+#          auth.remote_enrollment: true
 #      (remoted serves /enroll only while both hold). --max-agents N sets the
 #      enrollment cap, which is NOT a configuration-file option (the schema
-#      refuses an unknown <auth> child): it writes the internal option
+#      refuses an unknown auth option): it writes the internal option
 #          authd.max_agents=N      (0 = no limit, the default)
 #      to /etc/wazuh-manager/wazuh-manager-internal-options.conf instead.
 #   2. mints ONE multi-use enrollment token for the fleet and writes it to
@@ -23,8 +23,8 @@ set -euo pipefail
 #      unlimited uses.
 #
 #   3. takes the two UNAUTHENTICATED routes' rate limits out of the way:
-#          <remote><https><enroll_rate_limit>0</enroll_rate_limit>
-#          <remote><https><cacerts_rate_limit>0</cacerts_rate_limit>
+#          remote.https.enroll_rate_limit: 0
+#          remote.https.cacerts_rate_limit: 0
 #      0 is the documented "no limit" (issue #39129). Unlike 1 and 2 this DOES
 #      remove a bound the shipped defaults apply -- 100 req/s on /enroll and 50
 #      on /cacerts, counted for the endpoint as a whole rather than per agent --
@@ -36,18 +36,18 @@ set -euo pipefail
 #      benchmark the limiter itself; the sender counts a 429 either way
 #      (docu/15-cacerts.md, docu/16-enroll-https.md).
 #
-# <use_password> and /etc/wazuh-manager/authd.pass are left exactly as installed: the token
+# auth.use_password and /etc/wazuh-manager/authd.pass are left exactly as installed: the token
 # bearer is verified in every mode, so a benchmark now runs against the same
 # enrollment policy a production manager has (issue #39054).
 #
-# --open-1515 additionally does the OLD flip -- <use_password>no</use_password>
+# --open-1515 additionally does the OLD flip -- auth.use_password: false
 # and removing /etc/wazuh-manager/authd.pass -- which the legacy bootstrap needs, since the
 # 1515 protocol carries no credential:
 #   sudo ./prepare_manager.sh --open-1515
 #   ./run_benchmark.sh --scenario ... --mode agent --bootstrap 1515
 # That is for comparing the two first-contact paths on one manager. It opens
 # unauthenticated enrollment to anything that can reach port 1515, and a later
-# run WITHOUT the flag does not undo it: put <use_password> back by hand (the
+# run WITHOUT the flag does not undo it: put auth.use_password back by hand (the
 # one-time .bak next to the config has the original) when done comparing.
 #
 # The mint is checked against the running listener certificate (authd 9025), so
@@ -55,9 +55,11 @@ set -euo pipefail
 # itself. --no-mint skips it (an --open-1515-only preparation, or a token you
 # already have).
 #
-# It is idempotent: re-running it converges to the same block and mints a fresh
-# token. It edits the config in place (a .bak is written once) and restarts the
-# manager unless --no-restart is given.
+# It is idempotent: re-running it converges to the same options and mints a fresh
+# token. It writes the edited config next to it, replaces the config only once
+# `wazuh-manager-conf validate` accepts the result (a .bak is written once;
+# comments in the file are not kept) and restarts the manager unless --no-restart
+# is given.
 #
 # A/B sides. The indexer A/B (ab_indexer.sh) runs the SAME manager home with
 # two builds, the pre-v2 one ("v1") and the branch's ("v2"), each saved ONCE as a snapshot:
@@ -94,7 +96,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # The manager configuration directory is fixed: a custom home never moves it.
 # (AB_CONF_DIR exists only so the tests can use a scratch directory.)
 CONF_DIR="${AB_CONF_DIR:-/etc/wazuh-manager}"
-CONF="$CONF_DIR/wazuh-manager.conf"
+CONF="$CONF_DIR/wazuh-manager.yml"
 INTERNAL_OPTIONS="$CONF_DIR/wazuh-manager-internal-options.conf"
 MAX_AGENTS=""
 RESTART=true
@@ -103,7 +105,7 @@ MINT=true
 KEEP_RATE_LIMITS=false
 ADDRESS=""
 TOKEN_FILE="$SCRIPT_DIR/.enrollment_token"
-PYTHON="${PYTHON:-python3}"
+PYTHON="${PYTHON:-}"
 SIDE=""
 SIDE_ONLY=false
 SAVE_SIDE=""
@@ -158,13 +160,18 @@ fi
 
 if [[ ! -f "$CONF" ]] && ! $DRY_RUN; then
     echo "Error: config not found: $CONF" >&2
-    echo "  Is the manager installed? Pass --conf to point at wazuh-manager.conf." >&2
+    echo "  Is the manager installed? Pass --conf to point at wazuh-manager.yml." >&2
     exit 1
 fi
 
 # The manager's home (its binaries and sockets). The configuration no longer lives
 # under it, so it cannot be derived from --conf: WAZUH_MANAGER_HOME selects it.
 WAZUH_HOME="${WAZUH_MANAGER_HOME:-/var/wazuh-manager}"
+# The configuration edit needs PyYAML, which the manager's own interpreter carries.
+if [[ -z "$PYTHON" ]]; then
+    PYTHON=python3
+    [[ -x "$WAZUH_HOME/framework/python/bin/python3" ]] && PYTHON="$WAZUH_HOME/framework/python/bin/python3"
+fi
 CONTROL="$WAZUH_HOME/bin/wazuh-manager-control"
 AUTHD="$WAZUH_HOME/bin/wazuh-manager-authd"
 
@@ -299,7 +306,7 @@ restore_side() {
         cat "$tmp" > "$opts"
         rm -f "$tmp"
     fi
-    echo "  5. the shared wazuh-manager.conf must validate with this side's binary"
+    echo "  5. the shared wazuh-manager.yml must validate with this side's binary"
     step "$WAZUH_HOME/bin/wazuh-manager-conf" -f "$CONF" -H "$WAZUH_HOME" validate
     if $SIDE_ONLY; then
         echo "  6. restart: $CONTROL restart"
@@ -356,173 +363,87 @@ if $DRY_RUN; then
 fi
 
 echo "Configuring reachable remote enrollment in $CONF ..."
-OPEN_1515="$OPEN_1515" KEEP_RATE_LIMITS="$KEEP_RATE_LIMITS" "$PYTHON" - "$CONF" <<'PY'
-import os, re, sys
+# The edit goes to a new file next to the configuration; the configuration is replaced only once the
+# manager's own validator accepts the result, so a failed run leaves the manager as it was.
+NEW_CONF="$CONF.new"
+OPEN_1515="$OPEN_1515" KEEP_RATE_LIMITS="$KEEP_RATE_LIMITS" "$PYTHON" - "$CONF" "$NEW_CONF" <<'PY'
+import os, sys
 
-path = sys.argv[1]
-open_1515 = os.environ.get("OPEN_1515", "") == "true"
+import yaml
+
+path, new = sys.argv[1], sys.argv[2]
 with open(path, "r", encoding="utf-8") as fh:
-    original = fh.read()
-text = original
-
-def mask_comments(s):
-    """A same-length copy of s with every XML comment blanked out.
-
-    A manager config legitimately carries commented-out examples -- the installed one ships
-    `<!-- <ssl_agent_ca></ssl_agent_ca> -->` -- and a plain regex happily matches inside them:
-    rewriting a value there leaves the option commented out while this script reports success,
-    so the run measures a manager that still has the shipped ceilings.
-
-    Blanked rather than deleted so every offset still addresses the same character of the
-    original: callers match on the mask and slice the original. And MASKED rather than
-    "match, then discard the ones inside comments", because a discarded match has already
-    consumed the text it spans -- a comment holding an unbalanced `<https>` would let
-    `<https>.*?</https>` start inside the comment and run past the REAL block's closing tag,
-    hiding the real element and making this script add a second one. That is a valid config
-    turned into `(1244) duplicate element`, so the tags inside a comment must never be visible
-    to the regex at all.
-    """
-    if "<!--" not in s:
-        return s
-    out = list(s)
-    for m in re.finditer(r"<!--.*?-->", s, re.DOTALL):
-        for i in range(m.start(), m.end()):
-            if out[i] != "\n":  # keep the line structure so offsets stay easy to eyeball
-                out[i] = " "
-    return "".join(out)
+    document = yaml.safe_load(fh) or {}
+if not isinstance(document, dict):
+    sys.stderr.write(f"{path} is not a YAML mapping; is this the manager configuration?\n")
+    sys.exit(2)
 
 
-def live_search(pattern, s):
-    """First match of pattern in s, ignoring anything inside an XML comment.
-
-    NOTE: group(0) comes from the masked copy, so slice s with start()/end() whenever you need
-    the real text.
-    """
-    return re.search(pattern, mask_comments(s), re.DOTALL)
-
-
-def indent_before(s, pos):
-    """The run of spaces/tabs immediately before pos, read from the ORIGINAL text.
-
-    Taken from s and not from a capture group on the mask: a blanked comment looks exactly like
-    indentation, so `([ \t]*)</auth>` on the mask can match characters that are really comment
-    body -- and cutting there would split `<!-- ... -->` in half and leave the comment
-    unterminated. Walking back over real spaces/tabs only can never enter a comment, because the
-    character before a comment's body is always its `>`.
-    """
-    i = pos
-    while i > 0 and s[i - 1] in " \t":
-        i -= 1
-    return i, s[i:pos]
-
-
-def set_child(block, tag, value, parent="auth"):
-    """Set <tag>value</tag> inside a <parent> block string, adding it if absent."""
-    m = live_search(rf"<{tag}>.*?</{tag}>", block)
-    if m:
-        return block[:m.start()] + f"<{tag}>{value}</{tag}>" + block[m.end():]
-    # insert just before </parent>, indented one level in from the closing tag, so this works
-    # for <auth> at any depth and for the more deeply nested <remote><https>
-    close = live_search(rf"</{parent}>", block)
-    if close is None:
-        return block
-    cut, indent = indent_before(block, close.start())
-    return (block[:cut]
-            + f"{indent}  <{tag}>{value}</{tag}>\n{indent}</{parent}>"
-            + block[close.end():])
-
-auth_pat = re.compile(r"<auth>.*?</auth>", re.DOTALL)
-m = live_search(auth_pat.pattern, text)
-if m:
-    block = text[m.start():m.end()]
-else:
-    # No <auth> block: create one before the closing root tag. The 5.x manager
-    # config root is <wazuh_config>; older configs use <ossec_config>.
-    block = ("<auth>\n"
-             "    <disabled>no</disabled>\n"
-             "    <remote_enrollment>yes</remote_enrollment>\n"
-             "  </auth>")
-    idx = -1
-    for root_close in ("</wazuh_config>", "</ossec_config>"):
-        idx = text.rfind(root_close)
-        if idx != -1:
-            break
-    if idx == -1:
-        sys.stderr.write("no </wazuh_config> or </ossec_config> found; is this a manager config?\n")
+def section(parent, name):
+    """The mapping under `name`, created when absent or written with no value."""
+    if parent.get(name) is None:
+        parent[name] = {}
+    if not isinstance(parent[name], dict):
+        sys.stderr.write(f"{name} in {path} is not a mapping\n")
         sys.exit(2)
-    text = text[:idx] + "  " + block + "\n" + text[idx:]
-    m = live_search(auth_pat.pattern, text)
-    block = text[m.start():m.end()]
+    return parent[name]
 
-new_block = block
-new_block = set_child(new_block, "disabled", "no")
-new_block = set_child(new_block, "remote_enrollment", "yes")
-# An earlier version of this script wrote <max_agents> here. The schema refuses it (the cap is the
+
+auth = section(document, "auth")
+auth["disabled"] = False
+auth["remote_enrollment"] = True
+# An earlier version of this script wrote max_agents here. The schema refuses it (the cap is the
 # internal option authd.max_agents), so a leftover one would keep the manager from starting: drop it.
-stale = live_search(r"[ \t]*<max_agents>.*?</max_agents>[ \t]*\n?", new_block)
-if stale:
-    new_block = new_block[:stale.start()] + new_block[stale.end():]
+auth.pop("max_agents", None)
 # use_password is otherwise NOT touched: the enrollment-token bootstrap works
 # whatever it says, and a benchmark should not soften the manager it measures.
-if open_1515:
-    new_block = set_child(new_block, "use_password", "no")
-
-if new_block != block:
-    text = text[:m.start()] + new_block + text[m.end():]
+if os.environ.get("OPEN_1515", "") == "true":
+    auth["use_password"] = False
 
 # The two unauthenticated routes' rate limits (see the header, item 3). 0 is "no limit".
-# <https> is unique in the manager schema (only remote.https defines it) and the installer
-# always writes the block, so a plain search is enough; an <https>-less config still gets one
-# inside <remote> rather than silently keeping the shipped ceilings.
 rate_note = "kept as configured (--keep-rate-limits)"
 if os.environ.get("KEEP_RATE_LIMITS", "") != "true":
-    hm = live_search(r"<https>.*?</https>", text)
-    if hm is None:
-        # An EMPTY block is written <https/>: it is still the one element the schema allows, so it
-        # has to be grown rather than joined by a second one (that is a 1244 "duplicate element").
-        sm = live_search(r"<https\s*/>", text)
-        if sm is not None:
-            cut, indent = indent_before(text, sm.start())
-            text = text[:cut] + f"{indent}<https>\n{indent}</https>" + text[sm.end():]
-        else:
-            rm = live_search(r"<remote>.*?</remote>", text)
-            if rm is None:
-                sys.stderr.write("no <remote> block found; cannot clear the endpoint rate limits\n")
-                sys.exit(2)
-            remote_text = text[rm.start():rm.end()]
-            close = live_search(r"</remote>", remote_text)
-            if close is None:
-                sys.stderr.write("malformed <remote> block; cannot clear the endpoint rate limits\n")
-                sys.exit(2)
-            cut, indent = indent_before(remote_text, close.start())
-            remote_block = (remote_text[:cut]
-                            + f"{indent}  <https>\n{indent}  </https>\n"
-                            + f"{indent}</remote>"
-                            + remote_text[close.end():])
-            text = text[:rm.start()] + remote_block + text[rm.end():]
-        hm = live_search(r"<https>.*?</https>", text)
-        if hm is None:
-            sys.stderr.write("could not open a <remote><https> block to clear the rate limits\n")
-            sys.exit(2)
-
-    https_block = text[hm.start():hm.end()]
-    new_https = set_child(https_block, "enroll_rate_limit", "0", parent="https")
-    new_https = set_child(new_https, "cacerts_rate_limit", "0", parent="https")
-    if new_https != https_block:
-        text = text[:hm.start()] + new_https + text[hm.end():]
+    https = section(section(document, "remote"), "https")
+    https["enroll_rate_limit"] = 0
+    https["cacerts_rate_limit"] = 0
     rate_note = "enroll_rate_limit=0 cacerts_rate_limit=0 (no limit, so the harness measures "
     rate_note += "capacity and not the ceiling)"
 
-# One-time backup, then write.
-bak = path + ".bak"
-if not os.path.exists(bak):
-    with open(bak, "w", encoding="utf-8") as fh:
-        fh.write(original)
-with open(path, "w", encoding="utf-8") as fh:
-    fh.write(text)
+
+class QuotedStrings(yaml.SafeDumper):
+    """Every string value double-quoted: PyYAML follows YAML 1.1 and would leave plain a string that the
+    manager's YAML 1.2 reads as another type (0o17, 1_000)."""
+
+    def represent_str(self, data):
+        return self.represent_scalar("tag:yaml.org,2002:str", data, style='"')
+
+    def represent_dict(self, data):
+        return yaml.MappingNode("tag:yaml.org,2002:map",
+                                [(self.represent_scalar("tag:yaml.org,2002:str", key) if isinstance(key, str)
+                                  else self.represent_data(key), self.represent_data(value))
+                                 for key, value in data.items()])
+
+
+QuotedStrings.add_representer(str, QuotedStrings.represent_str)
+QuotedStrings.add_representer(dict, QuotedStrings.represent_dict)
+
+# Only root and the validator read it: it holds the cluster key.
+if os.path.lexists(new):
+    os.unlink(new)
+with os.fdopen(os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as fh:
+    yaml.dump(document, fh, Dumper=QuotedStrings, sort_keys=False, default_flow_style=False, width=float("inf"))
 print("  auth block updated")
 print(f"  remote.https rate limits: {rate_note}")
 PY
+if ! "$WAZUH_HOME/bin/wazuh-manager-conf" -f "$NEW_CONF" -H "$WAZUH_HOME" validate; then
+    rm -f "$NEW_CONF"
+    echo "Error: the edited configuration does not validate; $CONF was left unchanged." >&2
+    exit 1
+fi
+# One-time backup, then the new content in place: same inode, so the installed owner and mode are kept.
+[[ -e "$CONF.bak" ]] || cp -p "$CONF" "$CONF.bak"
+cat "$NEW_CONF" > "$CONF"
+rm -f "$NEW_CONF"
 
 if [[ -n "$MAX_AGENTS" ]]; then
     echo "Setting authd.max_agents=$MAX_AGENTS in $INTERNAL_OPTIONS ..."
@@ -575,11 +496,12 @@ if ! $MINT; then
     exit 0
 fi
 
-# <remote><https><certificate>, scoped to the <https> block; a relative value resolves against the home.
+# remote.https.certificate as the manager resolves it (its default when unset); a relative value resolves
+# against the home.
 listener_cert() {
     local cert
-    cert="$(sed -n '/<https>/,/<\/https>/p' "$CONF" 2>/dev/null \
-        | sed -n "s:.*<certificate>\(.*\)</certificate>.*:\1:p" | head -1)" || true
+    cert="$("$WAZUH_HOME/bin/wazuh-manager-conf" -f "$CONF" -H "$WAZUH_HOME" get remote.https.certificate \
+        2>/dev/null)" || true
     [[ -n "$cert" ]] || cert="$CONF_DIR/certs/remoted.pem"
     [[ "$cert" == /* ]] || cert="$WAZUH_HOME/$cert"
     printf '%s\n' "$cert"
@@ -640,7 +562,7 @@ if ! TOKEN="$("$AUTHD" --create-enrollment-token --address "$ADDRESS" \
     echo "Error: could not mint an enrollment token." >&2
     echo "  A '9025' names the reason: --address must be a subject alternative name of" >&2
     echo "  $CERT, that certificate must name something other than loopback, and" >&2
-    echo "  <remote><https><ca_certificate> must have signed it. Minting is master-only." >&2
+    echo "  remote.https.ca_certificate must have signed it. Minting is master-only." >&2
     exit 1
 fi
 sed 's/^/  /' "$MINT_ERR"

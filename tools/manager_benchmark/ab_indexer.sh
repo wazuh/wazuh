@@ -61,7 +61,7 @@
 #
 # Environment: AB_MEASURE_LOCK, AB_SOURCE_ONLY and AB_TEST_* (test hooks), AB_REEXEC_PRINT (test hook: print the re-exec command line and exit), AB_SNAPSHOTS, AB_RAW_PATTERN, AB_RUN_ARGS (extra run_benchmark.sh
 #   flags, e.g. "--cluster cluster01"), INDEXER_URL (without it the address is the first
-#   <indexer><hosts><host> of the manager's config, else https://127.0.0.1:9200), the indexer's
+#   indexer.hosts entry of the manager's config, else https://127.0.0.1:9200), the indexer's
 #   credentials and CA (indexer_credentials.sh: INDEXER_USER + INDEXER_PASSWORD, else the
 #   WAZUH_INDEXER_ADMIN_PASSWORD of INDEXER_CREDENTIALS_FILE / the e2e .credentials.env /
 #   /etc/wazuh-indexer/export/credentials.env, parsed, never sourced -- NO default: a real campaign
@@ -258,7 +258,7 @@ write_provenance() {  # results_dir side
         for f in "$WAZUH_HOME/bin/wazuh-manager-analysisd" "$WAZUH_HOME/bin/wazuh-manager-modulesd" "$WAZUH_HOME"/lib/*.so; do
             [[ -e "$f" ]] && sha256sum "$f"
         done
-        if "$WAZUH_HOME/bin/wazuh-manager-conf" -f /etc/wazuh-manager/wazuh-manager.conf -H "$WAZUH_HOME" validate; then
+        if "$WAZUH_HOME/bin/wazuh-manager-conf" -f /etc/wazuh-manager/wazuh-manager.yml -H "$WAZUH_HOME" validate; then
             echo "conf validate: ok"
         else
             echo "conf validate: FAILED"

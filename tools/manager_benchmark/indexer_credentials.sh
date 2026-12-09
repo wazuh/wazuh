@@ -13,10 +13,10 @@
 #      checkout and the indexer package's /etc/wazuh-indexer/export/credentials.env (root-only).
 # indexer_resolve_tls -> sets INDEXER_TLS_ARGS (curl arguments), or explains and returns 1:
 #   INDEXER_INSECURE=1 -> `-k` (only when the operator asks for it, with a warning);
-#   else --cacert INDEXER_CACERT, else the <indexer><ssl><certificate_authorities><ca> of the
+#   else --cacert INDEXER_CACERT, else the first indexer.ssl.certificate_authorities entry of the
 #   manager's config (WAZUH_MANAGER_CONF), else /etc/wazuh-manager/certs/indexer-ca.pem; the CA
 #   must be readable.
-# indexer_conf_url -> the first <indexer><hosts><host> of the manager's config, or nothing.
+# indexer_conf_url -> the first indexer.hosts entry of the manager's config, or nothing.
 # Nothing here prints a password.
 # ---------------------------------------------------------------------------
 
@@ -24,26 +24,26 @@ INDEXER_CRED_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INDEXER_DEFAULT_CACERT="/etc/wazuh-manager/certs/indexer-ca.pem"
 INDEXER_PUBLISHED_ENV="/etc/wazuh-indexer/export/credentials.env"
 
-# _indexer_conf_value url|ca: the first <hosts><host> or <ssl><certificate_authorities><ca> of <indexer>.
+# _indexer_conf_value url|ca: the first indexer.hosts or indexer.ssl.certificate_authorities entry of the manager's
+# config, as the manager's own wazuh-manager-conf resolves it; nothing when the file or the tool is missing or the
+# file does not validate.
 _indexer_conf_value() {
-    local conf="${WAZUH_MANAGER_CONF:-/etc/wazuh-manager/wazuh-manager.conf}"
-    [[ -r "$conf" ]] || return 0
-    "${PYTHON:-python3}" -I -c '
-import sys, xml.etree.ElementTree as ET
+    local conf="${WAZUH_MANAGER_CONF:-/etc/wazuh-manager/wazuh-manager.yml}"
+    local cli="${WAZUH_MANAGER_HOME:-/var/wazuh-manager}/bin/wazuh-manager-conf" key
+    [[ -r "$conf" && -x "$cli" ]] || return 0
+    [[ "$1" == "url" ]] && key=indexer.hosts || key=indexer.ssl.certificate_authorities
+    "$cli" -f "$conf" get "$key" 2>/dev/null | "${PYTHON:-python3}" -I -c '
+import json, sys
 try:
-    root = ET.parse(sys.argv[1]).getroot()
-except Exception:
+    values = json.load(sys.stdin)
+except ValueError:
     sys.exit(0)
-idx = root if root.tag == "indexer" else root.find(".//indexer")
-if idx is None:
-    sys.exit(0)
-node = idx.find("./hosts/host") if sys.argv[2] == "url" else idx.find("./ssl/certificate_authorities/ca")
-value = (node.text or "").strip() if node is not None else ""
-if value and sys.argv[2] == "url" and "://" not in value:
+value = values[0].strip() if isinstance(values, list) and values and isinstance(values[0], str) else ""
+if value and sys.argv[1] == "url" and "://" not in value:
     value = "https://" + value
 if value:
     print(value)
-' "$conf" "$1" 2>/dev/null
+' "$1" 2>/dev/null
 }
 
 indexer_conf_url() { _indexer_conf_value url; }
