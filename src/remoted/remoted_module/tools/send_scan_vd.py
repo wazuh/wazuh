@@ -25,7 +25,8 @@ Examples:
 """
 import argparse
 import json
-import re
+import os
+import subprocess
 import sys
 import time
 
@@ -59,7 +60,7 @@ CONN_CLOSED = "CONN_CLOSED"
 
 
 
-# --- Global endpoint prefix (<remote><https><global_prefix>) ---------------------------------
+# --- Global endpoint prefix (remote.https.global_prefix) ---------------------------------
 # Applied to every target when building the URL. Authentication does not cover the target (the
 # bearer token binds the agent's identity only), so a mismatch with the manager's configured
 # prefix surfaces as 404 (route not found), never as 401.
@@ -69,7 +70,7 @@ CONN_CLOSED = "CONN_CLOSED"
 # instead of making every invocation repeat it -- a default installation needs no flag. An
 # explicit value always wins; pass '/' to force the unprefixed paths against a prefixed manager.
 
-DEFAULT_MANAGER_CONF = "/etc/wazuh-manager/wazuh-manager.conf"
+DEFAULT_MANAGER_CONF = "/etc/wazuh-manager/wazuh-manager.yml"
 
 GLOBAL_PREFIX = ""
 
@@ -81,23 +82,19 @@ def normalize_global_prefix(raw: str) -> str:
 
 
 def global_prefix_from_conf(conf_path: str = DEFAULT_MANAGER_CONF) -> str:
-    """Reads <remote><https><global_prefix> out of the manager's configuration.
+    """remote.https.global_prefix as the manager resolves it (its default when unset).
 
-    Scoped to the <https> block so a <global_prefix> elsewhere in the file cannot be picked
-    up by mistake. Returns "" when the file is missing or unreadable and when the tag is
-    absent -- an absent tag is exactly what "no prefix" means to the manager too, so the
-    caller needs no separate "not detected" case.
+    Read by the manager's own wazuh-manager-conf (under WAZUH_MANAGER_HOME, /var/wazuh-manager by default).
+    Returns "" when the tool or the file is missing or the file does not validate: the caller then
+    sends no prefix.
     """
+    tool = os.path.join(os.environ.get("WAZUH_MANAGER_HOME", "/var/wazuh-manager"), "bin", "wazuh-manager-conf")
     try:
-        with open(conf_path, "r") as handle:
-            text = handle.read()
-    except OSError:
+        result = subprocess.run([tool, "-f", conf_path, "get", "remote.https.global_prefix"],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
         return ""
-    block = re.search(r"<https>(.*?)</https>", text, re.S)
-    if not block:
-        return ""
-    tag = re.search(r"<global_prefix>(.*?)</global_prefix>", block.group(1), re.S)
-    return tag.group(1).strip() if tag else ""
+    return result.stdout.strip() if result.returncode == 0 else ""
 
 
 def resolve_global_prefix(cli_value, conf_path: str = DEFAULT_MANAGER_CONF) -> str:
@@ -339,7 +336,7 @@ def main():
     parser.add_argument("--url", default="https://127.0.0.1:1517", help="Base URL of the HTTPS server.")
     parser.add_argument("--global-prefix", default=None,
                         help="URL path prefix the manager serves every endpoint under "
-                             "(<remote><https><global_prefix>). Used only when "
+                             "(remote.https.global_prefix). Used only when "
                              "building the URL (authentication does not cover the target). Read from "
                              + DEFAULT_MANAGER_CONF + " when not given; pass '/' to force the "
                              "unprefixed paths.")
