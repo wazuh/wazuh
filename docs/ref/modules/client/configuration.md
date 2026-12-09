@@ -711,8 +711,8 @@ follows its own rules (see [Re-enrollment](#re-enrollment)).
 
 `/stateful` passes the final status and body to the module that built the session, which decides
 what to do (see the sync protocol's [result handling](../utils/sync-protocol/lifecycle.md)). A
-`/stateful` session built for an agent ID the agent no longer has is not sent at all: the module
-gets no answer (`0`) and builds it again on its next cycle.
+`/stateful` session built for an agent ID or a cluster name the agent no longer has is not sent at
+all: the module gets no answer (`0`) and builds it again on its next cycle.
 
 ### Enrollment Retry
 
