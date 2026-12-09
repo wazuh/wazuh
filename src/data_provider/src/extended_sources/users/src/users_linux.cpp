@@ -69,11 +69,9 @@ std::set<std::string> UsersProvider::collectLocalUsernames()
         return localUsernames;
     }
 
-    // 16 KiB rather than sysconf(_SC_GETPW_R_SIZE_MAX), which glibc answers with 1024: one longer
-    // line returns ERANGE, which discards the whole set (see below). A long GECOS triggers it.
-    constexpr size_t bufsize = NSS_BUF_START_SIZE;
-    auto buf = std::make_unique<char[]>(bufsize);
-
+    // A line too long for the buffer answers ERANGE and is read again with a larger one, so a long
+    // GECOS does not discard the whole set (see below).
+    NssBuffer buf {NSS_BUF_START_SIZE};
     struct passwd pwd;
     struct passwd* result
     {
@@ -83,8 +81,16 @@ std::set<std::string> UsersProvider::collectLocalUsernames()
     // Unfiltered on purpose: classification needs every name the file defines.
     int ret;
 
-    while ((ret = m_passwdWrapper->fgetpwent_r(passwd_file, &pwd, buf.get(), bufsize, &result)) == 0
-            && result != nullptr)
+    const auto nextUser = [&]()
+    {
+        ret = buf.call([&](char* data, size_t size)
+        {
+            return m_passwdWrapper->fgetpwent_r(passwd_file, &pwd, data, size, &result);
+        });
+        return ret == 0 && result != nullptr;
+    };
+
+    while (nextUser())
     {
         if (result->pw_name != nullptr)
         {

@@ -465,8 +465,9 @@ TEST(UsersProviderTest, CollectDoesNotReportSystemdDynamicUsersAsRemote)
     EXPECT_EQ(result[6]["is_remote"], 1) << "a directory account is still remote";
 }
 
-// ERANGE is not end of file. Treating it as one would leave a partial set and flag every name past
-// that line as remote, so the set is discarded and every row falls back to local.
+// A read error is not end of file. Treating it as one would leave a partial set and flag every name
+// past that line as remote, so the set is discarded and every row falls back to local. EIO is what
+// the file wrapper answers when it cannot go back to retry a long line.
 TEST(UsersProviderTest, CollectTreatsShortReadAsUndeterminedLocality)
 {
     auto mockPasswd = std::make_shared<MockPasswdWrapper>();
@@ -480,10 +481,10 @@ TEST(UsersProviderTest, CollectTreatsShortReadAsUndeterminedLocality)
     auto localRows = std::make_shared<PasswdRows>();
     localRows->rows = {makePwd("root", 0)};
 
-    // One row read, then a line too long for the buffer.
+    // One row read, then a line that cannot be read.
     EXPECT_CALL(*mockPasswd, fgetpwent_r(mockFile, ::testing::_, ::testing::NotNull(), 16 * 1024, ::testing::_))
     .WillOnce(::testing::Invoke(serveFgetpwent(localRows)))
-    .WillOnce(::testing::Return(ERANGE));
+    .WillOnce(::testing::Return(EIO));
 
     auto nssRows = std::make_shared<PasswdRows>();
     nssRows->rows = {makePwd("root", 0), makePwd("bob", 200001)};
@@ -716,4 +717,41 @@ TEST(UsersProviderTest, CollectLocalReadsALongGecosLineWithTheRealLibc)
     EXPECT_EQ(result[1]["username"], "qa_long");
     EXPECT_EQ(result[1]["description"], gecos);
     EXPECT_EQ(result[2]["username"], "qa_after");
+}
+
+// A long line in /etc/passwd is read again with a larger buffer, so the local set stays complete and
+// only the directory account is reported remote.
+TEST(UsersProviderTest, CollectKeepsTheLocalSetWhenALocalLineIsLong)
+{
+    auto mockPasswd = std::make_shared<MockPasswdWrapper>();
+    auto mockSys = std::make_shared<MockSystemWrapper>();
+
+    FILE* mockFile = reinterpret_cast<FILE*>(0x1234);
+    EXPECT_CALL(*mockSys, fopen(::testing::StrEq("/etc/passwd"), ::testing::StrEq("r")))
+    .WillOnce(::testing::Return(mockFile));
+    EXPECT_CALL(*mockSys, fclose(mockFile)).WillOnce(::testing::Return(0));
+
+    auto localRows = std::make_shared<PasswdRows>();
+    localRows->rows = {makePwd("root", 0), makePwd("qa_long", 1002), makePwd("qa_after", 1003)};
+    localRows->needs = {0, 20 * 1024};
+
+    auto nssRows = std::make_shared<PasswdRows>();
+    nssRows->rows = {makePwd("root", 0), makePwd("qa_long", 1002), makePwd("qa_after", 1003), makePwd("bob", 200001)};
+
+    EXPECT_CALL(*mockPasswd, fgetpwent_r(mockFile, ::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke(serveFgetpwent(localRows)));
+
+    EXPECT_CALL(*mockPasswd, setpwent()).Times(1);
+    EXPECT_CALL(*mockPasswd, endpwent()).Times(1);
+    EXPECT_CALL(*mockPasswd, getpwent_r(::testing::_, ::testing::NotNull(), ::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke(serveGetpwent(nssRows)));
+
+    UsersProvider provider(mockPasswd, mockSys);
+    auto result = provider.collect();
+
+    ASSERT_EQ(result.size(), static_cast<size_t>(4));
+    EXPECT_EQ(result[0]["is_remote"], 0);
+    EXPECT_EQ(result[1]["is_remote"], 0);
+    EXPECT_EQ(result[2]["is_remote"], 0) << "qa_after comes after the long line";
+    EXPECT_EQ(result[3]["is_remote"], 1);
 }
