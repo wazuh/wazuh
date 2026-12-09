@@ -232,7 +232,7 @@ namespace task_manager::upgrade
                 repositoryRefusalLogged = true;
                 LOGFN_WARN(upgradeLogFn(),
                            "The upgrade request names a WPK repository, or asks for a scheme, other than the one "
-                           "this manager uses. Set <task-manager><wpk_repository> to use another repository or "
+                           "this manager uses. Set task-manager.wpk_repository to use another repository or "
                            "scheme.");
             }
             if (layout.error != UpgradeError::Success)
