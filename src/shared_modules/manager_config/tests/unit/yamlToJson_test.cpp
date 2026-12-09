@@ -409,6 +409,28 @@ TEST(YamlRules, NonStringKeysAreElementLevel)
     EXPECT_EQ(out["auth"]["port"].GetInt64(), 1515);
 }
 
+TEST(YamlRules, NulIsRefusedInValuesAndKeys)
+{
+    // Every escape that yields U+0000; the consumers read values as C strings and would see only "a".
+    for (const char* escape : {"\\0", "\\x00", "\\u0000"})
+    {
+        const auto error = parseKo(CLUSTER + INDEXER + "auth:\n  ssl_manager_cert: \"a" + escape + "b\"\n");
+        EXPECT_EQ(error.pointer, "/auth/ssl_manager_cert") << escape;
+        EXPECT_NE(error.message.find("NUL character (line 7)"), std::string::npos) << escape << ": " << error.what();
+    }
+    const auto error = parseKo(CLUSTER + INDEXER + "auth:\n  \"po\\0rt\": 1515\n");
+    EXPECT_EQ(error.pointer, "/auth");
+    EXPECT_NE(error.message.find("key may not contain the NUL character"), std::string::npos) << error.what();
+    // Other control characters are values like any other: the schema judges them.
+    rapidjson::Document out;
+    std::vector<manager_config::Error> problems;
+    ASSERT_FALSE(manager_config::detail::yamlToJson("auth:\n  ciphers: \"a\\x01b\"\n", out, problems).has_value());
+    EXPECT_TRUE(problems.empty());
+    EXPECT_EQ(std::string(out["auth"]["ciphers"].GetString()),
+              "a\x01"
+              "b");
+}
+
 TEST(YamlRules, EmptyAndCommentOnlyFiles)
 {
     for (const char* text : {"", "# nothing\n", "\n\n"})

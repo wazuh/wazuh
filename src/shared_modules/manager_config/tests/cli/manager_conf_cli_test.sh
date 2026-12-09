@@ -272,7 +272,7 @@ else
     fail cli_migrate_usage "failed:$failed"
 fi
 
-# No message prints an option value: the cluster key of an invalid file stays out of every stream.
+# No message prints a secret: the cluster key of an invalid file stays out of every stream.
 SECRET_VECTOR="$INVALID/cluster-key-length.conf"
 secret=$(sed -n 's/.*<key>\([^<]*\)<\/key>.*/\1/p' "$SECRET_VECTOR")
 leaks=""
@@ -287,6 +287,18 @@ if [ -n "$secret" ] && [ -z "$leaks" ] && [ ! -e "$TMP/secret.yml" ]; then
     pass cli_migrate_no_secret
 else
     fail cli_migrate_no_secret "secret='${secret:+set}' leaked in:$leaks"
+fi
+
+# With file checks on, a certificate that is not there is named by its path; the cluster key still is not.
+missing=/etc/wazuh-manager/certs/missing-for-this-test
+sed "s#</wazuh_config>#<auth><ssl_manager_cert>$missing.pem</ssl_manager_cert><ssl_manager_key>$missing-key.pem</ssl_manager_key></auth></wazuh_config>#" \
+    "$MINIMAL" > "$TMP/missing-cert.conf"
+rc=$(run "$CLI" -f "$TMP/missing-cert.conf" migrate-to-yml)
+if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -qF "/auth/ssl_manager_cert': file not found: $missing.pem" "$TMP/err" \
+    && ! grep -qF "$KEY" "$TMP/err"; then
+    pass cli_migrate_file_check_names_path
+else
+    fail cli_migrate_file_check_names_path "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
 fi
 
 # ---------------------------------------------------- migrate-to-yml --replace --------------------------------

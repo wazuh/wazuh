@@ -194,6 +194,7 @@ TEST(JsonToYaml, UnsupportedValuesAreRefused)
     auto result = manager_config::detail::jsonToYaml(doc, "s");
     ASSERT_TRUE(std::holds_alternative<manager_config::Error>(result));
     EXPECT_EQ(std::get<manager_config::Error>(result).pointer, "/a");
+    EXPECT_EQ(std::get<manager_config::Error>(result).message.rfind("the value is not valid UTF-8", 0), 0u);
 }
 
 TEST(JsonToYaml, HeaderNamesTheSourceSafely)
@@ -325,6 +326,19 @@ TEST(ConvertToYaml, NoValueInAnyError)
     ASSERT_TRUE(std::holds_alternative<std::vector<manager_config::Error>>(missing));
     EXPECT_NE(std::get<std::vector<manager_config::Error>>(missing).front().message.find("not found"),
               std::string::npos);
+}
+
+TEST(ConvertToYaml, ValueNotInUtf8IsAProblemOfTheFile)
+{
+    // A Latin-1 byte passes the XML reader and the schema, but YAML text is UTF-8: the file must be re-encoded.
+    const auto errors = convertKo("<wazuh_config><cluster><key>" + KEY +
+                                  "</key><name>caf\xe9</name></cluster>"
+                                  "<indexer><hosts><host>https://127.0.0.1:9200</host></hosts></indexer>"
+                                  "</wazuh_config>");
+    ASSERT_EQ(errors.size(), 1u);
+    EXPECT_EQ(errors.front().pointer, "/cluster/name");
+    EXPECT_EQ(errors.front().message,
+              "the value is not valid UTF-8, which YAML cannot carry: re-encode the file as UTF-8");
 }
 
 TEST(ConvertToYaml, FormatOptionIsIgnored)
