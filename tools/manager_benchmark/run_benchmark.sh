@@ -20,7 +20,7 @@ set -euo pipefail
 # answers 403 to a foreign cluster); --cluster overrides it, and a remote --manager
 # must pass it explicitly. There is no node knob: a session declares no cluster node.
 #
-# --global-prefix (agent mode only): the manager's <remote><https><global_prefix>. It is
+# --global-prefix (agent mode only): the manager's remote.https.global_prefix. It is
 # part of the request target (sent, not signed: the JWT does not cover the target), so it
 # must match the manager exactly. Against a prefixed manager without it, every request answers 404 and the run
 # reads as a broken manager. Read from the LOCAL manager's config exactly like the
@@ -28,13 +28,13 @@ set -euo pipefail
 # it. "/" forces the unprefixed paths against a manager that does have one configured.
 #
 # Agent mode needs the manager prepared once, which also mints the fleet's enrollment
-# token (it does NOT weaken <use_password>; see prepare_manager.sh):
+# token (it does NOT weaken auth.use_password; see prepare_manager.sh):
 #   sudo ./prepare_manager.sh
 #
 # --bootstrap enroll-token|1515 (agent mode only): how the fleet obtains its identities.
 # The default, enroll-token, is POST /enroll on 1517 with the enrollment token -- what a
 # 5.x agent handed a token does, and the only path that works against a manager whose
-# <use_password> is the installed default. 1515 is authd's legacy TCP listener, kept for
+# auth.use_password is the installed default. 1515 is authd's legacy TCP listener, kept for
 # comparing the two first-contact paths; it needs `prepare_manager.sh --open-1515`.
 #
 # --enroll-token-file FILE (agent mode only): the enrollment token the enroll-token
@@ -74,7 +74,7 @@ ENROLL_TOKEN_FILE=""
 BOOTSTRAP="enroll-token"
 # Where prepare_manager.sh leaves the token it minted (gitignored).
 DEFAULT_TOKEN_FILE="$SCRIPT_DIR/.enrollment_token"
-MANAGER_CONF="/etc/wazuh-manager/wazuh-manager.conf"   # fixed: a custom home never moves it
+MANAGER_CONF="/etc/wazuh-manager/wazuh-manager.yml"   # fixed: a custom home never moves it
 ENROLL_SETTLE=""
 DO_METRICS=true
 DO_MONITOR=true
@@ -95,25 +95,16 @@ fi
 
 usage() { grep '^#' "$0" | sed 's/^# \{0,1\}//'; }
 
-# Read <cluster><name> out of the manager's config. Scoped to the <cluster> block so
-# a <name> elsewhere in the file cannot be picked up by mistake. Prints nothing when
-# the file is missing or unreadable, which the caller treats as "not detected" rather
-# than as an error.
-cluster_name_from_conf() {
-    [[ -r "$MANAGER_CONF" ]] || return 0
-    sed -n '/<cluster>/,/<\/cluster>/p' "$MANAGER_CONF" 2>/dev/null \
-        | sed -n "s:.*<name>\(.*\)</name>.*:\1:p" | head -1
+# One option of the manager's config as the manager resolves it (its default when unset), read
+# by the manager's own wazuh-manager-conf. Prints nothing when the file or the tool is missing or
+# the file does not validate, which the callers treat as "not detected" rather than as an error.
+conf_value() {
+    local cli="${WAZUH_MANAGER_HOME:-/var/wazuh-manager}/bin/wazuh-manager-conf"
+    [[ -r "$MANAGER_CONF" && -x "$cli" ]] || return 0
+    "$cli" -f "$MANAGER_CONF" get "$1" 2>/dev/null || true
 }
-
-# Same idea for <remote><https><global_prefix>, scoped to the <https> block. An absent tag
-# prints nothing and the run then sends no prefix -- but that is NOT what an absent tag means
-# to the manager, which then serves under its default '/wazuh-manager/'. Against such a
-# manager pass --global-prefix /wazuh-manager/ explicitly.
-global_prefix_from_conf() {
-    [[ -r "$MANAGER_CONF" ]] || return 0
-    sed -n '/<https>/,/<\/https>/p' "$MANAGER_CONF" 2>/dev/null \
-        | sed -n "s:.*<global_prefix>\(.*\)</global_prefix>.*:\1:p" | head -1
-}
+cluster_name_from_conf() { conf_value cluster.name; }
+global_prefix_from_conf() { conf_value remote.https.global_prefix; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -211,15 +202,14 @@ if [[ -z "$CLUSTER" ]]; then
         echo "  $MANAGER_CONF is missing or unreadable (try sudo, or pass --conf/--cluster)." >&2
     else
         echo "  --manager is remote ($MANAGER), so the local config is not consulted." >&2
-        echo "  Pass --cluster with the REMOTE manager's <cluster><name>." >&2
+        echo "  Pass --cluster with the REMOTE manager's cluster.name." >&2
     fi
     echo "  Without it every session is answered 403 and the run measures nothing." >&2
     exit 1
 fi
 
 # Same resolution for the global endpoint prefix, with one deliberate difference: not
-# finding it never aborts the run, which then sends no prefix (see global_prefix_from_conf()
-# for why that 404s against a manager relying on the default). Only agent mode
+# finding it never aborts the run, which then sends no prefix. Only agent mode
 # speaks HTTP to the manager; the UDS path never sees a URL.
 if [[ -z "$GLOBAL_PREFIX" ]] && $IS_LOCAL_MANAGER && [[ "$EFFECTIVE_MODE" == "agent" ]]; then
     GLOBAL_PREFIX="$(global_prefix_from_conf)"

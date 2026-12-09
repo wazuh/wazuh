@@ -36,7 +36,7 @@ type Client struct {
 	baseURL   string // "https://host:1517" (agent) or "http://unix" (uds)
 	timeout   time.Duration
 
-	// globalPrefix is the manager's <remote><https><global_prefix>, already through
+	// globalPrefix is the manager's remote.https.global_prefix, already through
 	// NormalizeGlobalPrefix. Only NewAgentClient sets it: a UDS client physically
 	// cannot carry one, which is the admin-plane rule enforced by construction rather
 	// than by a mode check at each call site.
