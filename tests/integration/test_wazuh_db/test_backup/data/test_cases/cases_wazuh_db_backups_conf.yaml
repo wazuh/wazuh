@@ -1,7 +1,7 @@
 - name: Backup Enabled Interval 5s Max_Files Empty
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: '5s'
     MAX_FILES: ''
   metadata:
@@ -12,7 +12,7 @@
 - name: Backup Enabled Interval 5s Max_Files Invalid
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: '5s'
     MAX_FILES: 'value'
   metadata:
@@ -23,9 +23,9 @@
 - name: Backup Enabled Interval Empty Max_Files 1
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: ''
-    MAX_FILES: '1'
+    MAX_FILES: 1
   metadata:
     enabled: 'yes'
     interval: ''
@@ -34,9 +34,9 @@
 - name: Backup Enabled Interval Invalid Max_Files 1
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: 'value'
-    MAX_FILES: '1'
+    MAX_FILES: 1
   metadata:
     enabled: 'yes'
     interval: 'value'
@@ -45,9 +45,9 @@
 - name: Backup Disabled Interval 5s Max_Files 1
   description:
   configuration_parameters:
-    ENABLED: 'no'
+    ENABLED: false
     INTERVAL: '5s'
-    MAX_FILES: '1'
+    MAX_FILES: 1
   metadata:
     enabled: 'no'
     interval: '5s'
@@ -56,9 +56,9 @@
 - name: Backup Enabled Interval 5s Max_Files 1
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: '5s'
-    MAX_FILES: '1'
+    MAX_FILES: 1
   metadata:
     enabled: 'yes'
     interval: '5s'
@@ -67,9 +67,9 @@
 - name: Backup Enabled Interval 5s Max_Files 3
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: '5s'
-    MAX_FILES: '3'
+    MAX_FILES: 3
   metadata:
     enabled: 'yes'
     interval: '5s'
@@ -78,9 +78,9 @@
 - name: Backup Enabled Interval 5s Max_Files 0
   description:
   configuration_parameters:
-    ENABLED: 'yes'
+    ENABLED: true
     INTERVAL: '5s'
-    MAX_FILES: '0'
+    MAX_FILES: 0
   metadata:
     enabled: 'yes'
     interval: '5s'

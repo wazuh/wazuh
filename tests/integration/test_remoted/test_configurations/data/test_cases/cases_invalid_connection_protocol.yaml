@@ -1,8 +1,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '1514'
-    PROTOCOL: 'Testing,UDP'
+    PORT: 1514
+    PROTOCOL: [testing, udp]
   metadata:
     port: '1514'
     invalid_protocol: ['Testing']
@@ -12,8 +12,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '1514'
-    PROTOCOL: 'TCP,Testing'
+    PORT: 1514
+    PROTOCOL: [tcp, testing]
   metadata:
     port: '1514'
     invalid_protocol: ['Testing']
@@ -23,8 +23,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '1514'
-    PROTOCOL: 'Testing,Testing'
+    PORT: 1514
+    PROTOCOL: [testing, testing]
   metadata:
     port: '1514'
     invalid_protocol: ['Testing','Testing']
@@ -34,8 +34,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '1514'
-    PROTOCOL: 'TCP,UDP,Testing'
+    PORT: 1514
+    PROTOCOL: [tcp, udp, testing]
   metadata:
     port: '1514'
     invalid_protocol: ['Testing']
@@ -45,8 +45,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '514'
-    PROTOCOL: 'Testing,UDP'
+    PORT: 514
+    PROTOCOL: [testing, udp]
   metadata:
     port: '514'
     invalid_protocol: ['Testing']
@@ -56,8 +56,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '514'
-    PROTOCOL: 'TCP,Testing'
+    PORT: 514
+    PROTOCOL: [tcp, testing]
   metadata:
     port: '514'
     invalid_protocol: ['Testing']
@@ -67,8 +67,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '514'
-    PROTOCOL: 'Testing,Testing'
+    PORT: 514
+    PROTOCOL: [testing, testing]
   metadata:
     port: '514'
     invalid_protocol: ['Testing','Testing']
@@ -78,8 +78,8 @@
 - name: Command config wazuh manager for invalid protocol connection
   description: Command config wazuh manager for invalid protocol connections
   configuration_parameters:
-    PORT: '514'
-    PROTOCOL: 'TCP,UDP,Testing'
+    PORT: 514
+    PROTOCOL: [tcp, udp, testing]
   metadata:
     port: '514'
     invalid_protocol: ['Testing']
