@@ -445,6 +445,14 @@ namespace manager_config::detail
                     else
                     {
                         const auto text = scalarText(*event);
+                        // Only an escape (\0, \x00, \u0000) brings a NUL into a quoted scalar. The consumers read
+                        // values as C strings and would see only the text before it.
+                        if (text.find('\0') != std::string_view::npos)
+                        {
+                            m_problems->push_back({pointer,
+                                                   "a value may not contain the NUL character (line " +
+                                                       std::to_string(event->start_mark.line + 1) + ")"});
+                        }
                         out.SetString(text.data(), static_cast<rapidjson::SizeType>(text.size()), m_allocator);
                     }
                     return std::nullopt;
@@ -516,7 +524,11 @@ namespace manager_config::detail
                     else
                     {
                         key = std::string {scalarText(*event)};
-                        if (isPlain(*event))
+                        if (key.find('\0') != std::string::npos)
+                        {
+                            problem = "a key may not contain the NUL character (line " + std::to_string(line) + ")";
+                        }
+                        else if (isPlain(*event))
                         {
                             if (key == "<<")
                             {

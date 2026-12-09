@@ -404,7 +404,8 @@ namespace
     }
 
     /// migrate-to-yml: the YAML on standard output, in a new file (-o), or only the exit status (--check). No
-    /// message prints an option value: errors name pointers and files only.
+    /// message prints a secret: errors name pointers, and only the certificate, key and port rules quote the path
+    /// or port they are about.
     int migrate(const std::filesystem::path& filePath,
                 const manager_config::LoadOptions& options,
                 const std::optional<std::string>& output,

@@ -96,7 +96,9 @@ namespace manager_config
      *
      * The text is always read as XML, whatever `options.format` says; `checkFiles` and `home` apply as when
      * loading. A text that is not a valid configuration returns validateAll()'s errors, every one, in the order
-     * of the file. No error carries an option value.
+     * of the file. No error carries a secret: errors name pointers, and only the certificate, key and port rules
+     * quote the path or port they are about. A value that is not valid UTF-8 is refused on its pointer: YAML
+     * cannot carry it, and the XML reader does not check the encoding.
      */
     std::variant<std::string, std::vector<Error>>
     convertToYaml(std::string_view xmlText, std::string_view sourceName, const LoadOptions& options = {});

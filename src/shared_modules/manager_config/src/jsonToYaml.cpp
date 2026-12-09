@@ -118,10 +118,22 @@ namespace manager_config::detail
 
             void fail(const std::string& pointer, const char* what)
             {
+                refuse(pointer, std::string {"internal error: the value cannot be written as YAML ("} + what + ")");
+            }
+
+            /// A property of the file, not a bug: the XML reader does not check the encoding, and YAML is UTF-8.
+            void failEncoding(const std::string& pointer, const char* what)
+            {
+                refuse(pointer,
+                       std::string {"the "} + what + " is not valid UTF-8, which YAML cannot carry: re-encode the " +
+                           "file as UTF-8");
+            }
+
+            void refuse(const std::string& pointer, std::string message)
+            {
                 if (!m_error)
                 {
-                    m_error = Error {
-                        pointer, std::string {"internal error: the value cannot be written as YAML ("} + what + ")"};
+                    m_error = Error {pointer, std::move(message)};
                 }
             }
 
@@ -191,7 +203,7 @@ namespace manager_config::detail
                     auto text = quoted({value.GetString(), value.GetStringLength()});
                     if (!text)
                     {
-                        fail(pointer, "a string that is not valid UTF-8");
+                        failEncoding(pointer, "value");
                     }
                     return text;
                 }
@@ -232,7 +244,7 @@ namespace manager_config::detail
                     }
                     else
                     {
-                        fail(at, "a key that is not valid UTF-8");
+                        failEncoding(at, "option name");
                         return;
                     }
                     m_out += pad + key + ":";
