@@ -7,7 +7,7 @@
 """Tests for the manager preparation and agent cleanup scripts.
 
 prepare_manager.sh must never write a configuration the manager refuses (the enrollment cap is an
-internal option, not an <auth> child), and cleanup_agents.sh must never fail quietly: a cleanup
+internal option, not an auth option), and cleanup_agents.sh must never fail quietly: a cleanup
 that did not run leaves the previous fleet registered and the next enrollment fails.
 """
 import http.server
@@ -17,23 +17,24 @@ import sys
 import threading
 
 import pytest
+import yaml
+
+import fake_conf_cli
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.join(HERE, '..')
 PREPARE = os.path.join(ROOT, 'prepare_manager.sh')
 CLEANUP = os.path.join(ROOT, 'cleanup_agents.sh')
 
-CONF = """<wazuh_config>
-  <remote>
-    <https>
-      <enabled>yes</enabled>
-    </https>
-  </remote>
-  <auth>
-    <disabled>yes</disabled>
-    <max_agents>50</max_agents>
-  </auth>
-</wazuh_config>
+CONF = """remote:
+  https:
+    enabled: true
+    port: 1517
+auth:
+  disabled: true
+  max_agents: 50
+cluster:
+  name: "0o17"
 """
 
 
@@ -44,12 +45,18 @@ def _env(**extra):
     return env
 
 
-def _prepare(tmp_path, *args):
-    conf = tmp_path / 'wazuh-manager.conf'
+def _prepare(tmp_path, *args, validate_rc=0):
+    conf = tmp_path / 'wazuh-manager.yml'
     if not conf.exists():
         conf.write_text(CONF)
+    home = tmp_path / 'home'
+    fake_conf_cli.install(str(home), validate_rc=validate_rc)
     return subprocess.run(['bash', PREPARE, '--conf', str(conf), '--no-restart', '--no-mint', *args],
-                          env=_env(), capture_output=True, text=True, timeout=60)
+                          env=_env(WAZUH_MANAGER_HOME=str(home)), capture_output=True, text=True, timeout=60)
+
+
+def _document(tmp_path):
+    return yaml.safe_load((tmp_path / 'wazuh-manager.yml').read_text())
 
 
 def test_prepare_never_writes_max_agents_into_the_configuration(tmp_path):
@@ -59,11 +66,9 @@ def test_prepare_never_writes_max_agents_into_the_configuration(tmp_path):
     result = _prepare(tmp_path, '--internal-options', str(options), '--max-agents', '1000')
 
     assert result.returncode == 0, result.stderr
-    conf = (tmp_path / 'wazuh-manager.conf').read_text()
-    # The stale element an earlier version wrote is gone, and no new one is added.
-    assert '<max_agents>' not in conf
-    assert '<disabled>no</disabled>' in conf
-    assert '<remote_enrollment>yes</remote_enrollment>' in conf
+    auth = _document(tmp_path)['auth']
+    # The stale option an earlier version wrote is gone, and no new one is added.
+    assert auth == {'disabled': False, 'remote_enrollment': True}
     assert options.read_text() == '# shipped comments\nauthd.max_agents=1000\n'
 
 
@@ -97,8 +102,68 @@ def test_prepare_refuses_a_max_agents_authd_would_exit_on(tmp_path, value):
     assert result.returncode == 1
     assert '--max-agents must be an integer' in result.stderr
     # Refused before anything is written.
-    assert (tmp_path / 'wazuh-manager.conf').read_text() == CONF
+    assert (tmp_path / 'wazuh-manager.yml').read_text() == CONF
     assert options.read_text() == ''
+
+
+def test_prepare_sets_the_rate_limits_and_keeps_strings_quoted(tmp_path):
+    result = _prepare(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    document = _document(tmp_path)
+    assert document['remote']['https'] == {'enabled': True, 'port': 1517, 'enroll_rate_limit': 0,
+                                           'cacerts_rate_limit': 0}
+    # A string the manager would read as a number if it were written plain stays a string.
+    assert document['cluster'] == {'name': '0o17'}
+    assert 'name: "0o17"' in (tmp_path / 'wazuh-manager.yml').read_text()
+
+
+def test_prepare_creates_the_https_block(tmp_path):
+    (tmp_path / 'wazuh-manager.yml').write_text('auth:\n  disabled: true\n')
+
+    result = _prepare(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    assert _document(tmp_path)['remote'] == {'https': {'enroll_rate_limit': 0, 'cacerts_rate_limit': 0}}
+
+
+def test_prepare_keeps_the_rate_limits_when_asked(tmp_path):
+    result = _prepare(tmp_path, '--keep-rate-limits', '--open-1515')
+
+    assert result.returncode == 0, result.stderr
+    document = _document(tmp_path)
+    assert document['remote']['https'] == {'enabled': True, 'port': 1517}
+    assert document['auth']['use_password'] is False
+
+
+def test_prepare_validates_the_new_file_before_publishing(tmp_path):
+    result = _prepare(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    calls = (tmp_path / 'home' / 'wazuh-manager-conf.log').read_text().splitlines()
+    assert calls == [f'-f {tmp_path}/wazuh-manager.yml.new -H {tmp_path}/home validate']
+    assert (tmp_path / 'wazuh-manager.yml.bak').read_text() == CONF
+    assert not (tmp_path / 'wazuh-manager.yml.new').exists()
+
+
+def test_prepare_does_not_publish_a_configuration_that_fails_validation(tmp_path):
+    result = _prepare(tmp_path, validate_rc=1)
+
+    assert result.returncode == 1
+    assert 'does not validate' in result.stderr
+    assert (tmp_path / 'wazuh-manager.yml').read_text() == CONF
+    assert not (tmp_path / 'wazuh-manager.yml.new').exists()
+    assert not (tmp_path / 'wazuh-manager.yml.bak').exists()
+
+
+def test_prepare_refuses_a_configuration_that_is_not_a_mapping(tmp_path):
+    (tmp_path / 'wazuh-manager.yml').write_text('- auth\n')
+
+    result = _prepare(tmp_path)
+
+    assert result.returncode == 2
+    assert 'not a YAML mapping' in result.stderr
+    assert (tmp_path / 'wazuh-manager.yml').read_text() == '- auth\n'
 
 
 def _unused_port():
