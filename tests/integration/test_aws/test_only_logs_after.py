@@ -794,6 +794,9 @@ def test_bucket_multiple_calls(
     if metadata.get('account_id'):
         base_parameters.extend(['--aws_account_id', metadata['account_id']])
 
+    # The first fetch without only_logs_after starts at the day it runs, and stores its marker as the start marker
+    first_fetch_day = datetime.utcnow()
+
     # Call the module without only_logs_after and check that no logs were processed
     # Get bucket type
     if bucket_type == VPC_FLOW_TYPE:
@@ -912,11 +915,13 @@ def test_bucket_multiple_calls(
                        client=s3_client)
 
     # The module rewinds the marker to the day before the last processed key, to read the files of that day written
-    # after a greater key of the same prefix. The date of the key is the first one, with '/' or '-' as separator
+    # after a greater key of the same prefix, but without only_logs_after never before the day before the first fetch.
+    # The date of the key is the first one, with '/' or '-' as separator
     if bucket_type not in YEAR_MARKER_BUCKET_TYPES:
         date_match = re.search(r'\d{4}([/-])\d{2}\1\d{2}', last_marker_key)
         date_format = f'%Y{date_match.group(1)}%m{date_match.group(1)}%d'
-        rewind_day = datetime.strptime(date_match.group(), date_format) - timedelta(days=1)
+        rewind_day = max(datetime.strptime(date_match.group(), date_format) - timedelta(days=1),
+                         datetime(first_fetch_day.year, first_fetch_day.month, first_fetch_day.day) - timedelta(days=1))
         last_marker_key = f'{last_marker_key[:date_match.start()]}{rewind_day.strftime(date_format)}'
 
     pattern = fr"{MARKER}{last_marker_key}"
