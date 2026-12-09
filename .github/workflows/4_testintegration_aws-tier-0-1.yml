@@ -30,14 +30,11 @@ jobs:
       # Manifest of every S3 key the tests upload, so the always() cleanup step can delete them
       # even if the job is cancelled before pytest teardown runs.
       AWS_IT_CLEANUP_MANIFEST: ${{ github.workspace }}/aws_it_uploaded_keys.txt
-    runs-on: codebuild-github-actions-codebuild-runner-server-amd-${{ github.run_id }}-${{ github.run_attempt }}
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout Repo
         uses: actions/checkout@v3
 
-      - name: Install system build dependencies
-        # TODO: Remove when added to CodeBuild base images
-        run: sudo apt-get update && sudo apt-get install -y python3-pip
       - name: Detect modified files
         id: filter
         uses: dorny/paths-filter@v3
@@ -99,7 +96,7 @@ jobs:
               QA_BRANCH="main"
           fi
           git clone -b ${QA_BRANCH} --single-branch https://github.com/wazuh/qa-integration-framework.git
-          sudo pip install --ignore-installed --break-system-packages qa-integration-framework/
+          sudo pip install qa-integration-framework/
           sudo rm -rf qa-integration-framework/
 
       - name: Configure AWS credentials via OIDC
@@ -122,9 +119,6 @@ jobs:
           sudo aws configure set aws_secret_access_key "$AWS_SECRET_ACCESS_KEY" --profile default
           sudo aws configure set aws_session_token "$AWS_SESSION_TOKEN" --profile default
           sudo aws configure set region us-east-1 --profile default
-
-      - name: "Install a compatible CMake"
-        uses: ./.github/actions/reinstall_cmake
 
       # Build wazuh server for linux.
       - name: Build wazuh server for linux
