@@ -444,6 +444,25 @@ STATIC INLINE void w_macos_create_log_stream_env(logreader * lf) {
     free_strarray(log_stream_array);
 }
 
+/**
+ * @brief Executes `log show` only if the stored settings are the current ones, otherwise old events are discarded
+ *
+ * @param lf localfile's logreader structure with `log show`'s arguments and its configuration structure to be set
+ */
+STATIC INLINE void w_macos_create_log_show_env_if_settings_match(logreader * lf) {
+
+    char * previous_settings = w_macos_get_log_settings();
+
+    if (previous_settings != NULL) {
+        if (strcmp(lf->macos_log->current_settings, previous_settings) == 0) {
+            w_macos_create_log_show_env(lf);
+        } else {
+            mdebug1("macOS ULS: Current predicate differs from the stored one. Discarding old events.");
+        }
+        os_free(previous_settings);
+    }
+}
+
 void w_macos_create_log_env(logreader * lf, w_sysinfo_helpers_t * global_sysinfo) {
 
     lf->macos_log->state = LOG_NOT_RUNNING;
@@ -469,22 +488,35 @@ void w_macos_create_log_env(logreader * lf, w_sysinfo_helpers_t * global_sysinfo
 
         /* If only-future-events is disabled, so past events are retrieved, then `log show` is also executed */
         if (!lf->future) {
-            char * previous_settings = w_macos_get_log_settings();
-
-            if (previous_settings != NULL) {
-                if (strcmp(lf->macos_log->current_settings, previous_settings) == 0) {
-                    w_macos_create_log_show_env(lf);
-                } else {
-                    mdebug1("macOS ULS: Current predicate differs from the stored one. Discarding old events.");
-                }
-                os_free(previous_settings);
-            }
+            w_macos_create_log_show_env_if_settings_match(lf);
         }
 
         w_macos_create_log_stream_env(lf);
+
+        lf->macos_log->restartable = (lf->macos_log->state != LOG_NOT_RUNNING);
+        lf->macos_log->started_at = w_get_monotonic_time();
     }
     os_free(lf->file);
     lf->fp = NULL;
+}
+
+void w_macos_restart_log_env(logreader * lf) {
+
+    w_macos_log_config_t * macos_log = lf->macos_log;
+
+    /* The new processes print their headers again. A pending log is forced to be sent, as when the mode changes */
+    macos_log->is_header_processed = false;
+    macos_log->ctxt.force_send = (macos_log->ctxt.buffer[0] != '\0');
+    macos_log->processes.show.child = 0;
+    macos_log->processes.stream.child = 0;
+    macos_log->state = LOG_NOT_RUNNING;
+
+    /* Same rule as at startup: past events are retrieved only if only-future-events is disabled */
+    if (!lf->future) {
+        w_macos_create_log_show_env_if_settings_match(lf);
+    }
+
+    w_macos_create_log_stream_env(lf);
 }
 
 pid_t w_get_first_child(pid_t parent_pid) {

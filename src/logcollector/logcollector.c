@@ -165,6 +165,8 @@ static OSHash *excluded_binaries = NULL;
 
 STATIC w_macos_log_procceses_t * macos_processes = NULL;
 volatile sig_atomic_t macos_log_shutdown = 0;
+/* The reader thread and the shutdown path may release the `log` processes at the same time */
+static pthread_mutex_t macos_release_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #endif
 
@@ -3223,6 +3225,7 @@ void w_hash_read_line(logreader *lf, EVP_MD_CTX *context, const char *line, int6
 #if defined(Darwin) || (defined(__linux__) && defined(WAZUH_UNIT_TESTING))
 void w_macos_release_log_show(void) {
 
+    w_mutex_lock(&macos_release_mutex);
     if (macos_processes != NULL && macos_processes->show.wfd != NULL) {
         mdebug1("macOS ULS: Releasing macOS `log show` resources.");
         if (macos_processes->show.wfd->pid > 0) {
@@ -3235,10 +3238,12 @@ void w_macos_release_log_show(void) {
         macos_processes->show.wfd = NULL;
         macos_processes->show.child = 0;
     }
+    w_mutex_unlock(&macos_release_mutex);
 }
 
 void w_macos_release_log_stream(void) {
 
+    w_mutex_lock(&macos_release_mutex);
     if (macos_processes != NULL && macos_processes->stream.wfd != NULL) {
         mdebug1("macOS ULS: Releasing macOS `log stream` resources.");
         if (macos_processes->stream.wfd->pid > 0) {
@@ -3251,6 +3256,7 @@ void w_macos_release_log_stream(void) {
         macos_processes->stream.wfd = NULL;
         macos_processes->stream.child = 0;
     }
+    w_mutex_unlock(&macos_release_mutex);
 }
 
 void w_macos_release_log_execution(void) {
@@ -3258,6 +3264,53 @@ void w_macos_release_log_execution(void) {
     macos_log_shutdown = 1;
     w_macos_release_log_show();
     w_macos_release_log_stream();
+}
+
+/**
+ * @brief Schedules, and when its time comes performs, the restart of a dead macOS `log`
+ *
+ * The wait doubles up to MACOS_LOG_RESTART_MAX_DELAY_S while `log` keeps dying shortly after it starts,
+ * and goes back to MACOS_LOG_RESTART_MIN_DELAY_S after a run of MACOS_LOG_HEALTHY_RUN_S or more.
+ * The caller must hold files_update_rwlock (read) and lf->mutex.
+ *
+ * @param lf macOS localfile whose `log` is not running
+ */
+STATIC void w_macos_log_try_restart(logreader * lf) {
+
+    w_macos_log_config_t * macos_log = lf->macos_log;
+    time_t now = w_get_monotonic_time();
+
+    if (macos_log->next_restart == 0) {
+        if (macos_log->restart_delay == 0 || now - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {
+            macos_log->restart_delay = MACOS_LOG_RESTART_MIN_DELAY_S;
+        } else {
+            macos_log->restart_delay = (macos_log->restart_delay * 2 > MACOS_LOG_RESTART_MAX_DELAY_S) ?
+                                       MACOS_LOG_RESTART_MAX_DELAY_S : macos_log->restart_delay * 2;
+        }
+        macos_log->next_restart = now + macos_log->restart_delay;
+        /* Only the first restart of a failure streak is informed, so a `log` that keeps dying does not flood the log */
+        if (macos_log->restart_delay == MACOS_LOG_RESTART_MIN_DELAY_S) {
+            minfo(LOGCOLLECTOR_MACOS_LOG_RESTART, macos_log->restart_delay);
+        } else {
+            mdebug1(LOGCOLLECTOR_MACOS_LOG_RESTART, macos_log->restart_delay);
+        }
+        return;
+    }
+
+    /* The shutdown is checked again here, so no `log` is started once the agent is releasing them */
+    if (now < macos_log->next_restart || macos_log_shutdown) {
+        return;
+    }
+
+    macos_log->next_restart = 0;
+    macos_log->started_at = now;
+    w_macos_restart_log_env(lf);
+
+    /* The release on shutdown does not wait for this function, so it may have missed the new processes */
+    if (macos_log_shutdown) {
+        w_macos_release_log_show();
+        w_macos_release_log_stream();
+    }
 }
 
 void * w_macos_log_reader(__attribute__((unused)) void * arg) {
@@ -3269,16 +3322,31 @@ void * w_macos_log_reader(__attribute__((unused)) void * arg) {
         rwlock_lock_read(&files_update_rwlock);
 
         /* logff may be shifted or reallocated while the files lock is released */
-        logreader * lf = logff;
-        while (lf->logformat && (lf->macos_log == NULL || lf->macos_log->state == LOG_NOT_RUNNING)) {
-            lf++;
+        logreader * reader = NULL;
+        bool recoverable = false;
+
+        for (logreader * lf = logff; lf->logformat; lf++) {
+            if (lf->macos_log == NULL) {
+                continue;
+            }
+
+            if (lf->macos_log->state == LOG_NOT_RUNNING && lf->macos_log->restartable && !macos_log_shutdown) {
+                recoverable = true;
+                w_mutex_lock(&lf->mutex);
+                w_macos_log_try_restart(lf);
+                w_mutex_unlock(&lf->mutex);
+            }
+
+            if (reader == NULL && lf->macos_log->state != LOG_NOT_RUNNING) {
+                reader = lf;
+            }
         }
 
-        running = !macos_log_shutdown && lf->logformat != NULL;
-        if (running) {
-            w_mutex_lock(&lf->mutex);
-            lf->read(lf, &r, 0);
-            w_mutex_unlock(&lf->mutex);
+        running = !macos_log_shutdown && (reader != NULL || recoverable);
+        if (running && reader != NULL) {
+            w_mutex_lock(&reader->mutex);
+            reader->read(reader, &r, 0);
+            w_mutex_unlock(&reader->mutex);
         }
 
         rwlock_unlock(&files_update_rwlock);

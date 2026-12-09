@@ -31,6 +31,9 @@
 #define NDJSON_STR              "ndjson"        ///< One escaped JSON object per event, used when supported
 #define MACOS_NDJSON_MIN_DARWIN 19              ///< Darwin release of the oldest macOS validated with ndjson (10.15)
 #define MACOS_LOG_READ_INTERVAL_MS 100          ///< `log` drops events while its pipe is full, so drain it often
+#define MACOS_LOG_RESTART_MIN_DELAY_S 5         ///< Wait before restarting a `log` that ran long enough
+#define MACOS_LOG_RESTART_MAX_DELAY_S 60        ///< Longest wait before restarting a `log` that keeps dying
+#define MACOS_LOG_HEALTHY_RUN_S 10              ///< A `log` that ran at least this long resets the restart back-off
 
 #define PREDICATE_OPT_STR       "--predicate"   ///< This precedes the "query" filter to be used by "log stream"
 #define TYPE_OPT_STR            "--type"        ///< This precedes a "type" filter to be used by "log stream"
@@ -99,6 +102,14 @@ typedef struct {
  * @param global_sysinfo sysinfo reference used to get useful information
  */
 void w_macos_create_log_env(logreader * lf, w_sysinfo_helpers_t * global_sysinfo);
+
+/**
+ * @brief Starts the `log` processes again after they died
+ *
+ * Resets the reading state and, when only-future-events is disabled, backfills the gap with `log show`.
+ * @param lf logreader structure of the macOS localfile, whose released processes are started again
+ */
+void w_macos_restart_log_env(logreader * lf);
 
 /**
  * @brief Set string containing the last recorded timestamp.
