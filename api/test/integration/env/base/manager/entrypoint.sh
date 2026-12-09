@@ -56,6 +56,18 @@ if [ "$4" != "standalone" ] && [ "$3" != "master" ]; then
     sleep 1
     elapsed_time=$((elapsed_time+1))
   done
+
+  # The nodes share the security directory, and an API that starts while the master creates the RBAC database
+  # fails migrating it. The master API listens once the database is ready
+  elapsed_time=0
+  until (exec 3<>/dev/tcp/$1/55000) 2>/dev/null; do
+    if [ $elapsed_time -gt 300 ]; then
+      echo "Timeout waiting for the master API" >&2
+      exit 1
+    fi
+    sleep 1
+    elapsed_time=$((elapsed_time+1))
+  done
 fi
 
 echo "" > /var/ossec/logs/api.log
