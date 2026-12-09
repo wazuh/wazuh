@@ -1348,7 +1348,10 @@ InstallCommon()
         fi
     fi
 
-    if [ ! -f ${ETC_DIR}/${WAZUH_CONF} ]; then
+    # An update from 5.0 brings wazuh-manager.conf, which ConvertManagerConfig turns into wazuh-manager.yml once the
+    # files are installed; a generated file would make the conversion leave the operator's configuration aside.
+    if [ ! -f ${ETC_DIR}/${WAZUH_CONF} ] && \
+       ! { [ "X${INSTYPE}" = "Xmanager" ] && [ -f ${ETC_DIR}/wazuh-manager.conf ]; }; then
         if [ ! -f ../etc/wazuh.mc ]; then
             echo "WARNING: missing ../etc/wazuh.mc. Regenerating configuration template."
             if ! ./init/gen_wazuh.sh conf "${INSTYPE}" "${DIST_NAME}" "${DIST_VER}.${DIST_SUBVER}" "${INSTALLDIR}" > ../etc/wazuh.mc; then
