@@ -450,7 +450,7 @@ the agent signs for every subsequent request, and it is what `client.keys` carri
 ### A collision, and what `key_hash` changes
 
 If the name or the IP already belongs to another agent, the enrollment is refused (`9008`, `9007`)
-unless **every** `<force>` guard allows the takeover. They are evaluated in order and the first
+unless **every** `auth.force` guard allows the takeover. They are evaluated in order and the first
 refusal ends the decision:
 
 | # | Guard | Refuses when |
@@ -510,11 +510,11 @@ reason it exists:
 
 | | Force replacement | Re-enrollment |
 |---|---|---|
-| Triggered by | a name/IP collision plus `<force>` | a `reenroll` bearer |
+| Triggered by | a name/IP collision plus `auth.force` | a `reenroll` bearer |
 | Agent id | **new** | **kept** |
 | Old entry | deleted | rotated in place |
 | Indexer documents | purged | kept |
-| `<force>` guards | decide it | play no part |
+| `auth.force` guards | decide it | play no part |
 | wazuh-db write | insert | update |
 
 The master reads the agent's `reenroll_secret` from wazuh-db *before* taking the keystore lock,
@@ -704,7 +704,7 @@ of four columns and nothing else:
 Two of those are easy to misread. **The enrollment IP goes to `register_ip`, not `ip`**: `ip` is
 filled in later from the agent's real traffic, so a freshly enrolled agent legitimately has a NULL
 `ip`. And **`connection_status` is not something enrollment sets** — an agent is `never_connected`
-until it talks to remoted, which is why the `<force>` disconnection guard treats that state
+until it talks to remoted, which is why the `auth.force` disconnection guard treats that state
 separately.
 
 For inserts, `date_add` is read back from `agents-timestamp` (`keep_date=1`), normally written
@@ -781,6 +781,6 @@ request reaches remoted.
   re-enrollment secret in reference form
 - [Architecture](architecture.md) — the threads, the two stores, the identity journal and the
   error-code table
-- [Configuration](configuration.md) — `use_password`, `<force>`, and the timing options
+- [Configuration](configuration.md) — `use_password`, `force`, and the timing options
 - [HTTPS Agent API](../remoted/https-events-api.md#enrollment-endpoint-post-enroll) — the wire
   contract of `POST /enroll`

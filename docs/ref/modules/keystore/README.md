@@ -1,6 +1,6 @@
 # Keystore
 
-The keystore holds the secrets the manager must not keep in `wazuh-manager.conf` — today, the
+The keystore holds the secrets the manager must not keep in `wazuh-manager.yml` — today, the
 credentials the manager uses to authenticate to the Wazuh Indexer. It has three parts:
 
 - the `Keystore` library (`src/shared_modules/keystore/`), which C++ components link directly — the

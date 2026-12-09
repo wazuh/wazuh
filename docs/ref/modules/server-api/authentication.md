@@ -135,27 +135,31 @@ it over `node:id:*`, so an `administrator` sees them on every node.
 
 > **Warning:** a holder of `cluster:read_secrets` reads the **cluster key in clear** —
 > `GET /cluster/local/config` returns it in its `key` field, and the node-configuration reads return
-> it inside `<cluster>` — and with that key any host can join the cluster as a node. Keep the action
+> it inside `cluster` — and with that key any host can join the cluster as a node. Keep the action
 > out of custom roles and policies: leave it to the built-in `secrets_read` policy, and grant that only
 > to the accounts that administer the cluster itself.
 
 The same action guards the **write** side of the cluster key. Knowing the key is what lets a host join
 the cluster as a peer, so being able to choose it is worth as much as being able to read it:
-`PUT /cluster/{node_id}/configuration` refuses a new `<cluster><key>` with error `1132` unless the
+`PUT /cluster/{node_id}/configuration` refuses a new `cluster.key` with error `1132` unless the
 caller holds `cluster:read_secrets` over that node. A configuration read masked and sent back
-unchanged keeps working: a key equal to the mask `*****` is replaced with the node's current key
-before the text is written, so `cluster:update_config` alone still edits every other
-option, cluster membership (`node_type`, `nodes`, `bind_addr`, `port`) included — without the key those
-grant nothing. The key is put back only where the parsed configuration holds `<cluster><key>`
-itself: a mask the parser drops (inside a comment) is written back as the mask, and a mask that would
-land anywhere else (another section's `<key>`, a CDATA section) is refused with `1132`, whatever the
-caller's permissions.
+unchanged keeps working: the mask `*****`, written quoted as the value of `cluster.key`
+(`key: "*****"`), is replaced with the node's current key before the text is written, so
+`cluster:update_config` alone still edits every other option, cluster membership (`node_type`, `nodes`,
+`bind_addr`, `port`) included — without the key those grant nothing. The key is put back only there: a
+mask anywhere else (in a comment, under another option) is plain text that never receives the key, and
+the schema judges it like any other value.
+
+The raw read (`raw=true`) masks the file by position: the value of `cluster.key`, and every other copy of
+the current key in the text, comments included. A different, older key left in a comment is not
+recognised. A file that is not valid YAML is not served to a caller without `cluster:read_secrets`
+(error `1131`), since the key cannot be located in it.
 
 It also guards the **indexer section**, which is not a secret but chooses where one goes. Every
 indexer client of the manager (clusterd, modulesd, the engine) authenticates to each `indexer.hosts`
 entry with the manager's indexer service-account credential, and `indexer.ssl` decides whether that
 peer is trusted. Pointing them at a host of one's choosing hands that credential over, so any change
-under `<indexer>` is refused with `1132` without `cluster:read_secrets` over the node. The section is
+under `indexer` is refused with `1132` without `cluster:read_secrets` over the node. The section is
 served in clear, and sending it back unchanged keeps working. The api.yaml knob
 `upload_configuration.indexer.allow` (error `1127`) is an extra lock on top, for every caller: setting
 it to `true` never lifts this check.
