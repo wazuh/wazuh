@@ -12,7 +12,7 @@
  * measured facts rather than by taste:
  *
  * 1. The drain thread must never block. An 8 MiB ring buffer holds ~675
- *    12,416-byte records — about 2.4 seconds of a burst measured at 8,400
+ *    12,416-byte records (the size before they were packed) — about 2.4 seconds of a burst measured at 8,400
  *    events/s. Anything slow on the drain path overflows the kernel ring, and
  *    every kernel-side drop escalates a container to a full re-walk. So the
  *    drain does nothing here but a hash insert under a short lock.

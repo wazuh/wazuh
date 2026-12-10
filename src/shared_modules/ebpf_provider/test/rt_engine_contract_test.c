@@ -135,10 +135,41 @@ static void test_socket_event_abi_layout(void)
     CHECK(offsetof(struct rt_socket_event, comm) == 40, "comm moved to %zu", offsetof(struct rt_socket_event, comm));
 }
 
+/* The wire record. struct rt_file_event above is what the consumer sees; this
+ * is what actually crosses the ring buffer, and the engine decodes one into
+ * the other. Its head has to stay in step with the scalars of the fixed
+ * struct, because the decoder copies them across by name. */
+static void test_packed_wire_layout(void)
+{
+    CHECK(offsetof(struct rt_file_event_packed, paths) == RT_PACKED_HEAD_SIZE,
+          "RT_PACKED_HEAD_SIZE is %zu, paths starts at %zu", (size_t)RT_PACKED_HEAD_SIZE,
+          offsetof(struct rt_file_event_packed, paths));
+
+    CHECK(offsetof(struct rt_file_event_packed, abi_major) == 0, "packed abi_major moved to %zu",
+          offsetof(struct rt_file_event_packed, abi_major));
+    CHECK(offsetof(struct rt_file_event_packed, event_type) == 2, "packed event_type moved to %zu",
+          offsetof(struct rt_file_event_packed, event_type));
+
+    /* Every scalar the consumer-facing struct has must be carried on the wire
+     * at the same width, or the decoder would truncate it. */
+#define RT_CHECK_SCALAR(type, name)                                                                                  \
+    CHECK(sizeof(((struct rt_file_event_packed*)0)->name) == sizeof(((struct rt_file_event*)0)->name),               \
+          "packed %s is %zu bytes, fixed %s is %zu", #name, sizeof(((struct rt_file_event_packed*)0)->name), #name,  \
+          sizeof(((struct rt_file_event*)0)->name));
+    RT_FILE_EVENT_SCALARS(RT_CHECK_SCALAR)
+#undef RT_CHECK_SCALAR
+
+    /* The head plus three empty strings is the shortest legal record, and a
+     * full one can never exceed the struct. */
+    CHECK(RT_PACKED_MIN_SIZE == RT_PACKED_HEAD_SIZE + 3, "RT_PACKED_MIN_SIZE is %zu", (size_t)RT_PACKED_MIN_SIZE);
+    CHECK(RT_PACKED_MIN_SIZE < sizeof(struct rt_file_event),
+          "a packed record is not smaller than the fixed struct, so packing buys nothing");
+}
+
 static void test_abi_accessors(void)
 {
     CHECK(rt_abi_major() == RT_ABI_MAJOR, "rt_abi_major() = %d, header says %d", rt_abi_major(), RT_ABI_MAJOR);
-    CHECK(rt_abi_minor() == 3, "rt_abi_minor() = %d, expected 3", rt_abi_minor());
+    CHECK(rt_abi_minor() == 0, "rt_abi_minor() = %d, expected 0", rt_abi_minor());
     CHECK(rt_abi_minor() == RT_ABI_MINOR, "rt_abi_minor() = %d, header says %d", rt_abi_minor(), RT_ABI_MINOR);
 }
 
@@ -717,6 +748,7 @@ int main(void)
     printf("rt_engine contract tests\n");
     test_event_abi_layout();
     test_socket_event_abi_layout();
+    test_packed_wire_layout();
     test_abi_accessors();
     test_rt_open_rejects_useless_filters();
     test_rt_open_validates_name_filter();

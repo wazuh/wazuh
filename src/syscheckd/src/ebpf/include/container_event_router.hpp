@@ -226,7 +226,7 @@ namespace fim_container_events
              *
              * The real fix belongs in the engine — appending the source path to the
              * event record, a MINOR ABI bump. It is not free: the record grows from
-             * 12,416 to ~16,512 bytes, cutting the 8 MiB ring from ~675 records to
+             * 12,416 to ~16,512 bytes (sizes from before records were packed), cutting the 8 MiB ring from ~675 records to
              * ~508 for every event class to fix one. Worth measuring before taking.
              */
             void onRename(std::uint64_t cgroup_id)

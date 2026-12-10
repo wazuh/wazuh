@@ -142,6 +142,18 @@ struct
  * regsafe() compares, so the two branches would never prune against each other
  * and the verifier would walk the whole unrolled loop twice. */
 
+/* Where each event is built before the used part of it is copied to the ring
+ * buffer. bpf_ringbuf_reserve() cannot be used for a variable-size record --
+ * its size argument has to be a compile-time constant -- so the record is
+ * assembled here and bpf_ringbuf_output() copies it. */
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, struct rt_file_event_packed);
+    __uint(max_entries, 1);
+} event_heap SEC(".maps");
+
 /* Single-slot drop counter (#37396 backpressure design): incremented every
  * time bpf_ringbuf_reserve() fails, read-and-reset into the next
  * successfully-submitted event's `dropped`/RT_F_DROPS_BEFORE, so loss is
@@ -182,8 +194,10 @@ struct
 
 /* In-kernel cgroup filtering.
  *
- * Without it every consumer receives every write-intent open on the host, as a
- * 12,416-byte record into an 8 MiB ring — roughly 675 records in flight. A
+ * Without it every consumer receives every write-intent open on the host into
+ * an 8 MiB ring. (The figures below were measured when every record was a
+ * fixed 12,416 bytes, so the ring held roughly 675 of them; records are packed
+ * now and it holds far more, but the argument for filtering is unchanged.) A
  * container-scoped consumer pays that whole firehose to learn about a handful
  * of cgroups, and it is what makes loss reachable at all: measured, 198,000
  * events from ten parallel producers dropped 203, while the same producer count
@@ -512,13 +526,13 @@ statfunc __u32 skip_mask(void)
     return mask ? *mask : 0;
 }
 
-statfunc void bump_drop_counter(__u64 cgroup_id)
+statfunc void bump_drop_counter_by(__u64 cgroup_id, __u32 n)
 {
     __u32 key = 0;
     __u32* counter = bpf_map_lookup_elem(&drops_map, &key);
     if (counter)
     {
-        __sync_fetch_and_add(counter, 1);
+        __sync_fetch_and_add(counter, n);
     }
 
     /* Attribute the same drop to the cgroup that would have owned the event. */
@@ -534,8 +548,13 @@ statfunc void bump_drop_counter(__u64 cgroup_id)
     }
     if (per_cgroup)
     {
-        __sync_fetch_and_add(per_cgroup, 1);
+        __sync_fetch_and_add(per_cgroup, n);
     }
+}
+
+statfunc void bump_drop_counter(__u64 cgroup_id)
+{
+    bump_drop_counter_by(cgroup_id, 1);
 }
 
 statfunc __u32 take_drop_counter(void)
@@ -730,7 +749,7 @@ statfunc void get_inode_dev(struct inode* inode_ptr, __u64* inode, __u64* dev)
 /* Ported from the retired modern.bpf.c's get_task_cwd(). Resolves `task`'s current
  * working directory into `dest`; returns -1 (dest left untouched by the
  * caller, which pre-clears it) on any failure in the chain. */
-statfunc int get_task_cwd(char* dest, int size, struct task_struct* task)
+statfunc long get_task_cwd(char* dest, int size, struct task_struct* task)
 {
     if (!task)
         return -1;
@@ -752,8 +771,9 @@ statfunc int get_task_cwd(char* dest, int size, struct task_struct* task)
     if (!cwd_path)
         return -1;
 
-    bpf_probe_read_kernel_str(dest, size, cwd_path);
-    return 0;
+    /* The length, including the NUL, so a caller packing paths back to back
+     * knows where the next one starts. */
+    return bpf_probe_read_kernel_str(dest, size, cwd_path);
 }
 
 statfunc __u32 get_mnt_ns_inum(struct task_struct* task)
@@ -769,10 +789,33 @@ statfunc __u32 get_mnt_ns_inum(struct task_struct* task)
     return BPF_CORE_READ(mnt_ns, ns.inum);
 }
 
+/* Appends task's cwd to evt->paths at off, or an empty string when it cannot
+ * be read, and returns the offset just past its NUL.
+ *
+ * The bound is what keeps the write inside paths[]: off can only reach here
+ * after at most two previous paths, so refusing anything past 2 * RT_PATH_MAX
+ * leaves a full RT_PATH_MAX for this one. */
+statfunc __u32 append_task_cwd(struct rt_file_event_packed* evt, __u32 off, struct task_struct* task)
+{
+    if (off > 2 * RT_PATH_MAX)
+    {
+        return off;
+    }
+
+    long len = task ? get_task_cwd(&evt->paths[off], RT_PATH_MAX, task) : -1;
+    if (len <= 0)
+    {
+        evt->paths[off] = '\0';
+        len = 1;
+    }
+    return off + (__u32)len;
+}
+
 /* Called only for events cgroup_wanted() let through, with the id it read. */
 statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __u64 dev, __u64 cgroup_id)
 {
-    struct rt_file_event* evt = bpf_ringbuf_reserve(&rb, sizeof(*evt), 0);
+    __u32 heap_key = 0;
+    struct rt_file_event_packed* evt = bpf_map_lookup_elem(&event_heap, &heap_key);
     if (!evt)
     {
         bump_drop_counter(cgroup_id);
@@ -821,26 +864,39 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
     }
 
     bpf_probe_read_kernel_str(evt->comm, RT_COMM_MAX, (const char*)BPF_CORE_READ(current_task, comm));
-    bpf_probe_read_kernel_str(evt->filename, RT_PATH_MAX, filename);
 
     /* Direct null-byte writes rather than bpf_probe_read_kernel_str(..., "")
      * — see the retired modern.bpf.c's identical comment: libbpf < 0.6 can't resolve
      * relocations against the .rodata.str1.1 section an empty-string literal
      * would otherwise emit here, corrupting the object at load time. */
-    evt->cwd[0] = '\0';
-    evt->parent_cwd[0] = '\0';
     evt->parent_comm[0] = '\0';
+
+    /* filename, then cwd, then parent_cwd, each NUL-terminated, back to back.
+     * `off` is where the next one goes and, at the end, how much of paths[] is
+     * worth sending. */
+    long name_len = bpf_probe_read_kernel_str(evt->paths, RT_PATH_MAX, filename);
+    if (name_len <= 0)
+    {
+        /* No path means no event any consumer can use. Abandoning it is not
+         * itself a drop, but take_drop_counter() above has already moved the
+         * pending count into a record that is now going nowhere, so put it
+         * back rather than losing it with the event. */
+        if (evt->dropped)
+        {
+            bump_drop_counter_by(cgroup_id, evt->dropped);
+        }
+        return;
+    }
+    __u32 off = (__u32)name_len;
 
     /* Two full dentry walks live below. A consumer that routes on cgroup_id and
      * filename reads none of what they produce, and on the kprobe path they are
      * the dominant per-event cost. The fields stay in the record and stay
-     * null-terminated; they just arrive empty. */
+     * null-terminated; they just arrive empty — and now cost one byte each
+     * rather than 4096. */
     const int want_proc_context = (skip_mask() & RT_SKIP_PROC_CONTEXT) == 0;
 
-    if (want_proc_context)
-    {
-        get_task_cwd(evt->cwd, RT_PATH_MAX, current_task);
-    }
+    off = append_task_cwd(evt, off, want_proc_context ? current_task : NULL);
 
     evt->ppid = 0;
     struct task_struct* parent_task = BPF_CORE_READ(current_task, real_parent);
@@ -853,11 +909,20 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
         {
             bpf_probe_read_kernel_str(
                 evt->parent_comm, RT_COMM_MAX, (const char*)BPF_CORE_READ(parent_task, comm));
-            get_task_cwd(evt->parent_cwd, RT_PATH_MAX, parent_task);
         }
     }
 
-    bpf_ringbuf_submit(evt, 0);
+    off = append_task_cwd(evt, off, want_proc_context ? parent_task : NULL);
+
+    __u64 size = RT_PACKED_HEAD_SIZE + off;
+    if (size > sizeof(*evt) || bpf_ringbuf_output(&rb, evt, size, 0))
+    {
+        /* The ring was full. take_drop_counter() above already folded the
+         * previously pending drops into this record, and the record is now
+         * lost too, so charge all of them again rather than losing the count
+         * with the event. */
+        bump_drop_counter_by(cgroup_id, evt->dropped + 1);
+    }
 }
 
 statfunc bool is_regular_file(struct inode* inode)

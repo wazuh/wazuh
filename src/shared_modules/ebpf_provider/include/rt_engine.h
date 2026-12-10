@@ -137,7 +137,7 @@ enum rt_cgroup_mode
 
     /* Submit only events whose cgroup_id has been added with
      * rt_allow_cgroup(). Everything else is discarded in the kernel, before its
-     * path is resolved or a 12,416-byte ring reservation is attempted.
+     * path is resolved or anything is put on the ring.
      *
      * IMPORTANT for a container consumer: in this mode an event from a cgroup
      * you have not added is invisible, not merely unattributed. That removes

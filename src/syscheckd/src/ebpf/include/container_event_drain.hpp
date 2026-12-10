@@ -17,7 +17,7 @@
  * them:
  *
  *   drain     rt_poll() only. Must never block: an 8 MiB ring holds ~675
- *             12,416-byte records, about 2.4 s of a burst measured at 8,400
+ *             12,416-byte records (the size before they were packed), about 2.4 s of a burst measured at 8,400
  *             events/s, and every kernel-side drop escalates a container to a
  *             full re-walk. It does one hash lookup per event and nothing else.
  *
@@ -127,7 +127,7 @@ namespace fim_container_events
         std::size_t max_resolves_per_cycle{32};
 
         /* Discard events from cgroups that are not containers in the KERNEL, before
-         * a 12,416-byte ring reservation is attempted, instead of in this process.
+         * anything is put on the ring, instead of in this process.
          *
          * Worth having because the ratio is lopsided: unfiltered, this consumer
          * receives every file write on the host and discards the overwhelming
