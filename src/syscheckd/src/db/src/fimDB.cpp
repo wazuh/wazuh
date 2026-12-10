@@ -34,14 +34,17 @@ void FIMDB::removeItem(const nlohmann::json& item)
     }
 }
 
-void FIMDB::updateItem(const nlohmann::json& item, ResultCallbackData& callbackData)
+bool FIMDB::updateItem(const nlohmann::json& item, ResultCallbackData& callbackData)
 {
     std::shared_lock<std::shared_timed_mutex> lock(m_handlersMutex);
 
     if (!m_stopping && m_dbsyncHandler)
     {
         m_dbsyncHandler->syncRow(item, callbackData);
+        return true;
     }
+
+    return false;
 }
 
 void FIMDB::executeQuery(const nlohmann::json& item, ResultCallbackData& callbackData)
