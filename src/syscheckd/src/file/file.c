@@ -43,6 +43,8 @@ static const char *FIM_EVENT_MODE[] = {
     "whodata"
 };
 
+STATIC bool fim_snapshots_restored = false;
+
 cJSON* build_stateful_event_file(const char* path, const char* sha1_hash, const uint64_t document_version, const cJSON *dbsync_event, const fim_file_data *file_data, const OSList *directories_list){
     const directory_t* config = fim_configuration_directory(path, true, directories_list);
 
@@ -1402,6 +1404,11 @@ void fim_file(const char *path,
 
         fim_db_transaction_sync_row(txn_handle, &new_entry);
 
+        // The startup wipe of queue/diff removed the snapshots, and unchanged files get no callback.
+        if (!fim_snapshots_restored && (configuration->options & CHECK_SEECHANGES)) {
+            fim_file_diff_baseline(path, configuration);
+        }
+
         free_file_data(new_entry.file_entry.data);
         txn_context->entry = NULL;
         txn_context->config = NULL;
@@ -1806,6 +1813,8 @@ void fim_file_scan() {
         // that logs the summary.
         int synced_count = process_pending_sync_updates(FIMDB_FILE_TABLE_NAME, pending_sync_updates);
         mdebug1("Processed %d pending sync flag updates", synced_count);
+
+        fim_snapshots_restored = true;
     }
 
     w_mutex_unlock(&syscheck.fim_scan_mutex);

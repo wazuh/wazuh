@@ -44,6 +44,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#40975](https://github.com/wazuh/wazuh/issues/40975) | Fixed FIM `report_changes` events missing the content diff for the first change after an agent restart. |
 
 ## Prior versions
 
