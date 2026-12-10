@@ -61,7 +61,12 @@ if [ -f "${dir}/deaf-${name}" ]; then
     # A subshell of this stub, so its command line names the daemon.
     (trap "" TERM; while :; do sleep 1; done) > /dev/null 2>&1 &
 else
-    exec -a "${title}" sleep 300 > /dev/null 2>&1 &
+    if [ "${name}" = "wazuh-manager-remoted" ]; then
+        [ -x "${dir}/stubs/${name}" ] || cp /bin/sleep "${dir}/stubs/${name}"
+        "${dir}/stubs/${name}" 300 > /dev/null 2>&1 &
+    else
+        exec -a "${title}" sleep 300 > /dev/null 2>&1 &
+    fi
 fi
 echo $! > "${dir}/var/run/${name}-$!.pid"
 exit 0
