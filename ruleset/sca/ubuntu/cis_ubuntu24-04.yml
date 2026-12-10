@@ -5078,10 +5078,10 @@ checks:
         name:
           - "Disable or Modify Linux Audit System Log"
           - "Clear Linux or Mac System Logs"
-    condition: all
+    condition: any
     rules:
       - 'c:ps -ef -> r:_chrony.+chronyd'
-      - "not c:systemctl show systemd-timesyncd.service -> r:^LoadState=loaded|^ActiveState=active"
+      - "not c:dpkg-query -s chrony -> r:install ok installed"
 
   # 2.3.3.3 Ensure chrony is enabled and running. (Automated)
   - id: 35592
@@ -5152,11 +5152,10 @@ checks:
         name:
           - "Disable or Modify Linux Audit System Log"
           - "Clear Linux or Mac System Logs"
-    condition: all
+    condition: any
     rules:
-      - "c:systemctl show chrony.service -> r:^LoadState=loaded"
+      - "not c:dpkg-query -s chrony -> r:install ok installed"
       - "c:systemctl show chrony.service -> r:^ActiveState=active"
-      - "not c:systemctl show systemd-timesyncd.service -> r:^LoadState=loaded|^ActiveState=active"
 
   # 2.4.1.1 Ensure cron daemon is enabled and active. (Automated)
   - id: 35593
