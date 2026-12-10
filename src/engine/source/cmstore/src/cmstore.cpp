@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include <cerrno>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <shared_mutex>
 #include <stdexcept>
-
-#include <sys/stat.h>
+#include <unordered_map>
 
 #include <base/logging.hpp>
 #include <base/utils/stringUtils.hpp>
 
 #include <cmstore/cmstore.hpp>
+#include <cmstore/detail.hpp>
 
 #include "fileutils.hpp"
 #include "storens.hpp"
@@ -22,79 +20,102 @@ namespace cm::store
 const std::vector<NamespaceId> FORBIDDEN_NAMESPACES = {
     NamespaceId("output"), NamespaceId("system"), NamespaceId("default")};
 
-std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath,
-                                            const std::optional<std::pair<uid_t, gid_t>>& reader)
+std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir)
 {
-    // Whether the permission bits let the reader use the path: read, plus search for a directory
-    const auto deniedToReader = [&reader](const std::filesystem::path& path, bool isDir) -> bool
-    {
-        struct stat st {};
-        if (!reader || reader->first == 0 || stat(path.c_str(), &st) != 0)
-        {
-            return false;
-        }
-        const mode_t bits = st.st_uid == reader->first    ? (st.st_mode >> 6)
-                            : st.st_gid == reader->second ? (st.st_mode >> 3)
-                                                          : st.st_mode;
-        const mode_t needed = isDir ? 05 : 04;
-        return (bits & needed) != needed;
-    };
+    std::vector<json::Json> outputs;
+    std::unordered_map<std::string, std::filesystem::path> names;
 
-    const auto checkFile = [&deniedToReader](const std::filesystem::path& file) -> std::optional<std::string>
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
     {
-        if (deniedToReader(file, false))
+        const auto ext = entry.path().extension();
+        if (!entry.is_regular_file() || (ext != ".yml" && ext != ".yaml"))
         {
-            return fmt::format("Output file '{}' cannot be read by the manager's user", file.string());
+            continue;
         }
+        const auto file = entry.path().string();
 
-        std::ifstream in(file);
+        std::ifstream in(entry.path());
         if (!in)
         {
-            return fmt::format("Failed to open output file '{}'", file.string());
+            throw std::runtime_error(fmt::format("Failed to open output file '{}'", file));
         }
 
         const std::string ymlContent((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         if (ymlContent.find_first_not_of(" \t\r\n") == std::string::npos)
         {
-            return fmt::format("Output file '{}' is empty", file.string());
+            throw std::runtime_error(fmt::format("Output file '{}' is empty", file));
         }
 
-        json::Json output;
+        json::Json document;
         try
         {
-            output = json::Json(yml::Converter::loadYMLfromString(ymlContent));
+            document = json::Json(yml::Converter::loadYMLfromString(ymlContent));
         }
         catch (const std::exception& e)
         {
-            return fmt::format("Failed to parse output file '{}': {}", file.string(), e.what());
+            throw std::runtime_error(fmt::format("Failed to parse output file '{}': {}", file, e.what()));
         }
 
-        if (!output.isObject())
+        if (!document.isObject())
         {
-            return fmt::format("Output file '{}' does not hold an output definition", file.string());
+            throw std::runtime_error(fmt::format("Output file '{}' does not hold an output definition", file));
         }
-        if (!output.isString("/name"))
+        if (!document.exists("/name"))
         {
-            return fmt::format("Output file '{}' has no 'name' or it is not a string", file.string());
-        }
-        if (!output.isBool("/enabled"))
-        {
-            return fmt::format("Output file '{}' has no 'enabled' or it is not a boolean", file.string());
+            throw std::runtime_error(fmt::format("Output file '{}' has no 'name'", file));
         }
 
-        return std::nullopt;
-    };
+        // The rules of every other output: a string 'output/<name>/<version>' name and a boolean 'enabled'
+        try
+        {
+            (void)detail::adaptOutput(document);
+        }
+        catch (const std::exception& e)
+        {
+            throw std::runtime_error(fmt::format("Invalid output file '{}': {}", file, e.what()));
+        }
 
+        std::string name;
+        document.getString(name, "/name");
+        if (const auto [it, inserted] = names.emplace(name, entry.path()); !inserted)
+        {
+            throw std::runtime_error(
+                fmt::format("Output files '{}' and '{}' define the same output '{}'", it->second.string(), file, name));
+        }
+
+        // The builder takes the name from the first key: the file may list its keys in any order. Every other
+        // key is kept as written
+        json::Json output;
+        output.setObject();
+        output.setString(name, "/name");
+        for (const auto& [key, value] : document.getObject().value())
+        {
+            if (key != "name")
+            {
+                output.set(json::Json::formatJsonPath(key), value);
+            }
+        }
+        outputs.emplace_back(std::move(output));
+    }
+
+    return outputs;
+}
+
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath)
+{
     try
     {
-        if (!std::filesystem::is_directory(outputsPath))
+        // What the store asks of the path when the engine starts
+        if (!outputsPath.is_absolute() || !std::filesystem::is_directory(outputsPath))
         {
-            return std::nullopt;
+            return fmt::format("Outputs path '{}' is not an absolute path to a directory", outputsPath.string());
         }
 
-        if (deniedToReader(outputsPath, true))
+        // Every space with no directory of its own reads this one
+        const auto defaultDir = outputsPath / pathns::DEFAULT_OUTPUTS_DIR;
+        if (!std::filesystem::is_directory(defaultDir))
         {
-            return fmt::format("Outputs directory '{}' cannot be read by the manager's user", outputsPath.string());
+            return fmt::format("Outputs directory '{}' does not exist", defaultDir.string());
         }
 
         for (const auto& dir : std::filesystem::directory_iterator(outputsPath))
@@ -104,28 +125,7 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
                 continue;
             }
 
-            if (deniedToReader(dir.path(), true))
-            {
-                return fmt::format("Outputs directory '{}' cannot be read by the manager's user", dir.path().string());
-            }
-
-            bool holdsOutputs = false;
-            for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
-            {
-                const auto ext = entry.path().extension();
-                if (!entry.is_regular_file() || (ext != ".yml" && ext != ".yaml"))
-                {
-                    continue;
-                }
-
-                if (auto error = checkFile(entry.path()))
-                {
-                    return error;
-                }
-                holdsOutputs = true;
-            }
-
-            if (!holdsOutputs)
+            if (readLocalOutputs(dir.path()).empty())
             {
                 return fmt::format("Outputs directory '{}' holds no output file: add one or remove the directory",
                                    dir.path().string());
@@ -135,6 +135,10 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
     catch (const std::filesystem::filesystem_error& e)
     {
         return fmt::format("Failed to read the outputs in '{}': {}", outputsPath.string(), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return e.what();
     }
 
     return std::nullopt;

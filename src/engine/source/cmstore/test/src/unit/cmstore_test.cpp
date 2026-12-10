@@ -107,7 +107,7 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
 
     std::ofstream outputFile(m_outputs / "default" / "stdout.yml");
     ASSERT_TRUE(outputFile.is_open());
-    outputFile << "name: output/stdout\n";
+    outputFile << "name: output/stdout/0\n";
     outputFile << "enabled: true\n";
     outputFile << "batch: 5\n";
     outputFile.close();
@@ -118,7 +118,7 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
     ASSERT_EQ(outputs.size(), 1u);
     std::string name;
     EXPECT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
-    EXPECT_EQ(name, "output/stdout");
+    EXPECT_EQ(name, "output/stdout/0");
     ASSERT_TRUE(outputs[0].getBool("/enabled").has_value());
     EXPECT_TRUE(outputs[0].getBool("/enabled").value());
     ASSERT_TRUE(outputs[0].getInt("/batch").has_value());
@@ -946,9 +946,82 @@ TEST_F(CMStoreNSTest, GetOutputsForSpaceEmptyKeyFallsBackToDefault)
     ASSERT_EQ(outputs.size(), 1U);
 }
 
-// ======================== Output files check ========================
+// ======================== Local outputs reader and check ========================
 
-TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsBuildableFiles)
+TEST_F(CMStoreNSTest, ReadLocalOutputsPutsNameFirstAndKeepsEveryKey)
+{
+    writeFile(outputsPath() / "default" / "reordered.yml",
+              "enabled: true\nmetadata:\n  title: t\nname: output/reordered/0\noutputs:\n  - file: alerts\n");
+    writeFile(outputsPath() / "default" / "notes.txt", "not an output");
+
+    const auto outputs = cm::store::readLocalOutputs(outputsPath() / "default");
+    ASSERT_EQ(outputs.size(), 1U);
+    const auto fields = outputs[0].getFields();
+    ASSERT_TRUE(fields.has_value());
+    ASSERT_EQ(fields->size(), 4U);
+    EXPECT_EQ(fields->front(), "name");
+    std::string name;
+    ASSERT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
+    EXPECT_EQ(name, "output/reordered/0");
+    EXPECT_TRUE(outputs[0].getBool("/enabled").value_or(false));
+    EXPECT_TRUE(outputs[0].exists("/metadata/title"));
+    EXPECT_TRUE(outputs[0].isArray("/outputs"));
+}
+
+TEST_F(CMStoreNSTest, GetOutputsForSpaceAppliesTheReaderRules)
+{
+    const auto file = outputsPath() / "default" / "no-enabled.yml";
+    writeFile(file, "name: output/no-enabled/0\noutputs:\n  - file: alerts\n");
+
+    auto store = makeStore();
+    try
+    {
+        (void)store->getOutputsForSpace("standard");
+        FAIL() << "an output file without 'enabled' was accepted";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        EXPECT_NE(std::string(e.what()).find("/enabled"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesNameThatIsNotAnOutputName)
+{
+    for (const auto& name : {"notaname", "decoder/x/0", "output/x", "[1, 2]"})
+    {
+        const auto file = outputsPath() / "default" / "bad-name.yml";
+        writeFile(file, fmt::format("name: {}\nenabled: true\n", name));
+
+        try
+        {
+            (void)cm::store::readLocalOutputs(outputsPath() / "default");
+            FAIL() << "accepted name: " << name;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesTwoFilesWithTheSameName)
+{
+    writeOutputFile(outputsPath() / "default" / "one.yml", "output/same/0");
+    writeOutputFile(outputsPath() / "default" / "two.yaml", "output/same/0");
+
+    try
+    {
+        (void)cm::store::readLocalOutputs(outputsPath() / "default");
+        FAIL() << "two files defining the same output were accepted";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("define the same output 'output/same/0'"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsLoadableFiles)
 {
     std::filesystem::create_directories(outputsPath() / "standard");
     writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
@@ -956,12 +1029,28 @@ TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsBuildableFiles)
     writeFile(outputsPath() / "default" / "notes.txt", "not an output");
 
     EXPECT_EQ(cm::store::checkOutputFiles(outputsPath()), std::nullopt);
-    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath(), std::make_pair(getuid(), getgid())), std::nullopt);
 }
 
-TEST_F(CMStoreNSTest, CheckOutputFilesMissingPathIsNotJudged)
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesPathTheStoreRefuses)
 {
-    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath() / "missing"), std::nullopt);
+    auto error = cm::store::checkOutputFiles(outputsPath() / "missing");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is not an absolute path to a directory"), std::string::npos) << *error;
+
+    error = cm::store::checkOutputFiles("relative/outputs");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is not an absolute path to a directory"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRequiresTheDefaultDirectory)
+{
+    std::filesystem::remove_all(outputsPath() / "default");
+    writeOutputFile(outputsPath() / "standard" / "space-output.yml", "output/standard/0");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find((outputsPath() / "default").string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("does not exist"), std::string::npos) << *error;
 }
 
 TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutEnabled)
@@ -973,7 +1062,7 @@ TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutEnabled)
     const auto error = cm::store::checkOutputFiles(outputsPath());
     ASSERT_TRUE(error.has_value());
     EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
-    EXPECT_NE(error->find("'enabled'"), std::string::npos) << *error;
+    EXPECT_NE(error->find("/enabled"), std::string::npos) << *error;
 }
 
 TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEnabledThatIsNotBoolean)
@@ -982,7 +1071,7 @@ TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEnabledThatIsNotBoolean)
 
     const auto error = cm::store::checkOutputFiles(outputsPath());
     ASSERT_TRUE(error.has_value());
-    EXPECT_NE(error->find("'enabled'"), std::string::npos) << *error;
+    EXPECT_NE(error->find("/enabled"), std::string::npos) << *error;
 }
 
 TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutName)
@@ -1028,19 +1117,20 @@ TEST_F(CMStoreNSTest, CheckOutputFilesRefusesDirectoryWithoutOutputs)
     EXPECT_NE(error->find("holds no output file"), std::string::npos) << *error;
 }
 
-TEST_F(CMStoreNSTest, CheckOutputFilesRefusesFileTheReaderCannotRead)
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesFileItCannotOpen)
 {
+    if (geteuid() == 0)
+    {
+        GTEST_SKIP() << "root opens any file";
+    }
     const auto file = outputsPath() / "default" / "private.yml";
     writeOutputFile(file, "output/private/0");
-    std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    std::filesystem::permissions(file, std::filesystem::perms::none);
 
-    // Readable by its owner, and by nobody else
-    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath(), std::make_pair(getuid(), getgid())), std::nullopt);
-
-    const auto error = cm::store::checkOutputFiles(outputsPath(), std::make_pair(getuid() + 1, getgid() + 1));
+    const auto error = cm::store::checkOutputFiles(outputsPath());
     ASSERT_TRUE(error.has_value());
     EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
-    EXPECT_NE(error->find("cannot be read"), std::string::npos) << *error;
+    EXPECT_NE(error->find("Failed to open"), std::string::npos) << *error;
 }
 
 // ======================== Integration CRUD ========================

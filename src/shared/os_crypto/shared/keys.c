@@ -395,8 +395,9 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             /* Generate the key hash. An address that does not parse leaves the entry out instead of
              * stopping the daemon: the agent is not known until the line is fixed, and every other
-             * agent keeps working. The line itself is kept as it is, so a later rewrite of the file
-             * does not lose it. */
+             * agent keeps working. The line itself is kept as it is, whatever save_removed says: a
+             * later rewrite of the file must not lose it, and it is what tells a skipped agent from
+             * one that is not registered. */
             if (OS_AddKey(keys, id, name, ip, key, 0) < 0) {
                 mwarn("%s line %u: the address '%s' registered for agent '%s' is not a valid address or range; "
                       "the agent is ignored until it is fixed.", KEYS_FILE, line_number, ip, id);

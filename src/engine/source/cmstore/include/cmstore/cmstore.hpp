@@ -8,9 +8,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
-#include <utility>
-
-#include <sys/types.h>
+#include <vector>
 
 #include <cmstore/icmstore.hpp>
 
@@ -68,22 +66,32 @@ public:
 };
 
 /**
- * @brief Check the local output files a policy build reads, without building them
+ * @brief Read the local output files of one directory: the only code that reads them
  *
- * Reads every `.yml`/`.yaml` file of each directory directly under the outputs path (`default` and one per
- * space) and checks what every output needs before its build starts: valid YAML holding an object, a string
- * `name` and a boolean `enabled`. A file that fails here fails the build of every policy that reads its
- * directory, which leaves the space without a route. A directory holding no output file is refused too: a
- * space that reads it has no output, and its events go nowhere.
+ * Takes every `.yml`/`.yaml` regular file of the directory and applies the rules of every other output
+ * (detail::adaptOutput: a string `output/<name>/<version>` name, a boolean `enabled`), with `name` required and
+ * unique in the directory. An empty file and a document that is not an object are refused. The documents are
+ * returned with `name` as their first key, as the builder expects, and every other key as written.
+ *
+ * @param dir directory holding the output files
+ * @return the outputs of the directory, empty when it holds no output file
+ * @throw std::runtime_error naming the file that cannot be opened, parsed or accepted
+ * @throw std::filesystem::filesystem_error when the directory cannot be read
+ */
+std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir);
+
+/**
+ * @brief Check the local output files as the engine will read them, without building them
+ *
+ * Runs readLocalOutputs() on every directory directly under the outputs path, with the caller's own access, so
+ * it must run as the user the engine runs as. Refused: a path that is not an absolute path to a directory (the
+ * store refuses it at start), a missing `default` directory (every space with no directory of its own reads
+ * it), a file the reader refuses, and a directory holding no output file, whether a space reads it or not.
  *
  * @param outputsPath the base path for local outputs (contains default/ and the space directories)
- * @param reader user and group the engine reads the files as, when they differ from the caller's (the check
- * runs as root, the engine as the service user): a directory or a file their permission bits deny is refused
- * @return the first problem found, naming the file, or std::nullopt when there is none. A path that is not a
- * directory is not judged here.
+ * @return the first problem found, naming the file or directory, or std::nullopt when there is none
  */
-std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath,
-                                            const std::optional<std::pair<uid_t, gid_t>>& reader = std::nullopt);
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath);
 
 } // namespace cm::store
 

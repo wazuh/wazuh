@@ -829,6 +829,10 @@ Outputs are stored under `/etc/wazuh-manager/outputs/` and organized by space na
 └── custom/                           # (Optional) Outputs specific to the custom space
 ```
 
+`default/` is required. An optional folder, once created, must hold at least one valid output file: every folder
+under `outputs/` is checked before a start, and an empty one refuses it (see
+[the rules for output files](ref-output.md)).
+
 When building the output stage for a given security policy, the engine looks for a folder whose name matches the
 policy's space (e.g., `standard` or `custom`). If that folder exists, only its outputs are loaded for that policy.
 If no space-specific folder is found, the engine falls back to `default/`, ensuring every policy has a working

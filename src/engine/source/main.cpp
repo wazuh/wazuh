@@ -10,8 +10,6 @@
 #include <thread>
 #include <vector>
 
-#include <grp.h>
-#include <pwd.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -213,21 +211,15 @@ int main(int argc, char* argv[])
                 conf::Conf testConf(std::make_shared<conf::FileLoader>(internalOptionsPath()));
                 testConf.load();
 
-                // Local output files: one that cannot build leaves its space without a route, and the
-                // events of that space are then discarded, so it is refused here as well
-                // -t runs as root while the engine reads them as the service user
-                std::optional<std::pair<uid_t, gid_t>> reader;
-                if (geteuid() == 0)
+                // Local output files: one the engine cannot load leaves its space without a route, and the
+                // events of that space are then discarded, so it is refused here as well. They are read as the
+                // start reads them, as the service user: -t ends here, so the privileges are dropped for good
+                if (!base::process::isStandaloneModeEnable() && geteuid() == 0)
                 {
-                    const auto* user = getpwnam(base::process::WAZUH_USER);
-                    const auto* group = getgrnam(base::process::WAZUH_GROUP);
-                    if (user != nullptr && group != nullptr)
-                    {
-                        reader = std::make_pair(user->pw_uid, group->gr_gid);
-                    }
+                    base::process::dropToGroup(base::process::lookupGid(base::process::WAZUH_GROUP));
+                    base::process::dropToUser(base::process::lookupUid(base::process::WAZUH_USER));
                 }
-                if (const auto error =
-                        cm::store::checkOutputFiles(testConf.get<std::string>(conf::key::OUTPUTS_PATH), reader))
+                if (const auto error = cm::store::checkOutputFiles(testConf.get<std::string>(conf::key::OUTPUTS_PATH)))
                 {
                     fprintf(stderr, "Error loading the outputs: %s\n", error->c_str());
                     return EXIT_FAILURE;

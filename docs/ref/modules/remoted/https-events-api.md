@@ -652,7 +652,7 @@ Two more, about a registered address that no longer matches:
   90-second window as everything above.
 - **`client.keys line N: the address '<value>' registered for agent M is not a valid address or
   range`** (WARNING) means that line was skipped, so that agent is now treated as unknown. Fix the
-  column or re-enroll the agent. Not throttled: logged once per offending line each time
+  column, or delete the agent and enroll it again: while the line is there its id and its name stay taken. Not throttled: logged once per offending line each time
   `client.keys` is (re)loaded. The legacy key loader logs its own line for an address it does not
   accept (see [the `ip` column rules](#registered-address-ip-column)).
 

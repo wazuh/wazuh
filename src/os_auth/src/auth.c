@@ -1766,9 +1766,9 @@ purge_journal_entry_t* purge_journal_reconcile(size_t *count) {
     w_mutex_lock(&mutex_purge);
 
     for (prev = &purge_journal; (node = *prev) != NULL;) {
-        if (OS_IsAllowedID(&keys, node->id) >= 0) {
-            // Still on disk, so the deletion never became final. Nothing is owed for it, and the
-            // agent keeps its id.
+        if (OS_IsAllowedID(&keys, node->id) >= 0 || OS_IsSkippedKey(&keys, node->id, NULL)) {
+            // Still on disk, loaded or left out for its address, so the deletion never became final.
+            // Nothing is owed for it, and the agent keeps its id.
             *prev = node->next;
             if (!*prev) {
                 purge_journal_tail = prev;

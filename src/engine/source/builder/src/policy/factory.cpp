@@ -306,39 +306,17 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         assetBuilder->clearIntegrationData();
 
         const auto outputsForSpace = cmStoreNsReader->getOutputsForSpace(policy.getOriginSpace());
-        std::vector<std::string> failures;
         for (const auto& output : outputsForSpace)
         {
-            // A local output file that does not build is left out, and says so: failing the whole policy
-            // over it would leave the space without a route and every one of its events discarded
-            try
-            {
-                buildAndStoreAsset(output, "", AssetPipelineStage::OUTPUTS_TREE, "Output");
-            }
-            catch (const std::exception& e)
-            {
-                failures.emplace_back(e.what());
-            }
+            buildAndStoreAsset(output, "", AssetPipelineStage::OUTPUTS_TREE, "Output");
         }
 
-        // Unless nothing is left: a policy with no output at all would be routed and reported ready while
-        // its events go nowhere, so that one fails as a whole and its space is reported as failed
+        // Not a failure, the outputs may all be disabled on purpose, but the space then delivers nothing
         const auto outputsIt = builtAssets.find(AssetPipelineStage::OUTPUTS_TREE);
-        if (!failures.empty() && (outputsIt == builtAssets.end() || outputsIt->second.assets.empty()))
-        {
-            throw std::runtime_error(fmt::format("No output of the policy could be built: {}", failures.front()));
-        }
-        if (failures.empty() && (outputsIt == builtAssets.end() || outputsIt->second.assets.empty()))
+        if (outputsIt == builtAssets.end() || outputsIt->second.assets.empty())
         {
             LOG_WARNING("Space '{}' has no enabled output: its events are processed and sent nowhere",
                         policy.getOriginSpace());
-        }
-        for (const auto& failure : failures)
-        {
-            LOG_ERROR("Local output of space '{}' not loaded, the events of that space are not sent to it "
-                      "until its file is fixed and the manager restarted: {}",
-                      policy.getOriginSpace(),
-                      failure);
         }
     }
 
