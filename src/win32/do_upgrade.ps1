@@ -434,29 +434,35 @@ if (-Not $incoming_item) {
         $hardlink_count = 0
     }
 
-    # Cheap bound before ever copying or parsing it, in bytes: empty or implausibly large
-    # for a CA certificate is rejected the same way a malformed one is.
-    $ca_size_reason = "is empty or larger than the 64 KiB a CA certificate should ever need"
+    $ca_too_large_reason = "is larger than the 64 KiB a CA certificate should ever need"
 
     if ((Test-IsReparsePoint $incoming_ca_file) -or $hardlink_count -gt 1) {
         $ca_reject_reason = "is a symlink/junction or has more than one hard link"
-    } elseif ($incoming_item.Length -gt 65536) {
-        $ca_reject_reason = $ca_size_reason
     } else {
         try {
-            Copy-Item -Path $incoming_ca_file -Destination $ca_snapshot -Force -ErrorAction Stop
-            # ReadAllText, not Get-Content -Raw (PowerShell 3.0+). It throws on any read
-            # failure (permission denied, file locked), so the catch below reports the
-            # real cause instead of the check after it misreporting an empty file.
-            $ca_pem = [System.IO.File]::ReadAllText($ca_snapshot)
+            # Cheap bound in bytes, before copying and again on the snapshot before reading
+            # it (the file may have grown in between): an implausibly large CA is rejected
+            # the same way a malformed one is, without ever being loaded.
+            if ((Get-Item -Force -ErrorAction Stop $incoming_ca_file).Length -gt 65536) {
+                $ca_reject_reason = $ca_too_large_reason
+            } else {
+                Copy-Item -Path $incoming_ca_file -Destination $ca_snapshot -Force -ErrorAction Stop
+                if ((Get-Item -Force -ErrorAction Stop $ca_snapshot).Length -gt 65536) {
+                    $ca_reject_reason = $ca_too_large_reason
+                } else {
+                    # ReadAllText, not Get-Content -Raw (PowerShell 3.0+). It throws on any read
+                    # failure (permission denied, file locked), so the catch below reports the
+                    # real cause instead of the check after it misreporting an empty file.
+                    $ca_pem = [System.IO.File]::ReadAllText($ca_snapshot)
+                }
+            }
         } catch {
             $ca_reject_reason = "could not be read ($($_.Exception.Message))"
         }
     }
 
-    # Checked again on the snapshot, which is what gets parsed: the file may have changed since.
-    if (-Not $ca_reject_reason -and ([string]::IsNullOrEmpty($ca_pem) -or (New-Object System.IO.FileInfo $ca_snapshot).Length -gt 65536)) {
-        $ca_reject_reason = $ca_size_reason
+    if (-Not $ca_reject_reason -and [string]::IsNullOrEmpty($ca_pem)) {
+        $ca_reject_reason = "is empty"
     }
 
     # A trust store is legitimately a BUNDLE since #39321: the agent adopts up to
