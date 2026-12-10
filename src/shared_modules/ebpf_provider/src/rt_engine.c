@@ -446,6 +446,15 @@ static unsigned int type_bit_for_section(const char* sec)
     return 0;
 }
 
+/* The auxiliary write-mount probes emit no event, so they have no type bit and
+ * are selected from their dependants instead. Both record into write_mnt_map:
+ * mnt_want_write covers the path-based attribute syscalls, mnt_want_write_file
+ * the fd-based ones. */
+static int is_write_mnt_section(const char* sec)
+{
+    return sec && (strcmp(sec, "kprobe/mnt_want_write") == 0 || strcmp(sec, "kprobe/mnt_want_write_file") == 0);
+}
+
 static void select_programs(struct bpf_object* obj, unsigned int type_mask, int prefer_lsm, int prefer_dpath,
                             const struct rt_log_target* log)
 {
@@ -457,9 +466,9 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
         const char* name = g_libbpf.prog_name(prog);
         int keep = 0;
 
-        /* This auxiliary probe emits no event, so it has no type bit.
-         * Defer it until the dependent programs' actual selection is known. */
-        if (sec && strcmp(sec, "kprobe/mnt_want_write") == 0)
+        /* These auxiliary probes emit no event, so they have no type bit.
+         * Defer them until the dependent programs' actual selection is known. */
+        if (is_write_mnt_section(sec))
         {
             continue;
         }
@@ -497,7 +506,7 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
     while ((prog = g_libbpf.next_program(obj, prog)) != NULL)
     {
         const char* sec = g_libbpf.section_name(prog);
-        if (sec && strcmp(sec, "kprobe/mnt_want_write") == 0)
+        if (is_write_mnt_section(sec))
         {
             const char* name = g_libbpf.prog_name(prog);
             g_libbpf.set_autoload(prog, need_write_mnt);
@@ -957,8 +966,22 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         struct bpf_link* link = g_libbpf.attach(prog);
         if (!link || (unsigned long)link >= (unsigned long)-4095)
         {
-            *failure = 2;
             const char* name = g_libbpf.prog_name(prog);
+
+            /* mnt_want_write_file is not exported as a kallsyms symbol on every
+             * build. Losing it costs the exact mount on fd-based setattr, which
+             * then falls back to the superblock match -- not the handle. */
+            const char* sec = g_libbpf.section_name(prog);
+            if (sec && strcmp(sec, "kprobe/mnt_want_write_file") == 0)
+            {
+                rt_log(&h->log, RT_LOG_DEBUG,
+                       "'%s' is not attachable on this kernel; fd-based attribute events fall back to the "
+                       "superblock mount match",
+                       name ? name : "?");
+                continue;
+            }
+
+            *failure = 2;
             snprintf(failed_prog, RT_PROG_NAME_MAX, "%s", name ? name : "?");
             rt_log(&h->log, RT_LOG_DEBUG, "failed to attach '%s' (%s programs)", failed_prog,
                    hooks_name(filter->type_mask, prefer_lsm, prefer_dpath));

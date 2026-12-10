@@ -26,6 +26,9 @@
 #define O_CREAT       0100
 #define O_ACCMODE     00000003
 
+/* iattr.ia_valid bit that says ia_file is set. */
+#define ATTR_FILE     (1 << 13)
+
 #define MAX_PATH_COMPONENTS  320
 #define PERCPU_BUF_SIZE      (1 << 15)
 #define HALF_BUF_SIZE        (PERCPU_BUF_SIZE >> 1)
@@ -1134,6 +1137,20 @@ int kprobe__mnt_want_write(struct pt_regs* ctx)
     return 0;
 }
 
+/* The fd-based attribute syscalls (fchmod, fchown, ftruncate, futimens) take
+ * their write reference through mnt_want_write_file(), which never reaches
+ * mnt_want_write(), so without this the setattr hook has no mount to walk. */
+SEC("kprobe/mnt_want_write_file")
+int kprobe__mnt_want_write_file(struct pt_regs* ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    /* Split: BPF_CORE_READ() cannot nest another relocation in its argument. */
+    struct file* file = (struct file*)PT_REGS_PARM1_CORE(ctx);
+    __u64 mnt = (__u64)BPF_CORE_READ(file, f_path.mnt);
+    bpf_map_update_elem(&write_mnt_map, &id, &mnt, BPF_ANY);
+    return 0;
+}
+
 /* Match is_mounted() to exclude private mounts such as overlayfs's upper
  * layer, and require the claimed mount to belong to this superblock.
  * NULL lets the walker stop at the filesystem root. */
@@ -1159,8 +1176,12 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
     /* CORE reads avoid conditional direct ctx accesses that strict verifiers
      * reject as modified ctx pointer dereferences. */
     struct dentry* dentry = resolve_dentry((struct dentry*)PT_REGS_PARM1_CORE(ctx));
+    struct iattr* attr = (struct iattr*)PT_REGS_PARM2_CORE(ctx);
     if (!dentry)
+    {
         dentry = resolve_dentry((struct dentry*)PT_REGS_PARM2_CORE(ctx));
+        attr = (struct iattr*)PT_REGS_PARM3_CORE(ctx);
+    }
     if (!dentry)
         return 0;
 
@@ -1174,6 +1195,17 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
         return 0;
 
     struct vfsmount* mnt = get_write_mnt(BPF_CORE_READ(d_inode, i_sb));
+
+    /* An fd-based setattr names the mount the caller actually opened, which is
+     * exact where get_write_mnt() only guarantees the same superblock and so
+     * can pick an arbitrary bind mount of it. If ia_file is ever removed from
+     * struct iattr, guard this with bpf_core_field_exists(). */
+    if (BPF_CORE_READ(attr, ia_valid) & ATTR_FILE)
+    {
+        struct vfsmount* ia_mnt = BPF_CORE_READ(attr, ia_file, f_path.mnt);
+        if (ia_mnt)
+            mnt = ia_mnt;
+    }
 
     const char* full_path = rt_slot_str(RT_SLOT_EVENT, rt_walk_path_at(dentry, mnt, RT_SLOT_EVENT));
     if (!full_path)
