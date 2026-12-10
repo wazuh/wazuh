@@ -67,6 +67,7 @@ All notable changes to this project will be documented in this file.
 - Fixed UNIX agents losing their `Agent stopped` message, with the warning `Partial write to server: message framing may be corrupted, reconnecting.`, when stopped while they sent an event over a slow TCP link, mostly with the client buffer disabled. The stop signal cut that send in half and the agent closed the connection the message goes on; the agent now finishes the interrupted send within `agent.send_timeout` and stops sending events once it is stopping. ([#42202](https://github.com/wazuh/wazuh/pull/42202))
 - Fixed UNIX agents losing their `Agent stopped` message, and being refused with `Agent key already in use` on the next start, when stopped with events queued on a slow TCP link. The agent now waits up to 25 seconds for the manager to read the message before it exits. ([#42143](https://github.com/wazuh/wazuh/pull/42143))
 - Fixed the Linux users inventory dropping a user whose `/etc/passwd` entry is longer than 1024 bytes, such as one with a long GECOS field, and every user after it. ([#42302](https://github.com/wazuh/wazuh/pull/42302))
+- Fixed Windows Syscollector sometimes reporting package names and versions with random characters at the end, or made only of random characters, when their registry values have an odd or empty length or are not text, and Microsoft Store app install times built from random data when their registry value is shorter than 8 bytes. ([#42366](https://github.com/wazuh/wazuh/pull/42366))
 
 ### Ruleset
 
