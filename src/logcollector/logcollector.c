@@ -3317,11 +3317,15 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
     time_t now = w_get_monotonic_time();
 
     if (macos_log->next_restart == 0) {
-        /* `log` rejected its arguments, so it would fail again every time */
+        /* `log` rejected its arguments, so it would fail again every time. That is only certain when the first
+         * `log` died soon after its start: a restarted or a healthy `log` is not blamed for its error line */
         if (macos_log->log_error) {
-            macos_log->restartable = false;
-            mwarn(LOGCOLLECTOR_MACOS_LOG_NO_RESTART);
-            return;
+            if (macos_log->restart_delay == 0 && now - macos_log->started_at < MACOS_LOG_HEALTHY_RUN_S) {
+                macos_log->restartable = false;
+                mwarn(LOGCOLLECTOR_MACOS_LOG_NO_RESTART);
+                return;
+            }
+            macos_log->log_error = false;
         }
 
         if (macos_log->restart_delay == 0 || now - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {

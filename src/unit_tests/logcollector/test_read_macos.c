@@ -310,12 +310,11 @@ void test_w_macos_is_log_header_false(void ** state) {
     char * buffer = NULL;
     os_strdup("test", buffer);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.log_start_regex = NULL;
     macos_log_cfg.is_header_processed = false;
     macos_log_cfg.log_error = true;
-    macos_log_cfg.restart_streak = true;
 
     will_return(__wrap_w_expression_match, true);
     expect_value(__wrap_w_macos_set_is_valid_data, is_valid, true);
@@ -323,9 +322,47 @@ void test_w_macos_is_log_header_false(void ** state) {
     bool ret = w_macos_is_log_header(& macos_log_cfg, buffer);
 
     assert_false(ret);
-    /* The streak only ends after a healthy run, see w_macos_log_try_restart */
     assert_false(macos_log_cfg.log_error);
-    assert_true(macos_log_cfg.restart_streak);
+
+    os_free(buffer);
+}
+
+void test_w_macos_is_log_header_first_event_in_streak_logs_resumed(void ** state) {
+
+    char * buffer = NULL;
+    os_strdup("test", buffer);
+
+    w_macos_log_config_t macos_log_cfg = {0};
+    macos_log_cfg.restart_streak = true;
+
+    will_return(__wrap_w_expression_match, true);
+    expect_value(__wrap_w_macos_set_is_valid_data, is_valid, true);
+    expect_string(__wrap__minfo, formatted_msg, "(9206): macOS 'log' process running again, collection resumed.");
+
+    assert_false(w_macos_is_log_header(&macos_log_cfg, buffer));
+
+    assert_true(macos_log_cfg.is_header_processed);
+    /* The streak ends, so the next restart is informed as usual */
+    assert_false(macos_log_cfg.restart_streak);
+
+    os_free(buffer);
+}
+
+void test_w_macos_is_log_header_first_event_without_streak_logs_nothing(void ** state) {
+
+    char * buffer = NULL;
+    os_strdup("test", buffer);
+
+    /* Agent startup or a restart outside a failure streak */
+    w_macos_log_config_t macos_log_cfg = {0};
+
+    will_return(__wrap_w_expression_match, true);
+    expect_value(__wrap_w_macos_set_is_valid_data, is_valid, true);
+
+    assert_false(w_macos_is_log_header(&macos_log_cfg, buffer));
+
+    assert_true(macos_log_cfg.is_header_processed);
+    assert_false(macos_log_cfg.restart_streak);
 
     os_free(buffer);
 }
@@ -338,7 +375,7 @@ void test_w_macos_is_log_header_log_stream_execution_error_after_exec(void ** st
     char * buffer = NULL;
     os_strdup("log: test", buffer);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.log_start_regex = NULL;
     macos_log_cfg.is_header_processed = true;
@@ -366,7 +403,7 @@ void test_w_macos_is_log_header_log_stream_execution_error_colon(void ** state) 
     char * buffer = NULL;
     os_strdup("log: ", buffer);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.log_start_regex = NULL;
     macos_log_cfg.is_header_processed = true;
@@ -391,7 +428,7 @@ void test_w_macos_is_log_header_log_stream_execution_error_line_break(void ** st
     char * buffer = NULL;
     os_strdup("log: test\n", buffer);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.log_start_regex = NULL;
     macos_log_cfg.is_header_processed = true;
@@ -416,7 +453,7 @@ void test_w_macos_is_log_header_reading_other_log(void ** state) {
     char * buffer = NULL;
     os_strdup("test", buffer);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.log_start_regex = NULL;
     macos_log_cfg.is_header_processed = false;
@@ -440,7 +477,7 @@ void test_w_macos_is_log_header_reading_other_log_line_break(void ** state) {
     char * buffer = NULL;
     os_strdup("test\n", buffer);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.log_start_regex = NULL;
     macos_log_cfg.is_header_processed = false;
@@ -470,7 +507,7 @@ void test_w_macos_log_getlog_context_expired(void ** state) {
     ctxt.timestamp = (time_t) 1000;
     will_return(__wrap_time, 1000 + MACOS_LOG_TIMEOUT + 1);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -497,7 +534,7 @@ void test_w_macos_log_getlog_context_expired_new_line(void ** state) {
     ctxt.timestamp = (time_t) 1000;
     will_return(__wrap_time, 1000 + MACOS_LOG_TIMEOUT + 1);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -525,7 +562,7 @@ void test_w_macos_log_getlog_context_not_expired(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 1000 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -559,7 +596,7 @@ void test_w_macos_log_getlog_context_buffer_full(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -596,7 +633,7 @@ void test_w_macos_log_getlog_context_buffer_full_no_endl_force_split(void ** sta
     const char *test_str = "test large\nlog";
     char buffer[OS_MAXSTR + 1];
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -639,7 +676,7 @@ void test_w_macos_log_getlog_context_not_endline(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -686,7 +723,7 @@ void test_w_macos_log_getlog_context_full_buffer(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -729,7 +766,7 @@ void test_w_macos_log_getlog_discards_irrelevant_headers(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = false;
 
@@ -773,7 +810,7 @@ void test_w_macos_log_getlog_discards_irrelevant_headers_sierra_child_processes_
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = false;
     macos_log_cfg.processes.show.wfd = (wfd_t*) 123;
@@ -823,7 +860,7 @@ void test_w_macos_log_getlog_discards_irrelevant_headers_sierra_stream_and_show_
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = false;
     os_calloc(1, sizeof(wfd_t), macos_log_cfg.processes.show.wfd);
@@ -882,7 +919,7 @@ void test_w_macos_log_getlog_split_two_logs(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -923,7 +960,7 @@ void test_w_macos_log_getlog_backup_context(void ** state) {
     char buffer[OS_MAXSTR + 1];
     buffer[OS_MAXSTR] = '\0';
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -961,7 +998,7 @@ void test_w_macos_log_getlog_backup_context_sierra(void ** state) {
     char buffer[OS_MAXSTR + 1];
     buffer[OS_MAXSTR] = '\0';
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1000,7 +1037,7 @@ void test_w_macos_log_getlog_backup_context_sierra_multiline(void ** state) {
     char buffer[OS_MAXSTR + 1];
     buffer[OS_MAXSTR] = '\0';
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1047,7 +1084,7 @@ void test_w_macos_log_getlog_backup_context_sierra_new_line(void ** state) {
     char buffer[OS_MAXSTR + 1];
     buffer[OS_MAXSTR] = '\0';
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1087,7 +1124,7 @@ void test_w_macos_log_getlog_cannot_read(void ** state) {
     char buffer[OS_MAXSTR + 1];
     buffer[OS_MAXSTR] = '\0';
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1121,7 +1158,7 @@ void test_w_macos_log_getlog_discard_until_null(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1168,7 +1205,7 @@ void test_w_macos_log_getlog_discard_until_eof(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1213,7 +1250,7 @@ void test_w_macos_log_getlog_split_two_logs_debug(void ** state) {
     ctxt.force_send = false;
     will_return(__wrap_time, 999 + MACOS_LOG_TIMEOUT);
 
-    w_macos_log_config_t macos_log_cfg;
+    w_macos_log_config_t macos_log_cfg = {0};
     macos_log_cfg.ctxt = ctxt;
     macos_log_cfg.is_header_processed = true;
 
@@ -1650,6 +1687,11 @@ void test_read_macos_toggle_faulty_ended_show_to_stream(void ** state) {
     macos_processes = &lf.macos_log->processes;
     lf.macos_log->store_current_settings = true;
     lf.macos_log->is_header_processed = true;
+    /* An error line of `log show` must not stop the restart of `log stream` */
+    lf.macos_log->log_error = true;
+    /* The `log` start time is stale: `log show` ran for a long time */
+    lf.macos_log->started_at = 0;
+    const time_t before_switch = w_get_monotonic_time();
     lf.regex_ignore = NULL;
     lf.regex_restrict = NULL;
 
@@ -1686,6 +1728,9 @@ void test_read_macos_toggle_faulty_ended_show_to_stream(void ** state) {
     assert_int_equal(lf.macos_log->state, LOG_RUNNING_STREAM);
     assert_non_null(lf.macos_log->processes.stream.wfd);
     assert_false(lf.macos_log->is_header_processed);
+    assert_false(lf.macos_log->log_error);
+    /* The healthy-run window is measured from the switch to `log stream` */
+    assert_true(lf.macos_log->started_at >= before_switch);
 
     os_free(show_ptr);
     os_free(stream_ptr);
@@ -2436,6 +2481,8 @@ int main(void) {
         cmocka_unit_test(test_w_macos_log_get_last_valid_line_str_with_three_new_lines_not_end),
         // Test w_macos_is_log_header
         cmocka_unit_test(test_w_macos_is_log_header_false),
+        cmocka_unit_test(test_w_macos_is_log_header_first_event_in_streak_logs_resumed),
+        cmocka_unit_test(test_w_macos_is_log_header_first_event_without_streak_logs_nothing),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_after_exec),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_colon),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_line_break),

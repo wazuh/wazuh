@@ -27,7 +27,7 @@
 
 bool w_macos_is_log_predicate_valid(char * predicate);
 char ** w_macos_create_log_stream_array(char * predicate, char * level, int type);
-wfd_t * w_macos_log_exec(char ** log_cmd_array, u_int32_t flags);
+wfd_t * w_macos_log_exec(char ** log_cmd_array, u_int32_t flags, bool quiet);
 void w_macos_create_log_env(logreader * lf, w_sysinfo_helpers_t * global_sysinfo);
 void w_macos_restart_log_env(logreader * lf);
 bool w_macos_is_log_executable(void);
@@ -1928,7 +1928,24 @@ void test_w_macos_log_exec_wpopenv_error(void ** state) {
 
     expect_string(__wrap__merror, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
+
+    assert_null(ret);
+    os_free(log_cmd_array);
+
+}
+
+void test_w_macos_log_exec_wpopenv_error_quiet(void ** state) {
+
+    char * log_cmd_array = NULL;
+    os_strdup("log stream", log_cmd_array);
+    u_int32_t flags = 0;
+
+    will_return(__wrap_wpopenv, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
+
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, true);
 
     assert_null(ret);
     os_free(log_cmd_array);
@@ -1954,7 +1971,7 @@ void test_w_macos_log_exec_fileno_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
     os_free(log_cmd_array);
@@ -1979,7 +1996,7 @@ void test_w_macos_log_exec_fp_to_fd_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
     os_free(log_cmd_array);
@@ -2006,7 +2023,7 @@ void test_w_macos_log_exec_get_flags_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
     os_free(log_cmd_array);
@@ -2035,7 +2052,7 @@ void test_w_macos_log_exec_set_flags_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
 
@@ -2060,7 +2077,7 @@ void test_w_macos_log_exec_success(void ** state) {
 
     will_return(__wrap_fcntl, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret->file_out,  wfd->file_out);
     assert_int_equal(ret->pid, 0);
@@ -3451,6 +3468,24 @@ void test_w_macos_restart_log_env_stream_exec_error(void ** state) {
     free_restart_reader(lf);
 }
 
+void test_w_macos_restart_log_env_stream_exec_error_in_streak_logs_debug(void ** state) {
+    logreader * lf = setup_restart_reader(1);
+
+    lf->macos_log->restart_streak = true;
+    will_return(__wrap_wpopenv, NULL);
+    expect_string(__wrap__mdebug1, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
+    expect_string(__wrap__mdebug1, formatted_msg, "(1606): Error while trying to execute `log stream` as follows: " \
+                                                  "/usr/bin/log stream --style syslog --level debug " \
+                                                  "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
+
+    w_macos_restart_log_env(lf);
+
+    assert_int_equal(lf->macos_log->state, LOG_NOT_RUNNING);
+    assert_null(lf->macos_log->processes.stream.wfd);
+
+    free_restart_reader(lf);
+}
+
 void test_w_macos_add_sierra_support(void ** state) {
 
     size_t index = 0;
@@ -3711,6 +3746,7 @@ int main(void) {
         cmocka_unit_test(test_w_macos_create_log_stream_array_on_sierra),
         // Test w_macos_log_exec
         cmocka_unit_test(test_w_macos_log_exec_wpopenv_error),
+        cmocka_unit_test(test_w_macos_log_exec_wpopenv_error_quiet),
         cmocka_unit_test_setup_teardown(test_w_macos_log_exec_fileno_error, setup_file, teardown_file),
         cmocka_unit_test_setup_teardown(test_w_macos_log_exec_fp_to_fd_error, setup_file, teardown_file),
         cmocka_unit_test_setup_teardown(test_w_macos_log_exec_get_flags_error, setup_file, teardown_file),
@@ -3771,6 +3807,7 @@ int main(void) {
         cmocka_unit_test(test_w_macos_restart_log_env_does_not_backfill_with_past_events),
         cmocka_unit_test(test_w_macos_restart_log_env_streak_logs_monitoring_at_debug),
         cmocka_unit_test(test_w_macos_restart_log_env_stream_exec_error),
+        cmocka_unit_test(test_w_macos_restart_log_env_stream_exec_error_in_streak_logs_debug),
         // Test w_macos_add_sierra_support
         cmocka_unit_test(test_w_macos_add_sierra_support),
         // Test w_get_first_child

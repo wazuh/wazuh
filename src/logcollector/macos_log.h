@@ -33,7 +33,7 @@
 #define MACOS_LOG_READ_INTERVAL_MS 100          ///< `log` drops events while its pipe is full, so drain it often
 #define MACOS_LOG_RESTART_MIN_DELAY_S 5         ///< Wait before restarting a `log` that ran long enough
 #define MACOS_LOG_RESTART_MAX_DELAY_S 60        ///< Longest wait before restarting a `log` that keeps dying
-#define MACOS_LOG_HEALTHY_RUN_S 10              ///< A `log` that ran at least this long resets the restart back-off
+#define MACOS_LOG_HEALTHY_RUN_S 60              ///< A `log` that ran at least this long resets the restart back-off
 #define MACOS_ATEXIT_LOCK_ATTEMPTS 20           ///< Tries to get the release mutex at exit, about 200 ms in total
 #define MACOS_ATEXIT_LOCK_WAIT_MS 10            ///< Wait between those tries
 

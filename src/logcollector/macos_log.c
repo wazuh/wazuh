@@ -317,16 +317,21 @@ STATIC char ** w_macos_create_log_stream_array(char * predicate, char * level, i
  *
  * @param log_cmd_array Contains the arguments of the command to be executed
  * @param flags Are the flags to be used along with wpopenv()
+ * @param quiet True to log the wpopenv() failure at debug level, as when `log` keeps failing after each restart
  * @return A pointer to a fulfilled wfd_t structure, on success, or NULL
  */
-STATIC wfd_t * w_macos_log_exec(char ** log_cmd_array, u_int32_t flags) {
+STATIC wfd_t * w_macos_log_exec(char ** log_cmd_array, u_int32_t flags, bool quiet) {
 
     int log_pipe_fd = -1;
     int log_pipe_fd_flags = 0;
     wfd_t * macos_log_wfd = wpopenv(*log_cmd_array, log_cmd_array, flags);
 
     if (macos_log_wfd == NULL) {
-        merror(WPOPENV_ERROR, strerror(errno), errno);
+        if (quiet) {
+            mdebug1(WPOPENV_ERROR, strerror(errno), errno);
+        } else {
+            merror(WPOPENV_ERROR, strerror(errno), errno);
+        }
     } else {
         /* The file descriptor, from which the output of `log stream` will be read, is set to non-blocking */
         log_pipe_fd = fileno(macos_log_wfd->file_out); // Gets the file descriptor from a file pointer
@@ -398,7 +403,7 @@ STATIC INLINE void w_macos_create_log_show_env(logreader * lf) {
 
     log_show_array = w_macos_create_log_show_array(timestamp, lf->query, lf->query_level, lf->query_type);
 
-    lf->macos_log->processes.show.wfd = w_macos_log_exec(log_show_array, W_BIND_STDOUT | W_BIND_STDERR);
+    lf->macos_log->processes.show.wfd = w_macos_log_exec(log_show_array, W_BIND_STDOUT | W_BIND_STDERR, false);
 
     char * log_show_str = w_strcat_list(log_show_array, ' ');
 
@@ -427,7 +432,8 @@ STATIC INLINE void w_macos_create_log_stream_env(logreader * lf) {
 
     log_stream_array = w_macos_create_log_stream_array(lf->query, lf->query_level, lf->query_type);
 
-    lf->macos_log->processes.stream.wfd = w_macos_log_exec(log_stream_array, W_BIND_STDOUT | W_BIND_STDERR);
+    lf->macos_log->processes.stream.wfd = w_macos_log_exec(log_stream_array, W_BIND_STDOUT | W_BIND_STDERR,
+                                                           lf->macos_log->restart_streak);
 
     char * log_stream_str = w_strcat_list(log_stream_array, ' ');
 
@@ -440,6 +446,8 @@ STATIC INLINE void w_macos_create_log_stream_env(logreader * lf) {
         } else {
             minfo(LOGCOLLECTOR_MACOS_LOG_STREAM_INFO, log_stream_str);
         }
+    } else if (lf->macos_log->restart_streak) {
+        mdebug1(LOGCOLLECTOR_MACOS_LOG_STREAM_EXEC_ERROR, log_stream_str);
     } else {
         merror(LOGCOLLECTOR_MACOS_LOG_STREAM_EXEC_ERROR, log_stream_str);
     }

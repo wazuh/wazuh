@@ -90,6 +90,7 @@
 #define LOGCOLLECTOR_JOURNALD_MONITORING    "(9203): Monitoring journal entries."
 #define LOGCOLLECTOR_TIMESTAMP_REFRESHED    "(9204): 'Journald' timestamp was refreshed due to rotation."
 #define LOGCOLLECTOR_MACOS_LOG_RESTART      "(9205): Restarting macOS 'log' process in %u seconds."
+#define LOGCOLLECTOR_MACOS_LOG_RESUMED      "(9206): macOS 'log' process running again, collection resumed."
 
 /* Agent info messages */
 #define AG_UNINSTALL_VALIDATION_START       "(9500): Starting user validation to uninstall the Wazuh agent package."

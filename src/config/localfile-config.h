@@ -161,8 +161,10 @@ typedef struct {
     time_t started_at;                  ///< Monotonic time of the last `log` start
     time_t next_restart;                ///< Monotonic time of the next restart, 0 if none is scheduled
     unsigned int restart_delay;         ///< Seconds waited before the last scheduled restart
-    bool log_error;                     ///< True if the current `log` reported an error, so it is not restarted
-    bool restart_streak;                ///< True from the second failure in a row until a healthy run
+    /* True after a `log:` line before the first event. Final only if a never-restarted `log` dies
+     * within MACOS_LOG_HEALTHY_RUN_S of its start, see w_macos_log_try_restart */
+    bool log_error;
+    bool restart_streak;                ///< True from the second failure in a row until the first event
 } w_macos_log_config_t;
 
 /* -- journal log format specific configuration -- */
