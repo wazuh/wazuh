@@ -439,11 +439,10 @@ if (-Not $incoming_item) {
     } else {
         try {
             Copy-Item -Path $incoming_ca_file -Destination $ca_snapshot -Force -ErrorAction Stop
-            # -ErrorAction Stop: Get-Content's default ErrorActionPreference lets a read
-            # failure (permission denied, file locked) emit a non-terminating error and
-            # continue past this try/catch with $ca_pem still $null, which the next
-            # check below would then misreport as "empty" rather than the real cause.
-            $ca_pem = Get-Content -Path $ca_snapshot -Raw -ErrorAction Stop
+            # ReadAllText, not Get-Content -Raw (PowerShell 3.0+). It throws on any read
+            # failure (permission denied, file locked), so the catch below reports the
+            # real cause instead of the check after it misreporting an empty file.
+            $ca_pem = [System.IO.File]::ReadAllText($ca_snapshot)
         } catch {
             $ca_reject_reason = "could not be read ($($_.Exception.Message))"
         }
@@ -633,6 +632,13 @@ function probe_tcp($server, $port) {
 # handshake failure falls back to a TCP-only check, since older hosts can't negotiate the
 # manager's TLS 1.3 minimum (#38607); any non-TLS error is a real "not reachable".
 function probe_server($server, $port, $endpoint) {
+    # PowerShell 2.0 has no Invoke-WebRequest, and its .NET 2.0 runtime cannot reach a
+    # TLS 1.3 endpoint anyway, so it gets the same TCP-only check as a failed handshake.
+    if (-Not (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
+        write-output "$(Get-Date -format u) - Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)), falling back to a TCP connectivity check (manager endpoint not verified)." >> .\upgrade\upgrade.log
+        return probe_tcp $server $port
+    }
+
     $saved_callback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [WazuhProbeTrust]::Always
@@ -667,6 +673,11 @@ function probe_server($server, $port, $endpoint) {
 # deliberately accepts any certificate so a plain reachability check never depends on
 # TLS trust -- but it is exactly what AGENT_VERIFY_SYSTEM needs to work post-upgrade.
 function probe_server_verified($server, $port, $endpoint) {
+    if (-Not (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
+        write-output "$(Get-Date -format u) - Certificate trust check not possible: Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)); treating as not verified." >> .\upgrade\upgrade.log
+        return $false
+    }
+
     $saved_callback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
@@ -763,7 +774,8 @@ function ParseManagerEndpoint($raw) {
             if ($after.StartsWith(":")) { $port_given = $after.Substring(1) } else { return $false }
         }
     } else {
-        $colons = ($authority.ToCharArray() | Where-Object { $_ -eq ':' }).Count
+        # @(): on PowerShell 2.0 a single match is a bare [char] with no .Count.
+        $colons = @($authority.ToCharArray() | Where-Object { $_ -eq ':' }).Count
         if ($colons -gt 1) {
             return $false
         } elseif ($colons -eq 1) {
@@ -1061,7 +1073,8 @@ if ($ca_validated) {
     # truncate each other's staging file. Named like the incoming snapshot above instead.
     $ca_tmp_file = Join-Path (Split-Path $default_ca_file) ".root-ca.pem.upgrade-tmp"
     try {
-        Set-Content -Path $ca_tmp_file -Value $ca_pem -NoNewline -ErrorAction Stop
+        # WriteAllText, not Set-Content -NoNewline (PowerShell 5.0+): writes $ca_pem as is.
+        [System.IO.File]::WriteAllText($ca_tmp_file, $ca_pem)
         Move-Item -Force -Path $ca_tmp_file -Destination $default_ca_file -ErrorAction Stop
     } catch {
         Write-Output "$(Get-Date -format u) - Could not install the delivered CA at $($default_ca_file) (write failure: $($_.Exception.Message)); leaving any existing anchor untouched and continuing the upgrade." >> .\upgrade\upgrade.log
