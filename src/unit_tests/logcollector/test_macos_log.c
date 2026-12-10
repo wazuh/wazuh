@@ -3358,26 +3358,10 @@ static logreader * setup_restart_reader(int future) {
     strcpy(lf->macos_log->ctxt.buffer, "unfinished log");
     lf->macos_log->ctxt.timestamp = 123;
     lf->macos_log->ctxt.force_send = true;
-    lf->macos_log->processes.show.child = 11;
     lf->macos_log->processes.stream.child = 12;
+    lf->macos_log->log_error = true;
 
     return lf;
-}
-
-static char restart_vault_timestamp[OS_LOGCOLLECTOR_TIMESTAMP_SHORT_LEN + 1];
-
-static int setup_restart_vault(void ** state) {
-    memcpy(restart_vault_timestamp, macos_log_vault.timestamp, sizeof(restart_vault_timestamp));
-    strncpy(macos_log_vault.timestamp, "2021-04-27 12:29:25-0700", OS_LOGCOLLECTOR_TIMESTAMP_SHORT_LEN);
-    os_strdup("/usr/bin/log stream --style syslog --level debug "
-              "--predicate processImagePath CONTAINS[c] 'com.apple.geod'", macos_log_vault.settings);
-    return 0;
-}
-
-static int teardown_restart_vault(void ** state) {
-    memcpy(macos_log_vault.timestamp, restart_vault_timestamp, sizeof(restart_vault_timestamp));
-    os_free(macos_log_vault.settings);
-    return 0;
 }
 
 static void expect_restart_exec(wfd_t * wfd) {
@@ -3398,10 +3382,11 @@ static void free_restart_reader(logreader * lf) {
     os_free(lf);
 }
 
-void test_w_macos_restart_log_env_only_future_events(void ** state) {
+/* Past events are never retrieved on a restart, so `log show` is not started and the vault is not read */
+static void check_restart_starts_only_stream(int future) {
     wfd_t * stream_wfd = calloc(1, sizeof(wfd_t));
     stream_wfd->file_out = (FILE *) 1234;
-    logreader * lf = setup_restart_reader(1);
+    logreader * lf = setup_restart_reader(future);
 
     expect_restart_exec(stream_wfd);
     expect_string(__wrap__minfo, formatted_msg, "(1604): Monitoring macOS logs with: " \
@@ -3417,72 +3402,34 @@ void test_w_macos_restart_log_env_only_future_events(void ** state) {
     /* The pending log is kept and forced to be sent by the next read */
     assert_string_equal(lf->macos_log->ctxt.buffer, "unfinished log");
     assert_true(lf->macos_log->ctxt.force_send);
-    assert_int_equal(lf->macos_log->processes.show.child, 0);
     assert_int_equal(lf->macos_log->processes.stream.child, 0);
+    assert_false(lf->macos_log->log_error);
 
     free_restart_reader(lf);
 }
 
-void test_w_macos_restart_log_env_backfills_with_show(void ** state) {
-    wfd_t * show_wfd = calloc(1, sizeof(wfd_t));
-    wfd_t * stream_wfd = calloc(1, sizeof(wfd_t));
-    show_wfd->file_out = (FILE *) 1234;
-    stream_wfd->file_out = (FILE *) 5678;
-    logreader * lf = setup_restart_reader(0);
-
-    // w_macos_get_log_settings locks
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    // w_macos_get_last_log_timestamp locks
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_restart_exec(show_wfd);
-    expect_string(__wrap__minfo, formatted_msg, "(1603): Monitoring macOS old logs with: " \
-                                                "/usr/bin/log show --style syslog --start 2021-04-27 12:29:25-0700 " \
-                                                "--info --debug --predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
-
-    expect_restart_exec(stream_wfd);
-    expect_string(__wrap__minfo, formatted_msg, "(1604): Monitoring macOS logs with: " \
-                                                "/usr/bin/log stream --style syslog --level debug " \
-                                                "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
-
-    w_macos_restart_log_env(lf);
-
-    assert_int_equal(lf->macos_log->state, LOG_RUNNING_SHOW);
-    assert_ptr_equal(lf->macos_log->processes.show.wfd, show_wfd);
-    assert_ptr_equal(lf->macos_log->processes.stream.wfd, stream_wfd);
-    assert_false(lf->macos_log->is_header_processed);
-
-    free_restart_reader(lf);
+void test_w_macos_restart_log_env_only_future_events(void ** state) {
+    check_restart_starts_only_stream(1);
 }
 
-void test_w_macos_restart_log_env_settings_mismatch_discards_old_events(void ** state) {
+void test_w_macos_restart_log_env_does_not_backfill_with_past_events(void ** state) {
+    check_restart_starts_only_stream(0);
+}
+
+void test_w_macos_restart_log_env_streak_logs_monitoring_at_debug(void ** state) {
     wfd_t * stream_wfd = calloc(1, sizeof(wfd_t));
-    stream_wfd->file_out = (FILE *) 5678;
-    logreader * lf = setup_restart_reader(0);
+    stream_wfd->file_out = (FILE *) 1234;
+    logreader * lf = setup_restart_reader(1);
 
-    /* The predicate was changed after the stored timestamp was written */
-    os_free(macos_log_vault.settings);
-    os_strdup("some random setting", macos_log_vault.settings);
-
-    // w_macos_get_log_settings locks
-    expect_function_call(__wrap_pthread_rwlock_rdlock);
-    expect_function_call(__wrap_pthread_rwlock_unlock);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "macOS ULS: Current predicate differs from the stored one. Discarding old events.");
-
+    lf->macos_log->restart_streak = true;
     expect_restart_exec(stream_wfd);
-    expect_string(__wrap__minfo, formatted_msg, "(1604): Monitoring macOS logs with: " \
-                                                "/usr/bin/log stream --style syslog --level debug " \
-                                                "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
+    expect_string(__wrap__mdebug1, formatted_msg, "(1604): Monitoring macOS logs with: " \
+                                                  "/usr/bin/log stream --style syslog --level debug " \
+                                                  "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
 
     w_macos_restart_log_env(lf);
 
     assert_int_equal(lf->macos_log->state, LOG_RUNNING_STREAM);
-    assert_null(lf->macos_log->processes.show.wfd);
-    assert_ptr_equal(lf->macos_log->processes.stream.wfd, stream_wfd);
 
     free_restart_reader(lf);
 }
@@ -3821,8 +3768,8 @@ int main(void) {
         cmocka_unit_test(test_w_macos_create_log_env_codename_null_current_and_previous_settings_missmatch),
         cmocka_unit_test(test_w_macos_create_log_env_codename_null_settings_match),
         cmocka_unit_test(test_w_macos_restart_log_env_only_future_events),
-        cmocka_unit_test_setup_teardown(test_w_macos_restart_log_env_backfills_with_show, setup_restart_vault, teardown_restart_vault),
-        cmocka_unit_test_setup_teardown(test_w_macos_restart_log_env_settings_mismatch_discards_old_events, setup_restart_vault, teardown_restart_vault),
+        cmocka_unit_test(test_w_macos_restart_log_env_does_not_backfill_with_past_events),
+        cmocka_unit_test(test_w_macos_restart_log_env_streak_logs_monitoring_at_debug),
         cmocka_unit_test(test_w_macos_restart_log_env_stream_exec_error),
         // Test w_macos_add_sierra_support
         cmocka_unit_test(test_w_macos_add_sierra_support),

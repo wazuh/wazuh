@@ -165,8 +165,8 @@ static OSHash *excluded_binaries = NULL;
 
 STATIC w_macos_log_procceses_t * macos_processes = NULL;
 volatile sig_atomic_t macos_log_shutdown = 0;
-/* The reader thread and the shutdown path may release the `log` processes at the same time */
-static pthread_mutex_t macos_release_mutex = PTHREAD_MUTEX_INITIALIZER;
+/* Held while `log` is started and while it is released, so a shutdown never misses a process being started */
+STATIC pthread_mutex_t macos_release_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #endif
 
@@ -424,7 +424,7 @@ void LogCollectorStart()
             w_macos_create_log_env(current, sysinfo);
             current->read = read_macos;
             if (current->macos_log->state != LOG_NOT_RUNNING) {
-                if (atexit(w_macos_release_log_execution)) {
+                if (atexit(w_macos_release_log_execution_atexit)) {
                     merror(ATEXIT_ERROR);
                 }
                 /* macOS log's resources need to be globally reachable to be released */
@@ -3223,9 +3223,9 @@ void w_hash_read_line(logreader *lf, EVP_MD_CTX *context, const char *line, int6
 }
 
 #if defined(Darwin) || (defined(__linux__) && defined(WAZUH_UNIT_TESTING))
-void w_macos_release_log_show(void) {
+/* The caller must hold macos_release_mutex */
+STATIC void w_macos_release_log_show_locked(void) {
 
-    w_mutex_lock(&macos_release_mutex);
     if (macos_processes != NULL && macos_processes->show.wfd != NULL) {
         mdebug1("macOS ULS: Releasing macOS `log show` resources.");
         if (macos_processes->show.wfd->pid > 0) {
@@ -3238,12 +3238,11 @@ void w_macos_release_log_show(void) {
         macos_processes->show.wfd = NULL;
         macos_processes->show.child = 0;
     }
-    w_mutex_unlock(&macos_release_mutex);
 }
 
-void w_macos_release_log_stream(void) {
+/* The caller must hold macos_release_mutex */
+STATIC void w_macos_release_log_stream_locked(void) {
 
-    w_mutex_lock(&macos_release_mutex);
     if (macos_processes != NULL && macos_processes->stream.wfd != NULL) {
         mdebug1("macOS ULS: Releasing macOS `log stream` resources.");
         if (macos_processes->stream.wfd->pid > 0) {
@@ -3256,14 +3255,51 @@ void w_macos_release_log_stream(void) {
         macos_processes->stream.wfd = NULL;
         macos_processes->stream.child = 0;
     }
+}
+
+void w_macos_release_log_show(void) {
+
+    w_mutex_lock(&macos_release_mutex);
+    w_macos_release_log_show_locked();
+    w_mutex_unlock(&macos_release_mutex);
+}
+
+void w_macos_release_log_stream(void) {
+
+    w_mutex_lock(&macos_release_mutex);
+    w_macos_release_log_stream_locked();
     w_mutex_unlock(&macos_release_mutex);
 }
 
 void w_macos_release_log_execution(void) {
 
+    w_mutex_lock(&macos_release_mutex);
     macos_log_shutdown = 1;
-    w_macos_release_log_show();
-    w_macos_release_log_stream();
+    w_macos_release_log_show_locked();
+    w_macos_release_log_stream_locked();
+    w_mutex_unlock(&macos_release_mutex);
+}
+
+void w_macos_release_log_execution_atexit(void) {
+
+    /* exit() may be called by the thread that holds the mutex, so it is never waited for without a limit. The other
+     * holders keep it for one exec or one release, so a short wait is enough. If it is still busy, only the flag is
+     * set: the holder releases what it started if it gets there before the process ends, otherwise a leftover `log`
+     * ends on its own at its next write, as its pipe is closed. */
+    int attempts = MACOS_ATEXIT_LOCK_ATTEMPTS;
+
+    while (pthread_mutex_trylock(&macos_release_mutex) != 0) {
+        if (--attempts <= 0) {
+            macos_log_shutdown = 1;
+            return;
+        }
+        w_time_delay(MACOS_ATEXIT_LOCK_WAIT_MS);
+    }
+
+    macos_log_shutdown = 1;
+    w_macos_release_log_show_locked();
+    w_macos_release_log_stream_locked();
+    w_mutex_unlock(&macos_release_mutex);
 }
 
 /**
@@ -3281,6 +3317,13 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
     time_t now = w_get_monotonic_time();
 
     if (macos_log->next_restart == 0) {
+        /* `log` rejected its arguments, so it would fail again every time */
+        if (macos_log->log_error) {
+            macos_log->restartable = false;
+            mwarn(LOGCOLLECTOR_MACOS_LOG_NO_RESTART);
+            return;
+        }
+
         if (macos_log->restart_delay == 0 || now - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {
             macos_log->restart_delay = MACOS_LOG_RESTART_MIN_DELAY_S;
         } else {
@@ -3288,6 +3331,7 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
                                        MACOS_LOG_RESTART_MAX_DELAY_S : macos_log->restart_delay * 2;
         }
         macos_log->next_restart = now + macos_log->restart_delay;
+        macos_log->restart_streak = (macos_log->restart_delay > MACOS_LOG_RESTART_MIN_DELAY_S);
         /* Only the first restart of a failure streak is informed, so a `log` that keeps dying does not flood the log */
         if (macos_log->restart_delay == MACOS_LOG_RESTART_MIN_DELAY_S) {
             minfo(LOGCOLLECTOR_MACOS_LOG_RESTART, macos_log->restart_delay);
@@ -3297,20 +3341,24 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
         return;
     }
 
-    /* The shutdown is checked again here, so no `log` is started once the agent is releasing them */
-    if (now < macos_log->next_restart || macos_log_shutdown) {
+    if (now < macos_log->next_restart) {
         return;
     }
 
-    macos_log->next_restart = 0;
-    macos_log->started_at = now;
-    w_macos_restart_log_env(lf);
+    /* The shutdown flag is checked, and `log` started, with the release mutex held, so the shutdown
+     * either sees the new processes and releases them, or finds the flag set here and nothing is started */
+    w_mutex_lock(&macos_release_mutex);
+    if (!macos_log_shutdown) {
+        macos_log->next_restart = 0;
+        macos_log->started_at = now;
+        w_macos_restart_log_env(lf);
 
-    /* The release on shutdown does not wait for this function, so it may have missed the new processes */
-    if (macos_log_shutdown) {
-        w_macos_release_log_show();
-        w_macos_release_log_stream();
+        if (macos_log_shutdown) {
+            w_macos_release_log_show_locked();
+            w_macos_release_log_stream_locked();
+        }
     }
+    w_mutex_unlock(&macos_release_mutex);
 }
 
 void * w_macos_log_reader(__attribute__((unused)) void * arg) {
@@ -3331,10 +3379,10 @@ void * w_macos_log_reader(__attribute__((unused)) void * arg) {
             }
 
             if (lf->macos_log->state == LOG_NOT_RUNNING && lf->macos_log->restartable && !macos_log_shutdown) {
-                recoverable = true;
                 w_mutex_lock(&lf->mutex);
                 w_macos_log_try_restart(lf);
                 w_mutex_unlock(&lf->mutex);
+                recoverable = recoverable || lf->macos_log->restartable;
             }
 
             if (reader == NULL && lf->macos_log->state != LOG_NOT_RUNNING) {

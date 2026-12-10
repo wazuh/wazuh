@@ -34,6 +34,8 @@
 #define MACOS_LOG_RESTART_MIN_DELAY_S 5         ///< Wait before restarting a `log` that ran long enough
 #define MACOS_LOG_RESTART_MAX_DELAY_S 60        ///< Longest wait before restarting a `log` that keeps dying
 #define MACOS_LOG_HEALTHY_RUN_S 10              ///< A `log` that ran at least this long resets the restart back-off
+#define MACOS_ATEXIT_LOCK_ATTEMPTS 20           ///< Tries to get the release mutex at exit, about 200 ms in total
+#define MACOS_ATEXIT_LOCK_WAIT_MS 10            ///< Wait between those tries
 
 #define PREDICATE_OPT_STR       "--predicate"   ///< This precedes the "query" filter to be used by "log stream"
 #define TYPE_OPT_STR            "--type"        ///< This precedes a "type" filter to be used by "log stream"
@@ -104,9 +106,9 @@ typedef struct {
 void w_macos_create_log_env(logreader * lf, w_sysinfo_helpers_t * global_sysinfo);
 
 /**
- * @brief Starts the `log` processes again after they died
+ * @brief Starts `log stream` again after it died
  *
- * Resets the reading state and, when only-future-events is disabled, backfills the gap with `log show`.
+ * Resets the reading state. The gap is not backfilled with `log show`.
  * @param lf logreader structure of the macOS localfile, whose released processes are started again
  */
 void w_macos_restart_log_env(logreader * lf);

@@ -56,6 +56,7 @@ typedef struct test_logcollector_s {
 
 extern w_macos_log_vault_t macos_log_vault;
 extern w_macos_log_procceses_t * macos_processes;
+extern pthread_mutex_t macos_release_mutex;
 void w_macos_log_try_restart(logreader * lf);
 static wfd_t * stream_backup;
 static wfd_t * show_backup;
@@ -159,6 +160,7 @@ static int teardown_process(void **state) {
     os_free(show_backup);
     os_free(local_macos_processes);
     macos_log_shutdown = 0;
+    macos_processes = NULL;
 
     return 0;
 }
@@ -3120,8 +3122,32 @@ time_t __wrap_w_get_monotonic_time(void) {
 
 static bool macos_restart_sets_shutdown;
 
+/* The first `macos_trylock_busy` calls to pthread_mutex_trylock report a busy mutex */
+static int macos_trylock_busy;
+static int macos_trylock_calls;
+
+int __real_pthread_mutex_trylock(pthread_mutex_t * mutex);
+
+int __wrap_pthread_mutex_trylock(pthread_mutex_t * mutex) {
+    macos_trylock_calls++;
+    if (macos_trylock_busy > 0) {
+        macos_trylock_busy--;
+        return EBUSY;
+    }
+    return __real_pthread_mutex_trylock(mutex);
+}
+
+static int teardown_macos_shutdown(void ** state) {
+    macos_log_shutdown = 0;
+    macos_restart_sets_shutdown = false;
+    macos_trylock_busy = 0;
+    return 0;
+}
+
 void __wrap_w_macos_restart_log_env(logreader * lf) {
     function_called();
+    /* `log` is started with the release mutex held */
+    assert_int_equal(pthread_mutex_trylock(&macos_release_mutex), EBUSY);
     lf->macos_log->state = mock_type(bool) ? LOG_RUNNING_STREAM : LOG_NOT_RUNNING;
     if (macos_restart_sets_shutdown) {
         macos_log_shutdown = 1;
@@ -3303,7 +3329,9 @@ void test_w_macos_log_try_restart_no_restart_on_shutdown(void ** state) {
 
     assert_int_equal(macos_log->next_restart, macos_reader_now);
     assert_int_equal(macos_log->state, LOG_NOT_RUNNING);
-    macos_log_shutdown = 0;
+    /* The release mutex was not left locked */
+    assert_int_equal(pthread_mutex_trylock(&macos_release_mutex), 0);
+    pthread_mutex_unlock(&macos_release_mutex);
 }
 
 void test_w_macos_log_try_restart_backoff_grows_on_fast_failure(void ** state) {
@@ -3328,6 +3356,8 @@ void test_w_macos_log_try_restart_backoff_grows_on_fast_failure(void ** state) {
 
         assert_int_equal(macos_log->restart_delay, expected[i]);
         assert_int_equal(macos_log->next_restart, macos_reader_now + expected[i]);
+        /* The streak starts with the second failure */
+        assert_int_equal(macos_log->restart_streak, expected[i] > MACOS_LOG_RESTART_MIN_DELAY_S);
     }
 }
 
@@ -3386,9 +3416,117 @@ void test_w_macos_log_try_restart_releases_processes_when_shutdown_during_restar
 
     w_macos_log_try_restart(&lf);
 
-    macos_restart_sets_shutdown = false;
     assert_null(macos_processes->stream.wfd);
-    macos_processes = NULL;
+}
+
+void test_w_macos_log_try_restart_log_error_is_not_restarted(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->restartable = true;
+    macos_log->log_error = true;
+    expect_string(__wrap__mwarn, formatted_msg, "(8024): macOS 'log' process stopped after reporting an error and "
+                  "will not be restarted. Check the 'log:' error above and the <query> option of the 'macos' localfile.");
+
+    w_macos_log_try_restart(&lf);
+
+    assert_false(macos_log->restartable);
+    assert_int_equal(macos_log->next_restart, 0);
+    assert_int_equal(macos_log->state, LOG_NOT_RUNNING);
+}
+
+void test_w_macos_log_reader_ends_after_log_error(void ** state) {
+    logreader * files = *state;
+
+    files[1].macos_log->state = LOG_NOT_RUNNING;
+    files[1].macos_log->restartable = true;
+    files[1].macos_log->log_error = true;
+    expect_macos_log_reader_loops(1);
+    expect_string(__wrap__mwarn, formatted_msg, "(8024): macOS 'log' process stopped after reporting an error and "
+                  "will not be restarted. Check the 'log:' error above and the <query> option of the 'macos' localfile.");
+
+    /* Nothing is left to read or restart, so the thread ends */
+    assert_null(w_macos_log_reader(NULL));
+    assert_int_equal(macos_reader_reads, 0);
+    assert_false(files[1].macos_log->restartable);
+}
+
+void test_w_macos_log_try_restart_healthy_run_ends_streak(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->restart_streak = true;
+    macos_log->restart_delay = MACOS_LOG_RESTART_MAX_DELAY_S;
+    macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S;
+    expect_string(__wrap__minfo, formatted_msg, "(9205): Restarting macOS 'log' process in 5 seconds.");
+
+    w_macos_log_try_restart(&lf);
+
+    assert_false(macos_log->restart_streak);
+}
+
+/* The atexit handler never waits for the release mutex */
+
+void test_w_macos_release_log_execution_atexit_releases(void ** state) {
+    macos_processes = *state;
+    macos_processes->show.wfd = NULL;
+    macos_processes->stream.wfd->pid = 10;
+
+    expect_string(__wrap__mdebug1, formatted_msg, "macOS ULS: Releasing macOS `log stream` resources.");
+    expect_value(__wrap_kill, sig, SIGTERM);
+    expect_value(__wrap_kill, pid, 10);
+    will_return(__wrap_kill, 0);
+    will_return(__wrap_wpclose, 0);
+
+    w_macos_release_log_execution_atexit();
+
+    assert_int_equal(macos_log_shutdown, 1);
+    assert_null(macos_processes->stream.wfd);
+    /* The release mutex was not left locked */
+    assert_int_equal(pthread_mutex_trylock(&macos_release_mutex), 0);
+    pthread_mutex_unlock(&macos_release_mutex);
+}
+
+void test_w_macos_release_log_execution_atexit_waits_for_mutex(void ** state) {
+    macos_processes = *state;
+    macos_processes->show.wfd = NULL;
+    macos_processes->stream.wfd->pid = 10;
+
+    /* The mutex is busy for the first tries only: the release must wait for it instead of giving up */
+    macos_trylock_busy = 3;
+    macos_trylock_calls = 0;
+
+    expect_string(__wrap__mdebug1, formatted_msg, "macOS ULS: Releasing macOS `log stream` resources.");
+    expect_value(__wrap_kill, sig, SIGTERM);
+    expect_value(__wrap_kill, pid, 10);
+    will_return(__wrap_kill, 0);
+    will_return(__wrap_wpclose, 0);
+
+    w_macos_release_log_execution_atexit();
+
+    assert_int_equal(macos_trylock_calls, 4);
+    assert_int_equal(macos_log_shutdown, 1);
+    assert_null(macos_processes->stream.wfd);
+    /* The release mutex was not left locked */
+    assert_int_equal(pthread_mutex_trylock(&macos_release_mutex), 0);
+    pthread_mutex_unlock(&macos_release_mutex);
+}
+
+void test_w_macos_release_log_execution_atexit_mutex_held(void ** state) {
+    macos_processes = *state;
+    macos_processes->show.wfd = NULL;
+    macos_processes->stream.wfd->pid = 10;
+
+    /* exit() was called by the thread that holds the mutex: it is waited for a bounded time, and nothing is released */
+    assert_int_equal(pthread_mutex_trylock(&macos_release_mutex), 0);
+    macos_trylock_calls = 0;
+
+    w_macos_release_log_execution_atexit();
+
+    assert_int_equal(macos_trylock_calls, MACOS_ATEXIT_LOCK_ATTEMPTS);
+    pthread_mutex_unlock(&macos_release_mutex);
+    assert_int_equal(macos_log_shutdown, 1);
+    assert_non_null(macos_processes->stream.wfd);
 }
 
 static logreader macos_reader_moved[2];
@@ -4127,11 +4265,17 @@ int main(void) {
         cmocka_unit_test(test_w_macos_log_try_restart_first_death_schedules_min_delay),
         cmocka_unit_test(test_w_macos_log_try_restart_waits_until_due),
         cmocka_unit_test(test_w_macos_log_try_restart_when_due),
-        cmocka_unit_test(test_w_macos_log_try_restart_no_restart_on_shutdown),
+        cmocka_unit_test_teardown(test_w_macos_log_try_restart_no_restart_on_shutdown, teardown_macos_shutdown),
         cmocka_unit_test(test_w_macos_log_try_restart_backoff_grows_on_fast_failure),
         cmocka_unit_test(test_w_macos_log_try_restart_backoff_resets_after_healthy_run),
         cmocka_unit_test(test_w_macos_log_try_restart_failed_exec_doubles_delay),
         cmocka_unit_test_setup_teardown(test_w_macos_log_try_restart_releases_processes_when_shutdown_during_restart, setup_process, teardown_process),
+        cmocka_unit_test(test_w_macos_log_try_restart_log_error_is_not_restarted),
+        cmocka_unit_test_setup_teardown(test_w_macos_log_reader_ends_after_log_error, setup_macos_log_reader, teardown_macos_log_reader),
+        cmocka_unit_test(test_w_macos_log_try_restart_healthy_run_ends_streak),
+        cmocka_unit_test_setup_teardown(test_w_macos_release_log_execution_atexit_releases, setup_process, teardown_process),
+        cmocka_unit_test_setup_teardown(test_w_macos_release_log_execution_atexit_waits_for_mutex, setup_process, teardown_process),
+        cmocka_unit_test_setup_teardown(test_w_macos_release_log_execution_atexit_mutex_held, setup_process, teardown_process),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_follows_moved_entry, setup_macos_log_reader, teardown_macos_log_reader),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_process_not_running, setup_macos_log_reader, teardown_macos_log_reader),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_shutdown, setup_macos_log_reader, teardown_macos_log_reader),
