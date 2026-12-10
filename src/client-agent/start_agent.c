@@ -276,7 +276,16 @@ void start_agent(int is_startup)
         // Try to enroll and extra attempt
 
         if (agt->enrollment_cfg && agt->enrollment_cfg->enabled) {
-            if (try_enroll_to_server(agt->server[current_server_id].rip, agt->server[current_server_id].network_interface) == 0) {
+            /* The enrollment server of the configuration, as on startup without a key; otherwise this server */
+            const char * enrollment_server = agt->server[current_server_id].rip;
+            uint32_t enrollment_interface = agt->server[current_server_id].network_interface;
+
+            if (agt->enrollment_cfg->target_cfg->manager_name) {
+                enrollment_server = agt->enrollment_cfg->target_cfg->manager_name;
+                enrollment_interface = agt->enrollment_cfg->target_cfg->network_interface;
+            }
+
+            if (try_enroll_to_server(enrollment_server, enrollment_interface) == 0) {
                 if (agent_handshake_to_server(current_server_id, is_startup)) {
                     return;
                 }

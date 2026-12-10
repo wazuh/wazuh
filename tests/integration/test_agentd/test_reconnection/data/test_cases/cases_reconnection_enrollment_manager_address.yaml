@@ -1,0 +1,17 @@
+- name: TCP protocol
+  description: Check the enrollment after a lost connection via TCP, with authd on another address than the server
+  configuration_parameters:
+    PROTOCOL: 'tcp'
+    MANAGER_ADDRESS: '127.0.0.2'
+  metadata:
+    PROTOCOL: 'tcp'
+    MANAGER_ADDRESS: '127.0.0.2'
+
+- name: UDP protocol
+  description: Check the enrollment after a lost connection via UDP, with authd on another address than the server
+  configuration_parameters:
+    PROTOCOL: 'udp'
+    MANAGER_ADDRESS: '127.0.0.2'
+  metadata:
+    PROTOCOL: 'udp'
+    MANAGER_ADDRESS: '127.0.0.2'

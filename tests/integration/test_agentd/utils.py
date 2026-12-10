@@ -2,6 +2,8 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import re
+
 from wazuh_testing.constants.paths.logs import WAZUH_LOG_PATH
 from wazuh_testing.modules.agentd.patterns import *
 from wazuh_testing.tools.monitors.file_monitor import FileMonitor
@@ -53,13 +55,13 @@ def wait_enrollment():
     assert (wazuh_log_monitor.callback_result != None), 'Agent never enrolled'
 
 
-def wait_enrollment_try():
+def wait_enrollment_try(server_address=''):
     """
-        Watch ossec.log until "Requesting a key" message is found
+        Watch ossec.log until "Requesting a key" message is found, to server_address when given
     """
     wazuh_log_monitor = FileMonitor(WAZUH_LOG_PATH)
-    wazuh_log_monitor.start(only_new_events = True, callback=callbacks.generate_callback(AGENTD_REQUESTING_KEY,{'IP':''}), timeout = 150)
-    assert (wazuh_log_monitor.callback_result != None), f'Enrollment retry was not sent'
+    wazuh_log_monitor.start(only_new_events = True, callback=callbacks.generate_callback(AGENTD_REQUESTING_KEY,{'IP':re.escape(server_address)}), timeout = 150)
+    assert (wazuh_log_monitor.callback_result != None), f'Enrollment retry was not sent{" to " + server_address if server_address else ""}'
 
 
 def wait_agent_notification(current_value):

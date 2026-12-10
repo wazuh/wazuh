@@ -61,6 +61,7 @@ All notable changes to this project will be documented in this file.
 - Fixed commands run with a timeout, such as those of the `command` module, being stopped early or running past their timeout when the system clock was changed while they ran. On Linux, the timeout no longer follows changes to the system clock. ([#42016](https://github.com/wazuh/wazuh/pull/42016))
 - Fixed UNIX agents losing their `Agent stopped` message, with the warning `Partial write to server: message framing may be corrupted, reconnecting.`, when stopped while they sent an event over a slow TCP link, mostly with the client buffer disabled. The stop signal cut that send in half and the agent closed the connection the message goes on; the agent now finishes the interrupted send within `agent.send_timeout` and stops sending events once it is stopping. ([#42202](https://github.com/wazuh/wazuh/pull/42202))
 - Fixed UNIX agents losing their `Agent stopped` message, and being refused with `Agent key already in use` on the next start, when stopped with events queued on a slow TCP link. The agent now waits up to 25 seconds for the manager to read the message before it exits. ([#42143](https://github.com/wazuh/wazuh/pull/42143))
+- Fixed the agent requesting a new key from the server it could not connect to, instead of the `manager_address` of its `<enrollment>` block. Agents whose enrollment runs on another host waited a connection timeout for each request, and never got a new key. ([#42335](https://github.com/wazuh/wazuh/pull/42335))
 
 ### Ruleset
 
