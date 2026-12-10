@@ -801,3 +801,58 @@ TEST_F(DBTestFixture, TestTeardownHookRefusalKeepsTheDatabaseUp)
     ASSERT_TRUE(g_teardownHookCalled);
     ASSERT_EQ(fim_db_get_count_file_entry(), 1);
 }
+
+TEST_F(DBTestFixture, TestFimDBSetSyncFlagUpdatesExistingRow)
+{
+    const auto fileFIMTest {std::make_unique<FileItem>(insertFileStatement)};
+    ASSERT_EQ(fim_db_file_update(fileFIMTest->toFimEntry(), callback_data_added), FIMDB_OK);
+
+    EXPECT_CALL(*mockLog, loggingFunction(testing::_, testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mockLog, loggingFunction(LOG_WARNING, testing::_)).Times(0);
+
+    pending_sync_item_t item;
+    item.json = cJSON_Parse(insertFileStatement.dump().c_str());
+    item.sync_value = 1;
+    const auto result {fim_db_set_sync_flag(const_cast<char*>(FIMDB_FILE_TABLE_NAME), &item, 1)};
+    cJSON_Delete(item.json);
+
+    ASSERT_EQ(result, 0);
+}
+
+TEST_F(DBTestFixture, TestFimDBSetSyncFlagMissingRowWarns)
+{
+    EXPECT_CALL(*mockLog, loggingFunction(testing::_, testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mockLog,
+                loggingFunction(LOG_WARNING, "Failed to update sync flag for path: /etc/wgetrc, received callback type: 5"));
+
+    pending_sync_item_t item;
+    item.json = cJSON_Parse(insertFileStatement.dump().c_str());
+    item.sync_value = 1;
+    const auto result {fim_db_set_sync_flag(const_cast<char*>(FIMDB_FILE_TABLE_NAME), &item, 1)};
+    cJSON_Delete(item.json);
+
+    ASSERT_EQ(result, -1);
+}
+
+TEST_F(DBTestFixture, TestFimDBSetSyncFlagAfterTeardownDoesNotWarn)
+{
+    const auto fileFIMTest {std::make_unique<FileItem>(insertFileStatement)};
+    ASSERT_EQ(fim_db_file_update(fileFIMTest->toFimEntry(), callback_data_added), FIMDB_OK);
+
+    // What a realtime event's deferred sync flag update meets when the shutdown tears FIMDB down first
+    fim_db_teardown();
+
+    EXPECT_CALL(*mockLog, loggingFunction(testing::_, testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mockLog, loggingFunction(LOG_WARNING, testing::_)).Times(0);
+    EXPECT_CALL(*mockLog,
+                loggingFunction(LOG_DEBUG,
+                                "Sync flag not updated for path: /etc/wgetrc: FIMDB is not initialized or is shutting down"));
+
+    pending_sync_item_t item;
+    item.json = cJSON_Parse(insertFileStatement.dump().c_str());
+    item.sync_value = 1;
+    const auto result {fim_db_set_sync_flag(const_cast<char*>(FIMDB_FILE_TABLE_NAME), &item, 1)};
+    cJSON_Delete(item.json);
+
+    ASSERT_EQ(result, -1);
+}

@@ -592,8 +592,8 @@ int fim_db_set_sync_flag(char* table_name, pending_sync_item_t* item, int sync_v
         // Execute update
         bool updateSucceeded = false;
         ReturnTypeCallback receivedType = ReturnTypeCallback::SELECTED; // Default value
-        FIMDB::instance().updateItem(updateData,
-                                     [&updateSucceeded, &receivedType](ReturnTypeCallback type, const nlohmann::json&)
+        const bool executed = FIMDB::instance().updateItem(updateData,
+                                                           [&updateSucceeded, &receivedType](ReturnTypeCallback type, const nlohmann::json&)
         {
             receivedType = type;
 
@@ -607,6 +607,13 @@ int fim_db_set_sync_flag(char* table_name, pending_sync_item_t* item, int sync_v
         {
             FIMDB::instance().logFunction(LOG_DEBUG_VERBOSE,
                                           std::string("Successfully updated sync flag to ") + std::to_string(sync_value) + " for path: " + path);
+        }
+        else if (!executed)
+        {
+            // Realtime/whodata events flush their sync flags without fim_scan_mutex, so a shutdown can land here.
+            FIMDB::instance().logFunction(LOG_DEBUG,
+                                          std::string("Sync flag not updated for path: ") + path +
+                                          ": FIMDB is not initialized or is shutting down");
         }
         else
         {
