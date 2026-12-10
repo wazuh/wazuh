@@ -43,6 +43,7 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
     unsigned int pl = 0;
     unsigned int gl = 0;
     unsigned int i = 0;
+    const char *empty_target = NULL;
 
     /* XML Definitions */
     const char *xml_localfile_location = "location";
@@ -179,10 +180,29 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
             logf[pl].target = OS_StrBreak(',', node[i]->content, count);
             char * tmp;
             if(logf[pl].target) {
+                int kept = 0;
+
                 for (n=0; n<count; n++) {
                     os_strdup(w_strtrim(logf[pl].target[n]), tmp);
                     free(logf[pl].target[n]);
-                    logf[pl].target[n] = tmp;
+                    logf[pl].target[n] = NULL;
+
+                    /* An empty list or a stray comma gives a name that is empty or only
+                     * whitespace, such as the line break before </target>. No socket has it. */
+                    if (tmp[strspn(tmp, " \t\n\v\f\r")] == '\0') {
+                        free(tmp);
+                        continue;
+                    }
+
+                    logf[pl].target[kept++] = tmp;
+                }
+
+                /* Warned once the location is known */
+                empty_target = kept < count ? node[i]->content : NULL;
+
+                /* Nothing left: the default 'agent' target applies */
+                if (kept == 0) {
+                    os_free(logf[pl].target);
                 }
             }
         } else if (strcmp(node[i]->element, xml_localfile_outformat) == 0) {
@@ -585,6 +605,11 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
             os_strdup("", logf[pl].file);
             return (OS_INVALID);
         }
+    }
+
+    if (empty_target) {
+        mwarn("Ignoring empty socket name in <%s> of localfile '%s': '%s'",
+              xml_localfile_target, logf[pl].file, empty_target);
     }
 
     /* Targets from the manager may only name sockets defined in the local configuration */
