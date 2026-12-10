@@ -580,6 +580,10 @@ paths:
 
         `result.validation` is only present when the schema validator is available and the
         pipeline produced an output event. Errors are sorted by path, with kind as tiebreaker.
+
+        The response holds an output event of up to 31 levels of nested objects and arrays, counting the event's
+        root object. A deeper event is still processed, but the run answers `400` with an error that starts
+        `The output event cannot be shown in the response`, instead of the event.
       requestBody:
         required: true
         content:
@@ -695,6 +699,11 @@ paths:
                   value:
                     status: ERROR
                     error: Asset decoder/unknown/0 not found in store
+                output_too_deep:
+                  summary: The output event nests deeper than the response can hold (31 levels)
+                  value:
+                    status: ERROR
+                    error: 'The output event cannot be shown in the response (it may nest deeper than the response format allows): <details>'
                 timeout:
                   summary: The test run did not finish within analysisd.server_api_timeout
                   value:

@@ -1165,9 +1165,10 @@ instead, so a test call can never delete content a route runs.
 >   creates nothing.
 >
 > A test run returns the output event in a response format that nests far less deep than the parsers
-> accept (about 30 levels of objects and arrays). An event deeper than that is still processed, but the run
-> answers a request error whose message starts `The output event cannot be shown in the response`, instead of
-> the event.
+> accept: 31 levels of objects and arrays, counting the event's root object, against the parsers' 256. An
+> event deeper than that is still processed, but the run answers a request error (`400`) whose message starts
+> `The output event cannot be shown in the response`, instead of the event. `parse_xml` adds a level for each
+> nested element, the innermost one that holds only text included.
 >
 > The policies the Wazuh Indexer sends carry no `outputs`, so the dashboard's logtest writes nothing. When you
 > call the API by hand, leave `policy.outputs` empty. The Wazuh dashboard's logtest runs on the engine bundled
