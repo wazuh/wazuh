@@ -163,6 +163,63 @@ static int get_login_gid(unsigned int uid)
     });
 }
 
+static void queue_event(std::unique_ptr<dynamic_file_event> event)
+{
+    auto logFn = fimebpf::instance().m_loggingFunction;
+
+    if (!kernelEventQueue.push(std::move(event)) && !ebpf_kernel_queue_full_reported)
+    {
+        logFn(LOG_WARNING, FIM_FULL_EBPF_KERNEL_QUEUE);
+        ebpf_kernel_queue_full_reported = 1;
+    }
+}
+
+/* Attribute changes, unlinks and renames are reported by the kernel at entry,
+ * before the operation has succeeded, so they wait here -- keyed by the
+ * operation they belong to -- until the engine reports its return value. On
+ * success they are queued, on failure dropped. Both halves of a rename share
+ * one key and are released together.
+ *
+ * An operation refused before it reaches the VFS layer never produces a
+ * completion, so anything still waiting when the ring goes idle is released
+ * rather than held forever: see flush_pending(). That is the same best-effort
+ * guarantee the 4.14 implementation gave.
+ *
+ * Only ever touched from the single thread inside rt_poll(). */
+static std::unordered_multimap<uint64_t, std::unique_ptr<dynamic_file_event>> g_pending;
+
+/* An operation per in-flight thread is the natural size of this; the cap only
+ * exists so a kernel that stops sending completions cannot grow it without
+ * bound. */
+static constexpr size_t PENDING_MAX = 4096;
+
+void flush_pending()
+{
+    for (auto& [op_id, event] : g_pending)
+    {
+        (void)op_id;
+        queue_event(std::move(event));
+    }
+
+    g_pending.clear();
+}
+
+static void complete_pending(uint64_t op_id, long long ret)
+{
+    const auto range = g_pending.equal_range(op_id);
+
+    for (auto it = range.first; it != range.second; ++it)
+    {
+        /* A failed operation changed nothing, so its event is dropped. */
+        if (ret == 0)
+        {
+            queue_event(std::move(it->second));
+        }
+    }
+
+    g_pending.erase(range.first, range.second);
+}
+
 /* Callback for normal whodata events */
 void handle_event(const struct rt_file_event* e, void* ctx)
 {
@@ -172,6 +229,12 @@ void handle_event(const struct rt_file_event* e, void* ctx)
 
     if (!logFn || !confFn)
     {
+        return;
+    }
+
+    if (e->event_type == RT_EV_OP_DONE)
+    {
+        complete_pending(e->op_id, e->ret);
         return;
     }
 
@@ -192,27 +255,52 @@ void handle_event(const struct rt_file_event* e, void* ctx)
                                                                      .inode = e->inode,
                                                                      .dev = e->dev});
 
-        if (!kernelEventQueue.push(std::move(event)))
+        /* op_id is 0 on an event that is reported as it happens, and on every
+         * event at all when completions were not asked for. */
+        if (e->op_id == 0 || g_pending.size() >= PENDING_MAX)
         {
-            if (!ebpf_kernel_queue_full_reported)
-            {
-                logFn(LOG_WARNING, FIM_FULL_EBPF_KERNEL_QUEUE);
-                ebpf_kernel_queue_full_reported = 1;
-            }
+            queue_event(std::move(event));
+            return;
         }
+
+        g_pending.emplace(e->op_id, std::move(event));
     }
 }
 
 /* Every non-probe event is copied while the engine's record is still valid. */
 void healthcheck_event(const struct rt_file_event* e, void* ctx)
 {
-    const auto* expected = static_cast<const healthcheck_context*>(ctx);
+    auto* expected = static_cast<healthcheck_context*>(ctx);
+
+    if (e->event_type == RT_EV_OP_DONE)
+    {
+        /* The probe's own operation finished. Requiring this, rather than the
+         * entry event alone, is what makes the healthcheck prove the return
+         * probes are attached and not just the entry hooks. */
+        if (expected && expected->op_id != 0 && e->op_id == expected->op_id)
+        {
+            expected->op_id = 0;
+            event_received = (e->ret == 0);
+            return;
+        }
+
+        handle_event(e, nullptr);
+        return;
+    }
 
     if (expected && strcmp(e->filename, expected->path) == 0)
     {
         if (e->event_type == expected->event_type)
         {
-            event_received = true;
+            if (e->op_id != 0)
+            {
+                /* Held until its completion arrives, above. */
+                expected->op_id = e->op_id;
+            }
+            else
+            {
+                event_received = true;
+            }
         }
 
         return;
@@ -526,6 +614,9 @@ int ebpf_whodata_healthcheck()
     filter.log = engine_log;
     filter.cgroup_mode = RT_CGROUP_MODE_ALL;
     filter.skip_mask = 0;
+    /* FIM reports what happened, not what was attempted, so an attribute
+     * change, unlink or rename is held until the kernel says it succeeded. */
+    filter.report_completions = 1;
     g_engine_handle = rt_engine_api.open(&filter);
 
     if (!g_engine_handle)
@@ -575,15 +666,30 @@ int ebpf_whodata()
     {
         while (!fimebpf::instance().m_fim_shutdown_process_on())
         {
-            if (rt_engine_api.poll(g_engine_handle, handle_event, nullptr, WAIT_MS) < 0)
+            const int ret = rt_engine_api.poll(g_engine_handle, handle_event, nullptr, WAIT_MS);
+
+            if (ret < 0)
             {
                 logFn(LOG_ERROR, FIM_ERROR_EBPF_RINGBUFF_CONSUME);
                 break;
+            }
+
+            /* The ring went idle, so nothing still being held is going to be
+             * completed by a record already in flight. Release it rather than
+             * lose the event: an operation refused before it reached the VFS
+             * layer never produces a completion at all. */
+            if (ret == 0)
+            {
+                flush_pending();
             }
         }
     });
     // As in ContainerEventDrain::stop(): stop and join users before freeing the handle.
     polling.join();
+    /* The polling thread is the only one that touches g_pending, and it has
+     * stopped, so what it was still holding is released here rather than
+     * leaking with the handle. */
+    flush_pending();
     worker_stop.store(true);
     consumer.join();
     rt_engine_api.close(g_engine_handle);

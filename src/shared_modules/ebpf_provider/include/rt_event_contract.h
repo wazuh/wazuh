@@ -72,6 +72,14 @@ enum rt_event_type
     /* A TCP socket started or stopped listening, or a UDP socket bound to a
      * port it chose was bound or closed. Delivered as struct rt_socket_event. */
     RT_EV_SOCKET_LISTEN = 5,
+
+    /* The operation an earlier ATTR, UNLINK or RENAME event belongs to has
+     * returned. Delivered only to a handle that asked for it with
+     * rt_filter.report_completions; every other handle never sees one.
+     *
+     * Only `op_id` and `ret` are meaningful: it is not a file event and
+     * carries no path. See the comment on rt_filter.report_completions. */
+    RT_EV_OP_DONE = 6,
 };
 
 /* Per-handle file-name filter: the BPF program and the engine must agree on
@@ -126,7 +134,8 @@ enum rt_flags
     X(unsigned int, mnt_ns)                                                                                          \
     X(unsigned int, dropped)                                                                                         \
     X(unsigned int, euid)                                                                                            \
-    X(unsigned int, login_uid)
+    X(unsigned int, login_uid)                                                                                       \
+    X(unsigned long long, op_id)
 
 /* Fixed-size record for every FILE_* event class. Another event class gets
  * its own struct plus a new type value in rt_event_type — not a change to
@@ -164,6 +173,30 @@ struct rt_file_event
     /* MINOR 2 additions — see the RT_ABI_MINOR comment above. */
     unsigned int euid;
     unsigned int login_uid;
+
+    /* MAJOR 2 additions.
+     *
+     * op_id identifies the kernel operation this event belongs to, and is 0
+     * unless the handle asked for completions. The two halves of one rename
+     * share an op_id, so a consumer holding events until the operation
+     * returns releases both on the single RT_EV_OP_DONE that follows.
+     *
+     * ret is the operation's return value, and is only meaningful on an
+     * RT_EV_OP_DONE record: 0 means the operation succeeded. */
+    unsigned long long op_id;
+    long long ret;
+};
+
+/* The completion record. Smaller than a file event and with no paths, so it is
+ * its own wire struct rather than a mostly-empty packed one; the engine tells
+ * them apart by event_type and expands both into struct rt_file_event. */
+struct rt_op_done
+{
+    unsigned short abi_major;
+    unsigned short event_type; /* RT_EV_OP_DONE */
+    unsigned int _reserved0;
+    unsigned long long op_id;
+    long long ret;
 };
 
 /* Record for RT_EV_SOCKET_LISTEN. Its first 16 bytes match rt_file_event's,

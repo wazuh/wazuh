@@ -15,6 +15,9 @@ class HealthcheckEventTest : public ::testing::Test
         }
         void TearDown() override
         {
+            /* Anything a test left held would otherwise surface in the next one. */
+            flush_pending();
+
             std::unique_ptr<dynamic_file_event> event;
 
             while (kernelEventQueue.pop(event, 0)) {}
@@ -87,6 +90,132 @@ TEST_F(HealthcheckEventTest, UnmonitoredEventsAreIgnored)
     handle_event(&event, nullptr);
     std::unique_ptr<dynamic_file_event> copied;
     EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
+}
+
+/* op_id != 0 means the kernel reported the event at entry, before the operation
+ * had succeeded, so it must not reach the queue until the completion says it
+ * did. */
+TEST_F(HealthcheckEventTest, HeldEventIsQueuedOnlyAfterItsOperationSucceeds)
+{
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_UNLINK;
+    event.op_id = 7;
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "an entry event reached the queue before its completion";
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 7;
+    done.ret = 0;
+    handle_event(&done, nullptr);
+
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_EQ(copied->filename, "/monitored/file");
+}
+
+TEST_F(HealthcheckEventTest, HeldEventIsDroppedWhenItsOperationFails)
+{
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_ATTR;
+    event.op_id = 9;
+    handle_event(&event, nullptr);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 9;
+    done.ret = -1; // EPERM, say: nothing changed on disk.
+    handle_event(&done, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a failed operation still produced an event";
+
+    /* And it is gone, not merely deferred. */
+    flush_pending();
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
+}
+
+/* Both halves of one rename share an op_id, so one completion releases both. */
+TEST_F(HealthcheckEventTest, BothRenameHalvesAreReleasedByOneCompletion)
+{
+    for (const char* path : {"/source", "/destination"})
+    {
+        rt_file_event event {};
+        strcpy(event.filename, path);
+        event.event_type = RT_EV_FILE_RENAME;
+        event.op_id = 11;
+        handle_event(&event, nullptr);
+    }
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 11;
+    handle_event(&done, nullptr);
+
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
+}
+
+/* An operation refused before it reaches the VFS layer never completes, so the
+ * idle flush is what stops its event being held forever. */
+TEST_F(HealthcheckEventTest, FlushReleasesEventsWhoseCompletionNeverArrives)
+{
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_UNLINK;
+    event.op_id = 13;
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    ASSERT_FALSE(kernelEventQueue.pop(copied, 0));
+
+    flush_pending();
+
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_EQ(copied->filename, "/monitored/file");
+}
+
+TEST_F(HealthcheckEventTest, ProbeNeedsItsCompletionNotJustItsEntryEvent)
+{
+    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_UNLINK, 0};
+    rt_file_event event {};
+    strcpy(event.filename, "/tmp/ebpf_hc");
+    event.event_type = RT_EV_FILE_UNLINK;
+    event.op_id = 21;
+
+    healthcheck_event(&event, &expected);
+    EXPECT_FALSE(event_received) << "the probe passed without its return probe firing";
+    EXPECT_EQ(expected.op_id, 21u);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 21;
+    healthcheck_event(&done, &expected);
+    EXPECT_TRUE(event_received);
+}
+
+TEST_F(HealthcheckEventTest, ProbeFailsWhenItsOperationFailed)
+{
+    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_ATTR, 0};
+    rt_file_event event {};
+    strcpy(event.filename, "/tmp/ebpf_hc");
+    event.event_type = RT_EV_FILE_ATTR;
+    event.op_id = 23;
+    healthcheck_event(&event, &expected);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 23;
+    done.ret = -13; // EACCES
+    healthcheck_event(&done, &expected);
+    EXPECT_FALSE(event_received);
 }
 
 TEST_F(HealthcheckEventTest, RenameHalvesAreIndependentInEitherOrder)

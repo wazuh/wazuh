@@ -119,6 +119,27 @@ struct rt_filter
      * across both lists. */
     const char* const* name_filter;
     const char* const* parent_dir_filter;
+
+    /* Ask for RT_EV_OP_DONE records. Zero -- the zero-initialised default --
+     * keeps the behaviour every existing consumer has.
+     *
+     * ATTR, UNLINK and RENAME events are built at the kernel's entry hooks,
+     * before the operation has succeeded or failed, so an operation that is
+     * then refused still produces an event. With this set, each such event
+     * carries a non-zero op_id and is followed by an RT_EV_OP_DONE record
+     * naming that op_id and the operation's return value, so a consumer can
+     * hold the event until it knows the outcome and drop it if the operation
+     * failed. The two halves of a rename share one op_id.
+     *
+     * The consumer does the holding, and must also expire what it holds: an
+     * operation refused before it reaches the VFS layer -- which an LSM hook
+     * can do, having already produced the event -- never produces a
+     * completion at all. rt_poll() returning 0 (the ring went idle) is the
+     * intended moment to release or expire.
+     *
+     * rt_open() fails rather than warns if the BPF object cannot honour this,
+     * because a consumer that holds events would otherwise hold them forever. */
+    int report_completions;
 };
 
 /* Skip the process-context fields: cwd, parent_cwd and parent_comm. They cost

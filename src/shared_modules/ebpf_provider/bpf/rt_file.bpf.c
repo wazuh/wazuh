@@ -142,6 +142,42 @@ struct
  * regsafe() compares, so the two branches would never prune against each other
  * and the verifier would walk the whole unrolled loop twice. */
 
+/* Operations whose event is waiting for its return probe, keyed by pid_tgid.
+ *
+ * LRU rather than a plain hash so a return probe that never fires -- the
+ * symbol was not attachable, the task was killed mid-syscall -- cannot wedge
+ * the map. The consumer's own expiry is what covers the event in that case;
+ * this side only has to avoid filling up.
+ *
+ * The value carries the event type as well as the op id so a nested operation
+ * of a different kind cannot consume the outer one's completion, and so the
+ * second half of a rename can recognise the first half's entry and share its
+ * op id. */
+struct rt_inflight
+{
+    __u64 op_id;
+    __u32 event_type;
+    __u32 _pad;
+};
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __u64);
+    __type(value, struct rt_inflight);
+    __uint(max_entries, 1 << 14);
+} inflight_map SEC(".maps");
+
+/* Source of op ids. Starts at 0 and is pre-incremented, so a real op id is
+ * never 0 and an event with op_id == 0 is one that is not being held. */
+struct
+{
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(max_entries, 1);
+} op_seq SEC(".maps");
+
 /* Where each event is built before the used part of it is copied to the ring
  * buffer. bpf_ringbuf_reserve() cannot be used for a variable-size record --
  * its size argument has to be a compile-time constant -- so the record is
@@ -246,6 +282,12 @@ struct
 /* Non-zero when this handle filters on file names (name_filter_map). */
 #define FILTER_CFG_KEY_NAMES 3
 
+/* Non-zero when this handle asked for completion records. Off by default, so a
+ * consumer that never opted in pays neither the inflight map updates nor the
+ * RT_EV_OP_DONE records on its ring. Each handle loads its own copy of this
+ * object, so the switch really is per-handle. */
+#define FILTER_CFG_KEY_COMPLETE 4
+
 /* An upper bound for the verifier, not a kernel limit. CGROUP_SUBSYS_COUNT is
  * build-dependent (15 on the hosts measured); anything at or above this is
  * refused rather than read. */
@@ -259,7 +301,7 @@ struct
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, __u32);
     __type(value, __u32);
-    __uint(max_entries, 4);
+    __uint(max_entries, 5);
 } filter_cfg SEC(".maps");
 
 struct
@@ -524,6 +566,87 @@ statfunc __u32 skip_mask(void)
     __u32* mask = bpf_map_lookup_elem(&filter_cfg, &key);
 
     return mask ? *mask : 0;
+}
+
+statfunc bool completions_wanted(void)
+{
+    __u32 key = FILTER_CFG_KEY_COMPLETE;
+    __u32* on = bpf_map_lookup_elem(&filter_cfg, &key);
+
+    return on && *on;
+}
+
+/* Only these three are reported after the fact: their event is built at entry,
+ * before the kernel has decided whether the operation succeeds. An open is
+ * reported as it happens and is never held. */
+statfunc bool holds_until_complete(__u16 event_type)
+{
+    return event_type == RT_EV_FILE_ATTR || event_type == RT_EV_FILE_UNLINK || event_type == RT_EV_FILE_RENAME;
+}
+
+/* The op id for this thread's current operation.
+ *
+ * An entry of the same type already in the map is normally the first half of a
+ * rename reaching the second program, so both halves get the same id and one
+ * completion releases both. It can also be a stale entry from an operation
+ * that was refused before reaching the VFS layer and so never completed; that
+ * one then rides out on this operation's completion instead, which is the same
+ * best-effort outcome the consumer's idle flush would have given it.
+ *
+ * An entry of a DIFFERENT type belongs to an outer operation this one is
+ * nested inside. Leaving it alone means the inner event is simply not held,
+ * rather than consuming the outer one's completion.
+ *
+ * Returns 0 when the event must not be held. */
+statfunc __u64 begin_operation(__u16 event_type)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct rt_inflight* existing = bpf_map_lookup_elem(&inflight_map, &id);
+
+    if (existing)
+    {
+        return existing->event_type == event_type ? existing->op_id : 0;
+    }
+
+    __u32 key = 0;
+    __u64* seq = bpf_map_lookup_elem(&op_seq, &key);
+    if (!seq)
+    {
+        return 0;
+    }
+
+    __u64 op_id = __sync_fetch_and_add(seq, 1) + 1;
+    struct rt_inflight entry = {.op_id = op_id, .event_type = event_type, ._pad = 0};
+    bpf_map_update_elem(&inflight_map, &id, &entry, BPF_ANY);
+    return op_id;
+}
+
+/* Emits the completion for this thread's operation, if it has one. */
+statfunc int submit_done(long ret)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct rt_inflight* entry = bpf_map_lookup_elem(&inflight_map, &id);
+    if (!entry)
+    {
+        return 0;
+    }
+
+    struct rt_op_done done = {
+        .abi_major = RT_ABI_MAJOR,
+        .event_type = RT_EV_OP_DONE,
+        ._reserved0 = 0,
+        .op_id = entry->op_id,
+        /* The VFS helpers return int; widening it as signed keeps -EPERM
+         * negative rather than turning it into a large positive. */
+        .ret = (long long)(int)ret,
+    };
+    bpf_map_delete_elem(&inflight_map, &id);
+
+    /* A lost completion is not an event drop: the consumer's own expiry
+     * covers it, and counting it here would make every denied operation look
+     * like data loss. */
+    bpf_ringbuf_output(&rb, &done, sizeof(done), 0);
+    return 0;
 }
 
 statfunc void bump_drop_counter_by(__u64 cgroup_id, __u32 n)
@@ -826,6 +949,9 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
 
     evt->abi_major = RT_ABI_MAJOR;
     evt->event_type = event_type;
+    /* Non-zero only when this handle asked for completions and the operation
+     * is one that is reported after it returns; see begin_operation(). */
+    evt->op_id = (completions_wanted() && holds_until_complete(event_type)) ? begin_operation(event_type) : 0;
     evt->flags = 0;
     evt->_reserved0 = 0;
     evt->timestamp_ns = bpf_ktime_get_boot_ns();
@@ -1280,6 +1406,42 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
     get_inode_dev(d_inode, &inode, &dev);
     submit_event(RT_EV_FILE_ATTR, full_path, inode, dev, cgroup_id);
     return 0;
+}
+
+/* ---- operation completions ----
+ *
+ * The only non-entry programs in this object. Each entry hook above builds its
+ * event before the kernel has decided the operation's fate, so an attribute
+ * change, unlink or rename that then fails would otherwise be reported as if
+ * it had happened. These report the return value so the consumer can release
+ * the event or drop it.
+ *
+ * notify_change rather than security_inode_setattr: the LSM hook is a
+ * permission check that can refuse, while notify_change is the function that
+ * actually applies the change and whose return says whether it worked. They
+ * are attached only when the handle asked for completions.
+ *
+ * vfs_unlink and vfs_rename are the return side of the kprobe entry hooks AND
+ * of the LSM ones: an LSM path hook runs before its VFS call, so on the LSM
+ * path these are what says the operation really went through. An operation
+ * denied before reaching the VFS layer produces no completion at all, which is
+ * why the consumer also has to expire what it is holding. */
+SEC("kretprobe/notify_change")
+int kretprobe__notify_change(struct pt_regs* ctx)
+{
+    return submit_done(PT_REGS_RC(ctx));
+}
+
+SEC("kretprobe/vfs_unlink")
+int kretprobe__vfs_unlink(struct pt_regs* ctx)
+{
+    return submit_done(PT_REGS_RC(ctx));
+}
+
+SEC("kretprobe/vfs_rename")
+int kretprobe__vfs_rename(struct pt_regs* ctx)
+{
+    return submit_done(PT_REGS_RC(ctx));
 }
 
 /* ---- unlink (kprobe fallback) ---- */

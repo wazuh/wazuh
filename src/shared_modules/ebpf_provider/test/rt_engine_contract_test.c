@@ -65,7 +65,7 @@ static int g_failures = 0;
  * ------------------------------------------------------------------------- */
 static void test_event_abi_layout(void)
 {
-    CHECK(sizeof(struct rt_file_event) == 12424, "sizeof(struct rt_file_event) is %zu, expected 12424",
+    CHECK(sizeof(struct rt_file_event) == 12440, "sizeof(struct rt_file_event) is %zu, expected 12440",
           sizeof(struct rt_file_event));
 
     /* Head: the fields the engine itself reads before trusting the record. */
@@ -97,8 +97,22 @@ static void test_event_abi_layout(void)
           offsetof(struct rt_file_event, euid));
     CHECK(offsetof(struct rt_file_event, login_uid) == 12420, "login_uid moved to %zu",
           offsetof(struct rt_file_event, login_uid));
-    CHECK(offsetof(struct rt_file_event, login_uid) + sizeof(unsigned int) == sizeof(struct rt_file_event),
-          "login_uid is no longer the last member");
+    /* MAJOR-2 tail: the completion correlation. */
+    CHECK(offsetof(struct rt_file_event, op_id) == 12424, "op_id moved to %zu",
+          offsetof(struct rt_file_event, op_id));
+    CHECK(offsetof(struct rt_file_event, ret) == 12432, "ret moved to %zu", offsetof(struct rt_file_event, ret));
+    CHECK(offsetof(struct rt_file_event, ret) + sizeof(long long) == sizeof(struct rt_file_event),
+          "ret is no longer the last member");
+
+    /* The completion record is its own, much smaller struct, and shares its
+     * first two fields with the file record so the engine can tell them apart
+     * before trusting the rest. */
+    CHECK(offsetof(struct rt_op_done, abi_major) == offsetof(struct rt_file_event_packed, abi_major),
+          "rt_op_done.abi_major is not where a file record's is");
+    CHECK(offsetof(struct rt_op_done, event_type) == offsetof(struct rt_file_event_packed, event_type),
+          "rt_op_done.event_type is not where a file record's is");
+    CHECK(sizeof(struct rt_op_done) < RT_PACKED_MIN_SIZE,
+          "a completion record is not smaller than the shortest file record, so size cannot help tell them apart");
 }
 
 static void test_socket_event_abi_layout(void)

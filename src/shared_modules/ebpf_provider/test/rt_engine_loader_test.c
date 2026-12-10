@@ -184,7 +184,9 @@ static int fake_poll(struct ring_buffer* rb, int timeout_ms)
 {
     (void)rb;
     (void)timeout_ms;
-    static struct rt_file_event file;
+    /* The file record crosses the ring packed; a zeroed head plus three empty
+     * NUL-terminated paths is the shortest legal one. */
+    static struct rt_file_event_packed file;
     struct rt_socket_event sock;
     memset(&file, 0, sizeof(file));
     memset(&sock, 0, sizeof(sock));
@@ -197,7 +199,7 @@ static int fake_poll(struct ring_buffer* rb, int timeout_ms)
     struct rt_socket_event stale = sock;
     stale.abi_major = RT_ABI_MAJOR + 1;
 
-    g_sample(g_sample_ctx, &file, sizeof(file));
+    g_sample(g_sample_ctx, &file, RT_PACKED_MIN_SIZE);
     g_sample(g_sample_ctx, &sock, sizeof(sock));
     g_sample(g_sample_ctx, &sock, sizeof(sock) - 1);
     g_sample(g_sample_ctx, &unknown, sizeof(unknown));
