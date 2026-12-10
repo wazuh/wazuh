@@ -11,7 +11,7 @@ import re
 from os import path
 from typing import Iterator, Optional
 
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 sys.path.insert(0, path.dirname(path.dirname(path.abspath(__file__))))
 import wazuh_integration
@@ -220,6 +220,45 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
                 aws_account_id=:aws_account_id AND
                 aws_region=:aws_region;"""
 
+        # Marker of the first fetch of each prefix, the rewound marker never goes before the day before it
+        self.sql_create_start_marker_table = """
+            CREATE TABLE IF NOT EXISTS start_marker (
+                table_name 'text' NOT NULL,
+                bucket_path 'text' NOT NULL,
+                aws_account_id 'text' NOT NULL,
+                prefix 'text' NOT NULL,
+                flow_log_id 'text' NOT NULL,
+                marker 'text' NOT NULL,
+                PRIMARY KEY (table_name, bucket_path, aws_account_id, prefix, flow_log_id));"""
+
+        self.sql_find_start_marker = """
+            SELECT
+                marker
+            FROM
+                start_marker
+            WHERE
+                table_name=:table_name AND
+                bucket_path=:bucket_path AND
+                aws_account_id=:aws_account_id AND
+                prefix=:prefix AND
+                flow_log_id=:flow_log_id;"""
+
+        self.sql_insert_start_marker = """
+            INSERT OR IGNORE INTO start_marker (
+                table_name,
+                bucket_path,
+                aws_account_id,
+                prefix,
+                flow_log_id,
+                marker)
+            VALUES (
+                :table_name,
+                :bucket_path,
+                :aws_account_id,
+                :prefix,
+                :flow_log_id,
+                :marker);"""
+
         # DB name
         self.db_name = DEFAULT_DATABASE_NAME
         # Table name
@@ -255,6 +294,9 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
         self.key_date_regex = KEY_DATE_REGEX
         # The marker goes back to the day before the last key processed, to list again the files of its day
         self.rewinds_marker = True
+        # Start of the day of the first fetch of the prefix being listed: the files of the day before it are only
+        # processed if they were written after it
+        self.first_fetch_day_start = None
         self.check_prefix = False
 
     def _same_prefix(self, match_start: int or None, aws_account_id: str, aws_region: str) -> bool:
@@ -385,11 +427,15 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
         bool
             True if the file can be processed, False otherwise.
         """
-        if self.is_valid_marker(bucket_file['Key'], aws_account_id, aws_region, bucket_file['LastModified']):
-            return True
-        aws_tools.debug(f"+++ WARNING: Skipping file without a valid date after the prefix or dated after it was "
-                        f"written: {bucket_file['Key']}", 1)
-        return False
+        if not self.is_valid_marker(bucket_file['Key'], aws_account_id, aws_region, bucket_file['LastModified']):
+            aws_tools.debug(f"+++ WARNING: Skipping file without a valid date after the prefix or dated after it was "
+                            f"written: {bucket_file['Key']}", 1)
+            return False
+        if self.first_fetch_day_start and bucket_file['LastModified'] < self.first_fetch_day_start and \
+                self.get_key_date(bucket_file['Key'], aws_account_id, aws_region) < self.first_fetch_day_start.date():
+            aws_tools.debug(f"++ Skipping file written before the day of the first fetch: {bucket_file['Key']}", 2)
+            return False
+        return True
 
     def get_last_key_processed(self, aws_account_id: str, aws_region: str, prefix: str, **kwargs) -> Optional[str]:
         """
@@ -551,6 +597,55 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
             only_logs_after=self.only_logs_after.strftime(self.date_format)
         )
 
+    def _start_marker_params(self, aws_account_id: str, aws_region: str, flow_log_id: str = '', **kwargs) -> dict:
+        return {'table_name': self.db_table_name,
+                'bucket_path': self.bucket_path,
+                'aws_account_id': aws_account_id or '',
+                'prefix': self.get_full_prefix(aws_account_id, aws_region),
+                'flow_log_id': flow_log_id or ''}
+
+    def get_start_marker(self, aws_account_id: str, aws_region: str, **kwargs) -> Optional[str]:
+        """
+        Return the marker the first fetch of the full prefix started after.
+
+        Databases of versions that did not store it have none, so their marker is not bound by it.
+
+        Parameters
+        ----------
+        aws_account_id : str
+            The account ID of the AWS account.
+        aws_region : str
+            The region where the bucket is located.
+        **kwargs
+            Additional parameters of the query, such as the flow log ID of VPC Flow.
+
+        Returns
+        -------
+        str or None
+            The marker, or None if it was not stored.
+        """
+        row = self.db_cursor.execute(self.sql_find_start_marker,
+                                     self._start_marker_params(aws_account_id, aws_region, **kwargs)).fetchone()
+        return row[0] if row else None
+
+    def store_start_marker(self, aws_account_id: str, aws_region: str, marker: str, **kwargs):
+        """
+        Store the marker of the first fetch of the full prefix, the one of only_logs_after or the default date.
+
+        Parameters
+        ----------
+        aws_account_id : str
+            The account ID of the AWS account.
+        aws_region : str
+            The region where the bucket is located.
+        marker : str
+            The marker of the first fetch, without the custom delimiter.
+        **kwargs
+            Additional parameters of the query, such as the flow log ID of VPC Flow.
+        """
+        self.db_cursor.execute(self.sql_insert_start_marker,
+                               {**self._start_marker_params(aws_account_id, aws_region, **kwargs), 'marker': marker})
+
     def get_alert_msg(self, aws_account_id, log_key, event, error_msg=""):
         def remove_none_fields(event):
             for key, value in list(event.items()):
@@ -627,6 +722,8 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
     def build_s3_filter_args(self, aws_account_id, aws_region, iterating=False, custom_delimiter='', **kwargs):
         filter_marker = ''
         last_key = None
+        if not iterating:
+            self.first_fetch_day_start = None
         if self.reparse:
             if self.only_logs_after:
                 filter_marker = self.marker_only_logs_after(aws_region, aws_account_id)
@@ -638,13 +735,31 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
             db_prefix = f'{self.get_full_prefix(aws_account_id, aws_region)}%'
 
             filter_marker = self.get_last_key_processed(aws_account_id, aws_region, db_prefix, **kwargs)
+            start_marker = self.get_start_marker(aws_account_id, aws_region, **kwargs) if self.rewinds_marker \
+                else None
+            # Without only_logs_after, never before the day before the first fetch. The keys of a prefix in a time zone
+            # behind UTC written after the first fetch can be dated that day, so it is listed and only its files written
+            # since the day of the first fetch began are processed
+            floor_marker = None
+            start_day = self.get_key_date(start_marker, aws_account_id, aws_region) \
+                if start_marker and not self.only_logs_after else None
+            if start_day:
+                self.first_fetch_day_start = datetime(start_day.year, start_day.month, start_day.day,
+                                                      tzinfo=timezone.utc)
+                floor_marker = self.marker_custom_date(aws_region, aws_account_id,
+                                                       self.first_fetch_day_start - timedelta(days=1))
             if filter_marker is None:
                 # if DB is empty for a region
                 filter_marker = self.marker_only_logs_after(aws_region, aws_account_id) if self.only_logs_after \
-                    else self.marker_custom_date(aws_region, aws_account_id, self.default_date)
+                    else floor_marker or start_marker or \
+                    self.marker_custom_date(aws_region, aws_account_id, self.default_date)
+                if self.rewinds_marker and start_marker is None:
+                    self.store_start_marker(aws_account_id, aws_region, filter_marker, **kwargs)
             elif self.rewinds_marker:
                 # Rewind marker to day folder to catch late-arriving logs
                 filter_marker = self.rewind_marker_to_day_folder(filter_marker, aws_account_id, aws_region)
+                if floor_marker and floor_marker > filter_marker:
+                    filter_marker = floor_marker
 
         filter_args = {
             'Bucket': self.bucket,
@@ -738,6 +853,12 @@ class AWSBucket(wazuh_integration.WazuhAWSDatabase):
 
     def iter_bucket(self, account_id, regions):
         self.init_db(self.sql_create_table.format(table_name=self.db_table_name))
+        if self.rewinds_marker:
+            try:
+                self.db_cursor.execute(self.sql_create_start_marker_table)
+            except Exception as e:
+                aws_tools.error("Unable to create SQLite DB: {}".format(e))
+                sys.exit(6)
         self.iter_regions_and_accounts(account_id, regions)
         self.db_connector.commit()
         self.db_cursor.execute(self.sql_db_optimize)

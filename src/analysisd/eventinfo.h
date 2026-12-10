@@ -194,6 +194,9 @@ void OS_CreateEventList(int maxsize, EventList *list);
 /* Find index of a dynamic field. Returns -1 if not found. */
 const char* FindField(const Eventinfo *lf, const char *name);
 
+/* Offsets of the static Eventinfo fields, indexed like the FIELD_* bits of rules.h */
+extern size_t field_offset[];
+
 /* Parse rule comment with dynamic fields */
 char* ParseRuleComment(Eventinfo *lf);
 

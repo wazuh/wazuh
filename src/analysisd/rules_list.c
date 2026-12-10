@@ -12,6 +12,7 @@
 #include "rules.h"
 #include "eventinfo.h"
 #include "analysisd.h"
+#include "rule_ignore.h"
 
 #ifdef WAZUH_UNIT_TESTING
 // Remove STATIC qualifier from tests
@@ -721,6 +722,7 @@ void os_remove_ruleinfo(RuleInfo *ruleinfo) {
 
     free_strarray(ruleinfo->ignore_fields);
     free_strarray(ruleinfo->ckignore_fields);
+    w_rule_ignore_free(ruleinfo);
 
     if (ruleinfo->group_search) {
         OSList_Destroy(ruleinfo->group_search);

@@ -388,7 +388,10 @@ int OS_CleanMSG(char *msg, Eventinfo *lf)
                 /* Going after the ] */
                 pieces = strchr(pieces, ']');
                 if (pieces) {
-                    pieces += 2;
+                    pieces++;
+
+                    // The space after ']' is optional
+                    pieces += *pieces == ' ';
                     lf->log = pieces;
                 }
             }

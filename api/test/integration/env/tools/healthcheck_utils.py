@@ -60,33 +60,33 @@ def get_response(request_method, url, headers):
 
 
 def get_agent_health_base():
-    # Get agent health. The agent will be healthy if it has been connected to the manager after been
-    # restarted due to shared configuration changes.
-    # Using agentd when using grep as the module name can vary between ossec-agentd and wazuh-agentd,
+    # Get agent health. The agent will be healthy if it has applied the shared configuration and is connected
+    # to the manager. Agents before 4.14 restart and reconnect to apply it; newer ones reload it and keep the
+    # connection. Using agentd when using grep as the module name can vary between ossec-agentd and wazuh-agentd,
     # depending on the agent version.
+    output = os.popen(
+        "grep -a 'agentd: INFO: Agent is \\(reloading\\|restarting\\) due to shared configuration changes"
+        "\\|agentd: INFO: (4102): Connected to the server\\|agentd: INFO: Closing connection to server' "
+        f"{OSSEC_LOG_PATH}").read().split("\n")[:-1]
 
-    shared_conf_restart = os.system(
-        f"grep -q 'agentd: INFO: Agent is reloading due to shared configuration changes' {OSSEC_LOG_PATH}")
-    agent_connection = os.system(f"grep -q 'agentd: INFO: (4102): Connected to the server' {OSSEC_LOG_PATH}")
+    shared_conf_applied = False
+    connected = False
+    for log in output:
+        if 'Connected to the server' in log:
+            connected = True
+        elif 'Closing connection to server' in log or 'restarting due to shared configuration changes' in log:
+            connected = False
+        if 'due to shared configuration changes' in log:
+            shared_conf_applied = True
 
-    if shared_conf_restart == 0 and agent_connection == 0:
-        # No -q option as we need the output
-        output = os.popen(
-            f"grep -a 'agentd: INFO: Agent is reloading due to shared configuration changes"
-            f"\|agentd: INFO: (4102): Connected to the server' {OSSEC_LOG_PATH}").read().split("\n")[:-1]
-
-        agent_restarted = False
-        for log in output:
-            if not agent_restarted and re.match(r'.*Agent is reloading due to shared configuration changes*', log):
-                agent_restarted = True
-            if agent_restarted and re.match(r'.*Connected to the server.*', log):
-                # Wait to avoid the worst case scenario:
-                # +10 seconds for the agent to report to the worker
-                # +10 seconds for the worker to report to the master
-                # +10 seconds for the shared configuration to be synced
-                # After this time, the agent appears as active and synced in the master node
-                time.sleep(30)
-                return 0
+    if shared_conf_applied and connected:
+        # Wait to avoid the worst case scenario:
+        # +10 seconds for the agent to report to the worker
+        # +10 seconds for the worker to report to the master
+        # +10 seconds for the shared configuration to be synced
+        # After this time, the agent appears as active and synced in the master node
+        time.sleep(30)
+        return 0
     return 1
 
 

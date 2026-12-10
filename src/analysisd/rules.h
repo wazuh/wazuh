@@ -120,6 +120,8 @@ typedef struct _RuleInfo {
 
     int firedtimes;  /* Not an user option */
     time_t time_ignored; /* Not an user option */
+    OSHash *ignored_keys; /* Not an user option: per-key ignore windows */
+    time_t ignored_keys_swept; /* Not an user option: last sweep of ignored_keys */
     int ignore_time;
     int ignore;
     int ckignore;
