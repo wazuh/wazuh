@@ -1154,8 +1154,12 @@ ifeq (${uname_S},Linux)
 ${DB_LIB}: $(EXTERNAL_LIBDB)Makefile
 	 ${MAKE} -C $(EXTERNAL_LIBDB) libdb.a
 
+# Berkeley DB 18.1 declares function pointers without prototypes, e.g. int (*)(),
+# which C23 (the default of GCC 15 and newer) reads as int (*)(void). Build it as
+# gnu99, which every supported GCC and clang accepts. It goes in CPPFLAGS, like
+# -fPIC, so CFLAGS stays as Berkeley DB's configure sets it.
 $(EXTERNAL_LIBDB)Makefile:
-	cd ${EXTERNAL_LIBDB} && CPPFLAGS=-fPIC ../dist/configure --with-cryptography=no --disable-queue --disable-heap --disable-partition --disable-mutexsupport --disable-replication --disable-verify --disable-statistics ac_cv_func_pthread_yield=no
+	cd ${EXTERNAL_LIBDB} && CPPFLAGS="-fPIC -std=gnu99" ../dist/configure --with-cryptography=no --disable-queue --disable-heap --disable-partition --disable-mutexsupport --disable-replication --disable-verify --disable-statistics ac_cv_func_pthread_yield=no
 endif
 
 #### libarchive ######
