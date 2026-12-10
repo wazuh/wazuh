@@ -675,9 +675,11 @@ test_name: PUT /security/config
 stages:
 
   - name: Update security configuration
+    max_retries: 5
+    delay_before: 1
     request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/config"
+      url: "{protocol:s}://{host:s}:{master_port:d}/security/config"
       headers:
         Authorization: "Bearer {test_login_token}"
       method: PUT
@@ -692,9 +694,11 @@ test_name: PUT /security/config (Check)
 stages:
 
   - name: Get security configuration to check if PUT method worked correctly
+    max_retries: 5
+    delay_before: 1
     request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/config"
+      url: "{protocol:s}://{host:s}:{master_port:d}/security/config"
       headers:
         Authorization: "Bearer {test_login_token}"
       method: GET
@@ -712,9 +716,11 @@ test_name: PUT /security/user/revoke
 stages:
 
   - name: Revoke all tokens
+    max_retries: 5
+    delay_before: 1
     request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/user/revoke"
+      url: "{protocol:s}://{host:s}:{master_port:d}/security/user/revoke"
       headers:
         Authorization: "Bearer {test_login_token}"
       method: PUT
