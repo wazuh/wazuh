@@ -8,7 +8,7 @@ import botocore
 import copy
 import sqlite3
 from datetime import datetime, timezone
-from unittest.mock import patch, MagicMock
+from unittest.mock import call, patch, MagicMock
 
 import pytest
 
@@ -257,6 +257,34 @@ def test_aws_cloudwatchlogs_get_alerts_within_range_plain_text_discard(mock_debu
         mock_send_msg.assert_called_once_with(message, dump_json=False)
     else:
         mock_send_msg.assert_not_called()
+
+
+@pytest.mark.parametrize('discard_field, discard_regex, message', [
+    (None, None, '[' * 10000),
+    ('source', '^drop', '[' * 10000),
+    ('source', '^drop', '[' * 1000 + ']' * 1000),
+], ids=['too-deep-to-parse', 'too-deep-to-parse-discard-regex', 'too-deep-to-check-discard-field'])
+@patch('wazuh_integration.WazuhIntegration.send_msg')
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('cloudwatchlogs.aws_tools.debug')
+def test_aws_cloudwatchlogs_get_alerts_within_range_sends_events_nested_too_deeply(mock_debug, mock_sts_client,
+                                                                                   mock_send_msg, discard_field,
+                                                                                   discard_regex, message):
+    """Test 'get_alerts_within_range' sends an event nested too deeply, and the events after it, instead of raising."""
+    instance = utils.get_mocked_service(class_=cloudwatchlogs.AWSCloudWatchLogs, discard_field=discard_field,
+                                        discard_regex=discard_regex)
+    next_message = '{"source": "keep"}'
+    instance.client = MagicMock()
+    instance.client.get_log_events.side_effect = [
+        {'events': [{'timestamp': TEST_START_TIME, 'message': message, 'ingestionTime': 123},
+                    {'timestamp': TEST_START_TIME + 1, 'message': next_message, 'ingestionTime': 123}],
+         'nextForwardToken': TEST_TOKEN, 'nextBackwardToken': 'string'},
+        {'events': [], 'nextForwardToken': TEST_TOKEN, 'nextBackwardToken': 'string'}]
+
+    result = instance.get_alerts_within_range(TEST_LOG_GROUP, TEST_LOG_STREAM, None, TEST_START_TIME, None)
+
+    assert mock_send_msg.call_args_list == [call(message, dump_json=False), call(next_message, dump_json=False)]
+    assert result == {'token': TEST_TOKEN, 'start_time': TEST_START_TIME, 'end_time': TEST_START_TIME + 1}
 
 
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')

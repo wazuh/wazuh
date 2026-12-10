@@ -831,6 +831,26 @@ def manage_log_group_events(metadata: dict, logs_clients):
     yield
 
 
+@pytest.fixture
+def upload_deeply_nested_log_event(metadata: dict, logs_clients):
+    """Upload a deeply nested event between two plain JSON events to the log stream of the test.
+
+    Args:
+        metadata (dict): Log group, log stream, nesting depth and whether the nested arrays are closed.
+        logs_clients (list(Service client instance)): CloudWatch Logs client list to manage the CloudWatch resources.
+    """
+    depth = metadata['nesting_depth']
+    nested_message = '[' * depth + (']' * depth if metadata.get('closed_arrays') else '')
+    messages = ['{"message":"Event before the nested one"}', nested_message, '{"message":"Event after the nested one"}']
+    timestamp = int(time.time() * 1000)
+    events = [{'timestamp': timestamp + i, 'message': message} for i, message in enumerate(messages)]
+
+    for logs_client in logs_clients:
+        logs_client.put_log_events(logGroupName=metadata['log_group_name'], logStreamName=metadata['log_stream_name'],
+                                   logEvents=events)
+        _wait_for_log_events(logs_client, metadata['log_group_name'], metadata['log_stream_name'], len(events))
+
+
 """SQS fixtures"""
 
 

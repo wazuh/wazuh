@@ -5,6 +5,7 @@
 import copy
 import gzip
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -828,6 +829,21 @@ def test_aws_bucket_iter_events(mock_debug, mock_send_event, mock_get_alert,
             continue
         mock_get_alert.assert_called_with(utils.TEST_ACCOUNT_ID, utils.TEST_LOG_KEY, event)
         mock_send_event.assert_called()
+
+
+@patch('aws_bucket.AWSBucket.get_alert_msg')
+@patch('aws_bucket.AWSBucket.send_event')
+@patch('aws_bucket.aws_tools.debug')
+def test_aws_bucket_iter_events_sends_events_too_deep_to_check(mock_debug, mock_send_event, mock_get_alert):
+    """Test 'iter_events' sends an event nested too deeply to check the discard field, and the events after it."""
+    bucket = utils.get_mocked_aws_bucket(discard_field='eventVersion', discard_regex='^drop')
+    event_list = [{'eventVersion': json.loads('[' * 1000 + ']' * 1000)}, {'eventVersion': 'keep'}]
+
+    bucket.iter_events(event_list, utils.TEST_LOG_KEY, utils.TEST_ACCOUNT_ID)
+
+    assert mock_get_alert.call_args_list == [call(utils.TEST_ACCOUNT_ID, utils.TEST_LOG_KEY, event)
+                                             for event in event_list]
+    assert mock_send_event.call_count == len(event_list)
 
 
 @pytest.mark.parametrize('object_list',
