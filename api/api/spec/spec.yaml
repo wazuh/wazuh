@@ -1284,6 +1284,7 @@ components:
     AgentInsertID:
       type: string
       minLength: 3
+      maxLength: 32
       description: "Agent ID. Must be a positive integer no greater than 9999999 (seven digits), and other than 0, which is reserved for the manager"
       format: agent_id
 

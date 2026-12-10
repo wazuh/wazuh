@@ -373,16 +373,15 @@ def format_numbers_or_all(value):
 # digits agents accept. Mirrors AGENT_INSERT_ID_MAX in src/shared/include/agent_validate_op.h and in
 # tools/migration/wazuh-migrate-identity.py.
 _AGENT_INSERT_ID_MAX = 9999999
+_AGENT_INSERT_ID_MAX_LENGTH = 32
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("agent_id")
 def format_agent_id(value):
-    if not isinstance(value, str) or not check_exp(value, _numbers):
-        return False
-    digits = value.lstrip("0")
-    # Leading zeros are allowed, as authd accepts them; the length bound keeps int() under Python's
-    # integer string conversion limit.
-    return 0 < len(digits) <= len(str(_AGENT_INSERT_ID_MAX)) and int(digits) <= _AGENT_INSERT_ID_MAX
+    # Leading zeros are allowed, as authd accepts them. The length bound keeps the request within what
+    # authd reads (OS_MAXSTR) and int() under Python's integer string conversion limit.
+    return (isinstance(value, str) and len(value) <= _AGENT_INSERT_ID_MAX_LENGTH and check_exp(value, _numbers)
+            and 0 < int(value) <= _AGENT_INSERT_ID_MAX)
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("path")
