@@ -83,6 +83,14 @@ PolicyParser::PolicyParser(const std::filesystem::path& filename, const int comm
         {
             for (const auto& [key, val] : m_jsonDocument["variables"].items())
             {
+                if (key.empty())
+                {
+                    LoggingHelper::getInstance().log(
+                        LOG_WARNING,
+                        "Ignoring a variable with an empty name (policy file '" + m_filename.string() + "').");
+                    continue;
+                }
+
                 if (val.is_string())
                 {
                     m_variablesMap[key] = val.get<std::string>();
@@ -364,6 +372,12 @@ void PolicyParser::ReplaceVariablesInJson(nlohmann::json& jsonNode)
 
         for (const auto& pair : m_variablesMap)
         {
+            // An empty name matches at every position, so the loop below would never end.
+            if (pair.first.empty())
+            {
+                continue;
+            }
+
             size_t pos = 0;
 
             while ((pos = value.find(pair.first, pos)) != std::string::npos)

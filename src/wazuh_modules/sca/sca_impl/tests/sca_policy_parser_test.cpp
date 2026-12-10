@@ -811,4 +811,44 @@ TEST_F(PolicyParserTest, ListVariableKeepsItsElementsInTheRule)
     EXPECT_EQ(j["checks"][0]["rules"][0], "f:/etc/passwd,/etc/group -> r:^root");
 }
 
+TEST_F(PolicyParserTest, VariableWithEmptyNameAndEmptyValueIsIgnored)
+{
+    CaptureWarningLogs();
+
+    PolicyParser parser("/etc/sca/empty_var.yml", 30, false, PolicyDocument(R"({
+        "variables": {"": "", "$dir": "/etc"},
+        "policy": {"id": "empty_name_empty_value"},
+        "checks": [{"id": "check1", "title": "Empty name", "condition": "all", "rules": ["f:$dir/passwd"]}]
+    })"));
+    nlohmann::json j;
+
+    ASSERT_TRUE(parser.ParsePolicy(j));
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["title"], "Empty name");
+    EXPECT_EQ(j["checks"][0]["rules"][0], "f:/etc/passwd");
+
+    ASSERT_EQ(WarningLogs().size(), 1);
+    EXPECT_EQ(WarningLogs()[0], "Ignoring a variable with an empty name (policy file '/etc/sca/empty_var.yml').");
+}
+
+TEST_F(PolicyParserTest, VariableWithEmptyNameAndNonEmptyValueIsIgnored)
+{
+    CaptureWarningLogs();
+
+    PolicyParser parser("/etc/sca/empty_var.yml", 30, false, PolicyDocument(R"({
+        "variables": {"": "x", "$dir": "/etc"},
+        "policy": {"id": "empty_name_value"},
+        "checks": [{"id": "check1", "title": "Empty name", "condition": "all", "rules": ["f:$dir/passwd"]}]
+    })"));
+    nlohmann::json j;
+
+    ASSERT_TRUE(parser.ParsePolicy(j));
+    ASSERT_EQ(j["checks"].size(), 1);
+    EXPECT_EQ(j["checks"][0]["title"], "Empty name");
+    EXPECT_EQ(j["checks"][0]["rules"][0], "f:/etc/passwd");
+
+    ASSERT_EQ(WarningLogs().size(), 1);
+    EXPECT_EQ(WarningLogs()[0], "Ignoring a variable with an empty name (policy file '/etc/sca/empty_var.yml').");
+}
+
 // NOLINTEND(bugprone-exception-escape)
