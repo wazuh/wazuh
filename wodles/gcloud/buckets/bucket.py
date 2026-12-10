@@ -325,7 +325,6 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 encoding = content_type.get_content_charset('utf-8')
                 # Lines end only at \n, so a \r inside a value does not split its line
                 text = TextIOWrapper(file, encoding=encoding, newline='\n')
-                # Fail on invalid content before anything is sent, as decoding the whole blob did
                 for _ in text:
                     pass
                 text.seek(0)
