@@ -1,0 +1,112 @@
+name: 5.X - Container Security - Unit tests
+
+on:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/5_testunit_container-security.yml" # Defines the build and test selection.
+      - ".github/actions/install_build_deps/**" # Installs the agent build toolchain.
+      - ".github/actions/reinstall_cmake/**" # Selects the CMake version.
+      - ".github/actions/setup-sccache/**" # Configures the compiler cache.
+      - ".github/actions/build_test_flags/**" # Builds the agent with unit tests enabled.
+      - ".github/actions/legacy_unit_tests.sh" # Implements the build invoked by build_test_flags.
+      - "tools/devContainer/reinstall-cmake.sh" # Implements the CMake reinstall.
+      - "src/Makefile" # Configures and builds the agent and its dependencies.
+      - "src/deps.lock.mk" # Pins the external dependencies linked by the tests.
+      - "src/CMakeLists.txt" # Registers the agent modules and configures unit tests.
+      - "src/cmake/**" # Provides CMake helpers used by the agent build.
+      - "src/external/CMakeLists.txt" # Defines wazuhext and other external library targets.
+      - "VERSION.json" # Supplies version metadata to the build.
+      - "tools/get_git_refs.sh" # Resolves refs for make deps.
+      - "src/shared_modules/http-request" # The agent configure traverses this submodule at its pinned commit.
+      - "src/wazuh_modules/CMakeLists.txt" # Registers the Linux container modules.
+      - "src/wazuh_modules/container_baseline/**" # Baseline implementation and tests.
+      - "src/wazuh_modules/container_instances/**" # Container inventory implementation and tests.
+      - "src/shared_modules/container_attribution/**" # Attribution implementation and tests.
+      - "src/shared_modules/ebpf_provider/**" # eBPF provider and contract tests.
+      - "src/shared_modules/container_instances_client/**" # Supplies headers used by the container modules.
+      - "src/shared_modules/common/**" # Supplies shared definitions and the cgroup hierarchy probe.
+      - "src/shared/include/**" # Supplies shared headers to the baseline and inventory modules.
+      - "src/shared_modules/file_helper/**" # Supplies linked FileIO and FilesystemWrapper libraries and test mocks.
+      - "src/data_provider/src/packages/**" # Supplies package parsing headers used by the baseline scanner.
+      - "src/data_provider/src/sharedDefs.h" # Supplies definitions included by the package parsers.
+      - "src/shared_modules/utils/**" # Supplies timeHelper.h and related headers to the baseline scanner.
+      # ...but not the trees utils/CMakeLists.txt leaves out of an agent configure (`if(NOT IS_AGENT)`),
+      # which nothing this lane builds can include.
+      - "!src/shared_modules/utils/tests/**"
+      - "!src/shared_modules/utils/benchmark/**"
+      - "!src/shared_modules/utils/flatbuffers/**"
+      - "!src/**/*.md" # Excludes Markdown documentation.
+      - "!src/**/COPYING" # Excludes license text.
+      - "!src/**/qa/**" # Excludes QA trees outside this unit-test build.
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  container-security:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install build dependencies
+        uses: ./.github/actions/install_build_deps
+        with:
+          target: agent
+
+      - name: Install a compatible CMake
+        uses: ./.github/actions/reinstall_cmake
+      # Compilation cache (issue 38139). Skipped on fork PRs (no credentials).
+      - name: "Configure AWS credentials for the compilation cache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+          role-duration-seconds: 7200
+      - name: "Set up sccache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/setup-sccache
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          region: ${{ secrets.CI_AWS_REGION }}
+          key-prefix: sccache/5.0.0
+
+      - name: Build agent unit tests
+        uses: ./.github/actions/build_test_flags
+        with:
+          target: agent
+
+      # `shell: bash` rather than the runner default (`bash -e`): it adds `-o pipefail`, so a
+      # `ctest -N` that dies after printing a usable listing cannot be laundered into a pass by
+      # the `sed` that follows it.
+      - name: "Check the container-security suites are registered"
+        working-directory: src/build
+        shell: bash
+        run: |
+          expected="cgroup_container_map_test container_baseline_unit_test container_instances_unit_test container_list_refresh_test rt_engine_contract_test"
+          actual=$(ctest -N -L "^(container_attribution|container_baseline|container_instances|ebpf_provider)$" \
+                   | sed -n 's/^ *Test *#[0-9]*: //p' | sort | tr '\n' ' ')
+          if [[ "$actual" != "$expected " ]]; then
+            echo "::error::expected [$expected], ctest selected [$actual]"
+            exit 1
+          fi
+
+      - name: "Run the container-security suites"
+        working-directory: src/build
+        run: ctest --output-on-failure --no-tests=error -L "^(container_attribution|container_baseline|container_instances|ebpf_provider)$"
+
+      - name: "Compilation cache statistics"
+        if: always()
+        run: sccache --show-stats 2>/dev/null | grep -viE "cache location|bucket" || true

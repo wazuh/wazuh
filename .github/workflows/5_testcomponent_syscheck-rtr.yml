@@ -54,6 +54,15 @@ on:
       - "src/shared_modules/dbsync/CMakeLists.txt"
       - "src/shared_modules/dbsync/include/**"
       - "src/shared_modules/dbsync/src/**"
+      # The FIM eBPF suites carry the `syscheckd` label (#42367), so `ctest -L syscheckd` runs
+      # them here. They are built from libfimebpf, which links container_baseline,
+      # container_attribution and rt_engine and includes the container_instances IPC client's
+      # headers (src/syscheckd/src/ebpf/CMakeLists.txt:21-25,54). Without these entries a change
+      # confined to one of those trees could break the 12 suites without firing this workflow.
+      - "src/wazuh_modules/container_baseline/**"
+      - "src/shared_modules/container_attribution/**"
+      - "src/shared_modules/ebpf_provider/**"
+      - "src/shared_modules/container_instances_client/**"
       # Headers the tree includes from the libraries syscheckd_lib links (syscheckd/CMakeLists.txt):
       # src/recovery/recovery.h, src/syscom.c, src/syscheck.c, include/syscheck.h
       - "src/shared_modules/sync_protocol/include/**"

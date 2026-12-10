@@ -257,6 +257,17 @@ def runCoverage(moduleName, target="agent"):
     excludePatterns = ["*/tests/*"]
     if moduleName == "shared_modules/sync_protocol":
         excludePatterns.append("*inventorySync_generated*")
+    # The FIM eBPF suites carry the `syscheckd` label so `ctest -L syscheckd` runs them
+    # (#42367), but this module's 80/80 thresholds were calibrated against the FIM database
+    # code alone. Counting src/ebpf/ here would add ~2400 lines the gate never measured and
+    # fail the lane for reasons unrelated to the change under review. runCppCheck excludes the
+    # same tree, for the same "not what this check is about" reason.
+    #
+    # Not on winagent: syscheckd/CMakeLists.txt builds src/ebpf only on Linux, so there the
+    # pattern would match nothing, and lcov 2.x fails the capture with
+    # "ERROR: 'exclude' pattern ... is unused" (exit 25) rather than ignoring it.
+    if moduleName == "syscheckd" and target != "winagent":
+        excludePatterns.append("*/src/ebpf/*")
 
     excludeArgs = " ".join('--exclude="{}"'.format(pattern) for pattern in excludePatterns) if excludePatterns else ""
 
