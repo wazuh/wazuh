@@ -228,7 +228,9 @@ leaves that output out, keeps the other outputs of the space working, and logs
 `Local output of space '<space>' not loaded, the events of that space are not sent to it until its file is fixed and the manager restarted: Error building Output <name>: …`
 in `logs/wazuh-manager.log`. When no output of the space is left, the space is reported as `failed` instead, with
 `[CM::Sync] Failed to sync namespace in route for space '<space>': … No output of the policy could be built: …`,
-and its events are discarded. In both cases fix the file and restart the manager. After adding or changing an
+and its events are discarded. In both cases fix the file and restart the manager. A space whose outputs are all
+`enabled: false` is not an error; the engine logs
+`Space '<space>' has no enabled output: its events are processed and sent nowhere` as a WARNING. After adding or changing an
 output file, look for those lines:
 
 ```yaml

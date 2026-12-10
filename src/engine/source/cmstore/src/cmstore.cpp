@@ -92,6 +92,11 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
             return std::nullopt;
         }
 
+        if (deniedToReader(outputsPath, true))
+        {
+            return fmt::format("Outputs directory '{}' cannot be read by the manager's user", outputsPath.string());
+        }
+
         for (const auto& dir : std::filesystem::directory_iterator(outputsPath))
         {
             if (!dir.is_directory())
@@ -99,7 +104,7 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
                 continue;
             }
 
-            if (deniedToReader(outputsPath, true) || deniedToReader(dir.path(), true))
+            if (deniedToReader(dir.path(), true))
             {
                 return fmt::format("Outputs directory '{}' cannot be read by the manager's user", dir.path().string());
             }

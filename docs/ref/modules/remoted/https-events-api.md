@@ -285,7 +285,8 @@ Notes:
   leaves that agent out and loads every other one. The agent stays registered meanwhile: the line is
   kept when `wazuh-manager-authd` rewrites the file (moved to its end), the agent keeps its row in the
   manager's database, and neither its id nor its name is given to another agent (an insertion that
-  asks for either is refused as a duplicate). To fix it, **stop the manager on the master**, correct the
+  asks for either is refused as a duplicate). It can be deleted like any other agent
+  (`DELETE /agents`), which also removes its line. To fix it instead, **stop the manager on the master**, correct the
   line and start the manager again: `wazuh-manager-authd` rewrites `client.keys` from memory, so a
   correction made while it runs is lost. `client.keys` is replicated by the cluster, so the workers
   follow. An agent that was refused for longer than its retry window may need a restart to connect

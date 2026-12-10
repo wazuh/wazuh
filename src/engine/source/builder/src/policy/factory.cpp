@@ -328,6 +328,11 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         {
             throw std::runtime_error(fmt::format("No output of the policy could be built: {}", failures.front()));
         }
+        if (failures.empty() && (outputsIt == builtAssets.end() || outputsIt->second.assets.empty()))
+        {
+            LOG_WARNING("Space '{}' has no enabled output: its events are processed and sent nowhere",
+                        policy.getOriginSpace());
+        }
         for (const auto& failure : failures)
         {
             LOG_ERROR("Local output of space '{}' not loaded, the events of that space are not sent to it "

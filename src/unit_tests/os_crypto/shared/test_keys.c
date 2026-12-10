@@ -855,6 +855,20 @@ void test_OS_UpdateKeys_skips_an_entry_with_an_invalid_address(void **state)
     assert_int_equal(OS_IsSkippedKey(&keys, "003", "!agent3"), 0);
     assert_int_equal(OS_IsSkippedKey(&keys, NULL, NULL), 0);
 
+    /* Deleting it takes its line away and hands back what the line said; a loaded or a removed entry
+     * is not this function's */
+    char name[32];
+    char ip[32];
+
+    assert_int_equal(OS_DeleteSkippedKey(&keys, "001", 1, name, sizeof(name), ip, sizeof(ip)), -1);
+    assert_int_equal(OS_DeleteSkippedKey(&keys, "003", 1, name, sizeof(name), ip, sizeof(ip)), -1);
+    assert_int_equal(OS_DeleteSkippedKey(&keys, "002", 1, name, sizeof(name), ip, sizeof(ip)), 0);
+    assert_string_equal(name, "agent2");
+    assert_string_equal(ip, "not-an-address");
+    assert_int_equal(keys.removed_keys_size, 1);
+    assert_string_equal(keys.removed_keys[0], "003 !agent3 any key3");
+    assert_int_equal(OS_IsSkippedKey(&keys, "002", "agent2"), 0);
+
     OS_FreeKeys(&keys);
 }
 

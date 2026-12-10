@@ -660,6 +660,51 @@ int OS_IsSkippedKey(const keystore *keys, const char *id, const char *name)
     return 0;
 }
 
+int OS_DeleteSkippedKey(keystore *keys, const char *id, int purge, char *name, size_t name_size, char *ip, size_t ip_size)
+{
+    const size_t id_len = strlen(id);
+    size_t i;
+
+    for (i = 0; i < keys->removed_keys_size; i++) {
+        char *line = keys->removed_keys[i];
+        const char *line_name = line + id_len + 1;
+        const char *line_ip;
+        const char *line_key;
+
+        if (strncmp(line, id, id_len) != 0 || line[id_len] != ' ' || *line_name == '#' || *line_name == '!') {
+            continue;
+        }
+
+        line_ip = strchr(line_name, ' ');
+        line_key = line_ip ? strchr(line_ip + 1, ' ') : NULL;
+        if (!line_key) {
+            continue;
+        }
+
+        snprintf(name, name_size, "%.*s", (int)(line_ip - line_name), line_name);
+        snprintf(ip, ip_size, "%.*s", (int)(line_key - line_ip - 1), line_ip + 1);
+
+        if (keys->flags.save_removed && !purge) {
+            /* Kept as any other removed entry: "id !name ip key" */
+            char *removed;
+
+            os_calloc(strlen(line) + 2, sizeof(char), removed);
+            snprintf(removed, strlen(line) + 2, "%s !%s", id, line_name);
+            keys->removed_keys[i] = removed;
+        } else {
+            keys->removed_keys_size--;
+            memmove(&keys->removed_keys[i], &keys->removed_keys[i + 1],
+                    (keys->removed_keys_size - i) * sizeof(char *));
+        }
+
+        memset_secure(line, '\0', strlen(line));
+        free(line);
+        return 0;
+    }
+
+    return -1;
+}
+
 int OS_IsAllowedID(keystore *keys, const char *id)
 {
     keyentry *entry;
