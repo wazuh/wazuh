@@ -34,6 +34,7 @@ private:
     std::string m_indexName;
     std::atomic<bool> m_indexerInitialized = false;
     std::function<void(const std::string&)> m_initTemplateCallback = {};
+    std::function<std::pair<int, std::string>(const std::string&)> m_initTemplateResponseCallback = {};
     std::function<void(const std::string&)> m_initIndexCallback = {};
     std::function<void(const std::string&)> m_publishCallback = {};
     std::function<std::string(const std::string&)> m_publishResponseCallback = {};
@@ -172,6 +173,17 @@ public:
     }
 
     /**
+     * @brief Sets the init template response callback, used to answer the template creation with a custom HTTP status
+     * code and body. Without it, the template creation answers 200.
+     *
+     * @param callback New callback, returning the status code and body.
+     */
+    void setInitTemplateResponseCallback(std::function<std::pair<int, std::string>(const std::string&)> callback)
+    {
+        m_initTemplateResponseCallback = std::move(callback);
+    }
+
+    /**
      * @brief Sets the search callback.
      *
      * @param callback New callback.
@@ -265,6 +277,13 @@ public:
                              if (m_initTemplateCallback)
                              {
                                  m_initTemplateCallback(req.body);
+                             }
+                             if (m_initTemplateResponseCallback)
+                             {
+                                 const auto [status, body] = m_initTemplateResponseCallback(req.body);
+                                 res.status = status;
+                                 res.set_content(body, "application/json");
+                                 return;
                              }
                              res.status = 200;
                              res.set_content("Template initialized", "text/plain");

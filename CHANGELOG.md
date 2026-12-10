@@ -36,6 +36,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the pre-decoder reading past the end of a syslog line that ends at the closing bracket of its `[ID n facility.severity]` tag, and dropping the first character of the log when no space follows the tag. ([#42158](https://github.com/wazuh/wazuh/pull/42158))
 - Fixed the inventory indices losing part of an agent's inventory when the local mirror of the cluster node serving the agent lacked items that its wazuh-db held. The node no longer deletes the documents of those items when it reconciles the index with its mirror, and if they are still missing at the next synchronization of the agent, it asks the agent to send that inventory again. ([#41973](https://github.com/wazuh/wazuh/pull/41973))
 - Fixed the vulnerability scanner ordering Python package development releases such as `2.0.dev3` after the final release `2.0` and after its pre-releases, which reported a development version as not affected by a vulnerability fixed in that final release. ([#42249](https://github.com/wazuh/wazuh/pull/42249))
+- Fixed Vulnerability Detection failing to migrate its `wazuh-states-vulnerabilities-*` index on every start, and losing the index documents, when the indexer held the template of another index name, as left by a hostname or cluster name change or by another manager sharing the indexer. The module template now targets only its own index, at priority 10. ([#41944](https://github.com/wazuh/wazuh/pull/41944))
 
 #### Changed
 

@@ -69,6 +69,9 @@ constexpr auto SYNC_QUEUE_LIMIT = 4096;
 // Abuse control
 constexpr auto MINIMAL_SYNC_TIME {30}; // In minutes
 
+// Above the priority 1 every Wazuh states template uses.
+constexpr auto EXCLUSIVE_TEMPLATE_PRIORITY {10};
+
 static std::mutex G_CREDENTIAL_MUTEX;
 
 static void mergeCaRootCertificates(const std::vector<std::string>& filePaths, std::string& caRootCertificate)
@@ -1025,10 +1028,27 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
             return; // Silently continue, don't throw
         }
 
-        // Special case: Template priority conflict - SILENCE (cleanup issue)
+        // Special case: Template priority conflict - reported, the start goes on.
         if (statusCode == HTTP_BAD_REQUEST && isTemplatePriorityConflict(errorBody))
         {
-            return; // Silently continue, cleanup will handle it
+            std::string type, reason;
+            if (nlohmann::json::accept(errorBody))
+            {
+                extractErrorInfo(errorBody, type, reason);
+            }
+            sanitizeLogText(reason);
+            constexpr auto MESSAGE {
+                "Index template '%s_template' was rejected: %s. Another template with the same priority matches "
+                "index '%s'."};
+            if (m_exclusiveTemplate)
+            {
+                logWarn(IC_NAME, MESSAGE, m_indexName.c_str(), reason.c_str(), m_indexName.c_str());
+            }
+            else
+            {
+                logDebug2(IC_NAME, MESSAGE, m_indexName.c_str(), reason.c_str(), m_indexName.c_str());
+            }
+            return;
         }
 
         // Extract error info once for all 4xx cases
@@ -1199,6 +1219,14 @@ IndexerConnector::IndexerConnector(
         throw std::runtime_error("Could not open template file: " + templatePath);
     }
     nlohmann::json templateData = nlohmann::json::parse(templateFile);
+
+    // An exclusive template applies only to this index, over any wildcard template of another index name.
+    m_exclusiveTemplate = config.contains("exclusive_template") && config.at("exclusive_template").get<bool>();
+    if (m_exclusiveTemplate)
+    {
+        templateData["index_patterns"] = nlohmann::json::array({m_indexName});
+        templateData["priority"] = EXCLUSIVE_TEMPLATE_PRIORITY;
+    }
 
     // Read add mappings file.
     nlohmann::json updateMappingsData = nlohmann::json::object();
