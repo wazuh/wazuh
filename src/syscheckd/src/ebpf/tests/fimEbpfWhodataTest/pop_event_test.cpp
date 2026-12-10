@@ -4,6 +4,10 @@
 #include "ebpf_whodata.h"
 #include <bounded_queue.hpp>
 #include <iostream>
+#include <string>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
 
 
 
@@ -156,6 +160,43 @@ TEST_F(PopEventsTest, EbpfPopValidLoginUidSetsAuditAttribution)
     {
         EXPECT_STREQ(w_evt->audit_uid, "1000");
         EXPECT_STREQ(w_evt->audit_name, "mock_user");
+    });
+}
+
+/* The engine reports the kernel's encoded s_dev (major << 20 | minor), but FIM
+ * stores statbuf->st_dev and joins on (inode, device), so the two have to agree.
+ * These pin the translation, not the encoding of any particular filesystem. */
+TEST_F(PopEventsTest, EbpfPopReportsTheDeviceOfTheFilesystemThePathIsOn)
+{
+    const std::string path = "/tmp/pop_event_dev_test";
+    struct stat parent {};
+    ASSERT_EQ(stat("/tmp", &parent), 0);
+
+    pop_one_event_with([&path](dynamic_file_event & event)
+    {
+        event.filename = path;
+        /* Deliberately not the real device: the kernel value must be ignored
+         * while the parent directory can be stat()ed. */
+        event.dev = 0xdeadbeef;
+    },
+    [&parent](whodata_evt * w_evt)
+    {
+        EXPECT_STREQ(w_evt->dev, std::to_string(parent.st_dev).c_str());
+    });
+}
+
+TEST_F(PopEventsTest, EbpfPopDecodesTheKernelDeviceWhenTheParentIsGone)
+{
+    /* An unlink leaves the file gone but its parent present, so the fallback
+     * needs a path whose parent cannot be stat()ed either. */
+    pop_one_event_with([](dynamic_file_event & event)
+    {
+        event.filename = "/nonexistent-pop-event-dir/file";
+        event.dev = (8u << 20) | 1u;
+    },
+    [](whodata_evt * w_evt)
+    {
+        EXPECT_STREQ(w_evt->dev, std::to_string(makedev(8, 1)).c_str());
     });
 }
 
