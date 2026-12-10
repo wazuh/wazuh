@@ -1043,6 +1043,15 @@ again:
         goto fail;
     }
 
+    /* Nor the id of an agent whose client.keys line was left out for its address: that agent is still
+     * registered, and its state would be purged as the new owner's. */
+    if (id && OS_IsSkippedKey(&keys, id, NULL)) {
+        mwarn("Duplicate ID '%s', rejecting the insertion: it belongs to an agent registered with an address "
+              "that is not valid. Fix or remove its line in the keys file first.", id);
+        ierror = EDUPID;
+        goto fail;
+    }
+
     /* The address in the form it is registered in: the IP tree is keyed by the bare address, so a host
      * written "/32", "/128" or "/255.255.255.255" has to be looked up (and stored, and answered) without
      * its mask, or it would land next to the agent already there. */
@@ -1427,9 +1436,27 @@ cJSON* local_remove(const char *id, int purge) {
 
     w_mutex_lock(&mutex_keys);
 
-    if (index = OS_IsAllowedID(&keys, id), index < 0) {
+    if (index = OS_IsAllowedID(&keys, id), index < 0 && !OS_IsSkippedKey(&keys, id, NULL)) {
         mdebug1("Error %d: %s.", ERRORS[ENOAGENT].code, ERRORS[ENOAGENT].message);
         response = local_create_error_response(ERRORS[ENOAGENT].code, ERRORS[ENOAGENT].message);
+    } else if (index < 0 && purge_backlog_full()) {
+        mwarn("Error %d: %s.", ERRORS[EDELETEBACKLOG].code, ERRORS[EDELETEBACKLOG].message);
+        response = local_create_error_response(ERRORS[EDELETEBACKLOG].code, ERRORS[EDELETEBACKLOG].message);
+    } else if (index < 0) {
+        /* An agent whose client.keys line was left out for its address: it is not in the key store, yet
+         * it is registered, listed and holds state, so it is deleted like any other. Its line goes and
+         * the same removal is queued, built from what the line says. */
+        char name[OS_SIZE_512] = "";
+        char ip[OS_SIZE_512] = "";
+        os_ip skipped_ip = { .ip = ip };
+        keyentry skipped = { .id = (char *)id, .name = name, .ip = &skipped_ip };
+
+        OS_DeleteSkippedKey(&keys, id, purge, name, sizeof(name), ip, sizeof(ip));
+        minfo("Agent '%s' (%s) deleted (requested locally)", id, name);
+        add_remove(&skipped);
+        write_pending = 1;
+        w_cond_signal(&cond_pending);
+        response = local_create_agent_delete_response();
     } else if (purge_backlog_full()) {
         /* PHASE 0, and it has to be here rather than anywhere later.
          *

@@ -1457,6 +1457,55 @@ static void test_local_add_stores_a_caller_supplied_id_in_its_canonical_spelling
     cJSON_Delete(response);
 }
 
+/* An agent whose client.keys line was left out for its address is still registered: its id and its name
+ * stay taken, and it is deleted like any other, the removal queued with what its line says. */
+static void test_a_skipped_agent_keeps_its_id_and_name_and_can_be_deleted(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG1();
+    EXPECT_LOG_DEBUG2();
+    EXPECT_LOG_WARN();
+
+    free_keynode_queue(&queue_remove);
+    remove_tail = &queue_remove;
+
+    // An id no earlier test of the group was given: the agent is only in the skipped line
+    assert_int_equal(OS_IsAllowedID(&keys, "88888"), -1);
+
+    os_realloc(keys.removed_keys, (keys.removed_keys_size + 1) * sizeof(char *), keys.removed_keys);
+    os_strdup("88888 skipped-agent 300.1.1.1 2b7e151628aed2a6abf7158809cf4f3c2b7e151628aed2a6abf7158809cf4f3c",
+              keys.removed_keys[keys.removed_keys_size]);
+    keys.removed_keys_size++;
+
+    expect_string(__wrap_manager_task_agent_status, agent_id, "88888");
+    will_return(__wrap_manager_task_agent_status, MANAGER_TASK_STATUS_NONE);
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"other-agent\",\"ip\":\"any\",\"id\":\"88888\"}}");
+    assert_int_equal(response_error(response), 9012);
+    cJSON_Delete(response);
+
+    response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"skipped-agent\",\"ip\":\"any\"}}");
+    assert_int_equal(response_error(response), 9008);
+    cJSON_Delete(response);
+    assert_int_equal(OS_IsSkippedKey(&keys, "88888", "skipped-agent"), 1);
+    assert_null(queue_remove);
+
+    response = dispatch("{\"function\":\"remove\",\"arguments\":{\"id\":\"88888\",\"purge\":true}}");
+    assert_int_equal(response_error(response), 0);
+    cJSON_Delete(response);
+    assert_int_equal(OS_IsSkippedKey(&keys, "88888", NULL), 0);
+    assert_non_null(queue_remove);
+    assert_string_equal(queue_remove->id, "88888");
+    assert_string_equal(queue_remove->name, "skipped-agent");
+    assert_string_equal(queue_remove->ip, "300.1.1.1");
+
+    response = dispatch("{\"function\":\"remove\",\"arguments\":{\"id\":\"88888\",\"purge\":true}}");
+    assert_int_equal(response_error(response), 9011);
+    cJSON_Delete(response);
+
+    free_keynode_queue(&queue_remove);
+    remove_tail = &queue_remove;
+}
+
 static void test_local_add_returns_and_queues_a_reenroll_secret(void **state) {
     (void)state;
     EXPECT_LOG_INFO();
@@ -2956,6 +3005,7 @@ int main(void) {
         cmocka_unit_test(test_reenroll_malformed_or_with_token_id_9027),
         cmocka_unit_test(test_reenroll_on_worker_forwards_kid_and_bearer),
         cmocka_unit_test(test_local_dispatch_unknown_function_is_9003),
+        cmocka_unit_test(test_a_skipped_agent_keeps_its_id_and_name_and_can_be_deleted),
     };
     int failed = cmocka_run_group_tests(tests, NULL, NULL);
     failed += cmocka_run_group_tests(token_tests, setup_token_env, teardown_token_env);

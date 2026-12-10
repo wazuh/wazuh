@@ -278,14 +278,20 @@ Notes:
   as `fe80::1`, and vice versa. The zone names a local interface, not the address being compared.
 - A line whose `ip` column is not a valid address or range is **skipped** by the HTTPS listener, with a
   warning naming the line number, and that agent is then treated as unknown. The rest of the file still
-  loads. **While the legacy channel is enabled** (what the installer writes), the same line is fatal:
-  the legacy key loader accepts no such address, an IPv6 address with a zone id included, and
-  `wazuh-manager-remoted` exits with `CRITICAL: (1237): Invalid ip address: '<value>'.` at its next key
-  reload and at every later start, closing ports 1514 and 1517. `client.keys` is replicated by the
-  cluster, so every node follows (on a worker `wazuh-manager-modulesd` exits with the same message), and
-  `wazuh-manager-control check` does not detect the line. Remove or correct the line on every node and
-  restart the manager. Enrollment and the Server API refuse such an address, so only a hand-edited or
-  restored file carries one.
+  loads. The legacy key loader, which serves the legacy channel, `wazuh-manager-authd` and
+  `wazuh-manager-modulesd`, does the same with a line whose address it does not accept (an IPv6 address
+  with a zone id included): it logs
+  `WARNING: … client.keys line <n>: the address '<value>' registered for agent '<id>' is not a valid address or range; the agent is ignored until it is fixed.`,
+  leaves that agent out and loads every other one. The agent stays registered meanwhile: the line is
+  kept when `wazuh-manager-authd` rewrites the file (moved to its end), the agent keeps its row in the
+  manager's database, and neither its id nor its name is given to another agent (an insertion that
+  asks for either is refused as a duplicate). It can be deleted like any other agent
+  (`DELETE /agents`), which also removes its line. To fix it instead, **stop the manager on the master**, correct the
+  line and start the manager again: `wazuh-manager-authd` rewrites `client.keys` from memory, so a
+  correction made while it runs is lost. `client.keys` is replicated by the cluster, so the workers
+  follow. An agent that was refused for longer than its retry window may need a restart to connect
+  again. Enrollment and the
+  Server API refuse such an address, so only a hand-edited or restored file carries one.
 - The peer address is **not** part of the token. A NAT rewrite between agent and manager therefore
   does not invalidate it; the address gates authorization on top of authentication, it is not part
   of it.
@@ -646,10 +652,9 @@ Two more, about a registered address that no longer matches:
   90-second window as everything above.
 - **`client.keys line N: the address '<value>' registered for agent M is not a valid address or
   range`** (WARNING) means that line was skipped, so that agent is now treated as unknown. Fix the
-  column or re-enroll the agent. Not throttled: logged once per offending line each time
-  `client.keys` is (re)loaded. With the legacy channel enabled it is followed by `CRITICAL: (1237):
-  Invalid ip address` and `wazuh-manager-remoted` exits (see
-  [the `ip` column rules](#registered-address-ip-column)).
+  column, or delete the agent and enroll it again: while the line is there its id and its name stay taken. Not throttled: logged once per offending line each time
+  `client.keys` is (re)loaded. The legacy key loader logs its own line for an address it does not
+  accept (see [the `ip` column rules](#registered-address-ip-column)).
 
 Seven more that are not about tuning:
 

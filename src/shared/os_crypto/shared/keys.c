@@ -116,6 +116,14 @@ int OS_AddKey(keystore *keys, const char *id, const char *name, const char *ip, 
     char *tmp_str;
     char _finalstr[KEYSIZE];
     char ip_key[IPSIZE + 1];
+    os_ip *agent_ip;
+
+    /* Agent IP: checked before the key store is touched, so that an invalid one leaves it as it was */
+    os_calloc(1, sizeof(os_ip), agent_ip);
+    if (OS_IsValidIP(ip, agent_ip) == 0) {
+        w_free_os_ip(agent_ip);
+        return OS_INVALID;
+    }
 
     /* Allocate for the whole structure */
     keys->keyentries = (keyentry **)realloc(keys->keyentries,
@@ -134,10 +142,7 @@ int OS_AddKey(keystore *keys, const char *id, const char *name, const char *ip, 
                keys->keyentries[keys->keysize]);
 
     /* Agent IP */
-    os_calloc(1, sizeof(os_ip), keys->keyentries[keys->keysize]->ip);
-    if (OS_IsValidIP(ip, keys->keyentries[keys->keysize]->ip) == 0) {
-        merror_exit(INVALID_IP, ip);
-    }
+    keys->keyentries[keys->keysize]->ip = agent_ip;
 
     /* We need to remove the "/" from the CIDR */
     if ((tmp_str = strchr(keys->keyentries[keys->keysize]->ip->ip, '/')) != NULL) {
@@ -268,6 +273,7 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
     char key[KEYSIZE + 1];
     char *end;
     int id_number;
+    unsigned int line_number = 0;
 
     /* Initialize hashes */
     keys->keytree_id = rbtree_init();
@@ -299,6 +305,11 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
         while (fgets(buffer, OS_BUFFER_SIZE, fp) != NULL) {
             char *tmp_str;
             char *valid_str;
+            char *name_start;
+            char *ip_start;
+            char *key_start;
+
+            line_number++;
 
             if ((buffer[0] == '#') || (buffer[0] == ' ')) {
                 continue;
@@ -356,6 +367,7 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             *tmp_str = '\0';
             tmp_str++;
+            name_start = valid_str;
             strncpy(name, valid_str, KEYSIZE - 1);
 
             /* Get IP address */
@@ -368,6 +380,8 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             *tmp_str = '\0';
             tmp_str++;
+            ip_start = valid_str;
+            key_start = tmp_str;
             strncpy(ip, valid_str, KEYSIZE - 1);
 
             /* Get key */
@@ -379,8 +393,20 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             strncpy(key, valid_str, KEYSIZE - 1);
 
-            /* Generate the key hash */
-            OS_AddKey(keys, id, name, ip, key, 0);
+            /* Generate the key hash. An address that does not parse leaves the entry out instead of
+             * stopping the daemon: the agent is not known until the line is fixed, and every other
+             * agent keeps working. The line itself is kept as it is, whatever save_removed says: a
+             * later rewrite of the file must not lose it, and it is what tells a skipped agent from
+             * one that is not registered. */
+            if (OS_AddKey(keys, id, name, ip, key, 0) < 0) {
+                mwarn("%s line %u: the address '%s' registered for agent '%s' is not a valid address or range; "
+                      "the agent is ignored until it is fixed.", KEYS_FILE, line_number, ip, id);
+
+                name_start[-1] = ' ';
+                ip_start[-1] = ' ';
+                key_start[-1] = ' ';
+                save_removed_key(keys, buffer);
+            }
 
             /* Clear the memory */
             __memclear(id, name, ip, key, KEYSIZE + 1);
@@ -604,6 +630,80 @@ int OS_IsAllowedName(const keystore *keys, const char *name)
     }
 
     return (-1);
+}
+
+int OS_IsSkippedKey(const keystore *keys, const char *id, const char *name)
+{
+    size_t i;
+
+    /* Left-out entries are kept, as written, with the removed ones: "id name ip key", where a removed
+     * entry has a name starting with '#' or '!' */
+    for (i = 0; i < keys->removed_keys_size; i++) {
+        const char *line = keys->removed_keys[i];
+        const char *line_name = strchr(line, ' ');
+        const char *name_end;
+
+        if (!line_name || *++line_name == '#' || *line_name == '!') {
+            continue;
+        }
+
+        if (id && strlen(id) == (size_t)(line_name - 1 - line) && strncmp(line, id, strlen(id)) == 0) {
+            return 1;
+        }
+
+        name_end = strchr(line_name, ' ');
+        if (name && name_end && strlen(name) == (size_t)(name_end - line_name) &&
+            strncmp(line_name, name, strlen(name)) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+int OS_DeleteSkippedKey(keystore *keys, const char *id, int purge, char *name, size_t name_size, char *ip, size_t ip_size)
+{
+    const size_t id_len = strlen(id);
+    size_t i;
+
+    for (i = 0; i < keys->removed_keys_size; i++) {
+        char *line = keys->removed_keys[i];
+        const char *line_name = line + id_len + 1;
+        const char *line_ip;
+        const char *line_key;
+
+        if (strncmp(line, id, id_len) != 0 || line[id_len] != ' ' || *line_name == '#' || *line_name == '!') {
+            continue;
+        }
+
+        line_ip = strchr(line_name, ' ');
+        line_key = line_ip ? strchr(line_ip + 1, ' ') : NULL;
+        if (!line_key) {
+            continue;
+        }
+
+        snprintf(name, name_size, "%.*s", (int)(line_ip - line_name), line_name);
+        snprintf(ip, ip_size, "%.*s", (int)(line_key - line_ip - 1), line_ip + 1);
+
+        if (keys->flags.save_removed && !purge) {
+            /* Kept as any other removed entry: "id !name ip key" */
+            char *removed;
+
+            os_calloc(strlen(line) + 2, sizeof(char), removed);
+            snprintf(removed, strlen(line) + 2, "%s !%s", id, line_name);
+            keys->removed_keys[i] = removed;
+        } else {
+            keys->removed_keys_size--;
+            memmove(&keys->removed_keys[i], &keys->removed_keys[i + 1],
+                    (keys->removed_keys_size - i) * sizeof(char *));
+        }
+
+        memset_secure(line, '\0', strlen(line));
+        free(line);
+        return 0;
+    }
+
+    return -1;
 }
 
 int OS_IsAllowedID(keystore *keys, const char *id)

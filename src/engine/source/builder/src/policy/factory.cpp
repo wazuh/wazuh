@@ -8,6 +8,8 @@
 
 #include <fmt/format.h>
 
+#include <base/logging.hpp>
+
 #include <fastmetrics/registry.hpp>
 #include <store/utils.hpp>
 
@@ -100,7 +102,18 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
     {
         auto assetName = syntax::asset::getAssetName(assetData);
 
-        if (!syntax::asset::isEnabledResource(assetData))
+        bool enabled = false;
+        try
+        {
+            enabled = syntax::asset::isEnabledResource(assetData);
+        }
+        catch (const std::exception& e)
+        {
+            // Name the asset: this error is all the log says about why the policy did not build
+            throw std::runtime_error(
+                fmt::format("Error building {} {}{}: {}", assetType, assetName, contextInfo, e.what()));
+        }
+        if (!enabled)
         {
             return;
         }
@@ -296,6 +309,14 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         for (const auto& output : outputsForSpace)
         {
             buildAndStoreAsset(output, "", AssetPipelineStage::OUTPUTS_TREE, "Output");
+        }
+
+        // Not a failure, the outputs may all be disabled on purpose, but the space then delivers nothing
+        const auto outputsIt = builtAssets.find(AssetPipelineStage::OUTPUTS_TREE);
+        if (outputsIt == builtAssets.end() || outputsIt->second.assets.empty())
+        {
+            LOG_WARNING("Space '{}' has no enabled output: its events are processed and sent nowhere",
+                        policy.getOriginSpace());
         }
     }
 

@@ -5,6 +5,8 @@
 #include <memory>
 #include <string>
 
+#include <unistd.h>
+
 #include <base/logging.hpp>
 #include <base/name.hpp>
 #include <base/utils/generator.hpp>
@@ -105,9 +107,9 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
 
     std::ofstream outputFile(m_outputs / "default" / "stdout.yml");
     ASSERT_TRUE(outputFile.is_open());
-    outputFile << "name: output/stdout\n";
+    outputFile << "name: output/stdout/0\n";
     outputFile << "enabled: true\n";
-    outputFile << "batch: 5\n";
+    outputFile << "metadata:\n  batch: 5\n";
     outputFile.close();
 
     cm::store::CMStoreNS store {cm::store::NamespaceId("test"), m_root, m_outputs};
@@ -116,11 +118,11 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
     ASSERT_EQ(outputs.size(), 1u);
     std::string name;
     EXPECT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
-    EXPECT_EQ(name, "output/stdout");
+    EXPECT_EQ(name, "output/stdout/0");
     ASSERT_TRUE(outputs[0].getBool("/enabled").has_value());
     EXPECT_TRUE(outputs[0].getBool("/enabled").value());
-    ASSERT_TRUE(outputs[0].getInt("/batch").has_value());
-    EXPECT_EQ(outputs[0].getInt("/batch").value(), 5);
+    ASSERT_TRUE(outputs[0].getInt("/metadata/batch").has_value());
+    EXPECT_EQ(outputs[0].getInt("/metadata/batch").value(), 5);
 }
 
 namespace
@@ -942,6 +944,217 @@ TEST_F(CMStoreNSTest, GetOutputsForSpaceEmptyKeyFallsBackToDefault)
     auto store = makeStore();
     const auto outputs = store->getOutputsForSpace("");
     ASSERT_EQ(outputs.size(), 1U);
+}
+
+// ======================== Local outputs reader and check ========================
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsPutsNameFirstAndKeepsEveryKey)
+{
+    writeFile(outputsPath() / "default" / "reordered.yml",
+              "outputs:\n  - file: alerts\nenabled: true\ncheck: exists($a)\nmetadata:\n  title: t\n"
+              "parents:\n  - output/p/0\nname: output/reordered/0\n");
+    writeFile(outputsPath() / "default" / "notes.txt", "not an output");
+
+    const auto outputs = cm::store::readLocalOutputs(outputsPath() / "default");
+    ASSERT_EQ(outputs.size(), 1U);
+    const auto fields = outputs[0].getFields();
+    ASSERT_TRUE(fields.has_value());
+    ASSERT_EQ(fields->size(), 6U);
+    EXPECT_EQ(fields->at(0), "name");
+    EXPECT_EQ(fields->at(1), "parents");
+    EXPECT_EQ(fields->at(2), "check");
+    EXPECT_EQ(fields->at(3), "outputs");
+    std::string name;
+    ASSERT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
+    EXPECT_EQ(name, "output/reordered/0");
+    EXPECT_TRUE(outputs[0].getBool("/enabled").value_or(false));
+    EXPECT_TRUE(outputs[0].exists("/metadata/title"));
+    EXPECT_TRUE(outputs[0].isArray("/outputs"));
+}
+
+TEST_F(CMStoreNSTest, GetOutputsForSpaceAppliesTheReaderRules)
+{
+    const auto file = outputsPath() / "default" / "no-enabled.yml";
+    writeFile(file, "name: output/no-enabled/0\noutputs:\n  - file: alerts\n");
+
+    auto store = makeStore();
+    try
+    {
+        (void)store->getOutputsForSpace("standard");
+        FAIL() << "an output file without 'enabled' was accepted";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        EXPECT_NE(std::string(e.what()).find("/enabled"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesNameThatIsNotAnOutputName)
+{
+    for (const auto& name : {"notaname", "decoder/x/0", "output/x", "[1, 2]"})
+    {
+        const auto file = outputsPath() / "default" / "bad-name.yml";
+        writeFile(file, fmt::format("name: {}\nenabled: true\n", name));
+
+        try
+        {
+            (void)cm::store::readLocalOutputs(outputsPath() / "default");
+            FAIL() << "accepted name: " << name;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesKeyAnOutputDoesNotHave)
+{
+    for (const auto& key : {"foo: bar", "output:\n  - file: alerts", "normalize:\n  - map:\n      - a: b"})
+    {
+        const auto file = outputsPath() / "default" / "unknown-key.yml";
+        writeFile(file, fmt::format("name: output/unknown-key/0\nenabled: true\n{}\n", key));
+
+        try
+        {
+            (void)cm::store::readLocalOutputs(outputsPath() / "default");
+            FAIL() << "accepted key: " << key;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+            EXPECT_NE(std::string(e.what()).find("unknown key '"), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesTwoFilesWithTheSameName)
+{
+    writeOutputFile(outputsPath() / "default" / "one.yml", "output/same/0");
+    writeOutputFile(outputsPath() / "default" / "two.yaml", "output/same/0");
+
+    try
+    {
+        (void)cm::store::readLocalOutputs(outputsPath() / "default");
+        FAIL() << "two files defining the same output were accepted";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("define the same output 'output/same/0'"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsLoadableFiles)
+{
+    std::filesystem::create_directories(outputsPath() / "standard");
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    writeOutputFile(outputsPath() / "standard" / "space-output.yaml", "output/standard/0");
+    writeFile(outputsPath() / "default" / "notes.txt", "not an output");
+
+    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath()), std::nullopt);
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesPathTheStoreRefuses)
+{
+    auto error = cm::store::checkOutputFiles(outputsPath() / "missing");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is not an absolute path to a directory"), std::string::npos) << *error;
+
+    error = cm::store::checkOutputFiles("relative/outputs");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is not an absolute path to a directory"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRequiresTheDefaultDirectory)
+{
+    std::filesystem::remove_all(outputsPath() / "default");
+    writeOutputFile(outputsPath() / "standard" / "space-output.yml", "output/standard/0");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find((outputsPath() / "default").string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("does not exist"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutEnabled)
+{
+    const auto file = outputsPath() / "standard" / "no-enabled.yml";
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    writeFile(file, "name: output/no-enabled/0\noutputs:\n  - file: alerts\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("/enabled"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEnabledThatIsNotBoolean)
+{
+    writeFile(outputsPath() / "default" / "text-enabled.yml", "name: output/text/0\nenabled: \"yes\"\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("/enabled"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutName)
+{
+    const auto file = outputsPath() / "default" / "no-name.yml";
+    writeFile(file, "enabled: true\noutputs:\n  - file: alerts\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("'name'"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithInvalidYAML)
+{
+    const auto file = outputsPath() / "default" / "bad.yml";
+    writeFile(file, "key: value\n  bad: : indent\n: : :");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEmptyFile)
+{
+    const auto file = outputsPath() / "default" / "empty.yml";
+    writeFile(file, "\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is empty"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesDirectoryWithoutOutputs)
+{
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    std::filesystem::create_directories(outputsPath() / "standard");
+    writeFile(outputsPath() / "standard" / "notes.txt", "not an output");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find((outputsPath() / "standard").string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("holds no output file"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesFileItCannotOpen)
+{
+    if (geteuid() == 0)
+    {
+        GTEST_SKIP() << "root opens any file";
+    }
+    const auto file = outputsPath() / "default" / "private.yml";
+    writeOutputFile(file, "output/private/0");
+    std::filesystem::permissions(file, std::filesystem::perms::none);
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("Failed to open"), std::string::npos) << *error;
 }
 
 // ======================== Integration CRUD ========================

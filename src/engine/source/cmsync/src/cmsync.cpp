@@ -255,7 +255,11 @@ CMSync::CMSync(const std::shared_ptr<wiconnector::IWIndexerConnector>& indexerPt
                     continue;
                 }
 
-                nsState.setRouteState(true, nsState.getEnabled(), base::getResponse(resp).hash());
+                // A route restored from the store whose policy did not build exists with no environment and
+                // stays disabled: it routes nothing, so it is not available
+                const auto& entry = base::getResponse(resp);
+                nsState.setRouteState(
+                    entry.status() == ::router::env::State::ENABLED, nsState.getEnabled(), entry.hash());
             }
         };
         reconcileRouteState();
@@ -696,11 +700,12 @@ bool CMSync::synchronize()
 
             // Cache the current state for status reporting (avoids extra router calls in the status
             // build). 'enabled' reflects the remote policy (remoteEnabled), not the router route state;
-            // 'available'/'hash' come from the current route. Overridden below on disable/success.
+            // 'available'/'hash' come from the current route, which is available only while it is enabled: one
+            // whose policy did not build exists and routes nothing. Overridden below on disable/success.
             if (routeConfig.has_value())
             {
-                const auto& [_enabledRoute, _routeNsId, routeHash] = *routeConfig;
-                nsState.setRouteState(true, remoteEnabled, routeHash);
+                const auto& [enabledRoute, _routeNsId, routeHash] = *routeConfig;
+                nsState.setRouteState(enabledRoute, remoteEnabled, routeHash);
             }
             else
             {
