@@ -282,9 +282,14 @@ Notes:
   `wazuh-manager-modulesd`, does the same with a line whose address it does not accept (an IPv6 address
   with a zone id included): it logs
   `WARNING: … client.keys line <n>: the address '<value>' registered for agent '<id>' is not a valid address or range; the agent is ignored until it is fixed.`,
-  leaves that agent out and loads every other one. The line itself is kept when `wazuh-manager-authd`
-  rewrites the file, and its agent id is not handed to another agent. Correct the line (on the master;
-  `client.keys` is replicated by the cluster) and restart the manager. Enrollment and the
+  leaves that agent out and loads every other one. The agent stays registered meanwhile: the line is
+  kept when `wazuh-manager-authd` rewrites the file (moved to its end), the agent keeps its row in the
+  manager's database, and neither its id nor its name is given to another agent (an insertion that
+  asks for either is refused as a duplicate). To fix it, **stop the manager on the master**, correct the
+  line and start the manager again: `wazuh-manager-authd` rewrites `client.keys` from memory, so a
+  correction made while it runs is lost. `client.keys` is replicated by the cluster, so the workers
+  follow. An agent that was refused for longer than its retry window may need a restart to connect
+  again. Enrollment and the
   Server API refuse such an address, so only a hand-edited or restored file carries one.
 - The peer address is **not** part of the token. A NAT rewrite between agent and manager therefore
   does not invalidate it; the address gates authorization on top of authentication, it is not part

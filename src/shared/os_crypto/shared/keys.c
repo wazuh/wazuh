@@ -631,6 +631,35 @@ int OS_IsAllowedName(const keystore *keys, const char *name)
     return (-1);
 }
 
+int OS_IsSkippedKey(const keystore *keys, const char *id, const char *name)
+{
+    size_t i;
+
+    /* Left-out entries are kept, as written, with the removed ones: "id name ip key", where a removed
+     * entry has a name starting with '#' or '!' */
+    for (i = 0; i < keys->removed_keys_size; i++) {
+        const char *line = keys->removed_keys[i];
+        const char *line_name = strchr(line, ' ');
+        const char *name_end;
+
+        if (!line_name || *++line_name == '#' || *line_name == '!') {
+            continue;
+        }
+
+        if (id && strlen(id) == (size_t)(line_name - 1 - line) && strncmp(line, id, strlen(id)) == 0) {
+            return 1;
+        }
+
+        name_end = strchr(line_name, ' ');
+        if (name && name_end && strlen(name) == (size_t)(name_end - line_name) &&
+            strncmp(line_name, name, strlen(name)) == 0) {
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
 int OS_IsAllowedID(keystore *keys, const char *id)
 {
     keyentry *entry;

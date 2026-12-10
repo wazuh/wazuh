@@ -6,6 +6,8 @@
 #include <shared_mutex>
 #include <stdexcept>
 
+#include <sys/stat.h>
+
 #include <base/logging.hpp>
 #include <base/utils/stringUtils.hpp>
 
@@ -20,10 +22,31 @@ namespace cm::store
 const std::vector<NamespaceId> FORBIDDEN_NAMESPACES = {
     NamespaceId("output"), NamespaceId("system"), NamespaceId("default")};
 
-std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath)
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath,
+                                            const std::optional<std::pair<uid_t, gid_t>>& reader)
 {
-    const auto checkFile = [](const std::filesystem::path& file) -> std::optional<std::string>
+    // Whether the permission bits let the reader use the path: read, plus search for a directory
+    const auto deniedToReader = [&reader](const std::filesystem::path& path, bool isDir) -> bool
     {
+        struct stat st {};
+        if (!reader || reader->first == 0 || stat(path.c_str(), &st) != 0)
+        {
+            return false;
+        }
+        const mode_t bits = st.st_uid == reader->first    ? (st.st_mode >> 6)
+                            : st.st_gid == reader->second ? (st.st_mode >> 3)
+                                                          : st.st_mode;
+        const mode_t needed = isDir ? 05 : 04;
+        return (bits & needed) != needed;
+    };
+
+    const auto checkFile = [&deniedToReader](const std::filesystem::path& file) -> std::optional<std::string>
+    {
+        if (deniedToReader(file, false))
+        {
+            return fmt::format("Output file '{}' cannot be read by the manager's user", file.string());
+        }
+
         std::ifstream in(file);
         if (!in)
         {
@@ -31,6 +54,10 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
         }
 
         const std::string ymlContent((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (ymlContent.find_first_not_of(" \t\r\n") == std::string::npos)
+        {
+            return fmt::format("Output file '{}' is empty", file.string());
+        }
 
         json::Json output;
         try
@@ -72,6 +99,12 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
                 continue;
             }
 
+            if (deniedToReader(outputsPath, true) || deniedToReader(dir.path(), true))
+            {
+                return fmt::format("Outputs directory '{}' cannot be read by the manager's user", dir.path().string());
+            }
+
+            bool holdsOutputs = false;
             for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
             {
                 const auto ext = entry.path().extension();
@@ -84,6 +117,13 @@ std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputs
                 {
                     return error;
                 }
+                holdsOutputs = true;
+            }
+
+            if (!holdsOutputs)
+            {
+                return fmt::format("Outputs directory '{}' holds no output file: add one or remove the directory",
+                                   dir.path().string());
             }
         }
     }

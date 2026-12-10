@@ -843,6 +843,18 @@ void test_OS_UpdateKeys_skips_an_entry_with_an_invalid_address(void **state)
     assert_int_equal(keys.removed_keys_size, 1);
     assert_string_equal(keys.removed_keys[0], "002 agent2 not-an-address key2");
 
+    /* The agent left out still owns its id and its name; a removed entry owns neither */
+    os_realloc(keys.removed_keys, 2 * sizeof(char *), keys.removed_keys);
+    keys.removed_keys[keys.removed_keys_size++] = strdup("003 !agent3 any key3");
+
+    assert_int_equal(OS_IsSkippedKey(&keys, "002", NULL), 1);
+    assert_int_equal(OS_IsSkippedKey(&keys, NULL, "agent2"), 1);
+    assert_int_equal(OS_IsSkippedKey(&keys, "001", "agent1"), 0);
+    assert_int_equal(OS_IsSkippedKey(&keys, "00", "agent"), 0);
+    assert_int_equal(OS_IsSkippedKey(&keys, "0021", "agent22"), 0);
+    assert_int_equal(OS_IsSkippedKey(&keys, "003", "!agent3"), 0);
+    assert_int_equal(OS_IsSkippedKey(&keys, NULL, NULL), 0);
+
     OS_FreeKeys(&keys);
 }
 

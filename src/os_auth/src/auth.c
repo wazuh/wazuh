@@ -963,6 +963,17 @@ w_auth_judge_t w_auth_judge_holders(const char *ip,
         memset(holders->row, 0, sizeof(holders->row));
     }
 
+    /* A name held by an agent whose client.keys line was left out for its address is still taken, and
+     * there is no entry to replace: once the line is fixed there would be two agents with one name. */
+    if (OS_IsSkippedKey(&keys, NULL, name)) {
+        os_strdup("An agent with that name is registered with an address that is not valid; "
+                  "fix or remove its line in the keys file first.", *name_result);
+        if (warn) {
+            *warn = true;
+        }
+        return W_AUTH_REFUSE_NAME;
+    }
+
     if (ip && strcmp(ip, "any") != 0 && (index = OS_IsAllowedIP(&keys, ip), index >= 0)) {
         ip_key = keys.keyentries[index];
     }

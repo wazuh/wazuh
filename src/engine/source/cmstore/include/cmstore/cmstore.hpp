@@ -8,6 +8,9 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
+
+#include <sys/types.h>
 
 #include <cmstore/icmstore.hpp>
 
@@ -70,13 +73,17 @@ public:
  * Reads every `.yml`/`.yaml` file of each directory directly under the outputs path (`default` and one per
  * space) and checks what every output needs before its build starts: valid YAML holding an object, a string
  * `name` and a boolean `enabled`. A file that fails here fails the build of every policy that reads its
- * directory, which leaves the space without a route.
+ * directory, which leaves the space without a route. A directory holding no output file is refused too: a
+ * space that reads it has no output, and its events go nowhere.
  *
  * @param outputsPath the base path for local outputs (contains default/ and the space directories)
+ * @param reader user and group the engine reads the files as, when they differ from the caller's (the check
+ * runs as root, the engine as the service user): a directory or a file their permission bits deny is refused
  * @return the first problem found, naming the file, or std::nullopt when there is none. A path that is not a
  * directory is not judged here.
  */
-std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath);
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath,
+                                            const std::optional<std::pair<uid_t, gid_t>>& reader = std::nullopt);
 
 } // namespace cm::store
 

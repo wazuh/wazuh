@@ -220,12 +220,16 @@ role is reserved and cannot be edited).
 An output that writes to a data stream of its own; `wazuh-events-v5-${wazuh.integration.category}-custom` must be
 prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)).
 The `name` and `enabled` keys are required in every output file. `wazuh-manager-control check`, and therefore every
-start, restart and reload, refuses a file that is not valid YAML or lacks either key, naming it:
+start, restart and reload, refuses, naming it, a file that is empty, is not valid YAML, lacks either key or cannot
+be read by the `wazuh-manager` user, and a folder under `outputs/` that holds no output file:
 `Error loading the outputs: Output file '<path>' has no 'enabled' or it is not a boolean`. The checks do not build
 the outputs, though: a file they accept can still fail to build (an unknown helper, a wrong stage). The engine then
 leaves that output out, keeps the other outputs of the space working, and logs
-`Local output of space '<space>' not loaded, the events of that space are not sent to it until its file is fixed: Error building Output <name>: …`
-in `logs/wazuh-manager.log`. After adding or changing an output file, look for that line:
+`Local output of space '<space>' not loaded, the events of that space are not sent to it until its file is fixed and the manager restarted: Error building Output <name>: …`
+in `logs/wazuh-manager.log`. When no output of the space is left, the space is reported as `failed` instead, with
+`[CM::Sync] Failed to sync namespace in route for space '<space>': … No output of the policy could be built: …`,
+and its events are discarded. In both cases fix the file and restart the manager. After adding or changing an
+output file, look for those lines:
 
 ```yaml
 name: output/custom-indexer/0

@@ -306,6 +306,7 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         assetBuilder->clearIntegrationData();
 
         const auto outputsForSpace = cmStoreNsReader->getOutputsForSpace(policy.getOriginSpace());
+        std::vector<std::string> failures;
         for (const auto& output : outputsForSpace)
         {
             // A local output file that does not build is left out, and says so: failing the whole policy
@@ -316,11 +317,23 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
             }
             catch (const std::exception& e)
             {
-                LOG_ERROR("Local output of space '{}' not loaded, the events of that space are not sent to it "
-                          "until its file is fixed: {}",
-                          policy.getOriginSpace(),
-                          e.what());
+                failures.emplace_back(e.what());
             }
+        }
+
+        // Unless nothing is left: a policy with no output at all would be routed and reported ready while
+        // its events go nowhere, so that one fails as a whole and its space is reported as failed
+        const auto outputsIt = builtAssets.find(AssetPipelineStage::OUTPUTS_TREE);
+        if (!failures.empty() && (outputsIt == builtAssets.end() || outputsIt->second.assets.empty()))
+        {
+            throw std::runtime_error(fmt::format("No output of the policy could be built: {}", failures.front()));
+        }
+        for (const auto& failure : failures)
+        {
+            LOG_ERROR("Local output of space '{}' not loaded, the events of that space are not sent to it "
+                      "until its file is fixed and the manager restarted: {}",
+                      policy.getOriginSpace(),
+                      failure);
         }
     }
 

@@ -5,6 +5,8 @@
 #include <memory>
 #include <string>
 
+#include <unistd.h>
+
 #include <base/logging.hpp>
 #include <base/name.hpp>
 #include <base/utils/generator.hpp>
@@ -954,6 +956,7 @@ TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsBuildableFiles)
     writeFile(outputsPath() / "default" / "notes.txt", "not an output");
 
     EXPECT_EQ(cm::store::checkOutputFiles(outputsPath()), std::nullopt);
+    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath(), std::make_pair(getuid(), getgid())), std::nullopt);
 }
 
 TEST_F(CMStoreNSTest, CheckOutputFilesMissingPathIsNotJudged)
@@ -1001,6 +1004,43 @@ TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithInvalidYAML)
     const auto error = cm::store::checkOutputFiles(outputsPath());
     ASSERT_TRUE(error.has_value());
     EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEmptyFile)
+{
+    const auto file = outputsPath() / "default" / "empty.yml";
+    writeFile(file, "\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is empty"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesDirectoryWithoutOutputs)
+{
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    std::filesystem::create_directories(outputsPath() / "standard");
+    writeFile(outputsPath() / "standard" / "notes.txt", "not an output");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find((outputsPath() / "standard").string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("holds no output file"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesFileTheReaderCannotRead)
+{
+    const auto file = outputsPath() / "default" / "private.yml";
+    writeOutputFile(file, "output/private/0");
+    std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+
+    // Readable by its owner, and by nobody else
+    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath(), std::make_pair(getuid(), getgid())), std::nullopt);
+
+    const auto error = cm::store::checkOutputFiles(outputsPath(), std::make_pair(getuid() + 1, getgid() + 1));
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("cannot be read"), std::string::npos) << *error;
 }
 
 // ======================== Integration CRUD ========================

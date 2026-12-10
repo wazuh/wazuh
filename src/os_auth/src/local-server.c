@@ -1043,6 +1043,15 @@ again:
         goto fail;
     }
 
+    /* Nor the id of an agent whose client.keys line was left out for its address: that agent is still
+     * registered, and its state would be purged as the new owner's. */
+    if (id && OS_IsSkippedKey(&keys, id, NULL)) {
+        mwarn("Duplicate ID '%s', rejecting the insertion: it belongs to an agent registered with an address "
+              "that is not valid. Fix or remove its line in the keys file first.", id);
+        ierror = EDUPID;
+        goto fail;
+    }
+
     /* The address in the form it is registered in: the IP tree is keyed by the bare address, so a host
      * written "/32", "/128" or "/255.255.255.255" has to be looked up (and stored, and answered) without
      * its mask, or it would land next to the agent already there. */

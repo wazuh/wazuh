@@ -815,7 +815,7 @@ TEST(BuildAssetsOutputs, ProductionUsesOriginSpaceWhenLoadingOutputs)
     EXPECT_NO_THROW((void)factory::buildAssets(policy, cmStoreNSReader, assetBuilder, false));
 }
 
-TEST(BuildAssetsOutputs, ProductionLeavesOutALocalOutputThatDoesNotBuild)
+TEST(BuildAssetsOutputs, ProductionFailsWhenNoLocalOutputBuilds)
 {
     auto policy = dataType::Policy("test_policy",
                                    true,
@@ -848,11 +848,22 @@ TEST(BuildAssetsOutputs, ProductionLeavesOutALocalOutputThatDoesNotBuild)
     EXPECT_CALL(*cmStoreNSReader, getOutputsForSpace(testing::Eq(std::string_view {"standard"})))
         .WillOnce(testing::Return(std::vector<json::Json> {noEnabled, noName}));
 
-    factory::BuiltAssets assets;
-    ASSERT_NO_THROW(assets = factory::buildAssets(policy, cmStoreNSReader, assetBuilder, false));
-
-    const auto outputs = assets.find(factory::AssetPipelineStage::OUTPUTS_TREE);
-    EXPECT_TRUE(outputs == assets.end() || outputs->second.assets.empty());
+    // With no output left the policy fails as a whole, naming the first one: routed and ready with no
+    // output, its events would go nowhere
+    EXPECT_THROW(
+        {
+            try
+            {
+                (void)factory::buildAssets(policy, cmStoreNSReader, assetBuilder, false);
+            }
+            catch (const std::runtime_error& e)
+            {
+                EXPECT_THAT(e.what(), testing::HasSubstr("No output of the policy could be built"));
+                EXPECT_THAT(e.what(), testing::HasSubstr("output/no-enabled/0"));
+                throw;
+            }
+        },
+        std::runtime_error);
 }
 
 TEST_P(BuildAssets, KVDBAvailability)
