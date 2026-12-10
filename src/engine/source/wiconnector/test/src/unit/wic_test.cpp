@@ -2036,3 +2036,264 @@ TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeStopsAtThePageCeiling)
     }
     EXPECT_EQ(requests, PAGE_CEILING);
 }
+
+/**************************
+ * Sort criteria of the paged searches
+ **************************/
+namespace
+{
+const nlohmann::json BATCH_SORT =
+    R"([{"_shard_doc": "asc"}, {"document.id": {"order": "asc", "unmapped_type": "keyword"}}])"_json;
+const nlohmann::json ID_SORT = R"([{"_shard_doc": "asc"}, {"_id": "asc"}])"_json;
+const nlohmann::json CONSUMER_SORT = R"([{"_shard_doc": "asc"}])"_json;
+
+/// One search as the connector sent it.
+struct CapturedSearch
+{
+    nlohmann::json query;
+    nlohmann::json sort;
+    std::optional<nlohmann::json> searchAfter;
+};
+} // namespace
+
+TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeSortsByShardDocThenDocumentId)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    auto iocPage = [](const std::string& name, int shardDoc)
+    {
+        return nlohmann::json {{"hits",
+                                {{{"_id", name},
+                                  {"_source", {{"document", {{"name", name}, {"type", "ip"}}}}},
+                                  {"sort", nlohmann::json::array({shardDoc, name})}}}}};
+    };
+    const std::vector<nlohmann::json> pages = {
+        iocPage("ioc1", 1), iocPage("ioc2", 2), nlohmann::json {{"hits", nlohmann::json::array()}}};
+
+    std::vector<CapturedSearch> captured;
+    std::size_t nextPage = 0;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json& query,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>& searchAfter,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                captured.push_back({query, sort, searchAfter});
+                if (query.contains("ids"))
+                {
+                    return consumerResponse("ready");
+                }
+                return pages.at(nextPage++);
+            }));
+
+    auto connector = makeConnector();
+    auto count = connector->streamIocsByType(
+        "ip", 1, [](const std::string&, const std::string&) {}, std::optional<std::string_view>("my-consumer"));
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(*count, 2U);
+
+    std::size_t pageSearches = 0;
+    std::size_t consumerSearches = 0;
+    for (const auto& search : captured)
+    {
+        if (search.query.contains("ids"))
+        {
+            ++consumerSearches;
+            EXPECT_EQ(search.sort, CONSUMER_SORT);
+        }
+        else
+        {
+            ++pageSearches;
+            EXPECT_EQ(search.query, R"({"term": {"document.type": "ip"}})"_json);
+            EXPECT_EQ(search.sort, BATCH_SORT);
+        }
+    }
+    EXPECT_EQ(consumerSearches, 1U);
+    EXPECT_EQ(pageSearches, 3U);
+
+    // Each page resumes from the sort value of the last hit of the previous one.
+    std::vector<std::optional<nlohmann::json>> cursors;
+    for (const auto& search : captured)
+    {
+        if (!search.query.contains("ids"))
+        {
+            cursors.push_back(search.searchAfter);
+        }
+    }
+    ASSERT_EQ(cursors.size(), 3U);
+    EXPECT_FALSE(cursors[0].has_value());
+    EXPECT_EQ(cursors[1], nlohmann::json::array({1, "ioc1"}));
+    EXPECT_EQ(cursors[2], nlohmann::json::array({2, "ioc2"}));
+}
+
+TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesSortsByShardDocThenDocumentId)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hashPage = {{"hits",
+                                {{{"_id", "__ioc_type_hashes__"},
+                                  {"_source", {{"type_hashes", {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}}}}},
+                                  {"sort", nlohmann::json::array({1, "a"})}}}}};
+    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
+
+    std::vector<CapturedSearch> captured;
+    std::size_t nextPage = 0;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json& query,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>& searchAfter,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                captured.push_back({query, sort, searchAfter});
+                if (query.at("ids").at("values").at(0) == "my-consumer")
+                {
+                    return consumerResponse("ready");
+                }
+                return nextPage++ == 0 ? hashPage : emptyPage;
+            }));
+
+    auto connector = makeConnector();
+    auto result = connector->getIocTypeHashes(std::optional<std::string_view>("my-consumer"));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ((*result)["ip"], "h-ip");
+
+    std::size_t pageSearches = 0;
+    std::size_t consumerSearches = 0;
+    for (const auto& search : captured)
+    {
+        if (search.query.at("ids").at("values").at(0) == "my-consumer")
+        {
+            ++consumerSearches;
+            EXPECT_EQ(search.sort, CONSUMER_SORT);
+        }
+        else
+        {
+            ++pageSearches;
+            EXPECT_EQ(search.query.at("ids").at("values").at(0), "__ioc_type_hashes__");
+            EXPECT_EQ(search.sort, BATCH_SORT);
+        }
+    }
+    EXPECT_EQ(consumerSearches, 1U);
+    EXPECT_EQ(pageSearches, 2U);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesPagesPastAManifestWithoutDocumentId)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // The manifest is the only IOC document without document.id: its sort value comes back null.
+    nlohmann::json manifestPage = {{"hits",
+                                    {{{"_id", "__ioc_type_hashes__"},
+                                      {"_source", {{"type_hashes", {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}}}}},
+                                      {"sort", nlohmann::json::array({7, nullptr})}}}}};
+    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
+
+    std::vector<std::optional<nlohmann::json>> pageCursors;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json& query,
+                const nlohmann::json&,
+                const std::optional<nlohmann::json>& searchAfter,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                if (query.at("ids").at("values").at(0) == "my-consumer")
+                {
+                    return consumerResponse("ready");
+                }
+                pageCursors.push_back(searchAfter);
+                return pageCursors.size() == 1 ? manifestPage : emptyPage;
+            }));
+
+    auto connector = makeConnector();
+    std::optional<std::unordered_map<std::string, std::string>> result;
+    ASSERT_NO_THROW(result = connector->getIocTypeHashes(std::optional<std::string_view>("my-consumer")));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ((*result)["ip"], "h-ip");
+
+    ASSERT_EQ(pageCursors.size(), 2U);
+    EXPECT_FALSE(pageCursors[0].has_value());
+    ASSERT_TRUE(pageCursors[1].has_value());
+    EXPECT_EQ(*pageCursors[1], nlohmann::json::array({7, nullptr}));
+}
+
+TEST_F(WIndexerConnectorMockTest, PolicySearchesKeepTheIdTiebreaker)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {
+        {"total", {{"value", 1}}},
+        {"hits",
+         {makePolicyHit(
+             "wazuh-threatintel-policies", "policy1", nlohmann::json::array({5, "e"}), std::string("HASHX"))}}};
+
+    std::vector<nlohmann::json> sorts;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json&,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>&,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                sorts.push_back(sort);
+                return hits;
+            }));
+
+    auto connector = makeConnector(/*maxHits=*/10);
+    auto resources = connector->getPolicy("default");
+    ASSERT_TRUE(resources.has_value());
+
+    ASSERT_FALSE(sorts.empty());
+    for (const auto& sort : sorts)
+    {
+        EXPECT_EQ(sort, ID_SORT);
+    }
+}
+
+TEST_F(WIndexerConnectorMockTest, PolicyHashSearchKeepsTheIdTiebreaker)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json policyResp = {{"total", {{"value", 1}}}, {"hits", {policyHit("hash-abc", true)}}};
+
+    std::vector<nlohmann::json> sorts;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json&,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>&,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                sorts.push_back(sort);
+                return sorts.size() == 1 ? consumerResponse("ready") : policyResp;
+            }));
+
+    auto connector = makeConnector();
+    auto result = connector->getPolicyHashAndEnabled("default", std::optional<std::string_view>("my-consumer"));
+    ASSERT_TRUE(result.has_value());
+
+    ASSERT_EQ(sorts.size(), 2U);
+    EXPECT_EQ(sorts[0], CONSUMER_SORT);
+    EXPECT_EQ(sorts[1], ID_SORT);
+}

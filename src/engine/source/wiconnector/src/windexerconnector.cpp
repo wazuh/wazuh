@@ -114,6 +114,33 @@ nlohmann::json getSortCriteria()
 }
 
 /**
+ * @brief Sort criteria of the consumer lookup inside a point in time.
+ *
+ * The lookup asks for one document by id, so there is no tie to break. Sorting it on `_id` would make the indexer build
+ * and keep loaded the `_id` fielddata of every index of the point in time, the data index included.
+ */
+nlohmann::json getConsumerSortCriteria()
+{
+    nlohmann::json sort = R"([{"_shard_doc": "asc"}])"_json;
+    return sort;
+}
+
+/**
+ * @brief Sort criteria of the paged searches of queryByBatches.
+ *
+ * `_shard_doc` only identifies a document inside its own index, so the tiebreaker has to tell apart documents of
+ * different indices of the same point in time. `document.id` does it, for the documents that carry it, with doc values,
+ * without loading the fielddata that sorting on `_id` makes the indexer build. `unmapped_type` is needed because the
+ * index of the point in time that holds the consumers has no such field.
+ */
+nlohmann::json getBatchSortCriteria()
+{
+    nlohmann::json sort =
+        R"([{"_shard_doc": "asc"}, {"document.id": {"order": "asc", "unmapped_type": "keyword"}}])"_json;
+    return sort;
+}
+
+/**
  * @brief The array of hits of a search answer.
  *
  * Every member of an answer is looked up through a check: the answer comes from the network, and looking up
@@ -166,8 +193,9 @@ nlohmann::json getSearchAfter(const nlohmann::json& hits)
 /**
  * @brief Cursor of the next page, which must differ from the one that produced this page.
  *
- * A point in time search sorted by `_shard_doc` never repeats a cursor. An answer that does would make the
- * next request identical to this one, and the loop endless.
+ * A point in time search sorted by `_shard_doc` plus a tiebreaker never repeats a cursor while the tiebreaker
+ * tells apart documents of different indices. An answer that does would make the next request identical to this
+ * one, and the loop endless.
  */
 nlohmann::json getNextSearchAfter(const nlohmann::json& hits, const std::optional<nlohmann::json>& current)
 {
@@ -355,7 +383,7 @@ std::vector<std::string> buildPitIndices(std::vector<std::string> baseIndices,
 bool validateConsumerReadyInPit(IIndexerConnectorAsync& async, const PointInTime& pit, std::string_view consumerId)
 {
     nlohmann::json consumerQuery = {{"ids", {{"values", {consumerId}}}}};
-    nlohmann::json consumerSort = getSortCriteria();
+    nlohmann::json consumerSort = getConsumerSortCriteria();
     nlohmann::json consumerSource = {{"includes", {"status"}}, {"excludes", nlohmann::json::array()}};
 
     nlohmann::json consumerHits =
@@ -1182,7 +1210,7 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
         }
     }
 
-    nlohmann::json sort = getSortCriteria();
+    nlohmann::json sort = getBatchSortCriteria();
     std::optional<nlohmann::json> searchAfter = std::nullopt;
     std::size_t processedDocs = 0;
     std::size_t pages = 0;
