@@ -297,9 +297,9 @@ namespace Utils
 
             bool qword(const std::string& valueName, ULONGLONG& value) const
             {
-                ULONGLONG valueRegistry;
+                ULONGLONG valueRegistry {};
                 DWORD size {sizeof(ULONGLONG)};
-                DWORD type;
+                DWORD type {REG_NONE};
                 auto ret {false};
 
                 const auto result { RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, &type, reinterpret_cast<LPBYTE>(&valueRegistry), &size) };
@@ -314,7 +314,8 @@ namespace Utils
                     };
                 }
 
-                if (REG_QWORD == type)
+                // A shorter value only fills part of valueRegistry: refuse it.
+                if (REG_QWORD == type && sizeof(ULONGLONG) == size)
                 {
                     value = valueRegistry;
                     ret = true;
