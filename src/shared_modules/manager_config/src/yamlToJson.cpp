@@ -658,9 +658,41 @@ namespace manager_config
             return byte < 0x80 ? 1 : (byte >> 5) == 0x6 ? 2 : (byte >> 4) == 0xE ? 3 : (byte >> 3) == 0x1E ? 4 : 1;
         }
 
-        bool isBlank(char c)
+        /// Length of the line break that starts at `i`, or 0: the breaks libyaml reads are CR LF, LF, CR, and the UTF-8
+        /// encodings of NEL, LS and PS.
+        std::size_t lineBreakAt(std::string_view text, std::size_t i)
         {
-            return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+            if (text.compare(i, 2, "\r\n") == 0)
+            {
+                return 2;
+            }
+            if (i < text.size() && (text[i] == '\n' || text[i] == '\r'))
+            {
+                return 1;
+            }
+            if (text.compare(i, 2, "\xC2\x85") == 0)
+            {
+                return 2;
+            }
+            if (text.compare(i, 3, "\xE2\x80\xA8") == 0 || text.compare(i, 3, "\xE2\x80\xA9") == 0)
+            {
+                return 3;
+            }
+            return 0;
+        }
+
+        /// Length of the line break that ends just before `end`, or 0. The longest is tried first, so a CR LF pair is
+        /// one break.
+        std::size_t lineBreakBefore(std::string_view text, std::size_t end)
+        {
+            for (const std::size_t length : {std::size_t {3}, std::size_t {2}, std::size_t {1}})
+            {
+                if (end >= length && lineBreakAt(text, end - length) == length)
+                {
+                    return length;
+                }
+            }
+            return 0;
         }
 
         /// Byte offsets of the character indices libyaml reports (sorted, unique), found in one forward pass over the
@@ -736,14 +768,28 @@ namespace manager_config
                 // The end mark lies past the line breaks (and the next line's indentation) that close a block: the
                 // value ends at its last character, so a replaced value leaves the next key on its own line.
                 const std::size_t marked = range.end;
-                while (range.end > range.begin && isBlank(text[range.end - 1]))
+                while (range.end > range.begin)
                 {
-                    --range.end;
+                    if (text[range.end - 1] == ' ' || text[range.end - 1] == '\t')
+                    {
+                        --range.end;
+                    }
+                    else if (const auto length = lineBreakBefore(text, range.end);
+                             length != 0 && range.end - length >= range.begin)
+                    {
+                        range.end -= length;
+                    }
+                    else
+                    {
+                        break;
+                    }
                 }
                 std::size_t breaks = 0;
-                for (std::size_t i = range.end; i < marked; ++i)
+                for (std::size_t i = range.end; i < marked;)
                 {
-                    breaks += text[i] == '\n' || (text[i] == '\r' && (i + 1 >= marked || text[i + 1] != '\n')) ? 1 : 0;
+                    const auto length = lineBreakAt(text, i);
+                    breaks += length != 0 ? 1 : 0;
+                    i += length != 0 ? length : 1;
                 }
                 if (breaks == 0)
                 {
@@ -753,7 +799,7 @@ namespace manager_config
                 {
                     range.endLine -= breaks;
                     std::size_t lineStart = range.end;
-                    while (lineStart > 0 && text[lineStart - 1] != '\n' && text[lineStart - 1] != '\r')
+                    while (lineStart > 0 && lineBreakBefore(text, lineStart) == 0)
                     {
                         --lineStart;
                     }
