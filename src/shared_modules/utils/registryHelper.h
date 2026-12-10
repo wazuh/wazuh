@@ -19,6 +19,7 @@
 #include <windows.h>
 #include <winreg.h>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include "encodingWindowsHelper.h"
 #include "windowsHelper.h"
@@ -228,10 +229,11 @@ namespace Utils
 
             std::string string(const std::string& valueName) const
             {
+                DWORD type{REG_NONE};
                 DWORD size{0};
                 auto result
                 {
-                    RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, nullptr, nullptr, &size)
+                    RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, &type, nullptr, &size)
                 };
 
                 if (result != ERROR_SUCCESS)
@@ -244,7 +246,21 @@ namespace Utils
                     };
                 }
 
-                const auto spBuff{std::make_unique<BYTE[]>(size)};
+                if (!isStringType(type))
+                {
+                    throw std::runtime_error
+                    {
+                        "Registry value is not a string: " + valueName
+                    };
+                }
+
+                if (0 == size)
+                {
+                    return {};
+                }
+
+                // Stored data may lack a terminator (odd byte count, malformed value): never read past size.
+                const auto spBuff{std::make_unique<BYTE[]>(static_cast<size_t>(size) + 1)};
 
                 if (!spBuff)
                 {
@@ -254,7 +270,7 @@ namespace Utils
                     };
                 }
 
-                result = RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, nullptr, spBuff.get(), &size);
+                result = RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, &type, spBuff.get(), &size);
 
                 if (result != ERROR_SUCCESS)
                 {
@@ -266,7 +282,16 @@ namespace Utils
                     };
                 }
 
-                return std::string{reinterpret_cast<const char*>(spBuff.get())};
+                if (!isStringType(type))
+                {
+                    throw std::runtime_error
+                    {
+                        "Registry value is not a string: " + valueName
+                    };
+                }
+
+                const auto data{reinterpret_cast<const char*>(spBuff.get())};
+                return std::string{data, strnlen(data, size)};
             }
 
 
@@ -315,6 +340,13 @@ namespace Utils
             }
 
         private:
+            // Other types (REG_BINARY, REG_DWORD, ...) have no terminator to stop at and used to leak heap bytes:
+            // they are refused, so a value stored with a wrong type reads as missing.
+            static bool isStringType(const DWORD type)
+            {
+                return REG_SZ == type || REG_EXPAND_SZ == type || REG_MULTI_SZ == type;
+            }
+
             static HKEY openRegistry(const HKEY key, const std::string& subKey, const REGSAM access)
             {
                 HKEY ret{nullptr};
