@@ -408,6 +408,10 @@ if (-Not $incoming_item) {
 } elseif (Test-IsReparsePoint $incoming_ca_file) {
     Write-Output "$(Get-Date -format u) - A CA arrived at $($incoming_ca_file) as a symlink/junction; refusing to follow it, discarding it and continuing the upgrade unverified." >> .\upgrade\upgrade.log
     Remove-Item -Force -ErrorAction SilentlyContinue $incoming_ca_file
+} elseif ($incoming_item.PSIsContainer) {
+    # Left in place, as pkg_installer.sh does: removing a non-empty directory without
+    # -Recurse prompts for confirmation, and nothing answers it here.
+    Write-Output "$(Get-Date -format u) - A directory sits at $($incoming_ca_file) instead of a CA file; leaving it in place and continuing the upgrade without a delivered CA." >> .\upgrade\upgrade.log
 } else {
     Write-Output "$(Get-Date -format u) - Found a CA delivered by the manager at $($incoming_ca_file), validating it." >> .\upgrade\upgrade.log
 
@@ -509,6 +513,10 @@ if (-Not $incoming_item) {
             $ca_cert_window = $null
 
             try {
+                # \s below also matches Unicode spaces, which would then be installed as is.
+                if ($ca_match.Value -match '[^\x00-\x7F]') {
+                    throw "non-ASCII characters in the block"
+                }
                 $ca_base64 = ($ca_match.Groups[1].Value -replace '[\r\n\s]', '')
                 $ca_bytes = [System.Convert]::FromBase64String($ca_base64)
                 # New-Object, not the ::new() static-method syntax: ::new() requires
