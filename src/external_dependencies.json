@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "deps_version": "58",
+  "deps_version": "59",
   "entries": [
     {
       "name": "audit-userspace",
