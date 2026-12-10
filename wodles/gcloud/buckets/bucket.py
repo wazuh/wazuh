@@ -339,5 +339,7 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 self.bucket.delete_blob(blob.name)
         except google_exceptions.NotFound:
             self.logger.warning(f'Unable to find "{blob.name}" in {self.bucket_name}')
+        except (LookupError, UnicodeError) as error:
+            self.logger.warning(f'Unable to decode "{blob.name}" in {self.bucket_name}: {error}')
 
         return num_events

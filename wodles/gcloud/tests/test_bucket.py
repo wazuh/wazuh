@@ -481,16 +481,24 @@ def test_WazuhGCloudBucket_process_blob_charset(mock_client, mock_socket, mock_s
     mock_send_msg.assert_called_once_with(bucket.format_msg(json.dumps({'field': 'value ñ', 'source': 'gcp_bucket'})))
 
 
+@pytest.mark.parametrize('content_type, data', [
+    (None, b'field\n' + b'value\n' * 10000 + b'\xe9\n'),
+    ('text/csv; charset=bogus', b'field\nvalue\n')
+])
 @patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
 @patch('buckets.bucket.storage.client.Client.from_service_account_json')
-def test_WazuhGCloudBucket_process_blob_invalid_content(mock_client, mock_socket):
-    """Test process_blob does not open the socket for a blob that fails to decode past its first lines."""
+def test_WazuhGCloudBucket_process_blob_invalid_content(mock_client, mock_socket, content_type, data):
+    """Test process_blob logs and skips a blob with an unknown charset or undecodable bytes without opening the socket."""
     blob = create_mocked_blob("blob")
-    blob.content_type = None
-    blob.download_to_file.side_effect = lambda file: file.write(b'field\n' + b'value\n' * 10000 + b'\xe9\n')
-    with pytest.raises(UnicodeDecodeError):
-        GCSAccessLogs(**get_wodle_config()).process_blob(blob)
+    blob.content_type = content_type
+    blob.download_to_file.side_effect = lambda file: file.write(data)
+    bucket = GCSAccessLogs(**get_wodle_config(delete_file=True))
+    bucket.bucket = MagicMock()
+    assert bucket.process_blob(blob) == 0
     mock_socket.assert_not_called()
+    bucket.bucket.delete_blob.assert_not_called()
+    bucket.logger.warning.assert_called_once()
+    assert bucket.logger.warning.call_args[0][0].startswith(f'Unable to decode "blob" in {bucket.bucket_name}: ')
 
 
 @patch('buckets.access_logs.GCSAccessLogs.initialize_socket')
