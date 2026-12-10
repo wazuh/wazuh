@@ -1266,6 +1266,16 @@ class MigrationToolTest(unittest.TestCase):
         FakeManager.agents[10000000]["groups"] = []
         self.assertEqual(1, self.check(), "cap-b lost its group")
 
+    def test_check_reports_a_bundled_agent_whose_id_a_skipped_agent_took(self):
+        add_agent_above_cap(self.source, "cap-b", ["pci-scope"], agent_id=10000001)
+        self.assertEqual(0, self.export())
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(0, self.do_import())
+        # The import stopped before the highest bundled id, which cap-b then took when it re-enrolled.
+        highest = max(FakeManager.agents)
+        FakeManager.agents[highest] = {"name": "cap-b", "ip": None, "key": "x", "groups": ["pci-scope"]}
+        self.assertEqual(1, self.check(), "the bundled agent of that id is not there")
+
     # -- verifying the API it sends the password and the agent keys to
 
     def call_api(self, command, url, *extra):

@@ -495,7 +495,8 @@ has to re-enroll (see [Agent-manager protocol](agent-manager-protocol.md#authent
 
 This copy also keeps agents with an id above `9999999`, which `POST /agents/insert` refuses: authd
 loads `client.keys` without checking the range, and its id counter continues after the highest id.
-Once that counter passes `99999999`, the next automatic id has nine digits and the agent rejects it.
+Once that counter reaches `99999999`, no automatic id is left and every enrollment is refused with
+`9033 No agent ID left` (`1778` through the server API).
 
 ### Agent registry
 
@@ -999,9 +1000,9 @@ was renamed to `WAZUH_SSL_VERIFICATION` with no alias, and the old spelling is r
   under another name.
 - **Agent ids.** Because ids are preserved (except for agents above `9999999` migrated with the
   tool), historical documents in the 4.x indices and new
-  documents in the 5.0 ones refer to the same agent by the same id. Above `9999999` they do not:
-  the agents the tool skips re-enroll under new ids from `10000000` up, which in 4.x may have
-  belonged to other skipped agents. Re-enrolling agents instead
+  documents in the 5.0 ones refer to the same agent by the same id. The agents above `9999999`
+  that the tool skips do not keep theirs: they re-enroll under new ids, after the highest id the
+  manager holds, which in 4.x may have belonged to other agents. Re-enrolling agents instead
   of carrying `client.keys` breaks that: ids are reassigned in enrollment order.
 
 ## If you re-enroll instead

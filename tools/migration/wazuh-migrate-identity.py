@@ -1324,14 +1324,16 @@ def command_check(args):
             continue  # the manager's own entry
         installed[int(item["id"])] = item
     expected = {agent["id"]: agent for agent in manifest["agents"] if agent["id"] <= AGENT_INSERT_ID_MAX}
-    # Skipped by import. They re-enroll under a new id, which can be the 4.x id of another skipped
-    # agent, so they are matched by name and kept out of the comparisons by id.
+    # Skipped by import. They re-enroll under a new id, after the highest id the manager holds, so they
+    # are matched by name and kept out of the comparisons by id. One that landed on a bundled id the
+    # import did not insert is left to those comparisons, which report that id as renamed.
     capped = [agent for agent in manifest["agents"] if agent["id"] > AGENT_INSERT_ID_MAX]
     installed_by_name = {item["name"]: agent_id for agent_id, item in installed.items()}
     re_enrolled = {}
     for agent in capped:
-        if agent["name"] in installed_by_name:
-            re_enrolled[installed_by_name[agent["name"]]] = agent
+        agent_id = installed_by_name.get(agent["name"])
+        if agent_id is not None and agent_id not in expected:
+            re_enrolled[agent_id] = agent
 
     log("agents    %d of %d present"
         % (len(set(expected) & set(installed)) + len(re_enrolled), len(manifest["agents"])))
