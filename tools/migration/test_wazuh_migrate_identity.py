@@ -1252,6 +1252,20 @@ class MigrationToolTest(unittest.TestCase):
         FakeManager.agents[9]["name"] = "another-host"
         self.assertEqual(1, self.check(), "an unrelated name is still an unknown agent")
 
+    def test_check_matches_re_enrolled_agents_by_name_when_their_new_id_was_another_ones(self):
+        add_agent_above_cap(self.source, "cap-a", ["linux-servers"], agent_id=10000000)
+        add_agent_above_cap(self.source, "cap-b", ["pci-scope"], agent_id=10000001)
+        self.assertEqual(0, self.export())
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(0, self.do_import())
+        # cap-b re-enrolls first and gets 10000000, the 4.x id of cap-a.
+        FakeManager.agents[10000000] = {"name": "cap-b", "ip": None, "key": "x", "groups": ["pci-scope"]}
+        self.assertEqual(1, self.check(), "cap-a has not re-enrolled yet")
+        FakeManager.agents[10000001] = {"name": "cap-a", "ip": None, "key": "x", "groups": ["linux-servers"]}
+        self.assertEqual(0, self.check())
+        FakeManager.agents[10000000]["groups"] = []
+        self.assertEqual(1, self.check(), "cap-b lost its group")
+
     # -- verifying the API it sends the password and the agent keys to
 
     def call_api(self, command, url, *extra):

@@ -1323,24 +1323,26 @@ def command_check(args):
         if item["id"] == "000":
             continue  # the manager's own entry
         installed[int(item["id"])] = item
-    expected = {agent["id"]: agent for agent in manifest["agents"]}
-    capped = {i: agent for i, agent in expected.items() if i > AGENT_INSERT_ID_MAX}
-    capped_absent = {agent["name"]: agent for i, agent in capped.items() if i not in installed}
-    installed_names = {item["name"] for item in installed.values()}
+    expected = {agent["id"]: agent for agent in manifest["agents"] if agent["id"] <= AGENT_INSERT_ID_MAX}
+    # Skipped by import. They re-enroll under a new id, which can be the 4.x id of another skipped
+    # agent, so they are matched by name and kept out of the comparisons by id.
+    capped = [agent for agent in manifest["agents"] if agent["id"] > AGENT_INSERT_ID_MAX]
+    installed_by_name = {item["name"]: agent_id for agent_id, item in installed.items()}
+    re_enrolled = {}
+    for agent in capped:
+        if agent["name"] in installed_by_name:
+            re_enrolled[installed_by_name[agent["name"]]] = agent
 
-    log("agents    %d of %d present" % (len(set(expected) & set(installed)), len(expected)))
-    for agent_id in sorted(set(expected) - set(installed)):
-        if agent_id in capped:
-            name = expected[agent_id]["name"]
-            if name in installed_names:
-                log("          agent %03d (%s) re-enrolled under a new id, as a 5.0.1 or later manager"
-                    " refuses ids above %d" % (agent_id, name, AGENT_INSERT_ID_MAX))
-                continue
+    log("agents    %d of %d present"
+        % (len(set(expected) & set(installed)) + len(re_enrolled), len(manifest["agents"])))
+    for agent in capped:
+        if agent["name"] not in installed_by_name:
             problems.append("agent %03d (%s) is missing: a 5.0.1 or later manager refuses ids above %d;"
-                            " re-enroll it, see %s" % (agent_id, name, AGENT_INSERT_ID_MAX, REENROLL_GUIDE))
-            continue
+                            " re-enroll it, see %s"
+                            % (agent["id"], agent["name"], AGENT_INSERT_ID_MAX, REENROLL_GUIDE))
+    for agent_id in sorted(set(expected) - set(installed)):
         problems.append("agent %03d (%s) is missing." % (agent_id, expected[agent_id]["name"]))
-    for agent_id in sorted(set(expected) & set(installed)):
+    for agent_id in sorted(set(expected) & set(installed) - set(re_enrolled)):
         if installed[agent_id]["name"] != expected[agent_id]["name"]:
             problems.append("agent %03d is named '%s', the bundle carried '%s'."
                             % (agent_id, installed[agent_id]["name"], expected[agent_id]["name"]))
@@ -1356,20 +1358,18 @@ def command_check(args):
             problems.append("agent %03d has its groups in the order %s, the bundle carried %s: the"
                             " order decides which group's setting wins."
                             % (agent_id, ", ".join(have), ", ".join(want)))
+    for agent_id, original in sorted(re_enrolled.items()):
+        log("          agent %03d (%s) re-enrolled under a new id, as a 5.0.1 or later manager"
+            " refuses ids above %d" % (original["id"], original["name"], AGENT_INSERT_ID_MAX))
+        want = {g for g in original.get("groups", []) if g not in RESERVED_GROUPS}
+        lost = want - set(installed[agent_id].get("group") or [])
+        if lost:
+            problems.append("agent %03d (%s) re-enrolled in place of %03d and is not in %s."
+                            % (agent_id, installed[agent_id]["name"], original["id"],
+                               ", ".join(sorted(lost))))
     # An id the bundle never carried is either a new agent or -- the case worth catching -- one
     # that reached the manager while the registry was still empty and enrolled again.
-    for agent_id in sorted(set(installed) - set(expected)):
-        original = capped_absent.get(installed[agent_id]["name"])
-        if original:
-            # Re-enrolled under a new id because the manager refused the original: only its
-            # groups are left to verify.
-            want = {g for g in original.get("groups", []) if g not in RESERVED_GROUPS}
-            lost = want - set(installed[agent_id].get("group", []))
-            if lost:
-                problems.append("agent %03d (%s) re-enrolled in place of %03d and is not in %s."
-                                % (agent_id, installed[agent_id]["name"], original["id"],
-                                   ", ".join(sorted(lost))))
-            continue
+    for agent_id in sorted(set(installed) - set(expected) - set(re_enrolled)):
         problems.append(
             "agent %03d (%s) was not in the bundle. If it appeared during the migration it is an"
             " agent that re-enrolled against the empty registry and lost its original id."
