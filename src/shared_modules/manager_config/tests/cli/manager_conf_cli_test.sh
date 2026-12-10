@@ -167,6 +167,8 @@ else
 fi
 
 # --------------------------------------------------------- migrate-to-yml ------------------------------------
+# The conversions run with --skip-file-checks: the defaults name certificates under /etc/wazuh-manager/certs,
+# which the host running the tests may not have. cli_migrate_file_check_names_path covers the checks.
 # abspath <file>: the absolute path with `.` and `..` resolved by name, as the converter's header prints it.
 abspath() { echo "$(cd "$(dirname "$1")" && pwd -L)/$(basename "$1")"; }
 
@@ -176,7 +178,7 @@ expected=$(printf '%s\n' \
     "# Converted from $(abspath "$MINIMAL") by wazuh-manager-conf migrate-to-yml." \
     "# Comments in the original file are not carried over." \
     "cluster:" "  key: \"$KEY\"" "indexer:" "  hosts:" '    - "https://127.0.0.1:9200"')
-rc=$(run "$CLI" -f "$MINIMAL" migrate-to-yml)
+rc=$(run "$CLI" --skip-file-checks -f "$MINIMAL" migrate-to-yml)
 if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$expected" ] && [ ! -s "$TMP/err" ]; then
     pass cli_migrate_stdout
 else
@@ -224,8 +226,8 @@ if [ "$(id -u)" = 0 ]; then
     chown 65534:65534 "$TMP/source.conf"
     owner="65534:65534"
 fi
-"$CLI" -f "$TMP/source.conf" migrate-to-yml > "$TMP/printed.yml" 2> /dev/null
-rc=$(run "$CLI" -f "$TMP/source.conf" -o "$TMP/written.yml" migrate-to-yml)
+"$CLI" --skip-file-checks -f "$TMP/source.conf" migrate-to-yml > "$TMP/printed.yml" 2> /dev/null
+rc=$(run "$CLI" --skip-file-checks -f "$TMP/source.conf" -o "$TMP/written.yml" migrate-to-yml)
 if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && cmp -s "$TMP/written.yml" "$TMP/printed.yml" \
     && [ "$(stat -c %a "$TMP/written.yml")" = 640 ] && [ "$(stat -c %u:%g "$TMP/written.yml")" = "$owner" ]; then
     pass cli_migrate_output_file
@@ -248,7 +250,7 @@ else
     fail cli_migrate_output_on_failure "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-rc=$(run "$CLI" -f "$MINIMAL" migrate-to-yml --check)
+rc=$(run "$CLI" --skip-file-checks -f "$MINIMAL" migrate-to-yml --check)
 rc_invalid=$(run "$CLI" --skip-file-checks -f "$INVALID/true-false-boolean.conf" migrate-to-yml --check)
 rc_both=$(run "$CLI" -f "$MINIMAL" -o "$TMP/check.yml" --check migrate-to-yml)
 if [ "$rc" = 0 ] && [ "$rc_invalid" = 1 ] && [ "$rc_both" = 1 ] && grep -q 'cannot be used together' "$TMP/err" \
@@ -313,7 +315,7 @@ D=$(case_dir happy)
 cp "$MINIMAL" "$D/wazuh-manager.conf"
 chmod 640 "$D/wazuh-manager.conf"
 [ "$(id -u)" = 0 ] && chown 65534:65534 "$D/wazuh-manager.conf"
-"$CLI" -f "$D/wazuh-manager.conf" migrate-to-yml > "$TMP/expected.yml" 2> /dev/null
+"$CLI" --skip-file-checks -f "$D/wazuh-manager.conf" migrate-to-yml > "$TMP/expected.yml" 2> /dev/null
 rc=$(replace "$D")
 line="$D/wazuh-manager.conf converted to $D/wazuh-manager.yml; original kept as $D/wazuh-manager.conf.deprecated_backup."
 if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$line" ] && [ ! -s "$TMP/err" ] \
@@ -392,7 +394,7 @@ fi
 # A relative -f: the YAML and the backup land beside it, nowhere else.
 D=$(case_dir relative)
 cp "$MINIMAL" "$D/wazuh-manager.conf"
-rc=$(cd "$D" && "$CLI" -f wazuh-manager.conf migrate-to-yml --replace > "$TMP/out" 2> "$TMP/err"; echo $?)
+rc=$(cd "$D" && "$CLI" --skip-file-checks -f wazuh-manager.conf migrate-to-yml --replace > "$TMP/out" 2> "$TMP/err"; echo $?)
 if [ "$rc" = 0 ] && [ "$(ls -A "$D" | tr '\n' ' ')" = "wazuh-manager.conf.deprecated_backup wazuh-manager.yml " ] \
     && [ ! -e "$TMP/wazuh-manager.yml" ]; then
     pass cli_replace_relative_path
