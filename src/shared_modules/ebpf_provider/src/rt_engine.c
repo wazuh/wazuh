@@ -59,6 +59,13 @@
 /* Non-zero when this handle asked for RT_EV_OP_DONE records. */
 #define FILTER_CFG_KEY_COMPLETE 4
 
+/* Non-zero when this handle filters on directory prefixes. */
+#define FILTER_CFG_KEY_DIRS 5
+
+/* How many directories one handle may push. Matches monitored_dirs's
+ * max_entries in rt_file.bpf.c. */
+#define RT_DIR_FILTER_MAX (1 << 14)
+
 #define BPF_OBJ_PATH_FALLBACK "rt_file.bpf.o"
 #define LSM_LIST_FILE "/sys/kernel/security/lsm"
 #define KERNEL_BTF_FILE "/sys/kernel/btf/vmlinux"
@@ -369,6 +376,14 @@ struct rt_engine_handle
     /* fds of the filtering maps, or -1 when the object predates them. */
     int filter_cfg_fd;
     int cgroup_allow_fd;
+    int monitored_dirs_fd;
+
+    /* What rt_set_dir_filter() last got into the kernel, so a later call writes
+     * only the difference and can retry whatever did not fit. NULL until the
+     * first call; `dir_count` entries, each owned. */
+    char** dirs;
+    unsigned int dir_count;
+    int dir_filter_on;
 
     wz_cgroup_mode_t cgroup_mode;
     int v1_subsys_configured;
@@ -924,6 +939,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
     h->cgroup_drops_fd = -1;
     h->filter_cfg_fd = -1;
     h->cgroup_allow_fd = -1;
+    h->monitored_dirs_fd = -1;
 
     h->cgroup_mode = wz_cgroup_mode();
     if (!wz_cgroup_mode_has_usable_cgroup_id(h->cgroup_mode))
@@ -1008,6 +1024,9 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
      * program onwards, and delivers nothing until it seeds one. */
     h->filter_cfg_fd = g_libbpf.find_map_fd_by_name(h->obj, "filter_cfg");
     h->cgroup_allow_fd = g_libbpf.find_map_fd_by_name(h->obj, "cgroup_allow_map");
+    /* Optional: an object built before the directory filter simply has no such
+     * map, and rt_set_dir_filter() is the only thing that then fails. */
+    h->monitored_dirs_fd = g_libbpf.find_map_fd_by_name(h->obj, "monitored_dirs");
 
     /* Write the requested mode. An object that predates filtering has neither
      * map: unfiltered is what it does anyway, so ALL is satisfied silently and
@@ -1071,6 +1090,17 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
 
     if (filter_names > 0 && apply_name_filter(h, filter) != 0)
     {
+        abort_open(h);
+        return NULL;
+    }
+
+    /* Before the attach loop below, so no event ever reaches the ring from
+     * outside the requested directories. Refusing the open rather than warning,
+     * for the reason the completion slot above does: a consumer that asked to
+     * see only part of the filesystem would otherwise silently get all of it. */
+    if (filter->dir_filter && rt_set_dir_filter(h, filter->dir_filter) != 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR, "could not apply the directory filter. Rebuild rt_file.bpf.o.");
         abort_open(h);
         return NULL;
     }
@@ -1582,6 +1612,205 @@ int rt_deny_cgroup(rt_handle_t handle, unsigned long long cgroup_id)
     return 0;
 }
 
+/* Writes the slot the BPF side reads before it consults the trie. Off means
+ * "deliver everything", which is why an empty trie alone cannot stand for it. */
+static int set_dir_filter_enabled(struct rt_engine_handle* h, int on)
+{
+    const unsigned int key = FILTER_CFG_KEY_DIRS;
+    const unsigned int value = on ? 1u : 0u;
+
+    if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR, "could not %s the directory filter", on ? "enable" : "disable");
+        return -1;
+    }
+    h->dir_filter_on = on ? 1 : 0;
+    return 0;
+}
+
+/* Fills an LPM key from an absolute path. Trailing slashes are dropped so that
+ * "/etc" and "/etc/" are one entry, and a path longer than the key keeps only
+ * its first RT_DIR_FILTER_LEN - 1 bytes -- a superset of what was asked for,
+ * never a subset. key->path stays NUL-terminated, so it doubles as the string
+ * this handle remembers having pushed. */
+static void dir_make_key(const char* path, struct rt_dir_prefix* key)
+{
+    size_t len = strlen(path);
+
+    while (len > 1 && path[len - 1] == '/')
+    {
+        len--;
+    }
+    if (len > RT_DIR_FILTER_LEN - 1)
+    {
+        len = RT_DIR_FILTER_LEN - 1;
+    }
+
+    memset(key, 0, sizeof(*key));
+    memcpy(key->path, path, len);
+    key->prefixlen = (unsigned int)len * 8;
+}
+
+/* Whether `stored` -- already in the key's normalised form -- is still wanted. */
+static int dir_list_wants(const char* const* paths, const char* stored)
+{
+    for (unsigned int i = 0; paths[i]; i++)
+    {
+        struct rt_dir_prefix key;
+
+        if (paths[i][0] == '\0')
+        {
+            continue;
+        }
+        dir_make_key(paths[i], &key);
+        if (strcmp(key.path, stored) == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dir_forget_all(struct rt_engine_handle* h)
+{
+    for (unsigned int i = 0; i < h->dir_count; i++)
+    {
+        free(h->dirs[i]);
+    }
+    free(h->dirs);
+    h->dirs = NULL;
+    h->dir_count = 0;
+}
+
+int rt_set_dir_filter(rt_handle_t handle, const char* const* paths)
+{
+    struct rt_engine_handle* h = (struct rt_engine_handle*)handle;
+    unsigned int wanted = 0;
+    unsigned int i;
+    char** grown;
+    int rc = 0;
+    int reported_full = 0;
+
+    if (!h || h->filter_cfg_fd < 0)
+    {
+        return -1;
+    }
+    if (h->monitored_dirs_fd < 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR, "this eBPF object has no monitored_dirs map; directory filtering is unavailable");
+        return -1;
+    }
+
+    if (!paths)
+    {
+        /* Turning the filter off makes the trie's contents irrelevant, so leave
+         * them in place: the next call reconciles against them and usually has
+         * less to write. */
+        return set_dir_filter_enabled(h, 0);
+    }
+
+    while (paths[wanted])
+    {
+        wanted++;
+    }
+
+    /* Drop what is no longer wanted first, so a shrinking configuration frees
+     * room for the additions that follow. */
+    for (i = 0; i < h->dir_count;)
+    {
+        if (!dir_list_wants(paths, h->dirs[i]))
+        {
+            struct rt_dir_prefix key;
+
+            dir_make_key(h->dirs[i], &key);
+            g_libbpf.map_delete_elem(h->monitored_dirs_fd, &key);
+            free(h->dirs[i]);
+            h->dirs[i] = h->dirs[--h->dir_count];
+        }
+        else
+        {
+            i++;
+        }
+    }
+
+    if (wanted > 0)
+    {
+        grown = (char**)realloc(h->dirs, (h->dir_count + wanted) * sizeof(*h->dirs));
+        if (!grown)
+        {
+            rt_log(&h->log, RT_LOG_ERROR, "out of memory tracking %u monitored directories", wanted);
+            return -1;
+        }
+        h->dirs = grown;
+    }
+
+    for (i = 0; i < wanted; i++)
+    {
+        struct rt_dir_prefix key;
+        const unsigned char present = 1;
+        unsigned int j;
+        int known = 0;
+        char* copy;
+
+        if (paths[i][0] == '\0')
+        {
+            /* A broken symbolic link resolves to nothing; an empty prefix would
+             * match every path and silently disable the filter. */
+            continue;
+        }
+
+        dir_make_key(paths[i], &key);
+        for (j = 0; j < h->dir_count; j++)
+        {
+            if (strcmp(h->dirs[j], key.path) == 0)
+            {
+                known = 1;
+                break;
+            }
+        }
+        if (known)
+        {
+            continue;
+        }
+
+        if (g_libbpf.map_update_elem(h->monitored_dirs_fd, &key, &present, 0 /* BPF_ANY */) != 0)
+        {
+            /* Almost always E2BIG. The paths that did fit stay applied and the
+             * next call retries this one, so one log line per call is enough. */
+            if (!reported_full)
+            {
+                rt_log(&h->log,
+                       RT_LOG_ERROR,
+                       "could not add '%s' to the monitored directory filter (map full?); whodata events under it "
+                       "will not be delivered",
+                       key.path);
+                reported_full = 1;
+            }
+            rc = -1;
+            continue;
+        }
+
+        copy = strdup(key.path);
+        if (!copy)
+        {
+            /* In the kernel but not remembered: the next call would neither
+             * delete nor re-add it. Undo rather than leak a stale prefix. */
+            g_libbpf.map_delete_elem(h->monitored_dirs_fd, &key);
+            rc = -1;
+            continue;
+        }
+        h->dirs[h->dir_count++] = copy;
+    }
+
+    /* Enable last. Enabling first would blind the consumer for the length of
+     * this function; this way it only sees traffic it would have seen anyway. */
+    if (!h->dir_filter_on && set_dir_filter_enabled(h, 1) != 0)
+    {
+        rc = -1;
+    }
+    return rc;
+}
+
 int rt_poll(rt_handle_t handle, rt_sink_fn sink, void* user, int timeout_ms)
 {
     const struct rt_sinks sinks = {sink, NULL};
@@ -1633,6 +1862,7 @@ void rt_close(rt_handle_t handle)
     {
         g_libbpf.close_obj(h->obj);
     }
+    dir_forget_all(h);
     free(h);
 }
 

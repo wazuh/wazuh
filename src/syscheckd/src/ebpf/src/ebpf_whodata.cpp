@@ -25,7 +25,9 @@
 #include <sys/sysmacros.h>
 #include <thread>
 #include <unistd.h>
+#include <set>
 #include <unordered_map>
+#include <vector>
 
 #include "ebpf_whodata.hpp"
 
@@ -42,6 +44,16 @@ static std::atomic<bool> worker_stop {false};
 volatile bool event_received = false;
 volatile bool ebpf_hc_created = false;
 rt_engine_api_t rt_engine_api;
+
+/* The directory filter is set from the scan and symlink-check threads while the
+ * polling thread owns engine_mutex for its whole life, so it cannot be guarded
+ * by that mutex. This one guards both the wanted set and the handle the setter
+ * is allowed to touch; ebpf_whodata() clears that handle under it before
+ * closing, so a setter can never reach a freed engine. */
+static std::mutex dirs_mutex;
+static std::set<std::string> g_monitored_dirs;
+static bool g_monitored_dirs_set = false;
+static rt_handle_t g_dirs_handle = nullptr;
 time_t (*w_time)(time_t*) = time;
 
 int ebpf_kernel_queue_full_reported = 0;
@@ -221,6 +233,34 @@ static void complete_pending(uint64_t op_id, long long ret)
 }
 
 /* Callback for normal whodata events */
+/* Pushes the wanted set to the engine. Caller holds dirs_mutex. */
+static void apply_monitored_dirs()
+{
+    if (!g_dirs_handle || !g_monitored_dirs_set || !rt_engine_api.set_dir_filter)
+    {
+        return;
+    }
+
+    std::vector<const char*> paths;
+    paths.reserve(g_monitored_dirs.size() + 1);
+
+    for (const auto& dir : g_monitored_dirs)
+    {
+        paths.push_back(dir.c_str());
+    }
+    paths.push_back(nullptr);
+
+    if (rt_engine_api.set_dir_filter(g_dirs_handle, paths.data()) != 0)
+    {
+        auto logFn = fimebpf::instance().m_loggingFunction;
+
+        if (logFn)
+        {
+            logFn(LOG_WARNING, FIM_WARN_EBPF_DIRS_MAP_FULL);
+        }
+    }
+}
+
 void handle_event(const struct rt_file_event* e, void* ctx)
 {
     (void)ctx;
@@ -583,6 +623,24 @@ void fimebpf_initialize(bool (*fim_conf)(const char*),
                                    syscheckQueueSize);
 }
 
+void fimebpf_set_monitored_dirs(char** paths)
+{
+    std::set<std::string> dirs;
+
+    for (size_t i = 0; paths && paths[i]; i++)
+    {
+        if (paths[i][0] != '\0')
+        {
+            dirs.insert(paths[i]);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(dirs_mutex);
+    g_monitored_dirs = std::move(dirs);
+    g_monitored_dirs_set = true;
+    apply_monitored_dirs();
+}
+
 int ebpf_whodata_healthcheck()
 {
     std::lock_guard<std::mutex> owner(engine_mutex);
@@ -617,6 +675,12 @@ int ebpf_whodata_healthcheck()
     /* FIM reports what happened, not what was attempted, so an attribute
      * change, unlink or rename is held until the kernel says it succeeded. */
     filter.report_completions = 1;
+    /* Attaching with the probe as the only monitored prefix keeps every other
+     * path on the host out of the ring between rt_open() and the first
+     * fim_ebpf_update_dirs(); a filter set only afterwards would leave that
+     * window wide open. */
+    const char* probe_dirs[] = {probe_path, nullptr};
+    filter.dir_filter = probe_dirs;
     g_engine_handle = rt_engine_api.open(&filter);
 
     if (!g_engine_handle)
@@ -638,6 +702,15 @@ int ebpf_whodata_healthcheck()
         rt_engine_api.close(g_engine_handle);
         g_engine_handle = nullptr;
         return 1;
+    }
+
+    {
+        /* Replaces the probe prefix with whatever FIM has configured so far.
+         * Nothing is polling yet, so an interval with neither set loses
+         * nothing. */
+        std::lock_guard<std::mutex> lock(dirs_mutex);
+        g_dirs_handle = g_engine_handle;
+        apply_monitored_dirs();
     }
 
     // No poll is in flight. Publish ownership to ebpf_whodata without reopening.
@@ -692,6 +765,12 @@ int ebpf_whodata()
     flush_pending();
     worker_stop.store(true);
     consumer.join();
+    {
+        /* Stop the directory setter before the handle goes away: it runs on the
+         * scan and symlink-check threads, which do not stop here. */
+        std::lock_guard<std::mutex> lock(dirs_mutex);
+        g_dirs_handle = nullptr;
+    }
     rt_engine_api.close(g_engine_handle);
     g_engine_handle = nullptr;
     return 0;

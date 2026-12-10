@@ -25,6 +25,7 @@ struct rt_engine_api_t
     rt_handle_t (*open)(const struct rt_filter*) = rt_open;
     int (*poll)(rt_handle_t, rt_sink_fn, void*, int) = rt_poll;
     void (*close)(rt_handle_t) = rt_close;
+    int (*set_dir_filter)(rt_handle_t, const char* const*) = rt_set_dir_filter;
 };
 extern rt_engine_api_t rt_engine_api;
 

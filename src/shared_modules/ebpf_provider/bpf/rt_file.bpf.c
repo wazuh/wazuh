@@ -142,6 +142,29 @@ struct
  * regsafe() compares, so the two branches would never prune against each other
  * and the verifier would walk the whole unrolled loop twice. */
 
+/* Directories this handle reports events for, pushed by userspace. Longest
+ * prefix wins, so one entry covers a whole subtree.
+ *
+ * BPF_F_NO_PREALLOC is required for an LPM trie. The key is built in a per-CPU
+ * slot rather than on the BPF stack: 260 bytes would be half the 512-byte
+ * stack on its own. */
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct rt_dir_prefix);
+    __type(value, __u8);
+    __uint(max_entries, 1 << 14);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+} monitored_dirs SEC(".maps");
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, struct rt_dir_prefix);
+    __uint(max_entries, 1);
+} dir_prefix_heap SEC(".maps");
+
 /* Operations whose event is waiting for its return probe, keyed by pid_tgid.
  *
  * LRU rather than a plain hash so a return probe that never fires -- the
@@ -282,6 +305,15 @@ struct
 /* Non-zero when this handle filters on file names (name_filter_map). */
 #define FILTER_CFG_KEY_NAMES 3
 
+/* Non-zero when this handle filters on directory prefixes (monitored_dirs).
+ *
+ * Deliberately separate from "the trie is empty": off means every path is
+ * kept, which is what the container drain and the freshness poller need, while
+ * on with an empty trie means nothing is kept. Conflating the two would
+ * silently blind a consumer that pushed its directory list and got an empty
+ * one. */
+#define FILTER_CFG_KEY_DIRS 5
+
 /* Non-zero when this handle asked for completion records. Off by default, so a
  * consumer that never opted in pays neither the inflight map updates nor the
  * RT_EV_OP_DONE records on its ring. Each handle loads its own copy of this
@@ -301,7 +333,7 @@ struct
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, __u32);
     __type(value, __u32);
-    __uint(max_entries, 5);
+    __uint(max_entries, 6);
 } filter_cfg SEC(".maps");
 
 struct
@@ -566,6 +598,35 @@ statfunc __u32 skip_mask(void)
     __u32* mask = bpf_map_lookup_elem(&filter_cfg, &key);
 
     return mask ? *mask : 0;
+}
+
+/* True when filename sits under one of the pushed directories, or when this
+ * handle is not filtering on directories at all. */
+statfunc bool dir_wanted(const char* filename)
+{
+    __u32 cfg_key = FILTER_CFG_KEY_DIRS;
+    __u32* on = bpf_map_lookup_elem(&filter_cfg, &cfg_key);
+    if (!on || !*on)
+    {
+        return true;
+    }
+
+    __u32 heap_key = 0;
+    struct rt_dir_prefix* key = bpf_map_lookup_elem(&dir_prefix_heap, &heap_key);
+    if (!key)
+    {
+        return false;
+    }
+
+    long len = bpf_probe_read_kernel_str(key->path, sizeof(key->path), filename);
+    if (len <= 0)
+    {
+        return false;
+    }
+
+    /* len counts the NUL; the trie matches the characters only. */
+    key->prefixlen = (__u32)(len - 1) * 8;
+    return bpf_map_lookup_elem(&monitored_dirs, key) != NULL;
 }
 
 statfunc bool completions_wanted(void)
@@ -937,6 +998,13 @@ statfunc __u32 append_task_cwd(struct rt_file_event_packed* evt, __u32 off, stru
 /* Called only for events cgroup_wanted() let through, with the id it read. */
 statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __u64 dev, __u64 cgroup_id)
 {
+    /* Before anything is reserved or counted. A path this handle never asked
+     * about is not a drop: nothing was lost, it was never wanted. */
+    if (!dir_wanted(filename))
+    {
+        return;
+    }
+
     __u32 heap_key = 0;
     struct rt_file_event_packed* evt = bpf_map_lookup_elem(&event_heap, &heap_key);
     if (!evt)

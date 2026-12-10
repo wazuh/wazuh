@@ -92,6 +92,22 @@ enum rt_event_type
 #define RT_NAME_FILE   (1u << 0)
 #define RT_NAME_PARENT (1u << 1)
 
+/* Per-handle directory filter: an event is kept only when its path starts with
+ * one of the directories pushed into the LPM trie. The BPF program and the
+ * engine must agree on the key, so both take it from here.
+ *
+ * A path longer than this is matched on its first RT_DIR_FILTER_LEN bytes, so
+ * the filter is a superset rather than exact and the consumer stays
+ * responsible for the final decision. 256 keeps the key small enough to sit in
+ * a per-CPU map slot cheaply while covering ordinary monitored directories. */
+#define RT_DIR_FILTER_LEN 256
+
+struct rt_dir_prefix
+{
+    unsigned int prefixlen; /* in bits, as BPF_MAP_TYPE_LPM_TRIE requires */
+    char path[RT_DIR_FILTER_LEN];
+};
+
 enum rt_flags
 {
     /* Reserved: rt_file.bpf.c never sets it. Whether cgroup_id identifies a
