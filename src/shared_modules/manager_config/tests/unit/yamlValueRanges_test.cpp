@@ -126,6 +126,24 @@ TEST(YamlValueRanges, BlockScalarsStopBeforeTheirLineBreak)
                 ">-\n    folded one\n    folded two");
 }
 
+TEST(YamlValueRanges, BlockScalarsStopBeforeEveryLineBreakLibyamlReads)
+{
+    // libyaml also ends a line at CR, NEL, LS and PS: the block value stops before the break that closes it, and the
+    // breaks inside it and after it count as lines.
+    const std::vector<std::pair<std::string, std::string>> lineBreaks {
+        {"CR LF", "\r\n"}, {"CR", "\r"}, {"NEL", "\xC2\x85"}, {"LS", "\xE2\x80\xA8"}, {"PS", "\xE2\x80\xA9"}};
+    for (const auto& [name, lineBreak] : lineBreaks)
+    {
+        SCOPED_TRACE(name);
+        const std::string text = "cluster:\n  key: |-\n    line one" + lineBreak + "    line two" + lineBreak +
+                                 lineBreak + "  name: wazuh\n";
+        expectSlice(text, "/cluster/key", "|-\n    line one" + lineBreak + "    line two");
+        const auto range = only(text, "/cluster/key");
+        EXPECT_EQ(range.endLine, 4u);
+        EXPECT_EQ(range.endColumn, 13u);
+    }
+}
+
 TEST(YamlValueRanges, Collections)
 {
     const std::string blockMap =
