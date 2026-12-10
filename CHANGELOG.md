@@ -69,6 +69,8 @@
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Stopped reporting a container's whole inventory as changed when only its labels or annotations changed. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Removed the rows a deleted container left behind in two inventory tables the cleanup did not cover. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Applied pending database schema changes when upgrading an agent, which previously reached only new installations. |
+| [#42133](https://github.com/wazuh/wazuh/issues/42133) | Dropped file events from outside the monitored directories in the kernel, instead of resolving and discarding each one in the agent. |
+| [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reduced the size of each file event the kernel writes, so a burst of file activity fills the event buffer far later. |
 
 #### Removed
 
@@ -93,6 +95,9 @@
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Stopped attributing a container's file events to it after one of its cgroups was reused elsewhere on the host. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Kept the file and inventory data of a stopped container instead of discarding it as if the container had been deleted. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported the device of the filesystem a file is on in whodata events, so deletions and renames of files that are already gone match their file integrity database entry. |
+| [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported attribute changes made through a bind mount under the path they were made through, instead of another mount of the same filesystem. |
+| [#42133](https://github.com/wazuh/wazuh/issues/42133) | Stopped reporting attribute changes, deletions and renames that the kernel then refused. |
 
 ## Prior versions
 
