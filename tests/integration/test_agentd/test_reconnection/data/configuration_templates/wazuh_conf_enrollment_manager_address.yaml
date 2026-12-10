@@ -1,0 +1,17 @@
+    - sections:
+      - section: client
+        elements:
+            - server:
+                elements:
+                - address:
+                    value: '127.0.0.1'
+                - port:
+                    value: '1514'
+                - protocol:
+                    value: 'PROTOCOL'
+            - enrollment:
+                elements:
+                - enabled:
+                    value: 'yes'
+                - manager_address:
+                    value: 'MANAGER_ADDRESS'
