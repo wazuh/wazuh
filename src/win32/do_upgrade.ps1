@@ -434,8 +434,14 @@ if (-Not $incoming_item) {
         $hardlink_count = 0
     }
 
+    # Cheap bound before ever copying or parsing it, in bytes: empty or implausibly large
+    # for a CA certificate is rejected the same way a malformed one is.
+    $ca_size_reason = "is empty or larger than the 64 KiB a CA certificate should ever need"
+
     if ((Test-IsReparsePoint $incoming_ca_file) -or $hardlink_count -gt 1) {
         $ca_reject_reason = "is a symlink/junction or has more than one hard link"
+    } elseif ($incoming_item.Length -gt 65536) {
+        $ca_reject_reason = $ca_size_reason
     } else {
         try {
             Copy-Item -Path $incoming_ca_file -Destination $ca_snapshot -Force -ErrorAction Stop
@@ -448,10 +454,9 @@ if (-Not $incoming_item) {
         }
     }
 
-    # Cheap bound before ever parsing it: empty or implausibly large for a CA
-    # certificate is rejected the same way a malformed one is.
-    if (-Not $ca_reject_reason -and ([string]::IsNullOrEmpty($ca_pem) -or $ca_pem.Length -gt 65536)) {
-        $ca_reject_reason = "is empty or larger than the 64 KiB a CA certificate should ever need"
+    # Checked again on the snapshot, which is what gets parsed: the file may have changed since.
+    if (-Not $ca_reject_reason -and ([string]::IsNullOrEmpty($ca_pem) -or (New-Object System.IO.FileInfo $ca_snapshot).Length -gt 65536)) {
+        $ca_reject_reason = $ca_size_reason
     }
 
     # A trust store is legitimately a BUNDLE since #39321: the agent adopts up to
@@ -674,7 +679,7 @@ function probe_server($server, $port, $endpoint) {
 # TLS trust -- but it is exactly what AGENT_VERIFY_SYSTEM needs to work post-upgrade.
 function probe_server_verified($server, $port, $endpoint) {
     if (-Not (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
-        write-output "$(Get-Date -format u) - Certificate trust check not possible: Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)); treating as not verified." >> .\upgrade\upgrade.log
+        write-output "$(Get-Date -format u) - Certificate trust check not possible: Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)); the system trust store is treated as not verifying the manager's certificate." >> .\upgrade\upgrade.log
         return $false
     }
 
