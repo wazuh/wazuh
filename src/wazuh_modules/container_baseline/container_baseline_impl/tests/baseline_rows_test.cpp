@@ -366,6 +366,21 @@ TEST(BuildUserDbsyncRow, FillsTheHostsMembershipAndSignedFields)
     EXPECT_EQ(data.at("user_is_remote"), 0);
 }
 
+TEST(BuildUserDbsyncRow, ReplacesInvalidUtf8InsteadOfThrowing)
+{
+    UserBaselineRow row;
+    row.container_id = "cid1";
+    row.name         = "jose";
+    row.description  = "Jos\xE9";
+    row.groups       = {"caf\xE9"};
+
+    std::string json;
+    ASSERT_NO_THROW(json = BuildUserDbsyncRow(row));
+    const auto data = nlohmann::json::parse(json);
+    EXPECT_EQ(data.at("user_full_name"), "Jos\xEF\xBF\xBD");
+    EXPECT_EQ(data.at("user_groups"), "caf\xEF\xBF\xBD");
+}
+
 TEST(BuildGroupDbsyncRow, FillsTheHostsSignedAndHiddenFields)
 {
     GroupBaselineRow row;

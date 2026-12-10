@@ -433,6 +433,10 @@ class EXPORTED Syscollector final
         ///                   whole-node pass, which walks them anyway.
         /// @return Whether the pass ran: false when stopping or paused.
         bool runContainerBaselinePass(bool delta_only = false, const ContainerTables& refresh = {});
+        /// runContainerBaselinePass() for syncLoop(), which must not throw: init() still owns joinable
+        /// threads. An exception is logged as scan() logs its container task, and the request is dropped.
+        /// @return false only when the pass did not run and its requests should be restored.
+        bool tryContainerBaselinePass(bool delta_only = false, const ContainerTables& refresh = {});
 
         /// @brief Delete the rows of every container in the DB but absent from
         /// `keep`, emitting DELETED events. `keep` is the set that still

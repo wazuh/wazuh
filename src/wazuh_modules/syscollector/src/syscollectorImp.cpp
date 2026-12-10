@@ -3642,6 +3642,38 @@ bool Syscollector::scanContainerBaselineDelta(const ContainerTables& refresh)
 #endif
 }
 
+bool Syscollector::tryContainerBaselinePass(bool delta_only, const ContainerTables& refresh)
+{
+    // The key scan() uses for the same task, so a repeated error is logged as an error once a day.
+    const std::string taskKey {"scanContainerBaseline"};
+
+    try
+    {
+        const bool ran {runContainerBaselinePass(delta_only, refresh)};
+
+        if (ran)
+        {
+            m_scanErrors.succeeded(taskKey);
+        }
+
+        return ran;
+    }
+    catch (const std::exception& ex)
+    {
+        const std::string message {ex.what()};
+        const auto level {m_scanErrors.failed(taskKey, message)};
+
+        if (m_logFunction)
+        {
+            m_logFunction(level, message);
+        }
+
+        // Restoring the request would re-run the same failure on every loop iteration; the next
+        // periodic pass reads these containers again.
+        return true;
+    }
+}
+
 bool Syscollector::runContainerBaselinePass(bool delta_only, const ContainerTables& refresh)
 {
     // syncLoop() dispatches the container pass on its own deadline, so it no
@@ -4737,7 +4769,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             {
                 const auto refresh = pass.refresh ? takeRefreshPending() : ContainerTables {};
 
-                if (!runContainerBaselinePass(pass.delta_only, refresh))
+                if (!tryContainerBaselinePass(pass.delta_only, refresh))
                 {
                     restoreRefreshPending(refresh);
                 }
@@ -4758,7 +4790,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
         // A whole-node pass serves any refresh already requested -- if it runs.
         const auto covered = takeRefreshPending();
 
-        if (!runContainerBaselinePass())
+        if (!tryContainerBaselinePass())
         {
             restoreRefreshPending(covered);
         }
@@ -4832,7 +4864,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             // every container.
             const auto pending = takeRefreshPending();
 
-            if (!runContainerBaselinePass(pass.delta_only, pass.refresh ? pending : ContainerTables {}))
+            if (!tryContainerBaselinePass(pass.delta_only, pass.refresh ? pending : ContainerTables {}))
             {
                 restoreRefreshPending(pending);
             }
