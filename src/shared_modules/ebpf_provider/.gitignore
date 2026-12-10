@@ -14,5 +14,6 @@ rt_engine_skip_test
 rt_engine_paths_test
 rt_engine_names_test
 rt_engine_socket_test
+rt_engine_dirs_test
 rt_engine_loader_test
 rt_engine_decode_test

@@ -710,16 +710,28 @@ statfunc int submit_done(long ret)
     return 0;
 }
 
-statfunc void bump_drop_counter_by(__u64 cgroup_id, __u32 n)
+/* The two counters are charged separately because they answer different
+ * questions. The global one is the in-band count a delivered record carries, so
+ * a record that is itself lost has to hand back everything it was carrying. The
+ * per-cgroup one is attribution: every one of those pending drops was already
+ * charged to the cgroup that lost it, so charging them again here -- once per
+ * subsequent failure -- grows the per-cgroup total with the square of the
+ * number of drops. */
+statfunc void bump_drop_counter_by(__u64 cgroup_id, __u32 global_n, __u32 cgroup_n)
 {
     __u32 key = 0;
     __u32* counter = bpf_map_lookup_elem(&drops_map, &key);
-    if (counter)
+    if (counter && global_n)
     {
-        __sync_fetch_and_add(counter, n);
+        __sync_fetch_and_add(counter, global_n);
     }
 
-    /* Attribute the same drop to the cgroup that would have owned the event. */
+    if (!cgroup_n)
+    {
+        return;
+    }
+
+    /* Attribute the drop to the cgroup that would have owned the event. */
     __u32* per_cgroup = bpf_map_lookup_elem(&cgroup_drops_map, &cgroup_id);
     if (!per_cgroup)
     {
@@ -732,13 +744,13 @@ statfunc void bump_drop_counter_by(__u64 cgroup_id, __u32 n)
     }
     if (per_cgroup)
     {
-        __sync_fetch_and_add(per_cgroup, n);
+        __sync_fetch_and_add(per_cgroup, cgroup_n);
     }
 }
 
 statfunc void bump_drop_counter(__u64 cgroup_id)
 {
-    bump_drop_counter_by(cgroup_id, 1);
+    bump_drop_counter_by(cgroup_id, 1, 1);
 }
 
 statfunc __u32 take_drop_counter(void)
@@ -1077,7 +1089,7 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
          * back rather than losing it with the event. */
         if (evt->dropped)
         {
-            bump_drop_counter_by(cgroup_id, evt->dropped);
+            bump_drop_counter_by(cgroup_id, evt->dropped, 0);
         }
         return;
     }
@@ -1115,7 +1127,7 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
          * previously pending drops into this record, and the record is now
          * lost too, so charge all of them again rather than losing the count
          * with the event. */
-        bump_drop_counter_by(cgroup_id, evt->dropped + 1);
+        bump_drop_counter_by(cgroup_id, evt->dropped + 1, 1);
     }
 }
 
