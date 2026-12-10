@@ -789,6 +789,63 @@ void test_OS_UpdateKeys_reloads_with_a_single_open(void **state)
     OS_FreeKeys(&keys);
 }
 
+/* A line whose address does not parse is left out with a warning, the other agents load, and the line
+ * is kept as it was for a later rewrite of the file */
+void test_OS_UpdateKeys_skips_an_entry_with_an_invalid_address(void **state)
+{
+    keystore keys;
+    keyentry surrogate;
+    char warning[OS_MAXSTR];
+
+    memset(&surrogate, 0, sizeof(surrogate));
+    surrogate.keyid = 0;
+
+    reload_keys_init(&keys);
+
+    expect_keys_file_state(456, 8);
+    expect_wfopen(KEYS_FILE, "r", (FILE *)1234);
+
+    expect_reload_debug_lines();
+
+    expect_value(__wrap_fgets, __stream, 1234);
+    will_return(__wrap_fgets, "002 agent2 not-an-address key2\n");
+    expect_string(__wrap_OS_IsValidIP, ip_address, "not-an-address");
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, 0);
+    snprintf(warning, sizeof(warning),
+             "%s line 1: the address 'not-an-address' registered for agent '002' is not a valid address or range; "
+             "the agent is ignored until it is fixed.", KEYS_FILE);
+    expect_string(__wrap__mwarn, formatted_msg, warning);
+
+    expect_value(__wrap_fgets, __stream, 1234);
+    will_return(__wrap_fgets, "001 agent1 1.1.1.1 key\n");
+    expect_string(__wrap_OS_IsValidIP, ip_address, "1.1.1.1");
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, -3);
+    expect_value(__wrap_fgets, __stream, 1234);
+    will_return(__wrap_fgets, NULL);
+    expect_fclose((FILE *)1234, 0);
+
+    expect_counter_open_fails("queue/rids/001", 0);
+    expect_counter_open_fails("queue/rids/sender_counter", 0);
+    expect_string(__wrap__merror, formatted_msg, counter_open_message("queue/rids/001", EMFILE, 2));
+
+    expect_any(__wrap_rbtree_get, tree);
+    expect_string(__wrap_rbtree_get, key, "001");
+    will_return(__wrap_rbtree_get, &surrogate);
+
+    errno_after_rbtree_init = EMFILE;
+    assert_int_equal(OS_UpdateKeys(&keys), 0);
+
+    assert_int_equal(keys.keysize, 1);
+    assert_string_equal(keys.keyentries[0]->id, "001");
+    assert_int_equal(keys.id_counter, 2);
+    assert_int_equal(keys.removed_keys_size, 1);
+    assert_string_equal(keys.removed_keys[0], "002 agent2 not-an-address key2");
+
+    OS_FreeKeys(&keys);
+}
+
 /* Last of the three: the keys file may be missing from now on (there is no way back) */
 void test_OS_UpdateKeys_missing_keys_file_empties_keystore(void **state)
 {
@@ -857,6 +914,7 @@ int main(void)
 
         cmocka_unit_test_setup_teardown(test_OS_UpdateKeys_defers_when_keys_file_cannot_be_opened, setup_reload, teardown_reload),
         cmocka_unit_test_setup_teardown(test_OS_UpdateKeys_reloads_with_a_single_open, setup_reload, teardown_reload),
+        cmocka_unit_test_setup_teardown(test_OS_UpdateKeys_skips_an_entry_with_an_invalid_address, setup_reload, teardown_reload),
         cmocka_unit_test_setup_teardown(test_OS_UpdateKeys_missing_keys_file_empties_keystore, setup_reload, teardown_reload)
     };
 

@@ -20,6 +20,81 @@ namespace cm::store
 const std::vector<NamespaceId> FORBIDDEN_NAMESPACES = {
     NamespaceId("output"), NamespaceId("system"), NamespaceId("default")};
 
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath)
+{
+    const auto checkFile = [](const std::filesystem::path& file) -> std::optional<std::string>
+    {
+        std::ifstream in(file);
+        if (!in)
+        {
+            return fmt::format("Failed to open output file '{}'", file.string());
+        }
+
+        const std::string ymlContent((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+
+        json::Json output;
+        try
+        {
+            output = json::Json(yml::Converter::loadYMLfromString(ymlContent));
+        }
+        catch (const std::exception& e)
+        {
+            return fmt::format("Failed to parse output file '{}': {}", file.string(), e.what());
+        }
+
+        if (!output.isObject())
+        {
+            return fmt::format("Output file '{}' does not hold an output definition", file.string());
+        }
+        if (!output.isString("/name"))
+        {
+            return fmt::format("Output file '{}' has no 'name' or it is not a string", file.string());
+        }
+        if (!output.isBool("/enabled"))
+        {
+            return fmt::format("Output file '{}' has no 'enabled' or it is not a boolean", file.string());
+        }
+
+        return std::nullopt;
+    };
+
+    try
+    {
+        if (!std::filesystem::is_directory(outputsPath))
+        {
+            return std::nullopt;
+        }
+
+        for (const auto& dir : std::filesystem::directory_iterator(outputsPath))
+        {
+            if (!dir.is_directory())
+            {
+                continue;
+            }
+
+            for (const auto& entry : std::filesystem::directory_iterator(dir.path()))
+            {
+                const auto ext = entry.path().extension();
+                if (!entry.is_regular_file() || (ext != ".yml" && ext != ".yaml"))
+                {
+                    continue;
+                }
+
+                if (auto error = checkFile(entry.path()))
+                {
+                    return error;
+                }
+            }
+        }
+    }
+    catch (const std::filesystem::filesystem_error& e)
+    {
+        return fmt::format("Failed to read the outputs in '{}': {}", outputsPath.string(), e.what());
+    }
+
+    return std::nullopt;
+}
+
 CMStore::~CMStore() = default;
 
 CMStore::CMStore(std::string_view path, std::string_view outputsPath)

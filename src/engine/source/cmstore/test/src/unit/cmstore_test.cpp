@@ -944,6 +944,65 @@ TEST_F(CMStoreNSTest, GetOutputsForSpaceEmptyKeyFallsBackToDefault)
     ASSERT_EQ(outputs.size(), 1U);
 }
 
+// ======================== Output files check ========================
+
+TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsBuildableFiles)
+{
+    std::filesystem::create_directories(outputsPath() / "standard");
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    writeOutputFile(outputsPath() / "standard" / "space-output.yaml", "output/standard/0");
+    writeFile(outputsPath() / "default" / "notes.txt", "not an output");
+
+    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath()), std::nullopt);
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesMissingPathIsNotJudged)
+{
+    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath() / "missing"), std::nullopt);
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutEnabled)
+{
+    const auto file = outputsPath() / "standard" / "no-enabled.yml";
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    writeFile(file, "name: output/no-enabled/0\noutputs:\n  - file: alerts\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("'enabled'"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEnabledThatIsNotBoolean)
+{
+    writeFile(outputsPath() / "default" / "text-enabled.yml", "name: output/text/0\nenabled: \"yes\"\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("'enabled'"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutName)
+{
+    const auto file = outputsPath() / "default" / "no-name.yml";
+    writeFile(file, "enabled: true\noutputs:\n  - file: alerts\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("'name'"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithInvalidYAML)
+{
+    const auto file = outputsPath() / "default" / "bad.yml";
+    writeFile(file, "key: value\n  bad: : indent\n: : :");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+}
+
 // ======================== Integration CRUD ========================
 
 TEST_F(CMStoreNSTest, CreateAndGetIntegration)

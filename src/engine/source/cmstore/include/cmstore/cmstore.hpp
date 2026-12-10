@@ -4,6 +4,7 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
@@ -62,6 +63,20 @@ public:
     /** @copydoc ICMStore::existsNamespace */
     bool existsNamespace(const NamespaceId& nsId) const override;
 };
+
+/**
+ * @brief Check the local output files a policy build reads, without building them
+ *
+ * Reads every `.yml`/`.yaml` file of each directory directly under the outputs path (`default` and one per
+ * space) and checks what every output needs before its build starts: valid YAML holding an object, a string
+ * `name` and a boolean `enabled`. A file that fails here fails the build of every policy that reads its
+ * directory, which leaves the space without a route.
+ *
+ * @param outputsPath the base path for local outputs (contains default/ and the space directories)
+ * @return the first problem found, naming the file, or std::nullopt when there is none. A path that is not a
+ * directory is not judged here.
+ */
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath);
 
 } // namespace cm::store
 

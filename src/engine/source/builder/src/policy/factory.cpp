@@ -8,6 +8,8 @@
 
 #include <fmt/format.h>
 
+#include <base/logging.hpp>
+
 #include <fastmetrics/registry.hpp>
 #include <store/utils.hpp>
 
@@ -100,7 +102,18 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
     {
         auto assetName = syntax::asset::getAssetName(assetData);
 
-        if (!syntax::asset::isEnabledResource(assetData))
+        bool enabled = false;
+        try
+        {
+            enabled = syntax::asset::isEnabledResource(assetData);
+        }
+        catch (const std::exception& e)
+        {
+            // Name the asset: this error is all the log says about why the policy did not build
+            throw std::runtime_error(
+                fmt::format("Error building {} {}{}: {}", assetType, assetName, contextInfo, e.what()));
+        }
+        if (!enabled)
         {
             return;
         }
@@ -295,7 +308,19 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         const auto outputsForSpace = cmStoreNsReader->getOutputsForSpace(policy.getOriginSpace());
         for (const auto& output : outputsForSpace)
         {
-            buildAndStoreAsset(output, "", AssetPipelineStage::OUTPUTS_TREE, "Output");
+            // A local output file that does not build is left out, and says so: failing the whole policy
+            // over it would leave the space without a route and every one of its events discarded
+            try
+            {
+                buildAndStoreAsset(output, "", AssetPipelineStage::OUTPUTS_TREE, "Output");
+            }
+            catch (const std::exception& e)
+            {
+                LOG_ERROR("Local output of space '{}' not loaded, the events of that space are not sent to it "
+                          "until its file is fixed: {}",
+                          policy.getOriginSpace(),
+                          e.what());
+            }
         }
     }
 

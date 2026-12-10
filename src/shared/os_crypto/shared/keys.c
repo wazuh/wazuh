@@ -116,6 +116,14 @@ int OS_AddKey(keystore *keys, const char *id, const char *name, const char *ip, 
     char *tmp_str;
     char _finalstr[KEYSIZE];
     char ip_key[IPSIZE + 1];
+    os_ip *agent_ip;
+
+    /* Agent IP: checked before the key store is touched, so that an invalid one leaves it as it was */
+    os_calloc(1, sizeof(os_ip), agent_ip);
+    if (OS_IsValidIP(ip, agent_ip) == 0) {
+        w_free_os_ip(agent_ip);
+        return OS_INVALID;
+    }
 
     /* Allocate for the whole structure */
     keys->keyentries = (keyentry **)realloc(keys->keyentries,
@@ -134,10 +142,7 @@ int OS_AddKey(keystore *keys, const char *id, const char *name, const char *ip, 
                keys->keyentries[keys->keysize]);
 
     /* Agent IP */
-    os_calloc(1, sizeof(os_ip), keys->keyentries[keys->keysize]->ip);
-    if (OS_IsValidIP(ip, keys->keyentries[keys->keysize]->ip) == 0) {
-        merror_exit(INVALID_IP, ip);
-    }
+    keys->keyentries[keys->keysize]->ip = agent_ip;
 
     /* We need to remove the "/" from the CIDR */
     if ((tmp_str = strchr(keys->keyentries[keys->keysize]->ip->ip, '/')) != NULL) {
@@ -268,6 +273,7 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
     char key[KEYSIZE + 1];
     char *end;
     int id_number;
+    unsigned int line_number = 0;
 
     /* Initialize hashes */
     keys->keytree_id = rbtree_init();
@@ -299,6 +305,11 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
         while (fgets(buffer, OS_BUFFER_SIZE, fp) != NULL) {
             char *tmp_str;
             char *valid_str;
+            char *name_start;
+            char *ip_start;
+            char *key_start;
+
+            line_number++;
 
             if ((buffer[0] == '#') || (buffer[0] == ' ')) {
                 continue;
@@ -356,6 +367,7 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             *tmp_str = '\0';
             tmp_str++;
+            name_start = valid_str;
             strncpy(name, valid_str, KEYSIZE - 1);
 
             /* Get IP address */
@@ -368,6 +380,8 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             *tmp_str = '\0';
             tmp_str++;
+            ip_start = valid_str;
+            key_start = tmp_str;
             strncpy(ip, valid_str, KEYSIZE - 1);
 
             /* Get key */
@@ -379,8 +393,19 @@ static void read_keys_from(keystore *keys, FILE *fp, key_mode_t key_mode, int sa
 
             strncpy(key, valid_str, KEYSIZE - 1);
 
-            /* Generate the key hash */
-            OS_AddKey(keys, id, name, ip, key, 0);
+            /* Generate the key hash. An address that does not parse leaves the entry out instead of
+             * stopping the daemon: the agent is not known until the line is fixed, and every other
+             * agent keeps working. The line itself is kept as it is, so a later rewrite of the file
+             * does not lose it. */
+            if (OS_AddKey(keys, id, name, ip, key, 0) < 0) {
+                mwarn("%s line %u: the address '%s' registered for agent '%s' is not a valid address or range; "
+                      "the agent is ignored until it is fixed.", KEYS_FILE, line_number, ip, id);
+
+                name_start[-1] = ' ';
+                ip_start[-1] = ' ';
+                key_start[-1] = ' ';
+                save_removed_key(keys, buffer);
+            }
 
             /* Clear the memory */
             __memclear(id, name, ip, key, KEYSIZE + 1);

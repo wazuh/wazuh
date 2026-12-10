@@ -207,7 +207,16 @@ int main(int argc, char* argv[])
             base::logging::initManager(stderrOnly);
             try
             {
-                conf::Conf(std::make_shared<conf::FileLoader>(internalOptionsPath())).load();
+                conf::Conf testConf(std::make_shared<conf::FileLoader>(internalOptionsPath()));
+                testConf.load();
+
+                // Local output files: one that cannot build leaves its space without a route, and the
+                // events of that space are then discarded, so it is refused here as well
+                if (const auto error = cm::store::checkOutputFiles(testConf.get<std::string>(conf::key::OUTPUTS_PATH)))
+                {
+                    fprintf(stderr, "Error loading the outputs: %s\n", error->c_str());
+                    return EXIT_FAILURE;
+                }
             }
             catch (const std::exception& e)
             {
