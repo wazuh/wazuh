@@ -41,6 +41,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the cluster master deleting files named by a peer in the file reception handlers. ([#41908](https://github.com/wazuh/wazuh/pull/41908))
 - Fixed the pre-decoder reading past the end of a syslog line that ends at the closing bracket of its `[ID n facility.severity]` tag, and dropping the first character of the log when no space follows the tag. ([#42159](https://github.com/wazuh/wazuh/pull/42159))
 - Fixed the pre-decoder reading past the end of a line made of a Suricata timestamp and a single space. ([#42159](https://github.com/wazuh/wazuh/pull/42159))
+- Fixed the manager start sometimes succeeding with `use_password` enabled and an empty `authd.pass`, which left every daemon running except `wazuh-authd`. `wazuh-authd` now checks the file before going to the background, so the start fails at once instead of after 60 seconds or not at all. ([#42341](https://github.com/wazuh/wazuh/pull/42341))
 
 ### Agent
 
