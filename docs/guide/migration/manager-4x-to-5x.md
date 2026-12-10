@@ -999,7 +999,9 @@ was renamed to `WAZUH_SSL_VERIFICATION` with no alias, and the old spelling is r
   under another name.
 - **Agent ids.** Because ids are preserved (except for agents above `9999999` migrated with the
   tool), historical documents in the 4.x indices and new
-  documents in the 5.0 ones refer to the same agent by the same id. Re-enrolling agents instead
+  documents in the 5.0 ones refer to the same agent by the same id. Above `9999999` they do not:
+  the agents the tool skips re-enroll under new ids from `10000000` up, which in 4.x may have
+  belonged to other skipped agents. Re-enrolling agents instead
   of carrying `client.keys` breaks that: ids are reassigned in enrollment order.
 
 ## If you re-enroll instead
