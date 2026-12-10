@@ -133,7 +133,21 @@ TEST_F(RegistryStringTest, BinaryValueIsNotAString)
     ASSERT_TRUE(setRawValue(L"Name", REG_BINARY, PACKAGE_NAME, static_cast<DWORD>(strlen(PACKAGE_NAME))));
 
     const Utils::Registry reg(HKEY_CURRENT_USER, STRING_TEST_SUBKEY);
-    EXPECT_THROW(reg.string("Name"), std::runtime_error);
+
+    // std::system_error (a failed read) is also a std::runtime_error: only the type refusal passes.
+    try
+    {
+        reg.string("Name");
+        ADD_FAILURE() << "A REG_BINARY value was read as a string";
+    }
+    catch (const std::system_error& e)
+    {
+        ADD_FAILURE() << "The read failed instead of refusing the type: " << e.what();
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string::npos, std::string {e.what()}.find("is not a string"));
+    }
 
     std::string value {"untouched"};
     EXPECT_FALSE(reg.string("Name", value));
@@ -157,6 +171,26 @@ TEST_F(RegistryStringTest, DwordValueIsNotAString)
     std::string value {"untouched"};
     EXPECT_FALSE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Version", value));
     EXPECT_EQ("untouched", value);
+}
+
+TEST_F(RegistryStringTest, QwordShorterThanEightBytes)
+{
+    constexpr ULONGLONG data {0x0000000000414141};
+    ASSERT_TRUE(setRawValue(L"InstallTime", REG_QWORD, &data, 3));
+
+    ULONGLONG value {0x1122334455667788};
+    EXPECT_FALSE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).qword("InstallTime", value));
+    EXPECT_EQ(0x1122334455667788u, value);
+}
+
+TEST_F(RegistryStringTest, QwordWithEightBytes)
+{
+    constexpr ULONGLONG data {0x01D9A1B2C3D4E5F6};
+    ASSERT_TRUE(setRawValue(L"InstallTime", REG_QWORD, &data, sizeof(data)));
+
+    ULONGLONG value {0};
+    EXPECT_TRUE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).qword("InstallTime", value));
+    EXPECT_EQ(data, value);
 }
 
 TEST_F(RegistryUtilsTest, RegistryDWORD)
