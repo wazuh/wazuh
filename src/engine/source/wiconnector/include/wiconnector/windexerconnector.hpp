@@ -3,6 +3,7 @@
 #define _WINDEXER_CONNECTOR_HPP
 
 #include <atomic>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -39,6 +40,19 @@ struct Config
 };
 
 /**
+ * @brief Clock, sleep and jitter used by the per-page retry of the IOC download.
+ *
+ * Every member left empty takes its default: `std::chrono::steady_clock::now`, `std::this_thread::sleep_for` and a
+ * uniform real number in [-0.5, 0.5]. Tests inject them so that no retry sleeps.
+ */
+struct RetryTiming
+{
+    std::function<std::chrono::steady_clock::time_point()> now; ///< Current time
+    std::function<void(std::chrono::milliseconds)> sleep;       ///< Sleeps for one slice of a wait
+    std::function<double()> jitter;                             ///< Relative jitter of a wait, in [-0.5, 0.5]
+};
+
+/**
  * @brief Concrete implementation of the WIndexer connector interface.
  *
  * This class provides a thread-safe wrapper around an asynchronous indexer connector,
@@ -59,6 +73,7 @@ private:
     std::shared_mutex m_mutex;
     std::size_t m_maxHitsPerRequest;
     std::atomic<bool> m_shutdownRequested {false}; ///< Flag to signal in-flight pagination loops to abort
+    RetryTiming m_retryTiming;                     ///< Clock, sleep and jitter of the per-page retry
 
     std::optional<std::size_t>
     queryByBatches(std::string_view indexName,
@@ -66,7 +81,8 @@ private:
                    std::size_t batchSize,
                    const std::function<void(const json::Json&)>& onDocument,
                    const std::optional<std::string_view>& sourceFilter = std::nullopt,
-                   const std::optional<std::string_view>& consumerIdToValidate = std::nullopt);
+                   const std::optional<std::string_view>& consumerIdToValidate = std::nullopt,
+                   bool retryThrottledPages = false);
 
     bool existsIndex(std::string_view indexName);
 
@@ -98,8 +114,11 @@ public:
      *
      * @param async Owned implementation of IIndexerConnectorAsync used for every backend call.
      * @param maxHitsPerRequest Maximum number of hits per paginated request (clamped to 1 if zero).
+     * @param timing Clock, sleep and jitter of the per-page retry; empty members take their defaults.
      */
-    WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async, const std::size_t maxHitsPerRequest);
+    WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async,
+                      const std::size_t maxHitsPerRequest,
+                      RetryTiming timing = {});
 
     /**
      * @brief Indexes the given data into the specified index.
@@ -198,7 +217,8 @@ public:
      * @brief Requests a graceful shutdown of in-flight pagination operations.
      *
      * Sets an internal flag checked between batches in @ref getPolicy and @ref queryByBatches
-     * (used by @ref streamIocsByType and @ref getIocTypeHashes). This allows long-running
+     * (used by @ref streamIocsByType and @ref getIocTypeHashes), and during the wait before a page of
+     * @ref streamIocsByType is retried. This allows long-running
      * synchronization operations to abort promptly without waiting for full pagination to
      * complete. Unlike @ref shutdown, this method is non-destructive: it only signals intent
      * and does not destroy the underlying async connector.

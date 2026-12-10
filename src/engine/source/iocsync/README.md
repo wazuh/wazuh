@@ -117,7 +117,7 @@ All external dependencies (`IWIndexerConnector`, `IKVDBManager`, `store::IStore`
 
 ### Retry Logic
 
-Remote checks (`isConsumerReadyForSync`, `existIocDataInRemote`, `getRemoteHashesFromRemote`) use `base::utils::executeWithRetry` with `m_attempts` (`analysisd.ioc_indexer_connector_max_retries`, default 3) and `m_waitSeconds` (`analysisd.ioc_indexer_connector_retry_interval`, default 5) for resilience against transient network issues; a zero is raised to 1. The download stream itself is not retried. The shutdown flag `m_shutdownRequested` is passed to `executeWithRetry`, which checks it before each attempt and during inter-retry sleep (split into 1-second chunks).
+Remote checks (`isConsumerReadyForSync`, `existIocDataInRemote`, `getRemoteHashesFromRemote`) use `base::utils::executeWithRetry` with `m_attempts` (`analysisd.ioc_indexer_connector_max_retries`, default 3) and `m_waitSeconds` (`analysisd.ioc_indexer_connector_retry_interval`, default 5) for resilience against transient network issues; a zero is raised to 1. The download stream is not retried as a whole: `WIndexerConnector::streamIocsByType()` retries a page the indexer throttled (`429`, `502`/`503`/`504`) or could not answer, on the same point in time and cursor with half the hits, up to 5 times within 240 s of the last good request (see the `wiconnector` README, *Batched Query Abstraction*); when that budget runs out the type fails as before. The shutdown flag `m_shutdownRequested` is passed to `executeWithRetry`, which checks it before each attempt and during inter-retry sleep (split into 1-second chunks).
 
 ### Graceful Shutdown
 
@@ -125,7 +125,7 @@ Remote checks (`isConsumerReadyForSync`, `existIocDataInRemote`, `getRemoteHashe
 
 - Sets `m_shutdownRequested` (`std::atomic<bool>`) to `true`.
 - `synchronize()` checks the flag at multiple points: before starting, before each IOC type iteration, and in the outer `catch` block (where types left `UPDATING` are reset to `READY`).
-- `executeWithRetry` aborts early when the flag is set.
+- `executeWithRetry` aborts early when the flag is set, and so does the wait before a retried page of the download (`WIndexerConnector::requestShutdown()`, checked every 100 ms).
 - A download that fails while the flag is set does not count toward [failure escalation](#failure-escalation), nor does a cycle aborted by it.
 - If the underlying indexer throws `IndexerConnectorException` during `streamIocsByType()` (due to `WIndexerConnector::requestShutdown()`), the exception propagates through `downloadAndPopulateDB()` which triggers a rollback of the temporary database — **preventing promotion of a partially-downloaded dataset via hot-swap**.
 - The module is registered in the exit handler in `main.cpp`; on SIGINT/SIGTERM, `requestShutdown()` is called and the sync cycle aborts within one batch round-trip.
@@ -165,7 +165,7 @@ iocsync/
         │   ├── iocsync_status_test.cpp
         │   └── errorSummary_test.cpp
         └── component/
-            └── iocsync_load_test.cpp # Sync callback over a real KVDBManager
+            └── iocsync_load_test.cpp # Sync over a real KVDBManager (and a real WIndexerConnector)
 ```
 
 ## Public Interface
@@ -239,13 +239,13 @@ Tracks per-type sync state with JSON serialization:
 | `iocsync_iocsync` | STATIC | `iocsync::iocsync` | Implementation (links `iockvdb::ikvdb`, `wIndexerConnector::iwIndexerConnector`, `store::istore`) |
 | `iocsync_mocks` | INTERFACE | `iocsync::mocks` | GMock mock of `IIocSync` (`ENGINE_BUILD_TEST`) |
 | `iocsync_utest` | Executable | — | Unit tests (`ENGINE_BUILD_TEST`) |
-| `iocsync_ctest` | Executable | — | Component tests over a real `KVDBManager` (RocksDB; `ENGINE_BUILD_TEST`) |
+| `iocsync_ctest` | Executable | — | Component tests over a real `KVDBManager` (RocksDB; `ENGINE_BUILD_TEST`); links `wIndexerConnector::wIndexerConnector` for the real connector over a fake `IIndexerConnectorAsync` |
 
 ## Testing
 
 `iocsync_status_test.cpp` (`iocsync_utest`) covers the status snapshot and failure reporting with mocked store, indexer connector and KVDB manager: initial status, failed cycles marking unsynced types `FAILED`, a failed per-type download reported `FAILED` while the old version stays available, a successful per-type sync reported `READY`, a type with no remote hash and no version reported `FAILED`, an index-check error retried then failing the cycle, a missing IOC index not retried, and restoring `last_successful_update` from the store. It also covers the empty database: same hash with an empty database forcing a full resync, a legitimately empty type not downloaded again, the known-empty hash cleared once the type gets data, a failed forced resync keeping the hash and availability. The escalation is covered by `ThirdConsecutiveFailureLogsOneError`, `EscalationNamesThePreviousVersion`, the three `EscalationSaysNoData*` cases (database empty, gone, or its emptiness check throwing), `CycleFailureLogsOneErrorNamingEveryType` and the parameterized `ByCause/IocSyncEscalationTest.CountByCause/*`, which asserts `consecutiveFailures()` after one cycle of each cause (counts, does not count, resets) and, for the causes that count, runs a third failure to check that the ERROR replaces the cause's WARNING (or joins the cycle's); log lines are asserted with `base::test::LogCapture`. `errorSummary_test.cpp` (same executable) covers `summarizeError()`: a 429 circuit-breaker body reduced to status, type and a short reason; a message without a body unchanged; an unparseable body dropped; a plain-string `error` kept; a long message bounded.
 
-`iocsync_load_test.cpp` (`iocsync_ctest`) runs `synchronize()` over a real `KVDBManager` (8 MiB block cache, temporary directory) with mocked indexer connector and store: the stream delivers 60 000 unique `url_domain` documents of ~400 B (enough for the first memtable to be on disk) and then 1 000 repeated keys. Right after the sync no data block is cached; then the repeated keys are served as 2-element arrays, a sample of early unique keys is served as objects, and those `get()` reads do fill the cache. `EmptyDatabaseWithSameHashIsRefilled` refills an empty database whose hash matches the indexer's, and `MissingDirectoryIsRefilledByTheNextSync` fills a database registered without an instance (its directory missing at start-up).
+`iocsync_load_test.cpp` (`iocsync_ctest`) runs `synchronize()` over a real `KVDBManager` (8 MiB block cache, temporary directory) with mocked indexer connector and store: the stream delivers 60 000 unique `url_domain` documents of ~400 B (enough for the first memtable to be on disk) and then 1 000 repeated keys. Right after the sync no data block is cached; then the repeated keys are served as 2-element arrays, a sample of early unique keys is served as objects, and those `get()` reads do fill the cache. `EmptyDatabaseWithSameHashIsRefilled` refills an empty database whose hash matches the indexer's, and `MissingDirectoryIsRefilledByTheNextSync` fills a database registered without an instance (its directory missing at start-up). `ThrottledPageIsRetriedAndTheTypeIsUpdated` runs the real `WIndexerConnector` over a fake `IIndexerConnectorAsync` (consumer ready, IOC index present, a manifest naming only `url_domain`, the second page of `url_domain` answered `429` twice and then served on the same `search_after`, an injected `RetryTiming` so nothing sleeps): the page is retried and `url_domain` ends `READY` with the manifest's hash and every IOC stored.
 
 ## Consumers
 

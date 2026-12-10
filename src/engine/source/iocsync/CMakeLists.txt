@@ -66,6 +66,7 @@ target_link_libraries(iocsync_ctest
         iocsync::iocsync
         iockvdb::kvdb
         store::mocks
+        wIndexerConnector::wIndexerConnector
         wIndexerConnector::mocks
         rocksdb
 )

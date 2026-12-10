@@ -83,7 +83,7 @@ Every public method except `requestShutdown()` acquires either a **shared lock**
 
 `WIndexerConnector` supports a two-phase shutdown for responsive process termination:
 
-1. **`requestShutdown()`** — sets an `std::atomic<bool> m_shutdownRequested` flag (non-destructive, idempotent, no lock). This flag is checked between batches in the two pagination loops (`getPolicy()` and `queryByBatches()`). When set, both loops throw `IndexerConnectorException` to abort the current operation. This is critical for preventing promotion of partial datasets (e.g. IocSync would otherwise hot-swap a half-downloaded IOC database).
+1. **`requestShutdown()`** — sets an `std::atomic<bool> m_shutdownRequested` flag (non-destructive, idempotent, no lock). This flag is checked between batches in the two pagination loops (`getPolicy()` and `queryByBatches()`), and every 100 ms of the wait before a retried page of the IOC download (see [Batched Query Abstraction](#batched-query-abstraction-with-consumer-validation)), which then throws the page's last failure without the rest of the wait. When set, both loops throw `IndexerConnectorException` to abort the current operation. This is critical for preventing promotion of partial datasets (e.g. IocSync would otherwise hot-swap a half-downloaded IOC database).
 
 2. **`shutdown()`** — also sets the flag (defense in depth), then acquires the exclusive lock and destroys the underlying `IndexerConnectorAsync`.
 
@@ -93,7 +93,7 @@ In `main.cpp`, the exit handler registers both: `requestShutdown()` executes fir
 
 For large result sets (`getPolicy`, `queryByBatches`), the connector always opens a **Point-In-Time** snapshot on the wazuh-indexer with a keep-alive of `5m` (`PIT_KEEP_ALIVE`). Results are retrieved in pages sorted by `_shard_doc`, `document.id` (`queryByBatches`) or `_shard_doc`, `_id` (`getPolicy`) using `search_after` cursors, guaranteeing a consistent view even if the index is being concurrently updated. The PIT is automatically deleted via an RAII guard (a failed delete is logged, not thrown). `getPolicy` pages by `maxHitsPerRequest` (the constructor argument; `main.cpp` passes `analysisd.cmsync_indexer_connector_sync_batch_size`; `0` is replaced by `1` with a warning).
 
-Every page must be complete. The shared `IndexerConnectorAsync` asks the indexer to refuse a PIT or a search it cannot answer over every shard (`allow_partial_pit_creation=false`, `allow_partial_search_results=false`); the indexer then answers `503`/`500` instead of leaving shards out, and the connector throws `IndexerConnectorException` with that status (see [Searches and points in time](../../../../docs/ref/modules/indexer_connector/README.md#searches-and-points-in-time)). On top of that, `getPolicy` refuses a walk that ends before the `total_hits` its first page announced (`Policy download for space '<space>' ended after <n> of <total> documents`): a page that comes back empty before that total would otherwise end the walk early, and the policy would then reference assets that were never downloaded. Either way nothing is returned, and the caller (CMSync) retries the download.
+Every page must be complete. The shared `IndexerConnectorAsync` asks the indexer to refuse a PIT or a search it cannot answer over every shard (`allow_partial_pit_creation=false`, `allow_partial_search_results=false`); the indexer then answers `503`/`500` instead of leaving shards out, and the connector throws `IndexerConnectorException` with that status (see [Searches and points in time](../../../../docs/ref/modules/indexer_connector/README.md#searches-and-points-in-time)). In the IOC download a `503` on a page is retried on the same cursor (see [Batched Query Abstraction](#batched-query-abstraction-with-consumer-validation)); a `500`, or a `503` that outlasts the retries, fails the type. On top of that, `getPolicy` refuses a walk that ends before the `total_hits` its first page announced (`Policy download for space '<space>' ended after <n> of <total> documents`): a page that comes back empty before that total would otherwise end the walk early, and the policy would then reference assets that were never downloaded. Either way nothing is returned, and the caller (CMSync) retries the download.
 
 Both page loops end when the indexer says so (the announced total, an empty or a short page), so they also carry ceilings of their own. A host answering in the indexer's place must not decide how much memory and time a download takes:
 
@@ -119,6 +119,22 @@ The private `queryByBatches()` method provides the pagination loop used by `getI
   - When provided: PIT is created over both the data index AND `.wazuh-cti-consumers`; consumer is validated to be `ready` before pagination begins.
   - When not provided: PIT is created over the data index only; no consumer validation.
   - **Returns `std::optional<std::size_t>`**: `std::nullopt` if consumer not ready, otherwise the number of documents processed.
+- A **`retryThrottledPages`** flag (default `false`), set by `streamIocsByType()` only. `getIocTypeHashes()` reads one document and `IocSync` already wraps it in `executeWithRetry`, so nesting a page retry there would only multiply the wait.
+
+The walk ends on an empty page, or on a page with fewer hits than **it asked for**: the page size lives in the loop (`currentSize`), so a page cut down by a retry that comes back full is not taken for the last one.
+
+**Per-page retry of the IOC download.** With `retryThrottledPages`, each page goes through `searchPageWithRetry()`. A failure is transient when `statusCode()` is `429`, `502`, `503` or `504`, or when it is `0` or negative with `Category::Other` (no HTTP answer: a curl error, a timeout, an answer over the size limit). Then the same page is asked again on the **same point in time and `search_after` cursor**, nothing already delivered is discarded, and:
+
+| Aspect | Behaviour |
+|---|---|
+| Page size | halved on every retry (at least 1); doubled again, up to the batch size, after each page that goes through. Retries do not count toward `MAX_STREAM_PAGES` |
+| Wait before retry *n* | `min(30 s, 2 s · 2^(n-1) · (1 + j))`, `j` uniform in [-0.5, 0.5]: the cap applies after the jitter (`PAGE_RETRY_BASE`, `PAGE_RETRY_CAP`) |
+| Budget | at most 5 retries per page (`MAX_PAGE_RETRIES`), and no wait that would end more than 240 s (`PAGE_RETRY_WINDOW`) after the **send** of the last request that went through (the previous page, the consumer check, or the PIT creation): the indexer renews the `5m` keep-alive when it receives a request, so the window keeps a 60 s margin before that keep-alive |
+| Stop | the wait is slept in 100 ms slices (`PAGE_RETRY_SLICE`) and `m_shutdownRequested` is checked before each one |
+| Gives up | rethrows the last failure, as before the retry existed: `IocSync` drops the temporary database and the type is `FAILED` |
+| Log | one WARNING per retry: `[indexer-connector] Page <n> of '<index>' failed (status <status>); retrying <n> of 5 with <hits> hits in <ms> ms`; without an HTTP status (transport failure) the status is followed by the connector's whole error message, `failed (status -1: <error>)` |
+
+Any other status (a `400`, a `500`), a body that cannot be used (`Category::DocumentRejected`, statusCode `0`) or an error that is not an `IndexerConnectorException` goes to the caller at once. A failure of the PIT creation or of the consumer check is not retried either: nothing has been downloaded yet, and the next cycle repeats it. The clock, the sleep and the jitter come from `RetryTiming` (see [`WIndexerConnector`](#windexerconnector)).
 
 ### Well-Known Indices
 
@@ -261,7 +277,9 @@ class WIndexerConnector : public IWIndexerConnector
 public:
     WIndexerConnector(const Config&, const LogFunctionType& logFunction, const std::size_t maxHitsPerRequest);
     WIndexerConnector(std::string_view jsonOssecConfig, const std::size_t maxHitsPerRequest); // used by main.cpp
-    WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async, const std::size_t maxHitsPerRequest); // tests
+    WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async,
+                      const std::size_t maxHitsPerRequest,
+                      RetryTiming timing = {}); // tests
 
     void shutdown();          // Destructive: resets the async connector under exclusive lock
     void requestShutdown();   // Non-destructive: sets abort flag for in-flight pagination loops
@@ -272,7 +290,8 @@ private:
     std::unique_ptr<IIndexerConnectorAsync> m_indexerConnectorAsync;
     std::shared_mutex m_mutex;
     std::size_t m_maxHitsPerRequest;
-    std::atomic<bool> m_shutdownRequested {false}; // Checked between pagination batches
+    std::atomic<bool> m_shutdownRequested {false}; // Checked between pagination batches and during a page retry wait
+    RetryTiming m_retryTiming;                     // Clock, sleep and jitter of the per-page retry
 
     std::optional<std::size_t>
     queryByBatches(std::string_view indexName,
@@ -280,8 +299,16 @@ private:
                    std::size_t batchSize,
                    const std::function<void(const json::Json&)>& onDocument,
                    const std::optional<std::string_view>& sourceFilter = std::nullopt,
-                   const std::optional<std::string_view>& consumerIdToValidate = std::nullopt);
+                   const std::optional<std::string_view>& consumerIdToValidate = std::nullopt,
+                   bool retryThrottledPages = false);
     bool existsIndex(std::string_view indexName);
+};
+
+struct RetryTiming
+{
+    std::function<std::chrono::steady_clock::time_point()> now; // empty: steady_clock::now
+    std::function<void(std::chrono::milliseconds)> sleep;       // empty: std::this_thread::sleep_for
+    std::function<double()> jitter;                             // empty: uniform in [-0.5, 0.5], per-thread engine
 };
 ```
 
@@ -382,11 +409,11 @@ Searches `.wazuh-settings` (`match_all`, `size=1`, source `engine` only); exactl
 | `wIndexerConnector_iwIndexerConnector` | INTERFACE | `wIndexerConnector::iwIndexerConnector` | `base` |
 | `wIndexerConnector_wIndexerConnector` | STATIC | `wIndexerConnector::wIndexerConnector` | `base`, `wIndexerConnector::iwIndexerConnector`, `indexer_connector` (all public) |
 | `wIndexerConnector_mocks` | INTERFACE | `wIndexerConnector::mocks` | `GTest::gmock`, `wIndexerConnector::iwIndexerConnector` (test builds only) |
-| `wIndexerConnector_utest` | Executable | — | `GTest::gtest_main`, `GTest::gmock`, `wIndexerConnector::wIndexerConnector`, `wIndexerConnector::mocks`; discovered tests hold the `rocks_db_lock` resource lock (test builds only) |
+| `wIndexerConnector_utest` | Executable | — | `GTest::gtest_main`, `GTest::gmock`, `wIndexerConnector::wIndexerConnector`, `wIndexerConnector::mocks`, `base::test` (`LogCapture`); discovered tests hold the `rocks_db_lock` resource lock (test builds only) |
 
 ## Testing
 
-- **Unit tests** (`test/src/unit/wic_test.cpp`) — `ConfigTest` (`Config::toJson()` serialisation), `WIndexerConnectorTest` (constructor validation: empty/invalid JSON, zero `maxHitsPerRequest`; `index()` graceful handling; `shutdown()` / `requestShutdown()` semantics; concurrent indexing and shutdown) and `WIndexerConnectorMockTest`, which drives every query path (policy, hashes, IOC streaming, PIT and consumer validation, remote config, readiness, shutdown during pagination) through `MockIndexerConnectorAsync`. The `_id` and deduplication cases are `IndexGeneratesDistinctIdPerCall`, `IndexPassesDocIdFormat`, `IndexIdsUniqueAcrossThreads`, `IndexDropsEventWhenIdGenerationFails`, `GetDeduplicatedEventsForwardsToBackend` and `GetDeduplicatedEventsReturnsZeroAfterShutdown` (fixture `WIndexerConnectorMockTest`), plus `IndexerConnectorAsyncAdapterTest.ForwardsIdAsSecondArgument`.
+- **Unit tests** (`test/src/unit/wic_test.cpp`) — `ConfigTest` (`Config::toJson()` serialisation), `WIndexerConnectorTest` (constructor validation: empty/invalid JSON, zero `maxHitsPerRequest`; `index()` graceful handling; `shutdown()` / `requestShutdown()` semantics; concurrent indexing and shutdown) and `WIndexerConnectorMockTest`, which drives every query path (policy, hashes, IOC streaming, PIT and consumer validation, remote config, readiness, shutdown during pagination) through `MockIndexerConnectorAsync`. The `_id` and deduplication cases are `IndexGeneratesDistinctIdPerCall`, `IndexPassesDocIdFormat`, `IndexIdsUniqueAcrossThreads`, `IndexDropsEventWhenIdGenerationFails`, `GetDeduplicatedEventsForwardsToBackend` and `GetDeduplicatedEventsReturnsZeroAfterShutdown` (fixture `WIndexerConnectorMockTest`), plus `IndexerConnectorAsyncAdapterTest.ForwardsIdAsSecondArgument`. The per-page retry is driven through an injected `RetryTiming` (a fake clock moved by each sleep, nothing sleeps) and a paged fake backend: `ByStatus/IocThrottleTest.ThrottledPageIsRetriedOnTheSameCursor/{S429,S502,S503,S504}` (same PIT and cursor, sizes 1000→500→250 and back to 500, one WARNING per retry), `ByStatus/IocTransportTest.TransportFailureIsRetried/{Minus1,Zero}`, `ShrunkPageThatComesBackFullIsNotTheLast`, `HashReadIsNotRetriedPerPage`, `ClientErrorIsNotRetried`, `ServerErrorIsNotRetried`, `InvalidBodyIsNotRetried`, `PermanentThrottlingGivesUpAfterFiveRetries` (exact waits 3/6/12/24/30 s and 1/2/4/8/16 s), `StopDuringTheWaitEndsTheDownload`, `StopDuringTheRealWaitReturnsQuickly` (real clock), `ShrunkPageNeverAsksForZeroHits`, `RetryWindowIsCountedFromTheLastGoodRequest`, `RetryWindowMovesWithEveryGoodPage`, `RetryWindowStartsAtTheSendOfTheConsumerCheck`, `RetryWindowDoesNotStartAtTheAnswerOfTheConsumerCheck` and `RetryWindowStartsAtTheSendOfThePitCreation`.
 - **Mocks** — `MockWIndexerConnector` (`test/mocks/wiconnector/mockswindexerconnector.hpp`, namespace `wiconnector::mocks`) implements all `IWIndexerConnector` methods for downstream consumers; `MockIndexerConnectorAsync` (`mockIndexerConnectorAsync.hpp`) mocks the internal async seam.
 
 ## Consumers

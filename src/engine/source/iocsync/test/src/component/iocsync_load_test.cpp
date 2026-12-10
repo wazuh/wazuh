@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -6,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <fmt/format.h>
 #include <gmock/gmock.h>
@@ -17,7 +19,9 @@
 #include <iockvdb/helpers.hpp>
 #include <iockvdb/manager.hpp>
 #include <store/mockStore.hpp>
+#include <wiconnector/iindexerConnectorAsync.hpp>
 #include <wiconnector/mockswindexerconnector.hpp>
+#include <wiconnector/windexerconnector.hpp>
 
 #include <iocsync/iocsync.hpp>
 
@@ -274,4 +278,137 @@ TEST_F(IocSyncLoadTest, MissingDirectoryIsRefilledByTheNextSync)
     }
     EXPECT_TRUE(found);
     expectSmallFeedStored(*kvdb, dbName);
+}
+
+namespace
+{
+constexpr std::size_t kRetriedFeed = 25;
+
+std::string retriedName(std::size_t i)
+{
+    return fmt::format("domain-{:03}.example.com", i);
+}
+
+/**
+ * @brief The indexer as the real WIndexerConnector sees it: the IOC consumer ready, the IOC index present, a manifest
+ * naming only url_domain, and url_domain served by search_after, whose second page is throttled twice.
+ */
+class FakeIndexerAsync : public wiconnector::IIndexerConnectorAsync
+{
+public:
+    std::size_t urlDomainSearches {0};
+    std::vector<std::optional<nlohmann::json>> urlDomainCursors; ///< search_after of every url_domain search
+
+    void indexDataStream(std::string_view, std::string_view, std::string_view) override {}
+    uint64_t getQueueSize() const override { return 0; }
+    uint64_t getDroppedEvents() const override { return 0; }
+    uint64_t getRequeuedEvents() const override { return 0; }
+    uint64_t getDeduplicatedEvents() const override { return 0; }
+
+    PointInTime createPointInTime(const std::vector<std::string>&, std::string_view keepAlive, bool) override
+    {
+        return PointInTime("fake-pit", 1, std::string(keepAlive));
+    }
+
+    void deletePointInTime(const PointInTime&) override {}
+
+    nlohmann::json search(const PointInTime&,
+                          std::size_t size,
+                          const nlohmann::json& query,
+                          const nlohmann::json&,
+                          const std::optional<nlohmann::json>& searchAfter,
+                          const std::optional<nlohmann::json>&) override
+    {
+        if (query.contains("ids"))
+        {
+            const auto id = query["ids"]["values"][0].get<std::string>();
+            if (id == wiconnector::IOC_ENRICHMENT_CONSUMER_ID)
+            {
+                return {{"total", {{"value", 1}}},
+                        {"hits", {{{"_source", {{"status", "ready"}}}, {"sort", nlohmann::json::array({0, "c"})}}}}};
+            }
+            if (searchAfter.has_value())
+            {
+                return {{"hits", nlohmann::json::array()}};
+            }
+            return {{"hits",
+                     {{{"_id", id},
+                       {"_source", {{"type_hashes", {{"url_domain", {{"hash", {{"sha256", "hash-1"}}}}}}}}},
+                       {"sort", nlohmann::json::array({0, "m"})}}}}};
+        }
+
+        if (query["term"]["document.type"] != "url_domain")
+        {
+            throw IndexerConnectorException("unexpected IOC type", IndexerConnectorException::Category::Other, 400);
+        }
+        urlDomainCursors.push_back(searchAfter);
+        const auto call = urlDomainSearches++;
+        if (call == 1 || call == 2)
+        {
+            throw IndexerConnectorException(
+                "Search request failed with status 429", IndexerConnectorException::Category::Other, 429);
+        }
+
+        const std::size_t start = searchAfter.has_value() ? searchAfter->at(0).get<std::size_t>() + 1 : 0;
+        nlohmann::json hits = nlohmann::json::array();
+        for (std::size_t i = start; i < kRetriedFeed && hits.size() < size; ++i)
+        {
+            hits.push_back({{"_id", retriedName(i)},
+                            {"_source", {{"document", {{"name", retriedName(i)}, {"type", "url_domain"}}}}},
+                            {"sort", nlohmann::json::array({i, retriedName(i)})}});
+        }
+        return {{"hits", hits}};
+    }
+
+    nlohmann::json
+    search(std::string_view index, std::size_t, const nlohmann::json&, const std::optional<nlohmann::json>&) override
+    {
+        if (index == ".wazuh-cti-consumers")
+        {
+            return {{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"status", "ready"}, {"local_offset", 42}}}}}}};
+        }
+        return {{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}}; // the IOC index exists
+    }
+};
+} // namespace
+
+// A throttled page of the download is retried by the real connector, and the type ends up updated with every IOC.
+TEST_F(IocSyncLoadTest, ThrottledPageIsRetriedAndTheTypeIsUpdated)
+{
+    const std::string dbName {ioc::kvdb::details::getDbNameFromType("url_domain")};
+    auto kvdb = std::make_shared<ioc::kvdb::KVDBManager>(m_dir, m_store, kBlockCacheBytes);
+
+    auto fake = std::make_unique<FakeIndexerAsync>();
+    auto* backend = fake.get();
+    auto now = std::make_shared<std::chrono::steady_clock::time_point>();
+    wiconnector::RetryTiming timing {
+        [now]() { return *now; }, [now](std::chrono::milliseconds slice) { *now += slice; }, []() { return 0.0; }};
+    auto indexer = std::make_shared<wiconnector::WIndexerConnector>(std::move(fake), 1000, timing);
+
+    ioc::sync::IocSync sync(indexer, kvdb, m_store, 1, 0, 10);
+    sync.synchronize();
+
+    // 10 hits, the second page throttled at 10 and at 5, then answered at 2 hits on the same cursor
+    ASSERT_GE(backend->urlDomainCursors.size(), 4U);
+    ASSERT_TRUE(backend->urlDomainCursors[1].has_value());
+    EXPECT_EQ(backend->urlDomainCursors[2], backend->urlDomainCursors[1]);
+    EXPECT_EQ(backend->urlDomainCursors[3], backend->urlDomainCursors[1]);
+    bool found = false;
+    for (const auto& status : sync.getIocStatus())
+    {
+        if (status.type == "url_domain")
+        {
+            found = true;
+            EXPECT_EQ(status.status, base::SyncStatus::READY);
+            EXPECT_EQ(status.hash, "hash-1");
+            EXPECT_GT(status.lastSuccessfulUpdate, 0U);
+        }
+    }
+    EXPECT_TRUE(found);
+
+    ASSERT_TRUE(kvdb->exists(dbName));
+    for (std::size_t i = 0; i < kRetriedFeed; ++i)
+    {
+        EXPECT_TRUE(kvdb->get(dbName, retriedName(i)).has_value()) << retriedName(i);
+    }
 }

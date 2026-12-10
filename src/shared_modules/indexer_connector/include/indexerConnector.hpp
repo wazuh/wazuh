@@ -730,7 +730,8 @@ public:
      * @return The hits object from the search response.
      * @throws IndexerConnectorException if the search fails; statusCode() holds the indexer's HTTP
      *         status. The indexer is asked to refuse an answer it cannot give over every shard
-     *         (allow_partial_search_results=false).
+     *         (allow_partial_search_results=false). An invalid body throws with `DocumentRejected`
+     *         and statusCode() 0.
      *
      * Example:
      * nlohmann::json query = {{"bool", {{"filter", {{{{"term", {{"space.name", "free"}}}}}}}}};

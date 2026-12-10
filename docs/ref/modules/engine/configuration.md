@@ -616,6 +616,19 @@ grep wazuh-manager-analysisd /var/wazuh-manager/logs/wazuh-manager.log | grep -E
    downloaded once more.
    An IOC database registered at start-up whose directory is missing no longer stops the engine; the next
    synchronization, scheduled or manual, fills it.
+7. While an IOC type downloads, a page the indexer throttles (`429`, for example its heap circuit breaker), answers
+   `502`/`503`/`504` or does not answer is asked again on the same point in time, with half the IOCs, after a
+   growing wait (about 2 s with ±50 % jitter, up to 30 s); each retry logs:
+   ```
+   [indexer-connector] Page <n> of 'wazuh-threatintel-enrichments' failed (status <status>); retrying <n> of 5 with <hits> hits in <ms> ms
+   ```
+
+   A failure without an HTTP status (a timeout, a refused connection) reads `failed (status -1: <error>)`, where `<error>` is the
+   connector's whole message (curl's reason and a bounded excerpt of the answer, if any).
+   The download goes on from where it stopped. After 5 retries of the same page, or when the next wait would end
+   more than 240 s after the last request that went through, the type fails as in item 5; a stop of the manager
+   ends the wait at once. Retries that recur on every cycle mean the indexer is short of memory for the page
+   size: lower `analysisd.ioc_indexer_connector_sync_batch_size` or give the indexer more heap.
 
 ## See also
 
