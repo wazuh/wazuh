@@ -159,3 +159,119 @@ TEST_F(IocSyncLoadTest, SyncCallbackStoresDocumentsWithoutFillingBlockCache)
     // Enrichment lookups go through get, which still caches the blocks it reads
     EXPECT_GT(dataBlocksIn(cache), 0U);
 }
+
+namespace
+{
+constexpr int kSmallFeed = 10;
+
+/// Remote hashes answering @p hash for url_domain, with a stream of kSmallFeed documents.
+void expectSmallUrlDomainFeed(wiconnector::mocks::MockWIndexerConnector& indexer, const std::string& hash)
+{
+    EXPECT_CALL(indexer, isConsumerReadyForSync(_)).WillOnce(Return(true));
+    EXPECT_CALL(indexer, existsIocDataIndex()).WillOnce(Return(true));
+    EXPECT_CALL(indexer, getIocTypeHashes(_))
+        .WillOnce(Return(std::optional<std::unordered_map<std::string, std::string>> {{{"url_domain", hash}}}));
+    EXPECT_CALL(indexer, streamIocsByType(std::string_view {"url_domain"}, _, _, _))
+        .WillOnce(
+            [](std::string_view,
+               std::size_t,
+               const wiconnector::IWIndexerConnector::IocRecordCallback& onIoc,
+               const auto&)
+            {
+                for (int i = 0; i < kSmallFeed; ++i)
+                {
+                    onIoc(iocKey(i), iocDoc(i, 0));
+                }
+                return std::optional<std::size_t> {kSmallFeed};
+            });
+}
+
+void expectSmallFeedStored(const ioc::kvdb::KVDBManager& kvdb, const std::string& dbName)
+{
+    ASSERT_TRUE(kvdb.exists(dbName));
+    EXPECT_FALSE(kvdb.isEmpty(dbName));
+    for (int i = 0; i < kSmallFeed; ++i)
+    {
+        auto value = kvdb.get(dbName, iocKey(i));
+        ASSERT_TRUE(value.has_value()) << iocKey(i);
+        EXPECT_EQ(value->getInt("/i").value(), i);
+    }
+}
+} // namespace
+
+// The stored hash matches the indexer's, but the database holds nothing: the sync downloads it again.
+TEST_F(IocSyncLoadTest, EmptyDatabaseWithSameHashIsRefilled)
+{
+    const std::string dbName {ioc::kvdb::details::getDbNameFromType("url_domain")};
+    auto kvdb = std::make_shared<ioc::kvdb::KVDBManager>(m_dir, m_store, kBlockCacheBytes);
+    kvdb->add(dbName);
+    ASSERT_TRUE(kvdb->isEmpty(dbName));
+
+    // IocSync restores url_domain at hash-1, the indexer's hash
+    json::Json state;
+    state.setArray();
+    json::Json entry;
+    entry.setString("url_domain", "/ioc_type");
+    entry.setString("hash-1", "/last_data_hash");
+    entry.setInt64(1700000000, "/last_successful_update");
+    state.appendJson(entry);
+    ON_CALL(*m_store, existsDoc(_)).WillByDefault(Return(true));
+    ON_CALL(*m_store, readDoc(_)).WillByDefault(Return(state));
+
+    auto indexer = std::make_shared<NiceMock<wiconnector::mocks::MockWIndexerConnector>>();
+    expectSmallUrlDomainFeed(*indexer, "hash-1");
+
+    ioc::sync::IocSync sync(indexer, kvdb, m_store, 1, 0, 1000);
+    sync.synchronize();
+
+    const auto status = sync.getIocStatus();
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::READY);
+    EXPECT_GT(status[0].lastSuccessfulUpdate, 1700000000U); // UPDATED, not UNCHANGED
+    expectSmallFeedStored(*kvdb, dbName);
+}
+
+// A database registered without an instance (its directory missing at start-up) does not stop the start-up and is
+// filled by the next sync through the hot-swap.
+TEST_F(IocSyncLoadTest, MissingDirectoryIsRefilledByTheNextSync)
+{
+    const std::string dbName {ioc::kvdb::details::getDbNameFromType("url_domain")};
+
+    // KVDBManager restores a state naming the database at a directory that does not exist
+    json::Json kvdbState;
+    kvdbState.setArray();
+    json::Json entry;
+    entry.setString(dbName, "/name");
+    entry.setString(dbName + "/missing", "/instance_path");
+    entry.setInt64(1234567890, "/created");
+    kvdbState.appendJson(entry);
+    auto kvdbStore = std::make_shared<NiceMock<store::mocks::MockStore>>();
+    ON_CALL(*kvdbStore, existsDoc(_)).WillByDefault(Return(true));
+    ON_CALL(*kvdbStore, readDoc(_)).WillByDefault(Return(kvdbState));
+    ON_CALL(*kvdbStore, upsertDoc(_, _)).WillByDefault(Return(store::mocks::storeOk()));
+
+    auto kvdb = std::make_shared<ioc::kvdb::KVDBManager>(m_dir, kvdbStore, kBlockCacheBytes);
+    ASSERT_NO_THROW(ioc::kvdb::details::initializeDBs(kvdb)); // what main.cpp does at start-up
+    ASSERT_TRUE(kvdb->isRegistered(dbName));
+    ASSERT_FALSE(kvdb->exists(dbName));
+
+    auto indexer = std::make_shared<NiceMock<wiconnector::mocks::MockWIndexerConnector>>();
+    expectSmallUrlDomainFeed(*indexer, "hash-1");
+
+    ioc::sync::IocSync sync(indexer, kvdb, m_store, 1, 0, 1000); // first setup: every type, no hash
+    sync.synchronize();
+
+    bool found = false;
+    for (const auto& status : sync.getIocStatus())
+    {
+        if (status.type == "url_domain")
+        {
+            found = true;
+            EXPECT_EQ(status.status, base::SyncStatus::READY);
+            EXPECT_EQ(status.hash, "hash-1");
+            EXPECT_TRUE(status.available);
+        }
+    }
+    EXPECT_TRUE(found);
+    expectSmallFeedStored(*kvdb, dbName);
+}

@@ -30,11 +30,13 @@ namespace
 
 const base::Name STORE_NAME_IOCSYNC {"iocsync/status/0"}; ///< Name of the internal store document
 constexpr std::string_view COMPONENT_NAME = "IOC::Sync";  ///< Component name for logging
+/// Consecutive failed cycles of an IOC type after which the failure is logged as an ERROR (once per streak).
+constexpr std::size_t IOC_FAILURE_ESCALATION {3};
 
 void ensureTargetDbExists(const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr, std::string_view targetDBName)
 {
-    // Check if handle exists and has a valid instance
-    if (kvdbiocPtr->exists(targetDBName))
+    // A registered name needs no add(), even without an instance: add() refuses it and hotSwap() fills it
+    if (kvdbiocPtr->isRegistered(targetDBName))
     {
         return;
     }
@@ -66,6 +68,8 @@ private:
     std::string m_lastDataHash; ///< Last known data hash
     uint32_t m_lastSuccessfulUpdate {0};                     ///< Unix timestamp of last successful sync
     base::SyncStatus m_syncStatus {base::SyncStatus::READY}; ///< Per-type sync status
+    std::size_t m_consecutiveFailures {0}; ///< Consecutive cycles without fresh data (in memory, not persisted)
+    std::string m_knownEmptyHash;          ///< Hash last promoted with an empty database (in memory, not persisted)
 
     static constexpr std::string_view JPATH_IOC_TYPE = "/ioc_type";             ///< JSON path for IOC type
     static constexpr std::string_view JPATH_LAST_DATA_HASH = "/last_data_hash"; ///< JSON path for last data hash
@@ -95,6 +99,11 @@ public:
     void setLastSuccessfulUpdate(uint32_t ts) { m_lastSuccessfulUpdate = ts; }
     base::SyncStatus getSyncStatus() const { return m_syncStatus; }
     void setSyncStatus(base::SyncStatus s) { m_syncStatus = s; }
+    std::size_t getConsecutiveFailures() const { return m_consecutiveFailures; }
+    std::size_t incrementConsecutiveFailures() { return ++m_consecutiveFailures; }
+    void resetConsecutiveFailures() { m_consecutiveFailures = 0; }
+    const std::string& getKnownEmptyHash() const { return m_knownEmptyHash; }
+    void setKnownEmptyHash(std::string_view hash) { m_knownEmptyHash = hash; }
 
     /**
      * @brief Serialize the SyncedIOCDatabase to a JSON object
@@ -380,7 +389,12 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
         const auto remoteHashIt = remoteTypeHashes.find(dbState.getIocType());
         if (remoteHashIt == remoteTypeHashes.end())
         {
-            LOG_WARNING("[IOC::Sync] Hash not found for IOC type '{}', skipping", dbState.getIocType());
+            // Without a stored hash this is a new installation: nothing was lost, so it does not count.
+            if (dbState.getLastDataHash().empty()
+                || !countTypeFailure(dbState, kvdbiocPtr, "no hash for the type in the indexer"))
+            {
+                LOG_WARNING("[IOC::Sync] Hash not found for IOC type '{}', skipping", dbState.getIocType());
+            }
             return TypeSyncResult::SKIPPED;
         }
 
@@ -388,11 +402,18 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
         const auto targetDBName = ioc::kvdb::details::getDbNameFromType(dbState.getIocType());
         const bool existDb = kvdbiocPtr->exists(targetDBName);
 
-        // Check if sync is needed
+        // Check if sync is needed. The same hash does not vouch for the data when the database is empty, unless
+        // the last promotion of that hash was empty too (a legitimately empty type is not downloaded again).
+        bool emptyDb = false;
         if (remoteHash == dbState.getLastDataHash() && existDb)
         {
-            LOG_DEBUG("[IOC::Sync] No changes detected for IOC type '{}'", dbState.getIocType());
-            return TypeSyncResult::UNCHANGED;
+            emptyDb = kvdbiocPtr->isEmpty(targetDBName) && dbState.getKnownEmptyHash() != remoteHash;
+            if (!emptyDb)
+            {
+                LOG_DEBUG("[IOC::Sync] No changes detected for IOC type '{}'", dbState.getIocType());
+                dbState.resetConsecutiveFailures();
+                return TypeSyncResult::UNCHANGED;
+            }
         }
 
         // Log sync reason
@@ -400,6 +421,12 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
         {
             LOG_WARNING("[IOC::Sync] Database '{}' for IOC type '{}' has no valid instance (physical "
                         "deletion detected), forcing full resync",
+                        targetDBName,
+                        dbState.getIocType());
+        }
+        else if (emptyDb)
+        {
+            LOG_WARNING("[IOC::Sync] Database '{}' for IOC type '{}' exists but holds no IOCs; forcing a full resync",
                         targetDBName,
                         dbState.getIocType());
         }
@@ -422,9 +449,11 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
         }
         catch (const std::exception& e)
         {
-            LOG_WARNING("[IOC::Sync] Failed to download IOCs for type '{}': {}",
-                        dbState.getIocType(),
-                        detail::summarizeError(e.what()));
+            const auto error = detail::summarizeError(e.what());
+            if (!countTypeFailure(dbState, kvdbiocPtr, error))
+            {
+                LOG_WARNING("[IOC::Sync] Failed to download IOCs for type '{}': {}", dbState.getIocType(), error);
+            }
             return TypeSyncResult::FAILED;
         }
 
@@ -443,9 +472,12 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
             {
                 LOG_WARNING("[IOC::Sync] Failed to rollback temporary database '{}': {}", tempDBName, ex.what());
             }
-            LOG_WARNING("[IOC::Sync] Failed to ensure target database for IOC type '{}': {}",
-                        dbState.getIocType(),
-                        detail::summarizeError(e.what()));
+            const auto error = detail::summarizeError(e.what());
+            if (!countTypeFailure(dbState, kvdbiocPtr, error))
+            {
+                LOG_WARNING(
+                    "[IOC::Sync] Failed to ensure target database for IOC type '{}': {}", dbState.getIocType(), error);
+            }
             return TypeSyncResult::FAILED;
         }
 
@@ -466,25 +498,125 @@ IocSync::TypeSyncResult IocSync::syncIOCType(SyncedIOCDatabase& dbState,
                             tempDBName,
                             ex.what());
             }
-            LOG_WARNING("[IOC::Sync] Failed to hot-swap database for IOC type '{}': {}",
-                        dbState.getIocType(),
-                        detail::summarizeError(e.what()));
+            const auto error = detail::summarizeError(e.what());
+            if (!countTypeFailure(dbState, kvdbiocPtr, error))
+            {
+                LOG_WARNING(
+                    "[IOC::Sync] Failed to hot-swap database for IOC type '{}': {}", dbState.getIocType(), error);
+            }
             return TypeSyncResult::FAILED;
         }
 
         // Update state
         dbState.setLastDataHash(remoteHash);
 
+        // Remember a hash promoted with no IOCs, so the same hash does not force another download. A failed check
+        // only costs one extra download: the type is updated all the same.
+        try
+        {
+            dbState.setKnownEmptyHash(kvdbiocPtr->isEmpty(targetDBName) ? remoteHash : "");
+        }
+        catch (const std::exception& e)
+        {
+            dbState.setKnownEmptyHash("");
+            LOG_WARNING("[IOC::Sync] Could not check whether IOC type '{}' is empty: {}",
+                        dbState.getIocType(),
+                        detail::summarizeError(e.what()));
+        }
+
+        dbState.resetConsecutiveFailures();
         LOG_INFO("[IOC::Sync] Synchronized IOC type '{}'", dbState.getIocType());
         return TypeSyncResult::UPDATED;
     }
     catch (const std::exception& e)
     {
-        LOG_WARNING("[IOC::Sync] Failed to synchronize database for IOC type '{}': {}",
-                    dbState.getIocType(),
-                    detail::summarizeError(e.what()));
+        const auto error = detail::summarizeError(e.what());
+        if (!countTypeFailure(dbState, kvdbiocPtr, error))
+        {
+            LOG_WARNING(
+                "[IOC::Sync] Failed to synchronize database for IOC type '{}': {}", dbState.getIocType(), error);
+        }
         return TypeSyncResult::FAILED;
     }
+}
+
+bool IocSync::countTypeFailure(SyncedIOCDatabase& dbState,
+                               const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr,
+                               std::string_view error)
+{
+    // A download interrupted by a shutdown says nothing about the indexer.
+    if (m_shutdownRequested.load(std::memory_order_relaxed))
+    {
+        return false;
+    }
+
+    const auto count = dbState.incrementConsecutiveFailures();
+    if (count != IOC_FAILURE_ESCALATION)
+    {
+        return false;
+    }
+
+    // Detection keeps the previous version only if one was stored and its database still holds IOCs; an emptiness
+    // check that fails proves nothing, so it says no data.
+    bool previousVersion = false;
+    if (!dbState.getLastDataHash().empty())
+    {
+        try
+        {
+            const auto targetDBName = ioc::kvdb::details::getDbNameFromType(dbState.getIocType());
+            previousVersion = kvdbiocPtr->exists(targetDBName) && !kvdbiocPtr->isEmpty(targetDBName);
+        }
+        catch (const std::exception&)
+        {
+            previousVersion = false;
+        }
+    }
+
+    LOG_ERROR("[IOC::Sync] IOC type '{}' failed to synchronize {} times in a row; IOC detection for it uses {}: {}",
+              dbState.getIocType(),
+              count,
+              previousVersion ? "the previous version" : "no data",
+              error);
+    return true;
+}
+
+void IocSync::countCycleFailure(std::string_view error)
+{
+    // A cycle cut short by a stop did not fail
+    if (m_shutdownRequested.load(std::memory_order_relaxed))
+    {
+        return;
+    }
+
+    std::string escalated;
+    for (auto& dbState : m_databasesState)
+    {
+        if (dbState.incrementConsecutiveFailures() == IOC_FAILURE_ESCALATION)
+        {
+            escalated += fmt::format("{}'{}'", escalated.empty() ? "" : ", ", dbState.getIocType());
+        }
+    }
+
+    if (!escalated.empty())
+    {
+        LOG_ERROR("[IOC::Sync] IOC types {} failed to synchronize {} times in a row: {}",
+                  escalated,
+                  IOC_FAILURE_ESCALATION,
+                  error);
+    }
+}
+
+std::size_t IocSync::consecutiveFailures(std::string_view type) const
+{
+    std::shared_lock lock(m_mutex);
+    for (const auto& dbState : m_databasesState)
+    {
+        if (dbState.getIocType() == type)
+        {
+            return dbState.getConsecutiveFailures();
+        }
+    }
+    return 0;
 }
 
 void IocSync::synchronize()
@@ -497,6 +629,8 @@ void IocSync::synchronize()
         return;
     }
 
+    // Set once the cycle reaches the per-type loop: from there each type counts its own failures.
+    bool reachedTypes = false;
     try
     {
         // Lock weak pointers and acquire mutex
@@ -527,6 +661,7 @@ void IocSync::synchronize()
         if (!existIocDataInRemote())
         {
             LOG_WARNING("[IOC::Sync] Remote IOC data index does not exist; skipping sync cycle");
+            countCycleFailure("remote IOC data index does not exist");
             reportSyncFailure();
             return;
         }
@@ -545,6 +680,7 @@ void IocSync::synchronize()
 
         // Synchronize each IOC type
         bool stateChanged = false;
+        reachedTypes = true;
         for (auto& dbState : m_databasesState)
         {
             if (m_shutdownRequested.load(std::memory_order_relaxed))
@@ -611,7 +747,14 @@ void IocSync::synchronize()
             updateIocStatusSnapshot();
             return;
         }
-        LOG_WARNING("[IOC::Sync] Synchronization cycle failed: {}", detail::summarizeError(e.what()));
+        const auto error = detail::summarizeError(e.what());
+        LOG_WARNING("[IOC::Sync] Synchronization cycle failed: {}", error);
+        if (!reachedTypes)
+        {
+            // The cycle's lock was released when its try block unwound; the counters are read under it.
+            std::unique_lock lock(m_mutex);
+            countCycleFailure(error);
+        }
         // Mark in-progress and never-synced types as failed (the failure may have occurred during the
         // pre-flight, before any type was set UPDATING).
         reportSyncFailure();

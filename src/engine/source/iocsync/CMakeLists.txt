@@ -50,6 +50,7 @@ target_link_libraries(iocsync_utest
         store::mocks
         wIndexerConnector::mocks
         iockvdb::mocks
+        base::test
 )
 target_include_directories(iocsync_utest PRIVATE ${SRC_DIR})
 gtest_discover_tests(iocsync_utest)

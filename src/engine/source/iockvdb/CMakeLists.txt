@@ -71,6 +71,7 @@ target_link_libraries(iockvdb_ctest
         iockvdb::kvdb
         store::mocks
         rocksdb
+        base::test
 )
 gtest_discover_tests(iockvdb_ctest)
 

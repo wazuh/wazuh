@@ -59,18 +59,18 @@ The module runs as the `ioc-sync-task` scheduler task (created in `main.cpp` onl
 4. **Fetch remote hashes**: Get the per-type hash map (`__ioc_type_hashes__`) from the indexer; `std::nullopt` (consumer not ready) skips the cycle
 5. **For each IOC type** (marked `UPDATING` in the status snapshot while it runs; afterwards `READY` when it was updated or already current, `FAILED` when its sync errored — even if the previous version stays available — and, when it was skipped, `FAILED` only if it holds no version yet):
    - Compare remote hash against locally stored hash
-   - No remote hash for the type → skip with a warning
-   - If identical and DB exists → skip
-   - If different or DB missing → download and replace:
+   - No remote hash for the type → skip with a warning (it counts as a failure of the type when it holds a version, see [Failure escalation](#failure-escalation))
+   - If identical and DB exists → skip, unless the DB is empty (`IKVDBManager::isEmpty()`) and that hash was not promoted empty (see [Hash-Based Change Detection](#hash-based-change-detection))
+   - If different, DB missing or DB unexpectedly empty → download and replace:
      1. Create a temporary database named `iocsync_<type>_<4 random hex chars>`
      2. Stream IOCs via `streamIocsByType()` in batches of `analysisd.ioc_indexer_connector_sync_batch_size` documents (default 1000)
      3. Store each IOC key-value pair (keys normalized to lowercase)
-     4. Ensure the target database exists
+     4. Ensure the target database is registered (`isRegistered()`; a name registered without an instance is not added again, the swap fills it)
      5. `hotSwap(tempDB, targetDB)` — atomic, zero-downtime
-     6. Update local hash and the type's last-successful-update timestamp
+     6. Update local hash and the type's last-successful-update timestamp, then record whether the promoted database is empty
 6. **Persist state** if any type was updated
 
-Every skipped or failed cycle (except one aborted by a shutdown) calls `reportSyncFailure()`: types with no usable version yet (empty hash) or interrupted mid-sync are marked `FAILED`; types that already hold data keep their status.
+Every skipped or failed cycle (except one aborted by a shutdown) calls `reportSyncFailure()`: types with no usable version yet (empty hash) or interrupted mid-sync are marked `FAILED`; types that already hold data keep their status. Of those cycles, a missing IOC index and an error before the per-type loop (the readiness or hash read exhausting its retries) count as a failure of every type; a consumer that is not ready does not count (see [Failure escalation](#failure-escalation)).
 
 ## Key Concepts
 
@@ -95,7 +95,21 @@ This two-phase validation ensures the indexer is NOT actively updating the IOCs 
 
 ### Hash-Based Change Detection
 
-Each IOC type has a remote hash maintained by the Wazuh Indexer. `IocSync` stores the last known hash per type in `SyncedIOCDatabase::m_lastDataHash`. A target database that no longer exists forces a full resync even when the hashes match. A sync cycle only downloads data when the hashes differ, minimizing unnecessary network and disk I/O.
+Each IOC type has a remote hash maintained by the Wazuh Indexer. `IocSync` stores the last known hash per type in `SyncedIOCDatabase::m_lastDataHash`. A target database that no longer exists forces a full resync even when the hashes match. So does one that exists but holds no key (`IKVDBManager::isEmpty()`, one iterator seek), e.g. when its data was lost while the state that names it survived: WARNING `[IOC::Sync] Database '<db>' for IOC type '<type>' exists but holds no IOCs; forcing a full resync`. A type that is legitimately empty in the indexer is not downloaded again every cycle: after every successful promotion `syncIOCType()` stores the hash it just saved and checks `isEmpty()` on the target, and keeps that hash in `SyncedIOCDatabase::m_knownEmptyHash` when the database is empty (it clears it otherwise, and also when the check throws, with WARNING `[IOC::Sync] Could not check whether IOC type '<type>' is empty: <error>`; the type is still updated). The same hash with an empty database and `m_knownEmptyHash` equal to it is `UNCHANGED`. The field lives in memory only, so after a restart a legitimately empty type logs that WARNING and is downloaded once more (at most one extra download per empty type and start). Otherwise a sync cycle only downloads data when the hashes differ, minimizing unnecessary network and disk I/O.
+
+### Failure escalation
+
+Each type counts, in memory (`SyncedIOCDatabase::m_consecutiveFailures`, not persisted; read with the public `IocSync::consecutiveFailures(type)`, outside `IIocSync` and the status snapshot), the consecutive cycles that left it without fresh data. `syncIOCType()` counts the causes of one type (`countTypeFailure()`) and `synchronize()` those of the whole cycle (`countCycleFailure()`):
+
+| Cause | Count |
+|---|---|
+| Download, target-creation or hot-swap error; any other error of the type (e.g. `isEmpty()` throwing) | +1, unless a shutdown is requested |
+| No remote hash for a type that holds a version (non-empty stored hash) | +1 |
+| Missing IOC index, or an error of the cycle before the per-type loop (`synchronize()`) | +1 to every type |
+| Consumer not ready (pre-flight, hash read or download), shutdown, no remote hash for a type without a version | no change |
+| `UPDATED`, `UNCHANGED` | reset to 0 |
+
+The count that reaches `IOC_FAILURE_ESCALATION` (3) is logged once as an ERROR instead of the usual WARNING: `[IOC::Sync] IOC type '<type>' failed to synchronize 3 times in a row; IOC detection for it uses <the previous version | no data>: <error>` (`the previous version` when the type has a stored hash and its database exists and holds IOCs; `no data` otherwise, also when the emptiness check throws). Further failures of the streak log the usual WARNING again. A failure of the whole cycle keeps its WARNING and adds one ERROR naming every type that reaches 3: `[IOC::Sync] IOC types '<t1>', '<t2>' failed to synchronize 3 times in a row: <error>`.
 
 ### Weak Pointer Resource Model
 
@@ -112,17 +126,18 @@ Remote checks (`isConsumerReadyForSync`, `existIocDataInRemote`, `getRemoteHashe
 - Sets `m_shutdownRequested` (`std::atomic<bool>`) to `true`.
 - `synchronize()` checks the flag at multiple points: before starting, before each IOC type iteration, and in the outer `catch` block (where types left `UPDATING` are reset to `READY`).
 - `executeWithRetry` aborts early when the flag is set.
+- A download that fails while the flag is set does not count toward [failure escalation](#failure-escalation), nor does a cycle aborted by it.
 - If the underlying indexer throws `IndexerConnectorException` during `streamIocsByType()` (due to `WIndexerConnector::requestShutdown()`), the exception propagates through `downloadAndPopulateDB()` which triggers a rollback of the temporary database — **preventing promotion of a partially-downloaded dataset via hot-swap**.
 - The module is registered in the exit handler in `main.cpp`; on SIGINT/SIGTERM, `requestShutdown()` is called and the sync cycle aborts within one batch round-trip.
 
 ### Rollback on Failure
 
-If the download-and-populate step fails or the consumer turns out not ready, the temporary database is removed. If ensuring the target database or the hot-swap itself fails, the temporary database is also cleaned up. The target database remains untouched, and the local hash is not updated, so the next cycle retries.
+If the download-and-populate step fails or the consumer turns out not ready, the temporary database is removed. If ensuring the target database or the hot-swap itself fails, the temporary database is also cleaned up. The target database remains untouched, and the local hash is not updated, so the next cycle retries. A forced resync of an empty database that fails keeps the stored hash too, so `GET /status` keeps reporting the type `available` (its database exists).
 
 ### Error Text in Log Lines
 
 An indexer connector error ends with the whole response body; a circuit-breaker `429` is more than a kilobyte,
-its root cause repeated. Every `WARNING` that carries a caught error passes it through `summarizeError()`
+its root cause repeated. Every `WARNING` and escalation `ERROR` that carries a caught error passes it through `summarizeError()`
 (`src/errorSummary.hpp`): the text before the body (which holds the HTTP status), then the body's `error.type`
 and `error.reason` (the reason cut to 160 characters), the whole line's error part bounded to 400 characters.
 
@@ -192,7 +207,7 @@ class IIocSync {
 | `m_indexerPtr` | `weak_ptr<IWIndexerConnector>` | Remote IOC data source |
 | `m_kvdbiocManagerPtr` | `weak_ptr<IKVDBManager>` | Local IOC database manager |
 | `m_store` | `weak_ptr<store::IStore>` | Persistence for sync state |
-| `m_databasesState` | `vector<SyncedIOCDatabase>` | Per-type sync state (type, last hash, last successful update, sync status) |
+| `m_databasesState` | `vector<SyncedIOCDatabase>` | Per-type sync state (type, last hash, last successful update, sync status; in memory only: consecutive failures and known-empty hash) |
 | `m_mutex` | `shared_mutex` | Protects `m_databasesState` and sync operations |
 | `m_attempts` | `size_t` | Retry count for remote operations (`maxRetries`) |
 | `m_waitSeconds` | `size_t` | Wait between retries (`retryIntervalSeconds`) |
@@ -200,9 +215,9 @@ class IIocSync {
 | `m_shutdownRequested` | `std::atomic<bool>` | Abort flag checked at multiple points during sync |
 | `m_iocStatus` | `base::StatusSnapshot<IocTypeStatus>` | Lock-free status snapshot served by `getIocStatus()` |
 
-**`synchronize()`**: Acquires the KVDB manager, checks consumer readiness and remote availability, fetches hashes, iterates all configured IOC types calling `syncIOCType()` for each, and persists state if anything changed.
+**`synchronize()`**: Acquires the KVDB manager, checks consumer readiness and remote availability, fetches hashes, iterates all configured IOC types calling `syncIOCType()` for each, and persists state if anything changed. A missing index or an error before the per-type loop counts a failure for every type (`countCycleFailure()`, which counts nothing once a shutdown is requested); an error after it does not, each type has counted its own. That `!reachedTypes` guard of the outer `catch` is defensive: nothing after the per-type loop reaches this catch today.
 
-**`syncIOCType()`**: Per-type logic — compares hashes, downloads to temp DB via `downloadAndPopulateDB()`, ensures target exists, performs `hotSwap()`, updates local hash. Returns a `TypeSyncResult`: `UPDATED` (database replaced), `UNCHANGED` (hash matches), `SKIPPED` (no remote hash for the type, or the consumer turned not ready) or `FAILED` (download, target creation or hot-swap error). `synchronize()` maps it to the type's `status`, so an error is never reported as `ready`.
+**`syncIOCType()`**: Per-type logic — compares hashes (and checks `isEmpty()` when they match), downloads to temp DB via `downloadAndPopulateDB()`, ensures target is registered, performs `hotSwap()`, updates local hash and the known-empty hash, and counts its failures by cause (`countTypeFailure()`, which logs the escalation ERROR). Returns a `TypeSyncResult`: `UPDATED` (database replaced), `UNCHANGED` (hash matches), `SKIPPED` (no remote hash for the type, or the consumer turned not ready) or `FAILED` (download, target creation or hot-swap error, or any other error of the type, e.g. `isEmpty()` throwing on the same-hash check). `synchronize()` maps it to the type's `status`, so an error is never reported as `ready`.
 
 **`downloadAndPopulateDB()`**: Streams IOC documents from the indexer in batches of `m_iocSyncBatchSize` via `streamIocsByType()`, passing `IOC_ENRICHMENT_CONSUMER_ID` for consumer validation. Returns `bool` (false if consumer not ready). Each document's key is normalized to lowercase. Values are stored via `ioc::kvdb::details::updateValueInDB()` which appends to arrays if the key already exists; it reads the previous value with `IKVDBManager::getForLoad()`, so a download does not fill the shared block cache with blocks only the load reads. On consumer-not-ready or download failure, rolls back the temp database.
 
@@ -213,6 +228,8 @@ Tracks per-type sync state with JSON serialization:
 ```json
 { "ioc_type": "connection", "last_data_hash": "abc123...", "last_successful_update": 1735689600 }
 ```
+
+`m_consecutiveFailures` and `m_knownEmptyHash` are members too, but `toJson()`/`fromJson()` leave them out: they start at 0 and empty with the process.
 
 ## CMake Targets
 
@@ -226,9 +243,9 @@ Tracks per-type sync state with JSON serialization:
 
 ## Testing
 
-`iocsync_status_test.cpp` (`iocsync_utest`) covers the status snapshot and failure reporting with mocked store, indexer connector and KVDB manager: initial status, failed cycles marking unsynced types `FAILED`, a failed per-type download reported `FAILED` while the old version stays available, a successful per-type sync reported `READY`, a type with no remote hash and no version reported `FAILED`, an index-check error retried then failing the cycle, a missing IOC index not retried, and restoring `last_successful_update` from the store. `errorSummary_test.cpp` (same executable) covers `summarizeError()`: a 429 circuit-breaker body reduced to status, type and a short reason; a message without a body unchanged; an unparseable body dropped; a plain-string `error` kept; a long message bounded.
+`iocsync_status_test.cpp` (`iocsync_utest`) covers the status snapshot and failure reporting with mocked store, indexer connector and KVDB manager: initial status, failed cycles marking unsynced types `FAILED`, a failed per-type download reported `FAILED` while the old version stays available, a successful per-type sync reported `READY`, a type with no remote hash and no version reported `FAILED`, an index-check error retried then failing the cycle, a missing IOC index not retried, and restoring `last_successful_update` from the store. It also covers the empty database: same hash with an empty database forcing a full resync, a legitimately empty type not downloaded again, the known-empty hash cleared once the type gets data, a failed forced resync keeping the hash and availability. The escalation is covered by `ThirdConsecutiveFailureLogsOneError`, `EscalationNamesThePreviousVersion`, the three `EscalationSaysNoData*` cases (database empty, gone, or its emptiness check throwing), `CycleFailureLogsOneErrorNamingEveryType` and the parameterized `ByCause/IocSyncEscalationTest.CountByCause/*`, which asserts `consecutiveFailures()` after one cycle of each cause (counts, does not count, resets) and, for the causes that count, runs a third failure to check that the ERROR replaces the cause's WARNING (or joins the cycle's); log lines are asserted with `base::test::LogCapture`. `errorSummary_test.cpp` (same executable) covers `summarizeError()`: a 429 circuit-breaker body reduced to status, type and a short reason; a message without a body unchanged; an unparseable body dropped; a plain-string `error` kept; a long message bounded.
 
-`iocsync_load_test.cpp` (`iocsync_ctest`) runs `synchronize()` over a real `KVDBManager` (8 MiB block cache, temporary directory) with mocked indexer connector and store: the stream delivers 60 000 unique `url_domain` documents of ~400 B (enough for the first memtable to be on disk) and then 1 000 repeated keys. Right after the sync no data block is cached; then the repeated keys are served as 2-element arrays, a sample of early unique keys is served as objects, and those `get()` reads do fill the cache.
+`iocsync_load_test.cpp` (`iocsync_ctest`) runs `synchronize()` over a real `KVDBManager` (8 MiB block cache, temporary directory) with mocked indexer connector and store: the stream delivers 60 000 unique `url_domain` documents of ~400 B (enough for the first memtable to be on disk) and then 1 000 repeated keys. Right after the sync no data block is cached; then the repeated keys are served as 2-element arrays, a sample of early unique keys is served as objects, and those `get()` reads do fill the cache. `EmptyDatabaseWithSameHashIsRefilled` refills an empty database whose hash matches the indexer's, and `MissingDirectoryIsRefilledByTheNextSync` fills a database registered without an instance (its directory missing at start-up).
 
 ## Consumers
 
