@@ -109,7 +109,7 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
     ASSERT_TRUE(outputFile.is_open());
     outputFile << "name: output/stdout/0\n";
     outputFile << "enabled: true\n";
-    outputFile << "batch: 5\n";
+    outputFile << "metadata:\n  batch: 5\n";
     outputFile.close();
 
     cm::store::CMStoreNS store {cm::store::NamespaceId("test"), m_root, m_outputs};
@@ -121,8 +121,8 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
     EXPECT_EQ(name, "output/stdout/0");
     ASSERT_TRUE(outputs[0].getBool("/enabled").has_value());
     EXPECT_TRUE(outputs[0].getBool("/enabled").value());
-    ASSERT_TRUE(outputs[0].getInt("/batch").has_value());
-    EXPECT_EQ(outputs[0].getInt("/batch").value(), 5);
+    ASSERT_TRUE(outputs[0].getInt("/metadata/batch").has_value());
+    EXPECT_EQ(outputs[0].getInt("/metadata/batch").value(), 5);
 }
 
 namespace
@@ -951,15 +951,19 @@ TEST_F(CMStoreNSTest, GetOutputsForSpaceEmptyKeyFallsBackToDefault)
 TEST_F(CMStoreNSTest, ReadLocalOutputsPutsNameFirstAndKeepsEveryKey)
 {
     writeFile(outputsPath() / "default" / "reordered.yml",
-              "enabled: true\nmetadata:\n  title: t\nname: output/reordered/0\noutputs:\n  - file: alerts\n");
+              "outputs:\n  - file: alerts\nenabled: true\ncheck: exists($a)\nmetadata:\n  title: t\n"
+              "parents:\n  - output/p/0\nname: output/reordered/0\n");
     writeFile(outputsPath() / "default" / "notes.txt", "not an output");
 
     const auto outputs = cm::store::readLocalOutputs(outputsPath() / "default");
     ASSERT_EQ(outputs.size(), 1U);
     const auto fields = outputs[0].getFields();
     ASSERT_TRUE(fields.has_value());
-    ASSERT_EQ(fields->size(), 4U);
-    EXPECT_EQ(fields->front(), "name");
+    ASSERT_EQ(fields->size(), 6U);
+    EXPECT_EQ(fields->at(0), "name");
+    EXPECT_EQ(fields->at(1), "parents");
+    EXPECT_EQ(fields->at(2), "check");
+    EXPECT_EQ(fields->at(3), "outputs");
     std::string name;
     ASSERT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
     EXPECT_EQ(name, "output/reordered/0");
@@ -1001,6 +1005,26 @@ TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesNameThatIsNotAnOutputName)
         catch (const std::runtime_error& e)
         {
             EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesKeyAnOutputDoesNotHave)
+{
+    for (const auto& key : {"foo: bar", "output:\n  - file: alerts", "normalize:\n  - map:\n      - a: b"})
+    {
+        const auto file = outputsPath() / "default" / "unknown-key.yml";
+        writeFile(file, fmt::format("name: output/unknown-key/0\nenabled: true\n{}\n", key));
+
+        try
+        {
+            (void)cm::store::readLocalOutputs(outputsPath() / "default");
+            FAIL() << "accepted key: " << key;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+            EXPECT_NE(std::string(e.what()).find("unknown key '"), std::string::npos) << e.what();
         }
     }
 }

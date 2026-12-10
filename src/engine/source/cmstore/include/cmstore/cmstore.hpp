@@ -70,8 +70,9 @@ public:
  *
  * Takes every `.yml`/`.yaml` regular file of the directory and applies the rules of every other output
  * (detail::adaptOutput: a string `output/<name>/<version>` name, a boolean `enabled`), with `name` required and
- * unique in the directory. An empty file and a document that is not an object are refused. The documents are
- * returned with `name` as their first key, as the builder expects, and every other key as written.
+ * unique in the directory. An empty file, a document that is not an object and a top-level key an output does
+ * not have (the builder would take it for a stage) are refused. The documents are returned with `name`,
+ * `parents` and `check` first, where the builder expects them, and every other key as written.
  *
  * @param dir directory holding the output files
  * @return the outputs of the directory, empty when it holds no output file

@@ -220,12 +220,14 @@ role is reserved and cannot be edited).
 An output that writes to a data stream of its own; `wazuh-events-v5-${wazuh.integration.category}-custom` must be
 prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)).
 The `name` and `enabled` keys are required in every output file: `name` has the form `output/<name>/<version>` and
-is unique in its folder, `enabled` is a boolean, and the keys can be written in any order. `outputs/default/` must
+is unique in its folder, `enabled` is a boolean, the only other top-level keys are `metadata`, `id`, `parents`,
+`definitions`, `check` and `outputs`, and the keys can be written in any order. `outputs/default/` must
 exist: every space with no folder of its own reads it. `wazuh-manager-control check`, and therefore every start,
 restart and reload, reads the files of **every** folder under `outputs/` as the `wazuh-manager` user, whether a space
 is named after the folder or not, and refuses, naming it, a file that cannot be read, is empty, is not valid YAML or
 breaks one of those rules, and a folder that holds no output file:
-`Error loading the outputs: Invalid output file '<path>': Output document /enabled is not a boolean or does not exist`.
+`Error loading the outputs: Invalid output file '<path>': Output document /enabled is not a boolean or does not exist`,
+or `… unknown key 'output'` for a misspelt key.
 Keep backups and files not in use outside `outputs/`.
 
 The checks do not build the outputs, though: a file they accept can still fail to build (an unknown helper, a wrong

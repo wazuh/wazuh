@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 #include <base/logging.hpp>
@@ -19,6 +22,15 @@ namespace cm::store
 
 const std::vector<NamespaceId> FORBIDDEN_NAMESPACES = {
     NamespaceId("output"), NamespaceId("system"), NamespaceId("default")};
+
+namespace
+{
+/// Keys the builder reads by position in an output, in that order
+constexpr std::array<std::string_view, 3> OUTPUT_KEYS_BY_POSITION {"name", "parents", "check"};
+/// Every key an output file may hold at its top level
+constexpr std::array<std::string_view, 8> OUTPUT_KEYS {
+    "name", "enabled", "metadata", "id", "parents", "definitions", "check", "outputs"};
+} // namespace
 
 std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir)
 {
@@ -83,16 +95,36 @@ std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir)
                 fmt::format("Output files '{}' and '{}' define the same output '{}'", it->second.string(), file, name));
         }
 
-        // The builder takes the name from the first key: the file may list its keys in any order. Every other
-        // key is kept as written
+        // Any other key would reach the builder as a stage it does not have and fail the policy there
+        const auto fields = document.getObject().value();
+        for (const auto& [key, value] : fields)
+        {
+            if (std::find(OUTPUT_KEYS.begin(), OUTPUT_KEYS.end(), key) == OUTPUT_KEYS.end())
+            {
+                throw std::runtime_error(fmt::format("Invalid output file '{}': unknown key '{}'", file, key));
+            }
+        }
+
+        // The builder reads the keys by position: the name, the parents and the check first, in that order.
+        // The file may list its keys in any order; the rest are kept as written
         json::Json output;
         output.setObject();
-        output.setString(name, "/name");
-        for (const auto& [key, value] : document.getObject().value())
+        for (const auto& first : OUTPUT_KEYS_BY_POSITION)
         {
-            if (key != "name")
+            for (const auto& [key, value] : fields)
             {
-                output.set(json::Json::formatJsonPath(key), value);
+                if (key == first)
+                {
+                    output.set(json::Json::formatJsonPath(key, true), value);
+                }
+            }
+        }
+        for (const auto& [key, value] : fields)
+        {
+            if (std::find(OUTPUT_KEYS_BY_POSITION.begin(), OUTPUT_KEYS_BY_POSITION.end(), key)
+                == OUTPUT_KEYS_BY_POSITION.end())
+            {
+                output.set(json::Json::formatJsonPath(key, true), value);
             }
         }
         outputs.emplace_back(std::move(output));
