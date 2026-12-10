@@ -35,6 +35,130 @@ TEST_F(RegistryUtilsTest, RegistryStringNoThrow)
     EXPECT_FALSE(result);
 }
 
+constexpr auto STRING_TEST_SUBKEY {"WazuhTestString"};
+constexpr auto PACKAGE_NAME {"Security Update for Microsoft PowerPoint 2010 (KB4504702) 64-Bit Edition"};
+constexpr auto PACKAGE_NAME_W
+{
+    L"Security Update for Microsoft PowerPoint 2010 (KB4504702) 64-Bit Edition"
+};
+
+// Writes raw value data under HKCU\WazuhTestString, bypassing any size fix-up.
+static ::testing::AssertionResult setRawValue(const wchar_t* name, const DWORD type, const void* data, const DWORD size)
+{
+    HKEY handler;
+    auto result {RegCreateKeyEx(HKEY_CURRENT_USER, STRING_TEST_SUBKEY, 0, nullptr, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, nullptr, &handler, nullptr)};
+
+    if (ERROR_SUCCESS != result)
+    {
+        return ::testing::AssertionFailure() << "RegCreateKeyEx failed: " << result;
+    }
+
+    result = RegSetValueExW(handler, name, 0, type, reinterpret_cast<const BYTE*>(data), size);
+    RegCloseKey(handler);
+
+    if (ERROR_SUCCESS != result)
+    {
+        return ::testing::AssertionFailure() << "RegSetValueExW failed: " << result;
+    }
+
+    return ::testing::AssertionSuccess();
+}
+
+class RegistryStringTest : public ::testing::Test
+{
+    protected:
+        void TearDown() override
+        {
+            RegDeleteTree(HKEY_CURRENT_USER, STRING_TEST_SUBKEY);
+        }
+};
+
+TEST_F(RegistryStringTest, WellFormedString)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, PACKAGE_NAME_W, static_cast<DWORD>((wcslen(PACKAGE_NAME_W) + 1) * sizeof(wchar_t))));
+
+    EXPECT_EQ(PACKAGE_NAME, Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Name"));
+}
+
+TEST_F(RegistryStringTest, StringWithoutTerminator)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, PACKAGE_NAME_W, static_cast<DWORD>(wcslen(PACKAGE_NAME_W) * sizeof(wchar_t))));
+
+    EXPECT_EQ(PACKAGE_NAME, Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Name"));
+}
+
+TEST_F(RegistryStringTest, StringWithOddByteCount)
+{
+    // Half of the terminator is stored: the ANSI API returns the characters without any terminator.
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, PACKAGE_NAME_W, static_cast<DWORD>(wcslen(PACKAGE_NAME_W) * sizeof(wchar_t) + 1)));
+
+    EXPECT_EQ(PACKAGE_NAME, Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Name"));
+}
+
+TEST_F(RegistryStringTest, ExpandStringWithOddByteCount)
+{
+    ASSERT_TRUE(setRawValue(L"Path", REG_EXPAND_SZ, L"C:\\Wazuh", static_cast<DWORD>(wcslen(L"C:\\Wazuh") * sizeof(wchar_t) + 1)));
+
+    EXPECT_EQ("C:\\Wazuh", Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Path"));
+}
+
+TEST_F(RegistryStringTest, StringTooShortForOneCharacter)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, PACKAGE_NAME_W, 1));
+
+    std::string value {"untouched"};
+    EXPECT_TRUE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Name", value));
+    EXPECT_EQ("", value);
+}
+
+TEST_F(RegistryStringTest, EmptyStringWithoutData)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, nullptr, 0));
+
+    std::string value {"untouched"};
+    EXPECT_TRUE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Name", value));
+    EXPECT_EQ("", value);
+}
+
+TEST_F(RegistryStringTest, MultiStringReturnsFirstString)
+{
+    constexpr wchar_t data[] {L"first\0second\0"};
+    ASSERT_TRUE(setRawValue(L"Multi", REG_MULTI_SZ, data, sizeof(data)));
+
+    EXPECT_EQ("first", Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Multi"));
+}
+
+TEST_F(RegistryStringTest, BinaryValueIsNotAString)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_BINARY, PACKAGE_NAME, static_cast<DWORD>(strlen(PACKAGE_NAME))));
+
+    const Utils::Registry reg(HKEY_CURRENT_USER, STRING_TEST_SUBKEY);
+    EXPECT_THROW(reg.string("Name"), std::runtime_error);
+
+    std::string value {"untouched"};
+    EXPECT_FALSE(reg.string("Name", value));
+    EXPECT_EQ("untouched", value);
+}
+
+TEST_F(RegistryStringTest, EmptyBinaryValueIsNotAString)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_BINARY, nullptr, 0));
+
+    std::string value {"untouched"};
+    EXPECT_FALSE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Name", value));
+    EXPECT_EQ("untouched", value);
+}
+
+TEST_F(RegistryStringTest, DwordValueIsNotAString)
+{
+    const DWORD data {0x41414141};
+    ASSERT_TRUE(setRawValue(L"Version", REG_DWORD, &data, sizeof(data)));
+
+    std::string value {"untouched"};
+    EXPECT_FALSE(Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).string("Version", value));
+    EXPECT_EQ("untouched", value);
+}
+
 TEST_F(RegistryUtilsTest, RegistryDWORD)
 {
     Utils::Registry reg(HKEY_LOCAL_MACHINE, CENTRAL_PROCESSOR_REGISTRY_0);
