@@ -584,6 +584,11 @@ def runTestToolForWindows(moduleName, testToolConfig):
     # Setup WINEPATH for Wine
     winepath_str = setup_winepath()
 
+    # Outputs of an earlier run would let the check pass on stale files
+    build_tools.cleanFolder(
+        moduleName=moduleName,
+        additionalFolder=os.path.join(module[0]["smoke_tests_path"], "output")
+    )
     for element in module:
         path = os.path.join(binDir, element['test_tool_name'])
         args = " ".join(element['args'])
@@ -894,7 +899,8 @@ def runValgrind(moduleName):
 
     valgrindCommand = ["valgrind", "--leak-check=full", "--show-leak-kinds=all",
                        "-q", "--error-exitcode=1"]
-    # A test that hangs under valgrind fails here, not at the job timeout
+    # A test that hangs under valgrind fails here naming the test, when the
+    # job timeout leaves room for it
     timeoutSeconds = 1800
     failed = []
     checked = []

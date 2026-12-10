@@ -53,7 +53,7 @@ usage: python3 build.py [-h] [-r] [-d] [-m] [-t] [-c] [-v] [--clean] [--cppcheck
 | `-m <module>`, `--make <module>` | Compile the module (`make` in its directory of the build tree) |
 | `-t <module>`, `--tests <module>` | Run the module's tests: `ctest` in the build tree, filtered by the label that is the module's last path component (`dbsync`, `syscollector`, …) |
 | `-c <module>`, `--coverage <module>` | Collect the tests' coverage and generate the report in `<module>/coverage_report/`. Fails under 90 % of lines or functions (75 % for `data_provider`, 80 % for `syscheckd`) |
-| `-v <module>`, `--valgrind <module>` | Rebuild the agent (`TARGET=agent`, whatever `--target` says) with `TEST=1 DEBUG=1` and no sanitizers, after `make clean-internals`, and run every test of the module's `ctest` label under valgrind, as `ctest` runs it; any valgrind error fails the check |
+| `-v <module>`, `--valgrind <module>` | Rebuild the agent (`TARGET=agent`, whatever `--target` says) with `TEST=1 DEBUG=1` and no sanitizers, after `make clean-internals`, and run every test of the module's `ctest` label under valgrind, with the command, working directory and environment `ctest` registers for it; any valgrind error fails the check |
 | `--clean <module>` | `make clean` in the module's build directory |
 | `--cppcheck <module>` | Run cppcheck on the module |
 | `--asan <module> --path <json>` | Run the [address sanitizer checks](#address-sanitizer-checks). `--path` names the test tool configuration (`ci/input/test_tool_config.json` is the one `-r` uses); without it the help is printed instead |
@@ -72,7 +72,7 @@ usage: python3 build.py [-h] [-r] [-d] [-m] [-t] [-c] [-v] [--clean] [--cppcheck
   5. Coverage, except `data_provider` and `shared_modules/file_helper` on `winagent`.
   6. Valgrind on every test of the module's `ctest` label, except on `winagent`.
   7. `make clean-internals` (and `make clean-windows` on `winagent`) and a `DEBUG=1` build without `TEST`.
-  8. For `syscheckd` on `winagent` only: the test tool under Wine, then pytest on the registry outputs it writes (`ci/tests/syscheckd`).
+  8. For `syscheckd` on `winagent` only: the test tool under Wine, then pytest on the registry key and registry data outputs it writes (`ci/tests/syscheckd`).
   9. The [address sanitizer checks](#address-sanitizer-checks), except on `winagent` and for `shared_modules/agent_metadata`, `shared_modules/file_helper`, `wazuh_modules/agent_info`, `wazuh_modules/sca` and `client-agent/https_client`. For `syscheckd`, then pytest on the file outputs the test tool writes (`ci/tests/syscheckd`).
 
 If every check passes it prints `[RTR: PASSED]` and returns 0; otherwise it prints the failure and returns an error.

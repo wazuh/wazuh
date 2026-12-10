@@ -87,6 +87,7 @@ def findResultFolders(smokeTestPath):
     """
     folder = smokeTestPath
     outputFolder = os.path.join(folder, "output")
+    assert os.path.isdir(outputFolder), "The test tool wrote no output in {}".format(outputFolder)
     for rootDir, dirs, _ in os.walk(outputFolder):
         return rootDir, dirs
 
@@ -242,6 +243,7 @@ def readResults(readResultFiles, testCase):
         - None
     """
     resultFiles = readResultFiles
+    assert testCase in resultFiles, "The test tool wrote no {} output".format(testCase)
     results = {'actions': [], 'txnActions': []}
     for rootPath, files in resultFiles[testCase].items():
         for file in files:
@@ -357,8 +359,9 @@ def testFileTransactions(readResultFiles, configLogging, readFileTxnInputs):
     inputJSONs = readFileTxnInputs
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
+    assert results['txnActions'] and results['txnActions'][0]['data'], \
+        "The test tool wrote no {} transactions".format(testCase)
     resultTransactions = results['txnActions'][0]['data']
-    assert resultTransactions, "The test tool wrote no {} transactions".format(testCase)
     print("")
     assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
@@ -410,8 +413,9 @@ def testRegistryKeytransactions(readResultFiles,
     inputJSONs = readRegistryKeyTxnInputs
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
+    assert results['txnActions'] and results['txnActions'][0]['data'], \
+        "The test tool wrote no {} transactions".format(testCase)
     resultTransactions = results['txnActions'][0]['data']
-    assert resultTransactions, "The test tool wrote no {} transactions".format(testCase)
     print("")
     assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
@@ -464,8 +468,9 @@ def testRegistryDatatransactions(readResultFiles,
     inputJSONs = readRegistryValueTxnInputs
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
+    assert results['txnActions'] and results['txnActions'][0]['data'], \
+        "The test tool wrote no {} transactions".format(testCase)
     resultTransactions = results['txnActions'][0]['data']
-    assert resultTransactions, "The test tool wrote no {} transactions".format(testCase)
     print("")
     assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
