@@ -62,6 +62,7 @@ namespace invsync::endpoints::sync
             // condition, so a persistent one cannot mask a newly-appearing different one.
             static wazuh::uds_http::LogThrottle rejectedThrottle;
             static wazuh::uds_http::LogThrottle identityThrottle;
+            static wazuh::uds_http::LogThrottle clusterThrottle;
             static wazuh::uds_http::LogThrottle metadataThrottle;
             static wazuh::uds_http::LogThrottle vdThrottle;
             static wazuh::uds_http::LogThrottle goneThrottle;
@@ -99,9 +100,25 @@ namespace invsync::endpoints::sync
                 request->body, agentIdIt->second, deps.cluster.clusterName, deps.sessionMetadataBudgetBytes);
             if (auto* failure = std::get_if<invsync::sync::ValidationFailure>(&result))
             {
-                if (failure->status == 403)
+                if (failure->status == 403 && !failure->detail.empty())
                 {
-                    // WARN: a 403 here is an identity mismatch on an AUTHENTICATED channel --
+                    // WARN: the agent itself is the authenticated one; its session was built for
+                    // another cluster name, as the ones queued before a cluster rename are.
+                    if (const auto decision = clusterThrottle.record())
+                    {
+                        LOGFN_WARN(logFn(),
+                                   "Rejected %llu request(s) with 403 %s: the session's cluster name does "
+                                   "not match this manager's (last: agent '%s' sent '%s', expected '%s').",
+                                   static_cast<unsigned long long>(decision.total),
+                                   decision.period().c_str(),
+                                   agentIdIt->second.c_str(),
+                                   failure->detail.c_str(),
+                                   deps.cluster.clusterName.c_str());
+                    }
+                }
+                else if (failure->status == 403)
+                {
+                    // WARN: a 403 here is an agent id mismatch on an AUTHENTICATED channel --
                     // spoofing or a broken agent, either way operator-relevant.
                     if (const auto decision = identityThrottle.record())
                     {

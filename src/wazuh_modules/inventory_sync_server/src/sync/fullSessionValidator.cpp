@@ -11,6 +11,7 @@
 #include "sync/fullSessionValidator.hpp"
 
 #include "common/agentId.hpp"
+#include "common/logText.hpp"
 #include "sync/stateIndexAllowlist.hpp"
 
 #include <algorithm>
@@ -354,7 +355,9 @@ namespace invsync::sync
         }
         if (claimedCluster != managerClusterName)
         {
-            return forbidden("identity mismatch");
+            auto failure = forbidden("identity mismatch");
+            failure.detail = invsync::common::forLog(claimedCluster);
+            return failure;
         }
 
         // 5. mode x payload matrix.
