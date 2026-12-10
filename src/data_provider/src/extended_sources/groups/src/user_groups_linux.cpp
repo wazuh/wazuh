@@ -9,6 +9,7 @@
 
 #include "user_groups_linux.hpp"
 #include "group_wrapper.hpp"
+#include "nss_buffer.hpp"
 #include "passwd_wrapper.hpp"
 #include "system_wrapper.hpp"
 #include <algorithm>
@@ -19,60 +20,19 @@
 #include <unordered_map>
 #include <unordered_set>
 
-// Reasonable upper bound for getpw_r buffer
-constexpr size_t MAX_GETPW_R_BUF_SIZE = 16 * 1024;
-
 // The local account databases, as opposed to the ones a directory client serves through NSS.
 constexpr auto LOCAL_PASSWD_FILE {"/etc/passwd"};
 constexpr auto LOCAL_GROUP_FILE {"/etc/group"};
 
 namespace
 {
-    // glibc reports 1024 for _SC_GETPW_R_SIZE_MAX and _SC_GETGR_R_SIZE_MAX, which a long GECOS
-    // field or a long member list does not fit. The reentrant lookups answer ERANGE then, and
-    // the buffer is grown up to this size instead of losing the entry.
-    constexpr size_t MAX_NSS_BUF_SIZE = 32 * 1024 * 1024;
-
-    // Starting size taken from sysconf(), clamped to (0, MAX_GETPW_R_BUF_SIZE].
+    // Starting size taken from sysconf(), clamped to (0, NSS_BUF_START_SIZE].
     size_t initialBufSize(long sysconfSize)
     {
-        return (sysconfSize <= 0 || static_cast<size_t>(sysconfSize) > MAX_GETPW_R_BUF_SIZE)
-               ? MAX_GETPW_R_BUF_SIZE
+        return (sysconfSize <= 0 || static_cast<size_t>(sysconfSize) > NSS_BUF_START_SIZE)
+               ? NSS_BUF_START_SIZE
                : static_cast<size_t>(sysconfSize);
     }
-
-    class NssBuffer
-    {
-        public:
-            explicit NssBuffer(size_t size)
-                : m_size(size)
-                , m_data(new char[size])
-            {
-            }
-
-            // Calls a reentrant passwd/group function, doubling the buffer while it answers
-            // ERANGE. The enumeration functions keep their position on ERANGE, and the file
-            // wrappers go back to the start of the line where glibc does not, so the retry reads
-            // the same entry.
-            template<typename Lookup>
-            int call(Lookup&& lookup)
-            {
-                int ret = lookup(m_data.get(), m_size);
-
-                while (ret == ERANGE && m_size < MAX_NSS_BUF_SIZE)
-                {
-                    m_size = std::min(m_size * 2, MAX_NSS_BUF_SIZE);
-                    m_data.reset(new char[m_size]);
-                    ret = lookup(m_data.get(), m_size);
-                }
-
-                return ret;
-            }
-
-        private:
-            size_t m_size;
-            std::unique_ptr<char[]> m_data;
-    };
 }
 
 // Initialize static thread-local cache variables
@@ -377,7 +337,7 @@ std::vector<std::pair<uid_t, std::vector<gid_t>>> UserGroupsProvider::getUserGro
     {
         struct passwd localPwd {};
         struct passwd* localPwdResult = nullptr;
-        NssBuffer localPwdBuf {MAX_GETPW_R_BUF_SIZE};
+        NssBuffer localPwdBuf {NSS_BUF_START_SIZE};
         int passwdRet = ENOENT;
 
         if (auto* file = m_sysWrapper->fopen(LOCAL_PASSWD_FILE, "r"); file != nullptr)
@@ -404,7 +364,7 @@ std::vector<std::pair<uid_t, std::vector<gid_t>>> UserGroupsProvider::getUserGro
 
         group localGrp {};
         group* localGrpResult = nullptr;
-        NssBuffer localGrpBuf {MAX_GETPW_R_BUF_SIZE};
+        NssBuffer localGrpBuf {NSS_BUF_START_SIZE};
         int groupFileRet = ENOENT;
 
         if (auto* file = m_sysWrapper->fopen(LOCAL_GROUP_FILE, "r"); file != nullptr)
@@ -447,7 +407,7 @@ std::vector<std::pair<uid_t, std::vector<gid_t>>> UserGroupsProvider::getUserGro
 
         struct group grp {};
         struct group* grpResult = nullptr;
-        NssBuffer groupBuf {MAX_GETPW_R_BUF_SIZE};
+        NssBuffer groupBuf {NSS_BUF_START_SIZE};
 
         int groupRet = 0;
 

@@ -65,6 +65,7 @@ All notable changes to this project will be documented in this file.
 - Fixed Logcollector exiting at startup, and collecting no logs at all, when a `<localfile>` of `ossec.conf` has an empty `<target>` or a trailing comma in its target list. Empty names in the list are now ignored with a warning, and a list with no names left uses the default `agent` target. ([#42213](https://github.com/wazuh/wazuh/pull/42213))
 - Fixed UNIX agents losing their `Agent stopped` message, with the warning `Partial write to server: message framing may be corrupted, reconnecting.`, when stopped while they sent an event over a slow TCP link, mostly with the client buffer disabled. The stop signal cut that send in half and the agent closed the connection the message goes on; the agent now finishes the interrupted send within `agent.send_timeout` and stops sending events once it is stopping. ([#42202](https://github.com/wazuh/wazuh/pull/42202))
 - Fixed UNIX agents losing their `Agent stopped` message, and being refused with `Agent key already in use` on the next start, when stopped with events queued on a slow TCP link. The agent now waits up to 25 seconds for the manager to read the message before it exits. ([#42143](https://github.com/wazuh/wazuh/pull/42143))
+- Fixed the Linux users inventory dropping a user whose `/etc/passwd` entry is longer than 1024 bytes, such as one with a long GECOS field, and every user after it. ([#42302](https://github.com/wazuh/wazuh/pull/42302))
 
 ### Ruleset
 

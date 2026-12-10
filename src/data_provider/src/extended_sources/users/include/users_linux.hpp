@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include <cstdio>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
@@ -62,9 +64,13 @@ class UsersProvider
         /// @return JSON object representing the user.
         nlohmann::json genUserJson(const struct passwd* pwd, bool isRemote);
 
-        /// @brief Size for the getpw_r/fgetpwent_r scratch buffer, clamped to a sane maximum.
-        /// @return Buffer size in bytes.
-        size_t passwdBufferSize() const;
+        /// @brief /etc/passwd opened for reading, closed when the pointer goes away.
+        using PasswdFile = std::unique_ptr<FILE, std::function<void(FILE*)>>;
+
+        /// @brief Opens /etc/passwd so that it is closed on every way out, including an exception
+        ///        thrown while it is read.
+        /// @return The open file, or an empty pointer if it cannot be opened.
+        PasswdFile openPasswdFile() const;
 
         /// @brief Reads the usernames defined in /etc/passwd, to tell locally defined accounts from
         ///        directory ones. Never filtered: classification needs the complete local picture.
