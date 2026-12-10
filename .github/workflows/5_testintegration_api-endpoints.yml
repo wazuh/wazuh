@@ -427,12 +427,7 @@ jobs:
           EXTRA_ARGS: ${{ github.event.inputs.pytest_extra_args }}
         run: |
           cd api/test/integration
-          # A rerun of these files would start with the limits they exhaust already spent
-          case "${TEST_FILE}" in
-            test_ratelimit_*|test_hardening_*) reruns="" ;;
-            *) reruns="--reruns 3 --reruns-delay 5" ;;
-          esac
-          pytest --nobuild -vvv ${reruns} ${EXTRA_ARGS} "${TEST_FILE}"
+          pytest --nobuild -vvv ${EXTRA_ARGS} "${TEST_FILE}"
 
       - name: Upload manager/cluster/agent logs on failure
         if: failure()

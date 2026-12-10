@@ -14,8 +14,7 @@
 #   conftest.py's login is charged to the master address.
 #
 # Each test waits for the windows (and the block) to expire before the next one starts, so the next
-# conftest.py login is never refused. The workflow runs this file without reruns: a rerun would start
-# with the limits already spent.
+# conftest.py login is never refused.
 
 ---
 test_name: A client address is blocked after max_login_attempts failed logins
