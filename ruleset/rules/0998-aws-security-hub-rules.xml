@@ -229,7 +229,7 @@
   <rule id="99835" level="0">
     <if_sid>99800</if_sid>
     <field name="aws.finding.ProductName">Health</field>
-    <description>AWS Security Hub - Amazon Health findings.</description>
+    <description>AWS Security Hub - AWS Health findings.</description>
   </rule>
 
 <!--
