@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 ## [v4.10.7]
 
 
+### Agent
+
+#### Fixed
+
+- Fixed the Windows agent service staying stopped after some MSI upgrades. ([#42402](https://github.com/wazuh/wazuh/pull/42402))
+
 ## [v4.10.6]
 
 ### Manager
