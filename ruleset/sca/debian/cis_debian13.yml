@@ -106,7 +106,7 @@ checks:
     condition: all
     rules:
       - 'c:findmnt -kn /tmp -> r:^\s*/tmp\s'
-      - "c:systemctl is-enabled tmp.mount -> !r:masked|disabled && r:generated|enabled"
+      - "c:systemctl is-enabled tmp.mount -> !r:masked|disabled"
 
   # 1.1.2.1.2 Ensure nodev option set on /tmp partition. (Automated)
   - id: 42001
@@ -1644,7 +1644,7 @@ checks:
     condition: any
     rules:
       - "not f:/etc/motd"
-      - 'not f:/etc/motd -> r:\\v|\\r|\\m|\s|Debian|Ubuntu'
+      - 'not f:/etc/motd -> r:\\v|\\r|\\m|\\s|Debian|Ubuntu'
 
   # 1.6.2 Ensure local login warning banner is configured properly. (Automated)
   - id: 42031
@@ -3347,8 +3347,11 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'f:/etc/chrony/chrony.conf -> r:user\s*\t*_chrony'
-      - 'd:/etc/chrony/conf.d/ -> r:.+\.conf$ -> r:user\s*\t*_chrony'
+      - "p:chronyd"
+      - 'f:/etc/passwd -> r:^_chrony:'
+      - 'not f:/etc/chrony/chrony.conf -> r:^\s*user\s && !r:(?-i)_chrony'
+      - 'not d:/etc/chrony/conf.d/ -> r:.+\.conf$ -> r:^\s*user\s && !r:(?-i)_chrony'
+      - 'not f:/etc/default/chrony -> r:(?-i)^\s*DAEMON_OPTS=.*-u\s && !r:(?-i)-u\s*_chrony'
 
   # 2.3.3.3 Ensure chrony is enabled and running. (Automated)
   - id: 42065
