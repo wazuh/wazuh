@@ -88,6 +88,7 @@
 | [#32321](https://github.com/wazuh/wazuh/issues/32321) | Fixed the "Ensure 'Microsoft network client: Send unencrypted password to third-party SMB servers' is set to 'Disabled'" check of the Windows Server 2016 SCA policy reporting compliant hosts as Failed. The check now expects `EnablePlainTextPassword` set to `0`, as the other Windows policies do. |
 | [#31426](https://github.com/wazuh/wazuh/issues/31426) | Fixed the Microsoft Defender real-time protection checks of the Windows SCA policies reading `Windows Defender\Real-TimeProtection`, a key that does not exist, instead of `Windows Defender\Real-Time Protection`. |
 | [#38717](https://github.com/wazuh/wazuh/issues/38717) | Fixed the App Installer checks of the Windows Server 2019 and 2022 SCA policies reading their value under `Windows\PreviewBuilds` instead of `Windows\AppInstaller`, and the rules of the 2019, 2022 and 2025 policies written as `->Value` without the space SCA needs to split the value name, so they never matched. |
+| [#42420](https://github.com/wazuh/wazuh/issues/42420) | Fixed the "Configure 'Interactive logon: Message text for users attempting to log on'" check of the Windows Server 2012, 2012 R2 and 2019 SCA policies and the EMET "Default Action and Mitigation Settings" check of the 2012 and 2012 R2 policies always failing. Their rules were written with `->` and no space before it, so SCA read a key or value name that does not exist. |
 
 ## Prior versions
 
