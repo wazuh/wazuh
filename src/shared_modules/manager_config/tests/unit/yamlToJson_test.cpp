@@ -409,6 +409,88 @@ TEST(YamlRules, NonStringKeysAreElementLevel)
     EXPECT_EQ(out["auth"]["port"].GetInt64(), 1515);
 }
 
+TEST(YamlRules, KeyLongerThanTheLimitIsDocumentLevel)
+{
+    const std::string base = CLUSTER + INDEXER;
+    const std::string atLimit(manager_config::detail::MAX_YAML_KEY_BYTES, 'k');
+    // At the limit the key is read: the schema then refuses the unknown option, by its pointer.
+    EXPECT_EQ(parseKo(base + "auth:\n  " + atLimit + ": 1\n").pointer, "/auth/" + atLimit);
+    std::string multibyte;
+    while (multibyte.size() <= manager_config::detail::MAX_YAML_KEY_BYTES)
+    {
+        multibyte += "\xe2\x82\xac"; // the limit counts bytes, not characters
+    }
+    const std::vector<std::pair<std::string, std::string>> cases {
+        {"plain key", base + "auth:\n  " + atLimit + "k: 1\n"},
+        {"quoted key", base + "auth:\n  \"" + atLimit + "k\": 1\n"},
+        {"multi-byte key", base + "auth:\n  " + multibyte + ": 1\n"},
+        {"explicit key", base + "auth:\n  ? " + atLimit + "k\n  : 1\n"},
+        {"inside a key that is not a string", base + "auth:\n  [x]: {" + atLimit + "k: 1}\n"},
+    };
+    for (const auto& [name, text] : cases)
+    {
+        const auto error = parseKo(text);
+        EXPECT_TRUE(isDocumentLevel(error)) << name << ": " << error.what();
+        EXPECT_NE(error.message.find("key longer than 256 bytes"), std::string::npos) << name << ": " << error.what();
+        EXPECT_EQ(manager_config::validateAll(text, yaml()).size(), 1u) << name;
+    }
+}
+
+TEST(YamlRules, ProblemsPastTheLimitAreCounted)
+{
+    const auto keys = [](std::size_t count)
+    {
+        std::string text = "{";
+        for (std::size_t i = 1; i <= count; ++i)
+        {
+            text += std::to_string(i) + (i < count ? ", " : "}\n");
+        }
+        return text;
+    };
+    const std::size_t limit = manager_config::detail::MAX_YAML_PROBLEMS;
+
+    // Every key that is not a string is a problem: the first ones are kept, the rest counted in one more entry.
+    rapidjson::Document out;
+    std::vector<manager_config::Error> problems;
+    ASSERT_FALSE(manager_config::detail::yamlToJson("auth: " + keys(limit + 50), out, problems).has_value());
+    ASSERT_EQ(problems.size(), limit + 1);
+    EXPECT_EQ(problems[limit - 1].pointer, "/auth");
+    EXPECT_NE(problems[limit - 1].message.find("key '100' is not a string"), std::string::npos)
+        << problems[limit - 1].message;
+    EXPECT_EQ(problems[limit].pointer, "");
+    EXPECT_EQ(problems[limit].message, "50 more problems in the YAML text are not listed");
+
+    // Exactly the limit: no closing entry.
+    problems.clear();
+    ASSERT_FALSE(manager_config::detail::yamlToJson("auth: " + keys(limit), out, problems).has_value());
+    EXPECT_EQ(problems.size(), limit);
+
+    // What is wrong inside a node left out of the document is neither kept nor counted.
+    problems.clear();
+    ASSERT_FALSE(manager_config::detail::yamlToJson("auth:\n  [x]: " + keys(limit + 50), out, problems).has_value());
+    ASSERT_EQ(problems.size(), 1u);
+    EXPECT_NE(problems[0].message.find("must be a string"), std::string::npos) << problems[0].message;
+
+    // The deepest pointers the limits allow, under every problem: still the first ones and a count.
+    std::string deep = "cluster:\n";
+    for (int level = 0; level < manager_config::detail::MAX_YAML_DEPTH - 3; ++level)
+    {
+        deep += std::string((level + 1) * 2, ' ') +
+                std::string(manager_config::detail::MAX_YAML_KEY_BYTES, static_cast<char>('a' + level)) + ":\n";
+    }
+    deep += std::string((manager_config::detail::MAX_YAML_DEPTH - 2) * 2, ' ') + "x: " + keys(10000);
+    problems.clear();
+    ASSERT_FALSE(manager_config::detail::yamlToJson(deep, out, problems).has_value());
+    ASSERT_EQ(problems.size(), limit + 1);
+    EXPECT_EQ(problems[limit].message, "9900 more problems in the YAML text are not listed");
+
+    // validateAll() reports the same entries, then the schema's.
+    const auto all = manager_config::validateAll(CLUSTER + INDEXER + "auth: " + keys(limit + 50), yaml());
+    ASSERT_EQ(all.size(), limit + 1);
+    EXPECT_EQ(all[limit].pointer, "");
+    EXPECT_EQ(all[limit].message, "50 more problems in the YAML text are not listed");
+}
+
 TEST(YamlRules, NulIsRefusedInValuesAndKeys)
 {
     // Every escape that yields U+0000; the consumers read values as C strings and would see only "a".
