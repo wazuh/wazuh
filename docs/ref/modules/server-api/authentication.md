@@ -144,7 +144,8 @@ the cluster as a peer, so being able to choose it is worth as much as being able
 `PUT /cluster/{node_id}/configuration` refuses a new `cluster.key` with error `1132` unless the
 caller holds `cluster:read_secrets` over that node. A configuration read masked and sent back
 unchanged keeps working: the mask `*****`, written quoted as the value of `cluster.key`
-(`key: "*****"`), is replaced with the node's current key before the text is written, so
+(`key: "*****"`), is replaced with the node's current key before the text is written (unquoted,
+`*****` is a YAML alias: the text is not valid YAML and the request is refused with error `1131`), so
 `cluster:update_config` alone still edits every other option, cluster membership (`node_type`, `nodes`,
 `bind_addr`, `port`) included — without the key those grant nothing. The key is put back only there: a
 mask anywhere else (in a comment, under another option) is plain text that never receives the key, and

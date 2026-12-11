@@ -45,7 +45,7 @@ Through the Server API, per cluster node:
 GET /cluster/{node_id}/daemons/stats?daemons_list=wazuh-manager-remoted   # both channels' counters
 GET /cluster/{node_id}/status                                            # readiness, from /status
 GET /cluster/{node_id}/daemons/remoted/tls                               # the /tls resource
-GET /cluster/{node_id}/configuration/request/remote                      # effective <remote>
+GET /cluster/{node_id}/configuration/request/remote                      # effective remote section
 ```
 
 ## What to watch
