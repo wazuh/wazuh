@@ -21,11 +21,37 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 
+#include <algorithm>
+#include <functional>
+#include <istream>
+#include <limits>
 #include <sstream>
 
 // Parse helpers for standard Linux packaging systems (rpm, dpkg, ...)
 namespace PackageLinuxHelper
 {
+
+    // Reads a non-negative integer that takes the whole string.
+    static bool parseNonNegative(const std::string& value, int64_t& result)
+    {
+        try
+        {
+            std::size_t end {0};
+            const auto number {std::stoll(value, &end)};
+
+            if (end != value.size() || number < 0)
+            {
+                return false;
+            }
+
+            result = number;
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
 
     static nlohmann::json parseDpkg(const std::vector<std::string>& entries)
     {
@@ -58,9 +84,14 @@ namespace PackageLinuxHelper
 
            We'll collect packages in any selection state, with 'ok' FLAG and 'installed' PACKAGE_STATE.
          */
-        if (!info.empty() && info.at("Status").find("ok installed") != std::string::npos)
+        const auto status {info.find("Status")};
+        const auto package {info.find("Package")};
+
+        // A stanza without Status or a package name is malformed: skip it, not the whole file.
+        if (status != info.end() && package != info.end() && !package->second.empty() &&
+                status->second.find("ok installed") != std::string::npos)
         {
-            ret["name"] = info.at("Package");
+            ret["name"] = package->second;
 
             std::string priority {UNKNOWN_VALUE};
             std::string groups {UNKNOWN_VALUE};
@@ -89,9 +120,13 @@ namespace PackageLinuxHelper
 
             it = info.find("Installed-Size");
 
-            if (it != info.end())
+            int64_t kibibytes {0};
+
+            // A size that is not a whole number of KiB or overflows in bytes is malformed, keep 0.
+            if (it != info.end() && parseNonNegative(it->second, kibibytes) &&
+                    kibibytes <= std::numeric_limits<int64_t>::max() / 1024)
             {
-                size = stoll(it->second) * 1024;
+                size = kibibytes * 1024;
             }
 
             it = info.find("Multi-Arch");
@@ -167,7 +202,8 @@ namespace PackageLinuxHelper
         bool        hasName      { false };
         bool        hasVersion   { false };
 
-        if (info.contains("name"))
+        // Fields of an unexpected type are treated as missing.
+        if (info.contains("name") && info.at("name").is_string())
         {
             name = info.at("name");
 
@@ -177,7 +213,7 @@ namespace PackageLinuxHelper
             }
         }
 
-        if (info.contains("version"))
+        if (info.contains("version") && info.at("version").is_string())
         {
             version = info.at("version");
 
@@ -197,23 +233,28 @@ namespace PackageLinuxHelper
         {
             auto& publisher = info.at("publisher");
 
-            if (publisher.contains("display-name"))
+            if (publisher.contains("display-name") && publisher.at("display-name").is_string())
             {
                 vendor = publisher.at("display-name");
             }
         }
 
-        if (info.contains("install-date"))
+        if (info.contains("install-date") && info.at("install-date").is_string())
         {
-            struct std::tm tm;
+            struct std::tm tm = {};
             std::istringstream iss(info.at("install-date").get<std::string>());
             iss >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%S");
-            std::ostringstream oss;
-            oss << std::put_time(&tm, "%Y/%m/%d %H:%M:%S");
-            install_time = oss.str();
+
+            // An unparsable date stays unknown instead of printing a partly filled tm.
+            if (!iss.fail())
+            {
+                std::ostringstream oss;
+                oss << std::put_time(&tm, "%Y/%m/%d %H:%M:%S");
+                install_time = oss.str();
+            }
         }
 
-        if (info.contains("summary"))
+        if (info.contains("summary") && info.at("summary").is_string())
         {
             description = info.at("summary");
         }
@@ -222,24 +263,27 @@ namespace PackageLinuxHelper
         {
             auto& data = info.at("installed-size");
 
-            if (data.is_number())
+            // Only a whole non-negative number that fits in int64_t is a size; anything else keeps 0.
+            if (data.is_number_unsigned())
             {
-                size = data.get<int64_t>();
+                const auto value {data.get<uint64_t>()};
+
+                if (value <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+                {
+                    size = static_cast<int64_t>(value);
+                }
+            }
+            else if (data.is_number_integer())
+            {
+                size = std::max<int64_t>(data.get<int64_t>(), 0);
             }
             else if (data.is_string())
             {
-                const auto& stringData = data.get_ref<const std::string&>();
+                int64_t value {0};
 
-                if (stringData.length())
+                if (parseNonNegative(data.get_ref<const std::string&>(), value))
                 {
-                    try
-                    {
-                        size = std::stoll( stringData );
-                    }
-                    catch (const std::exception& e)
-                    {
-                        size = 0;
-                    }
+                    size = value;
                 }
             }
         }
@@ -262,6 +306,69 @@ namespace PackageLinuxHelper
         return ret;
     }
 
+    // Reads a dpkg status file stanza by stanza (stanzas end with an empty line).
+    static void parseDpkgStatus(std::istream& stream, const std::function<void(nlohmann::json&)>& callback)
+    {
+        while (stream.good())
+        {
+            std::string line;
+            std::vector<std::string> data;
+
+            do
+            {
+                // A failed read keeps the last line, so end the stanza or it loops forever.
+                if (!std::getline(stream, line))
+                {
+                    line.clear();
+                }
+
+                if (!line.empty() && line.front() == ' ') //additional info
+                {
+                    // A continuation line with no field before it is dropped.
+                    if (!data.empty())
+                    {
+                        data.back() = data.back() + line + "\n";
+                    }
+                }
+                else
+                {
+                    data.push_back(line + "\n");
+                }
+            }
+            while (!line.empty()); //end of package item info
+
+            auto packageInfo = parseDpkg(data);
+
+            if (!packageInfo.empty())
+            {
+                callback(packageInfo);
+            }
+        }
+    }
+
+    // Parses the snapd /v2/snaps reply. Returns false if it holds no list of snaps.
+    static bool parseSnapFeed(const std::string& reply, const std::function<void(nlohmann::json&)>& callback)
+    {
+        const auto feed = nlohmann::json::parse(reply, nullptr, false);
+
+        if (feed.is_discarded() || !feed.is_object() || !feed.contains("result") || !feed.at("result").is_array())
+        {
+            return false;
+        }
+
+        for (const auto& entry : feed.at("result"))
+        {
+            // parseSnap returns an empty mapping for an entry without a valid name and version.
+            auto mapping = parseSnap(entry);
+
+            if (!mapping.empty())
+            {
+                callback(mapping);
+            }
+        }
+
+        return true;
+    }
 
 };
 

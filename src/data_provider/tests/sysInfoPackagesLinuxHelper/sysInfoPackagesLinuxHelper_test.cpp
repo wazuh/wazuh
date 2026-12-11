@@ -329,6 +329,134 @@ TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformation)
     EXPECT_EQ("zlib", jsPackageInfo["source"]);
 }
 
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgMissingStatus)
+{
+    const std::vector<std::string> packagesList {"Package: qa-malformed-test", "Version: 1.0"};
+    nlohmann::json jsPackageInfo;
+
+    EXPECT_NO_THROW(jsPackageInfo = PackageLinuxHelper::parseDpkg(packagesList));
+    EXPECT_TRUE(jsPackageInfo.empty());
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgMissingPackage)
+{
+    const std::vector<std::string> packagesList {"Status: install ok installed", "Version: 1.0"};
+    nlohmann::json jsPackageInfo;
+
+    EXPECT_NO_THROW(jsPackageInfo = PackageLinuxHelper::parseDpkg(packagesList));
+    EXPECT_TRUE(jsPackageInfo.empty());
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgEmptyPackage)
+{
+    const std::vector<std::string> packagesList {"Package:", "Status: install ok installed"};
+
+    EXPECT_TRUE(PackageLinuxHelper::parseDpkg(packagesList).empty());
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgMalformedSize)
+{
+    const std::vector<std::string> sizes {"abc", "", "12abc", "12 KiB", "99999999999999999999", "9223372036854775807", "-5"};
+
+    for (const auto& size : sizes)
+    {
+        const std::vector<std::string> packagesList
+        {
+            "Package: curl", "Status: install ok installed", std::string{"Installed-Size: "} + size
+        };
+        nlohmann::json jsPackageInfo;
+
+        EXPECT_NO_THROW(jsPackageInfo = PackageLinuxHelper::parseDpkg(packagesList)) << size;
+        EXPECT_EQ("curl", jsPackageInfo["name"]) << size;
+        EXPECT_EQ(0, jsPackageInfo["size"]) << size;
+    }
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgLargestValidSize)
+{
+    const std::vector<std::string> packagesList
+    {
+        "Package: curl", "Status: install ok installed", "Installed-Size: 9007199254740991"
+    };
+    const auto& jsPackageInfo { PackageLinuxHelper::parseDpkg(packagesList) };
+
+    EXPECT_EQ(9007199254740991LL * 1024, jsPackageInfo["size"]);
+}
+
+static std::vector<std::string> dpkgStatusNames(const std::string& content)
+{
+    std::istringstream stream {content};
+    std::vector<std::string> names;
+
+    EXPECT_NO_THROW(PackageLinuxHelper::parseDpkgStatus(stream, [&names](nlohmann::json & package)
+    {
+        names.push_back(package.at("name"));
+    }));
+    return names;
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgStatusValid)
+{
+    const auto names
+    {
+        dpkgStatusNames("Package: a\nStatus: install ok installed\nDescription: first line\n second line\n\n"
+                        "Package: b\nStatus: install ok installed\n\n")
+    };
+
+    EXPECT_EQ((std::vector<std::string> {"a", "b"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgStatusSkipsStanzaWithoutStatus)
+{
+    const auto names
+    {
+        dpkgStatusNames("Package: a\nStatus: install ok installed\n\n"
+                        "Package: qa-malformed-test\nPriority: optional\nVersion: 1.0\n\n"
+                        "Package: b\nStatus: install ok installed\n\n")
+    };
+
+    EXPECT_EQ((std::vector<std::string> {"a", "b"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgStatusSkipsLastStanzaWithoutStatusOrTrailingNewline)
+{
+    const auto names
+    {
+        dpkgStatusNames("Package: a\nStatus: install ok installed\n\n"
+                        "Package: qa-malformed-test\nVersion: 1.0\nDescription: no Status field")
+    };
+
+    EXPECT_EQ((std::vector<std::string> {"a"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgStatusLastLineWithoutNewline)
+{
+    const auto names
+    {
+        dpkgStatusNames("Package: a\nStatus: install ok installed\n\n"
+                        "Package: b\nStatus: install ok installed")
+    };
+
+    EXPECT_EQ((std::vector<std::string> {"a", "b"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgStatusContinuationLineFirstInStanza)
+{
+    const auto names
+    {
+        dpkgStatusNames(" continuation at the start of the file\nPackage: a\nStatus: install ok installed\n\n"
+                        " continuation after a separator\nPackage: b\nStatus: install ok installed\n\n")
+    };
+
+    EXPECT_EQ((std::vector<std::string> {"a", "b"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgStatusEmpty)
+{
+    EXPECT_TRUE(dpkgStatusNames("").empty());
+    EXPECT_TRUE(dpkgStatusNames("\n\n\n").empty());
+}
+
 TEST_F(SysInfoPackagesLinuxHelperTest, parsePacmanInformation)
 {
     __alpm_list_t   mock        {};
@@ -745,3 +873,139 @@ TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapWrongJSON)
     });
 }
 
+static std::vector<std::string> snapFeedNames(const std::string& reply, bool& parsed)
+{
+    std::vector<std::string> names;
+
+    EXPECT_NO_THROW(parsed = PackageLinuxHelper::parseSnapFeed(reply, [&names](nlohmann::json & package)
+    {
+        names.push_back(package.at("name"));
+    }));
+    return names;
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapFeedValid)
+{
+    bool parsed {false};
+    const auto names
+    {
+        snapFeedNames(R"({"type":"sync","result":[{"name":"core","version":"16"},{"name":"lxd","version":"5"}]})", parsed)
+    };
+
+    EXPECT_TRUE(parsed);
+    EXPECT_EQ((std::vector<std::string> {"core", "lxd"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapFeedInvalidReply)
+{
+    const std::vector<std::string> replies
+    {
+        "curl: (7) Couldn't connect to server", "", "[]", "{}", R"({"result":null})",
+        R"({"result":{"message":"error"}})", R"({"result":"text"})"
+    };
+
+    for (const auto& reply : replies)
+    {
+        bool parsed {true};
+
+        EXPECT_TRUE(snapFeedNames(reply, parsed).empty()) << reply;
+        EXPECT_FALSE(parsed) << reply;
+    }
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapFeedSkipsEntryWithoutValidNameOrVersion)
+{
+    bool parsed {false};
+    const auto names
+    {
+        snapFeedNames(R"({"result":[
+            {"name":"core","version":"16"},
+            {"name":5,"version":"1"},
+            {"name":"no-version-string","version":1.5},
+            {"name":"bad-summary","version":"1","summary":{"text":"x"}},
+            {"name":"bad-date","version":"1","install-date":7},
+            {"name":"bad-publisher","version":"1","publisher":{"display-name":[]}},
+            "not an object",
+            {"name":"lxd","version":"5"}
+        ]})", parsed)
+    };
+
+    EXPECT_TRUE(parsed);
+    EXPECT_EQ((std::vector<std::string> {"core", "bad-summary", "bad-date", "bad-publisher", "lxd"}), names);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapOptionalFieldsOfUnexpectedType)
+{
+    nlohmann::json jsPackageInfo;
+
+    EXPECT_NO_THROW(jsPackageInfo = PackageLinuxHelper::parseSnap(R"({
+        "name":"core","version":"16","summary":{"text":"x"},"install-date":7,
+        "publisher":"not an object","installed-size":[1]
+    })"_json));
+    EXPECT_EQ("core", jsPackageInfo["name"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["description"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["install_time"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["vendor"]);
+    EXPECT_EQ(0, jsPackageInfo["size"]);
+
+    EXPECT_NO_THROW(jsPackageInfo = PackageLinuxHelper::parseSnap(R"({
+        "name":"core","version":"16","publisher":{"display-name":null}
+    })"_json));
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["vendor"]);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapMalformedInstalledSize)
+{
+    const auto sizes = R"([-5, -1.5, 1e300, 12.5, 18446744073709551615, "12abc", "-5", "abc", "", null, true])"_json;
+
+    for (const auto& size : sizes)
+    {
+        const auto& jsPackageInfo
+        {
+            PackageLinuxHelper::parseSnap(nlohmann::json{{"name", "core"}, {"version", "16"}, {"installed-size", size}})
+        };
+
+        EXPECT_EQ(0, jsPackageInfo["size"]) << size.dump();
+    }
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapValidInstalledSize)
+{
+    const std::vector<nlohmann::json> sizes {12, "12", std::numeric_limits<int64_t>::max()};
+    const std::vector<int64_t> expected {12, 12, std::numeric_limits<int64_t>::max()};
+
+    for (size_t i = 0; i < sizes.size(); ++i)
+    {
+        const auto& jsPackageInfo
+        {
+            PackageLinuxHelper::parseSnap(nlohmann::json{{"name", "core"}, {"version", "16"}, {"installed-size", sizes[i]}})
+        };
+
+        EXPECT_EQ(expected[i], jsPackageInfo["size"]) << sizes[i].dump();
+    }
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapMalformedInstallDate)
+{
+    const std::vector<std::string> dates {"garbage", "", "2024-13"};
+
+    for (const auto& date : dates)
+    {
+        const auto& jsPackageInfo
+        {
+            PackageLinuxHelper::parseSnap(nlohmann::json{{"name", "core"}, {"version", "16"}, {"install-date", date}})
+        };
+
+        EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["install_time"]) << date;
+    }
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapValidInstallDate)
+{
+    const auto& jsPackageInfo
+    {
+        PackageLinuxHelper::parseSnap(nlohmann::json{{"name", "core"}, {"version", "16"}, {"install-date", "2024-01-02T03:04:05.123456Z"}})
+    };
+
+    EXPECT_EQ("2024/01/02 03:04:05", jsPackageInfo["install_time"]);
+}
