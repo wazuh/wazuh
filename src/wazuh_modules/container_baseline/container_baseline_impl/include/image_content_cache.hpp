@@ -7,6 +7,7 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -50,8 +51,9 @@ class ImageContentCache
             std::vector<OsBaselineRow>      os;
         };
 
-        /// @brief Cached rows for `image_digest`, but only when `fingerprint`
-        /// still matches what was cached.
+        /// @brief Cached rows for `key` (an image digest and part, see
+        /// FindOrScanImagePart()), but only when `fingerprint` still matches
+        /// what was cached.
         ///
         /// Returns a SHARED pointer rather than a raw one, and that is not
         /// decoration: entries are now evicted, and a caller iterating rows it
@@ -59,29 +61,31 @@ class ImageContentCache
         /// keeps that entry alive for exactly as long as it is in use, however
         /// many digests arrive meanwhile.
         ///
-        /// @return nullptr on a miss, a stale fingerprint, or an empty digest.
-        [[nodiscard]] std::shared_ptr<const Entry> find(const std::string& image_digest,
+        /// @return nullptr on a miss, a stale fingerprint, or an empty key.
+        [[nodiscard]] std::shared_ptr<const Entry> find(const std::string& key,
                                                         const std::string& fingerprint) const;
 
-        /// @brief Store rows for `image_digest`. A no-op for an empty digest,
-        /// so a container whose metadata never resolved is always scanned.
-        void store(const std::string& image_digest, Entry entry);
+        /// @brief Store rows for `key` and return them. Not retained for an
+        /// empty key, so a container whose metadata never resolved is always
+        /// scanned.
+        std::shared_ptr<const Entry> store(const std::string& key, Entry entry);
 
         [[nodiscard]] std::size_t hits() const noexcept;
         [[nodiscard]] std::size_t misses() const noexcept;
         [[nodiscard]] std::size_t size() const noexcept;
 
-        /// @brief How many distinct image digests are retained.
+        /// @brief How many entries are retained: up to three per image (its
+        /// accounts, packages and OS record).
         ///
         /// Bounded because this now outlives a single scan: a node that pulls a
-        /// new image tag every deploy would otherwise accumulate an entry per
+        /// new image tag every deploy would otherwise accumulate entries per
         /// digest for the life of the process, and each holds every user, group
-        /// and package row of an image.
+        /// or package row of an image.
         ///
         /// Eviction is least-recently-used, so the images actually running stay
         /// resident and the ones that have been replaced age out. A wrong
         /// eviction costs one re-parse, never a wrong answer.
-        static constexpr std::size_t MAX_DIGESTS = 32;
+        static constexpr std::size_t MAX_ENTRIES = 96;
 
     private:
         struct Slot
@@ -100,9 +104,9 @@ class ImageContentCache
         /// longer assume the single-threaded lifetime it was written for.
         mutable std::mutex                     m_mutex;
         /// Mutable because a READ is what makes an entry recently used, so
-        /// find() has to record it. The observable state — which rows a digest
+        /// find() has to record it. The observable state — which rows a key
         /// maps to — is unchanged by a lookup; only the eviction order moves.
-        mutable std::unordered_map<std::string, Slot> m_byDigest;
+        mutable std::unordered_map<std::string, Slot> m_byKey;
         mutable std::uint64_t                  m_clock{0};
         mutable std::size_t                    m_hits{0};
         mutable std::size_t                    m_misses{0};
@@ -120,15 +124,36 @@ class ImageContentCache
 /// @brief Fingerprint the files the cached data classes are read from, inside
 /// the container's rootfs.
 ///
-/// Covers every ImageSourceFiles() entry, each file of a source directory, and
-/// a non-empty rpm WAL. A file that is absent contributes a distinct marker, so
+/// Covers the ImageSourceFiles() entries whose classes intersect
+/// `sourceClasses` (IMAGE_SOURCE_*), each file of a source directory, and a
+/// non-empty rpm WAL. A file that is absent contributes a distinct marker, so
 /// "the image gained a package DB" is a fingerprint change rather than a silent
 /// cache hit.
 ///
 /// Exposed for unit testing.
-[[nodiscard]] std::string FingerprintImageSources(pid_t pid);
+[[nodiscard]] std::string FingerprintImageSources(pid_t pid, unsigned sourceClasses = ~0u);
 
 /// @brief FingerprintImageSources() for a rootfs given as a directory path.
-[[nodiscard]] std::string FingerprintImageSourcesAt(const std::string& rootfs);
+[[nodiscard]] std::string FingerprintImageSourcesAt(const std::string& rootfs, unsigned sourceClasses = ~0u);
+
+/// @brief The parts of an image's content cached separately, so a change to
+/// one (an edited /etc/passwd) does not re-read the others (the package
+/// database).
+enum class ImagePart
+{
+    accounts, ///< users and groups
+    packages,
+    os,
+};
+
+/// @brief The cached rows of one part of a container's image content, scanning
+/// them with `scan` when the part's source files no longer match the cache.
+///
+/// `rootfs` is the container's root (`/proc/<pid>/root`); `scan` fills the
+/// part's vectors of the entry it is handed. An empty `image_digest` scans
+/// every time.
+[[nodiscard]] std::shared_ptr<const ImageContentCache::Entry>
+FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, ImagePart part,
+                    const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan);
 
 } // namespace wazuh::container_baseline

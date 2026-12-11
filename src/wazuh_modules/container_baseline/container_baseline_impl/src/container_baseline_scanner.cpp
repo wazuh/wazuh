@@ -482,7 +482,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                        const PidIndex&            pidIndex,
                                        const DbsyncRowSink&       sink,
                                        const ContainerStatusSink& status_sink,
-                                       const ContainerContextSink& context_sink)
+                                       const ContainerContextSink& context_sink,
+                                       const std::function<unsigned(const std::string&)>& classes_for)
 {
     int baselined = 0;
 
@@ -490,8 +491,10 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
     // replicas of one image is the entire point of it, and a delta-driven pass
     // may scan a single container — so a cache that died with each invocation
     // would give that back exactly when scans became smaller and more frequent.
-    auto&              imageContent = SharedImageContentCache();
-    const auto         sharedNetns = SharedNetnsContainers(pidIndex.all());
+    auto& imageContent = SharedImageContentCache();
+
+    // Only walks that read ports need it, and it stats every container.
+    std::optional<std::unordered_set<std::string>> sharedNetns;
 
     for (const auto& identity : discover()) {
         const auto& pids = pidIndex.pidsFor(identity.container_id);
@@ -500,7 +503,11 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         const auto pid = SelectAddressablePid(pids);
         if (pid == 0) continue; // every candidate has gone; same as "no live PID"
 
-        const auto scope = DetectContainerScope(pid);
+        const unsigned classes = NormalizeScanClasses(classes_for ? classes_for(identity.container_id) : SCAN_ALL);
+        const auto reads = [classes](unsigned scanClass) { return (classes & scanClass) != 0; };
+
+        // Namespace scoping matters only to the network-backed tables.
+        const auto scope = reads(SCAN_PORTS | SCAN_NETWORK) ? DetectContainerScope(pid) : ContainerScope {};
 
         // Context serialized once per container and handed to the consumer
         // before any of this container's rows, so a DELETED event can still
@@ -523,104 +530,119 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
             sink(DbsyncRow{identity.container_id, table, std::move(json)});
         };
 
-        for (auto row : ScanContainerProcesses(identity.container_id, pids)) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_processes", BuildProcessDbsyncRow(row));
+        if (reads(SCAN_PROCESSES)) {
+            for (auto row : ScanContainerProcesses(identity.container_id, pids)) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_processes", BuildProcessDbsyncRow(row));
+            }
         }
 
         // Network-namespace-scoped classes. ScanContainerNetwork itself declines
         // to report anything when the netns is the host's, and reports only
         // attributable sockets when a pod shares the netns.
-        const bool netnsShared = sharedNetns.find(identity.container_id) != sharedNetns.end();
+        if (reads(SCAN_PORTS)) {
+            if (!sharedNetns) {
+                sharedNetns = SharedNetnsContainers(pidIndex.all());
+            }
 
-        for (auto row : ScanContainerNetwork(identity.container_id, pids, scope, netnsShared)) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_ports", BuildPortDbsyncRow(row));
+            const bool netnsShared = sharedNetns->find(identity.container_id) != sharedNetns->end();
+
+            for (auto row : ScanContainerNetwork(identity.container_id, pids, scope, netnsShared)) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_ports", BuildPortDbsyncRow(row));
+            }
         }
 
         // Users, groups, packages and the OS record are image-layer content, so
         // replicas of one image would otherwise be parsed once per replica —
         // and for RPM that means copying the whole rpmdb to a temp dir each
-        // time. Reuse is keyed by image digest AND validated by a stat()
-        // fingerprint of the backing files, so a container that modified any of
-        // them in its writable layer is still scanned for real.
+        // time. Each part is keyed by image digest and validated by a stat()
+        // fingerprint of its own backing files, so a container that modified
+        // one of them in its writable layer re-reads that part only.
         const auto imageDigest = identity.context ? identity.context->image_digest : std::string {};
-        const auto fingerprint = FingerprintImageSources(pid);
+        const auto rootfs = "/proc/" + std::to_string(pid) + "/root";
 
-        auto content = imageContent.find(imageDigest, fingerprint);
+        if (reads(SCAN_ACCOUNTS)) {
+            const auto accounts = FindOrScanImagePart(imageContent, imageDigest, ImagePart::accounts, rootfs,
+                                                      [pid](ImageContentCache::Entry& entry) {
+                                                          entry.users  = ScanContainerUsers(pid);
+                                                          entry.groups = ScanContainerGroups(pid);
+                                                          ResolveAccountMemberships(entry.users, entry.groups);
+                                                      });
 
-        if (content == nullptr) {
-            ImageContentCache::Entry fresh;
-            fresh.fingerprint = fingerprint;
-            fresh.users       = ScanContainerUsers(pid);
-            fresh.groups      = ScanContainerGroups(pid);
-            fresh.packages    = ScanContainerPackages(pid);
-            fresh.os          = ScanContainerOs(pid);
-
-            if (imageDigest.empty()) {
-                // Not cacheable — no resolved image digest — so it is held
-                // locally instead. Same shape either way, so there is exactly
-                // one scan path below.
-                content = std::make_shared<const ImageContentCache::Entry>(std::move(fresh));
-            } else {
-                imageContent.store(imageDigest, std::move(fresh));
-                content = imageContent.find(imageDigest, fingerprint);
-
-                // An immediate eviction, or a fingerprint that moved under us
-                // between the store and the read. Vanishingly unlikely and not
-                // worth a retry; scanning again next cycle is the cost.
-                if (content == nullptr) continue;
-            }
-        }
-
-        for (auto row : content->users) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_users", BuildUserDbsyncRow(row));
-        }
-
-        for (auto row : content->groups) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_groups", BuildGroupDbsyncRow(row));
-        }
-
-        for (auto row : content->packages) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_packages", BuildPackageDbsyncRow(row));
-        }
-
-        for (auto row : content->os) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_osinfo", BuildOsDbsyncRow(row));
-        }
-
-        auto ifscan = ScanContainerInterfaces(pid, scope);
-        for (auto row : ifscan.interfaces) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_network_iface", BuildInterfaceDbsyncRow(row));
-        }
-        for (auto row : ifscan.addresses) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_network_address", BuildNetworkAddressDbsyncRow(row));
-        }
-
-        // Routes come from /proc/<pid>/net/route, which is netns-relative — so
-        // on a host-network container it is the NODE's routing table and must
-        // not be attributed here either.
-        if (!scope.netCollapsedToHost()) {
-            for (auto row : ScanContainerProtocols(pid)) {
+            for (auto row : accounts->users) {
                 ApplyIdentity(row, identity);
-                emit("dbsync_network_protocol", BuildProtocolDbsyncRow(row));
+                emit("dbsync_users", BuildUserDbsyncRow(row));
+            }
+
+            for (auto row : accounts->groups) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_groups", BuildGroupDbsyncRow(row));
             }
         }
 
-        for (auto row : ScanContainerServices(pid)) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_services", BuildServiceDbsyncRow(row));
+        if (reads(SCAN_PACKAGES)) {
+            const auto packages = FindOrScanImagePart(imageContent, imageDigest, ImagePart::packages, rootfs,
+                                                      [pid](ImageContentCache::Entry& entry) {
+                                                          entry.packages = ScanContainerPackages(pid);
+                                                      });
+
+            for (auto row : packages->packages) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_packages", BuildPackageDbsyncRow(row));
+            }
         }
 
-        for (auto row : ScanContainerHardware(pid)) {
-            ApplyIdentity(row, identity);
-            emit("dbsync_hwinfo", BuildHardwareDbsyncRow(row));
+        if (reads(SCAN_OS)) {
+            const auto os = FindOrScanImagePart(imageContent, imageDigest, ImagePart::os, rootfs,
+                                                [pid](ImageContentCache::Entry& entry) {
+                                                    entry.os = ScanContainerOs(pid);
+                                                });
+
+            for (auto row : os->os) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_osinfo", BuildOsDbsyncRow(row));
+            }
+        }
+
+        bool setnsFailed = false;
+
+        if (reads(SCAN_NETWORK)) {
+            auto ifscan = ScanContainerInterfaces(pid, scope);
+            setnsFailed = ifscan.setns_failed;
+
+            for (auto row : ifscan.interfaces) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_network_iface", BuildInterfaceDbsyncRow(row));
+            }
+            for (auto row : ifscan.addresses) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_network_address", BuildNetworkAddressDbsyncRow(row));
+            }
+
+            // Routes come from /proc/<pid>/net/route, which is netns-relative — so
+            // on a host-network container it is the NODE's routing table and must
+            // not be attributed here either.
+            if (!scope.netCollapsedToHost()) {
+                for (auto row : ScanContainerProtocols(pid)) {
+                    ApplyIdentity(row, identity);
+                    emit("dbsync_network_protocol", BuildProtocolDbsyncRow(row));
+                }
+            }
+        }
+
+        if (reads(SCAN_SERVICES)) {
+            for (auto row : ScanContainerServices(pid)) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_services", BuildServiceDbsyncRow(row));
+            }
+        }
+
+        if (reads(SCAN_HARDWARE)) {
+            for (auto row : ScanContainerHardware(pid)) {
+                ApplyIdentity(row, identity);
+                emit("dbsync_hwinfo", BuildHardwareDbsyncRow(row));
+            }
         }
 
         if (status_sink) {
@@ -640,7 +662,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
             // eleven — and on a host without CAP_SYS_ADMIN that would mean
             // stale rows accumulating forever.
             status.netns_host_scoped = scope.netCollapsedToHost();
-            status.netns_unreadable  = ifscan.setns_failed;
+            status.netns_unreadable  = setnsFailed;
             status_sink(status);
         }
     }
@@ -712,13 +734,13 @@ int RunSyscollectorDbsyncBaseline(const std::string&         connector_socket_pa
         pids, sink, status_sink, context_sink);
 }
 
-int RunSyscollectorDbsyncBaselineForContainers(const std::string&              connector_socket_path,
-                                               const std::vector<std::string>& container_ids,
-                                               const DbsyncRowSink&            sink,
-                                               const ContainerStatusSink&      status_sink,
-                                               const ContainerContextSink&     context_sink)
+int RunSyscollectorDbsyncBaselineForContainers(const std::string&                     connector_socket_path,
+                                               const std::map<std::string, unsigned>& container_classes,
+                                               const DbsyncRowSink&                   sink,
+                                               const ContainerStatusSink&             status_sink,
+                                               const ContainerContextSink&            context_sink)
 {
-    if (container_ids.empty())
+    if (container_classes.empty())
     {
         return 0;
     }
@@ -734,14 +756,12 @@ int RunSyscollectorDbsyncBaselineForContainers(const std::string&              c
         return -1;
     }
 
-    const std::set<std::string> wanted(container_ids.begin(), container_ids.end());
-
     std::vector<ContainerIdentity> selected;
-    selected.reserve(container_ids.size());
+    selected.reserve(container_classes.size());
 
     for (const auto& identity : all)
     {
-        if (wanted.count(identity.container_id) > 0)
+        if (container_classes.count(identity.container_id) > 0)
         {
             selected.push_back(identity);
         }
@@ -754,7 +774,11 @@ int RunSyscollectorDbsyncBaselineForContainers(const std::string&              c
     const auto pids = PidIndex::Build();
 
     return RunSyscollectorDbsyncBaselineFrom([&selected]() { return selected; }, pids, sink, status_sink,
-                                             context_sink);
+                                             context_sink,
+                                             [&container_classes](const std::string& id)
+                                             {
+                                                 return container_classes.at(id);
+                                             });
 }
 
 int ListContainers(const std::string& connector_socket_path, const ContainerIdSink& sink,

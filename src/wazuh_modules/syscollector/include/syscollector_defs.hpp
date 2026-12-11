@@ -140,8 +140,11 @@
     FRIEND_TEST(SyscollectorImpTest, AnUnkeyableContainerIsRankedLikeAnyOther);                                        \
     FRIEND_TEST(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPass);                           \
     FRIEND_TEST(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun);                             \
+    FRIEND_TEST(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone);                                \
     FRIEND_TEST(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersExit);                          \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderExits);                         \
+    FRIEND_TEST(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds);                                   \
+    FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds);                         \
     FRIEND_TEST(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTheRestartReconcile)
 #else
 #define SYSCOLLECTOR_FRIEND_TEST_DECLARATIONS

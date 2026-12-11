@@ -2,10 +2,41 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
+#include <string>
+#include <vector>
+
 using wazuh::container_baseline::GroupBaselineRow;
 using wazuh::container_baseline::ParseGroupLine;
 using wazuh::container_baseline::ParsePasswdLine;
+using wazuh::container_baseline::ResolveAccountMemberships;
 using wazuh::container_baseline::UserBaselineRow;
+
+namespace {
+
+std::vector<UserBaselineRow> Users(std::initializer_list<const char*> lines)
+{
+    std::vector<UserBaselineRow> rows;
+    for (const auto* line : lines) {
+        UserBaselineRow row;
+        EXPECT_TRUE(ParsePasswdLine(line, row)) << line;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+std::vector<GroupBaselineRow> Groups(std::initializer_list<const char*> lines)
+{
+    std::vector<GroupBaselineRow> rows;
+    for (const auto* line : lines) {
+        GroupBaselineRow row;
+        EXPECT_TRUE(ParseGroupLine(line, row)) << line;
+        rows.push_back(row);
+    }
+    return rows;
+}
+
+} // namespace
 
 TEST(ParsePasswdLine, ParsesStandardEntry)
 {
@@ -112,4 +143,46 @@ TEST(ScanContainerUsers, MissingRootfsYieldsEmpty)
 TEST(ScanContainerGroups, MissingRootfsYieldsEmpty)
 {
     EXPECT_TRUE(wazuh::container_baseline::ScanContainerGroups(-1).empty());
+}
+
+// Groups out of gid order and a duplicated gid, as the host's syscollector reports them.
+TEST(ResolveAccountMemberships, MatchesTheHostForTheSameFiles)
+{
+    auto users = Users({"u:x:1000:1000::/home/u:/bin/sh", "p:x:1001:4000::/home/p:/bin/sh"});
+    auto groups = Groups({"u:x:1000:", "zz:x:5000:u", "aa:x:3000:u", "dup1:x:4000:", "dup2:x:4000:u",
+                          "other:x:2000:u"});
+
+    ResolveAccountMemberships(users, groups);
+
+    EXPECT_EQ(users[0].groups, (std::vector<std::string>{"u", "other", "aa", "dup1", "zz"}));
+    EXPECT_EQ(users[1].groups, (std::vector<std::string>{"dup1"}));
+
+    ASSERT_EQ(groups.size(), 5u);
+    EXPECT_EQ(groups[0].name, "u");
+    EXPECT_EQ(groups[0].members, (std::vector<std::string>{"u"}));
+    EXPECT_EQ(groups[3].name, "dup1");
+    EXPECT_EQ(groups[3].members, (std::vector<std::string>{"p", "u"}));
+    EXPECT_EQ(groups[4].name, "other");
+}
+
+TEST(ResolveAccountMemberships, AGroupListsItsPrimaryUsersSortedAndOnce)
+{
+    auto users = Users({"c:x:3:10::/:/bin/sh", "b:x:2:10::/:/bin/sh"});
+    auto groups = Groups({"g:x:10:b,a,a"});
+
+    ResolveAccountMemberships(users, groups);
+
+    EXPECT_EQ(groups[0].members, (std::vector<std::string>{"a", "b", "c"}));
+    EXPECT_EQ(users[1].groups, (std::vector<std::string>{"g"}));
+}
+
+TEST(ResolveAccountMemberships, APrimaryGidWithNoGroupIsLeftOut)
+{
+    auto users = Users({"q:x:1:7777::/:/bin/sh"});
+    auto groups = Groups({"aa:x:3000:q"});
+
+    ResolveAccountMemberships(users, groups);
+
+    EXPECT_EQ(users[0].groups, (std::vector<std::string>{"aa"}));
+    EXPECT_EQ(groups[0].members, (std::vector<std::string>{"q"}));
 }

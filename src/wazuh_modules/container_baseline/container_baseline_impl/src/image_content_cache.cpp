@@ -106,7 +106,7 @@ void AppendWal(std::string& out, const std::string& path)
 
 } // namespace
 
-std::string FingerprintImageSourcesAt(const std::string& rootfs)
+std::string FingerprintImageSourcesAt(const std::string& rootfs, unsigned sourceClasses)
 {
     std::size_t count = 0;
     const ImageSourceFile* files = ImageSourceFiles(count);
@@ -116,6 +116,11 @@ std::string FingerprintImageSourcesAt(const std::string& rootfs)
 
     for (std::size_t i = 0; i < count; ++i)
     {
+        if ((files[i].classes & sourceClasses) == 0)
+        {
+            continue;
+        }
+
         switch (files[i].kind)
         {
             case ImageSourceKind::Directory:
@@ -136,15 +141,15 @@ std::string FingerprintImageSourcesAt(const std::string& rootfs)
     return fingerprint;
 }
 
-std::string FingerprintImageSources(pid_t pid)
+std::string FingerprintImageSources(pid_t pid, unsigned sourceClasses)
 {
-    return FingerprintImageSourcesAt("/proc/" + std::to_string(pid) + "/root");
+    return FingerprintImageSourcesAt("/proc/" + std::to_string(pid) + "/root", sourceClasses);
 }
 
-std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::find(const std::string& image_digest,
+std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::find(const std::string& key,
                                                                         const std::string& fingerprint) const
 {
-    if (image_digest.empty())
+    if (key.empty())
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         ++m_misses;
@@ -153,9 +158,9 @@ std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::find(const st
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    const auto it = m_byDigest.find(image_digest);
+    const auto it = m_byKey.find(key);
 
-    if (it == m_byDigest.end() || !it->second.entry || it->second.entry->fingerprint != fingerprint)
+    if (it == m_byKey.end() || !it->second.entry || it->second.entry->fingerprint != fingerprint)
     {
         ++m_misses;
         return nullptr;
@@ -168,34 +173,37 @@ std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::find(const st
     return it->second.entry;
 }
 
-void ImageContentCache::store(const std::string& image_digest, Entry entry)
+std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::store(const std::string& key, Entry entry)
 {
-    if (image_digest.empty())
+    auto stored = std::make_shared<const Entry>(std::move(entry));
+
+    if (key.empty())
     {
-        return;
+        return stored;
     }
 
     std::lock_guard<std::mutex> lock(m_mutex);
 
-    auto& slot = m_byDigest[image_digest];
-    slot.entry = std::make_shared<const Entry>(std::move(entry));
+    auto& slot = m_byKey[key];
+    slot.entry = stored;
     slot.used = ++m_clock;
 
     evictIfNeededLocked();
+    return stored;
 }
 
 void ImageContentCache::evictIfNeededLocked()
 {
     // One at a time: store() is the only growth path, so the map can exceed the
     // bound by at most one entry per call and a loop would never run twice.
-    if (m_byDigest.size() <= MAX_DIGESTS)
+    if (m_byKey.size() <= MAX_ENTRIES)
     {
         return;
     }
 
-    auto oldest = m_byDigest.begin();
+    auto oldest = m_byKey.begin();
 
-    for (auto it = m_byDigest.begin(); it != m_byDigest.end(); ++it)
+    for (auto it = m_byKey.begin(); it != m_byKey.end(); ++it)
     {
         if (it->second.used < oldest->second.used)
         {
@@ -205,7 +213,7 @@ void ImageContentCache::evictIfNeededLocked()
 
     // Erasing drops this map's reference only. A scan still iterating those
     // rows holds its own and finishes against a consistent snapshot.
-    m_byDigest.erase(oldest);
+    m_byKey.erase(oldest);
 }
 
 std::size_t ImageContentCache::hits() const noexcept
@@ -223,7 +231,7 @@ std::size_t ImageContentCache::misses() const noexcept
 std::size_t ImageContentCache::size() const noexcept
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_byDigest.size();
+    return m_byKey.size();
 }
 
 ImageContentCache& SharedImageContentCache()
@@ -233,6 +241,39 @@ ImageContentCache& SharedImageContentCache()
     // a cache consulted from a scan thread during shutdown needs.
     static ImageContentCache instance;
     return instance;
+}
+
+std::shared_ptr<const ImageContentCache::Entry>
+FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, ImagePart part,
+                    const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan)
+{
+    unsigned sourceClasses = IMAGE_SOURCE_OS;
+    char tag = 'o';
+
+    if (part == ImagePart::accounts)
+    {
+        sourceClasses = IMAGE_SOURCE_USERS;
+        tag = 'a';
+    }
+    else if (part == ImagePart::packages)
+    {
+        sourceClasses = IMAGE_SOURCE_PACKAGES;
+        tag = 'p';
+    }
+
+    // Empty stays empty: such a container is never cached.
+    const std::string key = image_digest.empty() ? std::string {} : image_digest + '#' + tag;
+    const auto fingerprint = FingerprintImageSourcesAt(rootfs, sourceClasses);
+
+    if (auto cached = cache.find(key, fingerprint))
+    {
+        return cached;
+    }
+
+    ImageContentCache::Entry fresh;
+    fresh.fingerprint = fingerprint;
+    scan(fresh);
+    return cache.store(key, std::move(fresh));
 }
 
 } // namespace wazuh::container_baseline

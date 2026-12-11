@@ -125,7 +125,7 @@ bool ContainerFreshnessPoller::startEngine()
 
     struct rt_filter filter;
     std::memset(&filter, 0, sizeof(filter));
-    filter.type_mask = RT_FILE_OPEN_BIT;
+    filter.type_mask = m_config.allFileEvents ? RT_FILE_ALL_BITS : RT_FILE_OPEN_BIT;
     filter.bpf_obj_path = m_config.bpfObjectPath.empty() ? nullptr : m_config.bpfObjectPath.c_str();
     filter.libbpf_path = m_config.libbpfPath.empty() ? nullptr : m_config.libbpfPath.c_str();
     filter.log = engineLogTrampoline;
@@ -281,7 +281,7 @@ bool ContainerFreshnessPoller::refreshList(bool seeding)
 
     std::set<std::string> changed {applied.escalate.begin(), applied.escalate.end()};
 
-    // A container's lock opens before its cgroup was allowed never reached here.
+    // A container's file events before its cgroup was allowed never reached here.
     // Not on the seed: containers running at start are read by the start-up
     // pass, or at the first interval. Only its primary cgroup: an init system
     // inside a container adds one per unit it starts, and a timer would
