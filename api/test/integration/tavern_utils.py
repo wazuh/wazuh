@@ -11,6 +11,7 @@ from base64 import b64decode
 from datetime import datetime, timezone
 from json import loads
 
+import yaml
 from box import Box
 
 
@@ -41,6 +42,19 @@ def test_distinct_key(response):
     """
     assert not any(
         response.json()["data"]["affected_items"].count(item) > 1 for item in response.json()["data"]["affected_items"])
+
+
+def test_raw_configuration_masks_the_cluster_key(response, secret, mask='*****'):
+    """The raw manager configuration (YAML text) served to a caller without cluster:read_secrets: the cluster key is
+    the mask, and the secret appears nowhere in the text, comments included.
+
+    :param response: Request response
+    :param secret: The node's cluster key
+    :param mask: The mask the API writes in place of the key
+    """
+    assert secret not in response.text, 'the raw configuration carries the cluster key in clear'
+    document = yaml.safe_load(response.text)
+    assert document['cluster']['key'] == mask, f"cluster.key is {document['cluster']['key']!r}, not the mask"
 
 
 def test_token_raw_format(response):
