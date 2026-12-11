@@ -77,6 +77,7 @@ remoted_module/
     │                               #   threads, fds, RSS, CPU as a counter delta) -- pairs with
     │                               #   send_download.py; NOT the metrics scraper
     ├── requirements.txt            # requests (HTTP/TLS) and zstandard (compressed payloads)
+    ├── tests/                      # pytest: how the senders read the global prefix (dev-tools workflow)
     └── load_balancer/              # reproducible proxy lab: NGINX/HAProxy configs (working AND
                                     #   deliberately broken ones), a second manager node, cert
                                     #   generation and a PASS/FAIL runner -- its own README.
@@ -3256,7 +3257,10 @@ Use an account that can read the manager's files. `--agent-id` must name an exis
 Every sender resolves `--global-prefix` the way `run_benchmark.sh` resolves `--cluster`: when the
 flag is absent it reads `remote.https.global_prefix` from the local manager's configuration, so
 a default installation needs no flag. The prefix is a routing matter only (the bearer does not bind
-the target; a mismatch is a `404`); pass `/` to force the unprefixed paths.
+the target; a mismatch is a `404`); pass `/` to force the unprefixed paths. The value comes from the
+manager's own `wazuh-manager-conf get` (file checks off, the default applied when unset); a missing
+tool or a file it refuses means no prefix. `tools/tests/` covers that resolution for every sender
+(`python3 -m pytest tests` from `tools/`).
 
 ```bash
 python3 tools/send_stateless.py            # one valid signed request -> 202

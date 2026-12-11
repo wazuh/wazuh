@@ -4,11 +4,12 @@
 
 # run test: python3 -m pytest tests/test_scripts.py -v
 
-"""Tests for the manager preparation and agent cleanup scripts.
+"""Tests for the manager preparation and agent cleanup scripts, and for how the scripts read the configuration.
 
 prepare_manager.sh must never write a configuration the manager refuses (the enrollment cap is an
 internal option, not an auth option), and cleanup_agents.sh must never fail quietly: a cleanup
-that did not run leaves the previous fleet registered and the next enrollment fails.
+that did not run leaves the previous fleet registered and the next enrollment fails. Both scripts
+read options through the manager's own wazuh-manager-conf, as the manager resolves them.
 """
 import http.server
 import os
@@ -24,6 +25,8 @@ import fake_conf_cli
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.join(HERE, '..')
 PREPARE = os.path.join(ROOT, 'prepare_manager.sh')
+RUN_BENCHMARK = os.path.join(ROOT, 'run_benchmark.sh')
+SCENARIO = 'real_first_connect_uds.json'
 CLEANUP = os.path.join(ROOT, 'cleanup_agents.sh')
 
 CONF = """remote:
@@ -154,6 +157,79 @@ def test_every_yaml_writer_carries_the_same_core_schema_loader():
         end = text.index('YamlCore.add_constructor("tag:yaml.org,2002:int", _core_int)\n', start)
         blocks.add(text[start:end])
     assert len(blocks) == 1
+
+
+def _prepare_mint(tmp_path, values):
+    """prepare_manager.sh up to the mint, with no certificate on disk: it stops naming the listener certificate it
+    resolved, before anything is minted."""
+    conf = tmp_path / 'wazuh-manager.yml'
+    conf.write_text(CONF)
+    home = tmp_path / 'home'
+    log = fake_conf_cli.install(str(home), values=values)
+    result = subprocess.run(['bash', PREPARE, '--conf', str(conf), '--no-restart'],
+                            env=_env(WAZUH_MANAGER_HOME=str(home), AB_CONF_DIR=str(tmp_path / 'etc')),
+                            capture_output=True, text=True, timeout=60)
+    return result, open(log).read().splitlines()
+
+
+@pytest.mark.parametrize('configured, expected', [
+    ('/etc/wazuh-manager/certs/custom.pem', '/etc/wazuh-manager/certs/custom.pem'),
+    ('certs/custom.pem', '{home}/certs/custom.pem'),  # relative to the home
+    (None, '{etc}/certs/remoted.pem'),               # the tool answers nothing: the default pair
+])
+def test_prepare_reads_the_listener_certificate_from_the_configuration(tmp_path, configured, expected):
+    values = {} if configured is None else {'remote.https.certificate': configured}
+
+    result, calls = _prepare_mint(tmp_path, values)
+
+    expected = expected.format(home=tmp_path / 'home', etc=tmp_path / 'etc')
+    assert result.returncode == 1
+    assert f'could not read an address from the listener certificate {expected}.' in result.stderr, result.stderr
+    assert f'-f {tmp_path}/wazuh-manager.yml -H {tmp_path}/home --skip-file-checks get remote.https.certificate' \
+        in calls
+
+
+def _conf_value(tmp_path, key, values):
+    """run_benchmark.sh's conf_value on its own: the script that calls it goes on to build and run the sender."""
+    log = fake_conf_cli.install(str(tmp_path / 'home'), values=values)
+    conf = tmp_path / 'wazuh-manager.yml'
+    conf.write_text('cluster: {}\n')
+    script = (f'set -euo pipefail; eval "$(sed -n \'/^conf_value() {{/,/^}}/p\' {RUN_BENCHMARK})"; '
+              f'MANAGER_CONF={conf}; value="$(conf_value {key})"; echo "rc=$? value=$value"')
+    result = subprocess.run(['bash', '-c', script], env=_env(WAZUH_MANAGER_HOME=str(tmp_path / 'home')),
+                            capture_output=True, text=True, timeout=30)
+    return result, open(log).read().splitlines()
+
+
+def test_run_benchmark_reads_an_option_as_the_manager_resolves_it(tmp_path):
+    result, calls = _conf_value(tmp_path, 'remote.https.global_prefix',
+                                {'remote.https.global_prefix': '/wazuh-manager/'})
+
+    assert result.stdout == 'rc=0 value=/wazuh-manager/\n', result.stderr
+    assert calls == [f'-f {tmp_path}/wazuh-manager.yml --skip-file-checks get remote.https.global_prefix']
+
+
+def test_run_benchmark_reads_nothing_from_a_configuration_the_tool_refuses(tmp_path):
+    """A refused file, or an option without a value, is "not detected", never an error of the reader."""
+    result, _ = _conf_value(tmp_path, 'cluster.name', {})
+
+    assert result.stdout == 'rc=0 value=\n', result.stderr
+
+
+def test_run_benchmark_stops_when_the_cluster_name_cannot_be_read(tmp_path):
+    """Without --cluster and with a configuration the tool refuses, the run stops before anything is built or sent."""
+    home = tmp_path / 'home'
+    log = fake_conf_cli.install(str(home), values={})
+    conf = tmp_path / 'wazuh-manager.yml'
+    conf.write_text('cluster: {}\n')
+
+    result = subprocess.run(['bash', RUN_BENCHMARK, '--scenario', os.path.join(ROOT, 'scenarios', SCENARIO),
+                             '--conf', str(conf)],
+                            env=_env(WAZUH_MANAGER_HOME=str(home)), capture_output=True, text=True, timeout=60)
+
+    assert result.returncode == 1
+    assert 'could not determine the cluster name' in result.stderr, result.stderr
+    assert open(log).read().splitlines() == [f'-f {conf} --skip-file-checks get cluster.name']
 
 
 def test_prepare_keeps_the_rate_limits_when_asked(tmp_path):
