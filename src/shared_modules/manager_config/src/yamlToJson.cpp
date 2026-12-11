@@ -293,6 +293,12 @@ namespace manager_config::detail
                 m_marks = &marks;
             }
 
+            /// The element-level problems found past MAX_YAML_PROBLEMS.
+            std::size_t unlisted() const
+            {
+                return m_unlisted;
+            }
+
             std::optional<Error> stream(rapidjson::Value& out)
             {
                 if (!m_ready)
@@ -449,9 +455,9 @@ namespace manager_config::detail
                         // values as C strings and would see only the text before it.
                         if (text.find('\0') != std::string_view::npos)
                         {
-                            m_problems->push_back({pointer,
-                                                   "a value may not contain the NUL character (line " +
-                                                       std::to_string(event->start_mark.line + 1) + ")"});
+                            problem(pointer,
+                                    "a value may not contain the NUL character (line " +
+                                        std::to_string(event->start_mark.line + 1) + ")");
                         }
                         out.SetString(text.data(), static_cast<rapidjson::SizeType>(text.size()), m_allocator);
                     }
@@ -523,6 +529,11 @@ namespace manager_config::detail
                     }
                     else
                     {
+                        if (scalarText(*event).size() > MAX_YAML_KEY_BYTES)
+                        {
+                            return yamlError(event->start_mark,
+                                             "key longer than " + std::to_string(MAX_YAML_KEY_BYTES) + " bytes");
+                        }
                         key = std::string {scalarText(*event)};
                         if (key.find('\0') != std::string::npos)
                         {
@@ -560,7 +571,7 @@ namespace manager_config::detail
                     rapidjson::Value value;
                     if (!problem.empty())
                     {
-                        m_problems->push_back({keyPointer, problem});
+                        this->problem(keyPointer, std::move(problem));
                         // A duplicate's value still has a pointer, and its marks are recorded under it; the value
                         // of a key that is not a string has none.
                         if (auto error = skipped(event, depth + 1, value, duplicate ? &keyPointer : nullptr))
@@ -585,13 +596,30 @@ namespace manager_config::detail
             /// what is wrong inside it is not reported, since none of it reaches the document.
             std::optional<Error> skipped(Event& event, int depth, rapidjson::Value& out, const std::string* pointer)
             {
-                std::vector<Error> ignored;
-                auto* const saved = std::exchange(m_problems, &ignored);
+                const bool reporting = std::exchange(m_reporting, false);
                 const bool recording = std::exchange(m_recording, pointer != nullptr);
                 auto error = node(event, pointer != nullptr ? *pointer : std::string {}, depth, out);
                 m_recording = recording;
-                m_problems = saved;
+                m_reporting = reporting;
                 return error;
+            }
+
+            /// Keeps an element-level problem, up to MAX_YAML_PROBLEMS of them; past that it is only counted.
+            void problem(const std::string& pointer, std::string message)
+            {
+                if (!m_reporting)
+                {
+                    return;
+                }
+                if (m_kept < MAX_YAML_PROBLEMS)
+                {
+                    m_problems->push_back({pointer, std::move(message)});
+                    ++m_kept;
+                }
+                else
+                {
+                    ++m_unlisted;
+                }
             }
 
             void record(const std::string& pointer, const yaml_mark_t& start, const yaml_mark_t& end, bool block)
@@ -621,6 +649,9 @@ namespace manager_config::detail
             const std::set<std::string>* m_wanted {nullptr};
             std::vector<NodeMarks>* m_marks {nullptr};
             bool m_recording {true};
+            bool m_reporting {true};
+            std::size_t m_kept {0};
+            std::size_t m_unlisted {0};
             yaml_mark_t m_lastEnd {};
         };
 
@@ -639,6 +670,10 @@ namespace manager_config::detail
         {
             out.SetObject();
             return error;
+        }
+        if (const auto unlisted = reader.unlisted(); unlisted != 0)
+        {
+            problems.push_back({"", std::to_string(unlisted) + " more problems in the YAML text are not listed"});
         }
         static_cast<rapidjson::Value&>(out) = root;
         return std::nullopt;
