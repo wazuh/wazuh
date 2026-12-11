@@ -25,6 +25,10 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42046](https://github.com/wazuh/wazuh/issues/42046) | Fixed an IoC database that exists but holds no IoC being taken as synchronized when a content hash was stored for it, which left IoC enrichment without data and without a warning. The sync now forces a full download of an empty database (`Database '…' for IOC type '…' exists but holds no IOCs; forcing a full resync`), and a type whose last download was itself empty is not downloaded again while its hash does not change. |
+| [#42046](https://github.com/wazuh/wazuh/issues/42046) | Fixed the engine refusing to start (`KVDB '…': already exists, cannot add again`) when an IoC database was registered in its state but its directory was missing or could not be opened. Such a database is now left registered and the next IoC sync, scheduled or manual, fills it. |
+| [#42046](https://github.com/wazuh/wazuh/issues/42046) | Fixed repeated IoC sync failures being reported only as a warning every run: after three consecutive runs that leave an IoC type without fresh data the sync logs one error naming the type and whether IoC detection still uses the previous version or has no data; a successful run resets the count. A run that finds no hash in the indexer for a type that had one counts as well; on a new installation it does not. |
+| [#42046](https://github.com/wazuh/wazuh/issues/42046) | Fixed the content manager's hash-topic reads and consumer check making the indexer build and keep loaded the `_id` fielddata of the indices they read (about 21 MB for the IoC index): hash topics (IoC and policy) now fetch and probe by `_shard_doc` and a tiebreak field of the topic (`document.id`) instead of `_doc` and `_id`, and the consumer check of every topic, a lookup of one document by id, sorts by `_doc` alone. The vulnerability feed's cursor fetch still sorts on `_id`. |
 
 ### Agent
 
