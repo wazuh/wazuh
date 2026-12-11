@@ -203,7 +203,7 @@ missing groups, look for that suffix, or enable debug logging to see every one.
 On a 5.0 agent, which enrolls over HTTPS on `1517`, `ossec.log` shows the rejection relayed by `wazuh-manager-remoted` (HTTP `400`, authd code `9014`) with the groups the agent asked for, and the agent keeps retrying:
 
 ```
-wazuh-agentd: ERROR: Enrollment rejected by the manager: a group in <enrollment><groups> ('Servers-EU') does not exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the group on the manager, or fix <groups> in this agent's configuration; the agent keeps retrying.
+wazuh-agentd: ERROR: Enrollment rejected by the manager: a group in <enrollment><groups> ('Servers-EU') does not exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the group on the manager, or fix <groups> in this agent's configuration.
 ```
 
 The line is repeated once an hour while the refusal lasts; the retries in between log at debug level.

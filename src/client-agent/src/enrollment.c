@@ -700,11 +700,12 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
                  * has nothing to point at and keeps the generic line below. */
                 const char *groups = agt->enrollment.groups;
 
+                /* Says nothing about retrying: wazuh-agent-auth logs this same line and exits, while
+                 * agentd retries and logs each retry at debug level. */
                 if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, time(NULL))) {
                     merror("Enrollment rejected by the manager: a group in <enrollment><groups> ('%s') "
                            "does not exist on the manager, or its name is not valid there (%s). Create "
-                           "the group on the manager, or fix <groups> in this agent's configuration; the "
-                           "agent keeps retrying.",
+                           "the group on the manager, or fix <groups> in this agent's configuration.",
                            groups, manager_message ? manager_message : "code 9014");
                 } else {
                     mdebug1("Enrollment still rejected by the manager: a group in <enrollment><groups> "
