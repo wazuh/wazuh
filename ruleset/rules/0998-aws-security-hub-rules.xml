@@ -229,7 +229,7 @@
   <rule id="99835" level="0">
     <if_sid>99800</if_sid>
     <field name="aws.finding.ProductName">Health</field>
-    <description>AWS Security Hub - Amazon Inspector findings.</description>
+    <description>AWS Security Hub - Amazon Health findings.</description>
   </rule>
 
 <!--
@@ -426,7 +426,7 @@
     <field name="aws.finding.Compliance.SecurityControlId">^Redshift.1$</field>
     <field name="aws.finding.Compliance.Status">FAILED</field>
     <field name="aws.finding.RecordState">ACTIVE</field>
-    <description>AWS Security Hub -  Amazon Redshift cluster is publicly accessible.</description>
+    <description>AWS Security Hub - Amazon Redshift cluster is publicly accessible.</description>
     <group>pci_dss_1.2.1,pci_dss_1.3.1,pci_dss_1.3.2,pci_dss_1.3.4,pci_dss_1.3.6,nist_800_53_AC.3,nist_800_53_AC.4,nist_800_53_AC.6,nist_800_53_AC.21,nist_800_53_SC.7,</group>
   </rule>
 
@@ -476,7 +476,7 @@
     <field name="aws.finding.Compliance.Status">FAILED</field>
     <field name="aws.finding.RecordState">ACTIVE</field>
     <description>AWS Security Hub - Amazon EC2 Instance uses a public IPv4 address.</description>
-    <group>nist_800_53_AC.3,nist_800_53_AC.4,nist_800_53_AC.6,nist_800_53_AC.6,nist_800_53_AC.21,nist_800_53_SC.7,</group>
+    <group>nist_800_53_AC.3,nist_800_53_AC.4,nist_800_53_AC.6,nist_800_53_AC.21,nist_800_53_SC.7,</group>
   </rule>
 
   <rule id="99860" level="12">
@@ -487,5 +487,5 @@
     <description>AWS Security Hub - Amazon S3 general purpose bucket allows public access at the bucket level.</description>
     <group>cis_aws_foundations_benchmark_2.1.5,nist_800_53_AC.3,nist_800_53_AC.4,nist_800_53_AC.6,nist_800_53_AC.21,nist_800_53_SC.7,</group>
   </rule>
-,</group>
+</group>
 
