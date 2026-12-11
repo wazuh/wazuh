@@ -141,19 +141,12 @@ CERTS_CONFIG="${CERTS_CONFIG:-${DEV_SCRIPTS}/wazuh-certs-tool.yml}"
 CERTS_DIR="${SCRIPT_DIR}/certs"
 
 
-# ==============================================================================
-#                      Manager listener bind addresses
-# ==============================================================================
-# Both remoted listeners (https.bind_addr, legacy.local_ip) ship bound to
-# 0.0.0.0 -- see docs/ref/modules/remoted/configuration.md -- but an installation
-# predating that default change may still carry the old 127.0.0.1 values.
-# Containerised agents reach the devContainer host over the docker bridge, so
-# loopback-only listeners refuse them with "Transport endpoint is not connected".
 # conf_edit <file> <python>: runs <python> on `doc`, the configuration loaded as a YAML mapping (values come in
 # through os.environ), writes the result next to the file and replaces the file only once wazuh-manager-conf
 # accepts it, so a refused edit leaves the configuration as it was; an edit that changes nothing leaves the
-# file alone. PyYAML follows YAML 1.1, the manager YAML 1.2: the file is read with the 1.2 core schema's types,
-# and every string is written double-quoted, or PyYAML would leave plain a string the manager reads as another type.
+# file alone. The first edit keeps the original, comments included, as <file>.bak. PyYAML follows YAML 1.1, the
+# manager YAML 1.2: the file is read with the 1.2 core schema's types, and every string is written double-quoted,
+# or PyYAML would leave plain a string the manager reads as another type.
 function conf_edit() {
   local conf="$1" new="$1.new" rc=0
   "$CONF_PYTHON" - "$conf" "$new" "$2" <<'PY' || rc=$?
@@ -225,9 +218,18 @@ PY
     echo "ERROR: the edited configuration does not validate; ${conf} was left unchanged." >&2
     return 1
   fi
+  [[ -e "${conf}.bak" ]] || cp -p "$conf" "${conf}.bak"
   cat "$new" > "$conf" && rm -f "$new"
 }
 
+# ==============================================================================
+#                      Manager listener bind addresses
+# ==============================================================================
+# Both remoted listeners (https.bind_addr, legacy.local_ip) ship bound to
+# 0.0.0.0 -- see docs/ref/modules/remoted/configuration.md -- but an installation
+# predating that default change may still carry the old 127.0.0.1 values.
+# Containerised agents reach the devContainer host over the docker bridge, so
+# loopback-only listeners refuse them with "Transport endpoint is not connected".
 function open_manager_listeners() {
     local conf="${CONF_DIR}/wazuh-manager.yml"
     local CONF_PYTHON="${WAZUH_MANAGER_HOME}/framework/python/bin/python3"
