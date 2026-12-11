@@ -226,7 +226,7 @@ Cross-origin resource sharing, applied with Starlette's `CORSMiddleware`.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `max_login_attempts` | `50` | Failed logins for one user from one client before that user is blocked from it (`403`, error `6000`). Ten times this many failures across all users block the client for every user |
+| `max_login_attempts` | `50` | Failed logins for one user from one client before that user is blocked from it (`403`, error `6000`). Ten times this many failures across all users block the client for every user. It also bounds the logins of one user from one client being checked at once: those beyond the room it leaves answer `429` (`6006`) and are not counted (see [Authentication](authentication.md#rate-limiting--brute-force-protection)) |
 | `block_time` | `300` | Length, in seconds, of the window the failed logins are counted in, starting at the first one: a block lasts until that window ends |
 | `max_request_per_minute` | `300` | Authenticated requests per minute per client address (`429`, error `6001`); `0` disables it |
 | `max_unauthenticated_request_per_minute` | `10` | Unauthenticated or failed-authentication requests per minute per client address (`429`, error `6005`); `0` disables it. A request whose path or method matches no API operation is charged here only when it carries no valid token |

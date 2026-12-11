@@ -818,6 +818,27 @@ TEST(ManagerCertsFromMaster, EmptyLocalBundleRefusedBeforeConnecting)
     EXPECT_EQ(readFile(bundlePath), "");
 }
 
+TEST(ManagerCertsFromMaster, MissingLocalBundleNamesAWayOutAWorkerHas)
+{
+    SKIP_UNLESS_ROOT();
+    const TempDir directory;
+    const Pki pki = makePki();
+    const std::filesystem::path bundlePath = directory.path() / kBundleName;
+
+    StubMaster stub;
+    stub.response =
+        answer(ca_bundle::serializeCertificates(justOne(pki.ca.get())), std::to_string(kLocalPublication + 1));
+
+    const PullOutcome outcome = pull(bundlePath, pki.leaf.get(), stub);
+    // `stamp` is refused on a worker, so the refusal must not send the operator to it.
+    EXPECT_EQ(outcome.exitCode, 2);
+    EXPECT_NE(outcome.err.find("bundle not found at " + bundlePath.string()), std::string::npos) << outcome.err;
+    EXPECT_NE(outcome.err.find("wazuh-manager-certs check"), std::string::npos) << outcome.err;
+    EXPECT_EQ(outcome.err.find("wazuh-manager-certs stamp"), std::string::npos) << outcome.err;
+    EXPECT_TRUE(stub.asked.empty());
+    EXPECT_FALSE(std::filesystem::exists(bundlePath));
+}
+
 // ------------------------------------------------------------------------------- the URL --------
 
 TEST(ManagerCertsFromMaster, UrlIsBuiltFromComponents)

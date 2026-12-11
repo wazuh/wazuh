@@ -12,6 +12,9 @@
 
 #include "httpsHeaderLine.hpp"
 
+#include "json.hpp"
+
+#include <exception>
 #include <optional>
 #include <string_view>
 #include <utility>
@@ -88,7 +91,56 @@ namespace remoted::endpoints::stateless
             return result;
         }
 
+        std::string dumpAscii(const nlohmann::json& value)
+        {
+            // ensure_ascii, replacing invalid UTF-8: the result is a header value, and what it is
+            // built from (client.keys, the agent database) is not held to any charset here.
+            return value.dump(-1, ' ', true, nlohmann::json::error_handler_t::replace);
+        }
+
+        // A Selector verdict's selector is the membership as a comma-separated list (group names
+        // cannot hold a comma); "default" stands for an agent with no group of its own.
+        std::vector<std::string> splitSelector(std::string_view selector)
+        {
+            std::vector<std::string> groups;
+            while (!selector.empty())
+            {
+                const auto comma = selector.find(',');
+                const auto group = selector.substr(0, comma);
+                if (!group.empty())
+                {
+                    groups.emplace_back(group);
+                }
+                selector = comma == std::string_view::npos ? std::string_view {} : selector.substr(comma + 1);
+            }
+            return groups;
+        }
+
     } // namespace
+
+    std::string registryMetadata(std::string_view name, const std::optional<std::vector<std::string>>& groups)
+    {
+        nlohmann::json metadata = nlohmann::json::object();
+        if (!name.empty())
+        {
+            metadata["name"] = name;
+        }
+        if (groups)
+        {
+            metadata["groups"] = *groups;
+        }
+
+        auto text = dumpAscii(metadata);
+        if (text.size() > kMaxRegistryMetadataSize && metadata.erase("groups") != 0)
+        {
+            text = dumpAscii(metadata);
+        }
+        if (text.size() > kMaxRegistryMetadataSize)
+        {
+            text = "{}";
+        }
+        return text;
+    }
 
     remoted::auth::AuthError validatePayloadIdentity(const remoted::auth::AuthenticatedRequest& req)
     {
@@ -99,9 +151,38 @@ namespace remoted::endpoints::stateless
 
     remoted::endpoints::AuthenticatedHandler makeHandler(remoted::downstream::DeferredForwarder& forwarder,
                                                          std::string socketPath,
-                                                         const remoted::metrics::EndpointHttpMetrics* metrics)
+                                                         const remoted::metrics::EndpointHttpMetrics* metrics,
+                                                         RegistrySources sources)
     {
-        return [&forwarder, socketPath = std::move(socketPath), metrics](
+        // The last step of every request. It never lets an exception out: a failure here is
+        // answered as the transient 503 the agent retries.
+        auto forwardBatch = [&forwarder, socketPath = std::move(socketPath), metrics](
+                                std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
+                                std::shared_ptr<remoted::http::IHttpResponder> responder,
+                                const std::string& name,
+                                const std::optional<std::vector<std::string>>& groups)
+        {
+            try
+            {
+                auto downstreamTarget = target(socketPath, authReq->agentId);
+                // Written by us from the manager's own records, like the id above: the engine takes
+                // the name and the groups of the events from here, not from the agent-written H line.
+                downstreamTarget.headers.emplace_back(kRegistryMetadataHeader, registryMetadata(name, groups));
+                downstreamTarget.httpMetrics = metrics;
+                forwarder.forward(std::move(authReq), responder, std::move(downstreamTarget), postProcess);
+            }
+            catch (const std::exception&)
+            {
+                if (metrics != nullptr)
+                {
+                    metrics->responses.count(503);
+                }
+                responder->send(
+                    remoted::http::HttpResponse::json(503, R"({"error":"Service unavailable","code":503})"));
+            }
+        };
+
+        return [forwardBatch = std::move(forwardBatch), metrics, sources = std::move(sources)](
                    std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
                    std::shared_ptr<remoted::http::IHttpResponder> responder)
         {
@@ -121,9 +202,24 @@ namespace remoted::endpoints::stateless
                 responder->send(std::move(rejection));
                 return;
             }
-            auto downstreamTarget = target(socketPath, authReq->agentId);
-            downstreamTarget.httpMetrics = metrics;
-            forwarder.forward(std::move(authReq), std::move(responder), std::move(downstreamTarget), postProcess);
+
+            std::string name = sources.nameOf ? sources.nameOf(authReq->agentId) : std::string {};
+            if (!sources.groups)
+            {
+                forwardBatch(std::move(authReq), std::move(responder), name, std::nullopt);
+                return;
+            }
+
+            // Answered from memory, never from the agent database: a batch does not wait for it and
+            // costs it nothing. Without an established membership at hand the batch goes without
+            // groups, and a membership the manager cannot state is not replaced by the one the
+            // request states.
+            std::optional<std::vector<std::string>> groups;
+            if (const auto selector = sources.groups->knownSelector(authReq->agentId))
+            {
+                groups = splitSelector(*selector);
+            }
+            forwardBatch(std::move(authReq), std::move(responder), name, groups);
         };
     }
 

@@ -376,6 +376,27 @@ that lands on such a worker right after enrolling (for example behind a round-ro
 recovers on its own once the key has arrived — by retrying, or, where it took the answer for the loss
 of its identity, by enrolling again; nothing has to be done on the manager.
 
+The same delay applies to every other change of `client.keys`, because a worker authenticates with
+its own copy of the file and that copy follows the master's by one integrity sync (normally 5 to 20
+seconds, longer while a sync is slow or the master is unreachable):
+
+- **After a re-enrollment** (the agent keeps its id and gets a new key) a worker that has not
+  received the file yet still holds the previous key. It answers `invalid_signature` to a token
+  signed with the new key, and would still accept one signed with the previous key. The agent keeps
+  its identity on `invalid_signature`: it logs the refusal
+  (`the manager refused this request's credential (401, invalid_signature); keeping the current
+  identity and retrying`), keeps the batch and sends it again on its next attempt, which succeeds as
+  soon as the worker has the new key. No event is lost and the agent does not enroll again. The
+  class is the same one a wrong key gets for good, so one such line right after a re-enrollment is
+  expected, and a line that keeps repeating for longer than a sync takes is not.
+- **After a removal** (the agent is deleted, or its entry disabled, on the master) a worker keeps
+  accepting that agent's token until the file arrives, and answers `unknown_agent` from then on. To
+  confirm that an agent is cut off on every node, check that its entry is gone from `client.keys`
+  on each worker once the sync has run.
+
+Both intervals end on their own with the next integrity sync; they are not shortened by restarting
+`wazuh-manager-remoted`, which reads the same local file.
+
 Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 
 | Condition                                                                                                                                                                               | HTTP  | `error` message                             |
@@ -405,7 +426,10 @@ closed. The `429` bodies of the rate-limited routes are documented with each rou
 Before forwarding, remoted checks only the literal `H ` prefix and the 8 KiB limit on the
 following bytes before the first LF (or end of body). It does not parse JSON. A missing prefix or
 oversized slice returns `400 Invalid event batch` locally. Otherwise remoted forwards the decoded
-body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity.
+body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity and
+`X-Wazuh-Agent-Metadata` carrying the agent's name and groups as the manager holds them. The engine
+uses those for `wazuh.agent.name` and `wazuh.agent.groups` of the events, not the ones in the `H`
+line: see [which fields the manager vouches for](event-protocol.md#which-fields-the-manager-vouches-for).
 
 The engine validates the H-line JSON and identity before enqueueing. Each step of
 `/wazuh/agent/id` must appear exactly once, and the string id must equal the trusted carrier
@@ -1642,6 +1666,12 @@ the report. Every other root member is dropped.
 A report is **all or nothing** on both routes: one malformed module rejects the whole document rather
 than indexing a partial report the agent could not tell apart from a complete one.
 
+The sync server also bounds the fields a report names below `modules`: at most 1000 distinct fields,
+16 levels of member names and 255 bytes per name, and no member name that is empty, holds a control
+character or has an empty dotted segment. A report outside them is rejected with the same `400`; the
+counting rules are in the sync server's
+[API reference](../inventory-sync-server/api-reference.md#field-bounds-stats-and-config).
+
 ### Responses
 
 Both routes acknowledge the report with an empty JSON object:
@@ -1662,7 +1692,8 @@ the downstream body to a fixed local message.
 > `wazuh.agent.statistics` or `wazuh.agent.configuration.content` is mapped by a dynamic template from
 > the type of its first value (object, boolean, long, double, or `keyword` for a string), so an
 > agent-side addition needs no change to this endpoint, and none in the index template. This is by
-> design: neither remoted nor the sync server restricts the module names or keys an agent reports, and
+> design: neither remoted nor the sync server restricts the module names or keys an agent reports,
+> beyond the bounds on their number, length and depth given under [Request](#request-3), and
 > every key mapped this way counts against the field limit of an index all agents share. A key outside
 > those paths, or a value whose type conflicts with the existing mapping, makes the indexer reject the
 > whole document, and the previous one stays. Watch the sync server's own metrics rather than the

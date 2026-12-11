@@ -412,6 +412,59 @@ TEST_F(EventIdentityTest, AcceptsCanonicalCarrierAndPreservesIdentity)
     EXPECT_EQ(rejected->get(), before);
 }
 
+TEST_F(EventIdentityTest, RegistryMetadataCarrierSetsNameAndGroupsOfTheEvents)
+{
+    const std::string body = "H {\"wazuh\":{\"agent\":{\"id\":\"001\",\"name\":\"reported\",\"groups\":[\"reported\"],"
+                             "\"version\":\"v5.0.0\"}}}\nE 1:syslog:hello\n";
+    EXPECT_CALL(*router, postEvent(testing::_))
+        .WillOnce(
+            [](::router::IngestEvent&& event)
+            {
+                auto merged = base::eventParsers::parseLegacyEvent(event.rawEvent, *event.header);
+                std::string_view actual;
+                ASSERT_EQ(merged->getString(actual, "/wazuh/agent/name"), json::RetGet::Success);
+                EXPECT_EQ(actual, "web-01");
+                ASSERT_EQ(merged->getString(actual, "/wazuh/agent/groups/0"), json::RetGet::Success);
+                EXPECT_EQ(actual, "dmz");
+                EXPECT_EQ(merged->size("/wazuh/agent/groups"), 1u);
+                ASSERT_EQ(merged->getString(actual, "/wazuh/agent/version"), json::RetGet::Success);
+                EXPECT_EQ(actual, "v5.0.0");
+            });
+
+    EXPECT_EQ(
+        send({{"X-Wazuh-Agent-Id", "001"}, {"X-Wazuh-Agent-Metadata", R"({"name":"web-01","groups":["dmz"]})"}}, body)
+            .status,
+        200);
+}
+
+TEST_F(EventIdentityTest, WithoutTheRegistryMetadataCarrierTheHeaderIsKept)
+{
+    const std::string body = "H {\"wazuh\":{\"agent\":{\"id\":\"001\",\"name\":\"web-01\"}}}\nE 1:syslog:hello\n";
+    EXPECT_CALL(*router, postEvent(testing::_))
+        .WillOnce(
+            [](::router::IngestEvent&& event)
+            {
+                std::string_view actual;
+                ASSERT_EQ(event.header->getString(actual, "/wazuh/agent/name"), json::RetGet::Success);
+                EXPECT_EQ(actual, "web-01");
+            });
+
+    EXPECT_EQ(send({{"X-Wazuh-Agent-Id", "001"}}, body).status, 200);
+}
+
+TEST_F(EventIdentityTest, RejectsRepeatedOrMalformedRegistryMetadataCarrier)
+{
+    EXPECT_CALL(*router, postEvent(testing::_)).Times(0);
+    expectIdentityRejection({{"X-Wazuh-Agent-Id", "001"},
+                             {"X-Wazuh-Agent-Metadata", R"({"name":"a"})"},
+                             {"x-wazuh-agent-metadata", R"({"name":"a"})"}});
+    for (const auto metadata : {"", "web-01", "[]", R"({"name":1})", R"({"groups":"default"})"})
+    {
+        SCOPED_TRACE(metadata);
+        expectIdentityRejection({{"X-Wazuh-Agent-Id", "001"}, {"X-Wazuh-Agent-Metadata", metadata}});
+    }
+}
+
 TEST_F(EventIdentityTest, RejectsAmbiguousOrMismatchedHeader)
 {
     EXPECT_CALL(*router, postEvent(testing::_)).Times(0);

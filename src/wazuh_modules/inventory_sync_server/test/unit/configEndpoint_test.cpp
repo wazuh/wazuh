@@ -10,6 +10,7 @@
 
 #include "common/clusterIdentity.hpp"
 #include "common/jsonNestingDepth.hpp"
+#include "common/reportFieldBounds.hpp"
 #include "endpoints/configEndpoint.hpp"
 
 #include <gtest/gtest.h>
@@ -395,6 +396,73 @@ TEST(ConfigEndpointTest, ReportsNestedPastTheLimitAreRejectedBeforeParsing)
     EXPECT_EQ(400, run(makeRequest(nested(invsync::common::MAX_JSON_NESTING_DEPTH + 1), "001"), connector).status);
     EXPECT_EQ(400, run(makeRequest(nested(1'000'000), "001"), connector).status);
     EXPECT_TRUE(connector->indexed.empty());
+}
+
+/**
+ * The report is stored as it arrives, so the fields it names are the ones the index maps. A report
+ * whose fields the mapping could not hold is a 400 and writes nothing: the write is asynchronous, so
+ * this answer is the only one the agent gets.
+ */
+TEST(ConfigEndpointTest, AReportWhoseFieldsTheIndexCouldNotHoldIsRejected)
+{
+    using namespace std::string_literals;
+
+    const auto report = [](nlohmann::json body)
+    {
+        return nlohmann::json {{"modules", {{"fim", std::move(body)}}}}.dump();
+    };
+
+    auto manyFields = nlohmann::json::object();
+    for (std::size_t i = 0; i < invsync::common::MAX_REPORT_FIELDS; ++i)
+    {
+        manyFields["k" + std::to_string(i)] = 1;
+    }
+
+    nlohmann::json deep = 1;
+    for (std::size_t i = 0; i < invsync::common::MAX_REPORT_FIELD_DEPTH; ++i)
+    {
+        deep = nlohmann::json {{"l", std::move(deep)}};
+    }
+
+    auto connector = std::make_shared<FakeAsyncConnector>();
+    for (const auto& body : {report({{std::string(invsync::common::MAX_REPORT_FIELD_NAME_BYTES + 1, 'k'), 1}}),
+                             report({{"k\0"s, "x"}}),
+                             report({{"a\nb", "x"}}),
+                             report({{"", "x"}}),
+                             report({{"a..b", "x"}}),
+                             report(std::move(manyFields)),
+                             report(std::move(deep)),
+                             R"({"modules":{"a\u0000":{}}})"s})
+    {
+        const auto response = run(makeRequest(body, "001"), connector);
+        EXPECT_EQ(400, response.status) << "body: " << body.substr(0, 80);
+        EXPECT_FALSE(nlohmann::json::parse(response.body, nullptr, false).is_discarded());
+    }
+    EXPECT_TRUE(connector->indexed.empty());
+}
+
+/// The bounds leave the reports within them alone: the widest and deepest legal report is stored whole.
+TEST(ConfigEndpointTest, AReportAtTheFieldBoundsIsStored)
+{
+    // The module is a field and the first level; the chain below it adds the remaining levels.
+    nlohmann::json chain = 1;
+    for (std::size_t i = 1; i < invsync::common::MAX_REPORT_FIELD_DEPTH; ++i)
+    {
+        chain = nlohmann::json {{"l", std::move(chain)}};
+    }
+    auto body = nlohmann::json::object();
+    body["l"] = chain["l"];
+    for (std::size_t i = body.size() + invsync::common::MAX_REPORT_FIELD_DEPTH - 1;
+         i < invsync::common::MAX_REPORT_FIELDS;
+         ++i)
+    {
+        body[std::string(invsync::common::MAX_REPORT_FIELD_NAME_BYTES - 8, 'k') + std::to_string(i)] = 1;
+    }
+
+    auto connector = std::make_shared<FakeAsyncConnector>();
+    const auto text = nlohmann::json {{"modules", {{"fim", std::move(body)}}}}.dump();
+    EXPECT_EQ(200, run(makeRequest(text, "001"), connector).status);
+    EXPECT_EQ(1U, connector->indexed.size());
 }
 
 TEST(ConfigEndpointTest, The400BodyIsValidParseableJsonEvenWhenTheReasonContainsQuotes)

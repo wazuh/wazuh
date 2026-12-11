@@ -37,7 +37,8 @@ wazuh-manager-certs [-f <file>] [-H <home>] --from-master [--master <host>] [--p
 reads `remote.https.ca_certificate` (the bundle) and `remote.https.certificate` (the leaf); `-H`
 overrides the manager home that relative paths resolve against. The writing commands serialize on a
 lock file next to the bundle (`<bundle>.lock`) and never create the bundle: a missing one is exit 2
-(`bundle not found at <path>; provision it and run 'wazuh-manager-certs stamp'`). A refusal is one
+(`bundle not found at <path>; provision it and run 'wazuh-manager-certs stamp'`; from `--from-master`,
+on a worker, the instruction is to copy the master's bundle to that path and run `check`). A refusal is one
 line on stderr, starting with `wazuh-manager-certs:` and naming the guard, the certificate or the file;
 the exit codes and the messages are under [Exit codes](#exit-codes). `-V` (`--version`) prints
 `wazuh-manager-certs v<version>` and `-h` (`--help`) the usage, both with exit 0; neither reads the
@@ -110,6 +111,14 @@ chains to a CA the worker's bundle already holds. On success it prints `installe
 behind its own (see [the monotonicity limit](#2-the-monotonicity-limit)) and a master bundle that is not
 vouched for (`generation 0`; run `stamp` on the master first). Run on a node whose `cluster.node_type` is
 not `worker`, it exits 2 and writes nothing.
+
+`--master` is trusted to name the master: the tool installs what the node behind that address serves,
+provided its certificate is verified by this worker's bundle for that name. Another worker, this node
+itself or a load balancer in front of the cluster pass that check as well, and the tool then reports
+`installed … from https://<host>…` for a bundle that is only as current as that node's. This cannot move
+the worker backwards — a generation behind its own is refused — but it can leave it on the generation
+it already had. Point it at the master's own address, and compare `ca_generation` across the nodes
+afterwards.
 
 ### The manager's own CA and the Server API pair
 
