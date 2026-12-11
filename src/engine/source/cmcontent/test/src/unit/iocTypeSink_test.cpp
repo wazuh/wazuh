@@ -272,3 +272,38 @@ TEST_F(IocTypeSinkTest, ADeadManagerAbortsTheSessionRatherThanCrashing)
     EXPECT_EQ(orphan->beginSession(sessionOf(content_manager::SessionKind::FullReload)),
               content_manager::SessionDecision::Abort);
 }
+
+TEST_F(IocTypeSinkTest, SessionFlagsFollowTheCycle)
+{
+    using content_manager::SessionKind;
+
+    // A NoChange session with a remote token is an ordinary "nothing new"; without one the source has no hash.
+    sink->beginSession(sessionOf(SessionKind::NoChange));
+    EXPECT_FALSE(sink->sourceMissing());
+    auto missing = sessionOf(SessionKind::NoChange);
+    missing.remoteToken.clear();
+    sink->beginSession(missing);
+    EXPECT_TRUE(sink->sourceMissing());
+
+    // Every session reassigns it: a full reload in the same cycle, without a reset, clears it.
+    ASSERT_EQ(sink->beginSession(sessionOf(SessionKind::FullReload)), content_manager::SessionDecision::Proceed);
+    EXPECT_FALSE(sink->sourceMissing());
+    EXPECT_FALSE(sink->promotedThisCycle());
+
+    // Only a commit that swapped the staging database in counts as a promotion.
+    ON_CALL(*kvdb, hotSwap(_, _)).WillByDefault(Throw(std::runtime_error("swap failed")));
+    ASSERT_EQ(sink->commit({}).status, content_manager::CommitStatus::RejectedRetrySame);
+    EXPECT_FALSE(sink->promotedThisCycle());
+
+    ON_CALL(*kvdb, hotSwap(_, _)).WillByDefault(Return());
+    ASSERT_EQ(sink->beginSession(sessionOf(SessionKind::FullReload)), content_manager::SessionDecision::Proceed);
+    ASSERT_EQ(sink->commit({}).status, content_manager::CommitStatus::Committed);
+    EXPECT_TRUE(sink->promotedThisCycle());
+
+    sink->beginSession(missing);
+    ASSERT_TRUE(sink->sourceMissing());
+    ASSERT_TRUE(sink->promotedThisCycle());
+    sink->resetCycleFlags();
+    EXPECT_FALSE(sink->sourceMissing());
+    EXPECT_FALSE(sink->promotedThisCycle());
+}

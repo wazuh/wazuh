@@ -127,6 +127,19 @@ staging database is thrown away, never resumed. Malformed documents are skipped:
 must not discard a whole feed. A `NoChange` session is skipped; rebuilding a database that went
 missing is `iocsync`'s to ask for, with a forced full reload.
 
+Three methods tell `iocsync` what the last cycle observed, which the cycle's status cannot: a
+promotion with no document reports `Unchanged`, and a type the source has no hash for reports
+`Unchanged` too.
+
+- `sourceMissing()` — `true` when the last session was `NoChange` with an empty remote token, which
+  is how the change detector reports a type the source holds no hash for. Every `beginSession`
+  reassigns it, so a later session of the same run (a full reload) clears it.
+- `promotedThisCycle()` — `true` once a `commit` hot-swapped the staging database in, even one that
+  held no document. A failed commit leaves it as it was.
+- `resetCycleFlags()` — sets both to `false`. `iocsync` calls it before each run, because a cycle
+  can end without opening a session (consumer not ready, stop requested), and the previous cycle's
+  flags must not be read as this one's.
+
 ### `engineTokenStore.hpp` — a token over its owner's state
 
 An `IContentTokenStore` over two callbacks, for a token that lives in state its owner already
@@ -179,7 +192,8 @@ cmcontent/
   resource bucketing, route creation and hot-swap, old-namespace deletion, every reject and rollback,
   and the level of a failed route swap with and without the shutdown.
 - **iocTypeSink** — staging naming, lower-cased keys, malformed documents skipped, target creation,
-  hot-swap, rollback, abort, leftover staging cleanup, an unregistered staging handle.
+  hot-swap, rollback, abort, leftover staging cleanup, an unregistered staging handle, and the
+  per-cycle flags (`SessionFlagsFollowTheCycle`).
 - **engineTokenStore** — delegation, clear as an empty token, failures reported by value, callback
   exceptions contained.
 

@@ -25,6 +25,8 @@ namespace
 
 const base::Name STORE_NAME_IOCSYNC {"iocsync/status/0"};
 const std::string COMPONENT_NAME {"IOC::Sync"};
+/// Consecutive failed cycles of an IOC type after which the failure is logged as an ERROR (once per streak).
+constexpr std::size_t IOC_FAILURE_ESCALATION {3};
 
 constexpr std::string_view JPATH_IOC_TYPE {"/ioc_type"};
 constexpr std::string_view JPATH_LAST_DATA_HASH {"/last_data_hash"};
@@ -126,10 +128,59 @@ void IocSync::syncType(IocType& type, const ioc::kvdb::IKVDBManager& kvdb)
     type.status = base::SyncStatus::UPDATING;
     publishStatus();
 
+    // Count a cycle that left the type without fresh data. A shutdown says nothing about the indexer, so it does not
+    // count. At the escalation threshold it logs the ERROR, naming what IOC detection for the type uses meanwhile, and
+    // returns true: the caller logs its usual WARNING otherwise.
+    const auto countFailure = [this, &type, &kvdb](const std::string& error)
+    {
+        if (m_shutdownRequested.load())
+        {
+            return false;
+        }
+
+        const auto count = ++type.consecutiveFailures;
+        if (count != IOC_FAILURE_ESCALATION)
+        {
+            return false;
+        }
+
+        // Detection keeps the previous version only if one was stored and its database still holds IOCs; an
+        // emptiness check that fails proves nothing, so it says no data.
+        bool previousVersion = false;
+        if (!type.hash.empty())
+        {
+            try
+            {
+                previousVersion = kvdb.exists(type.targetDb) && !kvdb.isEmpty(type.targetDb);
+            }
+            catch (const std::exception&)
+            {
+                previousVersion = false;
+            }
+        }
+
+        LOG_ERROR("[{}] IOC type '{}' failed to synchronize {} times in a row; IOC detection for it uses {}: {}",
+                  COMPONENT_NAME,
+                  type.type,
+                  count,
+                  previousVersion ? "the previous version" : "no data",
+                  error);
+        return true;
+    };
+
+    const auto logFailure = [&type, &countFailure](const std::string& error)
+    {
+        if (!countFailure(error))
+        {
+            LOG_WARNING("[{}] Failed to synchronize IOC type '{}': {}", COMPONENT_NAME, type.type, error);
+        }
+    };
+
     // A matching hash says the *content* has not moved, not that its database still exists: a
     // missing one is rebuilt by a forced full reload.
     content_manager::RunRequest request;
-    if (!kvdb.exists(type.targetDb))
+    const bool existDb = kvdb.exists(type.targetDb);
+    if (!existDb)
     {
         if (!type.hash.empty())
         {
@@ -141,6 +192,31 @@ void IocSync::syncType(IocType& type, const ioc::kvdb::IKVDBManager& kvdb)
         request.forceFullReload = true;
     }
 
+    // Nor does it vouch for the data when the database is empty, unless the last promotion of that hash was empty
+    // too: a legitimately empty type is not downloaded again. Without a stored hash the reload is full anyway.
+    try
+    {
+        if (!type.hash.empty() && existDb && kvdb.isEmpty(type.targetDb) && type.knownEmptyHash != type.hash)
+        {
+            LOG_WARNING("[{}] Database '{}' for IOC type '{}' exists but holds no IOCs; forcing a full resync",
+                        COMPONENT_NAME,
+                        type.targetDb,
+                        type.type);
+            request.forceFullReload = true;
+        }
+    }
+    catch (const std::exception& e)
+    {
+        // Caught here so the other types of the cycle still run.
+        logFailure(detail::summarizeError(e.what()));
+        type.status = base::SyncStatus::FAILED;
+        return;
+    }
+
+    // Read before the run: a forced reload clears the token, even in an attempt that then fails.
+    const bool hadHash = !type.hash.empty();
+    type.sink->resetCycleFlags();
+
     const auto outcome = cmcontent::runWithRetries(*type.topic,
                                                    request,
                                                    m_retry,
@@ -148,15 +224,53 @@ void IocSync::syncType(IocType& type, const ioc::kvdb::IKVDBManager& kvdb)
                                                    COMPONENT_NAME,
                                                    fmt::format("Synchronize IOC type '{}'", type.type));
 
+    // Remember a hash promoted with no IOCs, so the same hash does not force another download. A failed check only
+    // costs one extra download: the type is updated all the same.
+    const auto rememberEmptiness = [&type, &kvdb]()
+    {
+        try
+        {
+            type.knownEmptyHash = kvdb.isEmpty(type.targetDb) ? type.hash : "";
+        }
+        catch (const std::exception& e)
+        {
+            type.knownEmptyHash.clear();
+            LOG_WARNING("[{}] Could not check whether IOC type '{}' is empty: {}",
+                        COMPONENT_NAME,
+                        type.type,
+                        detail::summarizeError(e.what()));
+        }
+    };
+
     switch (outcome.status)
     {
         case CycleStatus::Updated:
             type.lastSuccessfulUpdate = static_cast<std::uint32_t>(std::time(nullptr));
             type.status = base::SyncStatus::READY;
             m_stateChanged = true;
+            type.consecutiveFailures = 0;
+            rememberEmptiness();
             break;
 
-        case CycleStatus::Unchanged: type.status = base::SyncStatus::READY; break;
+        case CycleStatus::Unchanged:
+            type.status = base::SyncStatus::READY;
+            if (type.sink->sourceMissing())
+            {
+                // The indexer has no hash for the type. Without a stored one this is a new installation: nothing
+                // was lost, so it does not count.
+                if (hadHash && !countFailure("no hash for the type in the indexer"))
+                {
+                    LOG_WARNING("[{}] Hash not found for IOC type '{}', skipping", COMPONENT_NAME, type.type);
+                }
+                break;
+            }
+            type.consecutiveFailures = 0;
+            // A promotion with no document reports Unchanged too.
+            if (type.sink->promotedThisCycle())
+            {
+                rememberEmptiness();
+            }
+            break;
 
         case CycleStatus::SkippedConsumerNotReady:
         case CycleStatus::SkippedPreconditionUnmet:
@@ -175,13 +289,23 @@ void IocSync::syncType(IocType& type, const ioc::kvdb::IKVDBManager& kvdb)
         case CycleStatus::FailedSink:
         case CycleStatus::FailedConfig:
             // The detail can end with the indexer's whole response body: log its status, type and reason only.
-            LOG_WARNING("[{}] Failed to synchronize IOC type '{}': {}",
-                        COMPONENT_NAME,
-                        type.type,
-                        detail::summarizeError(outcome.detail));
+            logFailure(detail::summarizeError(outcome.detail));
             type.status = base::SyncStatus::FAILED;
             break;
     }
+}
+
+std::size_t IocSync::consecutiveFailures(std::string_view type) const
+{
+    std::lock_guard<std::mutex> lock {m_syncMutex};
+    for (const auto& entry : m_types)
+    {
+        if (entry.type == type)
+        {
+            return entry.consecutiveFailures;
+        }
+    }
+    return 0;
 }
 
 void IocSync::loadState()

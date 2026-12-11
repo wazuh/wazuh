@@ -30,11 +30,10 @@ Validating the consumer from inside the PIT rather than before opening it closes
 which the indexer starts rewriting content between the check and the snapshot. It has two
 consequences the library handles:
 
-- the cursor sort carries an `unmapped_type`. Not because the consumer status index lacks the
-  field — OpenSearch only needs a sort field mapped in *one* index of the search — but because on a
-  cold start the data index has no documents and therefore no dynamic mapping either, leaving the
-  key unmapped everywhere, which fails the whole search. That is exactly a new manager's first feed
-  load;
+- every sort on a content field carries an `unmapped_type`. The consumer status index never maps
+  the field, and a shard of an index that does not map a sort field fails ("No mapping found");
+  with `allow_partial_search_results=false`, which every search sends, that fails the whole search.
+  On a cold start the data index has no mapping either — exactly a new manager's first feed load;
 - consumer documents are excluded from results twice — query-side with a `must_not` on `_index`, and
   hit-side by dropping anything that still arrives from that index.
 
@@ -298,14 +297,19 @@ every `Client` of the process.
 | `schedule` | `intervalSeconds` (absent = host-driven) |
 | `source` | `indices` (required, non-empty), `expandWildcards`, `query`, `sourceFilter`, `pageSize` (100), `slices` (1), `pitKeepAlive` ("5m") |
 | `readiness` | `consumerIndex`, `consumerId` (both required when present), `retrySeconds` (60), `cacheSeconds` (5). Absent = never gated |
-| `detection` | `CursorDetection {field = "offset", unmappedType = "long"}` or `HashDetection {probe, tokenPointers, metadata}`, with `probe` a `DocumentProbe {id}` or a `QueryProbe {query}` |
+| `detection` | `CursorDetection {field = "offset", unmappedType = "long"}` or `HashDetection {probe, tokenPointers, metadata, tiebreakField = "document.id"}`, with `probe` a `DocumentProbe {id}` or a `QueryProbe {query}` |
 | `fullLoad` | `requiredDocumentIds` |
 | `state` | `databasePath` (empty = host-supplied store), `resetOnRegister` |
 
 `source.query` narrows both strategies: a full fetch runs it as is, an incremental cursor fetch runs
 it AND the cursor range. The sort is implied by the strategy — cursor sorts on its field (always
-with its `unmappedType`, which a cold start needs) then `_id`, hash on `_doc` then `_id` (not
-`_shard_doc`, which OpenSearch 2.x rejects). `unmappedType` must be the type the cursor field is
+with its `unmappedType`, which a cold start needs) then `_id`, hash on `_shard_doc` then `tiebreakField` (with `unmapped_type: keyword`; `_shard_doc` needs a PIT and an
+OpenSearch that implements it, verified on 3.6.0 and 3.9.0 — 2.x rejects it even inside a PIT). `_shard_doc` only
+identifies a document inside its own index, so `tiebreakField` must not repeat across the indices of the PIT; a
+missing value counts as a value, and a `keyword` with doc values keeps the sort off the `_id` fielddata. It must
+be mapped as `keyword` in every data index: mapped as `text` (a dynamic mapping without a template) it cannot be
+sorted on, and every fetch and probe of the topic fails as a transport failure until the mapping is fixed. The
+consumer check of every topic sorts on `_doc` alone, and only the required-documents count uses `_doc` then `_id`. `unmappedType` must be the type the cursor field is
 mapped with in the content indices (`unsigned_long` for the vulnerability feed's `offset`): the search
 also spans the consumer index, where the field is not mapped, and OpenSearch rejects a sort whose
 field types differ across indices.

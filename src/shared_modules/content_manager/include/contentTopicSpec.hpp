@@ -83,6 +83,18 @@ namespace content_manager
         std::variant<DocumentProbe, QueryProbe> probe; ///< Where the hash is.
         std::vector<std::string> tokenPointers;        ///< JSON pointers to it; first match wins.
         std::map<std::string, std::string> metadata;   ///< name -> pointer, surfaced to the sink.
+
+        /**
+         * Field that breaks the ties of `_shard_doc` in the fetch and the probe. `_shard_doc` only identifies a
+         * document inside its own index, so the field must not repeat across the indices of the point in time;
+         * a missing value counts as a value (two documents without it tie). A `keyword` with doc values keeps the
+         * sort off the fielddata that sorting on `_id` builds. It is sorted with `unmapped_type: keyword` for the
+         * consumer index of the point in time; that a missing mapping fails the search instead of dropping a
+         * shard relies on `allow_partial_search_results=false`. A data index that maps it as `text` (a dynamic
+         * mapping without a template) cannot be sorted on it: every fetch and probe of the topic fails, as a
+         * transport failure, until the mapping is fixed.
+         */
+        std::string tiebreakField {"document.id"};
     };
 
     /// Preconditions of a full fetch.

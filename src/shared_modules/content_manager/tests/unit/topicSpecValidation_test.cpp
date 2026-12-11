@@ -165,6 +165,11 @@ TEST(TopicSpecValidationTest, HashDetectionNeedsAProbeAndUsablePointers)
         "detection.probe.query");
 }
 
+TEST(TopicSpecValidationTest, AnEmptyTiebreakFieldIsRejected)
+{
+    expectRejected(hashSpec(), [](TopicSpec& s) { hashOf(s).tiebreakField.clear(); }, "detection.tiebreakField");
+}
+
 TEST(TopicSpecValidationTest, RejectsAnUnusableCursorOrRequiredDocument)
 {
     expectRejected(cursorSpec(), [](TopicSpec& s) { s.detection = CursorDetection {"", "long"}; }, "detection");
