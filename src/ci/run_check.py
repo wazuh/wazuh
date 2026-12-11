@@ -258,15 +258,24 @@ def runCoverage(moduleName, target="agent"):
     if moduleName == "shared_modules/sync_protocol":
         excludePatterns.append("*inventorySync_generated*")
     # The FIM eBPF suites carry the `syscheckd` label so `ctest -L syscheckd` runs them
-    # (#42367), but this module's 80/80 thresholds were calibrated against the FIM database
-    # code alone. Counting src/ebpf/ here would add ~2400 lines the gate never measured and
-    # fail the lane for reasons unrelated to the change under review. runCppCheck excludes the
-    # same tree, for the same "not what this check is about" reason.
+    # (#42367), and their sources then emit .gcda under src/ebpf. This module's 80/80
+    # thresholds were calibrated against the FIM database code alone; counting src/ebpf adds
+    # ~2400 lines at ~65% and drags the module to 71.2% lines. runCppCheck excludes the same
+    # tree, for the same "not what this check is about" reason.
     #
-    # Not on winagent: syscheckd/CMakeLists.txt builds src/ebpf only on Linux, so there the
-    # pattern would match nothing, and lcov 2.x fails the capture with
-    # "ERROR: 'exclude' pattern ... is unused" (exit 25) rather than ignoring it.
-    if moduleName == "syscheckd" and target != "winagent":
+    # This does not turn the lane red today, and the exclusion is not here to stop that:
+    # checkCoverage's regexes are greedy over str(bytes), so both thresholds are compared
+    # against the last percentage genhtml prints and the lines figure is never read
+    # (unexcluded functions coverage is 82.5%, above 80). It is here so the number the gate
+    # reports is the one the thresholds were set for, and so fixing that parser does not take
+    # this lane down with it.
+    #
+    # Added only when eBPF coverage was actually captured: lcov 2.x fails a capture whose
+    # exclude pattern matches nothing ("ERROR: 'exclude' pattern ... is unused", exit 25)
+    # rather than ignoring it. syscheckd/CMakeLists.txt builds src/ebpf only on Linux, so
+    # winagent never captures it, and nor does a hand-run coverage pass over the database
+    # suites alone.
+    if moduleName == "syscheckd" and any(os.path.join("src", "ebpf") in path for path in paths):
         excludePatterns.append("*/src/ebpf/*")
 
     excludeArgs = " ".join('--exclude="{}"'.format(pattern) for pattern in excludePatterns) if excludePatterns else ""
