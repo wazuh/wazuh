@@ -2117,7 +2117,7 @@ The response carries **both** channels:
 The values remoted is actually running with, schema defaults applied:
 
 ```bash
-GET /cluster/{node_id}/configuration/request/remote     # the <remote> section
+GET /cluster/{node_id}/configuration/request/remote     # the remote section
 GET /cluster/{node_id}/configuration/request/internal   # remoted.* internal options read by the C daemon
 ```
 

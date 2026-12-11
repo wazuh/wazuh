@@ -49,11 +49,9 @@ different manager, and silently declaring the wrong cluster is worse than stoppi
 Every HTTPS route of the manager lives under a **global endpoint prefix**
 (`remote.https.global_prefix`, default `/wazuh-manager/`), and agent mode must send it too.
 Exactly like the cluster name, it is read from the local manager's config when `--global-prefix` is
-not given. The installer always writes the tag, so a default installation needs no flag. One case is
-not covered: the script reads only the tag. If an operator deletes `global_prefix`, the manager
-falls back to the schema default `/wazuh-manager/` while the script finds nothing and sends bare
-paths, so pass `--global-prefix /wazuh-manager/` in that case. A **remote** `--manager` is not
-auto-detected, for the same reason as the cluster name, and `/` forces the unprefixed paths. Getting
+not given, as the manager resolves it (`wazuh-manager-conf get remote.https.global_prefix`: the schema
+default `/wazuh-manager/` when the file does not set it), so a default installation needs no flag. A
+**remote** `--manager` is not auto-detected, for the same reason as the cluster name, and `/` forces the unprefixed paths. Getting
 it wrong is not a soft failure: the prefix is part of the route, so every request answers `404` and
 the run looks like a broken manager. The prefix is not signed, because the bearer token binds only
 the agent's identity, so a prefix mismatch is never a `401`. A malformed prefix (an empty segment, a
@@ -223,7 +221,7 @@ Agent-mode runs enroll a synthetic fleet the way a 5.x agent handed an enrollmen
 policy it was installed with**. `prepare_manager.sh` does three things; the first two soften
 nothing, and the third removes a rate ceiling deliberately:
 
-1. makes remote enrollment reachable: `auth` gets `disabled=no`, `remote_enrollment=yes`. The
+1. makes remote enrollment reachable: `auth` gets `disabled: false`, `remote_enrollment: true`. The
    `/enroll` route is always registered, but it answers `403` unless both hold. The enrollment
    cap is not a configuration-file option but the internal option `authd.max_agents` (an integer
    in `[0, 2147483647]`, `0` = no limit, the default): `--max-agents N` writes
@@ -265,7 +263,7 @@ block. The sender's 1515 request carries no password, so authd must not require 
 flip is explicit:
 
 ```bash
-sudo ./prepare_manager.sh --open-1515      # ALSO sets use_password=no and removes /etc/wazuh-manager/authd.pass
+sudo ./prepare_manager.sh --open-1515      # ALSO sets auth.use_password: false and removes /etc/wazuh-manager/authd.pass
 ./run_benchmark.sh --scenario scenarios/real_syscollector_debian.json --mode agent --bootstrap 1515
 ```
 

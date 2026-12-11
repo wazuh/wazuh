@@ -226,6 +226,7 @@ validated. Comments (`# …`) are allowed anywhere and ignored.
 
   Sending the masked text back keeps the current key, but only where the mask stands as the value of
   `cluster.key`, written quoted (`key: "*****"`); a mask anywhere else is plain text and never receives the key.
+  Unquoted, `*****` is a YAML alias, so the text is not valid YAML and the `PUT` is refused with error 1131.
   After a `PUT` the file keeps its mode and is owned by `wazuh-manager:wazuh-manager` (the API runs as that user).
   `GET /cluster/{node_id}/configuration/{component}/{configuration}` returns what a running daemon
   reports instead (for example `request/internal` for remoted's `remoted.*` internal options).

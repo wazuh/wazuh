@@ -103,7 +103,7 @@ backend remoted_nodes_tcp
     # health route. Agent traffic stays layer 4; only the probe is HTTP. 'verify none' is limited to the
     # probe, which carries no secret.
     #
-    # [!] With <remote><https><verification_mode> 'certificate' or 'full', remoted requires a client
+    # [!] With remote.https.verification_mode 'certificate' or 'full', remoted requires a client
     # certificate on EVERY TLS connection, the probe's included. These lines send none, so every
     # server is marked DOWN and agents get TLS errors. Append 'crt <client pem>' to each server
     # line -- see 3.6.

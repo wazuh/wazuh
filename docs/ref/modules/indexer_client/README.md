@@ -90,7 +90,7 @@ Every line of the library carries the tag `wazuh-manager-modulesd:indexer-client
 | WARN | `Indexer node '<host>' has reported a PERMANENT circuit breaker on 3 consecutive health checks: heap usage stays above the breaker limit; check the indexer heap sizing.` | Three probe rounds in a row got a `429` with a PERMANENT parent breaker; once per streak |
 | WARN | `Indexer node '<host>' is no longer available. Reason: <reason>` | A node went down; logged again only if its reason changes |
 | ERROR | `Indexer cluster health is red: every node is marked down.` | A probe round reported `red` |
-| WARN | `Every indexer node fails the TLS handshake (curl <code>): check <indexer><ssl> (set certificate_authorities if no CA is configured; update it if the indexer CA was rotated) and restart the manager.` | Every node is down with a TLS error |
+| WARN | `Every indexer node fails the TLS handshake (curl <code>): check indexer.ssl (set certificate_authorities if no CA is configured; update it if the indexer CA was rotated) and restart the manager.` | Every node is down with a TLS error |
 | WARN | `Indexer client bucket '<consumer>/<bucket>' reached 80% of its quota (<charge> of <quota> bytes charged).` | A bucket is filling; once per crossing |
 | WARN | `Indexer client bucket '<consumer>/<bucket>' has no room for new operations (...): its overflow policy '<policy>' applies.` | The first admission the bucket's quota refused |
 | WARN | `Indexer client global quota is full (<charge> of <cap> bytes charged): every bucket applies its overflow policy.` | The runtime-wide ceiling is reached |
