@@ -552,6 +552,11 @@ paths:
         `result.validation` is only present when the schema validator is available and the
         pipeline produced an output event. Errors are sorted by path, with kind as tiebreaker.
 
+        The response holds an output event of up to 31 levels of nested objects and arrays, counting the event's
+        root object. An event with a value nested deeper is still processed, but the run answers `400` with an
+        error that starts `The output event cannot be shown in the response`, instead of the event (an empty
+        object or array at level 32 is still returned).
+
         Request rules, checked in this order:
         - `queue` must be 1..127: the indexer stores `wazuh.protocol.queue` as a signed byte. It is the queue's
           numeric value, not its character: an agent's log-collector queue `1` arrives as `49`, so send `49` to
@@ -813,6 +818,11 @@ paths:
                   value:
                     status: ERROR
                     error: The 'test' environment does not exist.
+                output_too_deep:
+                  summary: The output event holds a value nested deeper than the response can hold (31 levels)
+                  value:
+                    status: ERROR
+                    error: 'The output event cannot be shown in the response (it may nest deeper than the response format allows): <details>'
                 timeout:
                   summary: The test run did not finish within analysisd.server_api_timeout
                   value:

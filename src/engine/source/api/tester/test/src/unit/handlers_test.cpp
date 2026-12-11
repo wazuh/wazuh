@@ -7,6 +7,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include <api/adapter/baseHandler_test.hpp>
 #include <api/tester/handlers.hpp>
@@ -1226,6 +1227,180 @@ TEST(RunPostTimeout, UsesConfiguredTestTimeout)
     // Far below the former hard-coded 5 s wait
     EXPECT_LT(elapsed, std::chrono::seconds(4));
 }
+
+/***********************************************************************
+ * Output events nested deeper than the response format allows
+ *
+ * The response carries the output event as a protobuf Struct. An event of up to 31 levels of objects or
+ * arrays is returned; a value nested deeper is refused when the response is serialised (a value inside the
+ * 32nd container, so an empty container at level 32 is still returned) or, before that step, when the event
+ * is converted into the Struct (nested objects from 34 levels). Both are answered as a request error instead
+ * of escaping the handler.
+ **********************************************************************/
+namespace
+{
+constexpr auto OUTPUT_NOT_SHOWABLE_MSG = "The output event cannot be shown in the response";
+
+/// An event of `depth` nested objects, the root included.
+std::string nestedObjects(const std::size_t depth)
+{
+    std::string text {R"({"leaf":"v"})"};
+    for (std::size_t i = 1; i < depth; ++i)
+    {
+        text = R"({"a":)" + text + "}";
+    }
+    return text;
+}
+
+/// An event of `depth` levels: the root object holding `depth - 1` nested arrays.
+std::string nestedArrays(const std::size_t depth)
+{
+    return R"({"a":)" + std::string(depth - 1, '[') + R"("v")" + std::string(depth - 1, ']') + "}";
+}
+
+/// An event of `depth` nested objects, the root included, the innermost one empty.
+std::string nestedObjectsEmptyLeaf(const std::size_t depth)
+{
+    std::string text {"{}"};
+    for (std::size_t i = 1; i < depth; ++i)
+    {
+        text = R"({"a":)" + text + "}";
+    }
+    return text;
+}
+
+/// An event of `depth` levels: the root object holding `depth - 1` nested arrays, the innermost one empty.
+std::string nestedArraysEmptyLeaf(const std::size_t depth)
+{
+    return R"({"a":)" + std::string(depth - 1, '[') + std::string(depth - 1, ']') + "}";
+}
+
+std::shared_ptr<MockTesterAPI> makeTesterAnswering(const std::string& outputJson)
+{
+    auto tester = std::make_shared<MockTesterAPI>();
+    EXPECT_CALL(*tester, ingestTest(testing::_, testing::_))
+        .WillOnce(
+            [outputJson](auto&&, auto&&)
+            {
+                std::promise<base::RespOrError<::router::test::Output>> p;
+                p.set_value(makeOutput(outputJson));
+                return p.get_future();
+            });
+    return tester;
+}
+
+/// Run publicRunPost (`POST /logtest`) with a canned output event.
+httpsrv::Response runLogtestWithOutput(const std::string& outputJson)
+{
+    eEngine::tester::PublicRunPost_Request protoReq;
+    protoReq.set_queue(1);
+    protoReq.set_location("/var/log/test");
+    protoReq.set_event("some event");
+    protoReq.set_trace_level("NONE");
+    protoReq.set_space("test-session");
+
+    httpsrv::Response res;
+    publicRunPost(makeTesterAnswering(outputJson), base::eventParsers::parsePublicEvent, makeSchemaMock({}))(
+        createRequest<eEngine::tester::PublicRunPost_Request>(protoReq), res);
+    return res;
+}
+
+/// Run runPost (the internal tester run) with a canned output event.
+httpsrv::Response runTesterWithOutput(const std::string& outputJson)
+{
+    eEngine::tester::RunPost_Request protoReq;
+    protoReq.set_name("test-session");
+    protoReq.set_event("1:/var/log/test:some event");
+    protoReq.set_trace_level(eEngine::tester::TraceLevel::NONE);
+
+    httpsrv::Response res;
+    runPost(makeTesterAnswering(outputJson), base::eventParsers::parseLegacyEvent, makeSchemaMock({}))(
+        createRequest<eEngine::tester::RunPost_Request>(protoReq), res);
+    return res;
+}
+
+struct NestedOutputCase
+{
+    std::string name;
+    std::function<httpsrv::Response(const std::string&)> run;
+    std::function<std::string(std::size_t)> makeEvent;
+    std::size_t depth;
+    bool shown;
+};
+
+std::vector<NestedOutputCase> nestedOutputCases()
+{
+    std::vector<NestedOutputCase> cases;
+    const std::vector<std::pair<std::string, std::function<httpsrv::Response(const std::string&)>>> routes {
+        {"Logtest", runLogtestWithOutput}, {"TesterRun", runTesterWithOutput}};
+    using Depths = std::vector<std::pair<std::size_t, bool>>;
+    // 31: deepest event returned. 32: refused when the response is serialised. 34: nested objects are refused
+    // when the event is converted. 64 and 256: far beyond both, 256 being the deepest event the parsers accept.
+    const Depths valueLeaf {{1, true}, {31, true}, {32, false}, {33, false}, {34, false}, {64, false}, {256, false}};
+    // What is refused is a value inside the 32nd container: an empty one there is still returned.
+    const Depths emptyLeaf {{32, true}, {33, false}};
+    const std::vector<std::tuple<std::string, std::function<std::string(std::size_t)>, Depths>> shapes {
+        {"Objects", nestedObjects, valueLeaf},
+        {"Arrays", nestedArrays, valueLeaf},
+        {"EmptyObject", nestedObjectsEmptyLeaf, emptyLeaf},
+        {"EmptyArray", nestedArraysEmptyLeaf, emptyLeaf}};
+
+    for (const auto& [routeName, run] : routes)
+    {
+        for (const auto& [shapeName, makeEvent, depths] : shapes)
+        {
+            for (const auto& [depth, shown] : depths)
+            {
+                cases.push_back(
+                    {routeName + shapeName + "Depth" + std::to_string(depth), run, makeEvent, depth, shown});
+            }
+        }
+    }
+    return cases;
+}
+} // namespace
+
+class NestedOutputTest : public ::testing::TestWithParam<NestedOutputCase>
+{
+};
+
+TEST_P(NestedOutputTest, Handler)
+{
+    const auto& tc = GetParam();
+    const auto event = tc.makeEvent(tc.depth);
+
+    const auto res = tc.run(event);
+
+    auto parsed = eMessage::eMessageFromJson<eEngine::tester::RunPost_Response>(res.body);
+    if (tc.shown)
+    {
+        EXPECT_EQ(res.status, 200);
+        ASSERT_TRUE(std::holds_alternative<eEngine::tester::RunPost_Response>(parsed)) << res.body;
+        const auto& response = std::get<eEngine::tester::RunPost_Response>(parsed);
+        EXPECT_EQ(response.status(), eEngine::ReturnStatus::OK);
+        EXPECT_TRUE(response.has_result());
+        // The event travels unchanged
+        EXPECT_NE(res.body.find(event), std::string::npos) << res.body;
+        return;
+    }
+
+    // A request error in the endpoint's own format, never the server's generic answer
+    EXPECT_EQ(res.status, 400);
+    ASSERT_TRUE(std::holds_alternative<eEngine::tester::RunPost_Response>(parsed)) << res.body;
+    const auto& response = std::get<eEngine::tester::RunPost_Response>(parsed);
+    EXPECT_EQ(response.status(), eEngine::ReturnStatus::ERROR);
+    EXPECT_EQ(response.error().rfind(OUTPUT_NOT_SHOWABLE_MSG, 0), 0) << response.error();
+    // The reason given by the conversion follows the fixed text
+    const auto separator = response.error().find("): ");
+    ASSERT_NE(separator, std::string::npos) << response.error();
+    EXPECT_GT(response.error().size(), separator + 3) << response.error();
+    EXPECT_FALSE(response.has_result());
+}
+
+INSTANTIATE_TEST_SUITE_P(Api,
+                         NestedOutputTest,
+                         ::testing::ValuesIn(nestedOutputCases()),
+                         [](const ::testing::TestParamInfo<NestedOutputCase>& info) { return info.param.name; });
 
 class LogtestDeleteTest : public ::testing::TestWithParam<LogtestDeleteCase>
 {
