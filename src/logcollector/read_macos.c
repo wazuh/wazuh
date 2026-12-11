@@ -206,13 +206,17 @@ void * read_macos(logreader * lf, int * rc, __attribute__((unused)) int drop_it)
                     /* This variable is reseted as, by changing the log mode, stream header must be processed as well */
                     /* In case a multi-line context is still stored, it is forced to send it */
                     lf->macos_log->is_header_processed = false;
+                    lf->macos_log->log_error = false;
+                    lf->macos_log->started_at = w_get_monotonic_time();
                     lf->macos_log->ctxt.force_send = (lf->macos_log->ctxt.buffer[0] != '\0');
                     lf->macos_log->state = LOG_RUNNING_STREAM;
                 } else {
                     lf->macos_log->state = LOG_NOT_RUNNING;
                 }
             } else {    // LOG_RUNNING_STREAM
-                if (macos_log_shutdown && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM) {
+                if ((macos_log_shutdown && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM)
+                    || (lf->macos_log->restart_streak
+                        && w_get_monotonic_time() - lf->macos_log->started_at < MACOS_LOG_HEALTHY_RUN_S)) {
                     mdebug1(MACOS_LOG_STREAM_CHILD_EXITED, log_mode_wfd->pid, status);
                 } else {
                     merror(MACOS_LOG_STREAM_CHILD_EXITED, log_mode_wfd->pid, status);
@@ -567,6 +571,7 @@ STATIC bool w_macos_is_log_header(w_macos_log_config_t * macos_log_cfg, char * b
     if (w_macos_log_is_ndjson() ? (*buffer == '{')
                                  : w_expression_match(macos_log_cfg->log_start_regex, buffer, NULL, NULL)) {
         macos_log_cfg->is_header_processed = true;
+        macos_log_cfg->log_error = false;
         w_macos_set_is_valid_data(true);
         retval = false;
     }
@@ -580,6 +585,7 @@ STATIC bool w_macos_is_log_header(w_macos_log_config_t * macos_log_cfg, char * b
             buffer[buffer_size - 1] = '\0';
         }
         merror(LOGCOLLECTOR_MACOS_LOG_ERROR_AFTER_EXEC, buffer);
+        macos_log_cfg->log_error = true;
         w_macos_set_is_valid_data(false);
     }
     /* Rows header or remaining error lines */

@@ -359,6 +359,13 @@ extern volatile sig_atomic_t macos_log_shutdown;
 void w_macos_release_log_execution(void);
 
 /**
+ * @brief Same as w_macos_release_log_execution, registered with atexit()
+ *
+ * It waits at most about 200 ms for the release mutex, as exit() may be called by the thread that holds it.
+ */
+void w_macos_release_log_execution_atexit(void);
+
+/**
  * @brief This function is called to release macOS log's "show" resources
  */
 void w_macos_release_log_show(void);
