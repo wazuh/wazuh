@@ -42,6 +42,7 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 | RF-8 | XML → YAML conversion: only the values the file sets, in its order, every string double-quoted, under a header naming the source; the text is read back and must give the identical document, or nothing is returned | `src/jsonToYaml.cpp`, `src/manager_config.cpp` |
 | RF-9 | `wazuh-manager-conf migrate-to-yml`: standard output, a new file (`-o`), a check (`--check`) or the upgrade step (`--replace`: `wazuh-manager.yml` beside the file with its owner and mode, the original kept as `.deprecated_backup`, nothing overwritten, nothing changed on failure); no message prints a secret: errors name pointers, and only the certificate, key and port rules quote the path or port they are about | `cli/manager-conf.cpp` |
 | RF-10 | Byte range, line and column of every value a JSON pointer names in a YAML text | `src/yamlToJson.cpp` |
+| RF-11 | `wazuh-manager-conf locate <pointer>...`, the framework's way to mask secrets: one JSON array on standard output, an object `{"pointer", "begin", "end", "line", "column"}` per value found, in the order of the file (`begin`/`end` byte offsets into the UTF-8 text, `end` exclusive; `line`/`column` 1-based, of `begin`, the column in characters), every occurrence of a duplicate key included, `[]` when nothing matches; never prints a value; reads the YAML only — no schema or file checks | `cli/manager-conf.cpp` |
 | RNF-1 | C++17, STATIC, manager only, pugixml + libyaml + rapidjson PRIVATE | `CMakeLists.txt` |
 | RNF-2 | Schema embedded at build time (`generated/embeddedSchema.hpp`) | `CMakeLists.txt` |
 | RNF-3 | Input limits: 1 MiB, depth 16; no DTD/external entities (pugixml has no DTD processing at all). YAML: 1 MiB before parsing, at most 16 collections open at once, checked on each node's start event, keys of at most 256 bytes, at most 100 element-level problems kept (the rest counted) | `src/xmlToJson.hpp`, `src/yamlToJson.hpp` |
@@ -251,7 +252,7 @@ manager_config/
 ├── src/yamlToJson.cpp              # YAML step (libyaml events) and yamlValueRanges()
 ├── src/jsonToYaml.cpp              # the converter's writer and firstDifference()
 ├── src/embeddedSchema.hpp.in       # configure_file() -> <build>/generated/embeddedSchema.hpp
-├── cli/manager-conf.cpp            # bin/wazuh-manager-conf (validate, get, dump, migrate-to-yml)
+├── cli/manager-conf.cpp            # bin/wazuh-manager-conf (validate, get, dump, locate, migrate-to-yml)
 └── tests/
     ├── unit/managerConfig_test.cpp   # target manager_config_utest (with the three files below)
     ├── unit/yamlToJson_test.cpp      # the YAML step: twins, rejections, typing, rules
@@ -328,7 +329,7 @@ The GTest collects `tests/unit/*.cpp` with `file(GLOB)` at configure time: a new
 | `convertToYaml_test.cpp` | the writer (exact text, escapes, quoted keys, refused values, a safe header, `firstDifference`) and the conversion: every valid XML vector round-trips, the converter writes each YAML twin byte for byte, invalid files give `validateAll()`'s errors, no error carries a value |
 | `yamlValueRanges_test.cpp` | every scalar style and collection shape, byte offsets around multi-byte characters, a byte order mark and CRLF, duplicates and non-string keys, escaped and nested pointers — each range also replaced by a mask and the result re-read |
 | `yamlTwins.hpp` | the YAML twins themselves, inline, shared by the YAML test files and `FileLoad.*` |
-| `cli/manager_conf_cli_test.sh` | the CLI: `validate`/`get`/`dump` on YAML (the valid vectors converted by the CLI itself, or inline YAML), the default files (`wazuh-manager.yml`; `wazuh-manager.conf` for `migrate-to-yml`) and the legacy-file hint, `migrate-to-yml` on standard output, with `-o`, `--check` and `--replace` (owner and mode, an existing YAML or backup, an invalid file left untouched, a file system without hard links (a preloaded `link()` shim: nothing changed, the conversion by hand named and working), no temporary file left, no option value in any output), and the XML file the installer still generates, converted and loaded |
+| `cli/manager_conf_cli_test.sh` | the CLI: `validate`/`get`/`dump` on YAML (the valid vectors converted by the CLI itself, or inline YAML), the default files (`wazuh-manager.yml`; `wazuh-manager.conf` for `migrate-to-yml`) and the legacy-file hint, `locate` (ranges that select exactly the values asked for, `[]` for an absent pointer, invalid YAML, a missing file, no pointer), `migrate-to-yml` on standard output, with `-o`, `--check` and `--replace` (owner and mode, an existing YAML or backup, an invalid file left untouched, a file system without hard links (a preloaded `link()` shim: nothing changed, the conversion by hand named and working), no temporary file left, no option value in any output), and the XML file the installer still generates, converted and loaded |
 
 CI runs both on every PR touching `src/shared_modules/manager_config/**` (except this README),
 `src/shared_modules/utils/managerConfDir.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
@@ -341,8 +342,9 @@ installer text-handling suite and the two suites plus a
 coverage report (uploaded, not gated) and an ASAN/UBSAN job that runs the GTest only — the CLI suite
 asserts exact exit codes and an empty stderr, which a sanitizer's reports would break.
 
-The Python framework never parses the file itself: it runs `bin/wazuh-manager-conf dump`/`validate`
-(`framework/wazuh/core/manager_conf.py`).
+The Python framework never parses the file itself: it runs `bin/wazuh-manager-conf dump`/`validate`, and `locate` to
+find the bytes of the secrets it masks (`framework/wazuh/core/manager_conf.py`, `validate` in
+`framework/wazuh/core/manager.py`).
 
 ## Errors
 
@@ -351,6 +353,7 @@ The Python framework never parses the file itself: it runs `bin/wazuh-manager-co
 | file missing, unreadable or larger than 1 MiB | plain message, empty JSON pointer (`configuration file not found: <path>` only when the path does not exist — followed by `; <dir>/wazuh-manager.conf is the previous version's configuration: convert it with '/var/wazuh-manager/bin/wazuh-manager-conf -f <dir>/wazuh-manager.conf migrate-to-yml --replace'` when the missing file is a `wazuh-manager.yml` with that file beside it, which the CLI prints as a second line after `(1239)`; `configuration file cannot be read: <path>: <system error>` for any other access error, a directory included; `… larger than 1048576 bytes: …`). The CLI checks the file itself first and reports a missing one as `(1239): Configuration file not found: '<path>'.` and any other access error as `(1244): Invalid configuration at '/': configuration file cannot be read: <path>: <reason>.`; the C daemons render the loader's message under `(1244)` |
 | malformed XML, raw `&`, `--` in a comment, second root, wrong root | `invalid XML: … (line N)` / specific message with the line, empty JSON pointer |
 | malformed YAML or a construct the file may not use (tag, anchor, alias, merge key, directive other than `%YAML 1.2`, second document, too deep, a key longer than 256 bytes) | `invalid YAML: line L, column C: <reason>`, empty JSON pointer (`(1244): Invalid configuration at '/': …` in the CLI) |
+| `locate` on a file that is not valid YAML, or with no pointer | `(1244): Invalid configuration at '/': invalid YAML: line L, column C: <reason>.` (the document-level error above, never a value), nothing on standard output, exit `1`; a missing or unreadable file as for the other commands; no pointer: `wazuh-manager-conf: 'locate' takes one or more JSON pointers (e.g. /cluster/key)` and the usage, exit `1` |
 | duplicate YAML key, key that is not a string | on the pointer of the duplicate or of its mapping: `duplicate key '<key>' (lines A and B)`, `key '<key>' is not a string; quote it to use it as a name (line N)`; past the first 100 such problems, one entry with an empty pointer: `N more problems in the YAML text are not listed` |
 | conversion of a value that is not valid UTF-8 | `the value is not valid UTF-8, which YAML cannot carry: re-encode the file as UTF-8`, on its pointer |
 | a quoted YAML value or key holding U+0000 (written `\0`, `\x00` or `\u0000`) | `a value may not contain the NUL character (line N)` on its pointer; `a key may not contain the NUL character (line N)` on its mapping |
