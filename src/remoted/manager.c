@@ -700,7 +700,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     FILE *finalfp = NULL;
     char *finalbuf = NULL;
     size_t finalsize = 0;
-    int merged_ok = 1;
+    bool temp_created = false;
     remote_files_group *r_group = NULL;
 
     if ((*_f_time) = OSHash_Create(), (*_f_time) == NULL) {
@@ -776,6 +776,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                     merror("Unable to create merged file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                     return;
                 }
+                temp_created = true;
             } else {
                 if (finalfp = open_memstream(&finalbuf, &finalsize), finalfp == NULL) {
                     merror("Unable to open memory stream due to [(%d)-(%s)].", errno, strerror(errno));
@@ -783,17 +784,16 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                     return;
                 }
             }
-            fprintf(finalfp, "#%s\n", group);
+            if (fprintf(finalfp, "#%s\n", group) < 0) {
+                merror("Unable to write the header of merged file '%s'.", merged);
+                goto merge_failed;
+            }
         }
 
         // Merge ar.conf always
         if (w_stat(DEFAULTAR, &attrib) == 0) {
-            if (create_merged) {
-                if (merged_ok = MergeAppendFile(finalfp, DEFAULTAR, -1), merged_ok == 0) {
-                    fclose(finalfp);
-                    os_free(finalbuf);
-                    return;
-                }
+            if (create_merged && !MergeAppendFile(finalfp, DEFAULTAR, -1)) {
+                goto merge_failed;
             }
             if (!is_multigroup) {
                 ftime_add(_f_time, DEFAULTAR_FILE, attrib.st_mtime);
@@ -802,50 +802,50 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
 
         snprintf(group_path, PATH_MAX + 1, "%s/%s", sharedcfg_dir, group);
 
-        merged_ok = validate_shared_files(group_path, finalfp, _f_time, create_merged, is_multigroup, -1);
-
-        if (create_merged) {
-            if (merged_ok == 0) {
-                fclose(finalfp);
-                os_free(finalbuf);
-                return;
-            }
+        if (!validate_shared_files(group_path, finalfp, _f_time, create_merged, is_multigroup, -1)) {
+            goto merge_failed;
         }
 
         if (create_merged) {
-            fclose(finalfp);
+            int close_result = fclose(finalfp);
+            finalfp = NULL;
+            if (close_result != 0 || (!disk_storage && !finalbuf)) {
+                merror("Unable to finish building merged file '%s'.", merged);
+                goto merge_failed;
+            }
 
             if (disk_storage) {
                 if (OS_MD5_File(merged_tmp, md5sum_tmp, OS_TEXT) != 0) {
                     merror("Accessing file '%s'", merged_tmp);
-                    return;
+                    goto merge_failed;
                 }
-            } else {
-                if (finalbuf) {
-                    OS_MD5_Str(finalbuf, finalsize, md5sum_tmp);
-                }
+            } else if (OS_MD5_Str(finalbuf, finalsize, md5sum_tmp) != 0) {
+                merror("Unable to calculate the checksum of merged file '%s'.", merged);
+                goto merge_failed;
             }
 
             if ((OS_MD5_File(merged, md5sum, OS_TEXT) != 0) || (strcmp(md5sum_tmp, md5sum) != 0)) {
-                if (disk_storage) {
-                    OS_MoveFile(merged_tmp, merged);
-                } else {
-                    if (finalfp = wfopen(merged, "w"), finalfp == NULL) {
-                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged, errno, strerror(errno));
-                        os_free(finalbuf);
-                        return;
+                if (!disk_storage) {
+                    if (finalfp = wfopen(merged_tmp, "w"), finalfp == NULL) {
+                        merror("Unable to create merged file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
+                        goto merge_failed;
                     }
-                    fwrite(finalbuf, finalsize, 1, finalfp);
-                    fclose(finalfp);
-                    os_free(finalbuf);
+                    temp_created = true;
+                    size_t written = fwrite(finalbuf, finalsize, 1, finalfp);
+                    close_result = fclose(finalfp);
+                    finalfp = NULL;
+                    if (written != 1 || close_result != 0) {
+                        merror("Unable to write merged file '%s'.", merged_tmp);
+                        goto merge_failed;
+                    }
                 }
-            } else {
-                if (disk_storage) {
-                    unlink(merged_tmp);
-                } else {
-                    os_free(finalbuf);
+                if (rename_ex(merged_tmp, merged) != 0) {
+                    goto merge_failed;
                 }
+            } else if (disk_storage) {
+                unlink(merged_tmp);
             }
+            os_free(finalbuf);
         }
     }
 
@@ -860,6 +860,16 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     } else if (create_merged) {
         merror("Accessing file '%s'", merged);
     }
+    return;
+
+merge_failed:
+    if (finalfp) {
+        fclose(finalfp);
+    }
+    if (temp_created) {
+        unlink(merged_tmp);
+    }
+    os_free(finalbuf);
 }
 
 /* Generate merged file for multigroups */
