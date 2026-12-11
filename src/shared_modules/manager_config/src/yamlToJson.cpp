@@ -793,6 +793,21 @@ namespace manager_config
         ranges.reserve(marks.size());
         for (const auto& mark : marks)
         {
+            if (mark.start.index == mark.end.index)
+            {
+                // An empty value. Written after a colon it is marked just past the colon (and the spaces after it in
+                // flow style); without one (`? key`, `{key}`) libyaml marks it on the next token, where no value can
+                // be written, so it has no range.
+                std::size_t before = byteOf(mark.start.index);
+                while (before > 0 && (text[before - 1] == ' ' || text[before - 1] == '\t'))
+                {
+                    --before;
+                }
+                if (before == 0 || text[before - 1] != ':')
+                {
+                    continue;
+                }
+            }
             ValueRange range {mark.pointer,
                               byteOf(mark.start.index),
                               byteOf(mark.end.index),
