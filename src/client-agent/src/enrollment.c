@@ -33,9 +33,56 @@ STATIC char *w_enrollment_extract_agent_name(void);
 STATIC int w_enrollment_resolve_ip(const char **ip_value);
 STATIC int w_enrollment_store_key_entry(const char *line);
 STATIC int w_enrollment_load_reenroll_credential(w_enroll_request_t *out);
+/* The credential an /enroll attempt presented, as far as the agent can tell after the fact. */
+typedef enum {
+    W_ENROLL_CREDENTIAL_NONE = 0, /* neither a password nor a token nor a re-enrollment secret */
+    W_ENROLL_CREDENTIAL_PASSWORD, /* the enrollment password file */
+    W_ENROLL_CREDENTIAL_TOKEN,    /* an enrollment token */
+    W_ENROLL_CREDENTIAL_REENROLL, /* this agent's own re-enrollment secret */
+} w_enroll_credential_t;
+
 STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_class,
-                                                            const char *manager_message);
+                                                            const char *manager_message,
+                                                            w_enroll_credential_t credential);
 STATIC int w_enrollment_fallback_credential_exists(void);
+
+/* An hour between two ERRORs for the same refusal (w_enrollment_refusal_is_due()). */
+#define W_ENROLL_REFUSAL_REMINDER_SECONDS 3600
+
+static struct {
+    w_enroll_refusal_t kind;
+    time_t logged;
+} w_enroll_refusal_note;
+static pthread_mutex_t w_enroll_refusal_lock = PTHREAD_MUTEX_INITIALIZER;
+
+bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now) {
+    bool due;
+
+    w_mutex_lock(&w_enroll_refusal_lock);
+    /* A clock that went back counts as an hour gone by rather than holding the reminder off. */
+    due = kind != w_enroll_refusal_note.kind || now < w_enroll_refusal_note.logged ||
+          now - w_enroll_refusal_note.logged >= W_ENROLL_REFUSAL_REMINDER_SECONDS;
+
+    if (due) {
+        w_enroll_refusal_note.kind = kind;
+        w_enroll_refusal_note.logged = now;
+    }
+    w_mutex_unlock(&w_enroll_refusal_lock);
+
+    return due;
+}
+
+void w_enrollment_refusal_reset(void) {
+    w_mutex_lock(&w_enroll_refusal_lock);
+    w_enroll_refusal_note.kind = W_ENROLL_REFUSAL_NONE;
+    w_enroll_refusal_note.logged = 0;
+    w_mutex_unlock(&w_enroll_refusal_lock);
+}
+
+/* The password file an attempt read, for the log lines that name it. */
+static const char *w_enrollment_password_path(void) {
+    return agt->enrollment.authorization_pass_path ? agt->enrollment.authorization_pass_path : AUTHD_PASS;
+}
 
 /* Why the last ambiguous attempt may have been applied without the agent holding its result. */
 typedef enum {
@@ -604,6 +651,7 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
         }
 
         minfo("Valid key received");
+        w_enrollment_refusal_reset();
         return W_ENROLL_OK;
     }
 
@@ -643,8 +691,31 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
     w_enroll_status_t status;
     switch (result->http_code) {
         case 400:
-            merror("Enrollment rejected by the manager: invalid request.%s%s",
-                   manager_message ? " " : "", manager_message ? manager_message : "");
+            if (error.has_numeric_code && authd_code == 9014 && agt->enrollment.groups != NULL &&
+                agt->enrollment.groups[0] != '\0') {
+                /* authd answers 9014 both for a group the manager does not have and for a name it
+                 * does not accept, and names neither, so the agent names the groups it asked for:
+                 * they come from its own configuration. Still retried: creating the group on the
+                 * manager is enough for the next attempt to succeed. A request that named no group
+                 * has nothing to point at and keeps the generic line below. */
+                const char *groups = agt->enrollment.groups;
+
+                /* Says nothing about retrying: wazuh-agent-auth logs this same line and exits, while
+                 * agentd retries and logs each retry at debug level. */
+                if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, time(NULL))) {
+                    merror("Enrollment rejected by the manager: a group in <enrollment><groups> ('%s') "
+                           "does not exist on the manager, or its name is not valid there (%s). Create "
+                           "the group on the manager, or fix <groups> in this agent's configuration.",
+                           groups, manager_message ? manager_message : "code 9014");
+                } else {
+                    mdebug1("Enrollment still rejected by the manager: a group in <enrollment><groups> "
+                            "('%s') does not exist on the manager, or its name is not valid there; "
+                            "retrying.", groups);
+                }
+            } else {
+                merror("Enrollment rejected by the manager: invalid request.%s%s",
+                       manager_message ? " " : "", manager_message ? manager_message : "");
+            }
             status = W_ENROLL_ERR_INVALID_REQUEST;
             break;
         case 401:
@@ -659,7 +730,25 @@ STATIC w_enroll_status_t w_enrollment_handle_answer(const hc_enroll_result_t *re
                        lost_clause, lost == W_ENROLL_LOST_UNANSWERED ? "after the agent gave up" : "when it answered");
                 status = W_ENROLL_ERR_AUTH_RETRY;
             } else {
-                status = w_enrollment_classify_auth_failure(auth_class, manager_message);
+                /* Which credential was refused decides what the log tells the operator to fix.
+                 * Without a kid it was the password file, if one was there to read -- re-read
+                 * now, as the request did. */
+                w_enroll_credential_t credential = W_ENROLL_CREDENTIAL_NONE;
+
+                if (reenroll_kid) {
+                    credential = W_ENROLL_CREDENTIAL_REENROLL;
+                } else if (token_kid) {
+                    credential = W_ENROLL_CREDENTIAL_TOKEN;
+                } else {
+                    char *password = w_enrollment_load_password(agt->enrollment.authorization_pass_path);
+
+                    if (password != NULL) {
+                        credential = W_ENROLL_CREDENTIAL_PASSWORD;
+                        os_free(password);
+                    }
+                }
+
+                status = w_enrollment_classify_auth_failure(auth_class, manager_message, credential);
             }
             break;
         case 403:
@@ -793,11 +882,16 @@ w_enroll_status_t w_enrollment_process_response(const hc_enroll_result_t *result
  *
  * @param auth_class The body's `error.code` as a string, or NULL when it was absent or numeric.
  * @param manager_message The body's `error.message`, or NULL.
+ * @param credential What the refused attempt presented. It only changes the words: which side the
+ *        operator has to fix, and how loud a refusal that is part of a normal recovery is.
  */
 STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_class,
-                                                            const char *manager_message) {
+                                                            const char *manager_message,
+                                                            w_enroll_credential_t credential) {
     const char *detail_sep = manager_message ? ": " : "";
     const char *detail = manager_message ? manager_message : "";
+    const char *paren_open = manager_message ? " (" : "";
+    const char *paren_close = manager_message ? ")" : "";
 
     if (auth_class == NULL) {
         /* Fail-safe, never fail-closed (design §2.9 rule 3): an older manager, an intermediary that
@@ -811,9 +905,21 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
     if (strcmp(auth_class, "unknown_agent") == 0) {
         /* Only reachable from authd's 9026, and only a re-enrollment bearer can provoke it: a
          * password or token enrollment asserts no identity for the manager to fail to find. So the
-         * secret this attempt signed with names an agent the manager no longer has. */
-        merror("The manager does not know the agent this re-enrollment was signed for%s%s. The "
-               "stored re-enrollment secret is no longer usable.", detail_sep, detail);
+         * secret this attempt signed with names an agent the manager no longer has.
+         *
+         * That is the first step of an ordinary recovery, not a failure: an agent removed on the
+         * manager tries its own secret first, is told it is unknown, discards it and enrolls again
+         * with its password or token right after (w_enrollment_apply_policy()). Only a failure of
+         * that next attempt is an error, and it is logged as one. The same answer without a
+         * re-enrollment secret behind it should not happen, and stays an error. */
+        if (credential == W_ENROLL_CREDENTIAL_REENROLL) {
+            mwarn("The manager no longer knows this agent%s%s%s; it was probably removed on the "
+                  "manager. The agent discards its stored re-enrollment credential and enrolls again.",
+                  paren_open, detail, paren_close);
+        } else {
+            merror("The manager does not know the agent this re-enrollment was signed for%s%s. The "
+                   "stored re-enrollment secret is no longer usable.", detail_sep, detail);
+        }
         return W_ENROLL_ERR_IDENTITY_GONE;
     }
 
@@ -827,7 +933,25 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
          * never reaches this function. A 401 here can still be fixed without the agent doing
          * anything -- the manager's own authd.pass corrected to match
          * this endpoint's, or a re-enrollment secret restored on the master -- and an agent that
-         * stopped would not notice. The retry is bounded by the caller's backoff ramp. */
+         * stopped would not notice. The retry is bounded by the caller's backoff ramp.
+         *
+         * With a password the mismatch can be on either side, and the file the operator is most
+         * likely to have got wrong is this agent's own, so the line names it. */
+        if (credential == W_ENROLL_CREDENTIAL_PASSWORD) {
+            const char *path = w_enrollment_password_path();
+
+            if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, time(NULL))) {
+                merror("Enrollment rejected by the manager: the enrollment password in '%s' does not "
+                       "match the manager's%s%s%s. Set the same enrollment password on this agent and "
+                       "on the manager; the agent keeps retrying.",
+                       path, paren_open, detail, paren_close);
+            } else {
+                mdebug1("Enrollment still rejected by the manager: the enrollment password in '%s' "
+                        "does not match the manager's; retrying.", path);
+            }
+            return W_ENROLL_ERR_AUTH_RETRY;
+        }
+
         merror("Enrollment rejected by the manager: the credential's signature was refused%s%s. "
                "This will keep failing until the credential is corrected on the manager; the "
                "agent is keeping the one it has and retrying.", detail_sep, detail);
@@ -836,7 +960,26 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
 
     /* stale_token, token_unknown, enrollment_key_unavailable, invalid_request, and anything this
      * build has not heard of. token_expired and token_revoked never get here: they refuse the
-     * token itself, and w_enrollment_process_response() stops on them first. */
+     * token itself, and w_enrollment_process_response() stops on them first.
+     *
+     * An invalid_request to an attempt that presented nothing at all is the manager saying it
+     * requires a credential: retried, since an operator can still put the password in place, but
+     * an error, since nothing will change until someone does. */
+    if (strcmp(auth_class, "invalid_request") == 0 && credential == W_ENROLL_CREDENTIAL_NONE) {
+        const char *path = w_enrollment_password_path();
+
+        if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_NO_CREDENTIAL, time(NULL))) {
+            merror("Enrollment rejected by the manager: it requires an enrollment password or token, "
+                   "and this agent has neither%s%s%s. Put the manager's enrollment password in '%s', "
+                   "or enroll with an enrollment token; the agent keeps retrying.",
+                   paren_open, detail, paren_close, path);
+        } else {
+            mdebug1("Enrollment still rejected by the manager: it requires an enrollment password or "
+                    "token, and this agent has neither; retrying.");
+        }
+        return W_ENROLL_ERR_AUTH_RETRY;
+    }
+
     minfo("Enrollment rejected by the manager: %s%s%s. Retrying.", auth_class, detail_sep, detail);
     return W_ENROLL_ERR_AUTH_RETRY;
 }

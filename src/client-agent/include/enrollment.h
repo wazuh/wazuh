@@ -24,6 +24,9 @@
 #include "enrollment_status.h" /* w_enroll_status_t, w_enroll_action_t */
 #include "https_client.h"  /* hc_enroll_result_t */
 
+#include <stdbool.h>
+#include <time.h>
+
 /** @brief One built /enroll request, ready for w_https_client_enroll(). */
 typedef struct w_enroll_request_t {
     char *body_json; /**< Heap-allocated JSON body. Freed by w_enroll_request_destroy(). */
@@ -166,6 +169,28 @@ bool w_enrollment_note_outcome_unknown(const hc_enroll_result_t *result, const c
 
 /** @brief Forgets that record. A verdict does it on its own. */
 void w_enrollment_clear_outcome_unknown(void);
+
+/**
+ * @brief Refusals the agent keeps retrying until someone changes the manager or this agent's
+ *        configuration. Each is logged as an ERROR when it starts and then once an hour while it
+ *        lasts; the attempts in between log at debug level, so the retry ramp does not repeat the
+ *        same ERROR every minute.
+ */
+typedef enum {
+    W_ENROLL_REFUSAL_NONE = 0,
+    W_ENROLL_REFUSAL_GROUP,         /* authd 9014: a requested group is unknown or not accepted */
+    W_ENROLL_REFUSAL_PASSWORD,      /* the enrollment password does not match the manager's */
+    W_ENROLL_REFUSAL_NO_CREDENTIAL, /* the manager requires a password or token; there is none */
+} w_enroll_refusal_t;
+
+/**
+ * @brief Whether the refusal @p kind seen at @p now is logged as an ERROR: the first of its run,
+ *        or an hour after the last one. Records it when it is.
+ */
+bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now);
+
+/** @brief Ends the current run of refusals: the next one is logged at once. A stored key does it. */
+void w_enrollment_refusal_reset(void);
 
 /**
  * @brief Parses one /enroll HTTP outcome and, on success, writes client.keys

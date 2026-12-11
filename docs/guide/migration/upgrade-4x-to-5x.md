@@ -157,11 +157,11 @@ Recommended: rename it. The fallback exists so a remote upgrade cannot strand an
 
 #### The groups in the block must exist on the manager
 
-An upgraded agent asks for the groups its `<enrollment>` block names. The manager refuses an enrollment that names a group it does not have, and it refuses the whole request: one unknown group in the list is enough, and the groups that do exist are not applied either. The agent then retries indefinitely without registering, reporting the manager's reason on every attempt:
+An upgraded agent asks for the groups its `<enrollment>` block names. The manager refuses an enrollment that names a group it does not have, and it refuses the whole request: one unknown group in the list is enough, and the groups that do exist are not applied either. The agent then retries indefinitely without registering, reporting the refusal with the groups it asked for when it starts and once an hour while it lasts:
 
 ```console
 INFO: Enrolling as 'agent-01'. Groups: web,db,cache.
-ERROR: Enrollment rejected by the manager: invalid request. Invalid Group(s) Name(s)
+ERROR: Enrollment rejected by the manager: a group in <enrollment><groups> ('web,db,cache') does not exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the group on the manager, or fix <groups> in this agent's configuration.
 ```
 
 with the manager naming the first one it could not find:
@@ -265,7 +265,7 @@ Installing the 5.0.0 package over a 4.14.X agent keeps `client.keys`, `ossec.con
 Two things to plan for when the upgrade is not run by hand on a terminal:
 
 - On a Debian-based host where `/etc/init.d/wazuh-agent` was edited locally, `dpkg -i` stops at a conffile prompt for it (`Configuration file '/etc/init.d/wazuh-agent' ... Package distributor has shipped an updated version`), and without a terminal it waits forever. The 4.14 package deletes that script on systemd hosts and leaves it as shipped elsewhere, so an untouched agent is not asked. In automation, run it as `dpkg -i --force-confold wazuh-agent_5.0.0-*.deb` (or the equivalent apt option) anyway: the local file is kept and the upgrade proceeds.
-- Between unpack and postinst, `/var/ossec/etc/ossec.conf` and `client.keys` on disk are the package placeholders (a template with `MANAGER_IP`, an empty key file). An agent restarted in that window logs `ERROR: (4112): Invalid server address found: 'MANAGER_IP'` and `ERROR: (1215): No client configured. Exiting.` Do not restart the agent until the package manager has finished; if it did finish and the files are still the placeholders, the postinst did not run: complete it with `dpkg --configure wazuh-agent` and the backups under `packages_files/agent_config_files/` are restored. Passing a conffile flag there changes nothing, since those prompts belong to the unpack step, not to configure.
+- Between unpack and postinst, `/var/ossec/etc/ossec.conf` and `client.keys` on disk are the package placeholders (a template with `MANAGER_IP`, an empty key file). An agent restarted in that window logs `ERROR: (4112): Invalid server address found: 'MANAGER_IP'` and `ERROR: (1215): Invalid agent configuration (see the error above). Exiting.` Do not restart the agent until the package manager has finished; if it did finish and the files are still the placeholders, the postinst did not run: complete it with `dpkg --configure wazuh-agent` and the backups under `packages_files/agent_config_files/` are restored. Passing a conffile flag there changes nothing, since those prompts belong to the unpack step, not to configure.
 
 A package upgrade supplies no CA and checks nothing: the manager pushes its `root-ca.pem` only on the remote-upgrade path (see [Trust anchor delivery](remote-agent-upgrade.md#trust-anchor-delivery-to-legacy-agents)), and the pre-install gate described under [Certificate trust check](#certificate-trust-check) belongs to the WPK installer, which does not run here.
 

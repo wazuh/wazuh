@@ -75,7 +75,7 @@
 #define PID_ERROR       "(1212): Unable to create PID file."
 #define DENYIP_WARN     "(1213): Message from '%s' not allowed. Cannot find the ID of the agent."
 #define MSG_ERROR       "(1214): Problem receiving message from '%s'."
-#define CLIENT_ERROR    "(1215): No client configured. Exiting."
+#define CLIENT_ERROR    "(1215): Invalid agent configuration (see the error above). Exiting."
 #define CONNS_ERROR     "(1216): Unable to connect to '[%s]:%d/%s': '%s'."
 #define SEC_ERROR       "(1217): Error creating encrypted message."
 #define SEND_ERROR      "(1218): Unable to send message to '%s': %s"
@@ -538,6 +538,9 @@
 #define WAITING_MSG     "Process locked due to agent is offline. Waiting for connection..."
 #define WAITING_FREE    "Agent is now online. Process unlocked, continuing..."
 #define SERVER_UNAV     "Manager unreachable. Pausing module event production."
+#define SERVER_CRED_REJECTED    "Manager rejects this agent's credential. Pausing module event production."
+#define SERVER_VERSION_REJECTED "Manager rejects this agent's version. Pausing module event production."
+#define SERVER_FORBIDDEN        "Manager refuses this agent's connections (HTTP 403). Pausing module event production."
 #define SERVER_UP       "Manager reachable again. Resuming module event production."
 #define LOCK_RES        "Agent auto-restart locked for %ld seconds."
 

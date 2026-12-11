@@ -182,6 +182,14 @@ class ControlStream final
         /// Same lifecycle as m_lastCurlError: overwritten every step, success
         /// included, always before the outcome reaches updateProducerPause().
         bool m_lastCertVerificationFailed {false};
+        /// The last /control attempt's HTTP status, 0 when nothing answered. Same
+        /// lifecycle as m_lastCurlError. Read only to tell a 403 apart from the other
+        /// answers that share OutcomeClass::ServerError.
+        long m_lastHttpCode {0};
+        /// The last /control attempt's 403 "error" text, sanitized (forbiddenDetail());
+        /// empty for any other answer, and for a 403 whose body has none. Same lifecycle
+        /// as m_lastCurlError.
+        std::string m_lastForbiddenDetail;
         const LogFn m_logFn {HTTPS_CLIENT_LOGTAG};
 
         /// SHA-256 of the exact startup-response bytes (the local settings
@@ -233,6 +241,18 @@ class ControlStream final
         /// First-emits-then-one-per-window for the cert-verification-failure report;
         /// reset() on recovery (see m_certVerificationReported).
         LogRateLimiter m_certVerificationLimiter;
+
+        /// Same footing as m_certVerificationReported, for /control answered HTTP 403: the
+        /// manager refuses this agent's connections, which nothing on the agent's side clears
+        /// by itself, and which every stream hits alike. Reported from the first occurrence,
+        /// independently of the pause; cleared by a success, which is also when the recovery
+        /// line is logged.
+        bool m_forbiddenReported {false};
+        /// First-emits-then-one-per-window for the 403 report. An hour rather than the cert
+        /// limiter's 90 s: the refusal lasts until someone changes the agent's certificate or
+        /// the manager's configuration, and by then the producer pause it leads to has already
+        /// put a line of its own in the log -- a reminder every 90 s would only bury it.
+        LogRateLimiter m_forbiddenLimiter;
 
         /// Set from Effects::resetCadence; see consumeFastFollowup().
         bool m_fastFollowup {false};

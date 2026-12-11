@@ -1250,7 +1250,7 @@ static void test_reenroll_thread_succeeds_on_first_attempt(void **state)
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 
@@ -1278,7 +1278,7 @@ static void test_reenroll_thread_reloads_a_copied_identity(void **state)
                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 
@@ -1330,7 +1330,7 @@ static void test_reenroll_thread_retries_with_backoff_then_succeeds(void **state
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 }
@@ -1368,7 +1368,7 @@ static void test_reenroll_thread_backoff_follows_the_resolved_ramp(void **state)
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 }
@@ -1398,7 +1398,7 @@ static void test_reenroll_thread_logs_error_when_new_key_fails_validation(void *
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, false);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
     expect_string(__wrap__merror, formatted_msg,
                   "https_client: re-enrolled, but the new identity failed validation; traffic stays paused.");
 
@@ -1530,8 +1530,9 @@ static void test_registered_state_twice_clears_wait_file_each_time(void **state)
 }
 
 /* on_producer_pause: the confirmed-disconnect pause. Both directions move the
- * lock and the .state status together; the two pause cases below differ only in
- * whether the module handed over a transport reason to name. */
+ * lock and the .state status together; the pause cases below differ in the
+ * cause the module names, which picks the line, and in whether it handed over
+ * a reason to quote. */
 static void test_producer_pause_with_a_reason_names_the_cause(void **state)
 {
     (void)state;
@@ -1544,15 +1545,15 @@ static void test_producer_pause_with_a_reason_names_the_cause(void **state)
     expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
     expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
 
-    g_captured_callbacks.on_producer_pause(true, "(60) SSL peer certificate or SSH remote key was not OK",
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_UNREACHABLE,
+                                          "(60) SSL peer certificate or SSH remote key was not OK",
                                           g_captured_callbacks.user_data);
 
     expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
     w_https_client_stop();
 }
 
-/* The reason is empty whenever the module has nothing to add -- a pause armed by
- * an answered rejection rather than a transport failure. */
+/* The reason is empty whenever the module has nothing to add. */
 static void test_producer_pause_without_a_reason_logs_the_bare_message(void **state)
 {
     (void)state;
@@ -1563,7 +1564,64 @@ static void test_producer_pause_without_a_reason_logs_the_bare_message(void **st
     expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
     expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
 
-    g_captured_callbacks.on_producer_pause(true, "", g_captured_callbacks.user_data);
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_UNREACHABLE, "", g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* A manager that answers and refuses is not unreachable: each answered refusal
+ * gets its own line, and still arms the same lock and .state status. */
+static void test_producer_pause_for_a_rejected_credential_does_not_say_unreachable(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Manager rejects this agent's credential. Pausing module event production.");
+    expect_function_call(__wrap_os_setwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
+
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_CREDENTIAL_REJECTED, "", g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+static void test_producer_pause_for_a_rejected_version_does_not_say_unreachable(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Manager rejects this agent's version. Pausing module event production.");
+    expect_function_call(__wrap_os_setwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
+
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_VERSION_REJECTED, "", g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* The 403 refusal names itself and quotes the manager's reason, and moves the
+ * .state status off "connected" like any other pause. */
+static void test_producer_pause_for_a_forbidden_connection_names_the_refusal(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Manager refuses this agent's connections (HTTP 403). Pausing module event production. "
+                  "Reason: Client certificate does not match the peer address");
+    expect_function_call(__wrap_os_setwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
+
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_FORBIDDEN, "Client certificate does not match the peer address",
+                                          g_captured_callbacks.user_data);
 
     expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
     w_https_client_stop();
@@ -1581,7 +1639,7 @@ static void test_producer_pause_release_clears_the_lock_and_reports_connected(vo
     expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
     expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_ACTIVE);
 
-    g_captured_callbacks.on_producer_pause(false, "", g_captured_callbacks.user_data);
+    g_captured_callbacks.on_producer_pause(false, HC_PAUSE_NONE, "", g_captured_callbacks.user_data);
 
     expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
     w_https_client_stop();
@@ -3611,6 +3669,9 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_sync_response_just_under_the_frame_limit_is_relayed_whole, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_producer_pause_with_a_reason_names_the_cause, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_producer_pause_without_a_reason_logs_the_bare_message, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_producer_pause_for_a_rejected_credential_does_not_say_unreachable, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_producer_pause_for_a_rejected_version_does_not_say_unreachable, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_producer_pause_for_a_forbidden_connection_names_the_refusal, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_producer_pause_release_clears_the_lock_and_reports_connected, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_starting_state_maps_to_pending, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_stopped_state_maps_to_nactive, setup_test, teardown_test),

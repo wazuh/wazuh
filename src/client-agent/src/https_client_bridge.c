@@ -242,7 +242,7 @@ void *bridge_reenroll_thread(void *arg)
         return NULL;
     }
 
-    minfo("https_client: re-enrollment succeeded; reloading the signing identity.");
+    minfo("https_client: re-enrollment succeeded; the agent now uses its new key.");
     /* #38465: /enroll can hand back a different numeric id along with the new
      * key (the manager is expected to preserve it for an already-known
      * identity, but the module must not assume that -- signing with a stale
@@ -1777,15 +1777,35 @@ static bool bridge_create_and_start(const hc_config_t *config, const hc_callback
     return true;
 }
 
-static void bridge_on_producer_pause(bool paused, const char *reason, void *user_data)
+/* The pause line for each cause: only HC_PAUSE_UNREACHABLE means the manager
+ * did not answer, so the answered refusals must not be logged as "unreachable". */
+static const char *bridge_pause_message(hc_pause_cause_t cause)
+{
+    switch (cause) {
+    case HC_PAUSE_CREDENTIAL_REJECTED:
+        return SERVER_CRED_REJECTED;
+    case HC_PAUSE_VERSION_REJECTED:
+        return SERVER_VERSION_REJECTED;
+    case HC_PAUSE_FORBIDDEN:
+        return SERVER_FORBIDDEN;
+    case HC_PAUSE_UNREACHABLE:
+    case HC_PAUSE_NONE:
+    default:
+        return SERVER_UNAV;
+    }
+}
+
+static void bridge_on_producer_pause(bool paused, hc_pause_cause_t cause, const char *reason, void *user_data)
 {
     (void)user_data;
 
     if (paused) {
+        const char *message = bridge_pause_message(cause);
+
         if (reason && *reason) {
-            mwarn(SERVER_UNAV " Reason: %s", reason);
+            mwarn("%s Reason: %s", message, reason);
         } else {
-            mwarn(SERVER_UNAV);
+            mwarn("%s", message);
         }
         os_setwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);

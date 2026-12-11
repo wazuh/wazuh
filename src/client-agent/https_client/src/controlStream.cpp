@@ -17,6 +17,9 @@
 
 #include "external/nlohmann/json.hpp"
 
+#include <cstddef>
+#include <string_view>
+
 namespace
 {
     HttpRequestSpec controlSpec(const std::string& body, uint32_t timeoutMs)
@@ -41,6 +44,53 @@ namespace
         }
 
         return it->is_string() ? it->get<std::string>() : it->dump();
+    }
+
+    /// The manager's transport answers a connection it refuses under
+    /// verification_mode "full" with exactly this "error" text, on every route.
+    constexpr std::string_view FORBIDDEN_PEER_ADDRESS_MISMATCH {"Client certificate does not match the peer address"};
+
+    /// Longest part of a 403's "error" text the log quotes.
+    constexpr std::size_t FORBIDDEN_DETAIL_MAX {200};
+
+    /// The "error" string of a 403 body, as the log may show it: at most FORBIDDEN_DETAIL_MAX
+    /// bytes, each byte outside printable ASCII as \xHH, "..." when cut. Empty when the body is
+    /// not a JSON object with a string "error" -- a proxy's HTML page, say. The manager's
+    /// certificate was verified, but the 403 can still come from a proxy in between, whose
+    /// body is arbitrary, so it is never quoted raw.
+    std::string forbiddenDetail(const std::string& body)
+    {
+        const auto parsed = nlohmann::json::parse(body, nullptr, false);
+
+        if (parsed.is_discarded() || !parsed.is_object())
+        {
+            return {};
+        }
+
+        const auto it = parsed.find("error");
+
+        if (it == parsed.end() || !it->is_string())
+        {
+            return {};
+        }
+
+        static constexpr char HEX[] = "0123456789abcdef";
+        const std::string_view value = it->get_ref<const std::string&>();
+        std::string shown;
+
+        for (const unsigned char byte : value.substr(0, FORBIDDEN_DETAIL_MAX))
+        {
+            if (byte >= 0x20 && byte < 0x7f)
+            {
+                shown += static_cast<char>(byte);
+            }
+            else
+            {
+                shown += {'\\', 'x', HEX[byte >> 4], HEX[byte & 0x0f]};
+            }
+        }
+
+        return value.size() > FORBIDDEN_DETAIL_MAX ? shown + "..." : shown;
     }
 
     /// The agent's groups, comma-joined in the exact order the manager reports them
@@ -176,6 +226,7 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
     , m_rescanRequester(config, performer, signer, clock, random, authGate, compressionGate, vdOffsetStore)
     , m_collectHost(std::move(collectHost))
     , m_certVerificationLimiter(clock)
+    , m_forbiddenLimiter(clock, std::chrono::hours {1})
 {
 }
 
@@ -523,9 +574,14 @@ void ControlStream::maybeAdoptCaPublication(std::optional<std::int64_t> advertis
     // Logged on the observation that arms the refresh, not on every notify that raises the
     // target: at the keepalive cadence the latter would be a line every ten seconds for as long
     // as a rotation is in flight.
-    LOGFN_INFO(m_logFn, "Manager advertises CA bundle publication %lld; the agent holds %lld. A refresh is due.",
-               static_cast<long long>(m_caPublication.pending()),
-               static_cast<long long>(m_caPublication.local()));
+    // Plain words for the operator; the two versions stay at the end for whoever has to compare
+    // them with the manager's, and "none" stands for CA_PUBLICATION_UNKNOWN rather than a -1.
+    const std::int64_t local = m_caPublication.local();
+    const std::string localVersion = (local == CA_PUBLICATION_UNKNOWN) ? std::string("none")
+                                     : std::to_string(static_cast<long long>(local));
+    LOGFN_INFO(m_logFn, "The manager has a newer CA bundle than this agent; downloading it (manager's "
+               "version %lld, this agent's %s).",
+               static_cast<long long>(m_caPublication.pending()), localVersion.c_str());
 }
 
 void ControlStream::maybeRequestVdRescan(uint64_t offset, Waiter& waiter)
@@ -673,13 +729,22 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
                        "the TLS verification failure is cleared.");
         }
 
+        // Pairs with the 403 WARNING below, on the same reasoning.
+        if (m_forbiddenReported)
+        {
+            m_forbiddenReported = false;
+            m_forbiddenLimiter.reset();
+            LOGFN_INFO(m_logFn, "The manager is accepting this agent's connections again; the HTTP 403 "
+                       "refusal is cleared.");
+        }
+
         if (m_producersPaused)
         {
             m_producersPaused = false;
             // Debug: the consumer emits the operator-facing line, so logging
             // louder here would double every transition.
             LOGFN_DEBUG1(m_logFn, "/control deliverable again; releasing the producer pause.");
-            m_sink.onProducerPause(false, {}); // Nothing failed: no 'reason' to carry.
+            m_sink.onProducerPause(false, HC_PAUSE_NONE, {}); // Nothing failed: no cause or reason.
         }
 
         return;
@@ -724,6 +789,47 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
         }
     }
 
+    // A 403 shares OutcomeClass::ServerError with the 5xx answers, which clear on their own; told
+    // apart here by the status the attempt actually got, without reclassifying it, since every
+    // other stream and the retry policy rely on ServerError being kept and retried. On /control
+    // the manager's own handlers never answer 403: only its transport does, when it refuses the
+    // connection itself (verification_mode "full" and a client certificate that does not list the
+    // address the agent connects from), on every route -- events, keepalives and syncs alike. A
+    // proxy in between can answer 403 too. Either way the agent's traffic is refused until
+    // someone changes something, so it is reported from its first occurrence, on the same
+    // "before the pause bookkeeping, independent of it" footing as the blocks above, and it also
+    // counts toward the producer pause below.
+    const bool forbidden = outcome == OutcomeClass::ServerError && m_lastHttpCode == 403;
+
+    if (forbidden)
+    {
+        const auto decision = m_forbiddenLimiter.record();
+        m_forbiddenReported = true;
+
+        if (decision)
+        {
+            const std::string url = m_config.baseUrl() + prefixedTarget(m_config.serverEndpoint, "/control");
+
+            if (m_lastForbiddenDetail == FORBIDDEN_PEER_ADDRESS_MISMATCH)
+            {
+                LOGFN_WARN(m_logFn, "The manager at '%s' refuses this agent's connections (HTTP 403: %s). The "
+                           "manager verifies client certificates with verification_mode 'full', so this "
+                           "agent's client certificate must list, as an IP address in its Subject "
+                           "Alternative Name, the address the manager sees it connect from (behind a "
+                           "proxy, the proxy's). Events are kept and retried.%s",
+                           url.c_str(), m_lastForbiddenDetail.c_str(),
+                           m_forbiddenLimiter.suppressedNote(decision).c_str());
+            }
+            else
+            {
+                LOGFN_WARN(m_logFn, "The manager at '%s', or a proxy in between, refuses this agent's "
+                           "connections (HTTP 403%s%s). Events are kept and retried.%s",
+                           url.c_str(), m_lastForbiddenDetail.empty() ? "" : ": ",
+                           m_lastForbiddenDetail.c_str(), m_forbiddenLimiter.suppressedNote(decision).c_str());
+            }
+        }
+    }
+
     // Undeliverable with nothing already in motion to change it. AuthFail only surfaces once the
     // timestamp-corrected retry has also failed, so the manager is refusing this credential and
     // nothing the stream can do by itself will change that; VersionRejected needs one side
@@ -733,10 +839,14 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     // channel that is refusing everything. What the class decides is whether the identity is
     // thrown away (eventFor()), not whether the data is flowing. Excluded: answers that clear on
     // their own (5xx, 429/503, 413), a plain 400, and a 404 -- which does not clear on its own but
-    // is left to the buffer's own cap rather than the producer lock.
+    // is left to the buffer's own cap rather than the producer lock. A 403 is in: unlike the 404,
+    // which a manager older than the agent can answer for a route it does not serve yet, it is a
+    // refusal the manager made on purpose and keeps making until its configuration or the
+    // agent's certificate changes.
     const bool blocksDelivery = outcome == OutcomeClass::Unreachable ||
                                 outcome == OutcomeClass::AuthFail ||
-                                outcome == OutcomeClass::VersionRejected;
+                                outcome == OutcomeClass::VersionRejected ||
+                                forbidden;
 
     if (!blocksDelivery)
     {
@@ -757,9 +867,13 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     // Only Unreachable has a transport reason behind it: the others mean the
     // manager answered, so a stored curl error there is from an earlier and
     // unrelated incident -- and the auth-gate path reaches here having sent
-    // nothing at all.
-    const std::string reason = (outcome == OutcomeClass::Unreachable)
-                               ? m_lastCurlError
+    // nothing at all. A 403 carries the manager's own words instead.
+    const hc_pause_cause_t cause = forbidden ? HC_PAUSE_FORBIDDEN
+                                   : outcome == OutcomeClass::Unreachable ? HC_PAUSE_UNREACHABLE
+                                   : outcome == OutcomeClass::AuthFail ? HC_PAUSE_CREDENTIAL_REJECTED
+                                   : HC_PAUSE_VERSION_REJECTED;
+    const std::string reason = (cause == HC_PAUSE_UNREACHABLE) ? m_lastCurlError
+                               : (cause == HC_PAUSE_FORBIDDEN) ? m_lastForbiddenDetail
                                : std::string();
 
     if (++m_undeliverableStreak < m_config.producerPauseThreshold)
@@ -776,7 +890,7 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     LOGFN_DEBUG1(m_logFn, "/control undeliverable (%s) (%u/%u); pausing event production%s.",
                  outcomeName(outcome), m_undeliverableStreak,
                  m_config.producerPauseThreshold, transportReason(reason).c_str());
-    m_sink.onProducerPause(true, reason);
+    m_sink.onProducerPause(true, cause, reason);
 }
 
 void ControlStream::dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& waiter)
@@ -888,6 +1002,8 @@ void ControlStream::updateConnectionInfo(const HttpResponse& response)
     // from an earlier incident.
     m_lastCurlError = response.curlError;
     m_lastCertVerificationFailed = isCertificateVerificationFailure(response);
+    m_lastHttpCode = response.httpCode;
+    m_lastForbiddenDetail = (response.httpCode == 403) ? forbiddenDetail(response.body) : std::string();
 }
 
 ControlStateMachine::Event ControlStream::eventFor(OutcomeClass outcome)

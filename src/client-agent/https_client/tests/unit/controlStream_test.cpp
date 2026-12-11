@@ -16,6 +16,7 @@
 #include "jwtSigner.hpp"
 #include "mockCallbackSink.hpp"
 #include "mockHttpPerformer.hpp"
+#include "moduleLogCapture.hpp"
 
 #include "external/nlohmann/json.hpp"
 
@@ -1293,7 +1294,7 @@ TEST_F(ControlStreamTest, ASingleUnreachableStepDoesNotPauseProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Timeout, 0)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
     m_waiter.script({true, true, true});
 
     m_stream.step(m_waiter); // Startup.
@@ -1330,13 +1331,13 @@ TEST_F(ControlStreamTest, ThresholdPausesOnceAndRecoveryReleasesWithoutAStateCha
 
     ::testing::InSequence sequence;
     EXPECT_CALL(m_sink, onStateChange(HC_STATE_REGISTERED)).Times(1);
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         resumes++;
     }));
@@ -1367,7 +1368,7 @@ TEST_F(ControlStreamTest, SelfClearingFailuresNeverPauseProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Ok, 500)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
     m_waiter.script({true, true, true, true, true, true, true, true, true});
 
     m_stream.step(m_waiter); // Startup.
@@ -1384,8 +1385,8 @@ TEST_F(ControlStreamTest, VersionRejectionPausesProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Ok, 409)));
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1);
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_VERSION_REJECTED, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup accepted.
     m_stream.step(m_waiter); // 409: 1/2.
@@ -1403,8 +1404,8 @@ TEST_F(ControlStreamTest, PauseCarriesTheTransportReasonToTheConsumer)
     .WillRepeatedly(Return(response(TransportStatus::TlsFail, 0, {}, {}, curlError)));
 
     std::string reported;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string & reason)
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_UNREACHABLE, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & reason)
     {
         reported = reason;
     }));
@@ -1437,8 +1438,8 @@ TEST_F(ControlStreamTest, CertVerificationFailureStillPausesProducersAfterThresh
     .WillRepeatedly(Return(certFailure));
 
     std::string reported;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string & reason)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & reason)
     {
         reported = reason;
     }));
@@ -1484,13 +1485,13 @@ TEST_F(ControlStreamTest, CertVerificationFailureRecoveryStillResumesProducers)
     int resumes = 0;
 
     ::testing::InSequence sequence;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         resumes++;
     }));
@@ -1522,8 +1523,8 @@ TEST_F(ControlStreamTest, PauseFromAnAnsweredRejectionCarriesNoTransportReason)
     .WillRepeatedly(Return(response(TransportStatus::Ok, 409, {}, {}, "(7) Couldn't connect")));
 
     std::string reported {"unset"};
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string & reason)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & reason)
     {
         reported = reason;
     }));
@@ -1544,12 +1545,230 @@ TEST_F(ControlStreamTest, RouteNotFoundNeverPausesProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Ok, 404)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup accepted.
     m_stream.step(m_waiter);
     m_stream.step(m_waiter);
     m_stream.step(m_waiter); // Well past producer_pause_threshold, still no pause.
+}
+
+/* A 403 on /control: what the manager's transport answers on every route when it refuses the
+ * connection itself (verification_mode "full", client certificate without the peer's address).
+ * These tests read the module's own log lines, so they record it for their duration. */
+class ControlStreamForbiddenTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+
+        static HttpResponse forbidden(const std::string& body = MANAGER_FORBIDDEN_BODY)
+        {
+            return response(TransportStatus::Ok, 403, body);
+        }
+
+        static constexpr const char* MANAGER_FORBIDDEN_BODY =
+            R"({"error":"Client certificate does not match the peer address","code":403})";
+        static constexpr const char* MANAGER_FORBIDDEN_WARNING =
+            "refuses this agent's connections (HTTP 403: Client certificate does not match the peer address)";
+        static constexpr const char* FORBIDDEN_RECOVERY = "accepting this agent's connections again";
+};
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenIsReportedAtOnceThenPausesProducersWithItsCause)
+{
+    // The silence this replaces: a 403 is ServerError, retried and kept like a 5xx, and it
+    // neither logged anything nor touched the producer pause, so the agent looked connected.
+    // ServerError is retryable, so each failing step spends four attempts and three waiter
+    // answers.
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden()));
+
+    int pauses = 0;
+    hc_pause_cause_t cause = HC_PAUSE_NONE;
+    std::string reason {"unset"};
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t pauseCause, const std::string & pauseReason)
+    {
+        pauses++;
+        cause = pauseCause;
+        reason = pauseReason;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+
+    m_stream.step(m_waiter); // 403: reported now, not after the threshold; 1/2.
+    const auto warnings = loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING);
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_NE(std::string::npos, warnings.front().find("verification_mode 'full'"));
+    EXPECT_NE(std::string::npos, warnings.front().find("Events are kept and retried."));
+    EXPECT_EQ(0, pauses);
+
+    m_stream.step(m_waiter); // 2/2 -> pause, as for an unreachable manager.
+    EXPECT_EQ(1, pauses);
+    EXPECT_EQ(HC_PAUSE_FORBIDDEN, cause);
+    EXPECT_EQ("Client certificate does not match the peer address", reason);
+
+    m_stream.step(m_waiter); // Still refused: no second pause, and no second line in the window.
+    EXPECT_EQ(1, pauses);
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenBeforeRegistrationIsReportedAndPausesToo)
+{
+    // An agent that starts against a manager already refusing it never gets its Startup
+    // accepted, so it stays STARTING; that must not keep the refusal out of the log either.
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Return(forbidden()));
+    EXPECT_CALL(m_sink, onStateChange(_)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    m_waiter.script({true, true, true, true, true, true});
+
+    EXPECT_FALSE(m_stream.step(m_waiter)); // Startup refused: 1/2.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+
+    EXPECT_FALSE(m_stream.step(m_waiter)); // 2/2 -> pause.
+}
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenIsRemindedOncePerHourWithWhatWasSuppressed)
+{
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden()));
+    // Four refused steps, three waiter answers each.
+    m_waiter.script({true, true, true, true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter); // Reported.
+    m_stream.step(m_waiter); // Inside the window: counted, not logged.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+
+    m_clock.advance(std::chrono::minutes {59});
+    m_stream.step(m_waiter); // Still inside it.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+
+    m_clock.advance(std::chrono::minutes {1});
+    m_stream.step(m_waiter); // An hour after the first line: the reminder.
+    const auto warnings = loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING);
+    ASSERT_EQ(2u, warnings.size());
+    EXPECT_NE(std::string::npos, warnings.back().find("(2 more suppressed in the last 3600s)"));
+}
+
+TEST_F(ControlStreamForbiddenTest, RecoveryFromForbiddenIsLoggedAndReleasesThePause)
+{
+    // Attempt 1 is the Startup, 2-9 two refused steps of four attempts, 10 the Notify that gets
+    // through, 11 onwards a fresh refusal -- which must be reported at once again, not swallowed
+    // by the window the first incident opened.
+    int attempt = 0;
+    EXPECT_CALL(m_performer, perform(_))
+    .WillRepeatedly(Invoke(
+                        [&](const HttpRequestSpec&)
+    {
+        attempt++;
+        return (attempt == 1 || attempt == 10) ? response(TransportStatus::Ok, 200, "{}") : forbidden();
+    }));
+
+    ::testing::InSequence sequence;
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, HC_PAUSE_NONE, std::string())).Times(1);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter); // 1/2, reported.
+    m_stream.step(m_waiter); // 2/2 -> pause.
+    EXPECT_TRUE(loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).empty());
+
+    m_stream.step(m_waiter); // Accepted again: released, and said so.
+    EXPECT_EQ(1u, loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).size());
+
+    m_stream.step(m_waiter); // Refused again: a new incident, reported straight away.
+    EXPECT_EQ(2u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+    EXPECT_EQ(1u, loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenWithoutAReadableReasonBlamesTheManagerOrAProxy)
+{
+    // A proxy's own 403 page is not the manager's JSON: nothing of it is quoted, and the
+    // verification_mode advice, which only fits the manager's own refusal, is left out.
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden("<html><body>403 Forbidden</body></html>")));
+
+    std::string reason {"unset"};
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & pauseReason)
+    {
+        reason = pauseReason;
+    }));
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+
+    const auto warnings = loggedAt(WARNING_LEVEL, "or a proxy in between, refuses this agent's connections "
+                                   "(HTTP 403). Events are kept and retried.");
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_EQ(std::string::npos, warnings.front().find("verification_mode"));
+    EXPECT_EQ(std::string::npos, warnings.front().find("<html>"));
+    EXPECT_TRUE(reason.empty());
+}
+
+TEST_F(ControlStreamForbiddenTest, AnotherForbiddenReasonIsQuotedSanitizedAndCut)
+{
+    // Whatever answered may put terminal escapes or a whole page into "error": control bytes
+    // are shown escaped and the text is cut, both in the line and in the pause's reason.
+    const std::string longTail(300, 'x');
+    const std::string body = R"({"error":"denied\u001b[2J)" + longTail + R"(","code":403})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden(body)));
+
+    std::string reason;
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & pauseReason)
+    {
+        reason = pauseReason;
+    }));
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+
+    const auto warnings = loggedAt(WARNING_LEVEL, "or a proxy in between, refuses this agent's connections "
+                                   "(HTTP 403: denied\\x1b[2J");
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_EQ(std::string::npos, warnings.front().find('\x1b'));
+
+    // 200 bytes of "error" ("denied" + ESC + "[2J" + 190 x), the ESC shown as four characters.
+    EXPECT_EQ("denied\\x1b[2J" + std::string(190, 'x') + "...", reason);
+}
+
+TEST_F(ControlStreamForbiddenTest, AServerErrorThatIsNotAForbiddenStaysSilentAndNeverPauses)
+{
+    // The 403 is told apart by its status alone: the 5xx sharing its class keep clearing on
+    // their own, unreported and without the producer lock.
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 500, MANAGER_FORBIDDEN_BODY)));
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+
+    EXPECT_TRUE(loggedAt(WARNING_LEVEL, "HTTP 403").empty());
 }
 
 TEST_F(ControlStreamTest, LatchedAuthFailurePausesProducersAcrossGatedCycles)
@@ -1565,12 +1784,12 @@ TEST_F(ControlStreamTest, LatchedAuthFailurePausesProducersAcrossGatedCycles)
     // is the whole claim: without counting gated cycles the streak would freeze
     // at 1 and never arm, and a total of one would not distinguish the two.
     int pauses = 0;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_CREDENTIAL_REJECTED, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup accepted.
 
@@ -1602,9 +1821,9 @@ TEST_F(ControlStreamTest, ANewKeyClearsTheAuthPauseAndResumesProducers)
     int resumes = 0;
 
     ::testing::InSequence sequence;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1);
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         resumes++;
     }));
@@ -1629,7 +1848,7 @@ TEST_F(ControlStreamTest, AnInterruptedAttemptIsNotAConfirmedDisconnect)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Timeout, 0)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup.
     m_stream.step(m_waiter); // Interrupted.
@@ -1651,12 +1870,12 @@ TEST_F(ControlStreamTest, AFailingShutdownDoesNotCountTowardTheThreshold)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Timeout, 0)));
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
     m_waiter.script({true, true, true, true, true, true});
 
     m_stream.step(m_waiter);      // Startup accepted.
@@ -1683,6 +1902,57 @@ TEST_F(ControlStreamTest, NotifyWithAHigherCaGenerationArmsARefresh)
 
     EXPECT_EQ(1789000012, m_caPublication.pending());
     EXPECT_EQ(1789000010, m_caPublication.local()); // Nothing is installed by observing.
+}
+
+/* What the agent logs when a Notify arms a CA refresh. */
+class ControlStreamCaLogTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+
+        void armRefresh()
+        {
+            const std::string notify = R"({"status":"ok","ca_generation":1789000012})";
+            EXPECT_CALL(m_performer, perform(_))
+            .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+            .WillOnce(Return(response(TransportStatus::Ok, 200, notify)))
+            .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+
+            m_stream.step(m_waiter); // Startup.
+            m_stream.step(m_waiter); // Notify.
+        }
+};
+
+TEST_F(ControlStreamCaLogTest, ArmedRefreshIsLoggedInPlainWordsWithBothVersions)
+{
+    armRefresh();
+
+    const auto lines = loggedAt(INFO_LEVEL, "newer CA bundle");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("The manager has a newer CA bundle than this agent; downloading it (manager's version 1789000012, "
+              "this agent's 1789000010).",
+              lines[0]);
+}
+
+/* An agent that records no publication says "none", not the -1 that stands for it internally. */
+TEST_F(ControlStreamCaLogTest, ArmedRefreshWithoutALocalPublicationSaysNone)
+{
+    m_caPublication.setLocal(CA_PUBLICATION_UNKNOWN);
+    armRefresh();
+
+    const auto lines = loggedAt(INFO_LEVEL, "newer CA bundle");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("The manager has a newer CA bundle than this agent; downloading it (manager's version 1789000012, "
+              "this agent's none).",
+              lines[0]);
 }
 
 TEST_F(ControlStreamTest, NotifyWithALowerCaGenerationIsIgnored)

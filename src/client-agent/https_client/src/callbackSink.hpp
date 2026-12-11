@@ -55,11 +55,11 @@ class ICallbackSink
         virtual void onSyncResponse(const std::string& sessionId, int result, const std::string& body) = 0;
         virtual void onStateChange(hc_conn_state_t state) = 0;
         virtual void onBufferLevel(hc_buffer_level_t level) = 0;
-        /// /control is confirmed unreachable (true) or reachable again (false);
+        /// /control is confirmed undeliverable (true) or deliverable again (false);
         /// the core arms/disarms its producer lock. Emitted on transitions only.
-        /// reason carries the transport-level cause for the consumer's own log
-        /// line, empty when there is none to add.
-        virtual void onProducerPause(bool paused, const std::string& reason) = 0;
+        /// cause says why (HC_PAUSE_NONE on release); reason carries its detail
+        /// for the consumer's own log line, empty when there is none to add.
+        virtual void onProducerPause(bool paused, hc_pause_cause_t cause, const std::string& reason) = 0;
 };
 
 #endif // _HC_CALLBACK_SINK_HPP
