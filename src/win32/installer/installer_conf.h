@@ -13,6 +13,9 @@
 #include <stddef.h>
 #include <wchar.h>
 
+#define INSTALLER_DUMP_PARENT_KEY L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps"
+#define INSTALLER_DUMP_KEY INSTALLER_DUMP_PARENT_KEY L"\\wazuh-agent.exe"
+
 /* Fields of the CustomActionData set by SetCustomActionDataValue in wazuh-installer.wxs, in order. */
 enum {
     CAD_HOME_DIR,
@@ -158,5 +161,9 @@ void installer_cleanup_legacy_databases(const wchar_t *home);
  * @return How many are still running or cannot be waited for, or -1 if the processes cannot be listed.
  */
 int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms);
+
+/* Deletes the crash dump key created by CreateDumpRegistryKey, and LocalDumps if that leaves it empty.
+   A missing key counts as deleted. */
+long installer_delete_dump_key(void);
 
 #endif
