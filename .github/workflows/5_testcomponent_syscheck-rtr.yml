@@ -45,10 +45,12 @@ on:
       - "tools/get_git_refs.sh"
       # winagent: the version resource compiled into every DLL (RESOURCE_OBJ_DLL, src/CMakeLists.txt)
       - "src/win32/version.rc"
-      # --- The module: ctest -L syscheckd runs the FIM database suites under src/db/tests, and
-      # fimdb_test_tool runs under ASAN (agent) and Wine (winagent); cppcheck scans the whole tree. The
-      # cmocka suites in src/unit_tests/syscheckd are 5_testunit_linux-win.yml's: build.py never
-      # configures src/unit_tests.
+      # --- The module: ctest -L syscheckd runs the FIM database suites under src/db/tests and,
+      # on the agent leg, the 12 eBPF suites under src/ebpf/tests (#42367; syscheckd/CMakeLists.txt
+      # builds src/ebpf only on Linux). fimdb_test_tool runs under ASAN (agent) and Wine (winagent);
+      # cppcheck scans the tree except src/ebpf (run_check.py runCppCheck). The cmocka suites in
+      # src/unit_tests/syscheckd are 5_testunit_linux-win.yml's: build.py never configures
+      # src/unit_tests.
       - "src/syscheckd/**"
       # dbsync: linked by fimdb (src/db/CMakeLists.txt); its sources are compiled into the tests (src/db/tests/**/CMakeLists.txt)
       - "src/shared_modules/dbsync/CMakeLists.txt"
@@ -75,18 +77,22 @@ on:
       - "!src/shared_modules/utils/tests/**"
       - "!src/shared_modules/utils/benchmark/**"
       - "!src/shared_modules/utils/flatbuffers/**"
-      # C headers reached through shared.h, syscheck.h and wmodules.h (src/*.c, src/db/tests): libwazuh's,
-      # the config structs, the wmodules shim headers
-      - "src/shared/**/*.h"
+      # libwazuh: every suite of the label links it, and the eBPF bridge calls into its C, not
+      # only its headers (container_baseline_fim_bridge.c -> OSHash_* in shared/src/hash_op.c),
+      # so a change to a .c file here can break them. Reached through shared.h, syscheck.h and
+      # wmodules.h (src/*.c, src/db/tests), with the config structs and wmodules shim headers.
+      - "src/shared/**"
       - "src/config/include/**"
       - "src/wazuh_modules/include/**"
       - "src/wazuh_modules/src/**/*.h"
       # wrapper headers the C sources include under WAZUH_UNIT_TESTING, which the TEST=1 build defines
       # for syscheckd_lib (syscheckd/CMakeLists.txt)
       - "src/unit_tests/wrappers/**/*.h"
-      # --- Never a trigger: prose inside the trees above.
+      # --- Never a trigger: prose inside the trees above, and the pytest/m4 harnesses for an
+      # installed agent that build.py never runs.
       - "!src/shared_modules/*/COPYING"
-      - "!src/syscheckd/**/*.md"
+      - "!src/**/*.md"
+      - "!src/wazuh_modules/container_baseline/qa/**"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}

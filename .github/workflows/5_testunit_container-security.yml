@@ -25,6 +25,10 @@ on:
       - "src/shared_modules/container_attribution/**" # Attribution implementation and tests.
       - "src/shared_modules/ebpf_provider/**" # eBPF provider and contract tests.
       - "src/shared_modules/container_instances_client/**" # Supplies headers used by the container modules.
+      # Not built or run here: these are the files that register the 12 FIM eBPF suites under the
+      # `syscheckd` label, which the second check above asserts. 5_testcomponent_syscheck-rtr.yml
+      # is what runs those suites.
+      - "src/syscheckd/src/ebpf/tests/**/CMakeLists.txt"
       - "src/shared_modules/common/**" # Supplies shared definitions and the cgroup hierarchy probe.
       - "src/shared/include/**" # Supplies shared headers to the baseline and inventory modules.
       - "src/shared_modules/file_helper/**" # Supplies linked FileIO and FilesystemWrapper libraries and test mocks.
@@ -100,6 +104,30 @@ jobs:
                    | sed -n 's/^ *Test *#[0-9]*: //p' | sort | tr '\n' ' ')
           if [[ "$actual" != "$expected " ]]; then
             echo "::error::expected [$expected], ctest selected [$actual]"
+            exit 1
+          fi
+
+      # The 12 FIM eBPF suites run in 5_testcomponent_syscheck-rtr.yml, under the `syscheckd`
+      # label they share with the FIM database suites. There --no-tests=error can never fire,
+      # because the database suites always register: dropping a set_tests_properties line, or a
+      # file from a TEST_FILES list, would silently stop running them and leave that lane green.
+      # This build already configures them, so assert their names here. A subset check, not an
+      # equality one: the database suites are not this lane's business.
+      - name: "Check the FIM eBPF suites are registered under the syscheckd label"
+        working-directory: src/build
+        shell: bash
+        run: |
+          registered=$(ctest -N -L "^syscheckd$" | sed -n 's/^ *Test *#[0-9]*: //p')
+          missing=""
+          for suite in bounded_queue_test container_doc_budget_test container_event_router_test \
+                       container_event_staging_test container_reconcile_plan_test \
+                       container_reporting_test container_row_budget_test \
+                       container_sweep_schedule_test resolver_wait_test \
+                       ebpf_whodata_test healthcheck_event_test pop_event_test; do
+            grep -qxF "$suite" <<< "$registered" || missing="$missing $suite"
+          done
+          if [[ -n "$missing" ]]; then
+            echo "::error::the syscheckd label is missing the FIM eBPF suites:$missing"
             exit 1
           fi
 
