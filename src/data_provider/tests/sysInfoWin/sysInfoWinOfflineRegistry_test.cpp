@@ -302,6 +302,20 @@ TEST_F(SysInfoWinOfflineRegistryTest, MissingKeyOrValueFailsAsTheRegistryReader)
     EXPECT_THROW(key.qword("Missing", qword), std::system_error);
 }
 
+TEST_F(SysInfoWinOfflineRegistryTest, StringRefusesOtherTypesAsTheRegistryReader)
+{
+    api().setNumber<DWORD>(L"Key", L"DisplayName", REG_DWORD, 0x41414141);
+
+    const TestOfflineHive hive {L"hive"};
+    const TestOfflineRegistry key {hive.key(), "Key"};
+
+    EXPECT_THROW(key.string("DisplayName"), std::runtime_error);
+
+    std::string value {"unchanged"};
+    EXPECT_FALSE(key.string("DisplayName", value));
+    EXPECT_EQ("unchanged", value);
+}
+
 TEST_F(SysInfoWinOfflineRegistryTest, QwordOnlyReadsQwordValues)
 {
     api().setNumber<ULONGLONG>(L"Key", L"InstallTime", REG_QWORD, 133000000000000000ULL);
