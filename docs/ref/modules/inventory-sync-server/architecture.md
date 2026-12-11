@@ -419,7 +419,8 @@ Every per-request failure condition keeps one throttled log line (90 s window; t
 occurrence always emits, so transitions are visible immediately): handler throws (answered
 `500`), limit rejections (`413`/`414`/`431`, and `411` for a chunked request without `Content-Length`), unknown routes (`404`/`405` — the trace that
 catches a route mismatch with remoted), malformed HTTP, budget and connection-cap rejections,
-identity mismatches (`403` on an authenticated channel is operator-relevant), feed-not-ready and
+identity mismatches (`403` on an authenticated channel is operator-relevant; an agent id mismatch
+and a cluster name mismatch each have their own line and window), feed-not-ready and
 scan-capacity rejections, accept and session-bring-up failures, response write failures, and
 per-phase timeouts.
 
