@@ -77,6 +77,18 @@ typedef enum hc_buffer_level_t
     HC_BUFFER_FLOOD
 } hc_buffer_level_t;
 
+/* Why on_producer_pause paused the producers, so the consumer's log line can
+ * say what is actually happening: only HC_PAUSE_UNREACHABLE means the manager
+ * did not answer; the others are answers that refuse what the agent sends. */
+typedef enum hc_pause_cause_t
+{
+    HC_PAUSE_NONE = 0,              ///< Not a pause: the release (paused=false).
+    HC_PAUSE_UNREACHABLE,           ///< No answer at the transport level.
+    HC_PAUSE_CREDENTIAL_REJECTED,   ///< HTTP 401: the manager refuses the agent's key.
+    HC_PAUSE_VERSION_REJECTED,      ///< HTTP 409: the manager refuses the agent's version.
+    HC_PAUSE_FORBIDDEN              ///< HTTP 403: the manager refuses the agent's connections.
+} hc_pause_cause_t;
+
 /* Outcome classes of a request/submission (D9 classification), part of the
  * stable ABI surface. on_sync_response no longer carries this type (see its
  * own doc comment): the /stateful contract needs the real HTTP status code,
@@ -432,14 +444,17 @@ typedef struct hc_callbacks_t
     /// the reports carry no "agent" object.
     void (*on_collect_stateless_host)(char* json_out, size_t cap, void* user_data);
 
-    /// /control has been unreachable at the TRANSPORT level for a threshold
-    /// number of consecutive attempts (paused=true), or has succeeded again
-    /// (paused=false). The consumer arms/disarms its producer lock so modules
-    /// stop generating events they cannot deliver.
-    /// reason: why the transport failed, in libcurl's own words. Empty when
-    /// there is none to give -- always on paused=false, and whenever the manager
-    /// answered and refused rather than going silent.
-    void (*on_producer_pause)(bool paused, const char* reason, void* user_data);
+    /// /control has been undeliverable for a threshold number of consecutive
+    /// attempts (paused=true), or has succeeded again (paused=false). The
+    /// consumer arms/disarms its producer lock so modules stop generating events
+    /// they cannot deliver.
+    /// cause: what made it undeliverable (hc_pause_cause_t); HC_PAUSE_NONE on
+    /// paused=false.
+    /// reason: the detail behind the cause, for the consumer's own log line:
+    /// libcurl's words for HC_PAUSE_UNREACHABLE, the manager's own (sanitized)
+    /// for HC_PAUSE_FORBIDDEN. Empty when there is none to give -- always on
+    /// paused=false, and for the other answered refusals.
+    void (*on_producer_pause)(bool paused, hc_pause_cause_t cause, const char* reason, void* user_data);
     void* user_data;
 } hc_callbacks_t;
 
