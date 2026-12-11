@@ -228,6 +228,11 @@ class EXPORTED Syscollector final
         /// without waiting for any holder.
         void noteContainerChanged(const std::string& containerId);
 
+        /// A listening socket opened or closed inside a container. Its ports are
+        /// handed over once the file wait ends, so a service opening several
+        /// listeners, or restarting, is one walk.
+        void noteContainerListenerChange(const std::string& containerId);
+
         /// Which containers may report. Marks for any other container are
         /// dropped instead of refreshed. Until called, every container counts.
         void setFreshnessAdmission(std::set<std::string> admitted);

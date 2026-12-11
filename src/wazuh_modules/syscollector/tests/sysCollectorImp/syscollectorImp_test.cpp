@@ -10133,6 +10133,44 @@ TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
 #endif
 }
 
+TEST_F(SyscollectorImpTest, AListenerChangeIsRequestedOnceItsWaitEnds)
+{
+#if defined(__linux__)
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.m_freshnessFileWait = std::chrono::milliseconds{100};
+    // Ports only: enough for container freshness.
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, false, true, false, false, false, false, false, false, false, false,
+                true, 0);
+    static_cast<void>(module.takeRefreshPending());
+
+    module.noteContainerListenerChange("abc");
+    module.noteContainerListenerChange("abc");
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "a service often opens several listeners";
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PORTS}}));
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "once";
+
+    // A listener change joins a file change already waiting.
+    module.noteContainerFileEvent("def", "/etc/passwd", 10, LATE_EVENT_NS);
+    module.noteContainerListenerChange("def");
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_ACCOUNTS | CB_CLASS_PORTS}}));
+
+    module.destroy();
+    module.m_freshnessFileWait = std::chrono::seconds{2};
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
 TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds)
 {
 #if defined(__linux__)

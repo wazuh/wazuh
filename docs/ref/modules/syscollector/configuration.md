@@ -227,8 +227,8 @@ How often every container is inventoried, independent of the wodle's `interval`.
 ### Changes inside a container
 
 When container inventory is enabled together with `<packages>`, `<users>`,
-`<groups>` or `<os>`, changes to those inside a container are re-read without
-waiting for the `interval`. Only the tables a change can affect are read again.
+`<groups>`, `<os>` or `<ports>`, changes to those inside a container are re-read
+without waiting for the `interval`. Only the tables a change can affect are read again.
 
 Installing, upgrading or removing a package needs `<packages>`, and re-reads that
 container's packages and services. A package manager locks its
@@ -258,6 +258,19 @@ A change to the system record needs `<os>`. A write, rename or removal of
 about 2 seconds later, the same way: when an upgrade of the distribution's
 release package replaces the file, or when it is edited by hand.
 
+A service starting or stopping needs `<ports>`. A TCP socket that starts or
+stops listening, or a UDP socket bound to a port it chose that is bound or
+closed, re-reads that container's ports about 2 seconds later, so a service
+that opens several listeners, or restarts, is read once. Connections, the
+sockets a client lets the system give a port to (a DNS lookup, `curl`), and a
+`listen()` or `bind()` that fails cause no refresh. A program that binds a UDP
+port it picks for each request looks like a service starting and stopping: a
+DNS forwarder that sends each query from a random port it binds has its
+container's ports re-read about every 2 seconds while it forwards queries. A
+container on the host network shares the host's sockets and has no ports of its
+own, so its refresh reads nothing. A socket that a process outside the
+container opens in the container's network namespace is read at the `interval`.
+
 Changes made before a container is watched, as it starts or while the agent
 starts, are read by its first scan: the start-up scan, or the first `interval`
 when `scan_on_start` is off. A transaction still running then is completed by
@@ -270,12 +283,21 @@ take no frontend lock (`/var/lib/dpkg/lock-frontend`), have their packages
 re-read at the `interval` only. An image whose `/etc/passwd` or `/etc/group` is
 a symbolic link is not watched for user and group changes.
 
-Lock use and file changes are detected with eBPF and are Linux only.
-When the eBPF engine cannot be used, this is logged once and container
-inventory keeps its `interval` and the Container Instances notifications:
+Lock use, file changes and listening sockets are detected with eBPF and are
+Linux only. When the eBPF engine cannot be used, this is logged once and
+container inventory keeps its `interval` and the Container Instances
+notifications:
 
 ```
 INFO: Container inventory: eBPF change detection is not available (<reason>); container changes are picked up by the periodic pass.
+```
+
+When only listening sockets cannot be watched, for example on a kernel that
+builds IPv6 as a module and has not loaded it, the other changes still are, and
+this is logged instead:
+
+```
+INFO: Container inventory: eBPF detection of listening ports is not available (<reason>); container ports are picked up by the periodic pass.
 ```
 
 ---

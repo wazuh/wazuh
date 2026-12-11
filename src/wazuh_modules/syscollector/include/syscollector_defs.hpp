@@ -144,6 +144,7 @@
     FRIEND_TEST(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersExit);                          \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderExits);                         \
     FRIEND_TEST(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds);                                   \
+    FRIEND_TEST(SyscollectorImpTest, AListenerChangeIsRequestedOnceItsWaitEnds);                                       \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds);                         \
     FRIEND_TEST(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTheRestartReconcile)
 #else
