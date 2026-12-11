@@ -234,7 +234,7 @@ CheckManagerConfigConversion()
     if ! build/bin/wazuh-manager-conf --skip-file-checks -H "${INSTALLDIR}" -f "${_mc_dir}/wazuh-manager.conf" \
             migrate-to-yml --check; then
         echo "ERROR: ${_mc_dir}/wazuh-manager.conf cannot be converted to wazuh-manager.yml (see above)."
-        echo "ERROR: Fix it and run the upgrade again. Nothing was stopped or changed."
+        echo "ERROR: Fix it and run the installation again. Nothing was stopped or changed."
         exit 1
     fi
 }
@@ -311,7 +311,8 @@ Install()
         fi
     fi
 
-    if [ "X${update_only}" = "Xyes" ] && [ "X${INSTYPE}" = "Xmanager" ]; then
+    # A fresh install converts a wazuh-manager.conf left in the configuration directory as an update does.
+    if [ "X${INSTYPE}" = "Xmanager" ]; then
         CheckManagerConfigConversion
     fi
 
@@ -342,6 +343,8 @@ Install()
     if [ "X${update_only}" = "Xyes" ] && { [ "X${INSTYPE}" = "Xmanager" ]; }; then
         trap - HUP INT TERM 0
         RestoreUpgradePreserve || RestoreErrorExit "Could not restore ${INSTYPE} upgrade preserve backup."
+    fi
+    if [ "X${INSTYPE}" = "Xmanager" ]; then
         ConvertManagerConfig
     fi
 
@@ -1337,11 +1340,16 @@ main()
     Install
 
     if [ "X${CONFIG_CONVERSION_FAILED}" = "Xyes" ]; then
+        if [ "X${update_only}" = "Xyes" ]; then
+            CREDENTIALS_MODE="--upgrade"
+        else
+            CREDENTIALS_MODE="--install"
+        fi
         echo ""
         echo " - ERROR: $(InstalledEtcDir)/wazuh-manager.conf could not be converted to wazuh-manager.yml (see above),"
-        echo "   so the manager was not started. Everything else is upgraded and the file is unchanged. Fix it, then run:"
+        echo "   so the manager was not started. Everything else is installed and the file is unchanged. Fix it, then run:"
         echo "      $INSTALLDIR/bin/wazuh-manager-conf --skip-file-checks migrate-to-yml --replace"
-        echo "      $INSTALLDIR/bin/wazuh-manager-resolve-credentials --upgrade -H $INSTALLDIR"
+        echo "      $INSTALLDIR/bin/wazuh-manager-resolve-credentials ${CREDENTIALS_MODE} -H $INSTALLDIR"
         echo "   and start the manager."
         echo ""
         exit 1
