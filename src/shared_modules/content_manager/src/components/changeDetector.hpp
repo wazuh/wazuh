@@ -186,6 +186,22 @@ private:
 class ContentHashDetector final : public IChangeDetector
 {
 public:
+    /**
+     * @brief The order hash topics fetch and probe in: `_shard_doc`, then a tiebreak field.
+     *
+     * `_shard_doc` needs a point in time and an OpenSearch that implements it (verified on 3.6.0 and 3.9.0; 2.x rejects
+     * it even inside a point in time). See `HashDetection::tiebreakField` for what the field must hold.
+     *
+     * @param tiebreakField Field that tells apart documents of different indices of the point in time.
+     * @return The sort array.
+     */
+    static nlohmann::json hashSort(const std::string& tiebreakField)
+    {
+        return nlohmann::json::array(
+            {nlohmann::json {{"_shard_doc", "asc"}},
+             nlohmann::json {{tiebreakField, {{"order", "asc"}, {"unmapped_type", "keyword"}}}}});
+    }
+
     /// Where the hash is and what else to read next to it.
     struct Config
     {
@@ -194,6 +210,7 @@ public:
         std::vector<std::string> hashPointers;               ///< Candidate pointers to the hash; first match wins.
         std::map<std::string, std::string> metadataPointers; ///< name -> pointer, surfaced to the sink.
         nlohmann::json dataQuery;                            ///< Query selecting this topic's content.
+        nlohmann::json probeSort = hashSort("document.id");  ///< Sort of the probe; never null nor empty.
     };
 
     /**
@@ -224,7 +241,7 @@ public:
         // Through the session, as every read of the PIT: bound by its lease and renewing it.
         static_cast<void>(port);
         const auto hits = session.search(
-            probeSize, session.scopeToData(query), PitSession::docSort(), std::nullopt, sourceFilter(), std::nullopt);
+            probeSize, session.scopeToData(query), m_config.probeSort, std::nullopt, sourceFilter(), std::nullopt);
 
         const auto& hitArray = hits.contains("hits") ? hits.at("hits") : nlohmann::json::array();
 

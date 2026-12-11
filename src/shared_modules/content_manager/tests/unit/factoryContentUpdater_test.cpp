@@ -115,42 +115,115 @@ TEST(FactoryContentUpdaterTest, HonoursAConfiguredUnmappedType)
     EXPECT_EQ(sort[0].at("offset").at("unmapped_type"), "keyword");
 }
 
-TEST(FactoryContentUpdaterTest, HashDetectionSortsOnDocThenId)
+namespace
 {
-    // The sort is implied by the strategy (D2): a hash topic always reloads in full, and
-    // `_doc` and `_id` are metafields every index has, so they need no unmapped_type even with a
-    // consumer index.
-    content_manager::TopicSpec spec;
-    spec.source.indices = {"data-index"};
-    content_manager::HashDetection hash;
-    hash.probe = content_manager::QueryProbe {nlohmann::json {{"term", {{"space.name", "standard"}}}}};
-    hash.tokenPointers = {"/space/hash/sha256"};
-    spec.detection = hash;
 
-    auto port = std::make_shared<FakeIndexerQueryPort>();
-    port->state()->onSearch = [](const auto&, std::size_t ordinal) -> nlohmann::json
+    content_manager::TopicSpec hashSpec(const std::string& tiebreakField = "document.id")
     {
-        if (ordinal == 0)
+        content_manager::TopicSpec spec;
+        spec.source.indices = {"data-index"};
+        content_manager::HashDetection hash;
+        hash.probe = content_manager::QueryProbe {nlohmann::json {{"term", {{"space.name", "standard"}}}}};
+        hash.tokenPointers = {"/space/hash/sha256"};
+        hash.tiebreakField = tiebreakField;
+        spec.detection = hash;
+        return spec;
+    }
+
+    /// Drive one cycle of `spec` against a fake that answers the readiness check and finds a hash, so the cycle
+    /// goes on to a full fetch. Returns every search the cycle sent.
+    std::vector<FakeIndexerQueryPort::SearchCall> runCycle(const content_manager::TopicSpec& spec)
+    {
+        auto port = std::make_shared<FakeIndexerQueryPort>();
+        port->state()->onSearchIndex = [](std::string_view, const nlohmann::json&)
         {
-            // The probe finds a hash, so the cycle goes on to a full fetch.
-            return FakeIndexerQueryPort::hitsOf(nlohmann::json::array(
-                {nlohmann::json {{"_id", "policy"}, {"_source", {{"space", {{"hash", {{"sha256", "h1"}}}}}}}}}));
+            return nlohmann::json {{"hits",
+                                    {{"hits",
+                                      nlohmann::json::array({nlohmann::json {{"_id", "consumer:1"},
+                                                                             {"_source", {{"status", "ready"}}}}})}}}};
+        };
+        port->state()->onSearch = [](const auto& call, std::size_t) -> nlohmann::json
+        {
+            if (call.query.contains("ids"))
+            {
+                return nlohmann::json {{"hits",
+                                        nlohmann::json::array({nlohmann::json {{"_id", "consumer:1"},
+                                                                               {"_source", {{"status", "ready"}}}}})}};
+            }
+            if (call.query.dump().find("space.name") != std::string::npos)
+            {
+                return FakeIndexerQueryPort::hitsOf(nlohmann::json::array(
+                    {nlohmann::json {{"_id", "policy"}, {"_source", {{"space", {{"hash", {{"sha256", "h1"}}}}}}}}}));
+            }
+            return FakeIndexerQueryPort::emptyHits();
+        };
+
+        ConsumerGate::resetCache();
+        auto cycle = FactoryContentUpdater::create(spec,
+                                                   "topic",
+                                                   std::make_shared<RecordingSink>(),
+                                                   std::make_shared<MemoryTokenStore>(),
+                                                   fakes::NEVER_STOP,
+                                                   port);
+        cycle->run({});
+        return port->state()->searches;
+    }
+
+} // namespace
+
+TEST(FactoryContentUpdaterTest, HashDetectionSortsOnShardDocThenTiebreakField)
+{
+    // The sort is implied by the strategy (D2): `_shard_doc` identifies a document inside its index and the
+    // tiebreak field tells apart the documents of different indices of the PIT, with no `_id` fielddata.
+    const auto searches = runCycle(hashSpec());
+
+    ASSERT_GE(searches.size(), 2U);
+    const auto expected =
+        nlohmann::json::parse(R"([{"_shard_doc":"asc"},{"document.id":{"order":"asc","unmapped_type":"keyword"}}])");
+    EXPECT_EQ(searches.back().sort, expected);
+}
+
+TEST(FactoryContentUpdaterTest, HashDetectionHonoursAConfiguredTiebreakField)
+{
+    const auto searches = runCycle(hashSpec("x.id"));
+
+    ASSERT_GE(searches.size(), 2U);
+    const auto expected =
+        nlohmann::json::parse(R"([{"_shard_doc":"asc"},{"x.id":{"order":"asc","unmapped_type":"keyword"}}])");
+    // The probe is the search that carries the spec's probe query; the fetch is the last search.
+    EXPECT_EQ(searches.back().sort, expected);
+    bool probed = false;
+    for (const auto& call : searches)
+    {
+        if (call.query.dump().find("space.name") != std::string::npos)
+        {
+            probed = true;
+            EXPECT_EQ(call.sort, expected);
         }
-        return FakeIndexerQueryPort::emptyHits();
-    };
+    }
+    EXPECT_TRUE(probed);
+}
 
-    ConsumerGate::resetCache();
-    auto cycle = FactoryContentUpdater::create(spec,
-                                               "topic",
-                                               std::make_shared<RecordingSink>(),
-                                               std::make_shared<MemoryTokenStore>(),
-                                               fakes::NEVER_STOP,
-                                               port);
-    cycle->run({});
+TEST(FactoryContentUpdaterTest, ConsumerCheckSortsOnDocOnly)
+{
+    const auto docOnly = nlohmann::json::parse(R"([{"_doc":"asc"}])");
 
-    ASSERT_GE(port->state()->searches.size(), 2U);
-    EXPECT_EQ(port->state()->searches.back().sort,
-              nlohmann::json::array({nlohmann::json {{"_doc", "asc"}}, nlohmann::json {{"_id", "asc"}}}));
+    // A hash topic with readiness and a cursor topic with readiness: the check is an `ids` search of one
+    // document, the first search of the cycle, and sorting it on `_id` would load the `_id` fielddata of every
+    // index of the PIT.
+    for (const auto& spec : {[]
+                             {
+                                 auto hash = hashSpec();
+                                 hash.readiness = content_manager::Readiness {".consumers", "consumer:1"};
+                                 return hash;
+                             }(),
+                             cursorSpec()})
+    {
+        const auto searches = runCycle(spec);
+        ASSERT_FALSE(searches.empty());
+        EXPECT_EQ(searches.front().query.at("ids").at("values").front(), "consumer:1");
+        EXPECT_EQ(searches.front().sort, docOnly);
+    }
 }
 
 TEST(FactoryContentUpdaterTest, ScopesTheDataQueryAwayFromTheConsumerIndex)
