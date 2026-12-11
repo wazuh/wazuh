@@ -391,6 +391,46 @@ else
     fail cli_replace_invalid "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
 fi
 
+# A file system without hard links: link() refused with EPERM, as some network volumes do, through a preloaded shim.
+# Nothing changes, the error names the cause and the conversion by hand, and that conversion works there.
+cat > "$TMP/nolink.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+int link(const char *from, const char *to)
+{
+    const char *name = strrchr(to, '/');
+    if (name != NULL && strcmp(name + 1, "wazuh-manager.yml") == 0)
+    {
+        errno = EPERM;
+        return -1;
+    }
+    int (*real)(const char *, const char *) = (int (*)(const char *, const char *))dlsym(RTLD_NEXT, "link");
+    return real(from, to);
+}
+EOF
+D=$(case_dir nolink)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+"$CLI" --skip-file-checks -f "$D/wazuh-manager.conf" migrate-to-yml > "$TMP/nolink.yml" 2> /dev/null
+if cc -shared -fPIC -o "$TMP/nolink.so" "$TMP/nolink.c" -ldl 2> "$TMP/cc.err"; then
+    rc=$(LD_PRELOAD="$TMP/nolink.so" replace "$D")
+    by_hand="-f $D/wazuh-manager.conf migrate-to-yml -o $D/wazuh-manager.yml', then rename $D/wazuh-manager.conf to $D/wazuh-manager.conf.deprecated_backup"
+    if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -qF "may not support hard links" "$TMP/err" \
+        && grep -qF -- "$by_hand" "$TMP/err" \
+        && cmp -s "$D/wazuh-manager.conf" "$MINIMAL" && [ "$(ls -A "$D")" = wazuh-manager.conf ] \
+        && LD_PRELOAD="$TMP/nolink.so" "$CLI" --skip-file-checks -f "$D/wazuh-manager.conf" migrate-to-yml \
+            -o "$D/wazuh-manager.yml" > /dev/null 2>&1 \
+        && mv "$D/wazuh-manager.conf" "$D/wazuh-manager.conf.deprecated_backup" \
+        && cmp -s "$D/wazuh-manager.yml" "$TMP/nolink.yml"; then
+        pass cli_replace_without_hard_links
+    else
+        fail cli_replace_without_hard_links "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+    fi
+else
+    fail cli_replace_without_hard_links "cannot build the link() shim: $(cat "$TMP/cc.err")"
+fi
+
 # A relative -f: the YAML and the backup land beside it, nowhere else.
 D=$(case_dir relative)
 cp "$MINIMAL" "$D/wazuh-manager.conf"
