@@ -65,6 +65,7 @@
 |-------|---------|
 | [#41739](https://github.com/wazuh/wazuh/issues/41739) | Changed logcollector so that `syslog`, `json`, `multi-line` and `snort-full` files wait for room when the `agent` queue is full, instead of dropping their lines. |
 | [#41739](https://github.com/wazuh/wazuh/issues/41739) | Changed logcollector to warn when a file whose reading was delayed by a full queue is rotated, truncated, removed or closed with lines still unread, since those lines are not collected. |
+| [#PR_NUMBER](https://github.com/wazuh/wazuh/pull/PR_NUMBER) | Changed the warning the agent logs when it pauses event production because the manager answers and refuses it: a rejected key, a rejected version or an HTTP 403 refusal now each have their own message instead of `Manager unreachable`, which is kept for a manager that does not answer. |
 | [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it no longer says that the packages and OS inventory will be synchronized later, and only states that the synchronization will complete on a later cycle, so the message stays accurate whichever manager version answers. |
 
 #### Removed
@@ -77,6 +78,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#41420](https://github.com/wazuh/wazuh/issues/41420) | Fixed a restart sent by the manager leaving the agent stopped when its configuration is broken: the agent now tests the configuration first and keeps running if the test fails. |
+| [#PR_NUMBER](https://github.com/wazuh/wazuh/pull/PR_NUMBER) | Fixed the agent logging nothing and reporting `connected` in `wazuh-agentd.state` while the manager refuses its connections with HTTP 403, as `verification_mode` `full` does for a client certificate that does not list the agent's address. The agent now logs a warning with the manager's reason at the first refusal and hourly while it lasts, pauses event production and reports `disconnected` after `agent.https_producer_pause_threshold` refused cycles, and logs when the manager accepts it again. Events are kept and retried. |
 | [#42028](https://github.com/wazuh/wazuh/issues/42028) | Fixed the macOS launchd job staying up with every agent daemon stopped after a start, reload or restart that left a daemon down. It now exits, `/Library/Ossec/Wazuh-launcher.log` names the daemon, and `wazuh-control start` brings the job back. |
 | [#41681](https://github.com/wazuh/wazuh/issues/41681) | Fixed FIM logging `Failed to update sync flag ... received callback type: 5` as a warning when the agent stops while a realtime or who-data event is updating its sync flag. The update skipped because the FIM database is stopping is now logged at debug level. |
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |

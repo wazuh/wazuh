@@ -432,6 +432,12 @@ Client-certificate verification strictness.
     IP entry in that certificate's Subject Alternative Name. A connection whose certificate is
     valid but lists a different address is answered `403` on every route, including the
     unauthenticated health probe, and a throttled warning naming the address is logged.
+    The agent logs a warning with the manager's reason at the first refused `/control` cycle
+    (then at most once an hour while it lasts), and after `agent.https_producer_pause_threshold`
+    refused `/control` cycles it pauses event production (`Manager refuses this agent's
+    connections (HTTP 403). Pausing module event production.`) and its
+    `wazuh-agentd.state` file reports `disconnected`. Events are kept and retried; the first
+    accepted `/control` cycle lifts the pause.
 - **What these modes authenticate:** whoever **opens the connection**. On a direct
   agent-to-manager connection that is the agent. Behind a TLS-terminating reverse proxy or
   load balancer it is the **proxy**, because the agent's TLS session ends there and a new one

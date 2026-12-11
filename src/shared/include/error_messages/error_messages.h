@@ -538,6 +538,9 @@
 #define WAITING_MSG     "Process locked due to agent is offline. Waiting for connection..."
 #define WAITING_FREE    "Agent is now online. Process unlocked, continuing..."
 #define SERVER_UNAV     "Manager unreachable. Pausing module event production."
+#define SERVER_CRED_REJECTED    "Manager rejects this agent's credential. Pausing module event production."
+#define SERVER_VERSION_REJECTED "Manager rejects this agent's version. Pausing module event production."
+#define SERVER_FORBIDDEN        "Manager refuses this agent's connections (HTTP 403). Pausing module event production."
 #define SERVER_UP       "Manager reachable again. Resuming module event production."
 #define LOCK_RES        "Agent auto-restart locked for %ld seconds."
 
