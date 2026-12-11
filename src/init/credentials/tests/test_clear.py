@@ -309,3 +309,91 @@ def test_clear_nothing(resolver, sandbox):
     code, out, err = run(resolver, sandbox, "--clear")
     assert code == 0 and err == "", err
     assert "cleared;" in out
+
+
+CRL_BYTES = b"-----BEGIN X509 CRL-----\nnot parsed by the resolver\n-----END X509 CRL-----\n"
+
+
+def _crl(sandbox):
+    return sandbox.write(os.path.join(sandbox.certs, "crl.pem"), CRL_BYTES, mode=0o640, gid=sandbox.account_gid)
+
+
+def _marker(sandbox):
+    return sandbox.path("conf", "ca", ".wazuh-manager-bootstrap-ca")
+
+
+def _failing_unlink(resolver, monkeypatch, failing):
+    real_unlink = os.unlink
+
+    def unlink(name, *args, **kwargs):
+        if name == failing:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_unlink(name, *args, **kwargs)
+    monkeypatch.setattr(resolver.os, "unlink", unlink)
+
+
+def test_clear_removes_crl_with_minted_ca(resolver, sandbox):
+    install(resolver, sandbox)
+    crl = _crl(sandbox)
+    code, _, err = run(resolver, sandbox, "--clear")
+    assert code == 0 and err == "", err
+    assert not os.path.exists(crl)
+    assert not os.path.exists(_marker(sandbox))
+    assert os.listdir(sandbox.path("conf", "ca")) == []
+
+
+@pytest.mark.parametrize("key", [True, False], ids=["signing", "anchor-only"])
+def test_clear_keeps_crl_with_staged_ca(resolver, sandbox, key):
+    sandbox.stage_ca(key=key)
+    run(resolver, sandbox, "--install")
+    crl = _crl(sandbox)
+    kept_crl = digest(crl)
+    ca = sandbox.path("conf", "ca")
+    kept = {name: digest(os.path.join(ca, name)) for name in os.listdir(ca)}
+    code, out, err = run(resolver, sandbox, "--clear")
+    assert code == 0, err
+    assert digest(crl) == kept_crl
+    assert "crl.pem" not in out + err
+    assert {name: digest(os.path.join(ca, name)) for name in os.listdir(ca)} == kept
+
+
+def test_clear_crl_failure_keeps_marker(resolver, sandbox, monkeypatch):
+    install(resolver, sandbox)
+    crl = _crl(sandbox)
+    with monkeypatch.context() as m:
+        _failing_unlink(resolver, m, "crl.pem")
+        code, out, err = run(resolver, sandbox, "--clear")
+    assert code == 1
+    assert f"INVALID {crl}: could not remove it" in err
+    assert os.path.exists(_marker(sandbox))
+    code, _, err = run(resolver, sandbox, "--clear")
+    assert code == 0, err
+    assert not os.path.exists(crl)
+    assert not os.path.exists(_marker(sandbox))
+
+
+def test_clear_without_crl_unchanged(resolver, sandbox):
+    install(resolver, sandbox)
+    code, out, err = run(resolver, sandbox, "--clear")
+    assert code == 0 and err == "", err
+    assert "crl.pem" not in out + err
+    assert not os.path.exists(_marker(sandbox))
+
+
+@pytest.mark.parametrize("failing", ["root-ca.key", "root-ca.pem"])
+def test_clear_ca_failure_keeps_crl(resolver, sandbox, monkeypatch, failing):
+    install(resolver, sandbox)
+    crl = _crl(sandbox)
+    kept_crl = digest(crl)
+    ca = sandbox.path("conf", "ca")
+    with monkeypatch.context() as m:
+        _failing_unlink(resolver, m, failing)
+        code, _, err = run(resolver, sandbox, "--clear")
+    assert code == 1
+    assert f"INVALID {ca}/{failing}: could not remove it" in err
+    assert digest(crl) == kept_crl
+    assert os.path.exists(_marker(sandbox))
+    code, _, err = run(resolver, sandbox, "--clear")
+    assert code == 0, err
+    assert not os.path.exists(crl)
+    assert os.listdir(ca) == []
