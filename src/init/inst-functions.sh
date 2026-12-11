@@ -1348,8 +1348,9 @@ InstallCommon()
         fi
     fi
 
-    # An update from 5.0 brings wazuh-manager.conf, which ConvertManagerConfig turns into wazuh-manager.yml once the
-    # files are installed; a generated file would make the conversion leave the operator's configuration aside.
+    # A wazuh-manager.conf, brought by an update from 5.0 or left in the configuration directory before a fresh
+    # install, is turned into wazuh-manager.yml by ConvertManagerConfig once the files are installed; a generated
+    # file would make the conversion leave the operator's configuration aside.
     if [ ! -f ${ETC_DIR}/${WAZUH_CONF} ] && \
        ! { [ "X${INSTYPE}" = "Xmanager" ] && [ -f ${ETC_DIR}/wazuh-manager.conf ]; }; then
         if [ ! -f ../etc/wazuh.mc ]; then
