@@ -1,6 +1,8 @@
 [Unit]
 Description=Wazuh manager
 Wants=network-online.target
+# The Server API's restart and reload requests (see wazuh-manager-service-control@.service).
+Wants=wazuh-manager-service-control-restart.path wazuh-manager-service-control-reload.path
 After=network.target network-online.target
 
 [Service]
@@ -9,14 +11,16 @@ LimitNOFILE=65536
 TimeoutSec=45
 # wait_for_wazuh_engine_ready (wazuh-manager-control) gives the engine ENGINE_START_BUDGET=120 s from
 # its launch to the last readiness probe, and the rest of this budget covers the lock wait (up to 40 s),
-# testconfig and the daemons started before analysisd; a shorter start timeout would report a systemd
-# timeout instead of the script's own error. Stop keeps the 45 s above, for ExecStop and again for
-# ExecStopPost.
-TimeoutStartSec=180
+# testconfig, the stop of daemons started by hand that a start in this unit takes over (one shared wait
+# of MAX_KILL_TRIES=30 s) and the daemons started before analysisd; a shorter start timeout would report
+# a systemd timeout instead of the script's own error. Stop keeps the 45 s above, for ExecStop and again
+# for ExecStopPost.
+TimeoutStartSec=210
 
 # Sandboxing. No manager daemon chroots into the installation directory any more: the unit confines all
-# of them instead. NoNewPrivileges stays unset because wazuh-manager-service-control is setuid root (the
-# Server API's restart and reload go through it).
+# of them instead. Nothing in it may gain privileges by executing a file: the Server API's restart and
+# reload run wazuh-manager-service-control as root from its own unit, not setuid from here.
+NoNewPrivileges=yes
 ProtectSystem=full
 # Writable: the installation directory and the configuration directory /etc/wazuh-manager, the only
 # two places wazuh-manager-resolve-credentials --prestart writes (rbac.db and the keystore under the
@@ -36,15 +40,17 @@ LockPersonality=yes
 RestrictRealtime=yes
 RestrictNamespaces=yes
 # Every daemon drops to the wazuh-manager user and so holds no capability; the bounding set caps the
-# root phase (wazuh-manager-control, the credential resolver, each daemon before its drop) and whatever
-# runs wazuh-manager-service-control. Ownership and modes (resolver), root writes into wazuh-manager
-# directories, the privilege drop, signals to the daemons on stop, and a listener port below 1024.
+# root phase (wazuh-manager-control, the credential resolver, each daemon before its drop). Ownership and
+# modes (resolver), root writes into wazuh-manager directories, the privilege drop, signals to the
+# daemons on stop, and a listener port below 1024.
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_BIND_SERVICE
 SystemCallArchitectures=native
 # A call outside the set fails with EPERM, so the daemon logs it instead of dying of SIGSYS.
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
+# A request left from before this start (a reboot, a crash) must not restart or reload what it starts.
+ExecStartPre=-/bin/rm -rf WAZUH_HOME_TMP/var/service-control/restart WAZUH_HOME_TMP/var/service-control/reload
 ExecStart=/usr/bin/env WAZUH_HOME_TMP/bin/wazuh-manager-control start
 ExecStop=/usr/bin/env WAZUH_HOME_TMP/bin/wazuh-manager-control stop
 # A restart that arrives during a reload makes systemd skip ExecStop and, with KillMode=process,
