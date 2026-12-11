@@ -173,7 +173,7 @@ CONF_TOOL="${WAZUH_MANAGER_HOME}/bin/wazuh-manager-conf"
 if [ -f "$CONF" ] && [ -x "$CONF_TOOL" ]; then
     echo "==> remote.https certificate settings of ${CONF} (not edited; defaults included):"
     for key in certificate key ca_certificate; do
-        echo "    ${key}: $("$CONF_TOOL" -f "$CONF" get "remote.https.${key}" 2>/dev/null || echo '(not readable)')"
+        echo "    ${key}: $("$CONF_TOOL" -f "$CONF" --skip-file-checks get "remote.https.${key}" 2>/dev/null || echo '(not readable)')"
     done
 fi
 

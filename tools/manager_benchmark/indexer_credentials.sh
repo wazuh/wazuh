@@ -25,14 +25,15 @@ INDEXER_DEFAULT_CACERT="/etc/wazuh-manager/certs/indexer-ca.pem"
 INDEXER_PUBLISHED_ENV="/etc/wazuh-indexer/export/credentials.env"
 
 # _indexer_conf_value url|ca: the first indexer.hosts or indexer.ssl.certificate_authorities entry of the manager's
-# config, as the manager's own wazuh-manager-conf resolves it; nothing when the file or the tool is missing or the
-# file does not validate.
+# config, as the manager's own wazuh-manager-conf resolves it (the files it names need not exist); nothing, and
+# status 0, when the file or the tool is missing or the file does not validate: callers run under `set -e`.
 _indexer_conf_value() {
     local conf="${WAZUH_MANAGER_CONF:-/etc/wazuh-manager/wazuh-manager.yml}"
-    local cli="${WAZUH_MANAGER_HOME:-/var/wazuh-manager}/bin/wazuh-manager-conf" key
+    local cli="${WAZUH_MANAGER_HOME:-/var/wazuh-manager}/bin/wazuh-manager-conf" key out
     [[ -r "$conf" && -x "$cli" ]] || return 0
     [[ "$1" == "url" ]] && key=indexer.hosts || key=indexer.ssl.certificate_authorities
-    "$cli" -f "$conf" get "$key" 2>/dev/null | "${PYTHON:-python3}" -I -c '
+    out="$("$cli" -f "$conf" --skip-file-checks get "$key" 2>/dev/null)" || return 0
+    printf '%s' "$out" | "${PYTHON:-python3}" -I -c '
 import json, sys
 try:
     values = json.load(sys.stdin)
@@ -43,7 +44,7 @@ if value and sys.argv[1] == "url" and "://" not in value:
     value = "https://" + value
 if value:
     print(value)
-' "$1" 2>/dev/null
+' "$1" 2>/dev/null || true
 }
 
 indexer_conf_url() { _indexer_conf_value url; }

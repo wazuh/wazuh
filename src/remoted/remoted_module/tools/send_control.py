@@ -97,7 +97,7 @@ def global_prefix_from_conf(conf_path: str = DEFAULT_MANAGER_CONF) -> str:
     """
     tool = os.path.join(os.environ.get("WAZUH_MANAGER_HOME", "/var/wazuh-manager"), "bin", "wazuh-manager-conf")
     try:
-        result = subprocess.run([tool, "-f", conf_path, "get", "remote.https.global_prefix"],
+        result = subprocess.run([tool, "-f", conf_path, "--skip-file-checks", "get", "remote.https.global_prefix"],
                                 capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return ""

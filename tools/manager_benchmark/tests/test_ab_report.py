@@ -955,6 +955,23 @@ def test_the_probe_address_comes_from_the_manager_config_else_127_0_0_1(tmp_path
         assert "https://localhost:9200" not in open(os.path.join(BENCH, script)).read()
 
 
+def test_indexer_control_falls_back_when_the_tool_refuses_the_config(tmp_path):
+    """indexer_control.sh runs under `set -euo pipefail`: a `get` that fails must leave the address to the default,
+    not end the script with no message. The read never needs the files the configuration names."""
+    conf = tmp_path / "wazuh-manager.yml"
+    conf.write_text("indexer: {}\n")
+    home = tmp_path / "home"
+    log = fake_conf_cli.install(str(home), values={})                     # every `get` exits 2
+    env = dict(os.environ, PYTHON=sys.executable, WAZUH_MANAGER_CONF=str(conf), WAZUH_MANAGER_HOME=str(home))
+    env.pop("INDEXER_URL", None)
+    env.pop("INDEXER_HOST", None)
+    out = subprocess.run(["bash", os.path.join(BENCH, "indexer_control.sh"), "--help"],
+                         capture_output=True, text=True, env=env, timeout=30)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert "now: https://127.0.0.1:9200" in out.stdout
+    assert open(log).read().splitlines() == [f"-f {conf} --skip-file-checks get indexer.hosts"]
+
+
 def test_ab_indexer_uses_the_derived_address(tmp_path):
     conf = tmp_path / "wazuh-manager.yml"
     conf.write_text("indexer: {}\n")

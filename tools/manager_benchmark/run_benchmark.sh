@@ -101,7 +101,7 @@ usage() { grep '^#' "$0" | sed 's/^# \{0,1\}//'; }
 conf_value() {
     local cli="${WAZUH_MANAGER_HOME:-/var/wazuh-manager}/bin/wazuh-manager-conf"
     [[ -r "$MANAGER_CONF" && -x "$cli" ]] || return 0
-    "$cli" -f "$MANAGER_CONF" get "$1" 2>/dev/null || true
+    "$cli" -f "$MANAGER_CONF" --skip-file-checks get "$1" 2>/dev/null || true
 }
 cluster_name_from_conf() { conf_value cluster.name; }
 global_prefix_from_conf() { conf_value remote.https.global_prefix; }
