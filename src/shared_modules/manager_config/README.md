@@ -156,12 +156,15 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   key, a second document.
   Element-level (on a pointer, the rest still validated): a duplicate key (the first occurrence kept, the message
   naming both lines), a key that is not a string (the pair left out, reported on its mapping) and U+0000 in a quoted
-  value or key (the consumers read values as C strings, so they would see only the text before it). Every value is
-  read under the JSON pointer of its keys and every element-level problem keeps a copy of it, so both are bounded:
-  the schema's longest name is 25 bytes and no section takes names of the operator's choosing, so a key over 256
-  bytes is refused outright, and the first 100 element-level problems are kept, followed by one entry with no pointer
-  that counts the rest (`N more problems in the YAML text are not listed`). Without the two bounds a 1 MiB text of
-  long nested keys, each holding a flow mapping of keys that are not strings, needed gigabytes. The depth limit is
+  value or key (the consumers read values as C strings, so they would see only the text before it). Any other control
+  character follows YAML: typed into the file as is, libyaml refuses the whole file (`control characters are not
+  allowed`); written as an escape in a double-quoted string (`"\x01"`), it is data, which the schema judges per option
+  (the `auth.ciphers` pattern refuses it, for example). Every value is read under the JSON pointer of its keys and
+  every element-level problem keeps a copy of it, so both are bounded: the schema's longest name is 25 bytes and no
+  section takes names of the operator's choosing, so a key over 256 bytes is refused outright, and the first 100
+  element-level problems are kept, followed by one entry with no pointer that counts the rest (`N more problems in
+  the YAML text are not listed`). Without the two bounds a 1 MiB text of long nested keys, each holding a flow mapping
+  of keys that are not strings, needed gigabytes. The depth limit is
   enforced on the start events, before libyaml reads further: past a few thousand open collections its cost grows
   quadratically. libyaml's own encoding detection is kept, so a UTF-8 byte order mark is skipped; a stream it detects
   as UTF-16 is refused.
