@@ -977,6 +977,57 @@ TEST(BKTraceTest, SubscribeTraceableNotFound)
     subscribeTraceableNotFoundTest<bk::rx::Controller>();
 }
 
+// Backend contract: a controller built without traceables still runs its terms and has nothing to subscribe to
+template<typename Controller>
+void noTraceablesTest()
+{
+    Controller c(EasyExp::term("term", true), {});
+    ASSERT_TRUE(c.getTraceables().empty());
+
+    Subscriber<Controller> s;
+    auto subRes = c.subscribe("term", s.getSubscriber());
+    ASSERT_TRUE(base::isError(subRes));
+    ASSERT_EQ(base::getError(subRes).message, "Traceable not found");
+
+    auto event = std::make_shared<json::Json>();
+    ASSERT_NO_THROW(event = c.ingestGet(std::move(event)));
+    ASSERT_NE(event, nullptr);
+    ASSERT_TRUE(event->isArray());
+    ASSERT_EQ(event->size(), 1);
+    std::string name;
+    ASSERT_EQ(event->getString(name, "/0/name"), json::RetGet::Success);
+    ASSERT_EQ(name, "term");
+    ASSERT_EQ(event->getBool("/0/result"), true);
+}
+
+TEST(BKTraceTest, NoTraceables)
+{
+    noTraceablesTest<bk::taskf::Controller>();
+    noTraceablesTest<bk::rx::Controller>();
+}
+
+// A subscriber receives the text and the result of each term, failures included
+template<typename Controller>
+void publishesTextAndResultTest()
+{
+    Controller c(base::Chain::create("asset", {EasyExp::term("ok", true), EasyExp::term("ko", false)}), {"asset"});
+    std::vector<std::pair<std::string, bool>> published;
+    auto subRes = c.subscribe(
+        "asset", [&published](const std::string& trace, bool success) { published.emplace_back(trace, success); });
+    ASSERT_FALSE(base::isError(subRes)) << "Error subscribing: " << base::getError(subRes).message;
+
+    auto event = std::make_shared<json::Json>();
+    ASSERT_NO_THROW(c.ingest(std::move(event)));
+    const std::vector<std::pair<std::string, bool>> expected {{SUCCES_TRACE, true}, {FAILURE_TRACE, false}};
+    ASSERT_EQ(published, expected);
+}
+
+TEST(BKTraceTest, PublishesTextAndResult)
+{
+    publishesTextAndResultTest<bk::taskf::Controller>();
+    publishesTextAndResultTest<bk::rx::Controller>();
+}
+
 template<typename Controller>
 void multipleSubscribersTest()
 {

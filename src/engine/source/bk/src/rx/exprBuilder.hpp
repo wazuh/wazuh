@@ -176,7 +176,7 @@ private:
                     // TODO: should we allow to not include tracer?
                     if (tracer != nullptr)
                     {
-                        tracer(std::string {result->trace()}, result->success());
+                        tracer(result->trace(), result->success());
                     }
                     return result;
                 });
