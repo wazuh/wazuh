@@ -180,6 +180,7 @@ TEST(YamlValueRanges, EmptyValueIsZeroWidthAfterTheColon)
     EXPECT_EQ(range.beginColumn, 7u);
     expectMaskable(text, range);
 }
+}
 
 TEST(YamlValueRanges, OffsetsAreBytes)
 {
@@ -230,6 +231,11 @@ TEST(YamlValueRanges, NonStringKeyPairIsNotReported)
     EXPECT_EQ(slice(text, ranges[1]), "1515: x\n  port: 1");
     // A key that is a collection: its contents are not reported under any pointer either.
     EXPECT_TRUE(rangesOk("auth:\n  ? [port]\n  : 1515\n", {"", "/auth/0", "/auth/port"}).size() == 1u);
+    // Nor is a duplicate key inside either one, whose value would otherwise be reported under the pointer the left-out
+    // subtree spells from its own root.
+    EXPECT_TRUE(
+        rangesOk("1:\n  cluster:\n    key: \"A\"\n    key: \"B\"\n", {"/cluster/key", "/1/cluster/key"}).empty());
+    EXPECT_TRUE(rangesOk("auth:\n  ? {key: \"A\", key: \"B\"}\n  : 1515\n", {"/key", "/auth/key"}).empty());
 }
 
 TEST(YamlValueRanges, PointersAreEscapedAndNested)
