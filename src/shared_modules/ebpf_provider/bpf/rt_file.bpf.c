@@ -1315,11 +1315,15 @@ int kprobe__vfs_rename_old(struct pt_regs* ctx)
 
 /* The socket a listen() or bind() is working on, from its entry probe to its
  * return probe. Keyed by thread, like write_mnt_map, so an entry stays only
- * for the length of one call; LRU, so a missed return cannot leak one. */
+ * for the length of one call; LRU, so a missed return cannot leak one. An
+ * entry a missed return left behind holds the other call's protocol, so a
+ * later return probe of the other kind does not take it. */
 struct socket_call
 {
     __u64 sk;
     __u64 cgroup_id;
+    __u32 protocol;
+    __u32 _reserved;
 };
 
 struct
@@ -1383,14 +1387,15 @@ statfunc void remember_socket_call(struct sock* sk, __u16 protocol)
     if (!sk || socket_protocol(sk) != protocol || !cgroup_wanted(&call.cgroup_id))
         return;
     call.sk = (__u64)sk;
+    call.protocol = protocol;
 
     __u64 id = bpf_get_current_pid_tgid();
     bpf_map_update_elem(&socket_call_map, &id, &call, BPF_ANY);
 }
 
-/* Return probe: the remembered socket when the call succeeded, else NULL. The
- * entry is removed either way. */
-statfunc struct sock* recall_socket_call(struct pt_regs* ctx, __u64* cgroup_id)
+/* Return probe: the remembered socket when the call succeeded and was
+ * remembered for this protocol, else NULL. The entry is removed either way. */
+statfunc struct sock* recall_socket_call(struct pt_regs* ctx, __u16 protocol, __u64* cgroup_id)
 {
     __u64 id = bpf_get_current_pid_tgid();
     struct socket_call* found = bpf_map_lookup_elem(&socket_call_map, &id);
@@ -1399,7 +1404,7 @@ statfunc struct sock* recall_socket_call(struct pt_regs* ctx, __u64* cgroup_id)
 
     struct socket_call call = *found;
     bpf_map_delete_elem(&socket_call_map, &id);
-    if ((int)PT_REGS_RC_CORE(ctx) != 0)
+    if (call.protocol != protocol || (int)PT_REGS_RC_CORE(ctx) != 0)
         return NULL;
 
     *cgroup_id = call.cgroup_id;
@@ -1417,7 +1422,7 @@ SEC("kretprobe/inet_csk_listen_start")
 int kretprobe__inet_csk_listen_start(struct pt_regs* ctx)
 {
     __u64 cgroup_id = 0;
-    struct sock* sk = recall_socket_call(ctx, &cgroup_id);
+    struct sock* sk = recall_socket_call(ctx, IPPROTO_TCP, &cgroup_id);
     if (sk)
         submit_socket_event(sk, cgroup_id, 1);
     return 0;
@@ -1446,7 +1451,7 @@ statfunc void remember_udp_bind(struct pt_regs* ctx)
 statfunc void submit_udp_bind(struct pt_regs* ctx)
 {
     __u64 cgroup_id = 0;
-    struct sock* sk = recall_socket_call(ctx, &cgroup_id);
+    struct sock* sk = recall_socket_call(ctx, IPPROTO_UDP, &cgroup_id);
     if (sk && socket_port_locked(sk))
         submit_socket_event(sk, cgroup_id, 1);
 }
