@@ -35,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -250,6 +251,148 @@ namespace ca_bundle
      * bundle (README, "Public API"). Round-trips through parseBundle().
      */
     std::string renderBlock(const PublicationBlock& block);
+
+    // ---------------------------------------------------------------------------------------
+    // CRL model: the revocation lists `wazuh-manager-certs revoke` writes next to the bundle
+    // (`crl.pem`) and remoted serves on GET /crl. Same rules as above: pure functions over bytes
+    // and OpenSSL objects, no file reads, no logging. Null pointers never crash: every function
+    // documents what it returns for one.
+    // ---------------------------------------------------------------------------------------
+
+    /// Largest serialized CRL set the tool writes and remoted reads or serves, in bytes.
+    constexpr std::size_t kMaxCrlBytes = 64 * 1024;
+
+    /// Deleter kept out of line so X509_CRL can stay incomplete for the header's includers.
+    struct X509CrlDeleter
+    {
+        void operator()(X509_CRL* crl) const noexcept;
+    };
+
+    /// Owning X509_CRL handle.
+    using X509CrlPtr = std::unique_ptr<X509_CRL, X509CrlDeleter>;
+
+    /**
+     * @brief Who issued a CRL, or who a CA is, as one comparable value.
+     *
+     * `nameDer` is the raw `i2d_X509_NAME` encoding of the name (never a canonical comparison such
+     * as `X509_NAME_cmp`), `keyId` the raw key identifier bytes (not hex). Two CAs with the same
+     * subject and different keys are different issuers. Ordered byte-wise on (`nameDer`, `keyId`).
+     */
+    struct IssuerId
+    {
+        std::string nameDer;
+        std::string keyId;
+
+        bool operator==(const IssuerId& other) const;
+        bool operator!=(const IssuerId& other) const;
+        bool operator<(const IssuerId& other) const;
+    };
+
+    /**
+     * @brief The key identifier of @p ca, as raw bytes.
+     *
+     * The octets of its Subject Key Identifier extension, read with
+     * `X509_get_ext_d2i(NID_subject_key_identifier)` (never through OpenSSL's cached accessor);
+     * without that extension, the SHA-1 of the subjectPublicKey BIT STRING contents
+     * (`X509_pubkey_digest`, RFC 5280 4.2.1.2 method 1). An extension that is present but empty,
+     * repeated or undecodable gives an empty string -- never the fallback -- so no CRL can match that
+     * CA. Null gives an empty string.
+     */
+    std::string keyIdOf(const X509* ca);
+
+    /// The issuer of @p crl: its issuer name and the key identifier of its Authority Key
+    /// Identifier extension. std::nullopt for a null CRL or one without an AKI key identifier.
+    std::optional<IssuerId> issuerIdOf(const X509_CRL* crl);
+
+    /// @p ca as an issuer: its subject name and keyIdOf(). Null gives a default IssuerId.
+    IssuerId issuerIdOf(const X509* ca);
+
+    /**
+     * @brief Whether @p ca issued @p crl: issuerIdOf(crl) == issuerIdOf(ca) AND the CRL's
+     *        signature verifies with @p ca's public key.
+     *
+     * The signature alone is not enough: a CRL naming another issuer verifies under any key that
+     * signed it. False for any null argument.
+     */
+    bool crlSignedBy(const X509_CRL* crl, const X509* ca);
+
+    /**
+     * @brief A serial number in the one format every CRL comparison uses.
+     *
+     * Upper-case hex of the value in whole bytes, without extra leading zero bytes ("0A", "0100");
+     * zero is "00". A negative or null serial gives an empty string, which sorts first under
+     * serialLess(); callers that revoke a certificate refuse one whose serial is empty.
+     */
+    std::string serialHexOf(const ASN1_INTEGER* serial);
+
+    /// serialHexOf() of @p certificate's serial number. Null gives an empty string.
+    std::string serialHexOf(const X509* certificate);
+
+    /**
+     * @brief Numeric order of serialHexOf() strings: shorter first, then lexicographic.
+     *
+     * This is NOT std::string's operator<, so set algorithms over revokedSerialsOf() results
+     * (std::includes, std::set_difference) must be given this comparator.
+     */
+    bool serialLess(const std::string& left, const std::string& right);
+
+    /// Every revoked serial of @p crl in serialHexOf() format, sorted with serialLess() and
+    /// without duplicates. Null gives an empty vector.
+    std::vector<std::string> revokedSerialsOf(const X509_CRL* crl);
+
+    /// The CRL Number extension of @p crl. std::nullopt when it is absent, negative, does not fit
+    /// in int64, or @p crl is null.
+    std::optional<std::int64_t> crlNumberOf(const X509_CRL* crl);
+
+    /// The CRL file that belongs to @p bundlePath: `crl.pem` in the bundle's own directory
+    /// (`crl.pem` alone when the bundle path has no directory).
+    std::filesystem::path crlPathFor(const std::filesystem::path& bundlePath);
+
+    /// What parseCrlFile() read.
+    struct ParsedCrlFile
+    {
+        std::vector<X509CrlPtr> crls; ///< In canonical order (IssuerId ascending); empty unless wellFormed.
+        bool wellFormed {false};
+    };
+
+    /**
+     * @brief Read a CRL file: the X509 CRL blocks of a document that must be canonical.
+     *
+     * Canonical means EXACTLY serializeCrls() of the CRLs it contains, byte for byte: only
+     * `wazuh-manager-certs` writes `crl.pem` and only serializeCrls() produces the body of GET /crl,
+     * so legitimate input always is. Anything else -- an edit, stray text, a block of another type,
+     * indentation, CRLs out of order -- is not well formed. Rejecting by exact bytes is what keeps a
+     * damaged file from ever reading as a smaller set: a caller that keeps its last good set
+     * (remoted) or refuses to overwrite revocations (the tool) must never take a damaged file for
+     * "fewer revocations". The only input that is well formed and carries no CRL is the EMPTY one.
+     * What exact bytes cannot see: a file missing a WHOLE block is canonical for the blocks left,
+     * and a file truncated to zero bytes is the empty set; the tool only ever replaces the file
+     * atomically, so neither is a way it gets damaged.
+     *
+     * Also not well formed: input larger than kMaxCrlBytes (never read); a read that does not end
+     * cleanly (the LAST queued error must be the PEM library's PEM_R_NO_START_LINE), which covers an
+     * encrypted block -- the passphrase callback refuses, so reading never prompts on a terminal;
+     * a CRL without an AKI key identifier; a CRL without a usable crlNumberOf(); two CRLs with the
+     * same IssuerId. When the input is read, the OpenSSL error queue is cleared before and after. When not well
+     * formed, `crls` is empty.
+     */
+    ParsedCrlFile parseCrlFile(std::string_view pem);
+
+    /// PEM of @p crls in canonical order (IssuerId ascending), whatever order they come in.
+    /// Empty if any element is null or has no issuerIdOf() -- and also for an empty set, so a
+    /// caller that may hold none checks `crls.empty()` first instead of reading "" as a failure.
+    std::string serializeCrls(const std::vector<X509CrlPtr>& crls);
+
+    /**
+     * @brief The CRL fingerprint published as `crl_generation` and `Wazuh-CRL-Digest`.
+     *
+     * Lower-case hex SHA-256 of the DER encodings of @p crls, sorted byte-wise (unsigned, the
+     * shorter first on a common prefix) and concatenated without a separator -- the order of the
+     * hash is NOT the order of serializeCrls(). Anyone holding the served PEM recomputes it. An
+     * empty set gives the SHA-256 of the empty string; an element that is null or cannot be
+     * encoded gives an empty string.
+     */
+    std::string crlContentSha256(const std::vector<X509CrlPtr>& crls);
 
     /// What describe() found about one certificate of a bundle.
     struct CertificateFacts

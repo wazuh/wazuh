@@ -143,6 +143,13 @@ namespace manager_certs
         std::function<int(int fd)> close {};
         std::function<int(int oldDirectoryFd, const char* oldName, int newDirectoryFd, const char* newName)>
             renameat {};
+        /// writeCrlFile()'s publication when no CRL file exists yet: a link that fails with EEXIST
+        /// instead of replacing whatever appeared meanwhile.
+        std::function<int(int oldDirectoryFd, const char* oldName, int newDirectoryFd, const char* newName, int flags)>
+            linkat {};
+        /// writeCrlFile()'s removal of the temporary once linkat() published it (called once, after
+        /// that success only; every cleanup on a failure uses the real call).
+        std::function<int(int directoryFd, const char* name, int flags)> unlinkat {};
     };
 
     /**

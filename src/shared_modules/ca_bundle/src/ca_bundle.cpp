@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <tuple>
 #include <utility>
 
 namespace ca_bundle
@@ -528,6 +529,533 @@ namespace ca_bundle
         text += std::string {kWrittenByField} + " " + block.writtenBy + "\n";
         text += std::string {kFence} + "\n";
         return text;
+    }
+
+    namespace
+    {
+        using OctetStringPtr = std::unique_ptr<ASN1_OCTET_STRING, decltype(&ASN1_OCTET_STRING_free)>;
+        using AuthorityKeyIdPtr = std::unique_ptr<AUTHORITY_KEYID, decltype(&AUTHORITY_KEYID_free)>;
+        using IntegerPtr = std::unique_ptr<ASN1_INTEGER, decltype(&ASN1_INTEGER_free)>;
+
+        /// The bytes of an ASN.1 string, as-is.
+        std::string bytesOf(const ASN1_STRING* value)
+        {
+            if (value == nullptr)
+            {
+                return {};
+            }
+            const unsigned char* data = ASN1_STRING_get0_data(value);
+            const int length = ASN1_STRING_length(value);
+            if (data == nullptr || length <= 0)
+            {
+                return {};
+            }
+            return std::string {reinterpret_cast<const char*>(data), static_cast<std::size_t>(length)};
+        }
+
+        /// The DER encoding of @p name, or nullopt when OpenSSL cannot produce it.
+        std::optional<std::string> nameDerOf(const X509_NAME* name)
+        {
+            if (name == nullptr)
+            {
+                return std::nullopt;
+            }
+
+            unsigned char* raw = nullptr;
+            const int length = i2d_X509_NAME(name, &raw);
+            if (length <= 0 || raw == nullptr)
+            {
+                ERR_clear_error();
+                OPENSSL_free(raw);
+                return std::nullopt;
+            }
+            const std::unique_ptr<unsigned char, decltype(&freeOpensslBuffer)> buffer {raw, &freeOpensslBuffer};
+            return std::string {reinterpret_cast<const char*>(buffer.get()), static_cast<std::size_t>(length)};
+        }
+
+        /// The CRL's DER encoding, or nullopt when OpenSSL cannot produce it -- derOf() for a CRL.
+        std::optional<std::string> crlDerOf(const X509_CRL* crl)
+        {
+            if (crl == nullptr)
+            {
+                return std::nullopt;
+            }
+
+            unsigned char* raw = nullptr;
+            const int length = i2d_X509_CRL(crl, &raw);
+            if (length <= 0 || raw == nullptr)
+            {
+                ERR_clear_error();
+                OPENSSL_free(raw);
+                return std::nullopt;
+            }
+            const std::unique_ptr<unsigned char, decltype(&freeOpensslBuffer)> buffer {raw, &freeOpensslBuffer};
+            return std::string {reinterpret_cast<const char*>(buffer.get()), static_cast<std::size_t>(length)};
+        }
+
+        /// A CRL paired with the identity it is ordered by.
+        struct KeyedCrl
+        {
+            IssuerId issuer;
+            const X509_CRL* crl;
+        };
+
+        /// @p crls keyed by issuerIdOf() and sorted by it, or nullopt when one is null or has none.
+        ///
+        /// Stable, so two CRLs that claim the same issuer (which parseCrlFile() never produces)
+        /// still come out in a deterministic order: the one they were given in.
+        std::optional<std::vector<KeyedCrl>> canonicalOrder(const std::vector<X509CrlPtr>& crls)
+        {
+            std::vector<KeyedCrl> keyed;
+            keyed.reserve(crls.size());
+            for (const auto& crl : crls)
+            {
+                auto issuer = issuerIdOf(crl.get());
+                if (!issuer)
+                {
+                    return std::nullopt;
+                }
+                keyed.push_back({std::move(*issuer), crl.get()});
+            }
+            std::stable_sort(keyed.begin(),
+                             keyed.end(),
+                             [](const KeyedCrl& left, const KeyedCrl& right) { return left.issuer < right.issuer; });
+            return keyed;
+        }
+
+        /// Passphrase callback that never answers: with OpenSSL's default one, an encrypted PEM
+        /// block would stop the reader to ask for a passphrase on the controlling terminal.
+        int refusePassphrase(char* /*buffer*/, int /*size*/, int /*rwflag*/, void* /*userdata*/)
+        {
+            return 0;
+        }
+    } // namespace
+
+    void X509CrlDeleter::operator()(X509_CRL* crl) const noexcept
+    {
+        X509_CRL_free(crl);
+    }
+
+    bool IssuerId::operator==(const IssuerId& other) const
+    {
+        return std::tie(nameDer, keyId) == std::tie(other.nameDer, other.keyId);
+    }
+
+    bool IssuerId::operator!=(const IssuerId& other) const
+    {
+        return !(*this == other);
+    }
+
+    bool IssuerId::operator<(const IssuerId& other) const
+    {
+        // std::string compares through char_traits<char>, which orders as unsigned char: byte-wise.
+        return std::tie(nameDer, keyId) < std::tie(other.nameDer, other.keyId);
+    }
+
+    std::string keyIdOf(const X509* ca)
+    {
+        if (ca == nullptr)
+        {
+            return {};
+        }
+
+        // Decoded from the extension itself rather than read through X509_get0_subject_key_id():
+        // that accessor answers from the flags OpenSSL caches on the object, and the identity an
+        // issuer is matched by must be what the certificate says now, not what was cached.
+        int critical = 0;
+        OctetStringPtr subjectKeyId {
+            static_cast<ASN1_OCTET_STRING*>(X509_get_ext_d2i(ca, NID_subject_key_identifier, &critical, nullptr)),
+            &ASN1_OCTET_STRING_free};
+        if (subjectKeyId)
+        {
+            return bytesOf(subjectKeyId.get());
+        }
+        ERR_clear_error();
+
+        // -1 is "absent". Anything else here is an extension that is present but repeated (-2) or
+        // undecodable: falling back to the key digest would give this CA an identity its own
+        // certificate does not claim, so it gets none, and no CRL can name it.
+        if (critical != -1)
+        {
+            return {};
+        }
+
+        // RFC 5280 4.2.1.2 method 1: SHA-1 over the subjectPublicKey BIT STRING contents, which is
+        // what X509_pubkey_digest hashes (not the whole SubjectPublicKeyInfo).
+        std::array<unsigned char, EVP_MAX_MD_SIZE> digest {};
+        unsigned int length = 0;
+        if (X509_pubkey_digest(ca, EVP_sha1(), digest.data(), &length) != 1 || length == 0)
+        {
+            ERR_clear_error();
+            return {};
+        }
+        return std::string {reinterpret_cast<const char*>(digest.data()), length};
+    }
+
+    std::optional<IssuerId> issuerIdOf(const X509_CRL* crl)
+    {
+        if (crl == nullptr)
+        {
+            return std::nullopt;
+        }
+
+        int critical = 0;
+        AuthorityKeyIdPtr authorityKeyId {
+            static_cast<AUTHORITY_KEYID*>(X509_CRL_get_ext_d2i(crl, NID_authority_key_identifier, &critical, nullptr)),
+            &AUTHORITY_KEYID_free};
+        // An AKI without a keyIdentifier (issuer name + serial only), or with an empty one, says
+        // nothing a CA's key identifier could be matched against: the CRL has no usable issuer.
+        if (!authorityKeyId || authorityKeyId->keyid == nullptr || ASN1_STRING_length(authorityKeyId->keyid) <= 0)
+        {
+            ERR_clear_error();
+            return std::nullopt;
+        }
+
+        auto nameDer = nameDerOf(X509_CRL_get_issuer(crl));
+        if (!nameDer)
+        {
+            return std::nullopt;
+        }
+
+        IssuerId issuer;
+        issuer.nameDer = std::move(*nameDer);
+        issuer.keyId = bytesOf(authorityKeyId->keyid);
+        return issuer;
+    }
+
+    IssuerId issuerIdOf(const X509* ca)
+    {
+        IssuerId issuer;
+        if (ca == nullptr)
+        {
+            return issuer;
+        }
+
+        // A subject that cannot be encoded leaves nameDer empty; a CRL's issuer never is (its
+        // issuerIdOf() gives nullopt instead), so such a CA matches no CRL.
+        issuer.nameDer = nameDerOf(X509_get_subject_name(ca)).value_or(std::string {});
+        issuer.keyId = keyIdOf(ca);
+        return issuer;
+    }
+
+    bool crlSignedBy(const X509_CRL* crl, const X509* ca)
+    {
+        if (crl == nullptr || ca == nullptr)
+        {
+            return false;
+        }
+
+        // The identity first: a signature only proves which key signed, and a CRL that names
+        // another issuer verifies just as well under that key.
+        const auto crlIssuer = issuerIdOf(crl);
+        if (!crlIssuer || *crlIssuer != issuerIdOf(ca))
+        {
+            return false;
+        }
+
+        EVP_PKEY* key = X509_get0_pubkey(ca);
+        // X509_CRL_verify takes a non-const X509_CRL* (it may cache the encoding) but does not
+        // modify the CRL in any observable way.
+        const bool verifies = key != nullptr && X509_CRL_verify(const_cast<X509_CRL*>(crl), key) == 1;
+        ERR_clear_error(); // a failed verification queues the reason; nothing here reports it
+        return verifies;
+    }
+
+    std::string serialHexOf(const ASN1_INTEGER* serial)
+    {
+        // Never the absolute value: a negative serial is not the positive one with the same
+        // digits, so it gets no representation at all rather than one that could collide.
+        if (serial == nullptr || (ASN1_STRING_type(serial) & V_ASN1_NEG) != 0)
+        {
+            return {};
+        }
+
+        // The magnitude, big-endian. OpenSSL keeps it minimal when it decodes, but an INTEGER
+        // built by hand can carry leading zero bytes, and the format has exactly one spelling per
+        // value.
+        const unsigned char* data = ASN1_STRING_get0_data(serial);
+        const int length = ASN1_STRING_length(serial);
+        std::size_t begin = 0;
+        const auto size = (data != nullptr && length > 0) ? static_cast<std::size_t>(length) : 0U;
+        while (begin < size && data[begin] == 0)
+        {
+            ++begin;
+        }
+        if (begin == size)
+        {
+            return "00";
+        }
+
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        std::string hex;
+        hex.reserve((size - begin) * 2);
+        for (std::size_t index = begin; index < size; ++index)
+        {
+            hex.push_back(kHex[data[index] >> 4]);
+            hex.push_back(kHex[data[index] & 0x0F]);
+        }
+        return hex;
+    }
+
+    std::string serialHexOf(const X509* certificate)
+    {
+        if (certificate == nullptr)
+        {
+            return {};
+        }
+        return serialHexOf(X509_get0_serialNumber(certificate));
+    }
+
+    bool serialLess(const std::string& left, const std::string& right)
+    {
+        // Whole bytes without leading zeros: a longer string is a larger number, and among equal
+        // lengths upper-case hex orders the same as the values it spells.
+        if (left.size() != right.size())
+        {
+            return left.size() < right.size();
+        }
+        return left < right;
+    }
+
+    std::vector<std::string> revokedSerialsOf(const X509_CRL* crl)
+    {
+        std::vector<std::string> serials;
+        if (crl == nullptr)
+        {
+            return serials;
+        }
+
+        // X509_CRL_get_REVOKED takes a non-const X509_CRL* but only returns the stack it holds.
+        const STACK_OF(X509_REVOKED)* revoked = X509_CRL_get_REVOKED(const_cast<X509_CRL*>(crl));
+        const int count = revoked != nullptr ? sk_X509_REVOKED_num(revoked) : 0;
+        serials.reserve(count > 0 ? static_cast<std::size_t>(count) : 0U);
+        for (int index = 0; index < count; ++index)
+        {
+            const X509_REVOKED* entry = sk_X509_REVOKED_value(revoked, index);
+            if (entry != nullptr)
+            {
+                serials.push_back(serialHexOf(X509_REVOKED_get0_serialNumber(entry)));
+            }
+        }
+
+        // Sorted with serialLess() so the set algorithms callers run over two of these agree with
+        // the order they were built in.
+        std::sort(serials.begin(), serials.end(), serialLess);
+        serials.erase(std::unique(serials.begin(), serials.end()), serials.end());
+        return serials;
+    }
+
+    std::optional<std::int64_t> crlNumberOf(const X509_CRL* crl)
+    {
+        if (crl == nullptr)
+        {
+            return std::nullopt;
+        }
+
+        int critical = 0;
+        IntegerPtr number {static_cast<ASN1_INTEGER*>(X509_CRL_get_ext_d2i(crl, NID_crl_number, &critical, nullptr)),
+                           &ASN1_INTEGER_free};
+        if (!number)
+        {
+            ERR_clear_error();
+            return std::nullopt;
+        }
+        if ((ASN1_STRING_type(number.get()) & V_ASN1_NEG) != 0)
+        {
+            return std::nullopt;
+        }
+
+        std::int64_t value = 0;
+        if (ASN1_INTEGER_get_int64(&value, number.get()) != 1 || value < 0)
+        {
+            // Larger than int64: the CRL Number goes up to 20 octets, this model does not.
+            ERR_clear_error();
+            return std::nullopt;
+        }
+        return value;
+    }
+
+    std::filesystem::path crlPathFor(const std::filesystem::path& bundlePath)
+    {
+        const auto directory = bundlePath.parent_path();
+        if (directory.empty())
+        {
+            return std::filesystem::path {"crl.pem"};
+        }
+        return directory / "crl.pem";
+    }
+
+    ParsedCrlFile parseCrlFile(std::string_view pem)
+    {
+        ParsedCrlFile result;
+        if (pem.empty())
+        {
+            // Nothing to misunderstand: an empty document is well formed and carries no CRL. It is
+            // the only input that is: anything else that yields no CRL is a damaged file, and a
+            // caller must never read a damaged file as "nothing revoked".
+            result.wellFormed = true;
+            return result;
+        }
+
+        // Checked before the BIO exists, so the size handed to it always fits in an int.
+        if (pem.size() > kMaxCrlBytes)
+        {
+            return result;
+        }
+
+        // Errors left over from an unrelated call must not decide how this read ended.
+        ERR_clear_error();
+
+        BioPtr bio {BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())), &BIO_free};
+        if (!bio)
+        {
+            ERR_clear_error();
+            return result;
+        }
+
+        // PEM_read_bio_X509_CRL skips blocks of other types without decoding their DER (it does
+        // decode their base64, so corrupt base64 in a foreign block still stops it); the canonical
+        // comparison below rejects any file that had such a block. It fails at
+        // end of input with a "no start line" error; any other reason means a block it could not
+        // decode. An encrypted block asks the passphrase callback, which refuses: that is a read
+        // failure, never a prompt on the terminal.
+        std::vector<X509CrlPtr> crls;
+        for (X509CrlPtr crl {PEM_read_bio_X509_CRL(bio.get(), nullptr, &refusePassphrase, nullptr)}; crl;
+             crl.reset(PEM_read_bio_X509_CRL(bio.get(), nullptr, &refusePassphrase, nullptr)))
+        {
+            crls.push_back(std::move(crl));
+        }
+
+        // Only the LAST error decides, as in parseBundle(): a CRL that decoded can leave ASN.1
+        // complaints about a non-critical extension behind it, and those do not make the file
+        // unreadable -- the CRL-level checks below judge what this model needs from each one.
+        // The library is checked along with the reason, since reason codes are only unique within
+        // one library.
+        const unsigned long last = ERR_peek_last_error();
+        const bool readToEnd = ERR_GET_LIB(last) == ERR_LIB_PEM && ERR_GET_REASON(last) == PEM_R_NO_START_LINE;
+        ERR_clear_error();
+        if (!readToEnd)
+        {
+            return result;
+        }
+
+        // Non-empty input without a single CRL (text, whitespace, raw DER, a CRL under another
+        // label) is not an empty revocation list: it is a file we do not understand.
+        if (crls.empty())
+        {
+            return result;
+        }
+
+        // Every CRL has to be attributable to exactly one issuer and carry a number to be ordered
+        // by; one that does not, or a second CRL for the same issuer, makes the whole file one
+        // we do not understand, and nothing is taken from it.
+        std::vector<std::pair<IssuerId, X509CrlPtr>> keyed;
+        keyed.reserve(crls.size());
+        for (auto& crl : crls)
+        {
+            auto issuer = issuerIdOf(crl.get());
+            if (!issuer || !crlNumberOf(crl.get()))
+            {
+                ERR_clear_error();
+                return result;
+            }
+            keyed.emplace_back(std::move(*issuer), std::move(crl));
+        }
+        ERR_clear_error();
+
+        std::sort(
+            keyed.begin(), keyed.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+        const auto duplicate = std::adjacent_find(
+            keyed.begin(), keyed.end(), [](const auto& left, const auto& right) { return left.first == right.first; });
+        if (duplicate != keyed.end())
+        {
+            return result;
+        }
+
+        std::vector<X509CrlPtr> ordered;
+        ordered.reserve(keyed.size());
+        for (auto& entry : keyed)
+        {
+            ordered.push_back(std::move(entry.second));
+        }
+
+        // The file must be exactly what serializeCrls() writes for the CRLs read from it, byte for
+        // byte. The PEM reader skips as plain text anything it does not recognize as a block --
+        // stray text, a block of another type, and also a CRL whose header line was shifted,
+        // indented or cut -- so a damaged file can read as a smaller, perfectly valid set. No
+        // heuristic over the markers closes every such case; the comparison does, because every
+        // lost block, every extra byte and every out-of-order CRL changes the output. Legitimate
+        // input always passes: only serializeCrls() ever produces a CRL file.
+        const auto canonical = serializeCrls(ordered);
+        ERR_clear_error();
+        if (canonical != pem)
+        {
+            return result;
+        }
+
+        result.crls = std::move(ordered);
+        result.wellFormed = true;
+        return result;
+    }
+
+    std::string serializeCrls(const std::vector<X509CrlPtr>& crls)
+    {
+        const auto ordered = canonicalOrder(crls);
+        if (!ordered)
+        {
+            ERR_clear_error();
+            return {};
+        }
+
+        BioPtr bio {BIO_new(BIO_s_mem()), &BIO_free};
+        if (!bio)
+        {
+            ERR_clear_error();
+            return {};
+        }
+
+        for (const auto& entry : *ordered)
+        {
+            // PEM_write_bio_X509_CRL takes a non-const X509_CRL* but only encodes it.
+            if (PEM_write_bio_X509_CRL(bio.get(), const_cast<X509_CRL*>(entry.crl)) != 1)
+            {
+                ERR_clear_error();
+                return {};
+            }
+        }
+
+        char* data = nullptr;
+        const long length = BIO_get_mem_data(bio.get(), &data);
+        return (data != nullptr && length > 0) ? std::string {data, static_cast<std::size_t>(length)} : std::string {};
+    }
+
+    std::string crlContentSha256(const std::vector<X509CrlPtr>& crls)
+    {
+        std::vector<std::string> encodings;
+        encodings.reserve(crls.size());
+        for (const auto& crl : crls)
+        {
+            auto der = crlDerOf(crl.get());
+            if (!der)
+            {
+                // Same rule as contentSha256(): a fingerprint over part of the set is worse than
+                // none, because it would name a set nobody holds.
+                return {};
+            }
+            encodings.push_back(std::move(*der));
+        }
+
+        // Byte-wise order of the encodings (std::string compares as unsigned char, a prefix
+        // first), deliberately not serializeCrls()'s issuer order: anyone holding the served PEM
+        // recomputes this from the DER alone, without having to rebuild issuer identities.
+        std::sort(encodings.begin(), encodings.end());
+
+        std::string content;
+        for (const auto& der : encodings)
+        {
+            content += der;
+        }
+        return sha256Hex(content);
     }
 
     CertificateFacts describe(const X509* certificate, const X509* leaf)
