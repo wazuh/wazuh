@@ -197,9 +197,11 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   covers a copy the loader would reject; a value under a key that is not a string has no pointer and is never
   reported. Comments are not values: a secret left in a YAML comment is not covered by a range.
 - **A YAML text over 1 MiB is refused before parsing**, as an XML one is. The converter's output is read back under
-  the same limit; real files shrink when converted (closing tags disappear), so only an XML file close to the limit
-  and full of characters that need escaping could convert to more than 1 MiB — it then fails with the read-back
-  internal error on `/`.
+  the same limit. Typical files shrink when converted (closing tags disappear), but the converter adds a header naming
+  the source and quotes every string, so a file made mostly of one long value grows: an XML file within a few hundred
+  bytes of the limit can convert to more than 1 MiB even when nothing needs escaping (a 1 048 474-byte file whose only
+  long value is plain text did), and characters that need escaping widen that margin. Such a file fails with the
+  read-back internal error on `/`.
 
 ## Architecture
 
@@ -360,7 +362,7 @@ find the bytes of the secrets it masks (`framework/wazuh/core/manager_conf.py`, 
 | duplicate YAML key, key that is not a string | on the pointer of the duplicate or of its mapping: `duplicate key '<key>' (lines A and B)`, `key '<key>' is not a string; quote it to use it as a name (line N)`; past the first 100 such problems, one entry with an empty pointer: `N more problems in the YAML text are not listed` |
 | conversion of a value that is not valid UTF-8 | `the value is not valid UTF-8, which YAML cannot carry: re-encode the file as UTF-8`, on its pointer |
 | a quoted YAML value or key holding U+0000 (written `\0`, `\x00` or `\u0000`) | `a value may not contain the NUL character (line N)` on its pointer; `a key may not contain the NUL character (line N)` on its mapping |
-| conversion that does not read back identically (a bug, never a property of the file) | `internal error: the converted text does not read back as the same configuration`, on the pointer of the first difference |
+| conversion that does not read back identically (a bug, or a converted text over 1 MiB: see the design decision on the 1 MiB limit) | `internal error: the converted text does not read back as the same configuration`, on the pointer of the first difference |
 | `migrate-to-yml -o` on an existing file, or a file that cannot be written | `wazuh-manager-conf: <file>: the output file already exists` / `<file>: <step>: <system error>`, exit `1`, nothing left behind |
 | `migrate-to-yml --replace` with nothing to do but something to say | `wazuh-manager-conf: WARNING: <conf> is ignored: <yml> is the active configuration.` / `WARNING: <backup> already exists: <conf> was left in place.` on stderr, exit `0` |
 | schema / semantics | JSON pointer + violated keyword (`/remote/https/port: does not satisfy 'maximum' … [schema …]`; the schema root shows as `[schema /]`). `bin/wazuh-manager-conf` renders it as `(1244): Invalid configuration at '<pointer>': <reason>.` (`'/'` for an empty pointer) — `validate` one such line per problem, `get`/`dump` the first only; the C daemons put the file path in the subject and `Error::what()` (`<pointer>: <reason>`) in the reason |
