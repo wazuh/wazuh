@@ -18,7 +18,8 @@
 #include <unordered_map>
 #include <vector>
 
-#include "addressRule.hpp"        // Value type only; pulls no I/O headers.
+#include "addressRule.hpp" // Value type only; pulls no I/O headers.
+#include "agentInstances.hpp"
 #include "common/logThrottle.hpp" // Safe in a header: LogThrottle deliberately does not log.
 #include "iAgentKeystore.hpp"
 #include "managerConfDir.hpp"
@@ -125,6 +126,10 @@ namespace remoted::auth
          */
         std::optional<AgentLookup> lookup(AgentId agentId, std::string_view peerIp) const override;
 
+        /// @copydoc IAgentKeystore::recordInstance
+        /// The state survives a reload of client.keys for every agent whose key did not change.
+        bool recordInstance(AgentId agentId, std::uint64_t instance, std::int64_t nowSec) override;
+
         // Health counters behind the remoted.auth.keystore.* pull metrics (registered by the
         // facade -- this class stays metrics-library-free, the same constraint that keeps
         // loggerHelper.h out of this header). Plain relaxed atomics: reload() maintains them,
@@ -178,6 +183,8 @@ namespace remoted::auth
             std::vector<std::uint8_t> key;
             /// Parsed ip column. Always present: a line whose column failed to parse is not loaded.
             AddressRule address;
+            /// Agent instances seen signing with this key; see recordInstance().
+            AgentInstances instances;
         };
 
         /// Watcher thread entry point: an exception barrier around watcherLoopBody(). A throw

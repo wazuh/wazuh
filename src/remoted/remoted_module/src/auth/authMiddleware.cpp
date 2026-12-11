@@ -10,6 +10,7 @@
 
 #include "authMiddleware.hpp"
 
+#include "agentInstances.hpp"
 #include "common/logThrottle.hpp"
 #include "jwt/canonicalAgentId.hpp"
 #include "jwt/jwtProfileV1.hpp"
@@ -189,7 +190,8 @@ namespace remoted::auth
     std::variant<VerifiedAgent, AuthError> AuthMiddleware::authenticate(std::string_view protocolVersionHeader,
                                                                         std::string_view authorizationHeader,
                                                                         std::string_view peerIp,
-                                                                        std::int64_t currentUnixTimeSeconds) const
+                                                                        std::int64_t currentUnixTimeSeconds,
+                                                                        std::string_view agentInstanceHeader) const
     {
         using jwt_profile::v1::JwtRequestTokenVerifier;
 
@@ -275,6 +277,22 @@ namespace remoted::auth
         if (!result.ok())
         {
             return toAuthError(result.error());
+        }
+
+        // Step 5: the agent instance, only now that the request is known to come from a holder of
+        // the key. The request is served either way: both endpoints hold a valid credential, and
+        // nothing here can tell which of them is the one that was enrolled. The keystore paces the
+        // reports per agent id, so one duplicated agent never hides another.
+        if (m_keystore->recordInstance(kid->numeric(), parseAgentInstance(agentInstanceHeader), currentUnixTimeSeconds))
+        {
+            LOGFN_WARN(logFn(),
+                       "Agent key in use by more than one running agent: agent '%s' (latest request from '%.*s'). Its "
+                       "requests alternate between agent instances, so more than one endpoint holds this agent's "
+                       "client.keys entry (a cloned or restored endpoint), and their data is stored under one agent. "
+                       "On each duplicate, remove client.keys and enroll it again with a name of its own.",
+                       kid->text().c_str(),
+                       static_cast<int>(peerIp.size()),
+                       peerIp.data());
         }
 
         // The identity every consumer downstream sees is the VERIFIED one: the token's `sub`, which
