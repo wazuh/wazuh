@@ -6,8 +6,8 @@
  * License (version 2) as published by the FSF - Free Software
  * Foundation.
  *
- * eBPF Module (#37396) — FILE event class only, per this pass's scope.
- * Path-walking logic ported from the retired
+ * eBPF Module (#37396) — file events, and listening-socket changes at the
+ * end of this file. Path-walking logic ported from the retired
  * src/syscheckd/src/ebpf/src/modern.bpf.c (proven logic, now maintained only
  * here). The change here is architectural: this program emits the shared, versioned
  * rt_file_event contract (rt_event_contract.h) instead of FIM's own ad hoc
@@ -1301,6 +1301,200 @@ SEC("kprobe/vfs_rename")
 int kprobe__vfs_rename_old(struct pt_regs* ctx)
 {
     return vfs_rename_event(ctx, true);
+}
+
+/* ---- listening sockets ----
+ *
+ * A TCP socket becomes a listener in inet_csk_listen_start() and stops being
+ * one in inet_csk_listen_stop(). A UDP socket counts as one while it is bound
+ * to a port it chose, which bind() marks with SOCK_BINDPORT_LOCK; the
+ * ephemeral port the kernel gives a client never carries it. A listen() or
+ * bind() is reported on its return, and only when it succeeded. */
+
+#define SOCK_BINDPORT_LOCK 8
+
+/* The socket a listen() or bind() is working on, from its entry probe to its
+ * return probe. Keyed by thread, like write_mnt_map, so an entry stays only
+ * for the length of one call; LRU, so a missed return cannot leak one. An
+ * entry a missed return left behind holds the other call's protocol, so a
+ * later return probe of the other kind does not take it. */
+struct socket_call
+{
+    __u64 sk;
+    __u64 cgroup_id;
+    __u32 protocol;
+    __u32 _reserved;
+};
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __u64);
+    __type(value, struct socket_call);
+    __uint(max_entries, 1 << 12);
+} socket_call_map SEC(".maps");
+
+/* Both are bitfields on older kernels, so PROBED reads, which also handle a
+ * plain field. */
+statfunc __u16 socket_protocol(struct sock* sk)
+{
+    return (__u16)BPF_CORE_READ_BITFIELD_PROBED(sk, sk_protocol);
+}
+
+statfunc bool socket_port_locked(struct sock* sk)
+{
+    return (BPF_CORE_READ_BITFIELD_PROBED(sk, sk_userlocks) & SOCK_BINDPORT_LOCK) != 0;
+}
+
+/* Sets every field: ring memory is not zeroed. */
+statfunc void submit_socket_event(struct sock* sk, __u64 cgroup_id, __u8 opened)
+{
+    struct rt_socket_event* evt = bpf_ringbuf_reserve(&rb, sizeof(*evt), 0);
+    if (!evt)
+    {
+        bump_drop_counter(cgroup_id);
+        return;
+    }
+
+    evt->abi_major = RT_ABI_MAJOR;
+    evt->event_type = RT_EV_SOCKET_LISTEN;
+    evt->flags = 0;
+    evt->_reserved0 = 0;
+    evt->timestamp_ns = bpf_ktime_get_boot_ns();
+    evt->cgroup_id = cgroup_id;
+    evt->pid = bpf_get_current_pid_tgid() >> 32;
+    evt->dropped = take_drop_counter();
+    if (evt->dropped > 0)
+    {
+        evt->flags |= RT_F_DROPS_BEFORE;
+    }
+    evt->family = BPF_CORE_READ(sk, __sk_common.skc_family);
+    evt->port = BPF_CORE_READ(sk, __sk_common.skc_num);
+    evt->protocol = (__u8)socket_protocol(sk);
+    evt->opened = opened;
+    evt->_reserved1 = 0;
+    bpf_get_current_comm(evt->comm, sizeof(evt->comm));
+
+    bpf_ringbuf_submit(evt, 0);
+}
+
+/* Entry probe: remembers the socket when its protocol matches and its cgroup
+ * is wanted, so the host's other binds never touch the map. */
+statfunc void remember_socket_call(struct sock* sk, __u16 protocol)
+{
+    struct socket_call call = {};
+
+    if (!sk || socket_protocol(sk) != protocol || !cgroup_wanted(&call.cgroup_id))
+        return;
+    call.sk = (__u64)sk;
+    call.protocol = protocol;
+
+    __u64 id = bpf_get_current_pid_tgid();
+    bpf_map_update_elem(&socket_call_map, &id, &call, BPF_ANY);
+}
+
+/* Return probe: the remembered socket when the call succeeded and was
+ * remembered for this protocol, else NULL. The entry is removed either way. */
+statfunc struct sock* recall_socket_call(struct pt_regs* ctx, __u16 protocol, __u64* cgroup_id)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct socket_call* found = bpf_map_lookup_elem(&socket_call_map, &id);
+    if (!found)
+        return NULL;
+
+    struct socket_call call = *found;
+    bpf_map_delete_elem(&socket_call_map, &id);
+    if (call.protocol != protocol || (int)PT_REGS_RC_CORE(ctx) != 0)
+        return NULL;
+
+    *cgroup_id = call.cgroup_id;
+    return (struct sock*)call.sk;
+}
+
+SEC("kprobe/inet_csk_listen_start")
+int kprobe__inet_csk_listen_start(struct pt_regs* ctx)
+{
+    remember_socket_call((struct sock*)PT_REGS_PARM1_CORE(ctx), IPPROTO_TCP);
+    return 0;
+}
+
+SEC("kretprobe/inet_csk_listen_start")
+int kretprobe__inet_csk_listen_start(struct pt_regs* ctx)
+{
+    __u64 cgroup_id = 0;
+    struct sock* sk = recall_socket_call(ctx, IPPROTO_TCP, &cgroup_id);
+    if (sk)
+        submit_socket_event(sk, cgroup_id, 1);
+    return 0;
+}
+
+/* Called only for a socket that is listening, on close or disconnect. */
+SEC("kprobe/inet_csk_listen_stop")
+int kprobe__inet_csk_listen_stop(struct pt_regs* ctx)
+{
+    struct sock* sk = (struct sock*)PT_REGS_PARM1_CORE(ctx);
+    __u64 cgroup_id = 0;
+
+    if (sk && socket_protocol(sk) == IPPROTO_TCP && cgroup_wanted(&cgroup_id))
+        submit_socket_event(sk, cgroup_id, 0);
+    return 0;
+}
+
+statfunc void remember_udp_bind(struct pt_regs* ctx)
+{
+    struct socket* sock = (struct socket*)PT_REGS_PARM1_CORE(ctx);
+    if (sock)
+        remember_socket_call(BPF_CORE_READ(sock, sk), IPPROTO_UDP);
+}
+
+/* The port lock is set by a successful bind, so it is read on return. */
+statfunc void submit_udp_bind(struct pt_regs* ctx)
+{
+    __u64 cgroup_id = 0;
+    struct sock* sk = recall_socket_call(ctx, IPPROTO_UDP, &cgroup_id);
+    if (sk && socket_port_locked(sk))
+        submit_socket_event(sk, cgroup_id, 1);
+}
+
+SEC("kprobe/inet_bind")
+int kprobe__inet_bind(struct pt_regs* ctx)
+{
+    remember_udp_bind(ctx);
+    return 0;
+}
+
+SEC("kretprobe/inet_bind")
+int kretprobe__inet_bind(struct pt_regs* ctx)
+{
+    submit_udp_bind(ctx);
+    return 0;
+}
+
+SEC("kprobe/inet6_bind")
+int kprobe__inet6_bind(struct pt_regs* ctx)
+{
+    remember_udp_bind(ctx);
+    return 0;
+}
+
+SEC("kretprobe/inet6_bind")
+int kretprobe__inet6_bind(struct pt_regs* ctx)
+{
+    submit_udp_bind(ctx);
+    return 0;
+}
+
+/* Every UDP socket passes here on close, so the lock tells a listener apart. A
+ * locked socket is not unhashed on disconnect, so this is its close. */
+SEC("kprobe/udp_lib_unhash")
+int kprobe__udp_lib_unhash(struct pt_regs* ctx)
+{
+    struct sock* sk = (struct sock*)PT_REGS_PARM1_CORE(ctx);
+    __u64 cgroup_id = 0;
+
+    if (sk && socket_protocol(sk) == IPPROTO_UDP && socket_port_locked(sk) && cgroup_wanted(&cgroup_id))
+        submit_socket_event(sk, cgroup_id, 0);
+    return 0;
 }
 
 char LICENSE[] SEC("license") = "GPL";

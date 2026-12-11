@@ -1,9 +1,13 @@
 #include "container_scope.hpp"
 
+#include <fcntl.h>
+#include <sched.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <string>
+#include <thread>
 
 namespace wazuh::container_baseline {
 
@@ -50,6 +54,36 @@ bool SharesNamespace(pid_t pid, pid_t other, const char* ns_name)
     if (!NamespaceId(other, ns_name, b)) return false;
 
     return (a.st_ino == b.st_ino) && (a.st_dev == b.st_dev);
+}
+
+bool RunInNetns(pid_t pid, const std::function<void()>& fn)
+{
+    if (SharesNamespace(pid, ::getpid(), "net"))
+    {
+        fn();
+        return true;
+    }
+
+    const int ns_fd = ::open(("/proc/" + std::to_string(pid) + "/ns/net").c_str(), O_RDONLY | O_CLOEXEC);
+    if (ns_fd < 0) return false;
+
+    // The thread exits inside the target namespace, so nothing has to be
+    // restored.
+    bool        entered = false;
+    std::thread worker([&]
+    {
+        // Raw syscall, not setns(): the wrapper only arrived in glibc 2.14 and
+        // the oldest packaging image (Debian 7) ships 2.13.
+        if (::syscall(SYS_setns, ns_fd, CLONE_NEWNET) == 0)
+        {
+            entered = true;
+            fn();
+        }
+    });
+    worker.join();
+    ::close(ns_fd);
+
+    return entered;
 }
 
 ContainerScope DetectContainerScope(pid_t pid)

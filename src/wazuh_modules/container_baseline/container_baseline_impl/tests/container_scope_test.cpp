@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 using wazuh::container_baseline::DetectContainerScope;
+using wazuh::container_baseline::RunInNetns;
 using wazuh::container_baseline::ScopeKind;
 using wazuh::container_baseline::SharesNamespace;
 
@@ -93,4 +94,18 @@ TEST(SelectAddressablePid, ZeroWhenNothingIsAddressable)
 {
     EXPECT_EQ(wazuh::container_baseline::SelectAddressablePid({}), 0);
     EXPECT_EQ(wazuh::container_baseline::SelectAddressablePid({0}), 0);
+}
+
+TEST(RunInNetns, OwnNamespaceRunsDirectlyWithoutPrivilege)
+{
+    bool ran = false;
+    EXPECT_TRUE(RunInNetns(::getpid(), [&ran] { ran = true; }));
+    EXPECT_TRUE(ran);
+}
+
+TEST(RunInNetns, UnreadableNamespaceDoesNotRun)
+{
+    bool ran = false;
+    EXPECT_FALSE(RunInNetns(0, [&ran] { ran = true; }));
+    EXPECT_FALSE(ran);
 }

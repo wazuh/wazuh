@@ -1,11 +1,64 @@
 #include "network_scanner.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
+
+#include <algorithm>
 
 #include <gtest/gtest.h>
 
 using wazuh::container_baseline::DecodeHexAddress;
+using wazuh::container_baseline::IsListeningRow;
+using wazuh::container_baseline::ParseEphemeralPortLow;
+using wazuh::container_baseline::PortBaselineRow;
+using wazuh::container_baseline::SetReportAllContainerSockets;
 using wazuh::container_baseline::TcpStateToString;
+
+namespace
+{
+PortBaselineRow Row(const std::string& transport, const std::string& state, int64_t port)
+{
+    PortBaselineRow row;
+    row.network_transport = transport;
+    row.interface_state   = state;
+    row.source_port       = port;
+    return row;
+}
+
+// A socket bound to the loopback on a kernel-chosen port; closed on scope exit.
+struct BoundSocket
+{
+    int     fd{-1};
+    int64_t port{0};
+
+    BoundSocket(int type, bool listen)
+    {
+        fd = ::socket(AF_INET, type, 0);
+        sockaddr_in addr {};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len        = sizeof(addr);
+        if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr*>(&addr), len) != 0) return;
+        if (listen && ::listen(fd, 1) != 0) return;
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) port = ntohs(addr.sin_port);
+    }
+
+    ~BoundSocket()
+    {
+        if (fd >= 0) ::close(fd);
+    }
+};
+
+bool HasPort(const std::vector<PortBaselineRow>& rows, const std::string& transport, int64_t port)
+{
+    return std::any_of(rows.begin(), rows.end(), [&](const PortBaselineRow& row)
+    {
+        return row.network_transport == transport && row.source_port == port;
+    });
+}
+} // namespace
 
 TEST(DecodeHexAddress, Ipv4LoopbackOnHttpPort)
 {
@@ -87,4 +140,76 @@ TEST(ScanContainerNetwork, HostNetworkCollapseReturnsEmpty)
     scope.net = wazuh::container_baseline::ScopeKind::HostCollapsed;
 
     EXPECT_TRUE(wazuh::container_baseline::ScanContainerNetwork("abc", {::getpid()}, scope, false).empty());
+}
+
+TEST(IsListeningRow, KeepsOnlyListeningTcp)
+{
+    EXPECT_TRUE(IsListeningRow(Row("tcp", "listen", 80), 32768));
+    EXPECT_TRUE(IsListeningRow(Row("tcp6", "listen", 50000), 32768));
+    EXPECT_FALSE(IsListeningRow(Row("tcp", "established", 80), 32768));
+    EXPECT_FALSE(IsListeningRow(Row("tcp", "time_wait", 80), 32768));
+}
+
+TEST(IsListeningRow, KeepsUnconnectedUdpBelowTheEphemeralRange)
+{
+    EXPECT_TRUE(IsListeningRow(Row("udp", "close", 53), 32768));
+    EXPECT_TRUE(IsListeningRow(Row("udp6", "close", 32767), 32768));
+    EXPECT_FALSE(IsListeningRow(Row("udp", "close", 32768), 32768));
+    EXPECT_FALSE(IsListeningRow(Row("udp6", "close", 50000), 32768));
+    EXPECT_FALSE(IsListeningRow(Row("udp", "established", 53), 32768));
+}
+
+TEST(ParseEphemeralPortLow, ReadsTheLowerBound)
+{
+    EXPECT_EQ(ParseEphemeralPortLow("40000\t40100", 32768), 40000);
+    EXPECT_EQ(ParseEphemeralPortLow("", 32768), 32768);
+    EXPECT_EQ(ParseEphemeralPortLow("junk", 32768), 32768);
+    EXPECT_EQ(ParseEphemeralPortLow("0\t0", 32768), 32768);
+}
+
+TEST(ScanContainerNetwork, ReportsListenersButNotConnections)
+{
+    // The test's own sockets stand in for a container's: same netns, so no hop.
+    wazuh::container_baseline::ContainerScope scope;
+    scope.net = wazuh::container_baseline::ScopeKind::Container;
+
+    BoundSocket listener(SOCK_STREAM, true);
+    ASSERT_GT(listener.port, 0);
+
+    // A client connected to it: its end is an established connection.
+    BoundSocket client(SOCK_STREAM, false);
+    sockaddr_in server {};
+    server.sin_family      = AF_INET;
+    server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server.sin_port        = htons(static_cast<uint16_t>(listener.port));
+    ASSERT_EQ(::connect(client.fd, reinterpret_cast<sockaddr*>(&server), sizeof(server)), 0);
+
+    const auto rows = wazuh::container_baseline::ScanContainerNetwork("abc", {::getpid()}, scope, false);
+
+    EXPECT_TRUE(HasPort(rows, "tcp", listener.port));
+    EXPECT_FALSE(HasPort(rows, "tcp", client.port));
+    EXPECT_TRUE(std::all_of(rows.begin(), rows.end(), [](const PortBaselineRow& row)
+    {
+        return row.interface_state == "listen" || row.interface_state == "close";
+    }));
+}
+
+TEST(ScanContainerNetwork, PortsAllReportsEverySocket)
+{
+    wazuh::container_baseline::ContainerScope scope;
+    scope.net = wazuh::container_baseline::ScopeKind::Container;
+
+    // An explicitly bound UDP socket on a kernel-chosen (ephemeral) port is
+    // dropped by the rule and kept with <ports all="yes">.
+    BoundSocket ephemeralUdp(SOCK_DGRAM, false);
+    ASSERT_GT(ephemeralUdp.port, 0);
+
+    EXPECT_FALSE(HasPort(wazuh::container_baseline::ScanContainerNetwork("abc", {::getpid()}, scope, false),
+                         "udp", ephemeralUdp.port));
+
+    SetReportAllContainerSockets(true);
+    const auto all = wazuh::container_baseline::ScanContainerNetwork("abc", {::getpid()}, scope, false);
+    SetReportAllContainerSockets(false);
+
+    EXPECT_TRUE(HasPort(all, "udp", ephemeralUdp.port));
 }

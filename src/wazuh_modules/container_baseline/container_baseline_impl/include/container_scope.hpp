@@ -2,6 +2,7 @@
 
 #include <sys/types.h>
 
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -81,6 +82,22 @@ struct ContainerScope
 ///
 /// Exposed for unit testing.
 [[nodiscard]] bool SharesNamespace(pid_t pid, pid_t other, const char* ns_name);
+
+/// @brief Run `fn` inside `pid`'s network namespace.
+///
+/// Net sysctls, sysfs and netlink answer for the calling thread's network
+/// namespace, never for the path they are read through, so reading them for a
+/// container needs this hop. setns(CLONE_NEWNET) moves only the calling thread,
+/// so `fn` runs on a joined throw-away thread and the caller never moves. When
+/// `pid` already shares the caller's namespace, `fn` runs directly and needs no
+/// privilege.
+///
+/// This is the feature's one exception to "no in-container execution" (see
+/// ScanContainerInterfaces): it enters only the network namespace and runs no
+/// code from the container. It requires CAP_SYS_ADMIN.
+///
+/// @return False, without running `fn`, when the namespace could not be entered.
+bool RunInNetns(pid_t pid, const std::function<void()>& fn);
 
 /// @brief Of the given containers, which ones share their network namespace
 /// with at least one *other* container.

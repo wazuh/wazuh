@@ -2,6 +2,7 @@
 
 #include "container_baseline_scanner.hpp"
 #include "container_instances_client.hpp"
+#include "network_scanner.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -222,6 +223,11 @@ extern "C" int cbaseline_run_syscollector_dbsync_for(const char*                
     return RunSyscollectorDbsyncBaselineForContainers(
         connector_socket_path, wanted, MakeRowSink(sink, user_data), MakeStatusSink(status_sink, user_data),
         MakeContextSink(context_sink, user_data));
+}
+
+extern "C" void cbaseline_set_ports_all(int all)
+{
+    wazuh::container_baseline::SetReportAllContainerSockets(all != 0);
 }
 
 extern "C" int cbaseline_lifecycle_since(const char*         connector_socket_path,

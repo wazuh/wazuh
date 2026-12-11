@@ -14,8 +14,12 @@
 
 #include <gtest/gtest.h>
 
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -42,12 +46,23 @@ namespace
         unsigned long long timestampNs {0};
     };
 
+    struct FakeSocketEvent
+    {
+        unsigned long long cgroupId;
+        unsigned short port;
+        unsigned char opened;
+    };
+
     // The engine's state. Plain functions read it, because the engine seam is
     // a table of function pointers.
     struct FakeEngineState
     {
         int abi {RT_ABI_MAJOR};
         bool openFails {false};
+        // Opens asking for any of these types fail.
+        unsigned int openFailsForTypes {0};
+        // Polls on these handles fail.
+        std::set<std::uintptr_t> failingHandles;
         bool v1 {false};
         int v1Result {0};
         bool allowFails {false};
@@ -65,12 +80,19 @@ namespace
         int openedMode {-1};
         unsigned int openedSkip {0};
         unsigned int openedTypes {0};
+        // Each handle is its open's number, from 1.
+        std::map<std::uintptr_t, unsigned int> handleTypes;
+        std::vector<std::uintptr_t> closedHandles;
+        std::vector<int> pollTimeouts;
+        std::map<std::uintptr_t, std::vector<unsigned long long>> allowedBy;
         std::vector<unsigned long long> allowed;
         std::vector<unsigned long long> denied;
         std::vector<int> modes;
 
         // What each poll delivers, one entry per poll.
         std::deque<std::vector<FakeEvent>> events;
+        // What each poll of a listener handle delivers.
+        std::deque<std::vector<FakeSocketEvent>> socketEvents;
         std::deque<std::vector<std::pair<unsigned long long, unsigned int>>> drops;
 
         // Raises the poller's list-refresh flag during this poll, as a
@@ -101,16 +123,64 @@ namespace
         g_engine.openedMode = filter->cgroup_mode;
         g_engine.openedSkip = filter->skip_mask;
         g_engine.openedTypes = filter->type_mask;
-        return g_engine.openFails ? nullptr : reinterpret_cast<rt_handle_t>(1);
+
+        if (g_engine.openFails || (filter->type_mask & g_engine.openFailsForTypes) != 0)
+        {
+            return nullptr;
+        }
+
+        const auto handle = static_cast<std::uintptr_t>(g_engine.opens);
+        g_engine.handleTypes[handle] = filter->type_mask;
+        return reinterpret_cast<rt_handle_t>(handle);
     }
 
-    int FakePoll(rt_handle_t, rt_sink_fn sink, void* user, int)
+    int FakeSocketPoll(const struct rt_sinks* sinks, void* user)
+    {
+        if (g_engine.socketEvents.empty())
+        {
+            return 0;
+        }
+
+        const auto batch = g_engine.socketEvents.front();
+        g_engine.socketEvents.pop_front();
+
+        for (const auto& fake : batch)
+        {
+            struct rt_socket_event event;
+            std::memset(&event, 0, sizeof(event));
+            event.event_type = RT_EV_SOCKET_LISTEN;
+            event.cgroup_id = fake.cgroupId;
+            event.family = AF_INET;
+            event.protocol = IPPROTO_TCP;
+            event.port = fake.port;
+            event.opened = fake.opened;
+            std::strncpy(event.comm, "nginx", sizeof(event.comm) - 1);
+            sinks->socket(&event, user);
+        }
+
+        return static_cast<int>(batch.size());
+    }
+
+    int FakePoll(rt_handle_t handle, const struct rt_sinks* sinks, void* user, int timeoutMs)
     {
         ++g_engine.polls;
+        g_engine.pollTimeouts.push_back(timeoutMs);
 
         if (g_engine.polls == g_engine.refreshAtPoll && g_engine.refreshFlag != nullptr)
         {
             g_engine.refreshFlag->store(true);
+        }
+
+        const auto id = reinterpret_cast<std::uintptr_t>(handle);
+
+        if (g_engine.failingHandles.count(id) != 0)
+        {
+            return -1;
+        }
+
+        if ((g_engine.handleTypes[id] & RT_SOCKET_LISTEN_BIT) != 0)
+        {
+            return FakeSocketPoll(sinks, user);
         }
 
         if (g_engine.events.empty())
@@ -130,18 +200,19 @@ namespace
             event->pid = fake.pid;
             event->timestamp_ns = fake.timestampNs;
             std::strncpy(event->filename, fake.path.c_str(), sizeof(event->filename) - 1);
-            sink(event.get(), user);
+            sinks->file(event.get(), user);
         }
 
         return static_cast<int>(batch.size());
     }
 
-    void FakeClose(rt_handle_t)
+    void FakeClose(rt_handle_t handle)
     {
         ++g_engine.closes;
+        g_engine.closedHandles.push_back(reinterpret_cast<std::uintptr_t>(handle));
     }
 
-    int FakeAllow(rt_handle_t, unsigned long long cgroupId)
+    int FakeAllow(rt_handle_t handle, unsigned long long cgroupId)
     {
         if (g_engine.allowFails ||
                 (g_engine.allowCapacity >= 0 && g_engine.live.size() >= static_cast<std::size_t>(g_engine.allowCapacity)))
@@ -150,6 +221,7 @@ namespace
         }
 
         g_engine.allowed.push_back(cgroupId);
+        g_engine.allowedBy[reinterpret_cast<std::uintptr_t>(handle)].push_back(cgroupId);
         g_engine.live.insert(cgroupId);
         return 0;
     }
@@ -263,6 +335,8 @@ namespace
                 ContainerFreshnessPoller::Config config;
                 config.fileNames = {"lock", ".rpm.lock"};
                 config.allFileEvents = allFileEvents;
+                config.fileEvents = fileEventsOn;
+                config.listenerEvents = listenerEventsOn;
                 config.listInterval = std::chrono::hours {1};
                 config.resolveBudget = std::chrono::seconds {5};
 
@@ -281,6 +355,10 @@ namespace
                 callbacks.containerChanged = [this](const std::string & id)
                 {
                     changed.push_back(id);
+                };
+                callbacks.listenerChanged = [this](const std::string & id)
+                {
+                    listenerChanges.push_back(id);
                 };
 
                 ContainerFreshnessPoller::Connector connector;
@@ -340,11 +418,14 @@ namespace
             std::atomic<bool> refreshRequested {false};
             bool throwOnFileEvent {false};
             bool allFileEvents {false};
+            bool fileEventsOn {true};
+            bool listenerEventsOn {false};
 
             int listRequests {0};
             std::vector<std::pair<std::string, std::string>> fileEvents;
             std::vector<std::pair<int, std::uint64_t>> fileEventProcesses;
             std::vector<std::string> changed;
+            std::vector<std::string> listenerChanges;
     };
 } // namespace
 
@@ -540,6 +621,82 @@ TEST_F(ContainerFreshnessPollerTest, AFullAllowlistMakesRoomWithTheCgroupsThatLe
 
     EXPECT_TRUE(g_engine.modes.empty()) << "a's cgroup left before b's was added";
     EXPECT_EQ(g_engine.live, (std::set<unsigned long long> {21}));
+}
+
+TEST_F(ContainerFreshnessPollerTest, ListenerEventsComeFromASecondHandleThatSharesTheAllowlist)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    listenerEventsOn = true;
+    g_engine.maxPolls = 2;
+    run();
+
+    ASSERT_EQ(g_engine.opens, 2);
+    EXPECT_EQ(g_engine.handleTypes[1], RT_FILE_OPEN_BIT);
+    EXPECT_EQ(g_engine.handleTypes[2], RT_SOCKET_LISTEN_BIT);
+    EXPECT_EQ(g_engine.allowedBy[1], (std::vector<unsigned long long> {11}));
+    EXPECT_EQ(g_engine.allowedBy[2], (std::vector<unsigned long long> {11}));
+    EXPECT_EQ(g_engine.pollTimeouts, (std::vector<int> {200, 0})) << "only the first handle waits";
+    EXPECT_EQ(g_engine.closes, 2);
+}
+
+TEST_F(ContainerFreshnessPollerTest, PortsAloneOpenOnlyTheListenerHandle)
+{
+    fileEventsOn = false;
+    listenerEventsOn = true;
+    g_engine.maxPolls = 1;
+    run();
+
+    EXPECT_EQ(g_engine.opens, 1);
+    EXPECT_EQ(g_engine.openedTypes, RT_SOCKET_LISTEN_BIT);
+    EXPECT_TRUE(g_engine.openedNames.empty()) << "a name filter applies to file events only";
+}
+
+TEST_F(ContainerFreshnessPollerTest, AListenerEventReportsItsContainer)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    fileEventsOn = false;
+    listenerEventsOn = true;
+    g_engine.socketEvents.push_back({{11, 8080, 1}, {99, 53, 1}});
+    g_engine.socketEvents.push_back({{11, 8080, 0}});
+    g_engine.maxPolls = 2;
+    run();
+
+    EXPECT_EQ(listenerChanges, (std::vector<std::string> {"a", "a"}));
+    EXPECT_TRUE(fileEvents.empty());
+    EXPECT_TRUE(changed.empty()) << "cgroup 99 resolved to no container";
+}
+
+TEST_F(ContainerFreshnessPollerTest, AListenerHandleThatCannotOpenLeavesFileEvents)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    listenerEventsOn = true;
+    g_engine.openFailsForTypes = RT_SOCKET_LISTEN_BIT;
+    g_engine.events.push_back({{11, "/var/lib/dpkg/lock", 0}});
+    g_engine.maxPolls = 1;
+    run();
+
+    EXPECT_EQ(g_engine.opens, 2);
+    EXPECT_EQ(fileEvents, (std::vector<std::pair<std::string, std::string>> {{"a", "/var/lib/dpkg/lock"}}));
+    EXPECT_EQ(g_engine.closes, 1);
+}
+
+TEST_F(ContainerFreshnessPollerTest, AHandleThatKeepsFailingIsClosedAndTheOtherGoesOn)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    listenerEventsOn = true;
+    g_engine.failingHandles = {2};
+
+    for (int i = 0; i < 12; ++i)
+    {
+        g_engine.events.push_back({});
+    }
+
+    g_engine.events.push_back({{11, "/var/lib/dpkg/lock", 0}});
+    g_engine.maxPolls = 40;
+    run();
+
+    EXPECT_EQ(g_engine.closedHandles, (std::vector<std::uintptr_t> {2, 1}));
+    EXPECT_EQ(fileEvents, (std::vector<std::pair<std::string, std::string>> {{"a", "/var/lib/dpkg/lock"}}));
 }
 
 #endif // __linux__
