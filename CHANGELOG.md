@@ -52,6 +52,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#34645](https://github.com/wazuh/wazuh/issues/34645) | Fixed the "Ensure 'Enable Structured Exception Handling Overwrite Protection (SEHOP)' is set to 'Enabled'" check of the Windows Server 2012 R2 and 2019 SCA policies reporting compliant hosts as Failed. The check now expects `DisableExceptionChainValidation` set to `0`, which enables SEHOP, as the other Windows policies do. |
 
 ## Prior versions
 
