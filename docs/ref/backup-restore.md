@@ -429,7 +429,11 @@ sudo sh -c 'cd /etc/wazuh-manager || exit 1
     for F in client.keys enrollment_tokens.json authd.pass; do
         [ -f "$F" ] && chown wazuh-manager:wazuh-manager "$F"
     done
-    chmod 660 client.keys wazuh-manager.yml'
+    # wazuh-manager.conf when the backup was taken on 5.0 (a rollback)
+    for F in client.keys wazuh-manager.yml wazuh-manager.conf; do
+        [ -f "$F" ] && chmod 660 "$F"
+    done
+    exit 0'
 
 # Credentials: the manager's CA (with its private key), what it publishes and your
 # local.env are root's alone. The chown above handed them to the service group, and
@@ -600,11 +604,13 @@ sudo mkdir -p $BACKUP_DIR
 #   ca/        the CA those pairs and that bundle come from; the start checks
 #              them against it, so certs/ alone cannot be restored
 #   export/    what the node publishes; local.env, the values you supplied
-# Run as root, tar keeps their owners and modes. Optional entries are archived
-# only when present.
+# The configuration is wazuh-manager.yml, or wazuh-manager.conf on a 5.0 node (a
+# backup taken before the upgrade). Run as root, tar keeps their owners and modes.
+# Optional entries are archived only when present.
 sudo sh -c 'cd / || exit 1
-    P="etc/wazuh-manager/wazuh-manager.yml etc/wazuh-manager/wazuh-manager-internal-options.conf"
-    for E in certs ca export local.env wazuh-manager.conf.deprecated_backup; do
+    P="etc/wazuh-manager/wazuh-manager-internal-options.conf"
+    for E in wazuh-manager.yml wazuh-manager.conf wazuh-manager.conf.deprecated_backup \
+            certs ca export local.env; do
         [ -e "etc/wazuh-manager/$E" ] && P="$P etc/wazuh-manager/$E"
     done
     tar -czf "$1/wazuh-worker-config.tar.gz" $P' sh "$BACKUP_DIR"
@@ -649,9 +655,12 @@ sudo tar -xzf $BACKUP_DIR/wazuh-worker-keystore.tar.gz -C /var/wazuh-manager
 sudo chown -R wazuh-manager:wazuh-manager /var/wazuh-manager/queue/keystore
 
 # The configuration and the certificates are root-owned and group-readable, as
-# the installer leaves them.
-sudo chown root:wazuh-manager /etc/wazuh-manager/wazuh-manager.yml \
-    /etc/wazuh-manager/wazuh-manager-internal-options.conf
+# the installer leaves them (wazuh-manager.conf when the backup was taken on 5.0).
+sudo sh -c 'cd /etc/wazuh-manager || exit 1
+    for F in wazuh-manager.yml wazuh-manager.conf wazuh-manager-internal-options.conf; do
+        [ -f "$F" ] && chown root:wazuh-manager "$F"
+    done
+    exit 0'
 sudo sh -c 'cd /etc/wazuh-manager/certs || exit 1
     chown -R root:wazuh-manager . && chmod 750 . && chmod 640 *'
 # The credentials are root's alone, as Step 4 of the full restore leaves them.
@@ -980,7 +989,9 @@ sudo sh -c 'cd /etc/wazuh-manager || exit 1
     for F in client.keys enrollment_tokens.json authd.pass; do
         [ -f "$F" ] && chown wazuh-manager:wazuh-manager "$F"
     done
-    chmod 660 client.keys wazuh-manager.yml
+    for F in client.keys wazuh-manager.yml wazuh-manager.conf; do
+        [ -f "$F" ] && chmod 660 "$F"
+    done
     chmod 750 certs && chmod 640 certs/*
     for D in ca export; do [ -d "$D" ] && chown -R root:root "$D" && chmod 700 "$D"; done
     [ -f local.env ] && chown root:root local.env && chmod 600 local.env

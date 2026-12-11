@@ -394,6 +394,8 @@ If the upgrade fails or causes issues, you can roll back to the previous version
 
 Removing the package is not a neutral step. `dpkg -r` and `rpm -e` delete `queue/` (every wazuh-db database, the Task Manager's `tasks.db`, the keystore and authd's pending deletions), `var/`, `logs/`, `data/` and the API directory (including `rbac.db`; only `api/configuration/api.yaml` is kept, as `api.yaml.save`), and leave `/etc/wazuh-manager` only as `*.save` copies (see [Uninstall](uninstall.md#server)); `rpm -e` also deletes the `wazuh-manager` user and group. The installation of the previous version then starts from scratch, minting a new CA and new passwords, and the restore puts the backed-up state over it. Roll back only with a full backup taken as described in [Backup](#backup).
 
+Installing the previous version's package over the new one (`dpkg -i`, `apt install wazuh-manager=<version>`, `rpm -Uvh --oldpackage`, `dnf downgrade`) is not a rollback and is not supported, but the packages do not refuse it. A 5.0 package reads neither `wazuh-manager.yml` nor `wazuh-manager.conf.deprecated_backup`: on DEB it generates a default `wazuh-manager.conf` (a new cluster key, node type `master`) and restarts a manager that was running on it; on RPM it writes no `wazuh-manager.conf`, so the manager cannot start. Recover with the steps below.
+
 ### Server rollback
 
 **Step 1: Stop the service**
@@ -422,7 +424,7 @@ Install the previous version's package. A fresh package installation does not st
 
 **Step 4: Restore from backup**
 
-Follow [Full Manager Restore](backup-restore.md#full-manager-restore) from its Step 2 on, with `BACKUP_DIR` set to the backup taken before the upgrade. Its last steps start the manager and verify the restore. A rollback to 5.0 brings back the XML `wazuh-manager.conf` from that backup: 5.0 reads neither `wazuh-manager.yml` nor `wazuh-manager.conf.deprecated_backup`, and Step 2 moves both aside with the rest of the configuration directory. In Step 4, write `wazuh-manager.conf` where the `chmod` names `wazuh-manager.yml`.
+Follow [Full Manager Restore](backup-restore.md#full-manager-restore) from its Step 2 on, with `BACKUP_DIR` set to the backup taken before the upgrade. Its last steps start the manager and verify the restore. A rollback to 5.0 brings back the XML `wazuh-manager.conf` from that backup: 5.0 reads neither `wazuh-manager.yml` nor `wazuh-manager.conf.deprecated_backup`, and Step 2 moves both aside with the rest of the configuration directory. The restore's commands handle either configuration file, here and in [Restore Worker Node](backup-restore.md#restore-worker-node).
 
 ### Cluster rollback
 
