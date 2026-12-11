@@ -222,6 +222,34 @@ else
     fail cli_locate_missing_file_and_usage "exit $rc / $rc_usage; err='$(cat "$TMP/err")'"
 fi
 
+# line and column are those of the value's start, the column in characters; begin and end stay byte offsets.
+printf '# \303\261and\303\272\ncluster: {name: "\303\261and\303\272", key: "%s"}\n' "$KEY" > "$TMP/positions.yml"
+rc=$(run "$CLI" -f "$TMP/positions.yml" locate /cluster/key /cluster/name)
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = \
+    '[{"pointer":"/cluster/name","begin":26,"end":35,"line":2,"column":17},{"pointer":"/cluster/key","begin":42,"end":76,"line":2,"column":31}]' ]; then
+    pass cli_locate_line_and_column
+else
+    fail cli_locate_line_and_column "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+# The 1 MiB limit of every load: a file of exactly 1048576 bytes is located, one byte more is refused with nothing
+# on standard output.
+pad() { head -c "$1" /dev/zero | tr '\0' '#'; }
+printf 'cluster:\n  key: "%s"\n' "$KEY" > "$TMP/at-limit.yml"
+{ pad $((1048576 - $(wc -c < "$TMP/at-limit.yml") - 1)); printf '\n'; } >> "$TMP/at-limit.yml"
+{ cat "$TMP/at-limit.yml"; printf '\n'; } > "$TMP/over-limit.yml"
+rc_at=$(run "$CLI" -f "$TMP/at-limit.yml" locate /cluster/key)
+out_at=$(cat "$TMP/out")
+rc=$(run "$CLI" -f "$TMP/over-limit.yml" locate /cluster/key)
+if [ "$(wc -c < "$TMP/at-limit.yml")" = 1048576 ] && [ "$rc_at" = 0 ] \
+    && [ "$out_at" = '[{"pointer":"/cluster/key","begin":16,"end":50,"line":2,"column":8}]' ] \
+    && [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] \
+    && [ "$(cat "$TMP/err")" = "(1244): Invalid configuration at '/': configuration file larger than 1048576 bytes." ]; then
+    pass cli_locate_size_limit
+else
+    fail cli_locate_size_limit "exit $rc_at / $rc; out='$out_at' err='$(cat "$TMP/err")'"
+fi
+
 # The default file is the fixed /etc/wazuh-manager/wazuh-manager.yml: a home (here one that does hold
 # an etc/wazuh-manager.yml) never moves it. Asserted on the error path when this host has no such file;
 # on one that does, only that the home's copy was not the file read. An installed manager's directory that this
@@ -638,6 +666,56 @@ if gen "$TMP/v.yml" \
     pass gen_remote_vars_roundtrip
 else
     fail gen_remote_vars_roundtrip "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' remote: $(sed -n '/^remote:/,/^[a-z]/p' "$TMP/v.yml" 2> /dev/null | tr '\n' ' ')"
+fi
+
+# An IPv6 legacy listener with no address leaves local_ip out (remoted then applies its IPv6 default); an explicit
+# address is still written. connection_overtake_time is written as the integer it is.
+if gen "$TMP/v6.yml" WAZUH_REMOTE_LEGACY_IPV6=yes WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME=120 \
+    && "$CLI" --skip-file-checks validate -f "$TMP/v6.yml" > /dev/null 2> "$TMP/err" \
+    && [ "$(effective "$TMP/v6.yml" remote.legacy.ipv6)" = "true" ] \
+    && ! sed -n '/^remote:/,/^[a-z]/p' "$TMP/v6.yml" | grep -q 'local_ip' \
+    && [ "$(effective "$TMP/v6.yml" remote.legacy.connection_overtake_time)" = "120" ] \
+    && grep -q '^    connection_overtake_time: 120$' "$TMP/v6.yml" \
+    && gen "$TMP/v6addr.yml" WAZUH_REMOTE_LEGACY_IPV6=yes WAZUH_REMOTE_LEGACY_LOCAL_IP=:: \
+    && "$CLI" --skip-file-checks validate -f "$TMP/v6addr.yml" > /dev/null 2> "$TMP/err" \
+    && [ "$(effective "$TMP/v6addr.yml" remote.legacy.local_ip)" = "::" ]; then
+    pass gen_remote_ipv6_and_overtake_time
+else
+    fail gen_remote_ipv6_and_overtake_time "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' remote: $(sed -n '/^remote:/,/^[a-z]/p' "$TMP/v6.yml" 2> /dev/null | tr '\n' ' ')"
+fi
+
+# write_manager <yml-out> [VAR=value ...]: WriteManager() itself, for the branch gen_wazuh.sh never takes (it always
+# enables authd): install.sh disables authd when the operator answers no (USER_ENABLE_AUTHD=n). Run by sh, as
+# gen_wazuh.sh is: the installer scripts are not written for this suite's `set -u`.
+write_manager() {
+    conf_out="$1"; shift
+    (
+        cd "$MIRROR" || exit 2
+        for assignment in "$@"; do
+            export "$assignment"
+        done
+        NEWCONFIG="$TMP/write-manager.temp" sh -c '
+            . src/init/shared.sh && . src/init/inst-functions.sh || exit 2
+            INSTYPE=server DIST_NAME=ubuntu DIST_VER=24 DIST_SUBVER=04
+            WriteManager no_localfiles && cat "$NEWCONFIG" && rm -f "$NEWCONFIG"'
+    ) > "$conf_out" 2> "$TMP/gen.err"
+}
+
+# Authd disabled: a valid file with auth.disabled, its other options as the enabled block has them, and the custom
+# HTTPS pair in ssl_manager_cert/key, as when authd is enabled.
+if write_manager "$TMP/noauthd.yml" AUTHD=no WAZUH_REMOTE_HTTPS_CERTIFICATE=/etc/wazuh-manager/certs/server.pem \
+    WAZUH_REMOTE_HTTPS_KEY=/etc/wazuh-manager/certs/server-key.pem \
+    && [ ! -s "$TMP/gen.err" ] \
+    && "$CLI" --skip-file-checks validate -f "$TMP/noauthd.yml" > /dev/null 2> "$TMP/err" \
+    && [ "$(effective "$TMP/noauthd.yml" auth.disabled)" = "true" ] \
+    && [ "$(effective "$TMP/noauthd.yml" auth.port)" = "1515" ] \
+    && [ "$(effective "$TMP/noauthd.yml" auth.ssl_manager_cert)" = "/etc/wazuh-manager/certs/server.pem" ] \
+    && [ "$(effective "$TMP/noauthd.yml" auth.ssl_manager_key)" = "/etc/wazuh-manager/certs/server-key.pem" ] \
+    && key=$(effective "$TMP/noauthd.yml" cluster.key) && [ "$(printf '%s' "$key" | wc -c)" = 32 ] \
+    && [ ! -e "$TMP/write-manager.temp" ]; then
+    pass gen_conf_authd_disabled
+else
+    fail gen_conf_authd_disabled "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' auth: $(sed -n '/^auth:/,/^$/p' "$TMP/noauthd.yml" 2> /dev/null | tr '\n' ' ')"
 fi
 
 # The packages run the generator on hosts that may lack sed, grep, awk, openssl, hostname and
