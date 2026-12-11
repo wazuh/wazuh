@@ -61,8 +61,12 @@ namespace manager_config
         {
             return std::nullopt;
         }
-        return legacy.string() + " is the previous version's configuration: convert it with 'wazuh-manager-conf "
-                                 "migrate-to-yml --replace'";
+        // The installed CLI by its path (its directory is not on PATH), told which file to convert: without -f it
+        // converts the one in /etc/wazuh-manager, whatever file was missing.
+        return legacy.string() +
+               " is the previous version's configuration: convert it with "
+               "'/var/wazuh-manager/bin/wazuh-manager-conf -f " +
+               legacy.string() + " migrate-to-yml --replace'";
     }
 
     namespace

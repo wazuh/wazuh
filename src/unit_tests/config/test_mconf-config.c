@@ -274,7 +274,8 @@ static void test_w_mconf_load_missing_names_legacy_file(void **state) {
     (void) state;
     const char expected[] = "(1244): Invalid configuration at 'legacy/wazuh-manager.yml': configuration file not "
                             "found: legacy/wazuh-manager.yml; legacy/wazuh-manager.conf is the previous version's "
-                            "configuration: convert it with 'wazuh-manager-conf migrate-to-yml --replace'.";
+                            "configuration: convert it with '/var/wazuh-manager/bin/wazuh-manager-conf -f "
+                            "legacy/wazuh-manager.conf migrate-to-yml --replace'.";
 
     mkdir(LEGACY_DIR, 0755);
     FILE *fp = fopen(LEGACY_CONF, "w");
