@@ -576,6 +576,20 @@ static void test_Read_Remote_JSON_durations_and_sizes_int_or_string(void **state
     cJSON_Delete(as_numbers);
 }
 
+static void test_Read_Remote_JSON_connection_overtake_time_out_of_range_keeps_default(void **state) {
+    test_state *ts = *state;
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":true,\"connection_overtake_time\":3601}}");
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Invalid value for option 'remote.legacy.connection_overtake_time':'3601'. "
+                  "Setting to default value: '60'.");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), 0);
+    assert_int_equal(ts->logr->connection_overtake_time, 60);
+
+    cJSON_Delete(remote);
+}
+
 static void test_Read_Remote_JSON_ca_infers_certificate_mode(void **state) {
     test_state *ts = *state;
     cJSON *remote = json_or_fail("{\"https\":{\"certificate\":\"c.pem\",\"key\":\"k.pem\",\"ca\":\"ca.pem\"}}");
@@ -865,6 +879,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_legacy_disabled_clears_listener, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_protocol_list_and_ipv6_without_local_ip, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_durations_and_sizes_int_or_string, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_connection_overtake_time_out_of_range_keeps_default, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_ca_infers_certificate_mode, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_verification_mode_none_does_not_warn_about_upgrades, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_enum_and_dual_stack, setup, teardown),
