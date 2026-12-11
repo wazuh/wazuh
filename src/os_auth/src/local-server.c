@@ -65,7 +65,8 @@ typedef enum auth_local_err {
     ETOKENSTOREFAILED,
     EREENROLLINPROGRESS,
     EIDENTITYUNRECORDED,
-    EREENROLLLATE
+    EREENROLLLATE,
+    EIDEXHAUSTED
 } auth_local_err;
 
 
@@ -96,8 +97,8 @@ static const struct {
     // A caller-supplied key that is not 64 lowercase hex chars (the 32-byte key remoted's bearer
     // profile requires). Distinct from 9009, which is the manager failing to GENERATE a key.
     { 9019, "Invalid agent key" },
-    // A caller-supplied id outside [1, AGENT_ID_MAX] -- an agent id has at most eight digits -- or "0",
-    // which is reserved for the manager itself. See OS_IsValidAgentInsertID().
+    // A caller-supplied id outside [1, AGENT_INSERT_ID_MAX] -- seven digits, one below AGENT_ID_MAX --
+    // or "0", which is reserved for the manager itself. See OS_IsValidAgentInsertID().
     { 9020, "Invalid agent ID" },
     // Too many deletions are already waiting to reach the indexer. Distinct from 9018, which is
     // about ONE id being unusable: this one refuses the DELETION rather than an insertion, and the
@@ -141,7 +142,10 @@ static const struct {
     /* The caller's deadline had already passed when this manager got to apply the request.
      * Nothing was mutated: the agent keeps the credentials it holds and may try again. A
      * transient outcome, not a verdict on the credential -- remoted maps it accordingly. */
-    { 9032, "Enrollment deadline expired" }
+    { 9032, "Enrollment deadline expired" },
+    // No automatic id is left: the counter reached AGENT_ID_MAX. Distinct from 9013, which is the
+    // operator's max_agents: ids are never reused, so this one does not clear by removing agents.
+    { 9033, "No agent ID left" }
 };
 
 // Dispatch local request. STATIC: the unit tests drive the token verbs and `add` through it.
@@ -945,7 +949,7 @@ STATIC cJSON* local_add_ex(const char *id,
     char _ip[IPSIZE + 1] = {0};
     char peer_ip[IPSIZE + 1] = {0};
     char reenroll_secret[AGENT_REENROLL_SECRET_HEX_CHARS + 1] = {0};
-    char canonical_id[12] = {0}; /* INT32_MAX has 10 digits */
+    char canonical_id[12] = {0}; /* fits any int, AGENT_INSERT_ID_MAX included */
     long long journal_seq = 0;
     bool warn = false;
 
@@ -958,9 +962,10 @@ STATIC cJSON* local_add_ex(const char *id,
     holders.peer_ip = w_auth_peer_ip(source, peer_ip, sizeof(peer_ip));
 
     /* FIRST, ahead of the purge check below and of mutex_keys: a caller-supplied id must be within
-     * [1, AGENT_ID_MAX] -- at most eight digits, like every id the manager assigns -- and rejecting a
-     * malformed one costs nothing. Reaching purge_is_pending() with it would spend a wazuh-db round
-     * trip -- on the request thread -- to ask whether an id that cannot exist owes a deletion.
+     * [1, AGENT_INSERT_ID_MAX], and rejecting one outside it costs nothing. Reaching
+     * purge_is_pending() with it would spend a wazuh-db round trip -- on the request thread -- to
+     * ask whether an id that cannot be inserted owes a deletion. The cap keeps an inserted id from
+     * pushing the id counter, which never goes back, past the eight-digit ids agents accept.
      *
      * Returns rather than `goto fail`, like the purge check: fail: unlocks mutex_keys, which is not
      * held yet. */
@@ -1151,7 +1156,7 @@ again:
      * there: removing them does not give an ID back. */
     if (!id && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
         merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
-        ierror = EAGLIM;
+        ierror = EIDEXHAUSTED;
         goto fail;
     }
 
@@ -1173,10 +1178,8 @@ again:
         goto fail;
     }
     if (index == OS_ADDAGENT_ID_EXHAUSTED) {
-        /* Answered with the code of the agent limit: the registry takes no more agents either way.
-         * The log names the cause, which no option raises. */
         merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
-        ierror = EAGLIM;
+        ierror = EIDEXHAUSTED;
         goto fail;
     }
     if (index < 0) {
