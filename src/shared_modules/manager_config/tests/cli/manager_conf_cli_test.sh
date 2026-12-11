@@ -224,8 +224,11 @@ fi
 
 # The default file is the fixed /etc/wazuh-manager/wazuh-manager.yml: a home (here one that does hold
 # an etc/wazuh-manager.yml) never moves it. Asserted on the error path when this host has no such file;
-# on one that does, only that the home's copy was not the file read.
+# on one that does, only that the home's copy was not the file read. An installed manager's directory that this
+# user cannot search hides whether the file is there: the error then names the file and the denial.
 DEFAULT_CONF=/etc/wazuh-manager/wazuh-manager.yml
+# unsearchable <file>: the directory of <file> exists and this user cannot look into it.
+unsearchable() { [ -d "$(dirname "$1")" ] && [ ! -x "$(dirname "$1")" ]; }
 mkdir -p "$TMP/home/etc"
 cp "$TMP/yes-boolean.yml" "$TMP/home/etc/wazuh-manager.yml"
 rc=$( (export WAZUH_MANAGER_HOME="$TMP/home"; "$CLI" --skip-file-checks validate > "$TMP/out" 2> "$TMP/err"; echo $?) )
@@ -234,6 +237,12 @@ if [ -e "$DEFAULT_CONF" ]; then
         pass cli_default_file_is_fixed
     else
         fail cli_default_file_is_fixed "read the home's etc/wazuh-manager.yml; err='$(cat "$TMP/err")'"
+    fi
+elif unsearchable "$DEFAULT_CONF"; then
+    if [ "$rc" = 1 ] && grep -q "cannot be read: $DEFAULT_CONF: Permission denied" "$TMP/err"; then
+        pass cli_default_file_is_fixed
+    else
+        fail cli_default_file_is_fixed "exit $rc; err='$(cat "$TMP/err")'"
     fi
 elif [ "$rc" = 1 ] && grep -q '(1239)' "$TMP/err" && grep -q "$DEFAULT_CONF" "$TMP/err"; then
     pass cli_default_file_is_fixed
@@ -247,6 +256,12 @@ LEGACY_DEFAULT=/etc/wazuh-manager/wazuh-manager.conf
 rc=$(run "$CLI" --skip-file-checks migrate-to-yml --check)
 if [ -e "$LEGACY_DEFAULT" ]; then
     if ! grep -q '(1239)' "$TMP/err"; then
+        pass cli_migrate_default_is_the_legacy_file
+    else
+        fail cli_migrate_default_is_the_legacy_file "exit $rc; err='$(cat "$TMP/err")'"
+    fi
+elif unsearchable "$LEGACY_DEFAULT"; then
+    if [ "$rc" = 1 ] && grep -q "cannot be read: $LEGACY_DEFAULT: Permission denied" "$TMP/err"; then
         pass cli_migrate_default_is_the_legacy_file
     else
         fail cli_migrate_default_is_the_legacy_file "exit $rc; err='$(cat "$TMP/err")'"
