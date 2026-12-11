@@ -50,6 +50,7 @@ struct btf;
 struct bpf_object_open_opts;
 struct bpf_program;
 struct bpf_link;
+struct bpf_map;
 struct ring_buffer;
 struct ring_buffer_opts;
 

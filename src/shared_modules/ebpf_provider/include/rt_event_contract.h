@@ -17,21 +17,22 @@
  * the struct is read via raw memory reinterpretation on both sides anyway,
  * not by typedef identity.
  *
- * Scope for this pass: FILE event classes only (open/create, attribute
- * change, unlink, rename). Process-exec and network event classes are a
- * separate issue's scope, not added here.
+ * Event classes: files (open/create, attribute change, unlink, rename), each
+ * as a struct rt_file_event, and listening sockets, as a struct
+ * rt_socket_event.
  */
 
 #ifndef RT_EVENT_CONTRACT_H
 #define RT_EVENT_CONTRACT_H
 
-/* Versioning (spike #37396 ADR-003 rule): append fields -> bump MINOR only
- * (old consumers ignore the tail). Reorder/resize/remove a field -> bump
+/* Versioning (spike #37396 ADR-003 rule): append fields, or add an event
+ * type with its own record -> bump MINOR only (old consumers ignore the tail,
+ * and never ask for the new type). Reorder/resize/remove a field -> bump
  * MAJOR (a consumer must refuse to open a mismatched-MAJOR engine). Every
  * event also carries abi_major so a consumer that opened the engine before
  * a live reload can still detect a mismatch. */
 #define RT_ABI_MAJOR 1
-#define RT_ABI_MINOR 2
+#define RT_ABI_MINOR 3
 /* MINOR 1: added cwd/parent_cwd/parent_comm. Purely additive (appended
  * after the existing fields) — found missing when starting the FIM
  * cutover: host FIM's existing whodata "who" attribution (dynamic_file_
@@ -43,6 +44,9 @@
  * retains effective-user and audit-user attribution. Consumers built against
  * MINOR 1 still work unmodified; they just never read the new tail fields. */
 
+/* MINOR 3: added RT_EV_SOCKET_LISTEN and its record, struct rt_socket_event.
+ * The file record is unchanged. */
+
 enum rt_event_type
 {
     RT_EV_FILE_OPEN   = 1, /* create, or open with write intent */
@@ -52,6 +56,9 @@ enum rt_event_type
      * unspecified order. A handle with a name filter receives only the
      * halves whose name it lists. */
     RT_EV_FILE_RENAME = 4,
+    /* A TCP socket started or stopped listening, or a UDP socket bound to a
+     * port it chose was bound or closed. Delivered as struct rt_socket_event. */
+    RT_EV_SOCKET_LISTEN = 5,
 };
 
 /* Per-handle file-name filter: the BPF program and the engine must agree on
@@ -80,9 +87,9 @@ enum rt_flags
 #define RT_PATH_MAX 4096
 #define RT_COMM_MAX 32
 
-/* Fixed-size record for every FILE_* event class. A future event class
- * (process-exec, network) would get its own struct plus a new type value
- * in rt_event_type — not a change to this one. */
+/* Fixed-size record for every FILE_* event class. Another event class gets
+ * its own struct plus a new type value in rt_event_type — not a change to
+ * this one. */
 struct rt_file_event
 {
     unsigned short abi_major;
@@ -116,6 +123,30 @@ struct rt_file_event
     /* MINOR 2 additions — see the RT_ABI_MINOR comment above. */
     unsigned int euid;
     unsigned int login_uid;
+};
+
+/* Record for RT_EV_SOCKET_LISTEN. Its first 16 bytes match rt_file_event's,
+ * so a reader can check abi_major and event_type before knowing which record
+ * it holds. */
+struct rt_socket_event
+{
+    unsigned short abi_major;
+    unsigned short event_type;       /* RT_EV_SOCKET_LISTEN */
+    unsigned short flags;            /* enum rt_flags bitmask */
+    unsigned short _reserved0;
+    unsigned long long timestamp_ns; /* as in rt_file_event */
+
+    unsigned long long cgroup_id;
+    unsigned int pid;
+    unsigned int dropped; /* as in rt_file_event */
+
+    unsigned short family;  /* AF_INET or AF_INET6 */
+    unsigned short port;    /* local port, host byte order */
+    unsigned char protocol; /* IPPROTO_TCP or IPPROTO_UDP */
+    unsigned char opened;   /* 1: the listener appeared, 0: it went away */
+    unsigned short _reserved1;
+
+    char comm[RT_COMM_MAX];
 };
 
 #endif /* RT_EVENT_CONTRACT_H */
