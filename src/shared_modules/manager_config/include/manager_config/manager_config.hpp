@@ -127,9 +127,10 @@ namespace manager_config
      *
      * A quoted scalar's quotes and a flow collection's brackets are inside its range; a block scalar or block
      * collection ends at its last character, before the line break that closes it; an empty value (`key:`) is a
-     * zero-width range just after its colon, where a replacement needs a separating space. Every occurrence is
-     * reported, the value of a duplicated key included; the value of a key that is not a string is not. A pointer
-     * that names nothing yields no range.
+     * zero-width range just after its colon (and the spaces after it in flow style), where a replacement needs a
+     * separating space, and an empty value written with no colon at all (`? key`, `{key}`) has no range. Every
+     * occurrence is reported, the value of a duplicated key included; the value of a key that is not a string is not. A
+     * pointer that names nothing yields no range.
      *
      * Only the text's YAML rules are checked, not the schema: a document-level problem (malformed text, a tag, an
      * anchor, a second document, too deep or too large) is the same error Document::parse() reports.
