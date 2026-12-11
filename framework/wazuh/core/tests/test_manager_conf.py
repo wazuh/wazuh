@@ -241,6 +241,36 @@ def test_masking_round_trip(real_cli):
     assert manager_conf.restore_masked_secret(masked, '/cluster/key', _KEY, '*****') == original
 
 
+def _with_bom(text: str) -> str:
+    return '\ufeff' + text
+
+
+def _with_crlf(text: str) -> str:
+    return text.replace('\n', '\r\n')
+
+
+@_needs_cli
+@pytest.mark.parametrize('variant', [
+    pytest.param(lambda text: text, id='lf'),
+    pytest.param(_with_bom, id='byte-order-mark'),
+    pytest.param(_with_crlf, id='crlf'),
+    pytest.param(lambda text: _with_bom(_with_crlf(text)), id='byte-order-mark-and-crlf'),
+])
+def test_masking_round_trip_with_bom_crlf_and_multibyte_text(real_cli, variant):
+    """The ranges are byte offsets into the text as written: a byte order mark, CRLF line ends and multi-byte
+    characters before the key shift nothing, and only the bytes of the key and of its copies change."""
+    indexer = 'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n'
+    template = 'cluster:\n  name: "ñandú-🛡"\n  # previous key: {} — ✓\n  key: "{}"\n  nodes: ["añil"]\n' + indexer
+    original = variant(template.format(_KEY, _KEY))
+
+    masked = manager_conf.mask_secrets(original, ['/cluster/key'], '*****')
+
+    assert masked == variant(template.format('*****', '*****'))
+    # The comment keeps the mask; the option gets the key back.
+    assert manager_conf.restore_masked_secret(masked, '/cluster/key', _KEY, '*****') == \
+        variant(template.format('*****', _KEY))
+
+
 def test_write_manager_conf_is_atomic(tmp_path):
     target = tmp_path / 'wazuh-manager.yml'
     target.write_text('cluster: {}\n')
