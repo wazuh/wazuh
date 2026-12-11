@@ -35,6 +35,8 @@
 
 #include "manager_certs/commands.hpp" // DestinationImage, IoPort
 
+#include <cstddef>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -44,7 +46,9 @@ namespace manager_certs
     struct AtomicWriteOutcome
     {
         bool written {false};
-        std::string message;            ///< Operator-facing cause; empty when written and durable.
+        std::string message;            ///< Operator-facing cause; empty when written and durable,
+                                        ///< except writeCrlFile()'s leftover-temporary notice (written,
+                                        ///< durable, message set).
         int error {0};                  ///< errno of the refusing call, 0 when there was none.
         bool durabilityUnknown {false}; ///< Published, but the directory's fsync failed (C31).
     };
@@ -71,6 +75,65 @@ namespace manager_certs
     /// ca_bundle::contentSha256(), which hashes the certificates' DER and would read two different
     /// spellings of the same certificates as unchanged. Empty if the digest itself fails.
     std::string bytesSha256(std::string_view bytes);
+
+    // ----------------------------------------------------------------------- the CRL file ---
+
+    /// What readAtMost() read. `bytes` is empty whenever `error != 0`.
+    struct CappedRead
+    {
+        std::string bytes;
+        bool tooLarge {false}; ///< More than `cap` bytes were there; `bytes` holds the first `cap`.
+        int error {0};         ///< errno of a failed read; EINTR is retried, never reported.
+    };
+
+    /**
+     * @brief Reads an already-open descriptor to its end, refusing more than @p cap bytes.
+     *
+     * The caller opened it (with O_NOFOLLOW) and checked its type; this only bounds the read.
+     * Requires `cap < SIZE_MAX`.
+     */
+    CappedRead readAtMost(int fd, std::size_t cap);
+
+    /// One write of the CRL file (`crl.pem`, next to the bundle).
+    struct CrlWriteRequest
+    {
+        int directoryFd {-1};    ///< The bundle's directory; stays open and owned by the caller.
+        std::string name;        ///< Basename, normally "crl.pem".
+        std::string displayPath; ///< For messages.
+        std::string contents;    ///< ca_bundle::serializeCrls() output; never empty (see below).
+        gid_t group {0};         ///< The bundle's group: the file is published root:<group> 0640.
+        /// Empty: CREATE -- no CRL file existed when the caller read under the lock, and none may
+        /// be overwritten now. Set: REPLACE the file of exactly this image (device, inode, sha256).
+        std::optional<DestinationImage> previous;
+        IoPort io {};
+    };
+
+    /**
+     * @brief Publishes the CRL file atomically, never overwriting a change it did not read.
+     *
+     * The temporary (`<name>.tmp.<nonce>`, O_EXCL|O_NOFOLLOW, 0600) is written, fsynced, given
+     * root:<group> 0640, fsynced again and closed BEFORE it is published, so the file can never be
+     * seen half-written or with the wrong owner. CREATE publishes with linkat(2), which fails with
+     * EEXIST instead of replacing a file that appeared meanwhile, then removes the temporary once
+     * (io.unlinkat). REPLACE re-checks device, inode and sha256 against `previous` and publishes
+     * with renameat(2). The directory is fsynced last, always.
+     *
+     * Outcome contract (the exit code is the caller's; it decides on `written` and the message,
+     * never on `error == EEXIST`, which an exhausted temporary name also gives):
+     *  - empty `contents`: not written, `error = EINVAL`, no temporary created -- an empty file
+     *    is "no revocations at all" and must never come from a failed serialisation;
+     *  - any failure until linkat/renameat succeeds: not written, the temporary removed with the
+     *    real unlinkat(2), the destination untouched; `error` is the refusing call's errno, EIO for
+     *    a write() that makes no progress;
+     *  - a CRL file that appeared (CREATE, `error = EEXIST`) or changed (REPLACE, `error = EAGAIN`):
+     *    "<path> changed while writing; retry"; another linkat errno: "cannot publish the new CRL";
+     *  - io.unlinkat failing after the link: written, durable, `error` = its errno, the message
+     *    names the leftover temporary;
+     *  - the directory fsync failing: written, `durabilityUnknown`, `error` = its errno (replacing
+     *    an unlinkat errno), messages concatenated.
+     * Messages say "CRL", never "bundle". atomicWrite() is a different function and unchanged.
+     */
+    AtomicWriteOutcome writeCrlFile(const CrlWriteRequest& request);
 
 } // namespace manager_certs
 

@@ -875,4 +875,239 @@ namespace manager_certs
         return outcome;
     }
 
+    // ----------------------------------------------------------------------- the CRL file ---
+
+    CappedRead readAtMost(int fd, std::size_t cap)
+    {
+        CappedRead result;
+        static constexpr std::size_t kChunk {16U * 1024U};
+        // One byte past the cap is the only way to tell "exactly cap" from "more than cap" without
+        // trusting a size the file reported before it was read.
+        const std::size_t limit = cap + 1;
+        std::array<char, kChunk> chunk {};
+
+        while (result.bytes.size() < limit)
+        {
+            const std::size_t wanted = std::min(kChunk, limit - result.bytes.size());
+            const ssize_t got = ::read(fd, chunk.data(), wanted);
+            if (got < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                result.error = errno != 0 ? errno : EIO;
+                result.bytes.clear();
+                return result;
+            }
+            if (got == 0)
+            {
+                return result;
+            }
+            result.bytes.append(chunk.data(), static_cast<std::size_t>(got));
+        }
+
+        result.tooLarge = true;
+        result.bytes.resize(cap);
+        return result;
+    }
+
+    AtomicWriteOutcome writeCrlFile(const CrlWriteRequest& request)
+    {
+        AtomicWriteOutcome outcome;
+        const IoPort& io = request.io;
+        const int directoryFd = request.directoryFd;
+        const std::string& name = request.name;
+        const std::string& shown = request.displayPath.empty() ? request.name : request.displayPath;
+
+        // An empty CRL file reads as "nothing is revoked". That must only ever be the result of a
+        // deliberate serialisation, never of one that failed and returned nothing.
+        if (request.contents.empty())
+        {
+            outcome.error = EINVAL;
+            outcome.message = "refusing to write an empty CRL file to " + shown;
+            return outcome;
+        }
+
+        // The temporary, beside the destination, in the same directory descriptor: the same name
+        // scheme and O_EXCL retries as atomicWrite(), so a leftover from a crashed run never blocks.
+        std::string temporary;
+        int fd = -1;
+        for (int attempt = 0; attempt < kTemporaryAttempts && fd < 0; ++attempt)
+        {
+            temporary = name + ".tmp." + nonce();
+            constexpr int kFlags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+            fd = io.openat ? io.openat(directoryFd, temporary.c_str(), kFlags, 0600)
+                           : ::openat(directoryFd, temporary.c_str(), kFlags, 0600);
+            if (fd < 0 && errno != EEXIST)
+            {
+                outcome.error = errno != 0 ? errno : EIO;
+                outcome.message =
+                    "cannot create a temporary for the CRL beside " + shown + " (" + errnoText(outcome.error) + ")";
+                return outcome;
+            }
+        }
+        if (fd < 0)
+        {
+            outcome.error = EEXIST;
+            outcome.message = "cannot find a free temporary name for the CRL beside " + shown;
+            return outcome;
+        }
+
+        bool open = true;
+        // Every failure until the publication succeeds: remove OUR temporary with the real call (a
+        // seam must not be able to leave it behind) and leave the destination exactly as it is.
+        const auto fail = [&](const std::string& message, int error)
+        {
+            if (open)
+            {
+                ::close(fd);
+                open = false;
+            }
+            ::unlinkat(directoryFd, temporary.c_str(), 0);
+            outcome.written = false;
+            outcome.durabilityUnknown = false;
+            outcome.error = error != 0 ? error : EIO;
+            outcome.message = message;
+            return outcome;
+        };
+        const auto lastError = []()
+        {
+            return errno != 0 ? errno : EIO;
+        };
+
+        // Short writes and EINTR are progress; a write that returns 0 is not, or this would never end.
+        const std::string& contents = request.contents;
+        std::size_t written {0};
+        while (written < contents.size())
+        {
+            const ssize_t chunk = io.write ? io.write(fd, contents.data() + written, contents.size() - written)
+                                           : ::write(fd, contents.data() + written, contents.size() - written);
+            if (chunk < 0)
+            {
+                if (errno == EINTR)
+                {
+                    continue;
+                }
+                const int cause = lastError();
+                return fail("cannot write the new CRL (" + errnoText(cause) + ")", cause);
+            }
+            if (chunk == 0)
+            {
+                return fail("cannot write the new CRL (no progress)", EIO);
+            }
+            written += static_cast<std::size_t>(chunk);
+        }
+
+        const auto flush = [&io](int descriptor, bool directory)
+        {
+            return io.fsync ? io.fsync(descriptor, directory) : ::fsync(descriptor);
+        };
+
+        if (flush(fd, /*directory=*/false) != 0)
+        {
+            const int cause = lastError();
+            return fail("cannot flush the new CRL (" + errnoText(cause) + ")", cause);
+        }
+
+        // Owner and mode are fixed, not copied from a previous file: there may be none, and a CRL
+        // file that some other writer left with a looser mode must not propagate it. Both are set
+        // on the temporary, so the name never shows the file with any other owner or mode.
+        constexpr uid_t kRoot {0};
+        constexpr mode_t kCrlMode {0640};
+        const int chownResult = io.fchown ? io.fchown(fd, kRoot, request.group) : ::fchown(fd, kRoot, request.group);
+        if (chownResult != 0)
+        {
+            const int cause = lastError();
+            return fail("cannot set the new CRL's owner (" + errnoText(cause) + ")", cause);
+        }
+        const int chmodResult = io.fchmod ? io.fchmod(fd, kCrlMode) : ::fchmod(fd, kCrlMode);
+        if (chmodResult != 0)
+        {
+            const int cause = lastError();
+            return fail("cannot set the new CRL's mode (" + errnoText(cause) + ")", cause);
+        }
+
+        // Again, because the owner and mode just set are metadata a crash could lose.
+        if (flush(fd, /*directory=*/false) != 0)
+        {
+            const int cause = lastError();
+            return fail("cannot flush the new CRL's metadata (" + errnoText(cause) + ")", cause);
+        }
+
+        // A checked close: a deferred write error surfaces here and nowhere else, and it has to
+        // surface before anything is published.
+        const int closeResult = io.close ? io.close(fd) : ::close(fd);
+        open = false;
+        if (closeResult != 0)
+        {
+            const int cause = lastError();
+            return fail("cannot close the new CRL (" + errnoText(cause) + ")", cause);
+        }
+
+        const std::string changed = shown + " changed while writing; retry";
+        if (!request.previous.has_value())
+        {
+            // CREATE: linkat(2) publishes the complete temporary under the name, and fails with
+            // EEXIST instead of replacing a CRL file that appeared since the caller looked.
+            const int linkResult = io.linkat ? io.linkat(directoryFd, temporary.c_str(), directoryFd, name.c_str(), 0)
+                                             : ::linkat(directoryFd, temporary.c_str(), directoryFd, name.c_str(), 0);
+            if (linkResult != 0)
+            {
+                const int cause = lastError();
+                if (cause == EEXIST)
+                {
+                    return fail(changed, EEXIST);
+                }
+                return fail("cannot publish the new CRL (" + errnoText(cause) + ")", cause);
+            }
+            outcome.written = true;
+
+            // The name now holds the file; the temporary is a second link to it. Failing to drop
+            // that link leaves clutter, not a wrong CRL, so it is reported and nothing is undone.
+            const int unlinkResult = io.unlinkat ? io.unlinkat(directoryFd, temporary.c_str(), 0)
+                                                 : ::unlinkat(directoryFd, temporary.c_str(), 0);
+            if (unlinkResult != 0)
+            {
+                outcome.error = lastError();
+                outcome.message = "published " + shown + ", but could not remove the temporary " + temporary + " (" +
+                                  errnoText(outcome.error) + ")";
+            }
+        }
+        else
+        {
+            // REPLACE: the file at the name must still be the one the caller read under the lock;
+            // a writer that did not take it (an editor, a restore) is never overwritten silently.
+            const DestinationImage& previous = *request.previous;
+            const CurrentDestination current = currentDestination(directoryFd, name, io);
+            if (!current.readable || current.sha256.empty() || current.device != previous.device ||
+                current.inode != previous.inode || current.sha256 != previous.sha256)
+            {
+                return fail(changed, EAGAIN);
+            }
+
+            const int renameResult = io.renameat
+                                         ? io.renameat(directoryFd, temporary.c_str(), directoryFd, name.c_str())
+                                         : ::renameat(directoryFd, temporary.c_str(), directoryFd, name.c_str());
+            if (renameResult != 0)
+            {
+                const int cause = lastError();
+                return fail("cannot publish the new CRL (" + errnoText(cause) + ")", cause);
+            }
+            outcome.written = true;
+        }
+
+        // Last, always: the publication is visible but survives a power loss only once the
+        // directory is flushed. Published-but-not-durable is a warning, never "not written".
+        if (flush(directoryFd, /*directory=*/true) != 0)
+        {
+            outcome.error = lastError();
+            outcome.durabilityUnknown = true;
+            const std::string warning =
+                "published " + shown + ", but the directory could not be flushed (" + errnoText(outcome.error) + ")";
+            outcome.message = outcome.message.empty() ? warning : outcome.message + "; " + warning;
+        }
+        return outcome;
+    }
+
 } // namespace manager_certs
