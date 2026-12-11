@@ -13,8 +13,8 @@ Todo lo afirmado aquí está respaldado por el árbol de la rama `37532-ebpf-eng
 
 ## 30.1 Resumen ejecutivo
 
-- El agente tiene **un solo programa BPF** (`bpf/rt_file.bpf.c` → `rt_file.bpf.o`) y **un solo loader** (`librt_engine`, estático) para toda la telemetría de archivos en tiempo real.
-- La API pública para un consumidor son **tres funciones**: `rt_open()`, `rt_poll()`, `rt_close()`, más un puñado de llamadas opcionales de configuración. El motor **no sabe qué es FIM ni qué es un contenedor**: solo entrega registros `struct rt_file_event`.
+- El agente tiene **un solo programa BPF** (`bpf/rt_file.bpf.c` → `rt_file.bpf.o`) y **un solo loader** (`librt_engine`, estático) para la telemetría en tiempo real de archivos y de sockets en escucha.
+- La API pública para un consumidor son **tres funciones**: `rt_open()`, `rt_poll()`, `rt_close()`, más un puñado de llamadas opcionales de configuración. El motor **no sabe qué es FIM ni qué es un contenedor**: solo entrega registros `struct rt_file_event` y, para los cambios de sockets en escucha, `struct rt_socket_event`. Un handle que pide los dos tipos lee con `rt_poll_events()`, que recibe un sink por tipo.
 - Hoy hay **dos consumidores** en el árbol, cada uno con su propio handle, su propia carga del objeto y su propio ring buffer:
   - **host FIM whodata** — `src/syscheckd/src/ebpf/src/ebpf_whodata.cpp`
   - **drain de eventos de contenedor** — `src/syscheckd/src/ebpf/src/container_event_drain.cpp`
@@ -65,13 +65,16 @@ Todo lo afirmado aquí está respaldado por el árbol de la rama `37532-ebpf-eng
 
 **Cobertura acotada, y conviene tenerlo presente.** Los hooks filtran por `is_regular_file()`: directorios, symlinks, sockets y dispositivos no generan evento. El walker de dentries tiene un tope de `MAX_PATH_COMPONENTS` = 320 y las cadenas del contrato son de 4096 bytes, y **no hay flag de truncamiento** en `rt_flags`. Un fallo de resolución de ruta sale sin evento y **sin** incrementar los contadores de drops, que solo cuentan ring lleno.
 
-Clases de evento actuales: `RT_EV_FILE_OPEN` (creación o apertura con intención de escritura), `RT_EV_FILE_ATTR`, `RT_EV_FILE_UNLINK`, `RT_EV_FILE_RENAME`. Una clase futura (process-exec, red) tendría **su propia struct y su propio valor de tipo**, no un cambio a esta.
+Clases de evento actuales: `RT_EV_FILE_OPEN` (creación o apertura con intención de escritura), `RT_EV_FILE_ATTR`, `RT_EV_FILE_UNLINK`, `RT_EV_FILE_RENAME`, y `RT_EV_SOCKET_LISTEN`.
+
+`RT_EV_SOCKET_LISTEN` tiene **su propia struct**, `struct rt_socket_event` (72 bytes en ABI 1.3): un socket TCP que empieza o deja de escuchar (`inet_csk_listen_start`/`inet_csk_listen_stop`), o un socket UDP enlazado a un puerto elegido (`SOCK_BINDPORT_LOCK`) que se enlaza o se cierra (`inet_bind`/`inet6_bind`/`udp_lib_unhash`). Un `listen()` o `bind()` se reporta solo si tuvo éxito; las conexiones aceptadas, los puertos efímeros de un cliente y los sockets ping no generan evento. Sus primeros 16 bytes coinciden con los de `rt_file_event`, así que el callback del ring lee `abi_major` y `event_type` antes de saber qué registro tiene, y exige el tamaño completo del registro de ese tipo. Otra clase futura (process-exec) tendría también su propia struct y su propio valor de tipo.
 
 **Regla de versionado (ADR-003):**
 
 | Cambio | Efecto |
 | --- | --- |
 | Agregar un campo al final | sube `RT_ABI_MINOR`. Consumidores viejos ignoran la cola. |
+| Agregar un tipo de evento con su propia struct | sube `RT_ABI_MINOR`. Un consumidor viejo nunca pide el tipo nuevo. |
 | Reordenar, cambiar tamaño o quitar un campo | sube `RT_ABI_MAJOR`. Un consumidor **debe negarse** a usar un motor con major distinto. |
 
 La compatibilidad es **direccional**. Un consumidor viejo con motor nuevo funciona; un **motor nuevo con un `.bpf.o` viejo no**: el callback del ring rechaza todo registro cuyo `abi_major` no coincida o que sea más corto que el `sizeof` de este build, y lo reporta una vez por handle (`src/rt_engine.c:483-530`). Por eso **todo cambio al contrato obliga a regenerar el lock (`deps.py lock`) en el mismo commit y a publicar el ref nuevo de `libbpf-bootstrap`**.
@@ -89,11 +92,14 @@ Un ejemplo concreto: al agregar `euid`/`login_uid` (ABI 1.1 → 1.2) el registro
 3. **Detecta la jerarquía de cgroups del host** (`wz_cgroup_mode()`), y loguea el resultado tanto en el caso sano como en el malo — "¿en qué jerarquía creía estar el agente?" es la primera pregunta de cualquier bug de atribución.
 4. **Abre el objeto** `bpf_object__open_file(bpf_obj_path)`. No hay skeleton generado.
 5. **Selecciona programas** (`select_programs()`): recorre los 14 programas del objeto, mapea sección → bit de tipo de evento, y pone `bpf_program__set_autoload(false)` a todo lo que `type_mask` no pida o que no corresponda a la variante elegida. Segunda pasada para `kprobe/mnt_want_write`, que no emite eventos pero es **dependencia** de los kprobes de setattr/unlink/rename.
-6. **Carga** (`bpf_object__load`). Esta carga **es** la prueba de capacidad: si falta `BPF_MAP_TYPE_RINGBUF`, BTF o CO-RE, falla aquí.
-7. **Configura los mapas ANTES de attachear.** Crítico: en cuanto un programa se attachea empieza a escribir en el ring, y `event_is_wanted()` trata un modo no escrito como SUBMIT a propósito. Configurar después dejaría una ventana en la que entra todo el tráfico del host — exactamente lo que el consumidor que pidió ALLOWLIST quería evitar.
-8. **Attachea** cada programa con autoload, guardando cada `bpf_link` (máximo `RT_MAX_LINKS` = 16; se niega a attachear lo que no podría desattachear).
-9. **Crea el ring buffer** sobre el mapa `rb` (8 MiB, `1 << 23`).
-10. Localiza `cgroup_drops_map` (opcional; su ausencia es WARN, no error).
+6. **Deja fuera los mapas que el handle no usa**, antes de cargar: cada handle carga su propia copia del objeto, que por defecto crea todos sus mapas. Un handle sin tipos de archivo no crea los buffers de rutas (`heaps_map`, `dpath_map`), `write_mnt_map` ni `name_filter_map`, y su ring baja a 16 KiB; un handle sin `RT_SOCKET_LISTEN_BIT` no crea `socket_call_map`. Así un handle solo de sockets ocupa en torno a 1 MiB. Si la libbpf no tiene `bpf_map__set_autocreate`/`bpf_map__set_max_entries`, se crean todos, como antes.
+7. **Carga** (`bpf_object__load`). Esta carga **es** la prueba de capacidad: si falta `BPF_MAP_TYPE_RINGBUF`, BTF o CO-RE, falla aquí.
+8. **Configura los mapas ANTES de attachear.** Crítico: en cuanto un programa se attachea empieza a escribir en el ring, y `event_is_wanted()` trata un modo no escrito como SUBMIT a propósito. Configurar después dejaría una ventana en la que entra todo el tráfico del host — exactamente lo que el consumidor que pidió ALLOWLIST quería evitar.
+9. **Attachea** cada programa con autoload, guardando cada `bpf_link` (máximo `RT_MAX_LINKS` = 16; se niega a attachear lo que no podría desattachear). Si no quedó ningún programa attacheado (un objeto anterior a un tipo de evento pedido), rechaza el handle.
+10. **Crea el ring buffer** sobre el mapa `rb` (8 MiB, `1 << 23`; 16 KiB en un handle sin tipos de archivo).
+11. Localiza `cgroup_drops_map` (opcional; su ausencia es WARN, no error).
+
+Los programas de sockets son kprobes, así que un handle que solo pide `RT_SOCKET_LISTEN_BIT` no entra en la escalera LSM: intenta un único peldaño.
 
 **La escalera de tres peldaños** (`rt_open`, `src/rt_engine.c:764-791`):
 
@@ -114,6 +120,8 @@ Envoltorio fino sobre `ring_buffer__poll()`. Invoca `sink(ev, user)` una vez por
 
 El puntero `ev` es válido **solo durante la llamada**: libbpf lo invalida al retornar. Un consumidor que encola debe **copiar**.
 
+`rt_poll_events(handle, sinks, user, timeout_ms)` es lo mismo con un sink por tipo de registro (`struct rt_sinks { file; socket; }`); `rt_poll()` es `rt_poll_events()` con solo el sink de archivos. Un registro cuyo sink es NULL se consume y se descarta.
+
 ### `rt_close(handle)`
 
 Orden obligatorio, y el comentario lo dice: desattachear primero, luego liberar el ring, luego cerrar el objeto. Invertir los dos primeros deja programas attacheados escribiendo en un ring cuyo consumidor ya no existe. Seguro con `NULL`. Reporta en WARN el total de eventos rechazados por ABI durante la vida del handle.
@@ -126,7 +134,7 @@ Orden obligatorio, y el comentario lo dice: desattachear primero, luego liberar 
 
 | Campo | Efecto | Quién lo usa hoy |
 | --- | --- | --- |
-| `type_mask` | Bitmask de `(1u << rt_event_type)`. **Solo se cargan y attachean los programas necesarios.** `RT_FILE_ALL_BITS` para todo. | Ambos consumidores usan `RT_FILE_ALL_BITS`. |
+| `type_mask` | Bitmask de `(1u << rt_event_type)`. **Solo se cargan y attachean los programas necesarios.** `RT_FILE_ALL_BITS` para todos los de archivos, `RT_SOCKET_LISTEN_BIT` para los sockets en escucha. Un filtro de nombres exige algún bit de archivos. | Ambos consumidores usan `RT_FILE_ALL_BITS`. |
 | `bpf_obj_path` | Ruta al `.bpf.o`. NULL cae a `"rt_file.bpf.o"` en el CWD — válido para el harness, **incorrecto para un servicio** (el CWD de un daemon de systemd no es su directorio de instalación). | whodata: `abspath("lib/rt_file.bpf.o")`. |
 | `libbpf_path` | Ruta a la libbpf **preferida** para el primer binding. NULL = soname pelado = la del host. **Obligatorio en producción.** Matiz: si el `dlopen()` de esa ruta falla, el motor **cae igualmente a `libbpf.so.1` / `libbpf.so` del sistema** con un WARN; la ruta explícita no garantiza exclusividad. | whodata: `abspath("lib/libbpf.so")`. |
 | `log` / `log_user` | Sink de diagnóstico. Sin él, el motor escribe a `stderr` — es decir, a ningún lado para un daemon, y un fallo de carga eBPF nunca llegaría a `ossec.log`. | Ambos lo conectan al logger de FIM. |

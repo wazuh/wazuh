@@ -101,10 +101,44 @@ static void test_event_abi_layout(void)
           "login_uid is no longer the last member");
 }
 
+static void test_socket_event_abi_layout(void)
+{
+    CHECK(sizeof(struct rt_socket_event) == 72, "sizeof(struct rt_socket_event) is %zu, expected 72",
+          sizeof(struct rt_socket_event));
+    CHECK(RT_EV_SOCKET_LISTEN == 5, "RT_EV_SOCKET_LISTEN is %d, expected 5", RT_EV_SOCKET_LISTEN);
+    CHECK(RT_SOCKET_LISTEN_BIT == (1u << 5), "RT_SOCKET_LISTEN_BIT is 0x%x", RT_SOCKET_LISTEN_BIT);
+    CHECK((RT_SOCKET_LISTEN_BIT & RT_FILE_ALL_BITS) == 0, "RT_SOCKET_LISTEN_BIT overlaps a file bit");
+
+    /* The engine reads abi_major and event_type before it knows which record
+     * it holds, so the header must sit where it does in rt_file_event. */
+    CHECK(offsetof(struct rt_socket_event, abi_major) == offsetof(struct rt_file_event, abi_major),
+          "abi_major differs between the records");
+    CHECK(offsetof(struct rt_socket_event, event_type) == offsetof(struct rt_file_event, event_type),
+          "event_type differs between the records");
+    CHECK(offsetof(struct rt_socket_event, flags) == offsetof(struct rt_file_event, flags),
+          "flags differs between the records");
+    CHECK(offsetof(struct rt_socket_event, timestamp_ns) == offsetof(struct rt_file_event, timestamp_ns),
+          "timestamp_ns differs between the records");
+
+    CHECK(offsetof(struct rt_socket_event, cgroup_id) == 16, "cgroup_id moved to %zu",
+          offsetof(struct rt_socket_event, cgroup_id));
+    CHECK(offsetof(struct rt_socket_event, pid) == 24, "pid moved to %zu", offsetof(struct rt_socket_event, pid));
+    CHECK(offsetof(struct rt_socket_event, dropped) == 28, "dropped moved to %zu",
+          offsetof(struct rt_socket_event, dropped));
+    CHECK(offsetof(struct rt_socket_event, family) == 32, "family moved to %zu",
+          offsetof(struct rt_socket_event, family));
+    CHECK(offsetof(struct rt_socket_event, port) == 34, "port moved to %zu", offsetof(struct rt_socket_event, port));
+    CHECK(offsetof(struct rt_socket_event, protocol) == 36, "protocol moved to %zu",
+          offsetof(struct rt_socket_event, protocol));
+    CHECK(offsetof(struct rt_socket_event, opened) == 37, "opened moved to %zu",
+          offsetof(struct rt_socket_event, opened));
+    CHECK(offsetof(struct rt_socket_event, comm) == 40, "comm moved to %zu", offsetof(struct rt_socket_event, comm));
+}
+
 static void test_abi_accessors(void)
 {
     CHECK(rt_abi_major() == RT_ABI_MAJOR, "rt_abi_major() = %d, header says %d", rt_abi_major(), RT_ABI_MAJOR);
-    CHECK(rt_abi_minor() == 2, "rt_abi_minor() = %d, expected 2", rt_abi_minor());
+    CHECK(rt_abi_minor() == 3, "rt_abi_minor() = %d, expected 3", rt_abi_minor());
     CHECK(rt_abi_minor() == RT_ABI_MINOR, "rt_abi_minor() = %d, header says %d", rt_abi_minor(), RT_ABI_MINOR);
 }
 
@@ -151,6 +185,18 @@ static void test_rt_open_rejects_useless_filters(void)
     filter.log_user = &cap;
     CHECK(rt_open(&filter) == NULL, "rt_open accepted a mask with no RT_FILE_* bits");
     CHECK(cap.calls > 0, "no diagnostic for a mask with no RT_FILE_* bits");
+
+    /* A name filter only applies to file events. */
+    static const char* const names[] = {"passwd", NULL};
+    memset(&cap, 0, sizeof(cap));
+    memset(&filter, 0, sizeof(filter));
+    filter.type_mask = RT_SOCKET_LISTEN_BIT;
+    filter.name_filter = names;
+    filter.log = capture_log;
+    filter.log_user = &cap;
+    CHECK(rt_open(&filter) == NULL, "rt_open accepted a name filter without a file event type");
+    CHECK(cap.last_level == RT_LOG_ERROR && strstr(cap.last_msg, "name filter") != NULL,
+          "no diagnostic for a name filter without a file event type: %s", cap.last_msg);
 }
 
 /* Counts the log lines that name the name filter, so a refusal can be told
@@ -230,6 +276,7 @@ static void test_null_handle_contracts(void)
      * failed open. */
     rt_close(NULL);
     CHECK(rt_poll(NULL, NULL, NULL, 0) == -1, "rt_poll(NULL) must return -1");
+    CHECK(rt_poll_events(NULL, NULL, NULL, 0) == -1, "rt_poll_events(NULL) must return -1");
 
     /* Answerable without a handle, because it is a host property. */
     const int v1 = rt_host_cgroup_v1(NULL);
@@ -669,6 +716,7 @@ int main(void)
 {
     printf("rt_engine contract tests\n");
     test_event_abi_layout();
+    test_socket_event_abi_layout();
     test_abi_accessors();
     test_rt_open_rejects_useless_filters();
     test_rt_open_validates_name_filter();

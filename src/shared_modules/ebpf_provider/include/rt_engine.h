@@ -25,6 +25,15 @@ extern "C" {
 typedef void* rt_handle_t;
 
 typedef void (*rt_sink_fn)(const struct rt_file_event* ev, void* user);
+typedef void (*rt_socket_sink_fn)(const struct rt_socket_event* ev, void* user);
+
+/* One sink per record type, for rt_poll_events(). A record whose sink is NULL
+ * is consumed and discarded. */
+struct rt_sinks
+{
+    rt_sink_fn file;
+    rt_socket_sink_fn socket;
+};
 
 /* Severity passed to rt_log_fn. Deliberately its own small enum rather than
  * Wazuh's log levels: the engine is consumer-agnostic, so mapping these onto
@@ -147,6 +156,12 @@ enum rt_cgroup_mode
 #define RT_FILE_RENAME_BIT (1u << RT_EV_FILE_RENAME)
 #define RT_FILE_ALL_BITS   (RT_FILE_OPEN_BIT | RT_FILE_ATTR_BIT | RT_FILE_UNLINK_BIT | RT_FILE_RENAME_BIT)
 
+/* Listening-socket changes, as struct rt_socket_event. Its programs are plain
+ * kprobes, so a handle asking only for this bit never tries the LSM hooks and
+ * creates none of the maps the file programs use. A name filter needs a file
+ * bit. */
+#define RT_SOCKET_LISTEN_BIT (1u << RT_EV_SOCKET_LISTEN)
+
 /* Loads and attaches only the BPF programs needed to satisfy `filter`,
  * probing kernel capabilities at runtime (does the object load at all —
  * see rt_engine.c's doc comment on why this validation build doesn't do a
@@ -166,6 +181,10 @@ rt_handle_t rt_open(const struct rt_filter* filter);
  * is the event count processed, per libbpf's convention). Not thread-safe
  * to call concurrently on the same handle from two threads. */
 int rt_poll(rt_handle_t handle, rt_sink_fn sink, void* user, int timeout_ms);
+
+/* rt_poll() for a handle that delivers more than one record type: each record
+ * goes to the sink for its type. rt_poll() is this with only a file sink. */
+int rt_poll_events(rt_handle_t handle, const struct rt_sinks* sinks, void* user, int timeout_ms);
 
 /* Detaches and frees everything opened by rt_open(), including every
  * bpf_link, so the programs are actually detached rather than left attached
