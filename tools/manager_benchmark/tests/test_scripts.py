@@ -127,6 +127,35 @@ def test_prepare_creates_the_https_block(tmp_path):
     assert _document(tmp_path)['remote'] == {'https': {'enroll_rate_limit': 0, 'cacerts_rate_limit': 0}}
 
 
+def test_prepare_reads_plain_scalars_as_yaml_1_2_does(tmp_path):
+    # PyYAML's YAML 1.1 rules would read 01514 as octal (844), yes as a boolean and 1:30 as 90.
+    (tmp_path / 'wazuh-manager.yml').write_text(CONF + "  node_name: yes\n"
+                                                "  port: 01514\n"
+                                                "  bind_addr: 1:30\n")
+    result = _prepare(tmp_path)
+
+    assert result.returncode == 0, result.stderr
+    text = (tmp_path / 'wazuh-manager.yml').read_text()
+    assert 'node_name: "yes"' in text and 'port: 1514' in text and 'bind_addr: "1:30"' in text, text
+
+
+def test_every_yaml_writer_carries_the_same_core_schema_loader():
+    """The tooling's YAML writers run as standalone scripts (some inside containers), so each embeds the loader."""
+    repo = os.path.join(ROOT, '..', '..')
+    writers = ['tools/manager_benchmark/prepare_manager.sh', 'tools/devContainer/e2e/init.sh',
+               'tools/devContainer/e2e/cluster/node/entrypoint.sh', 'tools/devContainer/e2e/cluster/setup-master.sh',
+               'api/tools/env/wazuh-manager/entrypoint.sh', 'api/test/integration/env/tools/merge_manager_conf.py',
+               'src/remoted/remoted_module/tools/load_balancer/base/manager/entrypoint.sh']
+    blocks = set()
+    for writer in writers:
+        text = open(os.path.join(repo, writer)).read()
+        assert 'safe_load' not in text, writer
+        start = text.index('class YamlCore(yaml.SafeLoader):')
+        end = text.index('YamlCore.add_constructor("tag:yaml.org,2002:int", _core_int)\n', start)
+        blocks.add(text[start:end])
+    assert len(blocks) == 1
+
+
 def test_prepare_keeps_the_rate_limits_when_asked(tmp_path):
     result = _prepare(tmp_path, '--keep-rate-limits', '--open-1515')
 

@@ -367,13 +367,36 @@ echo "Configuring reachable remote enrollment in $CONF ..."
 # manager's own validator accepts the result, so a failed run leaves the manager as it was.
 NEW_CONF="$CONF.new"
 OPEN_1515="$OPEN_1515" KEEP_RATE_LIMITS="$KEEP_RATE_LIMITS" "$PYTHON" - "$CONF" "$NEW_CONF" <<'PY'
-import os, sys
+import os, re, sys
 
 import yaml
 
+class YamlCore(yaml.SafeLoader):
+    """Plain scalars typed by the YAML 1.2 core schema, as the manager reads them: PyYAML's own rules are
+    YAML 1.1's, where `yes` is a boolean, `017` is octal (15) and `1:30` is 90."""
+
+
+YamlCore.yaml_implicit_resolvers = {}
+for _tag, _pattern, _first in (
+        ("null", r"~|null|Null|NULL|", ["~", "n", "N", ""]),
+        ("bool", r"true|True|TRUE|false|False|FALSE", list("tTfF")),
+        ("int", r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+", list("-+0123456789")),
+        ("float", r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|[-+]?\.(inf|Inf|INF)|\.(nan|NaN|NAN)",
+         list("-+.0123456789"))):
+    YamlCore.add_implicit_resolver("tag:yaml.org,2002:" + _tag, re.compile(f"^(?:{_pattern})$"), _first)
+
+
+def _core_int(loader, node):
+    text = loader.construct_scalar(node)
+    return int(text[2:], 8 if text[1] == "o" else 16) if text[:2] in ("0o", "0x") else int(text, 10)
+
+
+YamlCore.add_constructor("tag:yaml.org,2002:int", _core_int)
+
+
 path, new = sys.argv[1], sys.argv[2]
 with open(path, "r", encoding="utf-8") as fh:
-    document = yaml.safe_load(fh) or {}
+    document = yaml.load(fh, Loader=YamlCore) or {}
 if not isinstance(document, dict):
     sys.stderr.write(f"{path} is not a YAML mapping; is this the manager configuration?\n")
     sys.exit(2)
