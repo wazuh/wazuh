@@ -21,6 +21,9 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 
+#include <functional>
+#include <istream>
+#include <limits>
 #include <sstream>
 
 // Parse helpers for standard Linux packaging systems (rpm, dpkg, ...)
@@ -58,9 +61,14 @@ namespace PackageLinuxHelper
 
            We'll collect packages in any selection state, with 'ok' FLAG and 'installed' PACKAGE_STATE.
          */
-        if (!info.empty() && info.at("Status").find("ok installed") != std::string::npos)
+        const auto status {info.find("Status")};
+        const auto package {info.find("Package")};
+
+        // A stanza without Status or a package name is malformed: skip it, not the whole file.
+        if (status != info.end() && package != info.end() && !package->second.empty() &&
+                status->second.find("ok installed") != std::string::npos)
         {
-            ret["name"] = info.at("Package");
+            ret["name"] = package->second;
 
             std::string priority {UNKNOWN_VALUE};
             std::string groups {UNKNOWN_VALUE};
@@ -91,7 +99,20 @@ namespace PackageLinuxHelper
 
             if (it != info.end())
             {
-                size = stoll(it->second) * 1024;
+                try
+                {
+                    const auto kibibytes {std::stoll(it->second)};
+
+                    // A size that is negative or overflows in bytes is malformed, keep 0.
+                    if (kibibytes >= 0 && kibibytes <= std::numeric_limits<long long>::max() / 1024)
+                    {
+                        size = kibibytes * 1024;
+                    }
+                }
+                catch (const std::exception&)
+                {
+                    size = 0;
+                }
             }
 
             it = info.find("Multi-Arch");
@@ -205,12 +226,17 @@ namespace PackageLinuxHelper
 
         if (info.contains("install-date"))
         {
-            struct std::tm tm;
+            struct std::tm tm = {};
             std::istringstream iss(info.at("install-date").get<std::string>());
             iss >> std::get_time(&tm, "%Y-%m-%dT%H:%M:%S");
-            std::ostringstream oss;
-            oss << std::put_time(&tm, "%Y/%m/%d %H:%M:%S");
-            install_time = oss.str();
+
+            // An unparsable date stays unknown instead of printing a partly filled tm.
+            if (!iss.fail())
+            {
+                std::ostringstream oss;
+                oss << std::put_time(&tm, "%Y/%m/%d %H:%M:%S");
+                install_time = oss.str();
+            }
         }
 
         if (info.contains("summary"))
@@ -262,6 +288,78 @@ namespace PackageLinuxHelper
         return ret;
     }
 
+    // Reads a dpkg status file stanza by stanza (stanzas end with an empty line).
+    static void parseDpkgStatus(std::istream& stream, const std::function<void(nlohmann::json&)>& callback)
+    {
+        while (stream.good())
+        {
+            std::string line;
+            std::vector<std::string> data;
+
+            do
+            {
+                // A failed read keeps the last line, so end the stanza or it loops forever.
+                if (!std::getline(stream, line))
+                {
+                    line.clear();
+                }
+
+                if (!line.empty() && line.front() == ' ') //additional info
+                {
+                    // A continuation line with no field before it is dropped.
+                    if (!data.empty())
+                    {
+                        data.back() = data.back() + line + "\n";
+                    }
+                }
+                else
+                {
+                    data.push_back(line + "\n");
+                }
+            }
+            while (!line.empty()); //end of package item info
+
+            auto packageInfo = parseDpkg(data);
+
+            if (!packageInfo.empty())
+            {
+                callback(packageInfo);
+            }
+        }
+    }
+
+    // Parses the snapd /v2/snaps reply. Returns false if it holds no list of snaps.
+    static bool parseSnapFeed(const std::string& reply, const std::function<void(nlohmann::json&)>& callback)
+    {
+        const auto feed = nlohmann::json::parse(reply, nullptr, false);
+
+        if (feed.is_discarded() || !feed.is_object() || !feed.contains("result") || !feed.at("result").is_array())
+        {
+            return false;
+        }
+
+        for (const auto& entry : feed.at("result"))
+        {
+            nlohmann::json mapping;
+
+            try
+            {
+                mapping = parseSnap(entry);
+            }
+            catch (const std::exception&)
+            {
+                // A snap with a field of an unexpected type is skipped, not the rest.
+                continue;
+            }
+
+            if (!mapping.empty())
+            {
+                callback(mapping);
+            }
+        }
+
+        return true;
+    }
 
 };
 
