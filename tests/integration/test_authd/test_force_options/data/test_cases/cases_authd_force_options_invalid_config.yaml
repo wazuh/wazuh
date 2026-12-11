@@ -1,7 +1,7 @@
 - name: "after_registration_time_invalid"
-  description: "Check that an invalid registration time isn't allowed"
+  description: "Check that an invalid registration time isn't allowed: a string outside the duration pattern"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: -1
+    AFTER_REGISTRATION_TIME: '-1'
     DISCONNECTED_TIME: '1h'
     DISCONNECTED_TIME_ENABLED: true
     FORCE_ENABLED: true
@@ -10,7 +10,7 @@
     log: '(1244): Invalid configuration at ''/etc/wazuh-manager/wazuh-manager.yml'': /auth/force/after_registration_time'
 
 - name: "disconnected_time_invalid_value"
-  description: "Check that an invalid registration time isn't allowed"
+  description: "Check that an invalid disconnection time isn't allowed: an integer below the minimum"
   configuration_parameters:
     AFTER_REGISTRATION_TIME: '1h'
     DISCONNECTED_TIME: -1
