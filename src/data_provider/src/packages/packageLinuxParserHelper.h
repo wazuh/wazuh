@@ -21,6 +21,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
 
+#include <algorithm>
 #include <functional>
 #include <istream>
 #include <limits>
@@ -29,6 +30,28 @@
 // Parse helpers for standard Linux packaging systems (rpm, dpkg, ...)
 namespace PackageLinuxHelper
 {
+
+    // Reads a non-negative integer that takes the whole string.
+    static bool parseNonNegative(const std::string& value, int64_t& result)
+    {
+        try
+        {
+            std::size_t end {0};
+            const auto number {std::stoll(value, &end)};
+
+            if (end != value.size() || number < 0)
+            {
+                return false;
+            }
+
+            result = number;
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            return false;
+        }
+    }
 
     static nlohmann::json parseDpkg(const std::vector<std::string>& entries)
     {
@@ -97,22 +120,13 @@ namespace PackageLinuxHelper
 
             it = info.find("Installed-Size");
 
-            if (it != info.end())
-            {
-                try
-                {
-                    const auto kibibytes {std::stoll(it->second)};
+            int64_t kibibytes {0};
 
-                    // A size that is negative or overflows in bytes is malformed, keep 0.
-                    if (kibibytes >= 0 && kibibytes <= std::numeric_limits<long long>::max() / 1024)
-                    {
-                        size = kibibytes * 1024;
-                    }
-                }
-                catch (const std::exception&)
-                {
-                    size = 0;
-                }
+            // A size that is not a whole number of KiB or overflows in bytes is malformed, keep 0.
+            if (it != info.end() && parseNonNegative(it->second, kibibytes) &&
+                    kibibytes <= std::numeric_limits<int64_t>::max() / 1024)
+            {
+                size = kibibytes * 1024;
             }
 
             it = info.find("Multi-Arch");
@@ -188,7 +202,8 @@ namespace PackageLinuxHelper
         bool        hasName      { false };
         bool        hasVersion   { false };
 
-        if (info.contains("name"))
+        // Fields of an unexpected type are treated as missing.
+        if (info.contains("name") && info.at("name").is_string())
         {
             name = info.at("name");
 
@@ -198,7 +213,7 @@ namespace PackageLinuxHelper
             }
         }
 
-        if (info.contains("version"))
+        if (info.contains("version") && info.at("version").is_string())
         {
             version = info.at("version");
 
@@ -218,13 +233,13 @@ namespace PackageLinuxHelper
         {
             auto& publisher = info.at("publisher");
 
-            if (publisher.contains("display-name"))
+            if (publisher.contains("display-name") && publisher.at("display-name").is_string())
             {
                 vendor = publisher.at("display-name");
             }
         }
 
-        if (info.contains("install-date"))
+        if (info.contains("install-date") && info.at("install-date").is_string())
         {
             struct std::tm tm = {};
             std::istringstream iss(info.at("install-date").get<std::string>());
@@ -239,7 +254,7 @@ namespace PackageLinuxHelper
             }
         }
 
-        if (info.contains("summary"))
+        if (info.contains("summary") && info.at("summary").is_string())
         {
             description = info.at("summary");
         }
@@ -248,24 +263,27 @@ namespace PackageLinuxHelper
         {
             auto& data = info.at("installed-size");
 
-            if (data.is_number())
+            // Only a whole non-negative number that fits in int64_t is a size; anything else keeps 0.
+            if (data.is_number_unsigned())
             {
-                size = data.get<int64_t>();
+                const auto value {data.get<uint64_t>()};
+
+                if (value <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+                {
+                    size = static_cast<int64_t>(value);
+                }
+            }
+            else if (data.is_number_integer())
+            {
+                size = std::max<int64_t>(data.get<int64_t>(), 0);
             }
             else if (data.is_string())
             {
-                const auto& stringData = data.get_ref<const std::string&>();
+                int64_t value {0};
 
-                if (stringData.length())
+                if (parseNonNegative(data.get_ref<const std::string&>(), value))
                 {
-                    try
-                    {
-                        size = std::stoll( stringData );
-                    }
-                    catch (const std::exception& e)
-                    {
-                        size = 0;
-                    }
+                    size = value;
                 }
             }
         }
@@ -340,17 +358,8 @@ namespace PackageLinuxHelper
 
         for (const auto& entry : feed.at("result"))
         {
-            nlohmann::json mapping;
-
-            try
-            {
-                mapping = parseSnap(entry);
-            }
-            catch (const std::exception&)
-            {
-                // A snap with a field of an unexpected type is skipped, not the rest.
-                continue;
-            }
+            // parseSnap returns an empty mapping for an entry without a valid name and version.
+            auto mapping = parseSnap(entry);
 
             if (!mapping.empty())
             {
