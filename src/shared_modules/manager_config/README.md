@@ -41,7 +41,7 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 | RF-10 | Byte range, line and column of every value a JSON pointer names in a YAML text | `src/yamlToJson.cpp` |
 | RNF-1 | C++17, STATIC, manager only, pugixml + libyaml + rapidjson PRIVATE | `CMakeLists.txt` |
 | RNF-2 | Schema embedded at build time (`generated/embeddedSchema.hpp`) | `CMakeLists.txt` |
-| RNF-3 | Input limits: 1 MiB, depth 16; no DTD/external entities (pugixml has no DTD processing at all). YAML: 1 MiB before parsing, at most 16 collections open at once, checked on each node's start event | `src/xmlToJson.hpp`, `src/yamlToJson.hpp` |
+| RNF-3 | Input limits: 1 MiB, depth 16; no DTD/external entities (pugixml has no DTD processing at all). YAML: 1 MiB before parsing, at most 16 collections open at once, checked on each node's start event, keys of at most 256 bytes, at most 100 element-level problems kept (the rest counted) | `src/xmlToJson.hpp`, `src/yamlToJson.hpp` |
 
 ## Design decisions
 
@@ -145,11 +145,17 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   schema accept is what the manager accepts. An empty value (`key:`) is null, which no option accepts; the hint says
   to write `""`, `[]` or `{}`.
 - **YAML errors keep the XML step's two levels.** Document-level (empty pointer, `invalid YAML: line L, column C: …`,
-  nothing else reported): libyaml's syntax and encoding errors, the size and depth limits, a directive other than
-  `%YAML 1.2` (any `%TAG` included), a tag (`!` included), an anchor, an alias, a merge key, a second document.
+  nothing else reported): libyaml's syntax and encoding errors, the size and depth limits, a key longer than 256
+  bytes, a directive other than `%YAML 1.2` (any `%TAG` included), a tag (`!` included), an anchor, an alias, a merge
+  key, a second document.
   Element-level (on a pointer, the rest still validated): a duplicate key (the first occurrence kept, the message
   naming both lines), a key that is not a string (the pair left out, reported on its mapping) and U+0000 in a quoted
-  value or key (the consumers read values as C strings, so they would see only the text before it). The depth limit is
+  value or key (the consumers read values as C strings, so they would see only the text before it). Every value is
+  read under the JSON pointer of its keys and every element-level problem keeps a copy of it, so both are bounded:
+  the schema's longest name is 25 bytes and no section takes names of the operator's choosing, so a key over 256
+  bytes is refused outright, and the first 100 element-level problems are kept, followed by one entry with no pointer
+  that counts the rest (`N more problems in the YAML text are not listed`). Without the two bounds a 1 MiB text of
+  long nested keys, each holding a flow mapping of keys that are not strings, needed gigabytes. The depth limit is
   enforced on the start events, before libyaml reads further: past a few thousand open collections its cost grows
   quadratically. libyaml's own encoding detection is kept, so a UTF-8 byte order mark is skipped; a stream it detects
   as UTF-16 is refused.
@@ -169,7 +175,9 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   the original becomes `.deprecated_backup` the same way, so an existing backup is never replaced either (the
   original then stays, with a warning). An existing `wazuh-manager.yml` makes the whole step a no-op, with a warning
   when the XML file is still beside it: a crash between the two links leaves exactly that state, which the next run
-  reports instead of converting again. A missing XML file is a no-op too (a fresh installation, or a migration
+  reports instead of converting again. There is no fallback for a file system without hard links (a rename with
+  `RENAME_NOREPLACE` is not supported on NFS either): `link()` failing with `EPERM` or `EOPNOTSUPP` changes nothing
+  and the error names the conversion by hand (`-o`, which creates its file with `O_EXCL`, then a rename). A missing XML file is a no-op too (a fresh installation, or a migration
   already done).
 - **Value ranges come from the parse, in bytes.** `yamlValueRanges()` runs the same reader with a hook that records
   the start and end marks of the requested nodes. libyaml counts characters after an initial byte order mark, so the
@@ -314,7 +322,7 @@ The GTest collects `tests/unit/*.cpp` with `file(GLOB)` at configure time: a new
 | `convertToYaml_test.cpp` | the writer (exact text, escapes, quoted keys, refused values, a safe header, `firstDifference`) and the conversion: every valid XML vector round-trips, the converter writes each YAML twin byte for byte, invalid files give `validateAll()`'s errors, no error carries a value |
 | `yamlValueRanges_test.cpp` | every scalar style and collection shape, byte offsets around multi-byte characters, a byte order mark and CRLF, duplicates and non-string keys, escaped and nested pointers — each range also replaced by a mask and the result re-read |
 | `yamlTwins.hpp` | the YAML twins themselves, inline, shared by the two YAML test files |
-| `cli/manager_conf_cli_test.sh` | the CLI: `validate`/`get`/`dump`, `migrate-to-yml` on standard output, with `-o`, `--check` and `--replace` (owner and mode, an existing YAML or backup, an invalid file left untouched, no temporary file left, no option value in any output), and the file the installer generates |
+| `cli/manager_conf_cli_test.sh` | the CLI: `validate`/`get`/`dump`, `migrate-to-yml` on standard output, with `-o`, `--check` and `--replace` (owner and mode, an existing YAML or backup, an invalid file left untouched, a file system without hard links (a preloaded `link()` shim: nothing changed, the conversion by hand named and working), no temporary file left, no option value in any output), and the file the installer generates |
 | `parity.py` | jsonschema agrees with the library on every XML vector |
 
 CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README),
@@ -338,8 +346,8 @@ parses the file itself, it runs `bin/wazuh-manager-conf dump`/`validate` (`frame
 |---|---|
 | file missing, unreadable or larger than 1 MiB | plain message, empty JSON pointer (`configuration file not found: <path>` only when the path does not exist; `configuration file cannot be read: <path>: <system error>` for any other access error, a directory included; `… larger than 1048576 bytes: …`). The CLI checks the file itself first and reports a missing one as `(1239): Configuration file not found: '<path>'.` and any other access error as `(1244): Invalid configuration at '/': configuration file cannot be read: <path>: <reason>.`; the C daemons render the loader's message under `(1244)` |
 | malformed XML, raw `&`, `--` in a comment, second root, wrong root | `invalid XML: … (line N)` / specific message with the line, empty JSON pointer |
-| malformed YAML or a construct the file may not use (tag, anchor, alias, merge key, directive other than `%YAML 1.2`, second document, too deep) | `invalid YAML: line L, column C: <reason>`, empty JSON pointer (`(1244): Invalid configuration at '/': …` in the CLI) |
-| duplicate YAML key, key that is not a string | on the pointer of the duplicate or of its mapping: `duplicate key '<key>' (lines A and B)`, `key '<key>' is not a string; quote it to use it as a name (line N)` |
+| malformed YAML or a construct the file may not use (tag, anchor, alias, merge key, directive other than `%YAML 1.2`, second document, too deep, a key longer than 256 bytes) | `invalid YAML: line L, column C: <reason>`, empty JSON pointer (`(1244): Invalid configuration at '/': …` in the CLI) |
+| duplicate YAML key, key that is not a string | on the pointer of the duplicate or of its mapping: `duplicate key '<key>' (lines A and B)`, `key '<key>' is not a string; quote it to use it as a name (line N)`; past the first 100 such problems, one entry with an empty pointer: `N more problems in the YAML text are not listed` |
 | conversion of a value that is not valid UTF-8 | `the value is not valid UTF-8, which YAML cannot carry: re-encode the file as UTF-8`, on its pointer |
 | a quoted YAML value or key holding U+0000 (written `\0`, `\x00` or `\u0000`) | `a value may not contain the NUL character (line N)` on its pointer; `a key may not contain the NUL character (line N)` on its mapping |
 | conversion that does not read back identically (a bug, never a property of the file) | `internal error: the converted text does not read back as the same configuration`, on the pointer of the first difference |

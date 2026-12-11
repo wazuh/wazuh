@@ -156,7 +156,10 @@ element is rejected as a duplicate.
       the backup already exists, it keeps it, leaves the XML file in place and warns. When there is no XML file it
       does nothing. On success it prints one line, for example
       `/etc/wazuh-manager/wazuh-manager.conf converted to /etc/wazuh-manager/wazuh-manager.yml; original kept as /etc/wazuh-manager/wazuh-manager.conf.deprecated_backup.`;
-      a conversion that fails changes no file.
+      a conversion that fails changes no file. It publishes the file with a hard link, so the directory must be on a
+      file system that supports them; where it does not (some network volumes), the step fails with nothing changed
+      and names the conversion by hand: `-o` to write `wazuh-manager.yml`, then a rename of the XML file to
+      `wazuh-manager.conf.deprecated_backup`.
 
     `-o`, `--check` and `--replace` are exclusive and apply only to `migrate-to-yml`. `--skip-file-checks` and
     `-H` apply as for `validate`.
