@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <iockvdb/dbInstance.hpp>
 
+#include <memory>
 #include <stdexcept>
 
 #include <rocksdb/db.h>
@@ -27,6 +28,23 @@ std::optional<json::Json> DbInstance::get(std::string_view key) const
     {
         throw std::runtime_error(fmt::format("JSON parse error for key '{}': {}", key, e.what()));
     }
+}
+
+bool DbInstance::isEmpty() const
+{
+    rocksdb::ReadOptions options;
+    options.fill_cache = false;
+    std::unique_ptr<rocksdb::Iterator> it(m_db->NewIterator(options));
+    it->SeekToFirst();
+    if (it->Valid())
+    {
+        return false;
+    }
+    if (!it->status().ok())
+    {
+        throw std::runtime_error(fmt::format("RocksDB error: {}", it->status().ToString()));
+    }
+    return true;
 }
 
 std::vector<std::optional<json::Json>> DbInstance::multiGet(const std::vector<std::string_view>& keys) const

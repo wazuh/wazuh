@@ -45,7 +45,8 @@ The module is purpose-built for the IOC enrichment pipeline: each IOC type (conn
 |-----------|---------------|------------|
 | `KVDBManager::get()` / `multiGet()` | Registry shared_lock (handle lookup only), then atomic load | Readers-only |
 | `DbHandle::get()` / `multiGet()` (`IReadOnlyKVDBHandler`) | None (atomic load) | Lock-free |
-| `exists()` | Registry shared_lock | Readers-only |
+| `exists()` / `isRegistered()` | Registry shared_lock | Readers-only |
+| `isEmpty()` | Registry shared_lock (handle lookup only), then atomic load | Readers-only |
 | `add()` | Registry shared_lock check, unique_lock insert, then structural mutex | Serialized per-DB |
 | `put()` | Registry shared_lock + structural mutex | Serialized per-DB |
 | `hotSwap()` | Registry shared_lock + both structural mutexes; unique_lock to drop the source | Serialized per-DB pair |
@@ -142,6 +143,8 @@ namespace ioc::kvdb {
 class IKVDBManager {
     virtual void add(std::string_view dbName) = 0;
     virtual bool exists(std::string_view dbName) const noexcept = 0;
+    virtual bool isRegistered(std::string_view dbName) const noexcept = 0;
+    virtual bool isEmpty(std::string_view dbName) const = 0;
     virtual void put(std::string_view dbName, std::string_view key, std::string_view value) = 0;
     virtual void hotSwap(std::string_view sourceDb, std::string_view targetDb) = 0;
     virtual std::optional<json::Json> get(std::string_view dbName, std::string_view key) const = 0;
@@ -151,6 +154,17 @@ class IKVDBManager {
 };
 }
 ```
+
+A name can be **registered without an instance**: `loadStateFromStore()` registers a database whose directory is missing
+or does not open with no instance behind it. `exists()` is `true` only for a registered name with an instance;
+`isRegistered()` is `true` for every registered name, with or without one (it is the set `add()` refuses and `remove()`
+accepts). Such a handle is filled by the next `hotSwap()` onto it; until then every read of it (`get()`, `multiGet()`,
+`isEmpty()`) throws, so enrichment of that IOC type fails term by term, as it does with no database.
+
+`isEmpty()` is `true` if the database holds no key. It opens a RocksDB iterator at the first key (`fill_cache = false`)
+on the live instance, so it costs one seek whatever the size. It throws if the name is not registered, has no instance,
+or the read fails (the iterator's status is not OK). A database can exist and still be empty, e.g. when its data was lost
+while the state that names it survived: callers that trust a stored content hash (`iocsync`) check it too.
 
 ### `IReadOnlyKVDBHandler` (iReadOnlyHandler.hpp)
 
@@ -178,7 +192,7 @@ Namespace `ioc::kvdb::details`:
 | `getTypeFromIOC(json)` | Extracts `/type` field for routing (throws if missing or empty) |
 | `getDbAndKeyFromIOC(json)` | Returns `(dbName, key)` pair from an IOC document (throws on an unknown type) |
 | `getDbNameFromType(typeStr)` | Maps a type string to its database name (throws on an unknown type) |
-| `initializeDBs(manager, suffix = "")` | Creates all 6 IOC databases (name + `suffix`) if they don't exist |
+| `initializeDBs(manager, suffix = "")` | Creates all 6 IOC databases (name + `suffix`) that are not registered (`isRegistered()`); a name registered without an instance is left for the next `hotSwap()` to fill |
 | `updateValueInDB(manager, db, key, value)` | Upserts a value, appending to arrays if key exists |
 | `getSupportedIocTypes()` | Returns all supported IOC type strings |
 | `findIOCTypeInfo(key)` | Looks up `IOCTypeInfo` for a type string |
@@ -195,7 +209,7 @@ Namespace `ioc::kvdb::details`:
 
 - **Constructor**: Takes `filesystem::path rootDir` + `shared_ptr<store::IStore>`. Creates root directory, loads persisted state from store if available.
 - **Registry**: `unordered_map<string, shared_ptr<DbHandle>>` protected by `shared_mutex`. Read operations use shared locks; structural operations use unique locks.
-- **`add()`**: Creates a new `DbHandle` and `DbInstance` with a fresh RocksDB at a new instance path (`makeNextInstancePath()`, below). RAII rollback guard removes the handle if creation fails. It is not idempotent: a name already in the registry throws, even when its handle has no instance (`exists()` is `false` for such a handle).
+- **`add()`**: Creates a new `DbHandle` and `DbInstance` with a fresh RocksDB at a new instance path (`makeNextInstancePath()`, below). RAII rollback guard removes the handle if creation fails. It is not idempotent: a name already in the registry throws, even when its handle has no instance (`exists()` is `false` for such a handle, `isRegistered()` is `true`): callers that create the databases check `isRegistered()`, not `exists()`.
 - **`hotSwap(source, target)`**: Rejects a swap onto itself or from a source without an instance. Locks both structural mutexes atomically (deadlock-free via `std::lock`). Transfers the instance pointer from source to target (zero-copy: the target now serves from the source's directory), enqueues the old target instance for retirement, removes source from registry.
 - **Path generation**: `makeNextInstancePath()` creates `rootDir/dbName/<8 random hex chars>` (`base::utils::generators::randomHexString(8)`; a timestamp-derived suffix collided under rapid `add()`/`hotSwap()` cycles).
 - **RocksDB tuning**: `applyIocStoreTuning()` is applied when a store is created (`add()`) and when it is reopened at start-up (`loadStateFromStore()`). It sets `write_buffer_size` to 8 MiB and `manifest_preallocation_size` to 64 KiB, so each store does not preallocate a ~70 MB WAL and a 4 MiB manifest. It also installs a block-based table factory with a whole-key bloom filter (`NewBloomFilterPolicy(10)`: 10 bits per key, ~1% false positives, no prefix extractor). Enrichment reads are whole-key `Get`/`MultiGet` lookups that mostly miss, and the filter answers a miss without reading a data block. The filter costs ~1.25 bytes per key, held in memory with each open table (`cache_index_and_filter_blocks` keeps its default, `false`). Only tables written with these options carry a filter; stores written before it are migrated on load, see [Bloom filter migration](#bloom-filter-migration).
@@ -214,6 +228,7 @@ Namespace `ioc::kvdb::details`:
 - **`get(key)`**: Reads from RocksDB, parses result as JSON. Returns `std::nullopt` if not found.
 - **`multiGet(keys)`**: Batch-reads via `rocksdb::DB::MultiGet()`, returns vector of optional JSON values.
 - **`put(key, value)`**: Writes directly to RocksDB.
+- **`isEmpty()`**: Seeks a local iterator (`fill_cache = false`) to the first key: empty when it is not valid and its status is OK; a non-OK status throws `std::runtime_error` with it.
 - **Destruction**: `~DbInstance` flushes the memtable; the custom `DbDeleter` then cancels background work, flushes again and closes. If `markForDeletion()` was called, the directory (and its parent, if empty) is removed from disk.
 
 ## CMake Targets
@@ -237,6 +252,9 @@ Namespace `ioc::kvdb::details`:
   paths (`DBState::fromJson` rejections, unopenable or missing instances), `add()` rollback, and the rejections of
   `put()`, `hotSwap()` and `remove()`.
   The bloom filter and migration tests check a new store's OPTIONS file, the table properties of a reloaded store, that a store written without a filter gets its tables rewritten with one on reload (data unchanged), and that a store whose tables all carry a filter is left untouched on the next reload.
+  `IsEmptyTracksContent`, `IsEmptyThrowsWhenTheReadFails` (a `DbInstance` over a `rocksdb::StackableDB` whose iterator
+  fails) and `IsRegisteredSeesHandlesWithoutInstance` cover the two queries; `InitializeDBsLeavesAHandleWithoutInstanceRegistered`
+  checks that `initializeDBs()` does not throw on a handle registered without an instance, leaves it so and logs no warning.
 
 ## Consumers
 

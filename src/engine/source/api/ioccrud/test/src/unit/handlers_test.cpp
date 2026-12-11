@@ -113,7 +113,7 @@ protected:
         return response;
     }
 
-    // exists() answers true only for the six production DB names
+    // isRegistered() answers true only for the six production DB names
     static bool isProdDB(std::string_view dbName)
     {
         static const std::array<std::string_view, 6> prodDBs = {"ioc_connections",
@@ -570,8 +570,8 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_Success_UpdatesHashAndClearsError)
     const auto file = m_dirs.writeValidFile(m_dirs.root());
     const std::string testHash = "test_hash_123";
 
-    // Setup mocks - exists returns false for temp DBs, true for production DBs
-    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
+    // Setup mocks - isRegistered returns false for temp DBs, true for production DBs
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(isProdDB);
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
     EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt)); // IOCs are new
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(1));
@@ -704,7 +704,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_InvalidJSON_RejectsAndKeepsHash)
     EXPECT_CALL(*m_store, readDoc(_)).WillOnce(Return(store::mocks::storeReadDocResp(existingDoc)));
 
     // 6 temp DBs are created, then dropped; production DBs are never touched
-    EXPECT_CALL(*m_kvdbManager, exists(_)).Times(6).WillRepeatedly(Return(false));
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).Times(6).WillRepeatedly(Return(false));
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(6);
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(0);
     EXPECT_CALL(*m_kvdbManager, remove(_)).Times(6);
@@ -739,7 +739,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_EmptyFile_RejectsAndKeepsHash)
     existingDoc.setString(existingHash, "/hash");
     EXPECT_CALL(*m_store, readDoc(_)).WillOnce(Return(store::mocks::storeReadDocResp(existingDoc)));
 
-    EXPECT_CALL(*m_kvdbManager, exists(_)).Times(6).WillRepeatedly(Return(false));
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).Times(6).WillRepeatedly(Return(false));
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(6);
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(0);
     EXPECT_CALL(*m_kvdbManager, remove(_)).Times(6);
@@ -820,7 +820,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_SemaphoreReleasedAfterExecution)
     const std::string testHash = "test_hash_semaphore";
 
     // Setup minimal mocks
-    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(Return(true));
     EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(0));
     EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(AtLeast(0));
@@ -905,7 +905,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_MixedValidInvalid_ProcessesValid)
     const std::string testHash = "mixed_hash";
 
     // Setup mocks - expect processing of valid IOCs
-    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(isProdDB);
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
     EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(3)); // 3 valid IOCs
@@ -952,7 +952,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_MultipleTypes_CreatesMultipleDatabases
     const std::string testHash = "multitype_hash";
 
     // Setup mocks - expect 6 different temp DBs to be created
-    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(isProdDB);
 
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(6));
     EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
@@ -976,20 +976,44 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_MultipleTypes_CreatesMultipleDatabases
 }
 
 /*****************************************************************************
- * Test: performIOCSync - Production DB Doesn't Exist (Cleanup Temp)
+ * Test: performIOCSync - Production DB Registered Without Instance (Filled by Hot-Swap)
+ ****************************************************************************/
+TEST_F(SyncIocHandlerTest, PerformIOCSync_RefillsARegisteredDbWithoutInstance)
+{
+    const auto file = m_dirs.writeValidFile(m_dirs.root());
+    const std::string testHash = "refill_hash";
+
+    // Production DBs are registered but hold no instance (their data could not be reopened at start-up)
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(isProdDB);
+    EXPECT_CALL(*m_kvdbManager, exists(_)).Times(AnyNumber()).WillRepeatedly(Return(false));
+    EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
+    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
+    EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(1));
+
+    // The hot-swap fills the handle instead of skipping it
+    EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(6);
+    EXPECT_CALL(*m_kvdbManager, remove(_)).Times(0);
+
+    EXPECT_CALL(*m_store, upsertDoc(_, _)).WillOnce(Return(store::mocks::storeOk()));
+
+    detail::performIOCSync(m_kvdbManager, m_store, file.string(), testHash);
+}
+
+/*****************************************************************************
+ * Test: performIOCSync - Production DB Not Registered (Cleanup Temp)
  ****************************************************************************/
 TEST_F(SyncIocHandlerTest, PerformIOCSync_ProductionDbNotExist_CleansUpTemp)
 {
     const auto file = m_dirs.writeValidFile(m_dirs.root());
     const std::string testHash = "cleanup_hash";
 
-    // Setup mocks - exists returns false for ALL databases (including production)
-    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(Return(false));
+    // Setup mocks - no database is registered (including production)
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(Return(false));
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
     EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(1));
 
-    // Expect NO hot-swap since production DB doesn't exist
+    // Expect NO hot-swap since production DB is not registered
     EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(0);
 
     // Expect remove() to be called for temp DBs cleanup
@@ -1026,7 +1050,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_DuplicateIOCs_AppendsToArray)
     const std::string testHash = "duplicate_hash";
 
     // Setup mocks
-    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
+    EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(isProdDB);
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
 
     // First get returns nullopt, subsequent gets return the stored value

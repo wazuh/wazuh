@@ -386,6 +386,38 @@ bool KVDBManager::isRegistered(std::string_view dbName) const noexcept
     return m_handles.find(std::string(dbName)) != m_handles.end();
 }
 
+bool KVDBManager::isEmpty(std::string_view dbName) const
+{
+    const std::string db(dbName);
+
+    std::shared_ptr<DbHandle> handle;
+    {
+        std::shared_lock<std::shared_mutex> lk(m_registryMutex);
+        auto it = m_handles.find(db);
+        if (it == m_handles.end())
+        {
+            throw std::runtime_error(fmt::format("KVDB '{}': not found, call add() first", db));
+        }
+        handle = it->second;
+    }
+
+    // The instance is held for the whole read, so a concurrent hot-swap cannot retire it underneath.
+    const auto instance = handle->load();
+    if (!instance)
+    {
+        throw std::runtime_error(fmt::format("KVDB '{}': no instance available", db));
+    }
+
+    try
+    {
+        return instance->isEmpty();
+    }
+    catch (const std::exception& e)
+    {
+        throw std::runtime_error(fmt::format("KVDB '{}': {}", db, e.what()));
+    }
+}
+
 std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_view key) const
 {
     const std::string db(dbName);

@@ -13,8 +13,12 @@
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <rocksdb/table_properties.h>
+#include <rocksdb/utilities/stackable_db.h>
 
+#include <base/logCapture.hpp>
 #include <base/logging.hpp>
+#include <iockvdb/dbInstance.hpp>
+#include <iockvdb/helpers.hpp>
 #include <iockvdb/manager.hpp>
 #include <store/mockStore.hpp>
 
@@ -2468,4 +2472,123 @@ TEST_F(KVDBComponentTest, AddRollbackConcurrentAttempts)
     auto result = manager.get("concurrent-db", "test");
     EXPECT_TRUE(result.has_value());
     EXPECT_EQ(result->getInt("/value").value(), 42);
+}
+
+// ============================================================================
+// isEmpty / isRegistered / registered names without an instance
+// ============================================================================
+
+namespace
+{
+/// Persisted state naming @p dbName at an instance directory that does not exist.
+json::Json stateWithMissingInstance(const std::string& dbName)
+{
+    json::Json state;
+    state.setArray();
+    json::Json entry;
+    entry.setString(dbName, "/name");
+    entry.setString(dbName + "/missing", "/instance_path");
+    entry.setInt64(1234567890, "/created");
+    state.appendJson(entry);
+    return state;
+}
+
+/// Store that restores @p state and accepts every later write (a manager that add()s checks the document again).
+std::shared_ptr<::testing::NiceMock<store::mocks::MockStore>> storeRestoring(const json::Json& state)
+{
+    auto mockStore = std::make_shared<::testing::NiceMock<store::mocks::MockStore>>();
+    ON_CALL(*mockStore, existsDoc(::testing::_)).WillByDefault(::testing::Return(true));
+    ON_CALL(*mockStore, readDoc(::testing::_)).WillByDefault(::testing::Return(state));
+    ON_CALL(*mockStore, upsertDoc(::testing::_, ::testing::_)).WillByDefault(::testing::Return(std::nullopt));
+    return mockStore;
+}
+
+/// A DB whose iterators fail: every other call reaches the wrapped DB.
+class FailingIteratorDB : public rocksdb::StackableDB
+{
+public:
+    using rocksdb::StackableDB::NewIterator;
+    using rocksdb::StackableDB::StackableDB;
+
+    rocksdb::Iterator* NewIterator(const rocksdb::ReadOptions&, rocksdb::ColumnFamilyHandle*) override
+    {
+        return rocksdb::NewErrorIterator(rocksdb::Status::Corruption("injected iterator failure"));
+    }
+};
+} // namespace
+
+TEST_F(KVDBComponentTest, IsEmptyTracksContent)
+{
+    {
+        ioc::kvdb::KVDBManager manager(testDir, store);
+        ASSERT_NO_THROW(manager.add("db"));
+
+        EXPECT_TRUE(manager.isEmpty("db"));
+        manager.put("db", "key", R"({"value":1})");
+        EXPECT_FALSE(manager.isEmpty("db"));
+
+        EXPECT_THROW(manager.isEmpty("not-registered"), std::runtime_error);
+    }
+
+    auto mockStore = storeRestoring(stateWithMissingInstance("orphan"));
+    ioc::kvdb::KVDBManager manager(testDir, mockStore);
+    ASSERT_TRUE(manager.isRegistered("orphan"));
+    EXPECT_THROW(manager.isEmpty("orphan"), std::runtime_error);
+}
+
+TEST_F(KVDBComponentTest, IsEmptyThrowsWhenTheReadFails)
+{
+    const auto path = (testDir / "failing").string();
+    rocksdb::Options options;
+    options.create_if_missing = true;
+    rocksdb::DB* rawDb = nullptr;
+    ASSERT_TRUE(rocksdb::DB::Open(options, path, &rawDb).ok());
+
+    ioc::kvdb::DbInstance instance(path, new FailingIteratorDB(rawDb));
+
+    try
+    {
+        instance.isEmpty();
+        FAIL() << "isEmpty() did not throw";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("injected iterator failure"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(KVDBComponentTest, IsRegisteredSeesHandlesWithoutInstance)
+{
+    auto mockStore = storeRestoring(stateWithMissingInstance("orphan"));
+    ioc::kvdb::KVDBManager manager(testDir, mockStore);
+    ASSERT_NO_THROW(manager.add("live"));
+
+    EXPECT_TRUE(manager.isRegistered("live"));
+    EXPECT_TRUE(manager.exists("live"));
+
+    EXPECT_TRUE(manager.isRegistered("orphan"));
+    EXPECT_FALSE(manager.exists("orphan"));
+
+    EXPECT_FALSE(manager.isRegistered("absent"));
+    EXPECT_FALSE(manager.exists("absent"));
+}
+
+TEST_F(KVDBComponentTest, InitializeDBsLeavesAHandleWithoutInstanceRegistered)
+{
+    const std::string dbName {"ioc_urls_domain"};
+    auto mockStore = storeRestoring(stateWithMissingInstance(dbName));
+
+    // A missing directory is not opened, so the start-up logs no warning: the next sync reports the missing data
+    base::test::LogCapture capture {logging::Level::Warn};
+    auto manager = std::make_shared<ioc::kvdb::KVDBManager>(testDir, mockStore);
+    EXPECT_NO_THROW(ioc::kvdb::details::initializeDBs(manager));
+    EXPECT_TRUE(capture.records(logging::Level::Warn).empty());
+
+    EXPECT_TRUE(manager->isRegistered(dbName));
+    EXPECT_FALSE(manager->exists(dbName));
+    EXPECT_THROW(manager->add(dbName), std::runtime_error);
+    for (const auto& entry : ioc::kvdb::details::IOC_TYPE_TABLE)
+    {
+        EXPECT_TRUE(manager->isRegistered(entry.dbName)) << entry.dbName;
+    }
 }
