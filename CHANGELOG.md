@@ -83,6 +83,7 @@
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
 | [#42307](https://github.com/wazuh/wazuh/issues/42307) | Fixed an SCA policy variable with an empty name hanging the SCA module at 100% CPU or growing its memory without bound. The variable is now ignored with a warning. |
+| [#34645](https://github.com/wazuh/wazuh/issues/34645) | Fixed the "Ensure 'Enable Structured Exception Handling Overwrite Protection (SEHOP)' is set to 'Enabled'" check of the Windows Server 2012 R2 and 2019 SCA policies reporting compliant hosts as Failed. The check now expects `DisableExceptionChainValidation` set to `0`, which enables SEHOP, as the other Windows policies do. |
 
 ## Prior versions
 
