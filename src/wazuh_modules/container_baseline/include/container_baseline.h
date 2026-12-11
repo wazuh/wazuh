@@ -282,6 +282,10 @@ EXPORTED int cbaseline_run_syscollector_dbsync_for(const char*                co
                                                    cb_container_status_sink_t status_sink,
                                                    void*                      user_data);
 
+/* Report every socket of each container (`<ports all="yes">`), not only its
+ * listening ones. Applies from the next walk. */
+EXPORTED void cbaseline_set_ports_all(int all);
+
 /* --- container lifecycle delta ------------------------------------------- *
  *
  * Lets a caller learn what CHANGED since it last looked, instead of fetching
