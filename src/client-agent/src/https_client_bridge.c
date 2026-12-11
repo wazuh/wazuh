@@ -242,7 +242,7 @@ void *bridge_reenroll_thread(void *arg)
         return NULL;
     }
 
-    minfo("https_client: re-enrollment succeeded; reloading the signing identity.");
+    minfo("https_client: re-enrollment succeeded; the agent now uses its new key.");
     /* #38465: /enroll can hand back a different numeric id along with the new
      * key (the manager is expected to preserve it for an already-known
      * identity, but the module must not assume that -- signing with a stale

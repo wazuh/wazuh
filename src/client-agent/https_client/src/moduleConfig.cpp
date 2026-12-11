@@ -233,9 +233,18 @@ bool ModuleConfig::validateClientCert(const IFsProbe& fsProbe, const LogFn& logF
         return false;
     }
 
-    if (!fsProbe.isReadableFile(clientCert) || !fsProbe.isReadableFile(clientKey))
+    // Each one named on its own, with its path: "certificate or key" left the operator to find out
+    // which of two files was missing.
+    if (!fsProbe.isReadableFile(clientCert))
     {
-        LOGFN_ERROR(logFn, "Config rejected: client certificate or key is not readable.");
+        LOGFN_ERROR(logFn, "Config rejected: the client certificate '%s' is missing or not readable.",
+                    clientCert.c_str());
+        return false;
+    }
+
+    if (!fsProbe.isReadableFile(clientKey))
+    {
+        LOGFN_ERROR(logFn, "Config rejected: the client key '%s' is missing or not readable.", clientKey.c_str());
         return false;
     }
 

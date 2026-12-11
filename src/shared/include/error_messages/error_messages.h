@@ -75,7 +75,7 @@
 #define PID_ERROR       "(1212): Unable to create PID file."
 #define DENYIP_WARN     "(1213): Message from '%s' not allowed. Cannot find the ID of the agent."
 #define MSG_ERROR       "(1214): Problem receiving message from '%s'."
-#define CLIENT_ERROR    "(1215): No client configured. Exiting."
+#define CLIENT_ERROR    "(1215): Invalid agent configuration (see the error above). Exiting."
 #define CONNS_ERROR     "(1216): Unable to connect to '[%s]:%d/%s': '%s'."
 #define SEC_ERROR       "(1217): Error creating encrypted message."
 #define SEND_ERROR      "(1218): Unable to send message to '%s': %s"
