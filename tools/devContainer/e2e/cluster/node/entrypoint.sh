@@ -14,18 +14,41 @@ CONF_TOOL="$BIN/wazuh-manager-conf"
 # conf_edit <file> <python>: runs <python> on `doc`, the configuration loaded as a YAML mapping (values come in
 # through os.environ), writes the result next to the file and replaces the file only once wazuh-manager-conf
 # accepts it, so a refused edit leaves the configuration as it was; an edit that changes nothing leaves the
-# file alone. Every string is written double-quoted: PyYAML follows YAML 1.1 and would leave plain a string
-# the manager's YAML 1.2 reads as another type.
+# file alone. PyYAML follows YAML 1.1, the manager YAML 1.2: the file is read with the 1.2 core schema's types,
+# and every string is written double-quoted, or PyYAML would leave plain a string the manager reads as another type.
 function conf_edit() {
   local conf="$1" new="$1.new" rc=0
   "$CONF_PYTHON" - "$conf" "$new" "$2" <<'PY' || rc=$?
-import copy, os, sys
+import copy, os, re, sys
 
 import yaml
 
+class YamlCore(yaml.SafeLoader):
+    """Plain scalars typed by the YAML 1.2 core schema, as the manager reads them: PyYAML's own rules are
+    YAML 1.1's, where `yes` is a boolean, `017` is octal (15) and `1:30` is 90."""
+
+
+YamlCore.yaml_implicit_resolvers = {}
+for _tag, _pattern, _first in (
+        ("null", r"~|null|Null|NULL|", ["~", "n", "N", ""]),
+        ("bool", r"true|True|TRUE|false|False|FALSE", list("tTfF")),
+        ("int", r"[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+", list("-+0123456789")),
+        ("float", r"[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?|[-+]?\.(inf|Inf|INF)|\.(nan|NaN|NAN)",
+         list("-+.0123456789"))):
+    YamlCore.add_implicit_resolver("tag:yaml.org,2002:" + _tag, re.compile(f"^(?:{_pattern})$"), _first)
+
+
+def _core_int(loader, node):
+    text = loader.construct_scalar(node)
+    return int(text[2:], 8 if text[1] == "o" else 16) if text[:2] in ("0o", "0x") else int(text, 10)
+
+
+YamlCore.add_constructor("tag:yaml.org,2002:int", _core_int)
+
+
 path, new, edit = sys.argv[1:4]
 with open(path, encoding="utf-8") as fh:
-    doc = yaml.safe_load(fh) or {}
+    doc = yaml.load(fh, Loader=YamlCore) or {}
 if not isinstance(doc, dict):
     sys.exit(f"{path} is not a YAML mapping")
 before = copy.deepcopy(doc)
