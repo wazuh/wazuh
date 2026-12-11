@@ -67,12 +67,8 @@ All notable changes to this project will be documented in this file.
 - Fixed UNIX agents losing their `Agent stopped` message, with the warning `Partial write to server: message framing may be corrupted, reconnecting.`, when stopped while they sent an event over a slow TCP link, mostly with the client buffer disabled. The stop signal cut that send in half and the agent closed the connection the message goes on; the agent now finishes the interrupted send within `agent.send_timeout` and stops sending events once it is stopping. ([#42202](https://github.com/wazuh/wazuh/pull/42202))
 - Fixed UNIX agents losing their `Agent stopped` message, and being refused with `Agent key already in use` on the next start, when stopped with events queued on a slow TCP link. The agent now waits up to 25 seconds for the manager to read the message before it exits. ([#42143](https://github.com/wazuh/wazuh/pull/42143))
 - Fixed the Linux users inventory dropping a user whose `/etc/passwd` entry is longer than 1024 bytes, such as one with a long GECOS field, and every user after it. ([#42302](https://github.com/wazuh/wazuh/pull/42302))
-- Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry, including the snap, Python and npm packages. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
-- Fixed `wazuh-modulesd` crashing when a line of `/var/lib/dpkg/status` starts with a space right after a blank line. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
-- Fixed `wazuh-modulesd` hanging and growing in memory when the last line of `/var/lib/dpkg/status` has no line break. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
-- Fixed the Linux packages inventory dropping every snap read after a snap with a field of an unexpected type. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
-- Fixed snaps getting a random install time when their install date cannot be parsed. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
-- Fixed the Linux packages inventory reporting a wrong size for a deb package or snap whose size is not a whole non-negative number. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 
 ### Ruleset
 
