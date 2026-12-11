@@ -30,6 +30,29 @@
 extern int test_mode;
 extern OSList *timeout_list;
 
+/* Persistence of the timeout list (pending.c) */
+static int pending_add_calls;
+
+int __wrap_ExecdPendingSave(const OSList *list) {
+    return 0;
+}
+
+int __wrap_ExecdPendingAdd(const OSList *list, const timeout_data *entry) {
+    pending_add_calls++;
+    return 0;
+}
+
+int __wrap_ExecdPendingDelete(const OSList *list, const char *rkey) {
+    return 0;
+}
+
+void __wrap_ExecdPendingRemove(void) {
+}
+
+int __wrap_ExecdPendingLoad(OSList *list, time_t now) {
+    return 0;
+}
+
 /* Setup/Teardown */
 
 static int group_setup(void ** state) {
@@ -44,6 +67,7 @@ static int group_teardown(void ** state) {
 
 static int test_setup_file(void **state) {
     wfd_t* wfd = NULL;
+    pending_add_calls = 0;
     os_calloc(1, sizeof(wfd_t), wfd);
     wfd->file_in = (FILE *)1;
     wfd->file_out = (FILE *)2;
@@ -54,6 +78,7 @@ static int test_setup_file(void **state) {
 
 static int test_setup_file_timeout(void **state) {
     wfd_t* wfd = NULL;
+    pending_add_calls = 0;
     os_calloc(1, sizeof(wfd_t), wfd);
     wfd->file_in = (FILE *)1;
     wfd->file_out = (FILE *)2;
@@ -472,6 +497,9 @@ static void test_WinExecdRun_timeout_not_repeated(void **state) {
                                                                                     "}' to the timeout list, with a timeout of '10s'.");
 
     ExecdRun(message);
+
+    // The new entry is on disk before the script is told to continue
+    assert_int_equal(pending_add_calls, 1);
 }
 
 static void test_WinExecdRun_timeout_repeated(void **state) {
@@ -600,6 +628,9 @@ static void test_WinExecdRun_timeout_repeated(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, "Command already received, updating time of addition to now.");
 
     ExecdRun(message);
+
+    // The restarted countdown is on disk too
+    assert_int_equal(pending_add_calls, 1);
 }
 
 static void test_WinExecdRun_wpopenv_err(void **state) {

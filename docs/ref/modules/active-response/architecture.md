@@ -138,8 +138,59 @@ from an in-process queue and the agent's main thread runs the timeout check ever
    `disable`. Only stdin is connected: there is no `check_keys` exchange on this path.
 3. **Cleanup**: the entry is removed from the list.
 
-Pending reversals are not lost on a clean stop: when execd shuts down (`(1314): Shutdown received.
-Deleting responses.`) it runs every entry still in the list with `disable` straight away.
+### Stop, restart and unclean exit
+
+execd keeps the timeout list in `active-response/pending.json` under the installation directory as
+well as in memory. The file is a journal of JSON lines: a `{"version":1}` header, then one line per
+change, appended and flushed to disk when execd adds an entry (before it answers `continue`, so a
+crash before the executable acts still leaves the reversal on disk), when a duplicate restarts an
+entry's countdown, and when it reverts an entry. A change costs one line, however many responses are
+pending. Once the journal holds many more lines than pending entries, and at every start, execd
+rewrites it with the pending entries only, through a temporary file renamed over it. The file is
+removed when the list is empty. Each entry also records the boot it was applied in (on Linux the
+kernel's boot identifier, the network namespace and the start time of its first process, so that a
+restarted container counts as a new boot; the boot time on macOS; none on Windows, whose firewall
+rules outlive a reboot).
+
+- **Clean stop**: with [`revert_on_stop`](configuration.md#revert_on_stop) at its default `yes`,
+  execd logs `(1314): Shutdown received. Deleting responses.` and runs every entry with `disable`
+  straight away, whatever time it has left, recording each reversal as it goes: a stop cut short
+  (`wazuh-control` or the service manager sends `SIGKILL` when the stop takes too long) leaves in
+  the file only the entries not reverted yet. A response being applied when the stop arrives is
+  reverted once its executable exits; one received afterwards gets `abort`. With `no` execd rewrites
+  the file with the pending entries and leaves them applied, or reverts them if the file cannot be
+  written. On
+  Linux and macOS this is the stop signal, handled in execd's shutdown thread rather than in the
+  signal handler: `wazuh-control stop` and `restart`, every reload (including the ones the agent
+  starts on its own to apply a centralized configuration or new module limits, and the manager's
+  `agent_restart` and `agent_reload` tasks) and upgrades. On Windows it is the stop or restart of
+  the agent service.
+- **Start**: execd loads the file before it waits for the agent's startup gate, and until the gate
+  opens it reverts the entries as they expire, so that the reversals do not depend on reaching the
+  manager. It logs `Resuming <n> pending responses from the previous run.`, reverts at once the
+  entries whose timeout ran out while it was not running, and keeps the rest with the time they have
+  left. An entry that is malformed or names an executable outside `active-response/bin` is skipped
+  (`Ignoring an invalid entry in the pending active responses file ...`), and so is one whose
+  executable no longer exists (`Pending active response '<key>' cannot be reverted: '<path>' not
+  found.`). An addition time later than now, after the clock was set back, is taken as now. An
+  empty file, or one cut before its first entry, holds nothing applied and is ignored. A read error
+  after the header keeps the file as it is for the next start. A file that cannot be opened or read,
+  or has no valid header (one written by a later version, after a downgrade) is
+  renamed `pending.json.invalid`, replacing an earlier one, and logged; if it cannot be renamed it
+  is removed, so that the new run's changes are not lost with it. The reverted responses are not applied
+  again: only a new matching event does that.
+- **Reboot**: a reboot may undo a response (an `iptables`, `firewalld` runtime, route or `pf` rule)
+  while its entry survives in the file. The first matching event for an entry from before the
+  reboot therefore gets `continue`, so the executable applies the response again, instead of
+  `abort`; the entry keeps a single reversal, with the new timeout.
+- **Unclean exit** (a crash, `kill -9`, power loss, a Windows shutdown or reboot, which terminates
+  the agent without its exit process): the file still holds the pending entries, and the next start
+  resumes or reverts them as above. A last line cut short by the exit is ignored.
+- **Start with active response disabled**: execd reverts every entry of the file, logs `Reverting
+  <n> pending responses from the previous run, since active response is disabled.` and removes it.
+
+The count of [`repeated_offenders`](configuration.md#repeated_offenders) is not kept in the file and
+restarts with execd.
 
 ## Manager-side ingestion
 
@@ -585,6 +636,15 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
 | INFO | `(1350): Active response disabled.` | `<disabled>yes</disabled>`; nothing is executed |
 | INFO | `Adding offenders timeout: <n> (for #<k>)` | one `repeated_offenders` value read at start |
 | INFO | `(1314): Shutdown received. Deleting responses.` | execd is stopping and reverts every pending entry |
+| INFO | `Shutdown received. Keeping <n> pending responses applied until their timeout (revert_on_stop is disabled).` | execd is stopping and leaves the pending entries applied and on disk |
+| INFO | `Resuming <n> pending responses from the previous run.` | execd started and loaded `active-response/pending.json` |
+| INFO | `Reverting <n> pending responses from the previous run, since active response is disabled.` | execd started with `<disabled>yes</disabled>` and a pending file |
+| WARNING | `Could not save the pending active responses to '<file>': <error>. They will not be reverted if the agent stops uncleanly.` | the file could not be written; the previous one stays |
+| WARNING | `Could not load the pending active responses from '<file>': <error>. Their reversals are lost; the file is kept as '<file>.invalid'.` | the file could not be read or has no valid header; it is renamed for a person to look at |
+| WARNING | `Could not load the pending active responses from '<file>': <error>. Their reversals are lost; the file could not be set aside, so it was removed.` | as above, but the file could not be renamed |
+| WARNING | `Shutdown received. The pending responses could not be recorded to be resumed (revert_on_stop is disabled): reverting them.` | with `revert_on_stop` `no`, the file could not be written at the stop |
+| WARNING | `Ignoring an invalid entry in the pending active responses file '<file>'.` | an entry is malformed or names an executable outside `active-response/bin` |
+| WARNING | `Pending active response '<key>' cannot be reverted: '<path>' not found.` | the executable of a pending entry no longer exists |
 | DEBUG | `Stateful AR '<name>' has timeout value of 0. AR will be treated as stateless.` | stateful with no usable `stateful_timeout` |
 | DEBUG | `Executing command '<path> <message>'` | an enable is starting |
 | DEBUG | `Adding command '<path> <message>' to the timeout list, with a timeout of '<n>s'.` | a stateful response was registered |
