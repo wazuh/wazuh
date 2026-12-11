@@ -17,6 +17,9 @@ prepare_tmp_dir() {
 
 # Validates wazuh-manager.conf with the installed CLI while the manager still runs, so an invalid file
 # refuses the upgrade before anything changes. CONVERT_CONF tells postinst to convert it.
+# Only a 5.0 CLI is asked: it reads the XML file and has no migrate-to-yml. A later CLI reads YAML, and
+# finds only a .conf after a failed conversion or one put back by hand; the manager cannot run on it,
+# and this package's own converter decides in postinst, where a failure changes nothing.
 CONVERT_CONF="no"
 check_legacy_configuration() {
     if [ ! -f "${CONF_DIR}/wazuh-manager.conf" ] || [ -e "${CONF_DIR}/wazuh-manager.yml" ]; then
@@ -24,6 +27,9 @@ check_legacy_configuration() {
     fi
     CONVERT_CONF="yes"
     if [ ! -x "${DIR}/bin/wazuh-manager-conf" ]; then
+        return 0
+    fi
+    if "${DIR}/bin/wazuh-manager-conf" --help 2> /dev/null | grep -q 'migrate-to-yml'; then
         return 0
     fi
     if ! "${DIR}/bin/wazuh-manager-conf" --skip-file-checks -H "${DIR}" validate \

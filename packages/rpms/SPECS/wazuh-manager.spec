@@ -356,8 +356,12 @@ fi
 
 # Validates wazuh-manager.conf with the installed CLI while the manager still runs, so an invalid file
 # refuses the upgrade before anything changes. %%posttrans converts it.
+# Only a 5.0 CLI is asked: it reads the XML file and has no migrate-to-yml. A later CLI reads YAML, and
+# finds only a .conf after a failed conversion or one put back by hand; the manager cannot run on it,
+# and this package's own converter decides in %%posttrans, where a failure changes nothing.
 if [ "$1" -eq 2 ] && [ -f ${CONF_DIR}/wazuh-manager.conf ] && [ ! -e ${CONF_DIR}/wazuh-manager.yml ] \
-    && [ -x %{_localstatedir}/bin/wazuh-manager-conf ]; then
+    && [ -x %{_localstatedir}/bin/wazuh-manager-conf ] \
+    && ! %{_localstatedir}/bin/wazuh-manager-conf --help 2> /dev/null | grep -q 'migrate-to-yml'; then
   if ! %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks -H %{_localstatedir} validate \
       -f ${CONF_DIR}/wazuh-manager.conf > /dev/null; then
     echo "ERROR: ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration (see above). This version" >&2
