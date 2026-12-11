@@ -93,6 +93,7 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed removing the Filebeat DEB and RPM packages leaving Filebeat running from the deleted files and enabled at boot. The packages now stop and disable the service on removal, and purging the DEB package removes its SysV init links. ([#41854](https://github.com/wazuh/wazuh/pull/41854))
+- Fixed CMake warning that the `TARGET` variable passed to the build of syscollector is unused. ([#42328](https://github.com/wazuh/wazuh/pull/42328))
 
 ## [v4.14.12]
 
