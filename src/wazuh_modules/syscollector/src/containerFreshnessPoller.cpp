@@ -16,6 +16,7 @@
 #include "container_list_refresh.hpp"
 #include "container_resolve_reply.hpp"
 
+#include <netinet/in.h>
 #include <sys/stat.h>
 
 #include <cerrno>
@@ -93,16 +94,70 @@ void ContainerFreshnessPoller::engineLogTrampoline(int, const char* message, voi
     }
 }
 
+void ContainerFreshnessPoller::openHandle(const struct rt_filter& filter, const std::string& detection,
+                                          const std::string& fallback)
+{
+    rt_handle_t handle = m_engine.open(&filter);
+
+    const auto unavailable = [&](const std::string & reason)
+    {
+        if (handle != nullptr)
+        {
+            m_engine.close(handle);
+        }
+
+        log(LogLevel::info,
+            "eBPF " + detection + " is not available (" + reason + "); " + fallback +
+            " are picked up by the periodic pass.");
+    };
+
+    if (handle == nullptr)
+    {
+        unavailable("the eBPF engine could not be opened");
+        return;
+    }
+
+    // A host without a unified hierarchy keys containers on a v1 controller's
+    // cgroups, which the program reads only once it is told which one.
+    if (m_engine.hostCgroupV1(handle) != 0)
+    {
+        const char* controller = nullptr;
+        const int subsys = wz_cgroup_v1_select_subsys(&controller);
+
+        if (subsys < 0 || controller == nullptr ||
+                m_engine.setCgroupV1Subsys(handle, controller, static_cast<unsigned int>(subsys)) != 0)
+        {
+            unavailable("no cgroup v1 controller can identify a container");
+            return;
+        }
+
+        log(LogLevel::debug, std::string {"keying containers on the cgroup v1 '"} + controller + "' controller.");
+    }
+
+    if (m_engine.cgroupIdIsUsable(handle) == 0)
+    {
+        unavailable("an event's cgroup id does not identify a container on this host");
+        return;
+    }
+
+    m_handles.push_back(Handle {handle, detection, 0});
+}
+
+void ContainerFreshnessPoller::closeHandles()
+{
+    for (const auto& handle : m_handles)
+    {
+        m_engine.close(handle.handle);
+    }
+
+    m_handles.clear();
+}
+
 bool ContainerFreshnessPoller::startEngine()
 {
     const auto unavailable = [this](const std::string & reason)
     {
-        if (m_handle != nullptr)
-        {
-            m_engine.close(m_handle);
-            m_handle = nullptr;
-        }
-
+        closeHandles();
         log(LogLevel::info,
             "eBPF change detection is not available (" + reason +
             "); container changes are picked up by the periodic pass.");
@@ -114,52 +169,41 @@ bool ContainerFreshnessPoller::startEngine()
         return unavailable("the eBPF engine has a different event ABI");
     }
 
-    std::vector<const char*> fileNames;
-
-    for (const auto& name : m_config.fileNames)
-    {
-        fileNames.push_back(name.c_str());
-    }
-
-    fileNames.push_back(nullptr);
-
-    struct rt_filter filter;
-    std::memset(&filter, 0, sizeof(filter));
-    filter.type_mask = m_config.allFileEvents ? RT_FILE_ALL_BITS : RT_FILE_OPEN_BIT;
+    rt_filter filter {};
     filter.bpf_obj_path = m_config.bpfObjectPath.empty() ? nullptr : m_config.bpfObjectPath.c_str();
     filter.libbpf_path = m_config.libbpfPath.empty() ? nullptr : m_config.libbpfPath.c_str();
     filter.log = engineLogTrampoline;
     filter.log_user = this;
     filter.cgroup_mode = RT_CGROUP_MODE_ALLOWLIST;
-    filter.skip_mask = RT_SKIP_PROC_CONTEXT;
-    filter.name_filter = m_config.fileNames.empty() ? nullptr : fileNames.data();
 
-    m_handle = m_engine.open(&filter);
-
-    if (m_handle == nullptr)
+    if (m_config.fileEvents)
     {
-        return unavailable("the eBPF engine could not be opened");
-    }
+        std::vector<const char*> fileNames;
 
-    // A host without a unified hierarchy keys containers on a v1 controller's
-    // cgroups, which the program reads only once it is told which one.
-    if (m_engine.hostCgroupV1(m_handle) != 0)
-    {
-        const char* controller = nullptr;
-        const int subsys = wz_cgroup_v1_select_subsys(&controller);
-
-        if (subsys < 0 || controller == nullptr ||
-                m_engine.setCgroupV1Subsys(m_handle, controller, static_cast<unsigned int>(subsys)) != 0)
+        for (const auto& name : m_config.fileNames)
         {
-            return unavailable("no cgroup v1 controller can identify a container");
+            fileNames.push_back(name.c_str());
         }
 
-        log(LogLevel::debug, std::string {"keying containers on the cgroup v1 '"} + controller + "' controller.");
+        fileNames.push_back(nullptr);
+
+        rt_filter files = filter;
+        files.type_mask = m_config.allFileEvents ? RT_FILE_ALL_BITS : RT_FILE_OPEN_BIT;
+        files.skip_mask = RT_SKIP_PROC_CONTEXT;
+        files.name_filter = m_config.fileNames.empty() ? nullptr : fileNames.data();
+        openHandle(files, "change detection", "container changes");
     }
 
-    if (m_engine.cgroupIdIsUsable(m_handle) == 0)
+    if (m_config.listenerEvents)
     {
-        return unavailable("an event's cgroup id does not identify a container on this host");
+        rt_filter listeners = filter;
+        listeners.type_mask = RT_SOCKET_LISTEN_BIT;
+        openHandle(listeners, "detection of listening ports", "container ports");
+    }
+
+    if (m_handles.empty())
+    {
+        return false;
     }
 
     // The allowlist holds cgroup ids; a connector keying containers by
@@ -202,7 +246,6 @@ void ContainerFreshnessPoller::run()
 
     auto nextList = std::chrono::steady_clock::now();
     bool seeding = true;
-    int pollErrors = 0;
 
     while (!m_stopping())
     {
@@ -225,26 +268,21 @@ void ContainerFreshnessPoller::run()
                 nextList = now + m_config.listInterval;
             }
 
-            const int polled = m_engine.poll(m_handle, eventTrampoline, this, m_config.pollTimeoutMs);
+            pollHandles();
 
-            if (polled < 0 && polled != -EINTR)
+            if (m_handles.empty())
             {
-                if (++pollErrors >= MAX_CONSECUTIVE_POLL_ERRORS)
+                break;
+            }
+
+            for (const auto& handle : m_handles)
+            {
+                if (!m_perCgroupDropsUnavailable && m_engine.drainDrops(handle.handle, dropTrampoline, this) < 0)
                 {
-                    log(LogLevel::error, "the eBPF engine keeps failing to deliver events; change detection stopped.");
-                    break;
+                    // From here on loss is only known in-band, and to no cgroup.
+                    m_perCgroupDropsUnavailable = true;
+                    log(LogLevel::debug, "lost events can no longer be attributed to a container.");
                 }
-            }
-            else
-            {
-                pollErrors = 0;
-            }
-
-            if (!m_perCgroupDropsUnavailable && m_engine.drainDrops(m_handle, dropTrampoline, this) < 0)
-            {
-                // From here on loss is only known in-band, and to no cgroup.
-                m_perCgroupDropsUnavailable = true;
-                log(LogLevel::debug, "lost events can no longer be attributed to a container.");
             }
 
             if (m_map.takeUnknownOverflow())
@@ -260,8 +298,40 @@ void ContainerFreshnessPoller::run()
         }
     }
 
-    m_engine.close(m_handle);
-    m_handle = nullptr;
+    closeHandles();
+}
+
+void ContainerFreshnessPoller::pollHandles()
+{
+    const struct rt_sinks sinks
+    {
+        eventTrampoline, socketTrampoline
+    };
+
+    // Only the first handle waits: the engine gives no descriptor to wait on
+    // several at once, so the others are drained right after it.
+    for (std::size_t i = 0; i < m_handles.size();)
+    {
+        auto& handle = m_handles[i];
+        const int polled = m_engine.poll(handle.handle, &sinks, this, i == 0 ? m_config.pollTimeoutMs : 0);
+
+        if (polled < 0 && polled != -EINTR)
+        {
+            if (++handle.pollErrors >= MAX_CONSECUTIVE_POLL_ERRORS)
+            {
+                log(LogLevel::error, "the eBPF engine keeps failing to deliver events; " + handle.detection + " stopped.");
+                m_engine.close(handle.handle);
+                m_handles.erase(m_handles.begin() + static_cast<std::ptrdiff_t>(i));
+                continue;
+            }
+        }
+        else
+        {
+            handle.pollErrors = 0;
+        }
+
+        ++i;
+    }
 }
 
 bool ContainerFreshnessPoller::refreshList(bool seeding)
@@ -336,32 +406,49 @@ void ContainerFreshnessPoller::syncAllowlist(const container_attribution::Cgroup
     // Removals first: on a full filter they make room for the additions.
     for (const auto cgroupId : delta.removed)
     {
-        // Cgroup ids are inodes and are reused.
-        m_engine.denyCgroup(m_handle, cgroupId);
+        for (const auto& handle : m_handles)
+        {
+            // Cgroup ids are inodes and are reused.
+            m_engine.denyCgroup(handle.handle, cgroupId);
+        }
     }
 
     for (const auto& entry : delta.added)
     {
-        if (m_engine.allowCgroup(m_handle, entry.first) != 0)
+        for (const auto& handle : m_handles)
         {
-            // Unfiltered costs CPU; a container left out costs its changes.
-            if (m_engine.setCgroupMode(m_handle, RT_CGROUP_MODE_ALL) == 0)
+            if (m_engine.allowCgroup(handle.handle, entry.first) != 0)
             {
-                m_filtering = false;
-                log(LogLevel::warning,
-                    "the kernel event filter is full, so every file event on the host is delivered again. "
-                    "Change detection is unaffected; this costs CPU.");
+                stopFiltering(entry.first);
+                return;
             }
-            else
-            {
-                log(LogLevel::error,
-                    "cgroup " + std::to_string(entry.first) +
-                    " could not be added to the kernel event filter; that container's changes are picked up "
-                    "by the periodic pass.");
-            }
-
-            return;
         }
+    }
+}
+
+void ContainerFreshnessPoller::stopFiltering(unsigned long long cgroupId)
+{
+    // Unfiltered costs CPU; a container left out costs its changes.
+    bool unfiltered = true;
+
+    for (const auto& handle : m_handles)
+    {
+        unfiltered = m_engine.setCgroupMode(handle.handle, RT_CGROUP_MODE_ALL) == 0 && unfiltered;
+    }
+
+    if (unfiltered)
+    {
+        m_filtering = false;
+        log(LogLevel::warning,
+            "the kernel event filter is full, so every event on the host is delivered again. "
+            "Change detection is unaffected; this costs CPU.");
+    }
+    else
+    {
+        log(LogLevel::error,
+            "cgroup " + std::to_string(cgroupId) +
+            " could not be added to the kernel event filter; that container's changes are picked up "
+            "by the periodic pass.");
     }
 }
 
@@ -399,7 +486,10 @@ void ContainerFreshnessPoller::resolvePending()
 
             if (m_filtering)
             {
-                m_engine.allowCgroup(m_handle, cgroupId);
+                for (const auto& handle : m_handles)
+                {
+                    m_engine.allowCgroup(handle.handle, cgroupId);
+                }
             }
         }
         else if (result.status == LookupStatus::notContainer)
@@ -432,6 +522,26 @@ void ContainerFreshnessPoller::onEvent(const struct rt_file_event* event)
     if (resolution.klass == container_attribution::CgroupClass::container)
     {
         m_callbacks.fileEvent(resolution.container_id, path, static_cast<int>(event->pid), event->timestamp_ns);
+    }
+}
+
+void ContainerFreshnessPoller::onSocketEvent(const struct rt_socket_event* event)
+{
+    if (m_perCgroupDropsUnavailable && (event->flags & RT_F_DROPS_BEFORE) != 0)
+    {
+        allContainersChanged();
+    }
+
+    const auto resolution = m_map.classify(event->cgroup_id);
+
+    if (resolution.klass == container_attribution::CgroupClass::container)
+    {
+        const std::string comm {event->comm, ::strnlen(event->comm, sizeof(event->comm))};
+        log(LogLevel::debug,
+            "container " + resolution.container_id + ": " + (event->protocol == IPPROTO_TCP ? "tcp" : "udp") +
+            (event->family == AF_INET6 ? "6" : "") + "/" + std::to_string(event->port) +
+            (event->opened != 0 ? " listening" : " closed") + " (" + comm + ").");
+        m_callbacks.listenerChanged(resolution.container_id);
     }
 }
 
@@ -474,6 +584,25 @@ void ContainerFreshnessPoller::eventTrampoline(const struct rt_file_event* event
     try
     {
         self->onEvent(event);
+    }
+    catch (const std::exception& e)
+    {
+        self->log(LogLevel::error, std::string {"change detection error: "} + e.what());
+    }
+}
+
+void ContainerFreshnessPoller::socketTrampoline(const struct rt_socket_event* event, void* user)
+{
+    if (event == nullptr || user == nullptr)
+    {
+        return;
+    }
+
+    auto* self = static_cast<ContainerFreshnessPoller*>(user);
+
+    try
+    {
+        self->onSocketEvent(event);
     }
     catch (const std::exception& e)
     {

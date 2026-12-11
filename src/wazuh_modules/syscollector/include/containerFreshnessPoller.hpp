@@ -27,10 +27,13 @@
 #include <string>
 #include <vector>
 
-/// Syscollector's own eBPF engine handle: it keeps the kernel allowlist and a
+/// Syscollector's own eBPF engine handles: it keeps the kernel allowlist and a
 /// cgroup -> container map in step with container_instances, and reports every
-/// event on a file the name filter lets through as the container and process it
-/// happened in.
+/// event on a file the name filter lets through, and every listening socket
+/// opened or closed, as the container it happened in.
+///
+/// File events and listening-socket events come from two handles, so the
+/// listener one is small and either can fail to load without the other.
 ///
 /// Everything runs on the thread that calls run(), startup included, so a slow
 /// BPF load or connector never delays the scan thread.
@@ -54,6 +57,11 @@ class ContainerFreshnessPoller
             /// Also report truncation, rename and removal, not only opens: a file
             /// replaced by renaming another over it is never opened for writing.
             bool allFileEvents {false};
+            /// Report file events. Without it, `fileNames` and `allFileEvents`
+            /// are unused.
+            bool fileEvents {true};
+            /// Report a container's listening sockets opening and closing.
+            bool listenerEvents {false};
             std::chrono::milliseconds listInterval {15000};
             int pollTimeoutMs {200};
             std::chrono::milliseconds resolveBudget {250};
@@ -68,6 +76,8 @@ class ContainerFreshnessPoller
             fileEvent;
             /// Events of this container may have been lost.
             std::function<void(const std::string& containerId)> containerChanged;
+            /// A listening socket opened or closed inside the container.
+            std::function<void(const std::string& containerId)> listenerChanged;
         };
 
         /// The engine calls this uses; tests replace them.
@@ -75,7 +85,7 @@ class ContainerFreshnessPoller
         {
             int (*abiMajor)(void) = rt_abi_major;
             rt_handle_t (*open)(const struct rt_filter*) = rt_open;
-            int (*poll)(rt_handle_t, rt_sink_fn, void*, int) = rt_poll;
+            int (*poll)(rt_handle_t, const struct rt_sinks*, void*, int) = rt_poll_events;
             void (*close)(rt_handle_t) = rt_close;
             int (*allowCgroup)(rt_handle_t, unsigned long long) = rt_allow_cgroup;
             int (*denyCgroup)(rt_handle_t, unsigned long long) = rt_deny_cgroup;
@@ -112,18 +122,34 @@ class ContainerFreshnessPoller
         void run();
 
     private:
+        struct Handle
+        {
+            rt_handle_t handle {nullptr};
+            /// What it detects, for the logs.
+            std::string detection;
+            int pollErrors {0};
+        };
+
         bool startEngine();
+        /// Adds the handle to m_handles, or logs why it cannot.
+        void openHandle(const struct rt_filter& filter, const std::string& detection, const std::string& fallback);
+        void closeHandles();
+        void pollHandles();
+        /// Every open handle delivers every event again.
+        void stopFiltering(unsigned long long cgroupId);
         /// False when the query went unanswered and nothing was applied.
         bool refreshList(bool seeding);
         void syncAllowlist(const container_attribution::CgroupListDelta& delta);
         void resolvePending();
         void onEvent(const struct rt_file_event* event);
+        void onSocketEvent(const struct rt_socket_event* event);
         void onDrops(unsigned long long cgroupId, unsigned int drops);
         void allContainersChanged();
         void log(LogLevel level, const std::string& message) const;
 
         static void engineLogTrampoline(int level, const char* message, void* user);
         static void eventTrampoline(const struct rt_file_event* event, void* user);
+        static void socketTrampoline(const struct rt_socket_event* event, void* user);
         static void dropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user);
 
         Config                                    m_config;
@@ -133,7 +159,7 @@ class ContainerFreshnessPoller
         Engine                                    m_engine;
         Connector                                 m_connector;
 
-        rt_handle_t                               m_handle {nullptr};
+        std::vector<Handle>                       m_handles;
         bool                                      m_filtering {true};
         bool                                      m_perCgroupDropsUnavailable {false};
         container_attribution::CgroupContainerMap m_map;

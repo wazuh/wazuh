@@ -1186,7 +1186,7 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
 
     {
         std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
-        m_freshnessEnabled = containerBaseline && (packages || users || groups || os);
+        m_freshnessEnabled = containerBaseline && (packages || users || groups || os || ports);
         m_lockHolders.clear();
 #if defined(__linux__)
         // A package also ships systemd units.
@@ -1355,6 +1355,8 @@ void Syscollector::start()
         // A lock is taken by opening it; account files and os-release can be
         // replaced by a rename.
         config.allFileEvents = m_users || m_groups || m_os;
+        config.fileEvents = !config.fileNames.empty();
+        config.listenerEvents = m_ports;
         config.log = [this](ContainerFreshnessPoller::LogLevel level, const std::string & message)
         {
             switch (level)
@@ -1387,6 +1389,10 @@ void Syscollector::start()
         callbacks.containerChanged = [this](const std::string & containerId)
         {
             noteContainerChanged(containerId);
+        };
+        callbacks.listenerChanged = [this](const std::string & containerId)
+        {
+            noteContainerListenerChange(containerId);
         };
 
         poller = std::make_unique<ContainerFreshnessPoller>(std::move(config),
@@ -4548,6 +4554,18 @@ void Syscollector::noteContainerChanged(const std::string& containerId)
     {
         // Lost events say nothing about which tables changed.
         m_lockHolders.markChanged(containerId, CB_CLASS_ALL);
+        m_freshnessWake = true;
+        m_freshnessCv.notify_all();
+    }
+}
+
+void Syscollector::noteContainerListenerChange(const std::string& containerId)
+{
+    std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
+
+    if (m_freshnessEnabled)
+    {
+        m_lockHolders.fileChanged(containerId, CB_CLASS_PORTS, LockHolders::Clock::now());
         m_freshnessWake = true;
         m_freshnessCv.notify_all();
     }
