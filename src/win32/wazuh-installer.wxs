@@ -145,7 +145,7 @@
         <CustomAction Id="CloseGUI" BinaryKey="WazuhInstallerCA" DllEntry="KillGUITask" Return="check" Execute="deferred" Impersonate="no"/>
 
         <CustomAction Id="CreateDumpRegistryKey" BinaryKey="WazuhInstallerCA" DllEntry="CreateDumpRegistryKey" Return="check" Execute="deferred" Impersonate="yes" />
-        <CustomAction Id="RemoveDumpRegistryKey" BinaryKey="WazuhInstallerCA" DllEntry="RemoveDumpRegistryKey" Return="ignore" Execute="commit" Impersonate="no" />
+        <CustomAction Id="RemoveDumpRegistryKey" BinaryKey="WazuhInstallerCA" DllEntry="RemoveDumpRegistryKey" Return="ignore" Execute="deferred" Impersonate="no" />
         <UI>
             <UIRef Id="WixUI_Advanced" />
             <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="CustomCheckDialog" Order="4"><![CDATA[WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"]]></Publish>
