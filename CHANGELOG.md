@@ -93,6 +93,7 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed removing the Filebeat DEB and RPM packages leaving Filebeat running from the deleted files and enabled at boot. The packages now stop and disable the service on removal, and purging the DEB package removes its SysV init links. ([#41854](https://github.com/wazuh/wazuh/pull/41854))
+- Fixed the Gentoo init script not starting, because OpenRC 0.52 removed the `/sbin/runscript` it ran with. It now runs with `openrc-run`. ([#42313](https://github.com/wazuh/wazuh/pull/42313))
 
 ## [v4.14.12]
 
