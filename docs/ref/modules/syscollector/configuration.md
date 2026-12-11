@@ -165,6 +165,12 @@ runtime in use. Rows are written to the same tables as the host's own,
 distinguished by `container_id`, through one scoped DBSync transaction per
 container — so change detection and deletion are per container, not per node.
 
+A container's users and groups are read from its own `/etc/passwd` and
+`/etc/group`, and their membership is reported as on the host: a group's users
+include those whose primary group it is, and a user's groups start with its
+primary group. Accounts from a directory service (LDAP, SSSD) configured inside
+the container are not included.
+
 A container is inventoried on the `interval` below, and as soon as the Container
 Instances module reports it added, changed or removed.
 
@@ -209,11 +215,14 @@ How often every container is inventoried, independent of the wodle's `interval`.
 </container_security>
 ```
 
-### Package changes inside a container
+### Changes inside a container
 
-When container inventory and `<packages>` are both enabled, installing,
-upgrading or removing a package inside a container refreshes that container's
-inventory without waiting for the `interval`. A package manager locks its
+When container inventory is enabled together with `<packages>`, `<users>`,
+`<groups>` or `<os>`, changes to those inside a container are re-read without
+waiting for the `interval`. Only the tables a change can affect are read again.
+
+Installing, upgrading or removing a package needs `<packages>`, and re-reads that
+container's packages and services. A package manager locks its
 database while it writes it (dpkg and apt, apk, and rpm with dnf, yum and
 microdnf), and the container is refreshed as soon as the process that took the
 lock exits: for apt, `apt-get` itself rather than the `dpkg` runs it starts.
@@ -224,6 +233,22 @@ Read-only queries (`dpkg -l`, `rpm -q`, `apk info`) take no lock and cause no
 refresh. The new inventory state reaches the indexer on the next
 synchronization cycle.
 
+Adding, changing or removing a user or group needs `<users>` or `<groups>`
+(either one watches both files). Any write, truncation, rename or removal of
+`/etc/passwd` or `/etc/group` re-reads that container's users and groups about
+2 seconds later, which covers tools that replace the file (`useradd`,
+`groupadd`, `usermod`, `userdel`, `adduser`, `vipw`), edits in place
+(`echo ... >> /etc/passwd`) and the users a package's install scripts add.
+Further changes that complete within those seconds are read by the same
+refresh. Read-only lookups (`id`, `getent`, logins) cause no refresh. A write
+that does not replace the file and completes after the refresh has run, such as
+one taking more than 2 seconds, is read at the `interval`.
+
+A change to the system record needs `<os>`. A write, rename or removal of
+`/etc/os-release` or `/usr/lib/os-release` re-reads that container's OS record
+about 2 seconds later, the same way: when an upgrade of the distribution's
+release package replaces the file, or when it is edited by hand.
+
 Changes made before a container is watched, as it starts or while the agent
 starts, are read by its first scan: the start-up scan, or the first `interval`
 when `scan_on_start` is off. A transaction still running then is completed by
@@ -232,12 +257,13 @@ the next `interval` pass.
 Images without a package manager, which list their packages under
 `/var/lib/dpkg/status.d`, are inventoried but not watched: nothing inside such a
 container can change that list. Debian 9 and older images, whose apt and dpkg
-take no frontend lock (`/var/lib/dpkg/lock-frontend`), are refreshed at the
-`interval` only.
+take no frontend lock (`/var/lib/dpkg/lock-frontend`), have their packages
+re-read at the `interval` only. An image whose `/etc/passwd` or `/etc/group` is
+a symbolic link is not watched for user and group changes.
 
-Lock use is detected with eBPF and is Linux only. When the eBPF engine cannot
-be used, this is logged once and container inventory keeps its `interval` and
-the Container Instances notifications:
+Lock use and file changes are detected with eBPF and are Linux only.
+When the eBPF engine cannot be used, this is logged once and container
+inventory keeps its `interval` and the Container Instances notifications:
 
 ```
 INFO: Container inventory: eBPF change detection is not available (<reason>); container changes are picked up by the periodic pass.

@@ -88,6 +88,10 @@ constexpr auto UNKNOWN_VALUE {" "};
 // any.
 constexpr std::chrono::milliseconds FRESHNESS_BUSY_TICK {250};
 
+// A watched file's event arrives before its change is final; its tables are
+// read this long after the first one.
+constexpr std::chrono::seconds FRESHNESS_FILE_WAIT {2};
+
 // RAII guard to ensure scanning flag is always cleaned up
 class ScanGuard
 {
@@ -631,6 +635,7 @@ Syscollector::Syscollector()
     , m_freshnessEnabled { false }
     , m_freshnessWake { false }
     , m_freshnessBusyTick { FRESHNESS_BUSY_TICK }
+    , m_freshnessFileWait { FRESHNESS_FILE_WAIT }
     , m_processStartTime { processStartTime }
     , m_freshnessListRefresh { false }
     , m_freshnessPollerEnabled { true }
@@ -1190,9 +1195,13 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
 
     {
         std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
-        // Packages only for now; users, groups and the OS record follow.
-        m_freshnessEnabled = containerBaseline && packages;
+        m_freshnessEnabled = containerBaseline && (packages || users || groups || os);
         m_lockHolders.clear();
+#if defined(__linux__)
+        // A package also ships systemd units.
+        m_lockHolders.setHolderClasses(CB_CLASS_PACKAGES | CB_CLASS_SERVICES);
+#endif
+        m_lockHolders.setFileWait(m_freshnessFileWait);
         m_freshnessAdmission.reset();
         m_freshnessWake = false;
     }
@@ -1351,7 +1360,10 @@ void Syscollector::start()
         ContainerFreshnessPoller::Config config;
         config.bpfObjectPath = std::filesystem::absolute("lib/rt_file.bpf.o").string();
         config.libbpfPath = std::filesystem::absolute("lib/libbpf.so").string();
-        config.fileNames = packageLockNames();
+        config.fileNames = freshnessFileNames(m_packages, m_users || m_groups, m_os);
+        // A lock is taken by opening it; account files and os-release can be
+        // replaced by a rename.
+        config.allFileEvents = m_users || m_groups || m_os;
         config.log = [this](ContainerFreshnessPoller::LogLevel level, const std::string & message)
         {
             switch (level)
@@ -3020,6 +3032,50 @@ namespace
         SERVICES_TABLE, HW_TABLE
     };
 
+    // The group (CB_CLASS_*) each of those tables is read with.
+    unsigned containerTableClass(const std::string& table)
+    {
+        static const std::map<std::string, unsigned> classes
+        {
+            {PROCESSES_TABLE, CB_CLASS_PROCESSES}, {PORTS_TABLE, CB_CLASS_PORTS},
+            {USERS_TABLE, CB_CLASS_ACCOUNTS}, {GROUPS_TABLE, CB_CLASS_ACCOUNTS},
+            {PACKAGES_TABLE, CB_CLASS_PACKAGES}, {OS_TABLE, CB_CLASS_OS},
+            {NET_IFACE_TABLE, CB_CLASS_NETWORK}, {NET_ADDRESS_TABLE, CB_CLASS_NETWORK},
+            {NET_PROTOCOL_TABLE, CB_CLASS_NETWORK}, {SERVICES_TABLE, CB_CLASS_SERVICES},
+            {HW_TABLE, CB_CLASS_HARDWARE}
+        };
+
+        const auto it = classes.find(table);
+        return it == classes.end() ? 0u : it->second;
+    }
+
+    std::string containerTablesLabel(unsigned classes)
+    {
+        if ((classes & CB_CLASS_ALL) == CB_CLASS_ALL)
+        {
+            return "all tables";
+        }
+
+        static const std::vector<std::pair<unsigned, std::string>> names
+        {
+            {CB_CLASS_PROCESSES, "processes"}, {CB_CLASS_PORTS, "ports"}, {CB_CLASS_ACCOUNTS, "accounts"},
+            {CB_CLASS_PACKAGES, "packages"}, {CB_CLASS_OS, "os"}, {CB_CLASS_NETWORK, "network"},
+            {CB_CLASS_SERVICES, "services"}, {CB_CLASS_HARDWARE, "hardware"}
+        };
+
+        std::string label;
+
+        for (const auto& [bit, name] : names)
+        {
+            if ((classes & bit) != 0)
+            {
+                label += label.empty() ? name : ", " + name;
+            }
+        }
+
+        return label;
+    }
+
     // Tables that CARRY container_id, which is a larger set than the one the
     // baseline fills: hotfixes and browser extensions have the column and the
     // scoped primary key, so a container's rows can exist there, but no
@@ -3441,7 +3497,7 @@ std::size_t Syscollector::sweepContainerRows(const std::vector<std::string>& con
 #endif
 }
 
-bool Syscollector::scanContainerBaselineDelta(const std::vector<std::string>& refresh)
+bool Syscollector::scanContainerBaselineDelta(const ContainerTables& refresh)
 {
 #if defined(__linux__)
 
@@ -3529,20 +3585,22 @@ bool Syscollector::scanContainerBaselineDelta(const std::vector<std::string>& re
     }
 
     // One walk for both: a second would poll admission and index /proc again.
-    for (const auto& id : refresh)
+    // What the runtime reports changed says nothing about which tables did.
+    ContainerTables targets;
+
+    for (const auto& id : collected.rescan)
     {
-        if (std::find(collected.rescan.begin(), collected.rescan.end(), id) == collected.rescan.end())
-        {
-            collected.rescan.push_back(id);
-        }
+        targets[id] = CB_CLASS_ALL;
     }
 
-    if (!collected.rescan.empty())
+    mergeContainerTables(targets, refresh);
+
+    if (!targets.empty())
     {
         // Same walk as a full pass, over fewer containers — and explicitly
         // without the absence sweep, which only a whole-node list can justify.
         // It reads admission itself, so this branch needs nothing further.
-        scanContainerBaseline(collected.rescan, /*sweep_absent=*/false);
+        scanContainerBaseline(targets, /*sweep_absent=*/false);
     }
     else
     {
@@ -3562,7 +3620,7 @@ bool Syscollector::scanContainerBaselineDelta(const std::vector<std::string>& re
         pollContainerAdmission(discovered, listComplete, unkeyedKnown, sourcesPending);
     }
 
-    if (collected.rescan.empty() && collected.removed.empty())
+    if (targets.empty() && collected.removed.empty())
     {
         // Nothing changed; the common case. Two round trips, not one: the
         // lifecycle delta that got us here, and the admission poll above, which
@@ -3576,7 +3634,7 @@ bool Syscollector::scanContainerBaselineDelta(const std::vector<std::string>& re
     const auto swept = sweepContainerRows(collected.removed);
 
     m_logFunction(LOG_DEBUG_VERBOSE,
-                  "Container inventory delta applied (" + std::to_string(collected.rescan.size()) +
+                  "Container inventory delta applied (" + std::to_string(targets.size()) +
                   " rescanned, " + std::to_string(swept) + " container(s) removed).");
     return true;
 #else
@@ -3584,7 +3642,39 @@ bool Syscollector::scanContainerBaselineDelta(const std::vector<std::string>& re
 #endif
 }
 
-bool Syscollector::runContainerBaselinePass(bool delta_only, const std::vector<std::string>& refresh)
+bool Syscollector::tryContainerBaselinePass(bool delta_only, const ContainerTables& refresh)
+{
+    // The key scan() uses for the same task, so a repeated error is logged as an error once a day.
+    const std::string taskKey {"scanContainerBaseline"};
+
+    try
+    {
+        const bool ran {runContainerBaselinePass(delta_only, refresh)};
+
+        if (ran)
+        {
+            m_scanErrors.succeeded(taskKey);
+        }
+
+        return ran;
+    }
+    catch (const std::exception& ex)
+    {
+        const std::string message {ex.what()};
+        const auto level {m_scanErrors.failed(taskKey, message)};
+
+        if (m_logFunction)
+        {
+            m_logFunction(level, message);
+        }
+
+        // Restoring the request would re-run the same failure on every loop iteration; the next
+        // periodic pass reads these containers again.
+        return true;
+    }
+}
+
+bool Syscollector::runContainerBaselinePass(bool delta_only, const ContainerTables& refresh)
 {
     // syncLoop() dispatches the container pass on its own deadline, so it no
     // longer borrows scan()'s stopping/paused checks or its ScanGuard.
@@ -3625,8 +3715,20 @@ bool Syscollector::runContainerBaselinePass(bool delta_only, const std::vector<s
 
     if (!refresh.empty())
     {
+        std::string tables;
+#if defined(__linux__)
+        unsigned classes = 0;
+
+        for (const auto& container : refresh)
+        {
+            classes |= container.second;
+        }
+
+        tables = " (" + containerTablesLabel(classes) + ")";
+#endif
         m_logFunction(LOG_DEBUG,
-                      "Container inventory: refreshing " + std::to_string(refresh.size()) + " container(s) on request.");
+                      "Container inventory: refreshing " + std::to_string(refresh.size()) + " container(s) on request" +
+                      tables + ".");
     }
 
     // A delta pass that cannot be served falls back to the full one rather than
@@ -3657,7 +3759,7 @@ bool Syscollector::runContainerBaselinePass(bool delta_only, const std::vector<s
     return true;
 }
 
-void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_these, bool sweep_absent)
+void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool sweep_absent)
 {
 #if defined(__linux__)
 
@@ -3727,10 +3829,26 @@ void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_th
         // Keep this per pass: m_knownContainerIds tracks first-sync history
         // across passes and would keep genuinely departed containers forever.
         std::set<std::string> observedIds;
+        // The tables walked for each container; null for a whole-node pass,
+        // which walks all of them.
+        const ContainerTables* walked{nullptr};
         std::size_t rowCount{0};
         std::size_t partialContainers{0};
         std::size_t hostNetnsContainers{0};
         std::size_t unreadableNetnsContainers{0};
+
+        // A table outside this was not read, so its empty row set is not
+        // evidence of deletion. 0 for a container this walk did not ask for.
+        unsigned classesOf(const std::string& containerId) const
+        {
+            if (walked == nullptr)
+            {
+                return CB_CLASS_ALL;
+            }
+
+            const auto it = walked->find(containerId);
+            return it == walked->end() ? 0u : it->second;
+        }
 
         // Why a data class can legitimately have produced no rows, which is
         // never the same fact as "the state was removed".
@@ -3778,13 +3896,31 @@ void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_th
                 return;
             }
 
+            const unsigned classes = classesOf(current);
+
+            if (classes == 0)
+            {
+                self->m_logFunction(LOG_DEBUG, "Container inventory: ignored rows of container " + current +
+                                    ", which this walk did not ask for.");
+                tables.clear();
+                current.clear();
+                return;
+            }
+
             // A container's very first sync is forced quiet (no stateless
             // alert), matching the original one-shot baseline's seed
-            // behaviour; every sync after that follows m_notify normally.
+            // behaviour; every sync after that follows m_notify normally. Only
+            // a walk of every table makes it known: the tables a partial one
+            // skipped would otherwise be seeded loudly later.
             bool isFirstSync {false};
             {
                 std::lock_guard<std::mutex> lock {self->m_containerContextMutex};
-                isFirstSync = self->m_knownContainerIds.insert(current).second;
+                isFirstSync = self->m_knownContainerIds.count(current) == 0;
+
+                if (isFirstSync && classes == CB_CLASS_ALL)
+                {
+                    self->m_knownContainerIds.insert(current);
+                }
             }
 
             const std::optional<bool> notifyOverride =
@@ -3793,6 +3929,11 @@ void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_th
 
             for (const auto& table : CONTAINER_BASELINE_TABLES)
             {
+                if ((containerTableClass(table) & classes) == 0)
+                {
+                    continue;
+                }
+
                 auto it = tables.find(table);
                 nlohmann::json tableRows =
                     (it != tables.end()) ? std::move(it->second) : nlohmann::json::array();
@@ -3871,14 +4012,17 @@ void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_th
                 ++partialContainers;
             }
 
-            if (hostNetns)
+            if ((classesOf(containerId) & (CB_CLASS_PORTS | CB_CLASS_NETWORK)) != 0)
             {
-                ++hostNetnsContainers;
-            }
+                if (hostNetns)
+                {
+                    ++hostNetnsContainers;
+                }
 
-            if (unreadableNetns)
-            {
-                ++unreadableNetnsContainers;
+                if (unreadableNetns)
+                {
+                    ++unreadableNetnsContainers;
+                }
             }
 
             flush(absence);
@@ -3939,6 +4083,8 @@ void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_th
     // it was told changed. One call site either way, so the row-contiguity and
     // one-status-per-container handling above cannot drift between them.
     int baselined = 0;
+    // Outlives the final flush below, which still reads it through `acc`.
+    ContainerTables targets {only_these};
 
     if (only_these.empty())
     {
@@ -3946,16 +4092,38 @@ void Syscollector::scanContainerBaseline(const std::vector<std::string>& only_th
     }
     else
     {
-        std::vector<const char*> ids;
-        ids.reserve(only_these.size());
-
-        for (const auto& id : only_these)
+        // A container's first walk reads every table: it seeds them quietly.
+        // So does a mask of 0 or with a bit outside CB_CLASS_ALL, for the
+        // scanner, and the flush must compare what it read.
         {
-            ids.push_back(id.c_str());
+            std::lock_guard<std::mutex> lock {m_containerContextMutex};
+
+            for (auto& target : targets)
+            {
+                const bool readsAll = target.second == 0 || (target.second & ~CB_CLASS_ALL) != 0;
+
+                if (readsAll || m_knownContainerIds.count(target.first) == 0)
+                {
+                    target.second = CB_CLASS_ALL;
+                }
+            }
         }
 
+        std::vector<const char*> ids;
+        std::vector<unsigned int> classes;
+        ids.reserve(targets.size());
+        classes.reserve(targets.size());
+
+        for (const auto& target : targets)
+        {
+            ids.push_back(target.first.c_str());
+            classes.push_back(target.second);
+        }
+
+        acc.walked = &targets;
         baselined = cbaseline_run_syscollector_dbsync_for(CB_DEFAULT_CONNECTOR_SOCKET_PATH,
                                                           ids.data(),
+                                                          classes.data(),
                                                           static_cast<int>(ids.size()),
                                                           sink,
                                                           contextSink,
@@ -4277,11 +4445,11 @@ bool Syscollector::scan()
     return true;
 }
 
-void Syscollector::requestContainerRefresh([[maybe_unused]] const std::vector<std::string>& containerIds)
+void Syscollector::requestContainerRefresh([[maybe_unused]] const ContainerTables& containers)
 {
 #if defined(__linux__)
 
-    if (m_stopping.load() || containerIds.empty())
+    if (m_stopping.load() || containers.empty())
     {
         return;
     }
@@ -4291,7 +4459,7 @@ void Syscollector::requestContainerRefresh([[maybe_unused]] const std::vector<st
         // between its predicate check and its wait.
         std::lock_guard<std::mutex> scanLock{m_scan_mutex};
         std::lock_guard<std::mutex> refreshLock{m_refreshMutex};
-        m_refreshPending.insert(containerIds.begin(), containerIds.end());
+        mergeContainerTables(m_refreshPending, containers);
         m_refreshRequested = true;
     }
 
@@ -4299,24 +4467,24 @@ void Syscollector::requestContainerRefresh([[maybe_unused]] const std::vector<st
 #endif
 }
 
-std::vector<std::string> Syscollector::takeRefreshPending()
+ContainerTables Syscollector::takeRefreshPending()
 {
     std::lock_guard<std::mutex> refreshLock{m_refreshMutex};
-    std::vector<std::string> containerIds {m_refreshPending.begin(), m_refreshPending.end()};
-    m_refreshPending.clear();
+    ContainerTables containers;
+    containers.swap(m_refreshPending);
     m_refreshRequested = false;
-    return containerIds;
+    return containers;
 }
 
-void Syscollector::restoreRefreshPending(const std::vector<std::string>& containerIds)
+void Syscollector::restoreRefreshPending(const ContainerTables& containers)
 {
-    if (containerIds.empty())
+    if (containers.empty())
     {
         return;
     }
 
     std::lock_guard<std::mutex> refreshLock{m_refreshMutex};
-    m_refreshPending.insert(containerIds.begin(), containerIds.end());
+    mergeContainerTables(m_refreshPending, containers);
     m_refreshRequested = true;
 }
 
@@ -4330,6 +4498,31 @@ void Syscollector::setFreshnessAdmission(std::set<std::string> admitted)
 void Syscollector::noteContainerFileEvent(const std::string& containerId, const std::string& path, int pid,
                                           std::uint64_t timestampNs)
 {
+    unsigned fileClasses = 0;
+
+    if (isAccountFilePath(path))
+    {
+        fileClasses = CB_CLASS_ACCOUNTS;
+    }
+    else if (isOsReleaseFilePath(path))
+    {
+        fileClasses = CB_CLASS_OS;
+    }
+
+    if (fileClasses != 0)
+    {
+        std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
+
+        if (m_freshnessEnabled)
+        {
+            m_lockHolders.fileChanged(containerId, fileClasses, LockHolders::Clock::now());
+            m_freshnessWake = true;
+            m_freshnessCv.notify_all();
+        }
+
+        return;
+    }
+
     if (!isPackageLockPath(path))
     {
         return;
@@ -4362,7 +4555,8 @@ void Syscollector::noteContainerChanged(const std::string& containerId)
 
     if (m_freshnessEnabled)
     {
-        m_lockHolders.markChanged(containerId);
+        // Lost events say nothing about which tables changed.
+        m_lockHolders.markChanged(containerId, CB_CLASS_ALL);
         m_freshnessWake = true;
         m_freshnessCv.notify_all();
     }
@@ -4370,7 +4564,7 @@ void Syscollector::noteContainerChanged(const std::string& containerId)
 
 void Syscollector::freshnessTick()
 {
-    std::vector<std::string> due;
+    ContainerTables due;
 
     {
         std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
@@ -4399,10 +4593,17 @@ void Syscollector::freshnessLoop()
             return m_stopping.load() || m_freshnessWake;
         };
 
-        // With no holders there is nothing to check until an event arrives.
+        // With no holders there is nothing to check until an event arrives or
+        // an account wait ends.
+        const auto deadline = m_lockHolders.nextDeadline();
+
         if (m_lockHolders.hasHolders())
         {
             m_freshnessCv.wait_for(freshnessLock, m_freshnessBusyTick, woken);
+        }
+        else if (deadline)
+        {
+            m_freshnessCv.wait_until(freshnessLock, *deadline, woken);
         }
         else
         {
@@ -4566,9 +4767,9 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             }
             else if (pass.run)
             {
-                const auto refresh = pass.refresh ? takeRefreshPending() : std::vector<std::string> {};
+                const auto refresh = pass.refresh ? takeRefreshPending() : ContainerTables {};
 
-                if (!runContainerBaselinePass(pass.delta_only, refresh))
+                if (!tryContainerBaselinePass(pass.delta_only, refresh))
                 {
                     restoreRefreshPending(refresh);
                 }
@@ -4589,7 +4790,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
         // A whole-node pass serves any refresh already requested -- if it runs.
         const auto covered = takeRefreshPending();
 
-        if (!runContainerBaselinePass())
+        if (!tryContainerBaselinePass())
         {
             restoreRefreshPending(covered);
         }
@@ -4663,7 +4864,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             // every container.
             const auto pending = takeRefreshPending();
 
-            if (!runContainerBaselinePass(pass.delta_only, pass.refresh ? pending : std::vector<std::string> {}))
+            if (!tryContainerBaselinePass(pass.delta_only, pass.refresh ? pending : ContainerTables {}))
             {
                 restoreRefreshPending(pending);
             }

@@ -12,6 +12,12 @@ void ApplyIdentity(ContainerScoped& row, const ContainerIdentity& id)
 
 namespace {
 
+/// Container files can hold any bytes: invalid UTF-8 is replaced, not thrown on.
+std::string DumpRow(const nlohmann::json& data)
+{
+    return data.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 /// Generic runtime context block, always present for a containerized row.
 /// Fields default to empty/zero when `ctx` is null (container_instances
 /// lookup didn't resolve) so callers still get a well-formed "container"
@@ -143,7 +149,7 @@ std::pair<std::string, std::string> BuildFimFileJson(const FileBaselineRow& row)
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":" + row.path;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildProcessJson(const ProcessBaselineRow& row)
@@ -172,7 +178,7 @@ std::pair<std::string, std::string> BuildProcessJson(const ProcessBaselineRow& r
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":" + row.pid;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildPortJson(const PortBaselineRow& row)
@@ -193,7 +199,7 @@ std::pair<std::string, std::string> BuildPortJson(const PortBaselineRow& row)
     const std::string id = row.container_id + ":" + row.network_transport + ":" +
                             row.source_ip + ":" + std::to_string(row.source_port) + ":" +
                             std::to_string(row.file_inode);
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildUserJson(const UserBaselineRow& row)
@@ -206,6 +212,7 @@ std::pair<std::string, std::string> BuildUserJson(const UserBaselineRow& row)
     user["full_name"]   = row.description;          // schema has no user.description; GECOS -> full_name
     user["home"]        = row.home;
     user["shell"]        = row.shell;
+    user["groups"]      = row.groups;
     data["user"]     = user;
     data["baseline"] = true;
 
@@ -214,7 +221,7 @@ std::pair<std::string, std::string> BuildUserJson(const UserBaselineRow& row)
     // Keyed by name, not uid: /etc/passwd allows duplicate uids (e.g. root
     // aliases) but a name appears once per file.
     const std::string id = row.container_id + ":user:" + row.name;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildGroupJson(const GroupBaselineRow& row)
@@ -230,7 +237,7 @@ std::pair<std::string, std::string> BuildGroupJson(const GroupBaselineRow& row)
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":group:" + row.name;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildPackageJson(const PackageBaselineRow& row)
@@ -260,7 +267,7 @@ std::pair<std::string, std::string> BuildPackageJson(const PackageBaselineRow& r
     // same name for several architectures, so arch must be part of the key.
     const std::string id = row.container_id + ":pkg:" + row.format + ":" + row.name + ":" +
                             row.architecture + ":" + row.version;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildOsJson(const OsBaselineRow& row)
@@ -282,7 +289,7 @@ std::pair<std::string, std::string> BuildOsJson(const OsBaselineRow& row)
 
     // One OS row per container.
     const std::string id = row.container_id + ":os";
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildInterfaceJson(const InterfaceBaselineRow& row)
@@ -308,7 +315,7 @@ std::pair<std::string, std::string> BuildInterfaceJson(const InterfaceBaselineRo
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":iface:" + row.name;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildNetworkAddressJson(const NetworkAddressBaselineRow& row)
@@ -333,7 +340,7 @@ std::pair<std::string, std::string> BuildNetworkAddressJson(const NetworkAddress
     // iface + address is unique within one netns; protocol is implied by the
     // address family but kept out of the key (an address string is unambiguous).
     const std::string id = row.container_id + ":net:" + row.interface_name + ":" + row.address;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildProtocolJson(const ProtocolBaselineRow& row)
@@ -352,7 +359,7 @@ std::pair<std::string, std::string> BuildProtocolJson(const ProtocolBaselineRow&
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":proto:" + row.interface_name + ":" + row.type;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildServiceJson(const ServiceBaselineRow& row)
@@ -374,7 +381,7 @@ std::pair<std::string, std::string> BuildServiceJson(const ServiceBaselineRow& r
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":svc:" + row.name;
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 std::pair<std::string, std::string> BuildHardwareJson(const HardwareBaselineRow& row)
@@ -393,7 +400,7 @@ std::pair<std::string, std::string> BuildHardwareJson(const HardwareBaselineRow&
     StampContainerContext(data, row.container_id, row.container);
 
     const std::string id = row.container_id + ":hw";
-    return {id, data.dump()};
+    return {id, DumpRow(data)};
 }
 
 namespace {
@@ -419,7 +426,7 @@ std::string BuildContainerContextJson(const std::string& container_id, const Con
 {
     nlohmann::json data;
     StampContainerContext(data, container_id, ctx);
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildFimFileDbsyncRow(const FileBaselineRow& row)
@@ -440,7 +447,7 @@ std::string BuildFimFileDbsyncRow(const FileBaselineRow& row)
     data["hash_sha1"]   = row.hash_sha1;
     data["hash_sha256"] = row.hash_sha256;
     // checksum column intentionally omitted — caller computes and inserts it.
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildProcessDbsyncRow(const ProcessBaselineRow& row)
@@ -456,7 +463,7 @@ std::string BuildProcessDbsyncRow(const ProcessBaselineRow& row)
     data["args"]         = row.args;
     data["args_count"]   = row.args_count;
     data["start"]        = row.start;
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildPortDbsyncRow(const PortBaselineRow& row)
@@ -471,33 +478,55 @@ std::string BuildPortDbsyncRow(const PortBaselineRow& row)
     data["interface_state"]   = row.interface_state;
     data["process_pid"]       = row.process_pid;
     data["process_name"]      = row.process_name;
-    return data.dump();
+    return DumpRow(data);
 }
+
+namespace {
+
+std::string JoinNames(const std::vector<std::string>& names)
+{
+    std::string joined;
+    for (const auto& name : names) {
+        if (!joined.empty()) joined += ',';
+        joined += name;
+    }
+    return joined;
+}
+
+/// The host's signed id: the 32-bit uid_t/gid_t read as int32_t.
+int32_t SignedId(int64_t id)
+{
+    return static_cast<int32_t>(static_cast<uint32_t>(id));
+}
+
+} // namespace
 
 std::string BuildUserDbsyncRow(const UserBaselineRow& row)
 {
     auto data = DbsyncRowBase(row.container_id);
-    data["user_name"]      = row.name;
-    data["user_id"]        = row.uid;
-    data["user_group_id"]  = row.gid;
-    data["user_full_name"] = row.description;
-    data["user_home"]      = row.home;
-    data["user_shell"]     = row.shell;
-    return data.dump();
+    data["user_name"]            = row.name;
+    data["user_id"]              = row.uid;
+    data["user_uid_signed"]      = SignedId(row.uid);
+    data["user_group_id"]        = row.gid;
+    data["user_group_id_signed"] = SignedId(row.gid);
+    data["user_groups"]          = JoinNames(row.groups);
+    data["user_full_name"]       = row.description;
+    data["user_home"]            = row.home;
+    data["user_shell"]           = row.shell;
+    data["user_is_hidden"]       = 0;
+    data["user_is_remote"]       = 0;
+    return DumpRow(data);
 }
 
 std::string BuildGroupDbsyncRow(const GroupBaselineRow& row)
 {
     auto data = DbsyncRowBase(row.container_id);
-    data["group_name"] = row.name;
-    data["group_id"]   = row.gid;
-    std::string users;
-    for (const auto& member : row.members) {
-        if (!users.empty()) users += ',';
-        users += member;
-    }
-    data["group_users"] = users;
-    return data.dump();
+    data["group_name"]      = row.name;
+    data["group_id"]        = row.gid;
+    data["group_id_signed"] = SignedId(row.gid);
+    data["group_is_hidden"] = 0;
+    data["group_users"]     = JoinNames(row.members);
+    return DumpRow(data);
 }
 
 std::string BuildPackageDbsyncRow(const PackageBaselineRow& row)
@@ -514,7 +543,7 @@ std::string BuildPackageDbsyncRow(const PackageBaselineRow& row)
     data["source"]       = row.source;
     data["type"]         = row.format;
     data["path"]         = ""; // PK member — must be present, container packages carry no path.
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildOsDbsyncRow(const OsBaselineRow& row)
@@ -527,7 +556,7 @@ std::string BuildOsDbsyncRow(const OsBaselineRow& row)
     data["os_platform"]       = row.platform;
     data["os_type"]           = "linux";
     data["os_kernel_release"] = row.kernel;
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildInterfaceDbsyncRow(const InterfaceBaselineRow& row)
@@ -547,7 +576,7 @@ std::string BuildInterfaceDbsyncRow(const InterfaceBaselineRow& row)
     data["host_network_egress_packages"]  = static_cast<int64_t>(row.tx_packets);
     data["host_network_egress_errors"]    = static_cast<int64_t>(row.tx_errors);
     data["host_network_egress_drops"]     = static_cast<int64_t>(row.tx_dropped);
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildNetworkAddressDbsyncRow(const NetworkAddressBaselineRow& row)
@@ -560,7 +589,7 @@ std::string BuildNetworkAddressDbsyncRow(const NetworkAddressBaselineRow& row)
     data["network_ip"]        = row.address;
     data["network_netmask"]   = row.netmask;
     data["network_broadcast"] = row.broadcast;
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildProtocolDbsyncRow(const ProtocolBaselineRow& row)
@@ -571,7 +600,7 @@ std::string BuildProtocolDbsyncRow(const ProtocolBaselineRow& row)
     data["network_gateway"] = row.gateway;
     // network_dhcp omitted: scanner only ever knows "unknown" for a container rootfs.
     data["network_metric"]  = std::to_string(row.metric);
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildServiceDbsyncRow(const ServiceBaselineRow& row)
@@ -585,7 +614,7 @@ std::string BuildServiceDbsyncRow(const ServiceBaselineRow& row)
     data["service_type"]        = row.type;
     data["process_executable"]  = row.executable;
     data["file_path"]           = row.file_path; // PK member.
-    return data.dump();
+    return DumpRow(data);
 }
 
 std::string BuildHardwareDbsyncRow(const HardwareBaselineRow& row)
@@ -600,7 +629,7 @@ std::string BuildHardwareDbsyncRow(const HardwareBaselineRow& row)
     data["memory_total"]  = row.memory_total;
     data["memory_free"]   = row.memory_free;
     data["memory_used"]   = row.memory_used;
-    return data.dump();
+    return DumpRow(data);
 }
 
 } // namespace wazuh::container_baseline

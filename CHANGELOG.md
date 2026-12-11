@@ -51,6 +51,7 @@
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Detected new containers as soon as the container runtime reports them instead of waiting for the next scheduled check. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Refreshed container inventory when a container appears or is removed rather than only on its scan interval. |
 | [#41697](https://github.com/wazuh/wazuh/issues/41697) | Refreshed container inventory within seconds when a package is installed or removed inside a container. |
+| [#41698](https://github.com/wazuh/wazuh/issues/41698) | Refreshed container inventory within seconds when a user, a group or the operating system record changes inside a container. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Inventoried only the containers that changed between full scans instead of every container each time. |
 | [#37203](https://github.com/wazuh/wazuh/issues/37203) | Reported when a host's legacy cgroup layout leaves container security unable to identify containers, which previously failed silently. |
 | [#37203](https://github.com/wazuh/wazuh/issues/37203) | Added container inventory on hosts using the legacy cgroup layout, such as RHEL 8. |
