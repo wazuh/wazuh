@@ -500,7 +500,7 @@ void test_MergeAppendFile_diff_ftell(void **state) {
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 1);
 
-    will_return(__wrap_fwrite, 0);
+    will_return(__wrap_fwrite, 1);
 
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 0);
@@ -540,7 +540,7 @@ void test_MergeAppendFile_success(void **state) {
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 1);
 
-    will_return(__wrap_fwrite, 0);
+    will_return(__wrap_fwrite, 1);
 
     will_return(__wrap_fread, "test.txt");
     will_return(__wrap_fread, 0);
@@ -552,6 +552,29 @@ void test_MergeAppendFile_success(void **state) {
 
     ret = MergeAppendFile(finalfp, file, path_offset);
     assert_int_equal(ret, 1);
+}
+
+void test_MergeAppendFile_write_failure(void **state) {
+    FILE *finalfp = (FILE *)5;
+    const char *file = "/test/shared/default/test.txt";
+
+    expect_string(__wrap_fopen, path, file);
+    expect_string(__wrap_fopen, mode, "r");
+    will_return(__wrap_fopen, (FILE *)6);
+    will_return(__wrap_fseek, 0);
+    will_return(__wrap_ftell, 8);
+    expect_value(__wrap_fprintf, __stream, finalfp);
+    expect_string(__wrap_fprintf, formatted_msg, "!8 test.txt\n");
+    will_return(__wrap_fprintf, 12);
+    will_return(__wrap_fseek, 0);
+    will_return(__wrap_fread, "test.txt");
+    will_return(__wrap_fread, 8);
+    will_return(__wrap_fwrite, 0);
+    expect_value(__wrap_fclose, _File, (FILE *)6);
+    will_return(__wrap_fclose, 0);
+    expect_string(__wrap__merror, formatted_msg, "Unable to write file '/test/shared/default/test.txt' to the merged file.");
+
+    assert_int_equal(MergeAppendFile(finalfp, file, strlen("/test/shared/default/")), 0);
 }
 
 #endif
@@ -3777,6 +3800,7 @@ int main(void) {
         cmocka_unit_test(test_MergeAppendFile_fseek2_fail),
         cmocka_unit_test(test_MergeAppendFile_diff_ftell),
         cmocka_unit_test(test_MergeAppendFile_success),
+        cmocka_unit_test(test_MergeAppendFile_write_failure),
 #endif
         // w_compress_gzfile
         cmocka_unit_test_setup_teardown(test_w_compress_gzfile_open_fail, setup_compress_gzfile, teardown_compress_gzfile),
