@@ -1168,6 +1168,9 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_packages = packages;
     m_ports = ports;
     m_portsAll = portsAll;
+#if defined(__linux__)
+    cbaseline_set_ports_all(portsAll ? 1 : 0);
+#endif
     m_processes = processes;
     m_hotfixes = hotfixes;
     m_notify = notifyOnFirstScan;

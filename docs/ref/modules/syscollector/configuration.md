@@ -100,7 +100,7 @@ Collect open network ports.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Accepts optional `all` attribute: `<ports all="yes">` scans all ports, `<ports all="no">` scans only listening ports
+- **Note:** Accepts optional `all` attribute: `<ports all="yes">` scans all ports, `<ports all="no">` scans only listening ports. It also applies to containers, see [Container Inventory](#container-inventory).
 
 #### processes
 
@@ -170,6 +170,15 @@ A container's users and groups are read from its own `/etc/passwd` and
 include those whose primary group it is, and a user's groups start with its
 primary group. Accounts from a directory service (LDAP, SSSD) configured inside
 the container are not included.
+
+A container's ports are its listening sockets: TCP sockets in the listening
+state, and UDP sockets that are bound but not connected, on a port below the
+container's ephemeral range (`net.ipv4.ip_local_port_range` in the container's
+network namespace, or 32768 when it cannot be read). Connections and the
+sockets a client uses to send, such as a DNS lookup, are not reported, and
+neither is a UDP server on a port inside the ephemeral range or one that
+connects its socket to a single peer. With `<ports all="yes">` in the
+`<wodle name="syscollector">` block, every socket is reported.
 
 A container is inventoried on the `interval` below, and as soon as the Container
 Instances module reports it added, changed or removed.

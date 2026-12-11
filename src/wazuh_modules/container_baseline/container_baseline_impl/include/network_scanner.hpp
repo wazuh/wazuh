@@ -48,6 +48,10 @@ struct PortBaselineRow : ContainerScoped
 ///     is exclusive to this container (the Docker default), unattributed
 ///     sockets are still emitted, since they can only belong here.
 ///
+/// Only listening sockets are kept (IsListeningRow()) unless
+/// SetReportAllContainerSockets(true): connections and client sockets come and
+/// go with traffic and say nothing about what the container exposes.
+///
 /// @param container_id CRI container id, stamped onto every row.
 /// @param pids Live PIDs of this container (from PidIndex::pidsFor()).
 /// @param scope Namespace scoping for this container (DetectContainerScope()).
@@ -58,6 +62,20 @@ std::vector<PortBaselineRow> ScanContainerNetwork(const std::string&        cont
                                                    const std::vector<pid_t>& pids,
                                                    const ContainerScope&     scope,
                                                    bool                      netns_shared);
+
+/// @brief Make every later ScanContainerNetwork() report all sockets
+/// (`<ports all="yes">`) rather than only listening ones.
+void SetReportAllContainerSockets(bool all);
+
+/// @brief True for a socket a container's port inventory keeps: TCP in LISTEN,
+/// or unconnected UDP on a port below `ephemeral_low`. UDP servers bind fixed
+/// ports; clients are given one from the ephemeral range.
+/// Exposed for unit testing.
+[[nodiscard]] bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low);
+
+/// @brief The lower bound of an ip_local_port_range value ("32768\t60999"), or
+/// `fallback` when it does not parse. Exposed for unit testing.
+[[nodiscard]] int64_t ParseEphemeralPortLow(const std::string& range, int64_t fallback);
 
 /// @brief Decode a /proc/net/{tcp,udp} "AABBCCDD:PPPP" hex address into a
 /// dotted-decimal (or colon-hex for v6) address string and a host-order port.
