@@ -365,6 +365,20 @@ namespace
                 ignored();
                 return 0;
             }
+            if (error == EPERM || error == EOPNOTSUPP)
+            {
+                // A file system without hard links (some network volumes). Nothing was changed; the same result can
+                // be reached by hand, since -o creates its file without a link and a rename needs none either.
+                std::error_code ec;
+                const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+                const std::string cli = ec ? std::string {"wazuh-manager-conf"} : self.string();
+                return reportFailure(yml.string() + ": " + std::strerror(error) + ": the file system of " +
+                                     dir.string() +
+                                     " may not support hard links, which this step needs; nothing was changed. "
+                                     "Convert by hand with '" +
+                                     cli + " -f " + conf.string() + " migrate-to-yml -o " + yml.string() +
+                                     "', then rename " + conf.string() + " to " + backup.string());
+            }
             return reportFailure(yml.string() + ": " + std::strerror(error));
         }
         ::unlink(temp.c_str());
