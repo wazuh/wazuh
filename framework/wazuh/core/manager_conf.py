@@ -229,9 +229,21 @@ def _yaml_quoted(value: str) -> str:
 _MIN_COPY_LENGTH = 8
 
 
+def _value_at(document, pointer: str):
+    """The value at JSON pointer `pointer` in `document`, or None when there is none."""
+    for token in pointer.split('/')[1:]:
+        token = token.replace('~1', '/').replace('~0', '~')
+        if not isinstance(document, dict) or token not in document:
+            return None
+        document = document[token]
+    return document
+
+
 def mask_secrets(text: str, pointers: list, mask: str) -> str:
     """Replace each secret of `text` with `mask`: the value at its pointer, by its located range, and then every other
-    copy of that value, comments included (comments are not values, so no range covers them).
+    copy of that value, comments included (comments are not values, so no range covers them). A copy is the value the
+    text parses to, not its writing (a block scalar, escapes); a text that does not validate gives no parsed value, and
+    the writing, unquoted, stands in for it.
 
     Parameters
     ----------
@@ -252,13 +264,20 @@ def mask_secrets(text: str, pointers: list, mask: str) -> str:
     str
         The text with every copy of each secret replaced; nothing else changes.
     """
+    located_values = locate_values(text, pointers)
+    try:
+        document = load_manager_conf_text(text) if located_values else None
+    except WazuhError:
+        document = None
     data = text.encode('utf-8')
     quoted_mask = _yaml_quoted(mask).encode('utf-8')
     copies = set()
-    for located in sorted(locate_values(text, pointers), key=lambda item: item['begin'], reverse=True):
-        value = data[located['begin']:located['end']].decode('utf-8')
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
-            value = value[1:-1]
+    for located in sorted(located_values, key=lambda item: item['begin'], reverse=True):
+        value = _value_at(document, located['pointer'])
+        if not isinstance(value, str):
+            value = data[located['begin']:located['end']].decode('utf-8')
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                value = value[1:-1]
         copies.add(value)
         data = data[:located['begin']] + quoted_mask + data[located['end']:]
     masked = data.decode('utf-8')

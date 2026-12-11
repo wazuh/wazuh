@@ -183,6 +183,18 @@ def test_mask_secrets_masks_the_value_and_every_copy(real_cli, written):
 
 
 @_needs_cli
+@pytest.mark.parametrize('written', [f'|-\n    {_KEY}', f'"\\x{ord(_KEY[0]):02X}{_KEY[1:]}"'])
+def test_mask_secrets_masks_the_copies_of_the_value_not_of_its_writing(real_cli, written):
+    """A key written as a block scalar or with escapes: its copies are those of the value it parses to."""
+    indexer = 'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n'
+    text = f'cluster:\n  # previous key: {_KEY}\n  key: {written}\n  port: 1516\n' + indexer
+
+    masked = manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
+
+    assert masked == 'cluster:\n  # previous key: *****\n  key: "*****"\n  port: 1516\n' + indexer
+
+
+@_needs_cli
 def test_mask_secrets_flow_style(real_cli):
     masked = manager_conf.mask_secrets(f'cluster: {{name: "wazuh", key: "{_KEY}"}}\n', ['/cluster/key'], '*****')
 
