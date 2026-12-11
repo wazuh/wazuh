@@ -521,6 +521,41 @@ ls /var/wazuh-manager/packages_files/manager_upgrade_preserve/
 sudo rm -rf /var/wazuh-manager/packages_files/manager_upgrade_preserve
 ```
 
+### Remote upgrade aborted: no trust anchor
+
+A remote (WPK) upgrade of an agent that already runs 5.x reports `upgrade_result` `2`, the agent keeps running its current version, and `logs/upgrade.log` (`upgrade\upgrade.log` on Windows) has this line (on Linux and macOS, the lines of the agent reload that reports the result follow it):
+
+```console
+# Linux and macOS
+Upgrade failed. The system trust store does not verify the manager's certificate at <address>:<port>, and no trust anchor is present at ./etc/certs/root-ca.pem. Place the manager's CA there and retry, or configure <certificate_authorities> explicitly; interrupting upgrade.
+
+# Windows
+Upgrade failed: the system trust store does not verify the manager's certificate at <address>:<port>, and no trust anchor is present at C:\Program Files (x86)\ossec-agent\certs\root-ca.pem. Place the manager's CA there and retry, or configure <certificate_authorities> explicitly; interrupting upgrade.
+```
+
+On Linux, when a CA delivered by an earlier upgrade is still waiting in `var/incoming` because `openssl` was missing, the advice at the end of the line points to the `No trust anchor` line above it instead.
+
+The agent has no `<verification_mode>` and no trust anchor, so it runs unverified and logs `(4129)` (or `(4126)`) in `ossec.log`. That is the state an agent is left in when it reached 5.0 through a package or MSI upgrade, which supplies no CA (see [Package upgrade on the host](../guide/migration/upgrade-4x-to-5x.md#package-upgrade-on-the-host)), or through a remote upgrade whose delivered CA could not be installed. The installer checks that the upgraded agent can verify the manager: with no anchor it falls back to the host's trust store and aborts unless that store verifies the manager's certificate, which it does not for the manager's default self-signed one. A 4.x agent in the same state is let through on Linux and Windows; a 5.x agent is not, on any platform.
+
+Retrying the upgrade alone does not help: the manager delivers its CA only when upgrading a 4.x agent. Install the anchor with [`wazuh-agent-auth --certs-only`](modules/client/README.md#enrolling-or-re-pointing-an-agent), which keeps the agent's id, then retry the upgrade:
+
+1. On the master, mint a token. `--no-credential` is enough, since the token is only used to fetch and pin the CA. It must name the address, port and prefix the agent already dials, or `--certs-only` re-points the agent's `<manager><endpoint>` to the token's: use the host from the agent's `<endpoint>` (or `<address>`) as `--address`, and add `--port` and `--prefix` when the agent reaches the manager through something other than the master's own `remote.https` port and prefix, such as a load balancer:
+   ```bash
+   sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --address <host> [--port <port>] [--prefix <prefix>] --no-credential --ttl 1h > token
+   ```
+2. Copy the token to the agent and install the anchor with the agent stopped. On Linux:
+   ```bash
+   sudo systemctl stop wazuh-agent
+   sudo /var/ossec/bin/wazuh-agent-auth --token-file token --certs-only
+   sudo systemctl start wazuh-agent
+   ```
+   For Windows and macOS, see the commands under "The agent cannot verify the manager" in [What the upgrade does to the agent's credentials](../guide/migration/manager-4x-to-5x.md#what-the-upgrade-does-to-the-agents-credentials).
+3. Confirm that `etc/certs/root-ca.pem` exists, that `ossec.log` no longer logs `(4129)` or `(4126)`, and that the agent still connects to the same manager. The same procedure, for an agent left with `(4126)`, is in [When the CA cannot be validated on the agent](../guide/migration/remote-agent-upgrade.md#when-the-ca-cannot-be-validated-on-the-agent).
+
+With the anchor in place, the next remote upgrade proceeds and the agent comes up verifying with `full`. If running unverified is intended, setting `<verification_mode>none</verification_mode>` in the agent's `<ssl>` block also lets the upgrade proceed.
+
+On Windows hosts that cannot negotiate TLS 1.3 through SChannel (older than Windows 11 and Windows Server 2022, unless enabled), or that run PowerShell 2.0, the installer cannot run the trust store check at all and logs `Certificate trust check not possible` or `Certificate trust check failed` before the same abort, even when the manager's CA is in the Windows store. Install the anchor as above.
+
 ### Agent issues
 
 **Issue: Agent fails to start after upgrade**
