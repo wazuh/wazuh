@@ -23,3 +23,30 @@ TEST(ImageSourceFiles, TheRpmWriteAheadLogsAreListedAsWal)
 
     EXPECT_EQ(wal, 2u);
 }
+
+TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
+{
+    using wazuh::container_baseline::IMAGE_SOURCE_OS;
+    using wazuh::container_baseline::IMAGE_SOURCE_PACKAGES;
+    using wazuh::container_baseline::IMAGE_SOURCE_USERS;
+
+    std::size_t count = 0;
+    const auto* files = ImageSourceFiles(count);
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        const std::string path {files[i].path};
+        unsigned expected = IMAGE_SOURCE_PACKAGES;
+
+        if (path == "/etc/passwd" || path == "/etc/group")
+        {
+            expected = IMAGE_SOURCE_USERS;
+        }
+        else if (path == "/etc/os-release" || path == "/usr/lib/os-release")
+        {
+            expected = IMAGE_SOURCE_OS;
+        }
+
+        EXPECT_EQ(files[i].classes, expected) << path;
+    }
+}

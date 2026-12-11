@@ -2,6 +2,8 @@
 
 #include <charconv>
 #include <fstream>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -112,6 +114,44 @@ std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid)
 std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid)
 {
     return ScanRootfsAccountFile<GroupBaselineRow>(pid, "/etc/group", ParseGroupLine);
+}
+
+void ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups)
+{
+    // Every entry counts, the dropped duplicates included.
+    std::map<std::string, std::set<int64_t>> listedIn;
+    std::map<int64_t, std::set<std::string>> membersOf;
+    for (const auto& group : groups) {
+        for (const auto& member : group.members) {
+            listedIn[member].insert(group.gid);
+            membersOf[group.gid].insert(member);
+        }
+    }
+    for (const auto& user : users) membersOf[user.gid].insert(user.name);
+
+    std::map<int64_t, std::string> nameOf;
+    std::vector<GroupBaselineRow> unique;
+    for (auto& group : groups) {
+        if (nameOf.emplace(group.gid, group.name).second) {
+            const auto& members = membersOf[group.gid];
+            group.members.assign(members.begin(), members.end());
+            unique.push_back(std::move(group));
+        }
+    }
+    groups = std::move(unique);
+
+    for (auto& user : users) {
+        std::set<int64_t> others;
+        if (const auto listed = listedIn.find(user.name); listed != listedIn.end()) others = listed->second;
+        others.erase(user.gid);
+
+        user.groups.clear();
+        const auto addName = [&](int64_t gid) {
+            if (const auto name = nameOf.find(gid); name != nameOf.end()) user.groups.push_back(name->second);
+        };
+        addName(user.gid);
+        for (const auto gid : others) addName(gid);
+    }
 }
 
 } // namespace wazuh::container_baseline

@@ -510,6 +510,47 @@ TEST(BaselineOrchestrator, DiscoveryIsInvokedExactlyOncePerRun)
     EXPECT_EQ(calls, 1);
 }
 
+TEST(BaselineOrchestrator, AMaskWalksOnlyItsTables)
+{
+    using wazuh::container_baseline::SCAN_ACCOUNTS;
+    using wazuh::container_baseline::SCAN_OS;
+    using wazuh::container_baseline::SCAN_PROCESSES;
+
+    Recorder rec;
+    const auto discover = []() -> std::vector<ContainerIdentity>
+    {
+        return {MakeIdentity("c1", "sha256:mask"), MakeIdentity("c2", "sha256:mask")};
+    };
+
+    const auto self = ::getpid();
+    const auto pids = PidIndex::FromMap({{"c1", {self}}, {"c2", {self}}});
+    const std::map<std::string, unsigned> classes {{"c1", SCAN_ACCOUNTS}, {"c2", SCAN_PROCESSES | SCAN_OS}};
+
+    const int baselined = RunSyscollectorDbsyncBaselineFrom(discover, pids, rec.rowSink(), rec.statusSink(), {},
+                                                            [&classes](const std::string& id) { return classes.at(id); });
+
+    EXPECT_EQ(baselined, 2);
+    EXPECT_TRUE(rec.rowsAreContiguousPerContainer());
+    ASSERT_EQ(rec.statuses.size(), 2U) << "one status per container, whatever it walked";
+
+    std::size_t users = 0;
+
+    for (const auto& row : rec.rows)
+    {
+        if (row.container_id == "c1")
+        {
+            EXPECT_TRUE(row.table == "dbsync_users" || row.table == "dbsync_groups") << row.table;
+            users += row.table == "dbsync_users" ? 1 : 0;
+        }
+        else
+        {
+            EXPECT_TRUE(row.table == "dbsync_processes" || row.table == "dbsync_osinfo") << row.table;
+        }
+    }
+
+    EXPECT_GT(users, 0U) << "the accounts mask still reads /etc/passwd";
+}
+
 TEST(BaselineOrchestrator, DeadPidsInTheSnapshotDoNotBlockAScannableContainer)
 {
     // The PID index is a point-in-time snapshot, so by scan time some entries

@@ -1,4 +1,5 @@
 #include "image_content_cache.hpp"
+#include "image_source_files.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -139,14 +140,14 @@ TEST(ImageContentCache, RetainedEntriesAreBounded)
     // A node that deploys a new image tag every few minutes would otherwise
     // accumulate an entry per digest for the life of the process, each holding
     // every user, group and package row of an image.
-    for (std::size_t i = 0; i < ImageContentCache::MAX_DIGESTS + 10; ++i)
+    for (std::size_t i = 0; i < ImageContentCache::MAX_ENTRIES + 10; ++i)
     {
         ImageContentCache::Entry entry;
         entry.fingerprint = "fp";
         cache.store("sha256:" + std::to_string(i), std::move(entry));
     }
 
-    EXPECT_LE(cache.size(), ImageContentCache::MAX_DIGESTS);
+    EXPECT_LE(cache.size(), ImageContentCache::MAX_ENTRIES);
 }
 
 TEST(ImageContentCache, EvictionDropsTheLeastRecentlyUsedNotTheOldest)
@@ -160,7 +161,7 @@ TEST(ImageContentCache, EvictionDropsTheLeastRecentlyUsedNotTheOldest)
     // Keep using it while other digests arrive. An image that is still running
     // must stay resident however long ago it was first seen — evicting by
     // insertion order would throw out exactly the images being scanned.
-    for (std::size_t i = 0; i < ImageContentCache::MAX_DIGESTS; ++i)
+    for (std::size_t i = 0; i < ImageContentCache::MAX_ENTRIES; ++i)
     {
         EXPECT_NE(nullptr, cache.find("sha256:kept", "fp")) << "evicted at i=" << i;
 
@@ -187,7 +188,7 @@ TEST(ImageContentCache, ABorrowedEntrySurvivesEvictionOfItsDigest)
     const auto borrowed = cache.find("sha256:doomed", "fp");
     ASSERT_NE(nullptr, borrowed);
 
-    for (std::size_t i = 0; i < ImageContentCache::MAX_DIGESTS + 5; ++i)
+    for (std::size_t i = 0; i < ImageContentCache::MAX_ENTRIES + 5; ++i)
     {
         ImageContentCache::Entry filler;
         filler.fingerprint = "fp";
@@ -358,4 +359,91 @@ TEST(FingerprintImageSources, ASymlinkedSourceFollowsItsTarget)
     root.write("etc/os-release.real", "ID=b");
     root.setMtime("etc/os-release.real", 200);
     EXPECT_NE(before, root.fingerprint());
+}
+
+TEST(FingerprintImageSources, EachPartCoversOnlyItsFiles)
+{
+    using wazuh::container_baseline::IMAGE_SOURCE_PACKAGES;
+    using wazuh::container_baseline::IMAGE_SOURCE_USERS;
+
+    TempRootfs root;
+    root.write("etc/passwd", "root:x:0:0::/root:/bin/sh");
+    root.write("var/lib/dpkg/status", "Package: a");
+    root.setMtime("var/lib/dpkg/status", 100);
+    const auto accounts = FingerprintImageSourcesAt(root.at(""), IMAGE_SOURCE_USERS);
+    const auto packages = FingerprintImageSourcesAt(root.at(""), IMAGE_SOURCE_PACKAGES);
+
+    root.write("var/lib/dpkg/status", "Package: b");
+    root.setMtime("var/lib/dpkg/status", 200);
+    EXPECT_EQ(accounts, FingerprintImageSourcesAt(root.at(""), IMAGE_SOURCE_USERS));
+    EXPECT_NE(packages, FingerprintImageSourcesAt(root.at(""), IMAGE_SOURCE_PACKAGES));
+}
+
+namespace {
+
+using wazuh::container_baseline::FindOrScanImagePart;
+using wazuh::container_baseline::ImagePart;
+
+// FindOrScanImagePart() over `root`, counting the scans it makes.
+std::shared_ptr<const ImageContentCache::Entry> FindOrScan(ImageContentCache& cache, const std::string& digest,
+                                                            ImagePart part, const TempRootfs& root, int& scans)
+{
+    return FindOrScanImagePart(cache, digest, part, root.at(""), [&scans](ImageContentCache::Entry& entry)
+    {
+        ++scans;
+        entry.users.resize(1);
+    });
+}
+
+} // namespace
+
+TEST(FindOrScanImagePart, ScansOnceThenServesTheCache)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("etc/passwd", "root:x:0:0::/root:/bin/sh");
+    root.setMtime("etc/passwd", 100);
+    int scans = 0;
+
+    ASSERT_TRUE(FindOrScan(cache, "sha256:a", ImagePart::accounts, root, scans));
+    EXPECT_EQ(FindOrScan(cache, "sha256:a", ImagePart::accounts, root, scans)->users.size(), 1U);
+    EXPECT_EQ(scans, 1);
+
+    root.write("etc/passwd", "root:x:0:0::/root:/bin/sh\napp:x:1001:0::/:/bin/sh");
+    root.setMtime("etc/passwd", 200);
+    static_cast<void>(FindOrScan(cache, "sha256:a", ImagePart::accounts, root, scans));
+    EXPECT_EQ(scans, 2) << "an edited /etc/passwd is read again";
+}
+
+TEST(FindOrScanImagePart, PartsAreCachedSeparately)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("etc/passwd", "root:x:0:0::/root:/bin/sh");
+    root.write("var/lib/dpkg/status", "Package: a");
+    root.setMtime("var/lib/dpkg/status", 100);
+    int scans = 0;
+
+    static_cast<void>(FindOrScan(cache, "sha256:a", ImagePart::accounts, root, scans));
+    static_cast<void>(FindOrScan(cache, "sha256:a", ImagePart::packages, root, scans));
+    EXPECT_EQ(scans, 2);
+
+    root.write("var/lib/dpkg/status", "Package: b");
+    root.setMtime("var/lib/dpkg/status", 200);
+    static_cast<void>(FindOrScan(cache, "sha256:a", ImagePart::accounts, root, scans));
+    EXPECT_EQ(scans, 2) << "a package change does not re-read the accounts";
+    static_cast<void>(FindOrScan(cache, "sha256:a", ImagePart::packages, root, scans));
+    EXPECT_EQ(scans, 3);
+}
+
+TEST(FindOrScanImagePart, AnEmptyDigestScansEveryTime)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    int scans = 0;
+
+    ASSERT_TRUE(FindOrScan(cache, "", ImagePart::os, root, scans));
+    ASSERT_TRUE(FindOrScan(cache, "", ImagePart::os, root, scans));
+    EXPECT_EQ(scans, 2);
+    EXPECT_EQ(cache.size(), 0U);
 }
