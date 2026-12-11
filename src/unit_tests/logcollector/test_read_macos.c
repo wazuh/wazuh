@@ -327,7 +327,7 @@ void test_w_macos_is_log_header_false(void ** state) {
     os_free(buffer);
 }
 
-void test_w_macos_is_log_header_first_event_in_streak_logs_resumed(void ** state) {
+void test_w_macos_is_log_header_first_event_keeps_streak(void ** state) {
 
     char * buffer = NULL;
     os_strdup("test", buffer);
@@ -337,13 +337,12 @@ void test_w_macos_is_log_header_first_event_in_streak_logs_resumed(void ** state
 
     will_return(__wrap_w_expression_match, true);
     expect_value(__wrap_w_macos_set_is_valid_data, is_valid, true);
-    expect_string(__wrap__minfo, formatted_msg, "(9206): macOS 'log' process running again, collection resumed.");
 
     assert_false(w_macos_is_log_header(&macos_log_cfg, buffer));
 
     assert_true(macos_log_cfg.is_header_processed);
-    /* The streak ends, so the next restart is informed as usual */
-    assert_false(macos_log_cfg.restart_streak);
+    /* Only a healthy run ends the streak, see w_macos_log_check_resumed */
+    assert_true(macos_log_cfg.restart_streak);
 
     os_free(buffer);
 }
@@ -2481,7 +2480,7 @@ int main(void) {
         cmocka_unit_test(test_w_macos_log_get_last_valid_line_str_with_three_new_lines_not_end),
         // Test w_macos_is_log_header
         cmocka_unit_test(test_w_macos_is_log_header_false),
-        cmocka_unit_test(test_w_macos_is_log_header_first_event_in_streak_logs_resumed),
+        cmocka_unit_test(test_w_macos_is_log_header_first_event_keeps_streak),
         cmocka_unit_test(test_w_macos_is_log_header_first_event_without_streak_logs_nothing),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_after_exec),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_colon),

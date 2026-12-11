@@ -572,11 +572,6 @@ STATIC bool w_macos_is_log_header(w_macos_log_config_t * macos_log_cfg, char * b
                                  : w_expression_match(macos_log_cfg->log_start_regex, buffer, NULL, NULL)) {
         macos_log_cfg->is_header_processed = true;
         macos_log_cfg->log_error = false;
-        /* The first event after a restart in a failure streak ends it */
-        if (macos_log_cfg->restart_streak) {
-            macos_log_cfg->restart_streak = false;
-            minfo(LOGCOLLECTOR_MACOS_LOG_RESUMED);
-        }
         w_macos_set_is_valid_data(true);
         retval = false;
     }

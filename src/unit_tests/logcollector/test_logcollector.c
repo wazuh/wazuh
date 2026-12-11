@@ -58,6 +58,7 @@ extern w_macos_log_vault_t macos_log_vault;
 extern w_macos_log_procceses_t * macos_processes;
 extern pthread_mutex_t macos_release_mutex;
 void w_macos_log_try_restart(logreader * lf);
+void w_macos_log_check_resumed(logreader * lf);
 static wfd_t * stream_backup;
 static wfd_t * show_backup;
 
@@ -3144,6 +3145,11 @@ static int teardown_macos_shutdown(void ** state) {
     return 0;
 }
 
+static int teardown_process_macos_shutdown(void ** state) {
+    teardown_macos_shutdown(state);
+    return teardown_process(state);
+}
+
 void __wrap_w_macos_restart_log_env(logreader * lf) {
     function_called();
     /* `log` is started with the release mutex held */
@@ -3210,6 +3216,34 @@ void test_w_macos_log_reader_stops_with_process_when_not_restartable(void ** sta
 
     assert_null(w_macos_log_reader(NULL));
     assert_int_equal(macos_reader_reads, 2);
+}
+
+void test_w_macos_log_reader_logs_resumed_after_healthy_run(void ** state) {
+    logreader * files = *state;
+
+    /* `log` has run for MACOS_LOG_HEALTHY_RUN_S inside a failure streak: the read that follows ends the streak */
+    files[1].macos_log->restart_streak = true;
+    files[1].macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S;
+    expect_macos_log_reader_loops(3);
+    expect_string(__wrap__minfo, formatted_msg, "(9206): macOS 'log' process running again, collection resumed.");
+
+    assert_null(w_macos_log_reader(NULL));
+    assert_int_equal(macos_reader_reads, 2);
+    assert_false(files[1].macos_log->restart_streak);
+}
+
+void test_w_macos_log_reader_no_resumed_when_log_died_in_read(void ** state) {
+    logreader * files = *state;
+
+    /* The first read finds `log` dead: no resumed line for it, whatever its run time */
+    macos_reader_reads = 1;
+    files[1].macos_log->restart_streak = true;
+    files[1].macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S;
+    expect_macos_log_reader_loops(2);
+
+    assert_null(w_macos_log_reader(NULL));
+    assert_int_equal(macos_reader_reads, 2);
+    assert_true(files[1].macos_log->restart_streak);
 }
 
 void test_w_macos_log_reader_restarts_dead_process(void ** state) {
@@ -3435,12 +3469,32 @@ void test_w_macos_log_try_restart_releases_processes_when_shutdown_during_restar
     assert_null(macos_processes->stream.wfd);
 }
 
-void test_w_macos_log_try_restart_log_error_is_not_restarted(void ** state) {
+void test_w_macos_log_try_restart_log_error_is_restarted_once(void ** state) {
     logreader lf;
     w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
 
     macos_log->restartable = true;
     macos_log->log_error = true;
+    macos_log->started_at = macos_reader_now - 2;
+    expect_string(__wrap__minfo, formatted_msg, "(9205): Restarting macOS 'log' process in 5 seconds.");
+
+    w_macos_log_try_restart(&lf);
+
+    /* The error may be transient, so `log` gets one more try */
+    assert_true(macos_log->restartable);
+    assert_true(macos_log->error_restarted);
+    assert_false(macos_log->log_error);
+    assert_int_equal(macos_log->next_restart, macos_reader_now + MACOS_LOG_RESTART_MIN_DELAY_S);
+}
+
+void test_w_macos_log_try_restart_log_error_twice_is_not_restarted(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->restartable = true;
+    macos_log->log_error = true;
+    macos_log->error_restarted = true;
+    macos_log->restart_delay = MACOS_LOG_RESTART_MIN_DELAY_S;
     macos_log->started_at = macos_reader_now - 2;
     expect_string(__wrap__mwarn, formatted_msg, "(8024): macOS 'log' process stopped after reporting an error and "
                   "will not be restarted. Check the 'log:' error above and the <query> option of the 'macos' localfile.");
@@ -3452,12 +3506,30 @@ void test_w_macos_log_try_restart_log_error_is_not_restarted(void ** state) {
     assert_int_equal(macos_log->state, LOG_NOT_RUNNING);
 }
 
+void test_w_macos_log_try_restart_death_without_error_clears_error_restart(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->restartable = true;
+    macos_log->error_restarted = true;
+    macos_log->restart_delay = MACOS_LOG_RESTART_MIN_DELAY_S;
+    macos_log->started_at = macos_reader_now - 2;
+    expect_string(__wrap__mdebug1, formatted_msg, "(9205): Restarting macOS 'log' process in 10 seconds.");
+
+    w_macos_log_try_restart(&lf);
+
+    /* The restarted `log` died without an error line, so a later error starts the count again */
+    assert_true(macos_log->restartable);
+    assert_false(macos_log->error_restarted);
+}
+
 void test_w_macos_log_try_restart_log_error_after_healthy_run_is_restarted(void ** state) {
     logreader lf;
     w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
 
     macos_log->restartable = true;
     macos_log->log_error = true;
+    macos_log->error_restarted = true;
     macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S;
     expect_string(__wrap__minfo, formatted_msg, "(9205): Restarting macOS 'log' process in 5 seconds.");
 
@@ -3466,6 +3538,7 @@ void test_w_macos_log_try_restart_log_error_after_healthy_run_is_restarted(void 
     /* The error line did not make `log` die: the restart is scheduled as for any other death */
     assert_true(macos_log->restartable);
     assert_false(macos_log->log_error);
+    assert_false(macos_log->error_restarted);
     assert_int_equal(macos_log->next_restart, macos_reader_now + MACOS_LOG_RESTART_MIN_DELAY_S);
 }
 
@@ -3481,8 +3554,9 @@ void test_w_macos_log_try_restart_log_error_after_a_restart_is_restarted(void **
 
     w_macos_log_try_restart(&lf);
 
-    /* A `log` that was already restarted may die from a transient error: it is not blamed on the <query> */
+    /* A first error inside a failure streak also gets one more try */
     assert_true(macos_log->restartable);
+    assert_true(macos_log->error_restarted);
     assert_false(macos_log->log_error);
     assert_int_equal(macos_log->next_restart, macos_reader_now + 2 * MACOS_LOG_RESTART_MIN_DELAY_S);
 }
@@ -3493,6 +3567,7 @@ void test_w_macos_log_try_restart_log_error_just_before_healthy_run_is_not_resta
 
     macos_log->restartable = true;
     macos_log->log_error = true;
+    macos_log->error_restarted = true;
     macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S + 1;
     expect_string(__wrap__mwarn, formatted_msg, "(8024): macOS 'log' process stopped after reporting an error and "
                   "will not be restarted. Check the 'log:' error above and the <query> option of the 'macos' localfile.");
@@ -3509,6 +3584,7 @@ void test_w_macos_log_reader_ends_after_log_error(void ** state) {
     files[1].macos_log->state = LOG_NOT_RUNNING;
     files[1].macos_log->restartable = true;
     files[1].macos_log->log_error = true;
+    files[1].macos_log->error_restarted = true;
     files[1].macos_log->started_at = macos_reader_now - 2;
     expect_macos_log_reader_loops(1);
     expect_string(__wrap__mwarn, formatted_msg, "(8024): macOS 'log' process stopped after reporting an error and "
@@ -3518,6 +3594,44 @@ void test_w_macos_log_reader_ends_after_log_error(void ** state) {
     assert_null(w_macos_log_reader(NULL));
     assert_int_equal(macos_reader_reads, 0);
     assert_false(files[1].macos_log->restartable);
+}
+
+void test_w_macos_log_check_resumed_short_run_keeps_streak(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->restart_streak = true;
+    macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S + 1;
+
+    w_macos_log_check_resumed(&lf);
+
+    /* Events alone do not end the streak: a `log` that dies again soon stays at debug level */
+    assert_true(macos_log->restart_streak);
+}
+
+void test_w_macos_log_check_resumed_healthy_run_logs_resumed_once(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->restart_streak = true;
+    macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S;
+    expect_string(__wrap__minfo, formatted_msg, "(9206): macOS 'log' process running again, collection resumed.");
+
+    w_macos_log_check_resumed(&lf);
+    w_macos_log_check_resumed(&lf);
+
+    assert_false(macos_log->restart_streak);
+}
+
+void test_w_macos_log_check_resumed_without_streak_logs_nothing(void ** state) {
+    logreader lf;
+    w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
+
+    macos_log->started_at = macos_reader_now - 3600;
+
+    w_macos_log_check_resumed(&lf);
+
+    assert_false(macos_log->restart_streak);
 }
 
 void test_w_macos_log_try_restart_healthy_run_ends_streak(void ** state) {
@@ -4328,6 +4442,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_macos_release_log_execution_log_stream_launched_and_show_not_launched, setup_process, teardown_process),
         cmocka_unit_test_setup_teardown(test_w_macos_release_log_execution_log_stream_not_launched_and_show_launched, setup_process, teardown_process),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_stops_with_process_when_not_restartable, setup_macos_log_reader, teardown_macos_log_reader),
+        cmocka_unit_test_setup_teardown(test_w_macos_log_reader_logs_resumed_after_healthy_run, setup_macos_log_reader, teardown_macos_log_reader),
+        cmocka_unit_test_setup_teardown(test_w_macos_log_reader_no_resumed_when_log_died_in_read, setup_macos_log_reader, teardown_macos_log_reader),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_restarts_dead_process, setup_macos_log_reader, teardown_macos_log_reader),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_resumes_reading_after_restart, setup_macos_log_reader, teardown_macos_log_reader),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_does_not_restart_on_shutdown, setup_macos_log_reader, teardown_macos_log_reader),
@@ -4339,9 +4455,14 @@ int main(void) {
         cmocka_unit_test(test_w_macos_log_try_restart_backoff_grows_just_before_healthy_run),
         cmocka_unit_test(test_w_macos_log_try_restart_backoff_resets_after_healthy_run),
         cmocka_unit_test(test_w_macos_log_try_restart_failed_exec_doubles_delay),
-        cmocka_unit_test_setup_teardown(test_w_macos_log_try_restart_releases_processes_when_shutdown_during_restart, setup_process, teardown_process),
-        cmocka_unit_test(test_w_macos_log_try_restart_log_error_is_not_restarted),
+        cmocka_unit_test_setup_teardown(test_w_macos_log_try_restart_releases_processes_when_shutdown_during_restart, setup_process, teardown_process_macos_shutdown),
+        cmocka_unit_test(test_w_macos_log_try_restart_log_error_is_restarted_once),
+        cmocka_unit_test(test_w_macos_log_try_restart_log_error_twice_is_not_restarted),
+        cmocka_unit_test(test_w_macos_log_try_restart_death_without_error_clears_error_restart),
         cmocka_unit_test(test_w_macos_log_try_restart_log_error_after_healthy_run_is_restarted),
+        cmocka_unit_test(test_w_macos_log_check_resumed_short_run_keeps_streak),
+        cmocka_unit_test(test_w_macos_log_check_resumed_healthy_run_logs_resumed_once),
+        cmocka_unit_test(test_w_macos_log_check_resumed_without_streak_logs_nothing),
         cmocka_unit_test(test_w_macos_log_try_restart_log_error_after_a_restart_is_restarted),
         cmocka_unit_test(test_w_macos_log_try_restart_log_error_just_before_healthy_run_is_not_restarted),
         cmocka_unit_test_setup_teardown(test_w_macos_log_reader_ends_after_log_error, setup_macos_log_reader, teardown_macos_log_reader),

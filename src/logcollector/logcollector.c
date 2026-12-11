@@ -3317,16 +3317,17 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
     time_t now = w_get_monotonic_time();
 
     if (macos_log->next_restart == 0) {
-        /* `log` rejected its arguments, so it would fail again every time. That is only certain when the first
-         * `log` died soon after its start: a restarted or a healthy `log` is not blamed for its error line */
-        if (macos_log->log_error) {
-            if (macos_log->restart_delay == 0 && now - macos_log->started_at < MACOS_LOG_HEALTHY_RUN_S) {
-                macos_log->restartable = false;
-                mwarn(LOGCOLLECTOR_MACOS_LOG_NO_RESTART);
-                return;
-            }
-            macos_log->log_error = false;
+        /* A `log` that dies soon after a `log:` error is restarted once, as the error may be transient. If the
+         * restarted `log` dies the same way, `log` rejects its arguments and would fail again every time */
+        bool error_death = macos_log->log_error && now - macos_log->started_at < MACOS_LOG_HEALTHY_RUN_S;
+
+        macos_log->log_error = false;
+        if (error_death && macos_log->error_restarted) {
+            macos_log->restartable = false;
+            mwarn(LOGCOLLECTOR_MACOS_LOG_NO_RESTART);
+            return;
         }
+        macos_log->error_restarted = error_death;
 
         if (macos_log->restart_delay == 0 || now - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {
             macos_log->restart_delay = MACOS_LOG_RESTART_MIN_DELAY_S;
@@ -3365,6 +3366,24 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
     w_mutex_unlock(&macos_release_mutex);
 }
 
+/**
+ * @brief Ends the failure streak of a running `log` once it has run for MACOS_LOG_HEALTHY_RUN_S
+ *
+ * Informs once that collection resumed, and lets the next death be logged at its normal level.
+ * The caller must hold files_update_rwlock (read) and lf->mutex.
+ *
+ * @param lf macOS localfile whose `log` is running
+ */
+STATIC void w_macos_log_check_resumed(logreader * lf) {
+
+    w_macos_log_config_t * macos_log = lf->macos_log;
+
+    if (macos_log->restart_streak && w_get_monotonic_time() - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {
+        macos_log->restart_streak = false;
+        minfo(LOGCOLLECTOR_MACOS_LOG_RESUMED);
+    }
+}
+
 void * w_macos_log_reader(__attribute__((unused)) void * arg) {
 
     bool running = true;
@@ -3398,6 +3417,9 @@ void * w_macos_log_reader(__attribute__((unused)) void * arg) {
         if (running && reader != NULL) {
             w_mutex_lock(&reader->mutex);
             reader->read(reader, &r, 0);
+            if (reader->macos_log->state != LOG_NOT_RUNNING) {
+                w_macos_log_check_resumed(reader);
+            }
             w_mutex_unlock(&reader->mutex);
         }
 
