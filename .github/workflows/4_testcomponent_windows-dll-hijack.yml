@@ -120,9 +120,20 @@ jobs:
         run: |
           pip install -r src/win32/qa/requirements.txt
       - name: Download Process Monitor
+        shell: pwsh
         run: |
-          python -m wget https://download.sysinternals.com/files/ProcessMonitor.zip -o C:\ProcessMonitor.zip
-          Expand-Archive C:\ProcessMonitor.zip -DestinationPath C:\ProcessMonitor
+          $ErrorActionPreference = 'Stop'
+          # Sysinternals only serves the latest build; 4.13 is pinned from an archived copy.
+          $zip = 'C:\ProcessMonitor.zip'
+          $sha256 = '97330813853e0e514a11ee16a47d4c6fe90148fae834649839afb30487cc8b0b'
+          try {
+            Invoke-WebRequest -Uri 'https://web.archive.org/web/20261201050407id_/https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 10
+            if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash -ne $sha256) { throw 'sha256 mismatch' }
+          } catch {
+            Write-Output "::warning::Pinned Process Monitor 4.13 not available ($($_.Exception.Message)), using the latest Sysinternals release"
+            Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip
+          }
+          Expand-Archive -Path $zip -DestinationPath 'C:\ProcessMonitor' -Force
       - name: Run tests
         run: |
           cd src/win32/qa
