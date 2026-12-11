@@ -179,7 +179,25 @@ TEST(YamlValueRanges, EmptyValueIsZeroWidthAfterTheColon)
     EXPECT_EQ(range.beginLine, 2u);
     EXPECT_EQ(range.beginColumn, 7u);
     expectMaskable(text, range);
-}
+    // In flow style the range follows the colon and its space; an explicit key's colon may stand on its own line.
+    const std::string flow = "cluster: {key: , name: wazuh}\n";
+    const auto inFlow = only(flow, "/cluster/key");
+    EXPECT_EQ(inFlow.begin, inFlow.end);
+    EXPECT_EQ(flow.substr(0, inFlow.begin), "cluster: {key: ");
+    expectMaskable(flow, inFlow);
+    const std::string explicitKey = "cluster:\n  ? key\n  :\n  name: wazuh\n";
+    const auto afterColon = only(explicitKey, "/cluster/key");
+    EXPECT_EQ(explicitKey.substr(0, afterColon.begin), "cluster:\n  ? key\n  :");
+    expectMaskable(explicitKey, afterColon);
+    // With no colon at all, libyaml marks the empty value on the next token (the next key, a comma after spaces, the
+    // closing brace): nowhere a value could be written, so no range is reported.
+    for (const char* noColon : {"cluster:\n  ? key\n  name: wazuh\n",
+                                "cluster:\n  ? key # a comment:\n  name: wazuh\n",
+                                "cluster: {key   , name: wazuh}\n",
+                                "cluster: {key}\n"})
+    {
+        EXPECT_TRUE(rangesOk(noColon, {"/cluster/key"}).empty()) << noColon;
+    }
 }
 
 TEST(YamlValueRanges, OffsetsAreBytes)
