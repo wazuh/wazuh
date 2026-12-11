@@ -120,6 +120,18 @@ int check_subject_cn(X509 *cert, const char *manager)
     return result;
 }
 
+/* Determine whether the name we are verifying against is an address literal
+ * rather than a domain name.
+ */
+static int addr_literal(const char *manager)
+{
+    struct in_addr addr;
+    struct in6_addr addr6;
+
+    return OS_SUCCESS == get_ipv4_numeric(manager, &addr) ||
+           OS_SUCCESS == get_ipv6_numeric(manager, &addr6);
+}
+
 /* Determine whether a string found in a subject alt name or common name
  * field matches the manager's name specified on the command line. The
  * domain name from the certificate and the domain name from the command
@@ -161,8 +173,19 @@ int check_hostname(ASN1_STRING *cert_astr, const char *manager)
 
     /* Wildcards are accepted in the first label only. Partial wildcard
      * matching is not supported.
+     *
+     * A wildcard qualifies a domain name and cannot stand for part of an
+     * address literal (RFC 2818, RFC 6125 section 6.4.2). An address is
+     * matched by check_ipaddr() against an iPAddress entry, or octet by octet
+     * as labels below. Accepting one here would let a certificate named
+     * "*.0.0.5" verify for 10.0.0.5, 192.0.0.5 and every other address with
+     * those trailing octets, dropping the binding to a single peer address
+     * that ssl_verify_host exists to make. A name that is nothing but the
+     * wildcard is rejected on the same grounds: it leaves no domain for the
+     * wildcard to qualify.
      */
-    if (label_valid(&m_labels[0]) && !strcmp(c_labels[0].text, "*")) {
+    if (m_label_num > 1 && !strcmp(c_labels[0].text, "*") &&
+        label_valid(&m_labels[0]) && !addr_literal(manager)) {
         wildcard_cert = 1;
     }
 
