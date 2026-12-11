@@ -82,6 +82,7 @@
 | [#41681](https://github.com/wazuh/wazuh/issues/41681) | Fixed FIM logging `Failed to update sync flag ... received callback type: 5` as a warning when the agent stops while a realtime or who-data event is updating its sync flag. The update skipped because the FIM database is stopping is now logged at debug level. |
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
+| [#42186](https://github.com/wazuh/wazuh/issues/42186) | Fixed the SCA scan `<interval>` being read as octal when it starts with `0` (`0100` was 64 seconds and `09` was rejected) or as hexadecimal with `0x`, and accepting any characters after its unit (`100mxyz`). It is now a decimal number with an optional `s`, `m`, `h` or `d` unit, and anything else after it is rejected. |
 | [#42307](https://github.com/wazuh/wazuh/issues/42307) | Fixed an SCA policy variable with an empty name hanging the SCA module at 100% CPU or growing its memory without bound. The variable is now ignored with a warning. |
 
 ## Prior versions
