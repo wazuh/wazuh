@@ -554,6 +554,16 @@ namespace remoted::auth
             {
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
+                    // A new key is a new enrollment: what was seen with the old one says nothing
+                    // about it.
+                    for (auto& [id, entry] : loaded)
+                    {
+                        const auto previous = m_keys.find(id);
+                        if (previous != m_keys.end() && previous->second.key == entry.key)
+                        {
+                            entry.instances = previous->second.instances;
+                        }
+                    }
                     m_keys = std::move(loaded);
                 }
                 m_hasBaseline = true;
@@ -607,6 +617,13 @@ namespace remoted::auth
             return std::nullopt;
         }
         return it->second.name;
+    }
+
+    bool Keystore::recordInstance(AgentId agentId, std::uint64_t instance, std::int64_t nowSec)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_keys.find(agentId);
+        return it != m_keys.end() && remoted::auth::recordInstance(it->second.instances, instance, nowSec);
     }
 
 } // namespace remoted::auth

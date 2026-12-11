@@ -18,10 +18,13 @@
 /// The two auth headers of one attempt (#38582, the `wazuh-agent+jwt` bearer profile):
 ///   protocol-version: 1
 ///   Authorization: Bearer <compact JWS>
+/// and the header that identifies the running agent process:
+///   agent-instance: <11 base64url chars>
 struct SignedHeaders
 {
     std::string protocolVersion;
     std::string authorization;
+    std::string instance; ///< Empty when the signer has none; then the header is not sent.
 };
 
 /// Mints the credential of one attempt. The token binds the agent's identity

@@ -69,7 +69,10 @@ Two consequences drive every rule on this page:
    credential error.
 2. **Headers are invisible to the token.** A proxy may add `X-Forwarded-For` freely — remoted never
    reads it (see [4.8](#48-the-manager-sees-the-balancers-address)) — and, on the flip side, a header
-   the manager relies on is not protected by it.
+   the manager relies on is not protected by it. Forward `agent-instance` unchanged: remoted uses it
+   to report an agent key used by more than one running agent
+   (see [One key on more than one endpoint](../https-events-api.md#one-key-on-more-than-one-endpoint)),
+   and a proxy that drops it on some requests only makes one agent look like two.
 
 There is one more property with no way around it: **the HTTPS events API has no plaintext
 listener.** The connection to port `1517` is always TLS (the legacy `1514` listener for 4.x agents
