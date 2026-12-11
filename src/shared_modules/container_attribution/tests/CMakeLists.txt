@@ -33,3 +33,5 @@ target_link_libraries(container_list_refresh_test
 
 add_test(NAME container_list_refresh_test
          COMMAND container_list_refresh_test)
+
+set_tests_properties(cgroup_container_map_test container_list_refresh_test PROPERTIES LABELS "container_attribution")

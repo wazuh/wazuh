@@ -175,3 +175,16 @@ target_link_options(container_reporting_test PRIVATE
     -Wl,--wrap=_mwarn
     -Wl,--wrap=_merror)
 add_test(NAME container_reporting_test COMMAND container_reporting_test)
+
+set_tests_properties(
+    bounded_queue_test
+    container_event_staging_test
+    container_event_router_test
+    container_reconcile_plan_test
+    resolver_wait_test
+    container_sweep_schedule_test
+    container_doc_budget_test
+    container_row_budget_test
+    container_reporting_test
+    PROPERTIES LABELS "syscheckd"
+)

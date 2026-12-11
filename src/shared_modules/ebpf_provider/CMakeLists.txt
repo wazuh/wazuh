@@ -243,4 +243,5 @@ if(UNIT_TEST)
   # they do.
   target_include_directories(rt_engine_contract_test PRIVATE ${SRC_FOLDER}/shared_modules/common)
   add_test(NAME rt_engine_contract_test COMMAND rt_engine_contract_test)
+  set_tests_properties(rt_engine_contract_test PROPERTIES LABELS "ebpf_provider")
 endif()
