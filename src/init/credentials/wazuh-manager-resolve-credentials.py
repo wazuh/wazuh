@@ -104,6 +104,8 @@ CA_KEY = "root-ca.key"
 CA_MARKER = ".wazuh-manager-bootstrap-ca"
 EXPORT_CA = "ca.pem"
 BUNDLE = "root-ca.pem"                    # certs/root-ca.pem: the agents' CA bundle, which remoted serves
+# certs/crl.pem: the revocation list wazuh-manager-certs writes, signed by this host's CA
+CRL = "crl.pem"
 SERVER_PAIR_FILES = ("remoted.pem", "remoted-key.pem", "apid.pem", "apid-key.pem")
 NODE_NAME_VAR = "WAZUH_MANAGER_NODE_NAME"
 CA_COMMON_NAME_PREFIX = "wazuh-manager-"
@@ -3070,10 +3072,14 @@ def clear_certs(certs: Dir, report: Report) -> None:
                 report.progress(f"kept {certs.child(name)}: staged, no import marker")
 
 
-def clear_ca(ca: Dir, report: Report) -> None:
-    """The CA this host minted (its marker says so); a CA the operator staged is not ours to destroy."""
+def clear_ca(ca: Dir, certs: Optional[Dir], report: Report) -> None:
+    """The CA this host minted (its marker says so); a CA the operator staged is not ours to destroy.
+    CA files first, then the revocation list they signed, the marker last: an interrupted clear leaves the marker
+    and the next one finishes; a CA that could not be removed keeps its revocations."""
     if _exists(ca, CA_MARKER):
         if all([_remove(ca, name, report) for name in (CA_KEY, CA_CERT)]):
+            if certs is not None and _exists(certs, CRL) and not _remove(certs, CRL, report):
+                return
             _remove(ca, CA_MARKER, report)
         return
     for name in (CA_CERT, CA_KEY):
@@ -3152,7 +3158,7 @@ def mode_clear(paths: Paths, report: Report, environ: Mapping[str, str]) -> int:
 
         if certs is not None:
             clear_certs(certs, report)
-        clear_ca(ca, report)
+        clear_ca(ca, certs, report)
         if export is not None:
             for name in sorted(os.listdir(export.fd)):
                 _remove(export, name, report)
