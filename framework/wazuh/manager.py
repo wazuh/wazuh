@@ -17,11 +17,12 @@ from wazuh.core.exception import WazuhError, WazuhException, WazuhInternalError
 from wazuh.core.manager import status, get_api_conf, get_wazuh_logs, \
     get_logs_summary, validate_manager_conf, WAZUH_LOG_FIELDS
 from wazuh.core.results import AffectedItemsWazuhResult
-from wazuh.core.manager_conf import (load_manager_conf, load_manager_conf_text, mask_secrets, restore_masked_secret,
-                                     write_manager_conf)
+from wazuh.core.manager_conf import (load_manager_conf, load_manager_conf_text, locate_values, mask_secrets,
+                                     restore_masked_secret, write_manager_conf)
 from wazuh.core.manager_conf_policy import SECRET_SECTIONS, check_protected_sections, check_secret_sections
 from wazuh.core.utils import process_array, safe_move, full_copy
-from wazuh.rbac.decorators import MASK_DEFAULT, can_read_secrets, expose_resources, mask_sensitive_config
+from wazuh.rbac.decorators import (MASK_DEFAULT, audit_config_text_read, can_read_secrets, expose_resources,
+                                   mask_sensitive_config)
 
 logger = logging.getLogger('wazuh')
 
@@ -538,6 +539,16 @@ def get_config(component: str = None, config: str = None) -> AffectedItemsWazuhR
     return result
 
 
+def _secrets_in_text(text: str) -> list:
+    """Dotted names (`cluster.key`) of the secrets `text` holds. When the text cannot be read, every secret is named:
+    it is served whole, so it may hold any of them."""
+    try:
+        found = {located['pointer'] for located in locate_values(text, list(SECRET_SECTIONS))}
+    except WazuhError:
+        found = set(SECRET_SECTIONS)
+    return [pointer.strip('/').replace('/', '.') for pointer in SECRET_SECTIONS if pointer in found]
+
+
 @mask_sensitive_config()
 @expose_resources(actions=["cluster:read"], resources=[f'node:id:{node_id}'])
 def read_manager_conf(section: str = None, field: str = None, raw: bool = False,
@@ -571,8 +582,12 @@ def read_manager_conf(section: str = None, field: str = None, raw: bool = False,
         if raw:
             with open(common.MANAGER_CONF, encoding='utf-8') as f:
                 text = f.read()
-            # The decorator's masking reads values, which YAML text is not: the secrets are masked here, by position.
-            return text if can_read_secrets() else mask_secrets(text, list(SECRET_SECTIONS), MASK_DEFAULT)
+            # The decorator's masking and audit read values, which YAML text is not: the secrets are masked, or their
+            # disclosure recorded, here, by position.
+            if not can_read_secrets():
+                return mask_secrets(text, list(SECRET_SECTIONS), MASK_DEFAULT)
+            audit_config_text_read(_secrets_in_text(text))
+            return text
         result.affected_items.append(get_manager_conf(section=section, field=field))
     except WazuhError as e:
         result.add_failed_item(id_=node_id, error=e)

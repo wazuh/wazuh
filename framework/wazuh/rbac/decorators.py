@@ -889,6 +889,24 @@ def audit_agent_keys_read(agent_ids: list):
         _audit_logger().warning(f"Could not audit a read of agent keys: {exception}")
 
 
+def audit_config_text_read(fields: list):
+    """Record that a configuration file was served in clear with the secrets named, never their value.
+
+    The raw configuration is YAML text, whose secrets `mask_sensitive_config` cannot find (it reads values, not
+    positions): the caller that locates them records the disclosure. Best effort, as `_audit_secret_read`.
+
+    Parameters
+    ----------
+    fields : list
+        Dotted names of the secrets the text holds (`cluster.key`). Nothing is recorded when empty.
+    """
+    try:
+        if fields:
+            _audit_logger().info(f"secret_read: user='{current_user.get()}' served in clear: {', '.join(fields)}")
+    except Exception as exception:  # pragma: no cover - defensive
+        _audit_logger().warning(f"Could not audit a read of sensitive configuration values: {exception}")
+
+
 def _build_xml_mask_pattern(path: str) -> tuple:
     """Build compiled regex patterns to locate a value in a nested XML structure.
 
