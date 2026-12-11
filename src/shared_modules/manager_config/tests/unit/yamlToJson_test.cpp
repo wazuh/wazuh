@@ -521,6 +521,14 @@ TEST(YamlRules, EmptyAndCommentOnlyFiles)
         EXPECT_TRUE(error.pointer.empty()) << error.what();
         EXPECT_NE(error.message.find("required"), std::string::npos) << error.what();
     }
+    // A view with no data at all is the empty text too, for every entry point.
+    const std::string_view none;
+    const auto error = std::get<manager_config::Error>(manager_config::Document::parse(none, yaml()));
+    EXPECT_NE(error.message.find("required"), std::string::npos) << error.what();
+    EXPECT_FALSE(manager_config::validateAll(none, yaml()).empty());
+    const auto ranges = manager_config::yamlValueRanges(none, {"/cluster/key"});
+    ASSERT_TRUE(std::holds_alternative<std::vector<manager_config::ValueRange>>(ranges));
+    EXPECT_TRUE(std::get<std::vector<manager_config::ValueRange>>(ranges).empty());
 }
 
 TEST(YamlRules, RootMustBeAMapping)
