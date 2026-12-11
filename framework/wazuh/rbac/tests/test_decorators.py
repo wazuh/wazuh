@@ -1388,3 +1388,31 @@ def test_permitted_agent_ids(db_setup, rbac, expected):
             patch('wazuh.rbac.decorators.expand_group', side_effect=lambda group: {'001', '003'} if group == 'web'
                   else set()):
         assert db_setup.permitted_agent_ids() == expected
+
+
+# ---------------------------------------------------------------------------
+# Tests for holds_action_on_any_node (a controller's question, asked outside the decorator)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('permissions, expected', [
+    ({'rbac_mode': 'white'}, False),
+    ({'rbac_mode': 'white', 'cluster:read': {'node:id:*': 'allow'}}, False),
+    ({'rbac_mode': 'white', 'cluster:restart': {'node:id:worker1': 'allow'}}, True),
+    ({'rbac_mode': 'white', 'cluster:restart': {'node:id:*': 'allow'}}, True),
+    ({'rbac_mode': 'white', 'cluster:restart': {'node:id:*': 'deny'}}, False),
+    ({'rbac_mode': 'white', 'cluster:restart': {'node:id:not-a-node': 'allow'}}, False),
+    ({'rbac_mode': 'black'}, True),
+    ({'rbac_mode': 'black', 'cluster:restart': {'node:id:*': 'deny'}}, False),
+    ({'rbac_mode': 'black', 'cluster:restart': {'node:id:worker1': 'deny'}}, True),
+    ({'rbac_mode': 'white', 'cluster:restart': 'allow'}, False),
+    (None, False),
+])
+def test_holds_action_on_any_node(db_setup, permissions, expected):
+    """The action counts when it is held over one node of the cluster or more, in either RBAC mode, and the
+    caller's context is left as it was."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'marker': {}})
+    db_setup.cluster_nodes.set(['other'])
+
+    assert db_setup.holds_action_on_any_node('cluster:restart', ['master-node', 'worker1'], permissions) is expected
+    assert db_setup.rbac.get() == {'rbac_mode': 'white', 'marker': {}}
+    assert db_setup.cluster_nodes.get() == ['other']

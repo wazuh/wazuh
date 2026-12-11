@@ -233,6 +233,12 @@ def test_custom_logging_omits_oversized_body():
     ('sessionId', True),
     ('api_secret_value', True),
     ('secretValue', True),
+    # The short spellings of a password and of an authentication value.
+    ('pass', True),
+    ('user_pass', True),
+    ('auth', True),
+    ('basicAuth', True),
+    ('x-auth', True),
     # Names that merely contain a sensitive word. Masking these would make the log unreadable
     # without protecting anything, and they are what a plain substring test would get wrong.
     ('keyword', False),
@@ -240,6 +246,10 @@ def test_custom_logging_omits_oversized_body():
     ('tokenizer', False),
     ('keys', False),
     ('passwords', False),
+    ('passport', False),
+    ('compass', False),
+    ('author', False),
+    ('auth_method', False),
     ('secretary', False),
     ('secretary_name', False),
     ('session', False),

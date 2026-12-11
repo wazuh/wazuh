@@ -125,6 +125,17 @@ namespace remoted::auth
          */
         std::optional<AgentLookup> lookup(AgentId agentId, std::string_view peerIp) const override;
 
+        /**
+         * @brief The name client.keys registers an agent under (its second column).
+         *
+         * This is the manager's own record of the agent's name: what an endpoint attaches to the
+         * data it forwards for an authenticated agent, instead of a name the request states.
+         *
+         * @return std::nullopt when the table holds no entry for @p agentId (the same cases as
+         *         lookup()).
+         */
+        std::optional<std::string> name(AgentId agentId) const;
+
         // Health counters behind the remoted.auth.keystore.* pull metrics (registered by the
         // facade -- this class stays metrics-library-free, the same constraint that keeps
         // loggerHelper.h out of this header). Plain relaxed atomics: reload() maintains them,
@@ -178,6 +189,8 @@ namespace remoted::auth
             std::vector<std::uint8_t> key;
             /// Parsed ip column. Always present: a line whose column failed to parse is not loaded.
             AddressRule address;
+            /// The name column, as written.
+            std::string name;
         };
 
         /// Watcher thread entry point: an exception barrier around watcherLoopBody(). A throw

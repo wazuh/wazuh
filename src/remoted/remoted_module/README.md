@@ -216,6 +216,19 @@ src/http_server/
   (`handshake.timeouts`, `handshake.evicted_per_source` or `connections.evicted_unauthenticated`)
   and WARN-logged, throttled.
 
+  **The per-source cap is recommended off (`0`) for a listener that only sees a balancer or NAT
+  address.** The cap isolates addresses from one another and nothing finer: the transport has no
+  other identity for a peer before its handshake ends. When one address is the whole fleet there is
+  no other address to protect, and the cap only moves the point at which unfinished handshakes keep
+  honest ones out from the limits of `max_parallel_connections` down to its own value.
+  Two alternatives were weighed and not taken. Counting against the cap only the handshakes older
+  than a grace period would admit any number of young ones from a single address, which is the cap
+  turned off for exactly the peer it exists for, while an address at the cap with old handshakes
+  already admits the newcomer by closing its oldest. Reading the client address from the PROXY
+  protocol would give the cap the right key, but it is a listener-wide wire change (a listener that
+  expects the preamble refuses every direct agent) and needs its own option and trust rule for who
+  may send it. The operator documentation states the shared-address case and the setting.
+
   **Connection ids are unique per server run (`connectionIdSource.hpp`).** The ledger, the connection
   level and the `verification_mode=full` verdicts are all keyed by RESTinio's connection id. RESTinio
   0.7.x numbers connections with a plain post-increment in `connection_factory_t::create_new_connection()`,
@@ -403,7 +416,7 @@ src/http_server/
        What this layer does **not** bound is downstream work remoted has given up on. At
        `downstream_stateful_response_timeout` remoted answers the agent `503` and frees its slot, but
        inventory-sync keeps the admitted session queued. So inventory-sync keeps its own per-agent
-       count of pending sessions ([its D28](../../wazuh_modules/inventory_sync_server/README.md#design-decisions-d1d39)) rather than relying on this one. That `503` carries
+       count of pending sessions ([its D28](../../wazuh_modules/inventory_sync_server/README.md#design-decisions-d1d40)) rather than relying on this one. That `503` carries
        `Retry-After` (`downstream_stateful_retry_after`, 20 s): the agent re-sends the same session
        on it, and without the delay the copy lands while the first one is still being applied, the
        two race on the same documents and the loser is answered `503 indexer contention`.
@@ -696,7 +709,7 @@ src/endpoints/
   **authentication only**: body decoding is an `IBodyDecoder` handed to its constructor, so the gateway
   never learns which encodings exist, how one is decoded, or how the memory that costs is accounted
   for — only that the step can fail with an `AuthError`. The
-  facade registers **`POST /stateless`** with `stateless::makeHandler(forwarder, socketPath, metrics)`: once
+  facade registers **`POST /stateless`** with `stateless::makeHandler(forwarder, socketPath, metrics, sources)`: once
   auth succeeds it checks the H-line prefix and size, then forwards the H/E batch to the engine
   over UDS (see *Deferred forwarding*) and replies from the downstream result
   (`202`/`400`/`413`/`503`); the gateway's own rejections (`400`/`401`/`413`/`415`, and `503` for
@@ -727,10 +740,37 @@ src/endpoints/
   the events; any other member is dropped there, so remoted does not filter the header. The full contract is in
   [Event protocol](../../../docs/ref/modules/remoted/event-protocol.md#rules).
 
-  `stateless::makeHandler(forwarder, socketPath, metrics)` applies the slice check before
+  `stateless::makeHandler(forwarder, socketPath, metrics, sources)` applies the slice check before
   `forwarder.forward(...)`: on local failure it answers via `errorResponseFor()` without forwarding.
   Otherwise it forwards the unchanged body with the authenticated carrier, and maps an engine 400
-  to the same neutral `400 Invalid event batch`. Identity rejections count in the engine's
+  to the same neutral `400 Invalid event batch`.
+
+  **The name and the groups of the events are the manager's, not the H line's.** The H line is
+  written by the agent and remoted does not parse it, so the handler sends the engine a second header it
+  writes itself, `X-Wazuh-Agent-Metadata`: `stateless::registryMetadata(name, groups)`, a compact
+  JSON object such as `{"groups":["default","dmz"],"name":"web-01"}`. The engine writes its members
+  over `wazuh.agent.name` and `wazuh.agent.groups` of the header and removes the ones it lacks (the
+  rule is the engine's: see its `agentcache` README). The values come from
+  `stateless::RegistrySources`, wired by the facade:
+  - `nameOf` reads the name column of `client.keys` (`Keystore::name()`), the entry the request was
+    just authenticated against. It is not on `IAgentKeystore`: authentication does not need it.
+  - `groups` is the same `IAgentGroupSource` instance `/download` authorizes against
+    (`RegistryAgentGroupSource`): a fresh `AgentRegistry` entry answers inline, anything else goes
+    through the coalesced, bounded `RegistryLookup`, and the batch is forwarded from its answer, on
+    the lookup's thread when it is not inline. Only a `Selector` verdict names groups; `Deny`,
+    `Unavailable`, `NoRow` and `Superseded` forward the batch **without groups**. Events are never
+    refused or held back for the agent database, and a membership the manager cannot state is never
+    replaced by the one the request states. The waiters are bounded per agent and in total and are
+    shared with `/download`; over a bound the answer is `Unavailable` at once.
+
+  The header is always sent, `{}` when no source is wired, so a handler built without sources
+  drops both fields instead of passing the agent's through. The text is ASCII only (`ensure_ascii`,
+  invalid UTF-8 replaced), so nothing `client.keys` or the agent database holds can end the header
+  line; a value over `kMaxRegistryMetadataSize` (4 KiB) drops the groups, then the name.
+  `wazuh.agent.version` and `wazuh.agent.host.*` are left as the agent sent them: the manager's only
+  record of them is what the agent reported. The operator-facing table is in
+  [Event protocol](../../../docs/ref/modules/remoted/event-protocol.md#which-fields-the-manager-vouches-for).
+ Identity rejections count in the engine's
   `agent.cache.rejected.identity`; remoted's `payload_mismatch` counts only local slice failures.
   This is the single `AuthenticatedHandler` the facade registers for `/stateless`.
 - **`POST /stats` and `POST /config` (`statsEndpoint`, `configEndpoint`).** Same authenticated
@@ -2366,7 +2406,9 @@ sequenceDiagram
    a keep-alive to the context, and calls the `/stateless` handler (`stateless::makeHandler`'s
    closure), which first runs `validatePayloadIdentity()` (literal `H ` prefix and 8 KiB slice
    limit — local `400` on failure), then calls `DeferredForwarder::forward(...)` with the verified
-   id as `X-Wazuh-Agent-Id`. The engine validates JSON and identity before enqueueing.
+   id as `X-Wazuh-Agent-Id` and the registry's name and groups as `X-Wazuh-Agent-Metadata` (when
+   the agent's registry entry is not fresh, `forward()` runs from the group lookup's answer instead
+   of this thread). The engine validates JSON and identity before enqueueing.
 3. **[B] forward().** Acquires a `DeferredWorkLimiter` slot (plain `503` if full), then
    `client->sendAsync(dreq, keepAlive = std::move(authReq), completion)`. `forward()` returns and the
    **worker thread is free** — the request is now in flight holding only the byte reservation (via the
@@ -2511,6 +2553,18 @@ few more), so a worker answers `unknown_agent` to an agent enrolled moments befo
 arrives. The agent recovers on its own (by retrying, or by enrolling again where it took the answer for
 the loss of its identity); the answer stays the honest one for that node's view, and nothing on the
 manager side waits for the sync.
+
+The same lag shows as `invalid_signature` after a **re-enrollment**: the worker still holds the id's
+previous key until the file arrives, so the new key's token fails its MAC there (and the previous
+key's would still pass), and a removed agent's token is accepted for as long. The class is kept as
+it is. `invalid_signature` already is the answer that makes a 5.x agent keep its identity, keep the
+batch and send it again (`retrySender.cpp`), which is what the interval needs; `unknown_agent`
+there could cost the agent the identity it has just been given, and enrolling again would only
+start the interval over. Telling the lag from a wrong key was considered (the token's `iat` against
+the time of the keystore's last load) and rejected: `iat` is the sender's claim, read before any
+key has verified it, so any peer could choose which class it is answered, and the agent would do
+the same thing with either answer. What remains is one ERROR line on the agent per refused request,
+which the operator documentation explains.
 
 Because `unknown_agent` is answered before any signature check, it is an **accepted existence
 oracle**: an unauthenticated peer can tell an enrolled id from a free one, both on the authenticated
@@ -3003,7 +3057,10 @@ target/body forwarded, post-processor result delivered + slot released, keep-ali
 `statelessEndpoint_test.cpp` (endpoint policy: `target()` + `postProcess()` mapping 202/400/413/503;
 `validatePayloadIdentity()` literal-prefix and exact 8 KiB boundaries, opaque-header forwarding;
 `makeHandler()` short-circuits on local slice failures, relays engine 400 with the neutral body,
-and distinguishes local/relayed rejection metrics), `statsEndpoint_test.cpp` and `configEndpoint_test.cpp` (the two
+and distinguishes local/relayed rejection metrics; `registryMetadata()` shape, header-safe bytes and
+size cap; the handler sends the registered name and groups, forwards without groups for every
+verdict that is not an established membership, sends `{}` without sources, forwards once a deferred
+group answer arrives, and asks nothing of the registry for a refused batch), `statsEndpoint_test.cpp` and `configEndpoint_test.cpp` (the two
 forwarding endpoints, one file each mirroring their near-duplicate implementations: the target's
 socket/path/content-type, the `X-Wazuh-Agent-Id` header, the `serviceName` used in failure logs, the
 full `postProcess` mapping table, **that no downstream body is ever reflected to an agent** — `/stats`

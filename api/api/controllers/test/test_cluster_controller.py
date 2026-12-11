@@ -553,6 +553,7 @@ async def test_put_restart_reload_master_not_sent_to_workers(mock_dapi, nodes_li
 
     with patch('api.controllers.cluster_controller.get_system_nodes',
                new=AsyncMock(return_value=['master-node', 'worker-node'])), \
+            patch('api.controllers.cluster_controller.holds_action_on_any_node', return_value=True), \
             patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
                   new=AsyncMock(side_effect=[workers_result, master_result])):
         response = await endpoint(nodes_list=nodes_list)
@@ -712,3 +713,46 @@ async def test_update_configuration(mock_exc, mock_dapi, mock_remove, mock_dfunc
                 assert mock_exc.call_count == 2
                 mock_remove.assert_called_once_with(f_kwargs)
                 assert isinstance(result, ConnexionResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@pytest.mark.parametrize('endpoint', [put_restart, put_reload])
+@pytest.mark.parametrize('nodes_list', [['nonode'], ['worker-node', 'nonode'], ['master-node', 'nonode']])
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_put_restart_reload_unknown_node_without_permission(mock_dapi, nodes_list, endpoint, mock_request):
+    """A caller entitled to restart no node is denied when it names a node the cluster does not have, as it is
+    for a node that exists; nothing is sent to any node."""
+    from connexion.exceptions import ProblemException
+
+    with patch('api.controllers.cluster_controller.get_system_nodes',
+               new=AsyncMock(return_value=['master-node', 'worker-node'])), \
+            patch('api.controllers.cluster_controller.holds_action_on_any_node', return_value=False) as mock_holds, \
+            patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
+                  new=AsyncMock()) as mock_distribute:
+        with pytest.raises(ProblemException) as exc_info:
+            await endpoint(nodes_list=nodes_list)
+
+    assert exc_info.value.status == 403
+    assert exc_info.value.ext['code'] == 4000
+    mock_holds.assert_called_once_with('cluster:restart', ['master-node', 'worker-node'],
+                                       mock_request.context['token_info']['rbac_policies'])
+    mock_distribute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@pytest.mark.parametrize('endpoint', [put_restart, put_reload])
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_put_restart_reload_known_nodes_are_judged_by_the_nodes(mock_dapi, endpoint, mock_request):
+    """A request naming only nodes of the cluster is not judged by the controller: each node answers for itself."""
+    from wazuh.core.results import AffectedItemsWazuhResult
+
+    with patch('api.controllers.cluster_controller.get_system_nodes',
+               new=AsyncMock(return_value=['master-node', 'worker-node'])), \
+            patch('api.controllers.cluster_controller.holds_action_on_any_node') as mock_holds, \
+            patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
+                  new=AsyncMock(return_value=AffectedItemsWazuhResult(none_msg='none'))):
+        await endpoint(nodes_list=['worker-node', 'master-node'])
+
+    mock_holds.assert_not_called()

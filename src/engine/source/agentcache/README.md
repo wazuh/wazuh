@@ -69,12 +69,25 @@ the fields the engine sets on an event must not come from it. The kept members a
 instead of erasing the others by name, because a member name may hold any byte. The entry is still found by the
 raw header bytes, so a header is filtered once, when it is parsed. Dropping never rejects the batch.
 
+`getOrParse()` takes an optional third argument, the registry metadata: what the producer's own agent
+registry holds for the agent, as the JSON object `{"name": string, "groups": [string...]}` with either member
+optional. A producer that relays a header the agent wrote passes it (the ingress handler reads it from
+`X-Wazuh-Agent-Metadata`); one that authors the header itself passes nothing. When it is given,
+`applyRegistryMetadata()` runs after `keepAllowedMembers()`: it erases every `wazuh.agent.name` and
+`wazuh.agent.groups` of the header and writes the registry's members in their place, so a member the registry
+lacks is absent from the events rather than taken from the header. The rest of `wazuh.agent` (version, host)
+is left as received: no producer holds a record of its own for it. Metadata that is not such an object is an
+`IdentityError`, raised before admission like the identity failures. The metadata is part of what an entry
+is found by: a hit needs the same id, the same header bytes and the same metadata bytes (or none on both
+sides), so a renamed agent or a changed membership replaces the entry on its next batch. Its length is
+accounted with the header's.
+
 ## Accounting model
 
 Each retained entry accounts:
 
 ```
-raw header length + trusted ID length + Json::getAllocatedMemory() + fixed overhead
+raw header length + registry metadata length + trusted ID length + Json::getAllocatedMemory() + fixed overhead
 ```
 
 The fixed overhead is `sizeof(CacheEntry) + sizeof(json::Json) + sizeof(CacheMap::value_type)
@@ -106,7 +119,8 @@ uses the steady clock, not the injectable one, and never throws, so reporting ca
 ## Tests
 
 `test/src/unit/agentMetadataCache_test.cpp` covers canonical/unique/matching identity, the members kept and
-dropped from a header, dotted identity
+dropped from a header, the registry metadata (replacement, removal of what it lacks, repeated members, hits by
+its bytes, accounting, malformed values), dotted identity
 aliases (including escaped names, both member orders, warm caches and capacity bypass), exact-byte
 hits, replacement, independent/unlimited limits, exact fits, arithmetic overflow, exception
 safety, TTL/clear accounting, shared-document lifetime, bypass counters, pull lifetimes and

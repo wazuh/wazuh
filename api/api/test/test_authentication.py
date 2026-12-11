@@ -1090,3 +1090,21 @@ async def test_decode_token_ko(mock_generate_keypair, mock_raise_if_exc, mock_di
                                 WazuhResult({'auth_token_exp_timeout': 900,
                                              'rbac_mode': 'white'})]
                             await decode_token(token='test_token')
+
+
+@pytest.mark.parametrize('existing_mode', [None, 0o644])
+def test_keypair_lock_file_is_not_world_readable(tmp_path, existing_mode):
+    """The key pair lock file is created 0640 whatever the umask, and brought back to it if it was wider."""
+    lock_path = tmp_path / '.keypair.lock'
+    if existing_mode is not None:
+        lock_path.touch()
+        lock_path.chmod(existing_mode)
+
+    previous_umask = os.umask(0o022)
+    try:
+        with patch('api.authentication._keypair_lock_path', str(lock_path)):
+            authentication._open_keypair_lock().close()
+    finally:
+        os.umask(previous_umask)
+
+    assert lock_path.stat().st_mode & 0o777 == 0o640

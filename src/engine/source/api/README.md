@@ -41,7 +41,10 @@ On a manager the socket is `/var/wazuh-manager/queue/sockets/engine-api-http.soc
 The separate `engine-ingest-http.sock` serves `POST /events/enriched` using raw H/E batches,
 implemented by `event/src/handlers.cpp` and `event/include/api/event/ndJsonParser.hpp`.
 Every producer supplies exactly one canonical `X-Wazuh-Agent-Id`; the parser passes it to the cache
-and never derives it from the body. Identity failures preserve their typed exception through parser
+and never derives it from the body. A producer may add one `X-Wazuh-Agent-Metadata` (the agent's name and
+groups as its registry holds them); the handler passes it to the cache too, which writes it over
+`wazuh.agent.name` and `wazuh.agent.groups` of the header, and a repeated one is an identity failure.
+Identity failures preserve their typed exception through parser
 wrapping and are counted once at the HTTP boundary. Other parse/hook failures remain ordinary 400s.
 See the [events specification](../../../../docs/ref/modules/engine/spec-events.yaml) for the contract,
 local trust assumptions and migration requirements. This route does not use protobuf messages.

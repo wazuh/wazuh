@@ -24,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -308,9 +309,12 @@ TEST(StatelessMakeHandler, ForwardsInvalidHeaderAndRelaysEngineRejection)
         ASSERT_TRUE(client->called());
         const auto request = client->request();
         EXPECT_EQ(request.body, body);
-        ASSERT_EQ(request.headers.size(), 1U);
+        // The verified id, and what the registry holds about the agent (nothing: no source is wired).
+        ASSERT_EQ(request.headers.size(), 2U);
         EXPECT_EQ(request.headers[0].first, "X-Wazuh-Agent-Id");
         EXPECT_EQ(request.headers[0].second, "001");
+        EXPECT_EQ(request.headers[1].first, "X-Wazuh-Agent-Metadata");
+        EXPECT_EQ(request.headers[1].second, "{}");
         client->fire(DownstreamError::None, DownstreamResponse {400, "engine parser diagnostics"});
 
         ASSERT_EQ(fut.wait_for(std::chrono::seconds {2}), std::future_status::ready);
@@ -371,6 +375,252 @@ TEST(StatelessMakeHandler, ForwardsTheVerifiedAgentIdAsTheOnlyIdentityHeader)
     }
     EXPECT_EQ(identityHeaders, 1U);
     client->fire(DownstreamError::None, DownstreamResponse {200, ""});
+}
+
+// --- registry metadata -------------------------------------------------------------------------
+
+namespace
+{
+    // Answers with a fixed verdict: inline, or later when the test calls release() (as the lookup
+    // does when the registry entry is not fresh).
+    class FakeGroupSource final : public remoted::endpoints::IAgentGroupSource
+    {
+    public:
+        explicit FakeGroupSource(remoted::endpoints::GroupVerdict verdict, bool deferred = false)
+            : m_verdict(std::move(verdict))
+            , m_deferred(deferred)
+        {
+        }
+
+        void resolveSelector(const std::string& agentId,
+                             std::function<void(remoted::endpoints::GroupVerdict)> done) const override
+        {
+            m_askedFor = agentId;
+            if (m_deferred)
+            {
+                m_pending = std::move(done);
+                return;
+            }
+            done(m_verdict);
+        }
+
+        void release() const
+        {
+            auto done = std::move(m_pending);
+            ASSERT_TRUE(static_cast<bool>(done));
+            done(m_verdict);
+        }
+
+        const std::string& askedFor() const
+        {
+            return m_askedFor;
+        }
+
+    private:
+        remoted::endpoints::GroupVerdict m_verdict;
+        bool m_deferred;
+        mutable std::string m_askedFor;
+        mutable std::function<void(remoted::endpoints::GroupVerdict)> m_pending;
+    };
+
+    std::vector<std::string> headerValues(const remoted::downstream::DownstreamRequest& req, std::string_view name)
+    {
+        std::vector<std::string> values;
+        for (const auto& [headerName, value] : req.headers)
+        {
+            if (headerName == name)
+            {
+                values.push_back(value);
+            }
+        }
+        return values;
+    }
+
+    const std::string kBatchWithReportedIdentity =
+        "H {\"wazuh\":{\"agent\":{\"id\":\"042\",\"name\":\"reported\",\"groups\":[\"reported\"]}}}\nE some event\n";
+} // namespace
+
+TEST(StatelessRegistryMetadata, IsACompactJsonObjectOfWhatIsKnown)
+{
+    using Groups = std::vector<std::string>;
+    EXPECT_EQ(stateless::registryMetadata("web-01", Groups {"default", "dmz"}),
+              R"({"groups":["default","dmz"],"name":"web-01"})");
+    EXPECT_EQ(stateless::registryMetadata("web-01", std::nullopt), R"({"name":"web-01"})");
+    EXPECT_EQ(stateless::registryMetadata("", Groups {"default"}), R"({"groups":["default"]})");
+    EXPECT_EQ(stateless::registryMetadata("", std::nullopt), "{}");
+}
+
+// It travels as an HTTP header value: whatever the stores hold, no byte of it can end the line or
+// leave ASCII.
+TEST(StatelessRegistryMetadata, IsAlwaysAValidHeaderValue)
+{
+    const std::string odd = std::string {"a\r\nX-Wazuh-Agent-Id: 001\tb\"c\\d\x01"} + "\xc3\xa9" + "\xff";
+    const auto text = stateless::registryMetadata(odd, std::vector<std::string> {odd});
+
+    for (const unsigned char c : text)
+    {
+        EXPECT_TRUE(c >= 0x20 && c < 0x7f) << "byte " << static_cast<int>(c);
+    }
+    EXPECT_EQ(text.find("\r"), std::string::npos);
+    EXPECT_EQ(text.find("\n"), std::string::npos);
+}
+
+TEST(StatelessRegistryMetadata, AnOversizedValueDropsTheGroupsThenTheName)
+{
+    const std::vector<std::string> manyGroups(600, "a-group-name");
+    EXPECT_EQ(stateless::registryMetadata("web-01", manyGroups), R"({"name":"web-01"})");
+
+    const std::string longName(stateless::kMaxRegistryMetadataSize, 'n');
+    EXPECT_EQ(stateless::registryMetadata(longName, std::vector<std::string> {"default"}), "{}");
+
+    const std::vector<std::string> fits(100, "a-group-name");
+    EXPECT_LE(stateless::registryMetadata("web-01", fits).size(), stateless::kMaxRegistryMetadataSize);
+    EXPECT_NE(stateless::registryMetadata("web-01", fits).find("\"groups\""), std::string::npos);
+}
+
+// The name and the groups the engine is given are the registry's, whatever the batch header states.
+TEST(StatelessMakeHandler, SendsTheRegisteredNameAndGroupsBesideTheBatch)
+{
+    auto client = std::make_shared<FakeDownstreamClient>();
+    auto limiter = std::make_shared<DeferredWorkLimiter>(4);
+    DeferredForwarder forwarder {client, limiter, 1};
+    auto groupSource = std::make_shared<FakeGroupSource>(
+        remoted::endpoints::GroupVerdict {remoted::endpoints::GroupVerdictKind::Selector, "default,dmz"});
+
+    stateless::RegistrySources sources;
+    sources.nameOf = [](const std::string& agentId)
+    {
+        return agentId == "042" ? "web-01" : "";
+    };
+    sources.groups = groupSource;
+    auto handler = stateless::makeHandler(forwarder, "queue/sockets/engine-ingest-http.sock", nullptr, sources);
+    auto fixture = makeAuthReq(kBatchWithReportedIdentity, "042");
+    auto responder = std::make_shared<CapturingResponder>();
+
+    handler(fixture.req, responder);
+
+    ASSERT_TRUE(client->called());
+    EXPECT_EQ(groupSource->askedFor(), "042");
+    const auto req = client->request();
+    EXPECT_EQ(headerValues(req, "X-Wazuh-Agent-Id"), std::vector<std::string> {"042"});
+    EXPECT_EQ(headerValues(req, "X-Wazuh-Agent-Metadata"),
+              std::vector<std::string> {R"({"groups":["default","dmz"],"name":"web-01"})"});
+    client->fire(DownstreamError::None, DownstreamResponse {200, ""});
+}
+
+// A membership that is not established is never replaced by the one the request states, and the
+// batch is forwarded all the same.
+TEST(StatelessMakeHandler, ForwardsWithoutGroupsWhenTheMembershipIsNotEstablished)
+{
+    using remoted::endpoints::GroupVerdictKind;
+    for (const auto kind :
+         {GroupVerdictKind::Deny, GroupVerdictKind::Unavailable, GroupVerdictKind::NoRow, GroupVerdictKind::Superseded})
+    {
+        SCOPED_TRACE(static_cast<int>(kind));
+        auto client = std::make_shared<FakeDownstreamClient>();
+        auto limiter = std::make_shared<DeferredWorkLimiter>(4);
+        DeferredForwarder forwarder {client, limiter, 1};
+
+        stateless::RegistrySources sources;
+        sources.nameOf = [](const std::string&)
+        {
+            return std::string {"web-01"};
+        };
+        sources.groups = std::make_shared<FakeGroupSource>(remoted::endpoints::GroupVerdict {kind, "reported"});
+        auto handler = stateless::makeHandler(forwarder, "queue/sockets/engine-ingest-http.sock", nullptr, sources);
+        auto fixture = makeAuthReq(kBatchWithReportedIdentity, "042");
+        auto responder = std::make_shared<CapturingResponder>();
+        auto fut = responder->future();
+
+        handler(fixture.req, responder);
+
+        ASSERT_TRUE(client->called());
+        EXPECT_EQ(headerValues(client->request(), "X-Wazuh-Agent-Metadata"),
+                  std::vector<std::string> {R"({"name":"web-01"})"});
+        client->fire(DownstreamError::None, DownstreamResponse {200, ""});
+        ASSERT_EQ(fut.wait_for(std::chrono::seconds {2}), std::future_status::ready);
+        EXPECT_EQ(fut.get().status, 202);
+    }
+}
+
+// With no source wired the header still goes out, empty: the engine then keeps neither field.
+TEST(StatelessMakeHandler, SendsEmptyRegistryMetadataWithoutSources)
+{
+    auto client = std::make_shared<FakeDownstreamClient>();
+    auto limiter = std::make_shared<DeferredWorkLimiter>(4);
+    DeferredForwarder forwarder {client, limiter, 1};
+
+    auto handler = stateless::makeHandler(forwarder, "queue/sockets/engine-ingest-http.sock");
+    auto fixture = makeAuthReq(kBatchWithReportedIdentity, "042");
+    auto responder = std::make_shared<CapturingResponder>();
+
+    handler(fixture.req, responder);
+
+    ASSERT_TRUE(client->called());
+    EXPECT_EQ(headerValues(client->request(), "X-Wazuh-Agent-Metadata"), std::vector<std::string> {"{}"});
+    client->fire(DownstreamError::None, DownstreamResponse {200, ""});
+}
+
+// The membership may be answered later, from another call stack: the batch is forwarded then, once,
+// and answered as usual.
+TEST(StatelessMakeHandler, ForwardsOnceTheGroupSourceAnswers)
+{
+    auto client = std::make_shared<FakeDownstreamClient>();
+    auto limiter = std::make_shared<DeferredWorkLimiter>(4);
+    DeferredForwarder forwarder {client, limiter, 1};
+    auto groupSource = std::make_shared<FakeGroupSource>(
+        remoted::endpoints::GroupVerdict {remoted::endpoints::GroupVerdictKind::Selector, "default"},
+        /*deferred=*/true);
+
+    stateless::RegistrySources sources;
+    sources.groups = groupSource;
+    auto handler = stateless::makeHandler(forwarder, "queue/sockets/engine-ingest-http.sock", nullptr, sources);
+    auto fixture = makeAuthReq(kBatchWithReportedIdentity, "042");
+    auto responder = std::make_shared<CapturingResponder>();
+    auto fut = responder->future();
+
+    handler(fixture.req, responder);
+    EXPECT_FALSE(client->called());
+
+    groupSource->release();
+
+    ASSERT_TRUE(client->called());
+    EXPECT_EQ(headerValues(client->request(), "X-Wazuh-Agent-Metadata"),
+              std::vector<std::string> {R"({"groups":["default"]})"});
+    client->fire(DownstreamError::None, DownstreamResponse {200, ""});
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds {2}), std::future_status::ready);
+    EXPECT_EQ(fut.get().status, 202);
+}
+
+// A malformed batch is refused before anything is asked of the registry.
+TEST(StatelessMakeHandler, ValidationFailureAsksNothingOfTheRegistry)
+{
+    auto client = std::make_shared<FakeDownstreamClient>();
+    auto limiter = std::make_shared<DeferredWorkLimiter>(4);
+    DeferredForwarder forwarder {client, limiter, 1};
+    auto groupSource = std::make_shared<FakeGroupSource>(
+        remoted::endpoints::GroupVerdict {remoted::endpoints::GroupVerdictKind::Selector, "default"});
+    bool nameAsked = false;
+
+    stateless::RegistrySources sources;
+    sources.nameOf = [&nameAsked](const std::string&)
+    {
+        nameAsked = true;
+        return std::string {};
+    };
+    sources.groups = groupSource;
+    auto handler = stateless::makeHandler(forwarder, "queue/sockets/engine-ingest-http.sock", nullptr, sources);
+    auto fixture = makeAuthReq("E no header\n", "042");
+    auto responder = std::make_shared<CapturingResponder>();
+    auto fut = responder->future();
+
+    handler(fixture.req, responder);
+
+    ASSERT_EQ(fut.wait_for(std::chrono::seconds {2}), std::future_status::ready);
+    EXPECT_EQ(fut.get().status, 400);
+    EXPECT_FALSE(client->called());
+    EXPECT_FALSE(nameAsked);
+    EXPECT_TRUE(groupSource->askedFor().empty());
 }
 
 // Local slice failures and relayed engine rejections share the response counter. Only local
