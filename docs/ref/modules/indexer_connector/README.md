@@ -258,13 +258,18 @@ holds them is stopping: it replies `200`, leaves those shards' documents out and
   callback has already run for the earlier ones, and the walk must be treated as incomplete.
 - **HTTP errors keep their status.** A failed PIT creation or search, with or without a PIT, carries
   the indexer's status in `statusCode()`, so a `404` still means a missing index or document and a
-  refusal is reported as the `503`/`500` it is.
+  refusal is reported as the `503`/`500` it is. An `IndexerConnectorAsync` PIT search whose answer
+  cannot be used (no `hits`, a body that does not parse, or neither `onSuccess` nor `onError` ran) throws
+  `Category::DocumentRejected` with `statusCode()` 0, so a caller does not take it for a transport
+  failure (`Category::Other`, no status) and retry it.
 - **Only the searches without a PIT retry a refusal.** `IndexerConnectorSync` repeats a PIT search
   answered `429` within its retry budget; every other PIT failure, a refusal included, goes to the
   caller without a retry. `executeSearchQuery()` retries a refused search answered `503` within the
   same budget as any other `502`/`503`/`504` (see the table above); a `500` refusal is not retried, and
   a spent budget throws `Category::RetryExhausted` with the status of the last attempt when it was a `502`/`503`/`504` (`0` otherwise). The PIT callers repeat the whole read (the engine's content sync, the vulnerability feed's
-  page retry). What each caller of the synchronous searches does with a refusal: the vulnerability scanner fails the scan (a feed-update
+  page retry), except the engine's IOC download, which retries the failed page itself on the same PIT
+  and cursor when it was answered `429`/`502`/`503`/`504` or got no answer (see the engine's
+  `wiconnector` README). What each caller of the synchronous searches does with a refusal: the vulnerability scanner fails the scan (a feed-update
   rescan marks the agent's scan as incomplete; the baseline's probe of the indices a scan reads takes it as "cannot be read" and does
   not count that pass against the agents); the `inventory_sync_server` checksum answers a generic `503` without `Retry-After`
   when the indexer answered `5xx` (after the connector's retries for a `502`/`503`/`504`); the feed downloader's polls count the refusal as a failed query and keep waiting, with no
@@ -288,7 +293,8 @@ of the answer, in every request of both connectors and of the health probe. The 
   does not resend the batch, because the indexer did process it: see the retry table above.
 - **Nesting depth.** An answer nested deeper than 256 levels is refused before it is parsed
   (`response nested deeper than 256 levels`): a search throws `IndexerConnectorException` with
-  `Search request returned an invalid response: …` and no HTTP status, a point in time creation throws too, a sync `_bulk` or by-query counts as failed, the health probe marks the host
+  `Search request returned an invalid response: …` and no HTTP status (on a PIT search of
+  `IndexerConnectorAsync`, with `Category::DocumentRejected`), a point in time creation throws too, a sync `_bulk` or by-query counts as failed, the health probe marks the host
   unavailable. Callers copy and serialise what the connector returns, which recurses once per level; the
   check keeps a hostile answer from stopping the process.
 - **Redirections.** No request follows a redirection. A 301, 302, 303, 307 or 308 answer is a failed
