@@ -1904,6 +1904,57 @@ TEST_F(ControlStreamTest, NotifyWithAHigherCaGenerationArmsARefresh)
     EXPECT_EQ(1789000010, m_caPublication.local()); // Nothing is installed by observing.
 }
 
+/* What the agent logs when a Notify arms a CA refresh. */
+class ControlStreamCaLogTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+
+        void armRefresh()
+        {
+            const std::string notify = R"({"status":"ok","ca_generation":1789000012})";
+            EXPECT_CALL(m_performer, perform(_))
+            .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+            .WillOnce(Return(response(TransportStatus::Ok, 200, notify)))
+            .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+
+            m_stream.step(m_waiter); // Startup.
+            m_stream.step(m_waiter); // Notify.
+        }
+};
+
+TEST_F(ControlStreamCaLogTest, ArmedRefreshIsLoggedInPlainWordsWithBothVersions)
+{
+    armRefresh();
+
+    const auto lines = loggedAt(INFO_LEVEL, "newer CA bundle");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("The manager has a newer CA bundle than this agent; downloading it (manager's version 1789000012, "
+              "this agent's 1789000010).",
+              lines[0]);
+}
+
+/* An agent that records no publication says "none", not the -1 that stands for it internally. */
+TEST_F(ControlStreamCaLogTest, ArmedRefreshWithoutALocalPublicationSaysNone)
+{
+    m_caPublication.setLocal(CA_PUBLICATION_UNKNOWN);
+    armRefresh();
+
+    const auto lines = loggedAt(INFO_LEVEL, "newer CA bundle");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("The manager has a newer CA bundle than this agent; downloading it (manager's version 1789000012, "
+              "this agent's none).",
+              lines[0]);
+}
+
 TEST_F(ControlStreamTest, NotifyWithALowerCaGenerationIsIgnored)
 {
     const std::string notify = R"({"status":"ok","ca_generation":1789000009})";

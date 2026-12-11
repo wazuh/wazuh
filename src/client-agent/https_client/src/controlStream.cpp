@@ -574,9 +574,14 @@ void ControlStream::maybeAdoptCaPublication(std::optional<std::int64_t> advertis
     // Logged on the observation that arms the refresh, not on every notify that raises the
     // target: at the keepalive cadence the latter would be a line every ten seconds for as long
     // as a rotation is in flight.
-    LOGFN_INFO(m_logFn, "Manager advertises CA bundle publication %lld; the agent holds %lld. A refresh is due.",
-               static_cast<long long>(m_caPublication.pending()),
-               static_cast<long long>(m_caPublication.local()));
+    // Plain words for the operator; the two versions stay at the end for whoever has to compare
+    // them with the manager's, and "none" stands for CA_PUBLICATION_UNKNOWN rather than a -1.
+    const std::int64_t local = m_caPublication.local();
+    const std::string localVersion = (local == CA_PUBLICATION_UNKNOWN) ? std::string("none")
+                                     : std::to_string(static_cast<long long>(local));
+    LOGFN_INFO(m_logFn, "The manager has a newer CA bundle than this agent; downloading it (manager's "
+               "version %lld, this agent's %s).",
+               static_cast<long long>(m_caPublication.pending()), localVersion.c_str());
 }
 
 void ControlStream::maybeRequestVdRescan(uint64_t offset, Waiter& waiter)

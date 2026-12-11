@@ -1250,7 +1250,7 @@ static void test_reenroll_thread_succeeds_on_first_attempt(void **state)
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 
@@ -1278,7 +1278,7 @@ static void test_reenroll_thread_reloads_a_copied_identity(void **state)
                   "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 
@@ -1330,7 +1330,7 @@ static void test_reenroll_thread_retries_with_backoff_then_succeeds(void **state
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 }
@@ -1368,7 +1368,7 @@ static void test_reenroll_thread_backoff_follows_the_resolved_ramp(void **state)
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, true);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
 
     bridge_reenroll_thread(FAKE_HANDLE);
 }
@@ -1398,7 +1398,7 @@ static void test_reenroll_thread_logs_error_when_new_key_fails_validation(void *
     expect_string(__wrap_hc_set_agent_identity, key_hex, keys.keyentries[0]->raw_key);
     will_return(__wrap_hc_set_agent_identity, false);
     expect_string(__wrap__minfo, formatted_msg,
-                  "https_client: re-enrollment succeeded; reloading the signing identity.");
+                  "https_client: re-enrollment succeeded; the agent now uses its new key.");
     expect_string(__wrap__merror, formatted_msg,
                   "https_client: re-enrolled, but the new identity failed validation; traffic stays paused.");
 

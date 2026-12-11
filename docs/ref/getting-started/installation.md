@@ -718,7 +718,7 @@ That is the **Package** and **From sources** methods: the agent is installed but
 ```console
 wazuh-agentd: ERROR: (4112): Invalid server address found: 'MANAGER_IP'
 wazuh-agentd: ERROR: (4128): This agent is not enrolled yet. Enroll it as root before starting it: echo '<TOKEN>' | /var/ossec/bin/wazuh-agent-auth
-wazuh-agentd: ERROR: (1215): No client configured. Exiting.
+wazuh-agentd: ERROR: (1215): Invalid agent configuration (see the error above). Exiting.
 ```
 
 Register it with [`wazuh-agent-auth`](../modules/client/README.md#enrolling-or-re-pointing-an-agent), which installs the trust anchor, enrolls, and writes the manager address the token names. Pipe the token into it, then start the agent:

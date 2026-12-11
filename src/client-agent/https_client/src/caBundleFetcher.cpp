@@ -245,7 +245,7 @@ void CaBundleFetcher::performRefresh(std::int64_t target, Waiter& waiter)
         m_dueAt.reset();
         m_backoff.reset();
         m_attempts = 0;
-        LOGFN_INFO(m_logFn, "Adopted CA bundle publication %lld.", static_cast<long long>(target));
+        LOGFN_INFO(m_logFn, "Installed the manager's new CA bundle (version %lld).", static_cast<long long>(target));
         return;
     }
 

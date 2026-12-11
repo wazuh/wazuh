@@ -22,7 +22,9 @@
 #include <utility>
 #include <vector>
 
-// LOGLEVEL_WARNING / LOGLEVEL_INFO / LOGLEVEL_DEBUG as the agent defines them (loggerHelper.h).
+// LOGLEVEL_ERROR / LOGLEVEL_WARNING / LOGLEVEL_INFO / LOGLEVEL_DEBUG as the agent defines them
+// (loggerHelper.h).
+inline constexpr int ERROR_LEVEL {3};
 inline constexpr int WARNING_LEVEL {2};
 inline constexpr int INFO_LEVEL {1};
 inline constexpr int DEBUG_LEVEL {0};

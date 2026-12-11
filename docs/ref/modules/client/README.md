@@ -228,7 +228,7 @@ An agent that has just enrolled reloads itself once, shortly after it starts tal
 
 On Linux and macOS the reload is `wazuh-control reload` (`systemctl reload wazuh-agent` while systemd runs the agent): it restarts every daemon except `wazuh-agentd`. On Windows it stops and starts the agent service. A configuration that fails validation is not applied, and the modules stay on hold until the manager provides a valid one (see [Centralized configuration](../agent-management/centralized-configuration.md)).
 
-When the manager later reports the agent's key as unknown, the running agent enrolls again on its own (with its [re-enrollment secret](configuration.md#re-enrollment) when it holds one), waits `<delay_after_enrollment>`, and logs `https_client: re-enrollment succeeded; reloading the signing identity.` Its daemons keep running; a reload follows only if the manager then reports a different configuration hash, and only with `auto_restart` enabled.
+When the manager later reports the agent's key as unknown, the running agent enrolls again on its own (with its [re-enrollment secret](configuration.md#re-enrollment) when it holds one), waits `<delay_after_enrollment>`, and logs `https_client: re-enrollment succeeded; the agent now uses its new key.` Its daemons keep running; a reload follows only if the manager then reports a different configuration hash, and only with `auto_restart` enabled.
 
 ---
 
