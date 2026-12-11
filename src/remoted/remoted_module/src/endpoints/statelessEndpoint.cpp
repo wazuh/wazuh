@@ -154,9 +154,8 @@ namespace remoted::endpoints::stateless
                                                          const remoted::metrics::EndpointHttpMetrics* metrics,
                                                          RegistrySources sources)
     {
-        // The last step of every request, run inline or from the group source's answer. It never
-        // lets an exception out: the second caller is a lookup thread that would not answer the
-        // agent, so a failure here is answered as the transient 503 the agent retries.
+        // The last step of every request. It never lets an exception out: a failure here is
+        // answered as the transient 503 the agent retries.
         auto forwardBatch = [&forwarder, socketPath = std::move(socketPath), metrics](
                                 std::shared_ptr<const remoted::auth::AuthenticatedRequest> authReq,
                                 std::shared_ptr<remoted::http::IHttpResponder> responder,
@@ -211,22 +210,16 @@ namespace remoted::endpoints::stateless
                 return;
             }
 
-            // Only an established membership names groups. Any other verdict forwards the batch
-            // without them: events are not held back for the agent database, and a membership the
-            // manager cannot state is not replaced by the one the request states.
-            const std::string agentId = authReq->agentId;
-            sources.groups->resolveSelector(
-                agentId,
-                [forwardBatch, authReq = std::move(authReq), responder = std::move(responder), name = std::move(name)](
-                    remoted::endpoints::GroupVerdict verdict) mutable
-                {
-                    std::optional<std::vector<std::string>> groups;
-                    if (verdict.kind == remoted::endpoints::GroupVerdictKind::Selector)
-                    {
-                        groups = splitSelector(verdict.selector);
-                    }
-                    forwardBatch(std::move(authReq), std::move(responder), name, groups);
-                });
+            // Answered from memory, never from the agent database: a batch does not wait for it and
+            // costs it nothing. Without an established membership at hand the batch goes without
+            // groups, and a membership the manager cannot state is not replaced by the one the
+            // request states.
+            std::optional<std::vector<std::string>> groups;
+            if (const auto selector = sources.groups->knownSelector(authReq->agentId))
+            {
+                groups = splitSelector(*selector);
+            }
+            forwardBatch(std::move(authReq), std::move(responder), name, groups);
         };
     }
 

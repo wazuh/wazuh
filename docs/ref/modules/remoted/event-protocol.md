@@ -130,11 +130,16 @@ On `POST /stateless`:
   writes them over `wazuh.agent.name` and `wazuh.agent.groups` of the header. The agent still sends
   both fields; they are never used.
 - A value the manager cannot state is **left out of the events**, not taken from the header. The
-  groups are left out while the membership is not established on the node that received the batch:
-  its agent database has no row for the agent yet (a worker that has not synchronized a new
-  enrollment), does not answer, or changed while it was being read. The batch is processed all the
-  same, and the following ones carry the groups once the membership is read. An agent with no group
-  of its own is a member of `default`.
+  groups are the membership the node that received the batch holds in memory; a batch never waits
+  for the agent database and is never refused for it. They are left out while that node holds no
+  membership for the agent: right after remoted starts, on a node the agent's keepalives do not
+  reach until it has read the membership once (about a second, in the background), while its agent
+  database has no row for the agent yet (a worker that has not synchronized a new enrollment) or
+  does not answer, and for a moment after the membership changes. The batch is processed all the
+  same. An agent with no group of its own is a member of `default`.
+- After a group change the events carry the previous groups until the node learns of it: on a worker
+  that is the cluster synchronization (a few seconds), and on a node that receives the agent's
+  batches but not its keepalives up to 60 seconds.
 - The groups are also left out when the list does not fit the header (4 KiB as JSON), and the name
   as well if it alone does not fit.
 - `wazuh.agent.version` and `wazuh.agent.host.*` come from the agent. The manager holds no record of

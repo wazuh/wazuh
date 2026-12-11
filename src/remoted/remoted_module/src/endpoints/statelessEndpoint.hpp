@@ -122,10 +122,10 @@ namespace remoted::endpoints::stateless
      * also carrying registryMetadata() built from @p sources. The header is always sent: with no
      * source it is `{}`.
      *
-     * The group membership is asked of @p sources.groups, which answers inline from a fresh registry
-     * entry and otherwise after one coalesced, bounded lookup in the local agent database; the batch
-     * is forwarded from that answer, on whichever thread delivers it. A batch is never refused or
-     * held back because the membership is unknown: it is forwarded without groups.
+     * The group membership is the one @p sources.groups already holds in memory
+     * (IAgentGroupSource::knownSelector()): the handler never waits for the agent database and never
+     * reads it, and forwards before it returns. A batch is never refused or held back because the
+     * membership is unknown: it is forwarded without groups.
      *
      * @warning The returned handler stores a reference to @p forwarder. The caller must guarantee
      * forwarder outlives every route registered with it -- i.e. the HTTP server (which owns the route

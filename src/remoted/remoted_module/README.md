@@ -755,13 +755,19 @@ src/endpoints/
   - `nameOf` reads the name column of `client.keys` (`Keystore::name()`), the entry the request was
     just authenticated against. It is not on `IAgentKeystore`: authentication does not need it.
   - `groups` is the same `IAgentGroupSource` instance `/download` authorizes against
-    (`RegistryAgentGroupSource`): a fresh `AgentRegistry` entry answers inline, anything else goes
-    through the coalesced, bounded `RegistryLookup`, and the batch is forwarded from its answer, on
-    the lookup's thread when it is not inline. Only a `Selector` verdict names groups; `Deny`,
-    `Unavailable`, `NoRow` and `Superseded` forward the batch **without groups**. Events are never
-    refused or held back for the agent database, and a membership the manager cannot state is never
-    replaced by the one the request states. The waiters are bounded per agent and in total and are
-    shared with `/download`; over a bound the answer is `Unavailable` at once.
+    (`RegistryAgentGroupSource`), asked through `knownSelector()`, not through the
+    `resolveSelector()` that `/download` authorizes with: the handler reads the `AgentRegistry` entry
+    and forwards before it returns. It never waits for wazuh-db and never reads it; the cost per batch
+    is one registry read. An established membership is used whatever its age (an invalidation zeroes
+    its stamp, so it is the last one nobody contradicted); without one the batch is forwarded
+    **without groups**. Events are never refused or held back for the agent database, and a
+    membership the manager cannot state is never replaced by the one the request states.
+    Keeping the entry current is `/control`'s work (every keepalive refreshes it within
+    `remoted.control_groups_refresh_interval`). For an agent whose keepalives do not reach this node,
+    `knownSelector()` starts a `RegistryLookup` nobody waits for: at most one per agent per second
+    while no membership is established, and one per agent per 60 s to refresh one that is
+    (`kKnownRetrySec`, `kKnownRefreshSec`). An agent served by `/control` here costs wazuh-db nothing
+    on this path.
 
   The header is always sent, `{}` when no source is wired, so a handler built without sources
   drops both fields instead of passing the agent's through. The text is ASCII only (`ensure_ascii`,

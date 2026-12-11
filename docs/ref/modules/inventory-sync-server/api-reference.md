@@ -116,8 +116,14 @@ own (`index.mapping.total_fields.limit` and `index.mapping.depth.limit` less the
 mounted at): a report beyond them could not be stored whole whatever the mapping already held. The limits are
 fixed; the reports the agent's modules build stay well inside them.
 
-The bounds are per report. They do not reserve room in the mapping: a field any agent adds still counts
-against the limit all agents share, as described under [`POST /stats`](#post-stats).
+The bounds are per report. They do not reserve room in the mapping: the fields the index template
+declares and every field any agent has added count against the same limit, so a report inside the
+bounds — one naming close to 1000 new fields always — can still be accepted with `200` and then refused
+by the indexer, as described under [`POST /stats`](#post-stats).
+
+Through remoted the agent does not see which bound a report broke: remoted answers every refusal of
+this server with one fixed body (`Invalid stats document` / `Invalid config document`). The `error`
+values above are this server's own answer on its socket.
 
 ## Request headers
 
