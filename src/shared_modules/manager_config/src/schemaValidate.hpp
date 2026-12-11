@@ -23,12 +23,13 @@ namespace manager_config::detail
     const rapidjson::Document& schemaDocument();
 
     /// Validate a raw document against the embedded schema. The error carries the JSON pointer of the
-    /// offending value and the violated keyword ("/remote/https/port: does not satisfy 'maximum'").
-    std::optional<Error> validateAgainstSchema(const rapidjson::Document& document);
+    /// offending value and the violated keyword ("/remote/https/port: does not satisfy 'maximum'"); its hints are
+    /// written for the language the document was read from (`format`).
+    std::optional<Error> validateAgainstSchema(const rapidjson::Document& document, Format format = Format::Xml);
 
     /// Every violation of the embedded schema in one pass (rapidjson's kValidateContinueOnErrorFlag), each worded
     /// as validateAgainstSchema() words its single error, in the order of the document (a missing option after
     /// the other problems of the object that misses it). Empty when the document is valid.
-    std::vector<Error> validateAgainstSchemaAll(const rapidjson::Document& document);
+    std::vector<Error> validateAgainstSchemaAll(const rapidjson::Document& document, Format format = Format::Xml);
 
 } // namespace manager_config::detail
