@@ -7,6 +7,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 #include <api/adapter/baseHandler_test.hpp>
 #include <api/tester/handlers.hpp>
@@ -1231,9 +1232,10 @@ TEST(RunPostTimeout, UsesConfiguredTestTimeout)
  * Output events nested deeper than the response format allows
  *
  * The response carries the output event as a protobuf Struct. An event of up to 31 levels of objects or
- * arrays is returned; a deeper one is refused when the response is serialised (from 32 levels) or, before
- * that step, when the event is converted into the Struct (nested objects from 34 levels). Both are answered
- * as a request error instead of escaping the handler.
+ * arrays is returned; a value nested deeper is refused when the response is serialised (a value inside the
+ * 32nd container, so an empty container at level 32 is still returned) or, before that step, when the event
+ * is converted into the Struct (nested objects from 34 levels). Both are answered as a request error instead
+ * of escaping the handler.
  **********************************************************************/
 namespace
 {
@@ -1254,6 +1256,23 @@ std::string nestedObjects(const std::size_t depth)
 std::string nestedArrays(const std::size_t depth)
 {
     return R"({"a":)" + std::string(depth - 1, '[') + R"("v")" + std::string(depth - 1, ']') + "}";
+}
+
+/// An event of `depth` nested objects, the root included, the innermost one empty.
+std::string nestedObjectsEmptyLeaf(const std::size_t depth)
+{
+    std::string text {"{}"};
+    for (std::size_t i = 1; i < depth; ++i)
+    {
+        text = R"({"a":)" + text + "}";
+    }
+    return text;
+}
+
+/// An event of `depth` levels: the root object holding `depth - 1` nested arrays, the innermost one empty.
+std::string nestedArraysEmptyLeaf(const std::size_t depth)
+{
+    return R"({"a":)" + std::string(depth - 1, '[') + std::string(depth - 1, ']') + "}";
 }
 
 std::shared_ptr<MockTesterAPI> makeTesterAnswering(const std::string& outputJson)
@@ -1314,16 +1333,21 @@ std::vector<NestedOutputCase> nestedOutputCases()
     std::vector<NestedOutputCase> cases;
     const std::vector<std::pair<std::string, std::function<httpsrv::Response(const std::string&)>>> routes {
         {"Logtest", runLogtestWithOutput}, {"TesterRun", runTesterWithOutput}};
-    const std::vector<std::pair<std::string, std::function<std::string(std::size_t)>>> shapes {
-        {"Objects", nestedObjects}, {"Arrays", nestedArrays}};
+    using Depths = std::vector<std::pair<std::size_t, bool>>;
     // 31: deepest event returned. 32: refused when the response is serialised. 34: nested objects are refused
     // when the event is converted. 64 and 256: far beyond both, 256 being the deepest event the parsers accept.
-    const std::vector<std::pair<std::size_t, bool>> depths {
-        {1, true}, {31, true}, {32, false}, {33, false}, {34, false}, {64, false}, {256, false}};
+    const Depths valueLeaf {{1, true}, {31, true}, {32, false}, {33, false}, {34, false}, {64, false}, {256, false}};
+    // What is refused is a value inside the 32nd container: an empty one there is still returned.
+    const Depths emptyLeaf {{32, true}, {33, false}};
+    const std::vector<std::tuple<std::string, std::function<std::string(std::size_t)>, Depths>> shapes {
+        {"Objects", nestedObjects, valueLeaf},
+        {"Arrays", nestedArrays, valueLeaf},
+        {"EmptyObject", nestedObjectsEmptyLeaf, emptyLeaf},
+        {"EmptyArray", nestedArraysEmptyLeaf, emptyLeaf}};
 
     for (const auto& [routeName, run] : routes)
     {
-        for (const auto& [shapeName, makeEvent] : shapes)
+        for (const auto& [shapeName, makeEvent, depths] : shapes)
         {
             for (const auto& [depth, shown] : depths)
             {
@@ -1351,6 +1375,10 @@ TEST_P(NestedOutputTest, Handler)
     if (tc.shown)
     {
         EXPECT_EQ(res.status, 200);
+        ASSERT_TRUE(std::holds_alternative<eEngine::tester::RunPost_Response>(parsed)) << res.body;
+        const auto& response = std::get<eEngine::tester::RunPost_Response>(parsed);
+        EXPECT_EQ(response.status(), eEngine::ReturnStatus::OK);
+        EXPECT_TRUE(response.has_result());
         // The event travels unchanged
         EXPECT_NE(res.body.find(event), std::string::npos) << res.body;
         return;
@@ -1362,6 +1390,10 @@ TEST_P(NestedOutputTest, Handler)
     const auto& response = std::get<eEngine::tester::RunPost_Response>(parsed);
     EXPECT_EQ(response.status(), eEngine::ReturnStatus::ERROR);
     EXPECT_EQ(response.error().rfind(OUTPUT_NOT_SHOWABLE_MSG, 0), 0) << response.error();
+    // The reason given by the conversion follows the fixed text
+    const auto separator = response.error().find("): ");
+    ASSERT_NE(separator, std::string::npos) << response.error();
+    EXPECT_GT(response.error().size(), separator + 3) << response.error();
     EXPECT_FALSE(response.has_result());
 }
 
