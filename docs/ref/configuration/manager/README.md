@@ -56,6 +56,10 @@ A duplicate key (the first occurrence is kept), a key that is not a string (`151
 character in a quoted value or key (`"\0"`) are reported on their pointer while the rest of the file is still
 validated. Comments (`# …`) are allowed anywhere and ignored.
 
+A control character typed into the file as is (any but tab, line feed and carriage return, DEL included) makes the
+whole file invalid YAML, in a comment too. Written as an escape in a double-quoted string (`"\x01"`, `"\t"`), it is a
+value like any other: each option's own rules accept or refuse it. NUL alone is refused in every form.
+
 ## Validation and tools
 
 - `bin/wazuh-manager-conf [-f <file>] [-H <home>] [--skip-file-checks] <command>` reads
