@@ -633,6 +633,21 @@ static void test_wait_exit(void **state)
     assert_int_equal(gone, 0);
 }
 
+static void test_delete_dump_key(void **state)
+{
+    HKEY key;
+
+    (void)state;
+    assert_int_equal(RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                     NULL, &key, NULL), ERROR_SUCCESS);
+    RegCloseKey(key);
+
+    assert_int_equal(installer_delete_dump_key(), ERROR_SUCCESS);
+    assert_int_equal(RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key),
+                     ERROR_FILE_NOT_FOUND);
+    assert_int_equal(installer_delete_dump_key(), ERROR_SUCCESS);
+}
+
 int main(int argc, char **argv)
 {
     const struct CMUnitTest tests[] = {
@@ -660,6 +675,7 @@ int main(int argc, char **argv)
         cmocka_unit_test(test_is_drive_root),
         cmocka_unit_test(test_remove_all),
         cmocka_unit_test(test_wait_exit),
+        cmocka_unit_test(test_delete_dump_key),
     };
 
     run_as_agent_stub(argc, argv);

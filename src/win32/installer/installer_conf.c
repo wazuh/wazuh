@@ -1281,3 +1281,10 @@ int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms)
     CloseHandle(snap);
     return running;
 }
+
+long installer_delete_dump_key(void)
+{
+    LSTATUS rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, KEY_WOW64_64KEY, 0);
+
+    return rc == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : rc;
+}

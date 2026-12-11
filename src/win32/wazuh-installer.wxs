@@ -145,6 +145,7 @@
         <CustomAction Id="CloseGUI" BinaryKey="WazuhInstallerCA" DllEntry="KillGUITask" Return="check" Execute="deferred" Impersonate="no"/>
 
         <CustomAction Id="CreateDumpRegistryKey" BinaryKey="WazuhInstallerCA" DllEntry="CreateDumpRegistryKey" Return="check" Execute="deferred" Impersonate="yes" />
+        <CustomAction Id="RemoveDumpRegistryKey" BinaryKey="WazuhInstallerCA" DllEntry="RemoveDumpRegistryKey" Return="ignore" Execute="commit" Impersonate="no" />
         <UI>
             <UIRef Id="WixUI_Advanced" />
             <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="CustomCheckDialog" Order="4"><![CDATA[WIXUI_DONTVALIDATEPATH OR WIXUI_INSTALLDIR_VALID="1"]]></Publish>
@@ -213,7 +214,8 @@
  		    <Custom Action="CustomAction_RemoveAllScript" After="SetRemoveAllDataValue">(NOT UPGRADINGPRODUCTCODE) AND (REMOVE="ALL")</Custom>
 
 
-            <Custom Action="CreateDumpRegistryKey" Before="InstallFinalize">GENERATE_DUMP = "1" AND DEFAULT_GENERATE_DUMP = "1"</Custom>
+            <Custom Action="CreateDumpRegistryKey" Before="InstallFinalize">GENERATE_DUMP = "1" AND DEFAULT_GENERATE_DUMP = "1" AND NOT (REMOVE="ALL")</Custom>
+            <Custom Action="RemoveDumpRegistryKey" Before="InstallFinalize">(NOT UPGRADINGPRODUCTCODE) AND (REMOVE="ALL")</Custom>
         </InstallExecuteSequence>
 
         <Directory Id="TARGETDIR" Name="SourceDir">
