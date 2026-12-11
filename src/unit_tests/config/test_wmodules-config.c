@@ -214,6 +214,57 @@ static void test_Read_WModule_syscollector_warns_without_agent_cfg(void **state)
     OS_ClearXML(&xml);
 }
 
+/* Rejection test: per-policy 'enabled' attribute only accepts "yes"/"no".
+ * Any other spelling is rejected with an error. */
+static void test_Test_WModule_sca_policy_enabled_rejects_invalid_values(void **state) {
+    const char *invalid_values[] = {"true", "false", "1", "0", "No", "NO", "invalid"};
+    size_t n = sizeof(invalid_values) / sizeof(invalid_values[0]);
+
+    for (size_t i = 0; i < n; i++) {
+        char conf[512];
+        snprintf(conf, sizeof(conf),
+                 "<agent_config>"
+                 "<sca>"
+                 "<policies>"
+                 "<policy enabled=\"%s\">/path.yml</policy>"
+                 "</policies>"
+                 "</sca>"
+                 "</agent_config>",
+                 invalid_values[i]);
+
+        if (write_conf(conf) != 0) {
+            fail();
+        }
+
+        expect_any(__wrap__mterror, tag);
+        expect_string(__wrap__mterror, formatted_msg, "Invalid content for attribute 'enabled' at module 'sca'.");
+        expect_string(__wrap__merror, formatted_msg, "(1202): Configuration error at 'test_wmodules-config.conf'.");
+        expect_string(__wrap__merror, formatted_msg, "(1207): WModule remote configuration in 'test_wmodules-config.conf' is corrupted.");
+
+        assert_int_equal(Test_WModule(TEST_CONF_PATH), -1);
+    }
+}
+
+/* Acceptance test: per-policy 'enabled' accepts "yes"/"no", honors
+ * attribute regardless of position, and defaults to enabled when omitted. */
+static void test_Test_WModule_sca_policy_enabled_accepts_valid_values(void **state) {
+    if (write_conf("<agent_config>"
+                    "<sca>"
+                    "<policies>"
+                    "<policy enabled=\"yes\">/path.yml</policy>"
+                    "<policy enabled=\"no\">/path.yml</policy>"
+                    "<policy>/path.yml</policy>"
+                    "<policy foo=\"bar\" enabled=\"no\">/path.yml</policy>"
+                    "<policy enabled=\"no\" foo=\"bar\">/path.yml</policy>"
+                    "</policies>"
+                    "</sca>"
+                    "</agent_config>") != 0) {
+        fail();
+    }
+
+    assert_int_equal(Test_WModule(TEST_CONF_PATH), 0);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_Test_WModule_syscollector_no_warning, teardown_conf_file),
@@ -224,6 +275,8 @@ int main(void) {
         cmocka_unit_test_teardown(test_Test_WModule_sca_invalid_content_is_reported, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_sca_error_uses_program_tag, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_sca_agent_policy_path_no_warning, teardown_conf_file),
+        cmocka_unit_test_teardown(test_Test_WModule_sca_policy_enabled_rejects_invalid_values, teardown_conf_file),
+        cmocka_unit_test_teardown(test_Test_WModule_sca_policy_enabled_accepts_valid_values, teardown_conf_file),
         cmocka_unit_test(test_Read_WModule_syscollector_warns_without_agent_cfg),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
