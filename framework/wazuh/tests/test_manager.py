@@ -975,6 +975,45 @@ def test_read_manager_conf_raw_unreadable_text_is_not_served(tmp_path):
     assert result.render()['data']['failed_items'][0]['error']['code'] == 1131
 
 
+def _audit_lines_of_raw_read(text: str, read_secrets: bool, tmp_dir) -> tuple:
+    """read_manager_conf(raw=True) on `text`, and the audit lines it wrote."""
+    audit = MagicMock()
+    with patch('wazuh.rbac.decorators._audit_logger', return_value=audit), \
+            patch('wazuh.rbac.decorators.current_user') as user:
+        user.get.return_value = 'auditor'
+        result = _read_raw(text, read_secrets=read_secrets, tmp_dir=tmp_dir)
+    return result, [call.args[0] for call in audit.info.call_args_list]
+
+
+def test_read_manager_conf_raw_in_clear_is_audited(tmp_path):
+    """A raw read served in clear leaves a line naming who read which secret, and never its value."""
+    result, lines = _audit_lines_of_raw_read(_MANAGER_CONF_WITH_CLUSTER_KEY, read_secrets=True, tmp_dir=tmp_path)
+
+    assert result == _MANAGER_CONF_WITH_CLUSTER_KEY
+    assert lines == ["secret_read: user='auditor' served in clear: cluster.key"]
+
+
+@pytest.mark.parametrize('text, read_secrets', [
+    ('cluster:\n  name: "wazuh"\n', True),
+    (_MANAGER_CONF_WITH_CLUSTER_KEY, False),
+])
+def test_read_manager_conf_raw_without_a_secret_served_is_not_audited(text, read_secrets, tmp_path):
+    """No line when no secret is served: the file holds none, or the caller got it masked."""
+    _, lines = _audit_lines_of_raw_read(text, read_secrets=read_secrets, tmp_dir=tmp_path)
+
+    assert lines == []
+
+
+def test_read_manager_conf_raw_unreadable_text_in_clear_names_every_secret(tmp_path):
+    """A file the audit cannot read is still served to a caller allowed to read secrets, and is recorded as holding
+    every secret it may hold."""
+    text = 'cluster:\n  key: "REAL_CLUSTER_SECRET"\n  name: [\n'
+    result, lines = _audit_lines_of_raw_read(text, read_secrets=True, tmp_dir=tmp_path)
+
+    assert result == text
+    assert lines == ["secret_read: user='auditor' served in clear: cluster.key"]
+
+
 @patch('wazuh.core.common.os.chown')
 @patch('wazuh.core.common.os.path.exists', return_value=True)
 @patch('builtins.open', new_callable=mock_open, read_data='test-uuid')
