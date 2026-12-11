@@ -24,6 +24,7 @@ add_library(manager_certs_core STATIC
   src/commands/check.cpp
   src/commands/writeLock.cpp
   src/commands/atomicWrite.cpp
+  src/commands/crlLocks.cpp
   src/commands/add.cpp
   src/commands/remove.cpp
   src/commands/pruneExpired.cpp
