@@ -368,7 +368,7 @@ int wm_task_manager_read_json(const cJSON *section, wmodule *module) {
             char *text = cJSON_PrintUnformatted(item);
             /* Not "the default applies": `-t` (and so every start through wazuh-manager-control)
              * fails on it; only a daemon started by hand keeps the module default. */
-            merror("Invalid value for element '%s': %s is out of range (0 to %d); the value is refused.",
+            merror("Invalid value for option 'task-manager.%s': %s is out of range (0 to %d); the value is refused.",
                    settings[i].key, text != NULL ? text : "(null)", INT_MAX);
             free(text);
             degraded = 1;
