@@ -500,8 +500,8 @@ fi
 # against the home.
 listener_cert() {
     local cert
-    cert="$("$WAZUH_HOME/bin/wazuh-manager-conf" -f "$CONF" -H "$WAZUH_HOME" get remote.https.certificate \
-        2>/dev/null)" || true
+    cert="$("$WAZUH_HOME/bin/wazuh-manager-conf" -f "$CONF" -H "$WAZUH_HOME" --skip-file-checks \
+        get remote.https.certificate 2>/dev/null)" || true
     [[ -n "$cert" ]] || cert="$CONF_DIR/certs/remoted.pem"
     [[ "$cert" == /* ]] || cert="$WAZUH_HOME/$cert"
     printf '%s\n' "$cert"

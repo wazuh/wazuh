@@ -231,8 +231,8 @@ for section, key in (("legacy", "local_ip"), ("https", "bind_addr")):
     chown root:wazuh-manager "$conf"
     chmod 660 "$conf"
 
-    echo "    remote.legacy.local_ip: $("$CONF_TOOL" -f "$conf" get remote.legacy.local_ip)"
-    echo "    remote.https.bind_addr: $("$CONF_TOOL" -f "$conf" get remote.https.bind_addr)"
+    echo "    remote.legacy.local_ip: $("$CONF_TOOL" -f "$conf" --skip-file-checks get remote.legacy.local_ip)"
+    echo "    remote.https.bind_addr: $("$CONF_TOOL" -f "$conf" --skip-file-checks get remote.https.bind_addr)"
     echo "==> Restart the manager to apply: ${WAZUH_MANAGER_HOME}/bin/wazuh-manager-control restart"
 }
 
