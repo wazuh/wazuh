@@ -51,7 +51,7 @@ namespace
 
     /// Same variable w_homedir() honours for the manager (defs.h WAZUH_HOME_ENV).
     constexpr const char* HOME_ENV = "WAZUH_MANAGER_HOME";
-    constexpr const char* DEFAULT_FILE_NAME = "wazuh-manager.conf";
+    constexpr std::string_view DEFAULT_FILE_NAME = manager_config::CONFIG_FILE_NAME;
 
     void usage(std::FILE* out)
     {
@@ -75,7 +75,7 @@ namespace
                    "                      takes no argument of its own.\n"
                    "\n"
                    "Options:\n"
-                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.conf,\n"
+                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.yml,\n"
                    "                      whatever the home).\n"
                    "  -H <home>           Manager home used to resolve relative paths (default: $WAZUH_MANAGER_HOME,\n"
                    "                      else the parent of the bin/ directory holding this program).\n"

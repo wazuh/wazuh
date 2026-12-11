@@ -2,11 +2,11 @@
 
 Configuration reference for the connection between the Wazuh manager and the Wazuh Indexer. Three things configure it:
 
-- the `<indexer>` section of `wazuh-manager.conf`: hosts and TLS files;
+- the `indexer` section of `wazuh-manager.yml`: hosts and TLS files;
 - the `indexer` entries of the [keystore](../keystore/README.md): the account;
 - the internal options: the runtime's own (`wazuh_modules.indexer_client_*`, below) and each consumer's.
 
-The `<indexer>` section and the credentials are read by every manager component that talks to the Indexer: the Indexer Client (modulesd), the engine and the Python framework.
+The `indexer` section and the credentials are read by every manager component that talks to the Indexer: the Indexer Client (modulesd), the engine and the Python framework.
 
 For the module overview, see [Indexer Client](README.md).
 
@@ -14,30 +14,26 @@ For the module overview, see [Indexer Client](README.md).
 
 ## Manager Configuration
 
-**Configuration file:** `/etc/wazuh-manager/wazuh-manager.conf`
+**Configuration file:** `/etc/wazuh-manager/wazuh-manager.yml`
 
-**XML Section:** `<indexer>`
+**YAML Section:** `indexer`
 
-The section is **required**, and so is `<hosts>` with at least one `<host>`: without them the configuration is rejected and the manager does not start. `<ssl>` is optional. An `https` host without a `<ca>` is verified against the first system CA bundle that is a regular file among the 8 system paths; when none of them is, there is nothing to verify it against and, with `verify_certificates` on, the configuration check rejects the configuration (`wazuh-manager-control check`, every start and a configuration upload through the Server API), with the error `no certificate authority to verify the indexer with: the list is empty, a host uses https and this system has no CA bundle (set it to the CA that issued the indexer's certificate)` at `/indexer/ssl/certificate_authorities` (see [verify_certificates](#verify_certificates)).
+The section is **required**, and so is `indexer.hosts` with at least one entry: without them the configuration is rejected and the manager does not start. `indexer.ssl` is optional. An `https` host without an entry in `indexer.ssl.certificate_authorities` is verified against the first system CA bundle that is a regular file among the 8 system paths; when none of them is, there is nothing to verify it against and, with `verify_certificates` on, the configuration check rejects the configuration (`wazuh-manager-control check`, every start and a configuration upload through the Server API), with the error `no certificate authority to verify the indexer with: the list is empty, a host uses https and this system has no CA bundle (set it to the CA that issued the indexer's certificate)` at `/indexer/ssl/certificate_authorities` (see [verify_certificates](#verify_certificates)).
 
 The installer writes this section:
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://127.0.0.1:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
-    </certificate_authorities>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/indexer-ca.pem"
 ```
 
 ### hosts
 
-List of Indexer node URLs, one per `<host>` child element.
+List of Indexer node URLs, one per list entry.
 
 - **Default value:** None (required)
 - **Allowed values:** URLs starting with `http://` or `https://` that name a host (a host name, an IPv4 address, or an IPv6 address in brackets), then an optional `:port` and path (e.g. `https://10.0.0.1:9200`, `https://[fd00::1]:9200`); at least one, no duplicates. `https://` alone is refused
@@ -51,33 +47,33 @@ The configuration check run before every start (`wazuh-manager-conf validate`, a
 
 #### certificate_authorities
 
-CA certificates used to verify the Indexer's certificate, one per `<ca>` child element.
+CA certificates used to verify the Indexer's certificate, one per list entry.
 
 - **Default value:** empty list
 - **Allowed values:** paths to PEM-encoded CA files, each at most 1 MiB and holding at least one certificate
-- **Note:** Optional. Without any `<ca>` the system CA store is used (see [verify_certificates](#verify_certificates)). Every configured file must exist and be well-formed PEM, also when `verify_certificates` is `no`. With several CAs, all of them are trusted; the files are concatenated in memory, no merged file is written. A configured CA always wins over the system store. The minimum protocol is TLS 1.2.
+- **Note:** Optional. With an empty list the system CA store is used (see [verify_certificates](#verify_certificates)). Every configured file must exist and be well-formed PEM, also when `verify_certificates` is `false`. With several CAs, all of them are trusted; the files are concatenated in memory, no merged file is written. A configured CA always wins over the system store. The minimum protocol is TLS 1.2.
 
 #### verify_certificates
 
-Whether the runtime verifies the Indexer's certificate and host name. Only `no` turns verification off: a missing trust anchor never does.
+Whether the runtime verifies the Indexer's certificate and host name. Only `false` turns verification off: a missing trust anchor never does.
 
-- **Default value:** `yes`
-- **Allowed values:** `yes`, `no`
-- **Note:** In the XML the values are `yes` and `no`; in the JSON schema and the effective configuration it is the boolean `ssl.verify_certificates`. What the runtime does, for an `https` host:
+- **Default value:** `true`
+- **Allowed values:** `true`, `false`
+- **Note:** A YAML boolean: `yes` and `no` are strings and are refused. In the JSON schema and the effective configuration it is the boolean `ssl.verify_certificates`. What the runtime does, for an `https` host:
 
-| `verify_certificates` | `<ca>` configured | Trust anchor | Peer / host name checked | Log at start |
+| `verify_certificates` | CA configured | Trust anchor | Peer / host name checked | Log at start |
 |---|---|---|---|---|
-| `yes` | yes | the configured CAs | yes / yes | none |
-| `yes` | no, a system store exists | the first of `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/ca-bundle.pem`, `/var/lib/ca-certificates/ca-bundle.pem`, `/usr/share/ssl/certs/ca-bundle.crt`, `/usr/local/share/certs/ca-root-nss.crt`, `/etc/ssl/cert.pem` that is a **regular file** | yes / yes | INFO `indexer TLS: using the system CA store <path>` |
-| `yes` | no, none of the eight is a regular file | none (curl's built-in bundle and OpenSSL's default trust are never used); the configuration check rejects this case, so the client only gets here when loaded without the file checks | yes / yes: every connection fails certificate verification | WARN `indexer TLS: no CA configured and no system CA store found (<paths>); connections to https host(s) <hosts> will fail certificate verification. Set indexer.ssl.certificate_authorities` |
-| `no` | either | the configured CA, if any | no / no | WARN `indexer TLS: certificate and host name verification disabled (verify_certificates is false) for https host(s) <hosts>; the indexer credentials are sent to an unverified server` |
+| `true` | yes | the configured CAs | yes / yes | none |
+| `true` | no, a system store exists | the first of `/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem`, `/etc/ssl/ca-bundle.pem`, `/var/lib/ca-certificates/ca-bundle.pem`, `/usr/share/ssl/certs/ca-bundle.crt`, `/usr/local/share/certs/ca-root-nss.crt`, `/etc/ssl/cert.pem` that is a **regular file** | yes / yes | INFO `indexer TLS: using the system CA store <path>` |
+| `true` | no, none of the eight is a regular file | none (curl's built-in bundle and OpenSSL's default trust are never used); the configuration check rejects this case, so the client only gets here when loaded without the file checks | yes / yes: every connection fails certificate verification | WARN `indexer TLS: no CA configured and no system CA store found (<paths>); connections to https host(s) <hosts> will fail certificate verification. Set indexer.ssl.certificate_authorities` |
+| `false` | either | the configured CA, if any | no / no | WARN `indexer TLS: certificate and host name verification disabled (verify_certificates is false) for https host(s) <hosts>; the indexer credentials are sent to an unverified server` |
 
 - The first path of the list that is a regular file is the one used. A path that does not exist, is a directory or cannot be resolved (a symbolic link loop, for example) is skipped and the next one is tried. The store is only located at start, not read: a store that is a regular file but is broken (unreadable, not PEM) makes every handshake fail, it does not switch verification off and the next path is not tried. The configuration check (`manager_config`), the C++ client and the Python framework share the one list and the one rule.
-- A malformed `<ca>` or client pair is an error whatever the value: with `no` they are still loaded and validated.
+- A malformed CA file or client pair is an error whatever the value: with `false` they are still loaded and validated.
 - The INFO and the WARN are logged once per start, and only when some host is `https`. Plain `http` hosts are not affected.
-- With `yes`, no `<ca>`, an `https` host and no system bundle, the configuration check rejects the configuration (`wazuh-manager-control check`, every start and a configuration upload through the Server API), with the error `no certificate authority to verify the indexer with: the list is empty, a host uses https and this system has no CA bundle (set it to the CA that issued the indexer's certificate)` at `/indexer/ssl/certificate_authorities`. With `<verify_certificates>no</verify_certificates>` this rule does not apply: no bundle is needed because nothing is verified.
-- If the client is nevertheless started that way (the file checks skipped), there is nothing to verify the server against, so the connection **fails closed**: the client starts, every `https` connection fails certificate verification before the credentials are sent, the nodes are reported down (`Indexer node '<host>' is no longer available. Reason: tls (curl 60)`) and nothing is indexed until a CA is configured. The Wazuh 5.0 connector connected without verifying the server certificate in this case; to keep connecting, set `<certificate_authorities>` (or, for tests only, `<verify_certificates>no</verify_certificates>`).
-- The Python framework (`wazuh.core.indexer`) reads the same option and follows the same policy. With `no` it does not verify the server certificate and it cannot check the host name either (Python cannot check the host name without verifying the peer); it logs `indexer TLS: certificate verification disabled (verify_certificates is false); the host name is not checked either; the indexer credentials are sent to an unverified server`. With `yes` and no CA it uses the same first system path that is a regular file; when none exists it has no trust anchor either (OpenSSL's default trust, `SSL_CERT_FILE` and `SSL_CERT_DIR` included, is not loaded) and it keeps verifying, so its connections fail too, and it logs `indexer TLS: no CA configured and no system CA store found (<paths>); connections to https indexer hosts will fail certificate verification. Set indexer.ssl.certificate_authorities`.
+- With `true`, no CA, an `https` host and no system bundle, the configuration check rejects the configuration (`wazuh-manager-control check`, every start and a configuration upload through the Server API), with the error `no certificate authority to verify the indexer with: the list is empty, a host uses https and this system has no CA bundle (set it to the CA that issued the indexer's certificate)` at `/indexer/ssl/certificate_authorities`. With `indexer.ssl.verify_certificates: false` this rule does not apply: no bundle is needed because nothing is verified.
+- If the client is nevertheless started that way (the file checks skipped), there is nothing to verify the server against, so the connection **fails closed**: the client starts, every `https` connection fails certificate verification before the credentials are sent, the nodes are reported down (`Indexer node '<host>' is no longer available. Reason: tls (curl 60)`) and nothing is indexed until a CA is configured. The Wazuh 5.0 connector connected without verifying the server certificate in this case; to keep connecting, set `indexer.ssl.certificate_authorities` (or, for tests only, `indexer.ssl.verify_certificates: false`).
+- The Python framework (`wazuh.core.indexer`) reads the same option and follows the same policy. With `false` it does not verify the server certificate and it cannot check the host name either (Python cannot check the host name without verifying the peer); it logs `indexer TLS: certificate verification disabled (verify_certificates is false); the host name is not checked either; the indexer credentials are sent to an unverified server`. With `true` and no CA it uses the same first system path that is a regular file; when none exists it has no trust anchor either (OpenSSL's default trust, `SSL_CERT_FILE` and `SSL_CERT_DIR` included, is not loaded) and it keeps verifying, so its connections fail too, and it logs `indexer TLS: no CA configured and no system CA store found (<paths>); connections to https indexer hosts will fail certificate verification. Set indexer.ssl.certificate_authorities`.
 
 #### certificate
 
@@ -98,7 +94,7 @@ Private key of `certificate`.
 
 ## Indexer Credentials
 
-The runtime always authenticates with HTTP basic authentication, also over plain `http`. The user and password are not part of `wazuh-manager.conf`: they are read from the `indexer` column family of the [keystore](../keystore/README.md), keys `username` and `password`.
+The runtime always authenticates with HTTP basic authentication, also over plain `http`. The user and password are not part of `wazuh-manager.yml`: they are read from the `indexer` column family of the [keystore](../keystore/README.md), keys `username` and `password`.
 
 The credential resolver fills them in at installation and before every start: `username` defaults to `wazuh-manager` when it is not set, and `password` is taken from `WAZUH_INDEXER_MANAGER_PASSWORD` in the environment, in `/etc/wazuh-manager/local.env`, or in the indexer's `/etc/wazuh-indexer/export/credentials.env` when the indexer runs on the same host. There is no default password: when the keystore holds no password and none of them supplies one, the start is refused with `MISSING WAZUH_INDEXER_MANAGER_PASSWORD`. See [Credentials](../../getting-started/credentials.md).
 
@@ -194,84 +190,67 @@ Options of the previous library that no longer act (a flush interval, a request 
 
 ### Multi-Node Cluster
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://10.0.0.1:9200</host>
-    <host>https://10.0.0.2:9200</host>
-    <host>https://10.0.0.3:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
-    </certificate_authorities>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://10.0.0.1:9200"
+    - "https://10.0.0.2:9200"
+    - "https://10.0.0.3:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/indexer-ca.pem"
 ```
 
 ### Multiple CA Certificates
 
 If the Indexer nodes' certificates come from different CAs:
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://indexer1.example.com:9200</host>
-    <host>https://indexer2.example.com:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/root-ca-1.pem</ca>
-      <ca>/etc/wazuh-manager/certs/root-ca-2.pem</ca>
-    </certificate_authorities>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://indexer1.example.com:9200"
+    - "https://indexer2.example.com:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/root-ca-1.pem"
+      - "/etc/wazuh-manager/certs/root-ca-2.pem"
 ```
 
 ### Client Certificate
 
 For an Indexer that requires client certificates, name a pair it issued for this manager (with `extendedKeyUsage` `clientAuth`):
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://10.0.0.1:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
-    </certificate_authorities>
-    <certificate>/etc/wazuh-manager/certs/indexer-connector.pem</certificate>
-    <key>/etc/wazuh-manager/certs/indexer-connector-key.pem</key>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://10.0.0.1:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/indexer-ca.pem"
+    certificate: "/etc/wazuh-manager/certs/indexer-connector.pem"
+    key: "/etc/wazuh-manager/certs/indexer-connector-key.pem"
 ```
 
 ### System CA store (no CA configured)
 
 The indexer's certificate comes from a public or corporate CA that the operating system already trusts:
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://indexer.example.com:9200</host>
-  </hosts>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://indexer.example.com:9200"
 ```
 
-On a host without a system CA bundle this configuration is rejected by the configuration check until a `<ca>` is configured (or `verify_certificates` is `no`).
+On a host without a system CA bundle this configuration is rejected by the configuration check until an entry is added to `indexer.ssl.certificate_authorities` (or `verify_certificates` is `false`).
 
 ### Verification disabled (testing only)
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://10.0.0.1:9200</host>
-  </hosts>
-  <ssl>
-    <verify_certificates>no</verify_certificates>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://10.0.0.1:9200"
+  ssl:
+    verify_certificates: false
 ```
 
 Certificate and host name are not checked and a WARN is logged at every start. Do not use it in production: the indexer credentials travel to whoever answers.
@@ -280,15 +259,13 @@ Certificate and host name are not checked and a WARN is logged at every start. D
 
 **WARNING:** Not for production: credentials and data travel unencrypted.
 
-```xml
-<indexer>
-  <hosts>
-    <host>http://INDEXER_HOST:9200</host>
-  </hosts>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "http://INDEXER_HOST:9200"
 ```
 
-`INDEXER_HOST` is a placeholder for the indexer's address. Without `<ssl>` no CA file or client pair is required or imported, but the indexer password is still required in the keystore.
+`INDEXER_HOST` is a placeholder for the indexer's address. Without `indexer.ssl` no CA file or client pair is required or imported, but the indexer password is still required in the keystore.
 
 ### Giving the runtime more memory and threads on a busy manager
 
@@ -333,7 +310,7 @@ grep "indexer-client" /var/wazuh-manager/logs/wazuh-manager.log
 | `Indexer node '<host>' is no longer available. Reason: HTTP 401: check indexer credentials / permissions` | The Indexer answered `401` or `403`: wrong user or password in the keystore, or missing permissions |
 | `Indexer node '<host>' is no longer available. Reason: <reason>` | The node stopped answering `green`/`yellow`, or could not be reached |
 | `The indexer client runtime did not start: <cause>: <reason>. ...` | The runtime refused to start; the reason names the file, host or credential |
-| `Invalid indexer client configuration: <reason>` | An option under `wazuh_modules.indexer_client_` or the `<indexer>` section is invalid |
+| `Invalid indexer client configuration: <reason>` | An option under `wazuh_modules.indexer_client_` or the `indexer` section is invalid |
 
 ---
 

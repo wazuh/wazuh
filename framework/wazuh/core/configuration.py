@@ -484,7 +484,7 @@ def _merged_mg2json(file_path: str) -> List[dict]:
 
 # Main functions
 def get_manager_conf(section: str = None, field: str = None, conf_file: str = None) -> dict:
-    """Return the effective manager configuration (etc/wazuh-manager.conf, schema defaults applied) as a dictionary.
+    """Return the effective manager configuration (etc/wazuh-manager.yml, schema defaults applied) as a dictionary.
 
     Parameters
     ----------
@@ -508,7 +508,7 @@ def get_manager_conf(section: str = None, field: str = None, conf_file: str = No
     WazuhError(1130)
         The file does not match the schema.
     WazuhError(1131)
-        XML syntax error.
+        YAML syntax error.
 
     Returns
     -------
@@ -1325,7 +1325,7 @@ def get_active_configuration(component: str, configuration: str) -> dict:
     """
     sockets_json_protocol = {'remote.sock', 'wdb.sock'}
     # Only the daemons of the 5.x manager answer `getconfig`; the sections they return are the effective
-    # ones of etc/wazuh-manager.conf (native booleans and integers, durations as written).
+    # ones of etc/wazuh-manager.yml (native booleans and integers, durations as written).
     component_socket_mapping = {'auth': 'auth.sock', 'request': 'remote.sock',
                                 'wazuh-manager-db': 'wdb.sock', 'wmodules': 'wmodules.sock'}
     component_socket_dir_mapping = {'auth': 'sockets', 'request': 'sockets',

@@ -8,7 +8,7 @@
  */
 
 /*
- * Hook through which libwazuh reads sections of the manager configuration (etc/wazuh-manager.conf)
+ * Hook through which libwazuh reads sections of the manager configuration (etc/wazuh-manager.yml)
  * without depending on libconfig/manager_config: libconfig registers a provider at load time
  * (src/config/src/mconf-config.c) and the readers that live in libwazuh -- the cluster getters
  * (cluster_utils.c) and the logging format (debug_op.c) -- ask for their section through it.

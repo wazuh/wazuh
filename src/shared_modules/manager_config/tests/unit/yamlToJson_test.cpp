@@ -166,6 +166,7 @@ TEST(YamlLoad, EveryTwinMatchesItsXmlVector)
     {
         manager_config::LoadOptions xml;
         xml.checkFiles = false;
+        xml.format = manager_config::Format::Xml;
         auto fromXml = manager_config::Document::parse(slurp(VECTORS / "valid" / (name + ".conf")), xml);
         ASSERT_TRUE(std::holds_alternative<manager_config::Document>(fromXml)) << name;
         const auto fromYaml = parseOk(text);
@@ -217,15 +218,16 @@ TEST(YamlLoad, ValidateAllAgreesWithTheLoader)
     }
 }
 
-TEST(YamlLoad, XmlStaysTheDefault)
+TEST(YamlLoad, YamlIsTheDefault)
 {
     manager_config::LoadOptions defaults;
     defaults.checkFiles = false;
-    EXPECT_TRUE(std::holds_alternative<manager_config::Document>(
-        manager_config::Document::parse(slurp(VECTORS / "valid" / "minimal-valid.conf"), defaults)));
-    const auto result = manager_config::Document::parse(CLUSTER + INDEXER, defaults);
+    EXPECT_TRUE(
+        std::holds_alternative<manager_config::Document>(manager_config::Document::parse(CLUSTER + INDEXER, defaults)));
+    // The previous version's XML is not a configuration in YAML: it fails on the whole document.
+    const auto result = manager_config::Document::parse(slurp(VECTORS / "valid" / "minimal-valid.conf"), defaults);
     ASSERT_TRUE(std::holds_alternative<manager_config::Error>(result));
-    EXPECT_EQ(std::get<manager_config::Error>(result).message.rfind("invalid XML: ", 0), 0u);
+    EXPECT_EQ(std::get<manager_config::Error>(result).pointer, "");
 }
 
 // ---------------------------------------------------------------------------------------------------

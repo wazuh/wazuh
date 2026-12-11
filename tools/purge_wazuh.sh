@@ -240,7 +240,7 @@ remove_misc_files() {
     [ -e /etc/ossec-init.conf ] && rm -f /etc/ossec-init.conf
 }
 
-# The manager keeps its configuration (wazuh-manager.conf, client.keys, certs/, shared/...) outside
+# The manager keeps its configuration (wazuh-manager.yml, client.keys, certs/, shared/...) outside
 # its installation directory, so remove_install_dirs never reaches it.
 remove_manager_conf_dir() {
     if [ -d "${WAZUH_MANAGER_CONF_DIR}" ]; then

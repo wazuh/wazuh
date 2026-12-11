@@ -43,7 +43,7 @@ def test_invalid_https_ca_certificate(test_configuration, test_metadata, configu
     parameters:
         - test_configuration
             type: dict
-            brief: Configuration applied to wazuh-manager.conf.
+            brief: Configuration applied to wazuh-manager.yml.
         - test_metadata:
             type: dict
             brief: Test case metadata.
@@ -55,7 +55,7 @@ def test_invalid_https_ca_certificate(test_configuration, test_metadata, configu
             brief: Configure the Wazuh local internal options using the values from `local_internal_options`.
         - set_wazuh_configuration:
             type: fixture
-            brief: Apply the test configuration to wazuh-manager.conf and restore the original afterwards.
+            brief: Apply the test configuration to wazuh-manager.yml and restore the original afterwards.
         - restart_wazuh_expect_error
             type: fixture
             brief: Restart service when expected error is None, once the test finishes stops the daemons.

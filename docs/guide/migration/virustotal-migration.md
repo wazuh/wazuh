@@ -11,7 +11,7 @@ In 4.x, VirusTotal and Maltiverse worked as a bi-directional callback loop: inte
 
 ### 1.1. Do not carry the integration block over
 
-A 5.0 manager is a fresh installation, and its `wazuh-manager.conf` replaces the 4.x `ossec.conf` (see the [manager configuration migration guide](manager-configuration-migration.md)). Leave every 4.x `<integration>` block with `<name>virustotal</name>` behind, whatever filters (`<level>`, `<group>`, `<rule_id>`, `<event_location>`) it contains: `wazuh-manager.conf` has no `<integration>` section, so the manager refuses to start with one (`(1244): Invalid configuration at '/integration': unknown option ...`). The 4.x block looked like this:
+A 5.0 manager is a fresh installation, and its `wazuh-manager.yml` replaces the 4.x `ossec.conf` (see the [manager configuration migration guide](manager-configuration-migration.md)). Leave every 4.x `<integration>` block with `<name>virustotal</name>` behind, whatever filters (`<level>`, `<group>`, `<rule_id>`, `<event_location>`) it contains: `wazuh-manager.yml` has no `integration` section, so the manager refuses to start with one (`(1244): Invalid configuration at '/integration': unknown option ...`). The 4.x block looked like this:
 
 ```xml
 <integration>

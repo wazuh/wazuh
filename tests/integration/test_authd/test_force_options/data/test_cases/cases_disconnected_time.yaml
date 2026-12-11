@@ -2,11 +2,11 @@
   name: "disconnected_time_disabled"
   description: "Check that an agent can be replaced when disconnected_time is disabled, no mather the connection status"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '100'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 100
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       - id: '001'
@@ -114,11 +114,11 @@
 - name: "disconnected_time_0"
   description: "Check that a disconnected agent can be always replaced when disconnected_time is 0"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '100'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 100
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       - id: '001'
@@ -150,11 +150,11 @@
 - name: "disconnected_time_valid_time"
   description: "Check that authd only replace agents that match the disconnected time from the configuration"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '100'
-    DISCONNECTED_TIME_ENABLED: 'yes'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 100
+    DISCONNECTED_TIME_ENABLED: true
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       - id: '001'

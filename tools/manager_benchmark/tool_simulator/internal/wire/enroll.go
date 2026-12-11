@@ -31,7 +31,7 @@ type Identity struct {
 // are self-signed). A password-protected authd is intentionally unsupported:
 // this is the LEGACY bootstrap (--bootstrap 1515), kept for comparison against
 // the enrollment-token one, and it needs a manager opened with
-// `prepare_manager.sh --open-1515` (<use_password>no</use_password>).
+// `prepare_manager.sh --open-1515` (auth.use_password: false).
 func Enroll(host string, port int, name string, timeout time.Duration) (Identity, error) {
 	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
 	dialer := &net.Dialer{Timeout: timeout}

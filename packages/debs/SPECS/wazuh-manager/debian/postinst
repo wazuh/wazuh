@@ -103,31 +103,32 @@ case "$1" in
         # Generated and validated in ${WAZUH_TMP_DIR}, then moved into place: a rejected variable
         # leaves no file behind for a retry to treat as pre-existing.
         mkdir -p ${WAZUH_TMP_DIR}
-        if ! ${SCRIPTS_DIR}/src/init/gen_wazuh.sh conf manager ${OS} ${VER} ${DIR} > ${WAZUH_TMP_DIR}/wazuh-manager.conf; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf
-            echo "ERROR: could not generate ${CONF_DIR}/wazuh-manager.conf." >&2
+        if ! ${SCRIPTS_DIR}/src/init/gen_wazuh.sh conf manager ${OS} ${VER} ${DIR} > ${WAZUH_TMP_DIR}/wazuh-manager.yml; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml
+            echo "ERROR: could not generate ${CONF_DIR}/wazuh-manager.yml." >&2
             exit 1
         fi
         # The generated file must validate against the embedded schema (file existence is not
         # checked: the certificates it references are generated later).
-        if ! ${DIR}/bin/wazuh-manager-conf --skip-file-checks validate -f ${WAZUH_TMP_DIR}/wazuh-manager.conf > /dev/null; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf
-            echo "ERROR: the generated ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration." >&2
+        if ! ${DIR}/bin/wazuh-manager-conf --skip-file-checks validate -f ${WAZUH_TMP_DIR}/wazuh-manager.yml > /dev/null; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml
+            echo "ERROR: the generated ${CONF_DIR}/wazuh-manager.yml is not a valid manager configuration." >&2
             exit 1
         fi
-        if ! install_file ${WAZUH_TMP_DIR}/wazuh-manager.conf 660 root:${GROUP} ${CONF_DIR}/wazuh-manager.conf; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf
-            echo "ERROR: could not install ${CONF_DIR}/wazuh-manager.conf." >&2
+        if ! install_file ${WAZUH_TMP_DIR}/wazuh-manager.yml 660 root:${GROUP} ${CONF_DIR}/wazuh-manager.yml; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml
+            echo "ERROR: could not install ${CONF_DIR}/wazuh-manager.yml." >&2
             exit 1
         fi
     else
         # A reference file for the administrator, not the active configuration: a rejected
         # variable must not abort the upgrade.
         mkdir -p ${WAZUH_TMP_DIR}
-        if ! ${SCRIPTS_DIR}/src/init/gen_wazuh.sh conf manager ${OS} ${VER} ${DIR} > ${WAZUH_TMP_DIR}/wazuh-manager.conf.new \
-            || ! install_file ${WAZUH_TMP_DIR}/wazuh-manager.conf.new 660 root:${GROUP} ${CONF_DIR}/wazuh-manager.conf.new; then
-            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.conf.new
-            echo "WARNING: could not generate ${CONF_DIR}/wazuh-manager.conf.new. The current configuration is unchanged." >&2
+        if ! ${SCRIPTS_DIR}/src/init/gen_wazuh.sh conf manager ${OS} ${VER} ${DIR} > ${WAZUH_TMP_DIR}/wazuh-manager.yml.new \
+            || ! ${DIR}/bin/wazuh-manager-conf --skip-file-checks validate -f ${WAZUH_TMP_DIR}/wazuh-manager.yml.new > /dev/null \
+            || ! install_file ${WAZUH_TMP_DIR}/wazuh-manager.yml.new 660 root:${GROUP} ${CONF_DIR}/wazuh-manager.yml.new; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh-manager.yml.new
+            echo "WARNING: could not generate ${CONF_DIR}/wazuh-manager.yml.new. The current configuration is unchanged." >&2
         fi
     fi
 
@@ -246,6 +247,26 @@ case "$1" in
     # Restoring file permissions, of the installation directory and of the configuration directory
     ${SCRIPTS_DIR}/restore-permissions.sh > /dev/null 2>&1 || true
     ${SCRIPTS_DIR}/restore-permissions-conf.sh > /dev/null 2>&1 || true
+
+    # Converts wazuh-manager.conf to wazuh-manager.yml once the snapshot is back, before anything reads
+    # the configuration (a no-op when there is nothing to convert). When preinst found only the .conf,
+    # the wazuh-manager.yml in place is this package's default, which the restore did not replace: it is
+    # removed first, or the conversion would find it and skip. The flag goes with it: a retry must never
+    # remove a wazuh-manager.yml, since after a failed run any such file is the operator's (written by
+    # hand or by migrate-to-yml --replace), and --replace then keeps it. A failure leaves the .conf
+    # untouched and the manager stopped; `dpkg --configure -a` retries.
+    if [ ! -z "$2" ]; then
+        if [ -f ${WAZUH_TMP_DIR}/convert_conf ]; then
+            rm -f ${CONF_DIR}/wazuh-manager.yml
+            rm -f ${WAZUH_TMP_DIR}/convert_conf
+        fi
+        if ! ${DIR}/bin/wazuh-manager-conf --skip-file-checks -H ${DIR} -f ${CONF_DIR}/wazuh-manager.conf migrate-to-yml --replace; then
+            rm -f ${WAZUH_TMP_DIR}/wazuh.restart
+            echo "ERROR: ${CONF_DIR}/wazuh-manager.conf could not be converted to wazuh-manager.yml (see above)." >&2
+            echo "ERROR: The file is unchanged and the manager was not started. Fix it, then run: dpkg --configure -a" >&2
+            exit 1
+        fi
+    fi
 
     # merged.mg is generated by remoted; it is read by agents through it, never written by them.
     # 0660, the mode of the shared files beside it and the one the cluster gives a worker's copy.

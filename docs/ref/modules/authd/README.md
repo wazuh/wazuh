@@ -34,7 +34,7 @@ material; that one is the order things happen in.
    ```
    If `use_password` is enabled, the request must be prefixed with the enrollment password,
    `OSSEC PASS: <password> OSSEC A:'…'`, or it is answered `ERROR: Invalid password. Unable to add agent`.
-   `use_password` is `yes` by default. The master generates the password at first start; see
+   `use_password` is `true` by default. The master generates the password at first start; see
    [use_password configuration](configuration.md#use_password).
 
    The request is one line ending in `\n`. A connection that has not sent it within 30 seconds is
@@ -51,7 +51,7 @@ material; that one is the order things happen in.
      `v` or `V`, one to four dot-separated numbers and an optional `-` or `+` suffix of letters,
      digits, `.` and `-` (64 bytes at most); anything else, an empty value included, is answered
      `ERROR: Invalid version`. A version newer than the manager's is refused
-     unless [`<agents><allow_higher_versions>`](configuration.md#agents--allow_higher_versions) is `yes`.
+     unless [`auth.agents.allow_higher_versions`](configuration.md#agents--allow_higher_versions) is `true`.
    - `G:'<groups>'` — comma-separated centralized group(s) to assign the agent to at enrollment
      time, instead of the `default` group. An empty value or an empty member (`G:''`,
      `G:'default,'`) is refused with `ERROR: Invalid group name`; `POST /enroll` and the local
@@ -65,7 +65,7 @@ material; that one is the order things happen in.
      address is expanded in upper case. A non-contiguous dotted mask and a leading `!` are
      answered `ERROR: Invalid IP: <value>`, as `POST /enroll` refuses them. Without this
      field the agent is registered as `any`, or with its source address when
-     [`use_source_ip`](configuration.md#use_source_ip) is `yes`. Only a single address can be a
+     [`use_source_ip`](configuration.md#use_source_ip) is `true`. Only a single address can be a
      duplicate (`ERROR: Duplicate IP`, subject to the `force` rules): of another agent registered
      with that same address. Networks are never duplicates — of each other, identical or
      overlapping, nor of a host — so `10.22.0.0` is accepted next to an agent registered as
@@ -104,7 +104,7 @@ and what each one holds are described in [Threads](architecture.md#threads) and
 
 A worker node does not own a keystore. An enrollment that arrives at a worker is forwarded to the
 master, which validates it, assigns the id and generates the key; the worker relays the answer to the
-agent and keeps nothing locally. The `<force>` settings are ignored on a worker — the master decides —
+agent and keeps nothing locally. The `auth.force` settings are ignored on a worker — the master decides —
 and a worker that cannot reach the master answers `9016`.
 
 The key reaches the worker's own `client.keys` through the cluster's integrity sync, the same
@@ -140,7 +140,7 @@ The removal path, its durability journal, the id mark and the reasons for the de
 
 ## Force re-enrollment
 
-The `<force>` sub-block controls when an agent may overwrite an existing registration:
+The `auth.force` sub-block controls when an agent may overwrite an existing registration:
 
 - `enabled` — allow forced overwrite at all
 - `key_mismatch` — refuse the overwrite when the newcomer proves it already holds the existing agent's key
@@ -199,8 +199,8 @@ wazuh-manager-authd -[VhdtfP] [-u user] [-g group] [-D dir] [-p port] [-c cipher
 | `-V` | Print the version and license, then exit. | — |
 | `-h` | Print the help message, then exit with status `1`. | — |
 | `-d` | Enable debug logging. Repeat it (`-dd`) to raise the level. When given, `authd.debug` in the internal options is not read; without it, `-t` reads and range-checks `authd.debug` but does not apply it. | off |
-| `-t` | Read and validate `/etc/wazuh-manager/wazuh-manager.conf`, then exit `0` on success. Unlike a normal start, it also checks that the configured certificate and CA files exist (`auth.ssl_*` and `remote.https.*`). When the port-1515 listener would start (authd not disabled, `remote_enrollment` and `legacy_enrollment` on), it also loads `ssl_manager_cert`, `ssl_manager_key` and, when set, `ssl_agent_ca` exactly as the start does, so a file that is not a PEM certificate or key, or a key that does not match its certificate, fails the test. On a master with `use_password` and `remote_enrollment` on, it also checks `/etc/wazuh-manager/authd.pass` as the start would load it (an absent file passes: the start generates it). Last, as the service user (`-u`/`-g`), it opens `/etc/wazuh-manager/client.keys` as the start would: read/write, or read-only when authd is disabled; a file that cannot be opened fails the test with `Unable to open … (key file)`. Nothing is bound or started. | — |
-| `-f` | Run in the foreground instead of daemonizing. **Also forces [`disabled`](configuration.md#disabled) to `no`**, so the daemon starts even when the configuration disables it. | off |
+| `-t` | Read and validate `/etc/wazuh-manager/wazuh-manager.yml`, then exit `0` on success. Unlike a normal start, it also checks that the configured certificate and CA files exist (`auth.ssl_*` and `remote.https.*`). When the port-1515 listener would start (authd not disabled, `remote_enrollment` and `legacy_enrollment` on), it also loads `ssl_manager_cert`, `ssl_manager_key` and, when set, `ssl_agent_ca` exactly as the start does, so a file that is not a PEM certificate or key, or a key that does not match its certificate, fails the test. On a master with `use_password` and `remote_enrollment` on, it also checks `/etc/wazuh-manager/authd.pass` as the start would load it (an absent file passes: the start generates it). Last, as the service user (`-u`/`-g`), it opens `/etc/wazuh-manager/client.keys` as the start would: read/write, or read-only when authd is disabled; a file that cannot be opened fails the test with `Unable to open … (key file)`. Nothing is bound or started. | — |
+| `-f` | Run in the foreground instead of daemonizing. **Also forces [`disabled`](configuration.md#disabled) to `false`**, so the daemon starts even when the configuration disables it. | off |
 | `-u <user>` | User the daemon switches to after startup. | `wazuh-manager` |
 | `-g <group>` | Group the daemon switches to after startup. | `wazuh-manager` |
 | `-D <dir>` | Accepted, but does not change the working directory: the daemon has already moved into the installation directory before it reads its options, and resolves every path from there. The value only shows up in a debug message. | `/var/wazuh-manager` |
@@ -213,7 +213,7 @@ wazuh-manager-authd -[VhdtfP] [-u user] [-g group] [-D dir] [-p port] [-c cipher
 | `-k <path>` | Manager private key. Overrides [`ssl_manager_key`](configuration.md#ssl_manager_key). | `/etc/wazuh-manager/certs/remoted-key.pem` |
 
 The overrides are applied after the configuration file is read, so a flag always wins over the
-matching `<auth>` option. `-P`, `-s` and `-f` can only enable their setting: no flag turns one off.
+matching `auth` option. `-P`, `-s` and `-f` can only enable their setting: no flag turns one off.
 The configuration file still has to be valid; the flags do not replace it.
 
 ## Enrollment tokens
@@ -377,7 +377,7 @@ inside the window of [`remoted.jwt_max_age` and `remoted.jwt_clock_skew`](config
 
 On success the entry is rotated in place — same id, new key, new secret — and the writer issues
 `global set-agent-credentials` instead of an insert: nothing is deleted, no indexer purge is recorded,
-and the `<force>` guards play no part. **The groups of the record are kept**: a re-enrollment does not
+and the `auth.force` guards play no part. **The groups of the record are kept**: a re-enrollment does not
 apply the `groups` the request names (the agent sends the groups it is configured with, which only a
 first enrollment applies), and does not check them either. To change the groups of an enrolled agent,
 use the server API's group assignment (`PUT /agents/{agent_id}/group/{group_id}`,
@@ -527,11 +527,11 @@ number of agents reached", or `9022`–`9031` for the token, re-enrollment and i
 [error code table](architecture.md#error-codes)).
 
 **Per-request force override:** the `force` object on an `add` request, when present, completely
-replaces the daemon's configured [`<force>`](configuration.md#force) block for that single
+replaces the daemon's configured [`auth.force`](configuration.md#force) block for that single
 request — including `disconnected_time` and `after_registration_time` — regardless of what is
-configured in `wazuh-manager.conf`. This lets a local caller force an overwrite the running
+configured in `wazuh-manager.yml`. This lets a local caller force an overwrite the running
 configuration would otherwise reject, without changing authd's own configuration. If `force` is
-omitted, the configured `<force>` settings apply as usual. Shape:
+omitted, the configured `auth.force` settings apply as usual. Shape:
 
 ```json
 {
@@ -546,8 +546,8 @@ Every member shown is required once `force` is present: a missing `enabled`, `ke
 `disconnected_time`, `disconnected_time.enabled`, `disconnected_time.value` or
 `after_registration_time` answers `9002`. `disconnected_time.value` and `after_registration_time`
 each accept either a number of seconds or a string with a time suffix (`s`, `m`, `h`, `d`), the
-same as their XML configuration equivalents. A worker ignores the override: it forwards the
-request and the master applies its own `<force>` block.
+same as their YAML configuration equivalents. A worker ignores the override: it forwards the
+request and the master applies its own `auth.force` block.
 
 The socket also accepts a small set of plain-text (non-JSON) administrative commands, handled
 separately from the JSON API above: `getconfig auth` returns the daemon's current effective

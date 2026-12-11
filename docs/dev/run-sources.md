@@ -113,9 +113,9 @@ sudo ./wazuh_copy_certs.sh              # -> /etc/wazuh-manager/certs
 ```
 
 When `certs/` is not empty, `init.sh` asks before replacing it; `--reuse-certs` keeps it without asking and
-`--regen-certs` replaces it. Without `--no-listeners`, `init.sh` also edits `/etc/wazuh-manager/wazuh-manager.conf`: it replaces a
-`127.0.0.1` `local_ip`/`bind_addr` in `<remote>` with `0.0.0.0`, for agents in containers, and resets the file
-to `root:wazuh-manager 660`.
+`--regen-certs` replaces it. Without `--no-listeners`, `init.sh` also edits `/etc/wazuh-manager/wazuh-manager.yml`: it replaces a
+`127.0.0.1` `remote.legacy.local_ip`/`remote.https.bind_addr` with `0.0.0.0`, for agents in containers, and resets
+the file to `root:wazuh-manager 660`.
 
 For a sandbox install, point the copy script at its directory (the certificates still go to
 `/etc/wazuh-manager/certs`: a custom installation directory moves the home only, so two installs on one
@@ -268,7 +268,7 @@ Get-Service -Name WazuhSvc
 The main server configuration file is located at:
 
 ```
-/etc/wazuh-manager/wazuh-manager.conf
+/etc/wazuh-manager/wazuh-manager.yml
 ```
 
 After modifying the configuration, restart the server:

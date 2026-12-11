@@ -491,7 +491,7 @@ namespace invsync
                 // enriched document, so invalid UTF-8 in it is the manager's fault, not the agent's.
                 LOGFN_WARN(moduleLogFn(),
                            "The configured cluster name contains bytes that are not valid UTF-8; they have been "
-                           "replaced with '?' so documents can still be serialized. Fix <cluster><name> in the "
+                           "replaced with '?' so documents can still be serialized. Fix cluster.name in the "
                            "manager configuration.");
             }
 

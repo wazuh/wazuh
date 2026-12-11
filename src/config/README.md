@@ -9,7 +9,7 @@ configuration files into the structures each daemon consumes.
 |---|---|---|---|
 | Agent daemons (`-DCLIENT`) | `etc/ossec.conf`, `etc/shared/agent.conf` | `ReadConfig(modules, cfgfile, ...)` (`src/config.c`) | XML (`os_xml`) |
 | Manager, on behalf of agents (the `Test_*()` checks behind `verify-agent-conf`) | `/etc/wazuh-manager/shared/<group>/agent.conf` (`CAGENT_CONFIG`) | `ReadConfig()` | XML |
-| Manager daemons | `/etc/wazuh-manager/wazuh-manager.conf` (`WAZUHCONF`, under `WAZUH_MANAGER_CONF_DIR`) | `w_mconf_load()` / `w_mconf_section()` (`src/mconf-config.c`, manager only) | strict XML validated against the schema embedded at build time (`src/shared_modules/manager_config/schema/wazuh-manager.schema.json`; the installed copy is read by no daemon) |
+| Manager daemons | `/etc/wazuh-manager/wazuh-manager.yml` (`WAZUHCONF`, under `WAZUH_MANAGER_CONF_DIR`) | `w_mconf_load()` / `w_mconf_section()` (`src/mconf-config.c`, manager only) | YAML validated against the schema embedded at build time (`src/shared_modules/manager_config/schema/wazuh-manager.schema.json`; the installed copy is read by no daemon) |
 
 `ReadConfig()` dispatches each XML top-level element to its reader (`Read_Syscheck`, `Read_Localfile`, `Read_Client`,
 `Read_WModule`...). The manager's own sections (`global`, `remote`, `auth`, `wdb`, `indexer`, `vulnerability-detection`,
@@ -19,18 +19,19 @@ ignored. `<logging>` and `<cluster>` are accepted and skipped without a message.
 and the only one: it is an **agent-only** section, so `Read_AgentUpgrade` is compiled for the agent alone and the
 manager build of `ReadConfig()` (which only ever parses a group's `agent.conf`) warns
 `agent-upgrade configuration is only set in the agent.` — a manager has no agent-upgrade module, and configures the
-upgrades it serves under `task-manager`; in `wazuh-manager.conf` the element is an unknown option, rejected with
+upgrades it serves under `task-manager`; in `wazuh-manager.yml` the key is an unknown option, rejected with
 `(1244)` by the schema. Elements removed in 5.x are listed in `OBSOLETE_ELEMENTS` (`src/config.c`) and are ignored
 with a warning; `<client_buffer>`, also removed, has its own branch and is ignored with an info line naming
 `<agent><batch>`; anything else unknown is still fatal.
 
-`mconf-config.c` wraps `shared_modules/manager_config` (pugixml + JSON Schema): `w_mconf_load()` parses and validates
-the XML (without the certificate-file checks; `w_mconf_validate()`, behind each daemon's `-t`, runs them), fills the
+`mconf-config.c` wraps `shared_modules/manager_config` (libyaml + JSON Schema): `w_mconf_load()` parses and validates
+the YAML (without the certificate-file checks; `w_mconf_validate()`, behind each daemon's `-t`, runs them), fills the
 schema defaults and keeps the loaded document, one per process; `w_mconf_section("remote")` returns a new cJSON copy of
 one section (the caller deletes it). The daemons hand that section to the JSON readers below, which read its
 values with `w_mconf_json_bool()`, `w_mconf_json_time()` and `w_mconf_json_size()` (an integer, or a string through
 `w_parse_time()`/`w_parse_size()`; `-1` when neither) and report a value they still refuse with
-`w_mconf_json_invalid()` (`XML_VALUEERR`). An invalid file is
+`w_mconf_json_invalid()` (`MCONF_VALUEERR`, `(1235): Invalid value for option '<option>': <value>.`, the value printed
+as JSON). An invalid file is
 logged as `(1244): Invalid configuration at '<file>': <pointer>: <reason>.` (a missing one as `(1244)` too, with
 `configuration file not found: <path>` as the reason: only `wazuh-manager-conf` prints `(1239)`). Inside libwazuh,
 `cluster_utils.c` and `debug_op.c` read `cluster` and `logging` through `w_mconf_hook_section()`

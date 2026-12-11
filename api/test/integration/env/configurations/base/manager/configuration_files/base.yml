@@ -1,0 +1,13 @@
+cluster:
+  name: "wazuh"
+  node_name: "node01"
+  node_type: "master"
+  port: 1516
+  bind_addr: "0.0.0.0"
+  nodes:
+    - "127.0.0.1"
+  hidden: false
+
+vulnerability-detection:
+  enabled: false
+  feed-update-interval: "60m"

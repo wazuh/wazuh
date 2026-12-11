@@ -57,7 +57,7 @@ sudo rpm -e wazuh-manager
 
 `rpm -e` disables the service at boot if you enabled it, and deletes the `wazuh-manager` user and group and the state directories under `/var/wazuh-manager`
 (`queue/`, `var/`, `logs/`, `data/`, `api/`, `bin/` and the rest), and keeps `/etc/wazuh-manager` with every
-file renamed to `<name>.save`, as on Debian: `wazuh-manager.conf`, `client.keys`,
+file renamed to `<name>.save`, as on Debian: `wazuh-manager.yml`, `client.keys`,
 `wazuh-manager-internal-options.conf` and the `default` group's `shared/default/agent.conf` are set aside
 before RPM deletes the package's files and come back as `.save` with the rest (the certificates under `certs/`,
 the credentials under `ca/` and `export/`, `local.env`, the groups you created under `shared/`; only a file

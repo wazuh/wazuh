@@ -330,8 +330,8 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
 
         if (item = cJSON_GetObjectItem(legacy, "connection_overtake_time"), cJSON_IsNumber(item)) {
             if (item->valueint < 0 || item->valueint > 3600) {
-                mwarn("Invalid value for element '%s':'%d'. Setting to default value: '%d'.",
-                      "connection_overtake_time", item->valueint, logr->connection_overtake_time);
+                mwarn("Invalid value for option '%s':'%d'. Setting to default value: '%d'.",
+                      "remote.legacy.connection_overtake_time", item->valueint, logr->connection_overtake_time);
             } else {
                 logr->connection_overtake_time = item->valueint;
             }

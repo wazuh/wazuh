@@ -1,11 +1,11 @@
 - name: "key_mismatch_enabled"
   description: "Test scenarios with key_hash enabled"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '0'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'yes'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 0
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: true
   metadata:
     pre_existent_agents:
       -
@@ -94,11 +94,11 @@
 - name: "key_mismatch_disabled"
   description: "Test scenarios with key_hash disabled"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '0'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 0
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       -

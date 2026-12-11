@@ -12,6 +12,9 @@ INSTALL_DIR=""
 ETC_DIR=""
 MARKER=""
 MARKED_FILES_LIST=""
+# The manager configuration the baseline had, recorded by prepare for validate (separate runs).
+CONFIG_STATE=""
+NODE_MARKER="upgrade-rules-node"
 DELETED_ETC_REL=""
 DELETED_DATA_REL=""
 BINARY_REL=""
@@ -36,11 +39,13 @@ configure_component() {
             ETC_DIR="/etc/wazuh-manager"
             MARKER="WAZUH_UPGRADE_RULES_MARKER"
             MARKED_FILES_LIST="/tmp/wazuh-manager-upgrade-rules-marked-files.list"
+            CONFIG_STATE="/tmp/wazuh-manager-upgrade-rules-config.state"
             DELETED_ETC_REL="etc/outputs/default/indexer.yml"
             DELETED_DATA_REL="data/store/schema/engine-schema/0"
             BINARY_REL="bin/wazuh-manager-analysisd"
+            # wazuh-manager.yml, or the previous version's wazuh-manager.conf, is marked by
+            # prepare_manager_config: the upgrade converts the latter.
             COMMENT_MARKERS=(
-                "etc/wazuh-manager.conf|wazuh-manager.conf|<!-- | -->"
                 "etc/shared/agent-template.conf|agent-template|<!-- | -->"
                 "etc/shared/default/agent.conf|shared-default-agent|<!-- | -->"
                 "etc/wazuh-manager-internal-options.conf|internal-options|# |"
@@ -303,6 +308,63 @@ prepare_manager_outputs() {
     write_marker_rel "data/tzdb/iana/version" "tzdb"
 }
 
+# The baseline keeps its configuration in wazuh-manager.yml, which the upgrade must leave alone, or
+# in the previous version's wazuh-manager.conf, which the upgrade converts: a comment marker either
+# way, plus, for the conversion, a configured value that must reach the YAML file and the original's
+# owner and mode.
+prepare_manager_config() {
+    local yml conf
+
+    yml="$(path_for etc/wazuh-manager.yml)"
+    conf="$(path_for etc/wazuh-manager.conf)"
+    if [ -f "$yml" ]; then
+        append_marker_commented "$yml" "wazuh-manager.yml" "# " ""
+        echo "yml" > "$CONFIG_STATE"
+    elif [ -f "$conf" ]; then
+        append_marker_commented "$conf" "wazuh-manager.conf" "<!-- " " -->"
+        sed -i "s|<node_name>[^<]*</node_name>|<node_name>${NODE_MARKER}</node_name>|" "$conf"
+        grep -q "<node_name>${NODE_MARKER}</node_name>" "$conf" || fail "Could not set cluster.node_name in $conf"
+        printf 'conf %s\n' "$(stat -c '%U:%G %a' "$conf")" > "$CONFIG_STATE"
+    else
+        fail "No manager configuration in $ETC_DIR"
+    fi
+}
+
+validate_manager_config() {
+    local kind owner mode yml conf backup cli
+
+    [ -s "$CONFIG_STATE" ] || fail "Configuration state missing: $CONFIG_STATE"
+    read -r kind owner mode < "$CONFIG_STATE"
+    yml="$(path_for etc/wazuh-manager.yml)"
+    conf="$(path_for etc/wazuh-manager.conf)"
+    backup="${conf}.deprecated_backup"
+    cli="${INSTALL_DIR}/bin/wazuh-manager-conf"
+
+    require_file "$yml"
+    "$cli" --skip-file-checks validate -f "$yml" > /dev/null || fail "$yml is not a valid manager configuration"
+    case "$kind" in
+        yml)
+            assert_contains_marker "$yml"
+            [ ! -e "$backup" ] || fail "$backup created on an upgrade that had nothing to convert"
+            ;;
+        conf)
+            [ ! -e "$conf" ] || fail "$conf left in place after the conversion"
+            assert_contains_marker "$backup"
+            [ "$("$cli" --skip-file-checks -f "$yml" get cluster.node_name)" = "$NODE_MARKER" ] \
+                || fail "cluster.node_name was not carried into $yml"
+            [ "$(stat -c '%U:%G %a' "$yml")" = "$owner $mode" ] \
+                || fail "$yml is $(stat -c '%U:%G %a' "$yml"), expected the original's $owner $mode"
+            if [ "$SYSTEM" = "deb" ]; then
+                require_file "${yml}.new"
+                "$cli" --skip-file-checks validate -f "${yml}.new" > /dev/null || fail "${yml}.new is not valid"
+            fi
+            ;;
+        *)
+            fail "Unknown configuration state '$kind' in $CONFIG_STATE"
+            ;;
+    esac
+}
+
 prepare() {
     [ -d "$INSTALL_DIR" ] || fail "$INSTALL_DIR is not installed"
 
@@ -311,6 +373,7 @@ prepare() {
     prepare_common_markers
 
     if [ "$COMPONENT" = "manager" ]; then
+        prepare_manager_config
         prepare_manager_outputs
     fi
 
@@ -394,6 +457,7 @@ validate() {
     validate_common_markers
 
     if [ "$COMPONENT" = "manager" ]; then
+        validate_manager_config
         validate_manager_outputs
     fi
 

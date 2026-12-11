@@ -78,10 +78,10 @@ wazuh-manager \
 /scripts/entrypoint.sh wazuh-master master-node master
 ```
 
-The entrypoint's third argument is the node role: `master` selects the XML overlay
-`wazuh-manager/xml/master_wazuh-manager_conf.xml`, and any other value (or none, as the compose workers pass) selects
-`worker_wazuh-manager_conf.xml`; the overlay is merged into
-`/etc/wazuh-manager/wazuh-manager.conf`.
+The entrypoint's third argument is the node role: `master` selects the YAML overlay
+`wazuh-manager/yml/master.yml`, and any other value (or none, as the compose workers pass) selects
+`worker.yml`; each of its sections replaces the same section of `/etc/wazuh-manager/wazuh-manager.yml`, and the
+result must pass `wazuh-manager-conf validate` before it is written.
 
 If more agents are needed:
 `docker compose up --scale wazuh.agent=<number_of_agents>`

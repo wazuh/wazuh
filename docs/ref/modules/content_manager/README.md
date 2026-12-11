@@ -6,7 +6,7 @@ modulesd module of its own:
 
 - the **Vulnerability Scanner** (in `wazuh-manager-modulesd`) registers its feed topic,
   `vulnerability_feed_manager`, and builds its local CVE database from it. With
-  `<vulnerability-detection>` disabled no topic is registered, so nothing is downloaded;
+  `vulnerability-detection.enabled: false` no topic is registered, so nothing is downloaded;
 - the **Engine** (`wazuh-manager-analysisd`) registers one topic per ruleset space (`cmsync`) and one
   per IoC type (`iocsync`), and keeps its ruleset and IoC enrichment databases in step with them.
 
@@ -61,14 +61,14 @@ kept, so the next run resumes from it.
 
 ## Configuration
 
-The Content Manager has no section of its own in `wazuh-manager.conf`. Its settings come from the
+The Content Manager has no section of its own in `wazuh-manager.yml`. Its settings come from the
 hosts:
 
 | Setting | Where it is configured |
 |---|---|
-| Vulnerability feed: update interval, page size, parallel slices | `feed-update-interval`, `pageSize` and `numSlices` of `<vulnerability-detection>` — see the [Vulnerability Scanner configuration](../vulnerability-scanner/configuration.md) |
+| Vulnerability feed: update interval, page size, parallel slices | `feed-update-interval`, `pageSize` and `numSlices` of `vulnerability-detection` — see the [Vulnerability Scanner configuration](../vulnerability-scanner/configuration.md) |
 | Engine: sync intervals, page sizes, PIT lease, consumer retry | `analysisd.*` internal options — see the [Engine configuration](../engine/configuration.md) |
-| Indexer hosts, TLS files, credentials | The `<indexer>` section and the keystore — see the [Indexer Client configuration](../indexer_client/configuration.md) |
+| Indexer hosts, TLS files, credentials | The `indexer` section and the keystore — see the [Indexer Client configuration](../indexer_client/configuration.md) |
 
 ## Indexer indices
 

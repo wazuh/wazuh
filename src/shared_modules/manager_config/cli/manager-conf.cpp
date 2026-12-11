@@ -1,5 +1,6 @@
 /*
- * wazuh-manager-conf: validate, query and dump the manager configuration (/etc/wazuh-manager/wazuh-manager.conf).
+ * wazuh-manager-conf: validate, query and dump the manager configuration (/etc/wazuh-manager/wazuh-manager.yml), and
+ * convert the previous version's XML file to it.
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it and/or modify it
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -53,27 +55,29 @@ namespace
 
     /// Same variable w_homedir() honours for the manager (defs.h WAZUH_HOME_ENV).
     constexpr const char* HOME_ENV = "WAZUH_MANAGER_HOME";
-    constexpr const char* DEFAULT_FILE_NAME = "wazuh-manager.conf";
-    /// What migrate-to-yml --replace writes beside the converted file.
-    constexpr const char* YAML_FILE_NAME = "wazuh-manager.yml";
+    /// What migrate-to-yml --replace writes beside the converted file, and what every other command reads.
+    const std::string YAML_FILE_NAME {manager_config::CONFIG_FILE_NAME};
 
     void usage(std::FILE* out)
     {
         std::fputs("Usage: wazuh-manager-conf [-f <file>] [-H <home>] [--skip-file-checks] <command>\n"
                    "\n"
                    "Commands:\n"
-                   "  validate            Check the file (XML, schema and cross-field rules). On success, print\n"
+                   "  validate            Check the file (YAML, schema and cross-field rules). On success, print\n"
                    "                      one line naming the file checked; else one line per problem found.\n"
                    "  get <key.path>      Print one option of the effective configuration (defaults applied):\n"
                    "                      scalars as plain text, objects and lists as JSON.\n"
                    "  dump                Print the whole effective configuration as JSON.\n"
-                   "  migrate-to-yml      Convert the file to YAML: only the options it sets, every string quoted.\n"
+                   "  locate <pointer>... Print where each value named by a JSON pointer (/cluster/key) sits in the\n"
+                   "                      file, as JSON: byte offsets and the line and column of its start.\n"
+                   "  migrate-to-yml      Convert the previous version's XML file to YAML: only the options it sets,\n"
+                   "                      every string quoted.\n"
                    "                      The result is read back and must give the same configuration before it\n"
                    "                      is printed (or written with -o); an invalid file prints its problems.\n"
                    "\n"
                    "Options:\n"
-                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.conf,\n"
-                   "                      whatever the home).\n"
+                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.yml; for\n"
+                   "                      migrate-to-yml, /etc/wazuh-manager/wazuh-manager.conf; whatever the home).\n"
                    "  -o <file>           migrate-to-yml: write a new file instead (never an existing one), with\n"
                    "                      the permissions of the source, and its owner when run as root.\n"
                    "  --check             migrate-to-yml: convert in memory and report only the exit status.\n"
@@ -335,7 +339,7 @@ namespace
         }
 
         // Written beside the target so that publishing it is a link within one file system.
-        std::string tempName = (dir / ("." + std::string {YAML_FILE_NAME} + ".XXXXXX")).string();
+        std::string tempName = (dir / ("." + YAML_FILE_NAME + ".XXXXXX")).string();
         const int fd = ::mkostemp(tempName.data(), O_CLOEXEC);
         if (fd < 0)
         {
@@ -466,6 +470,50 @@ namespace
         return 0;
     }
 
+    /// Bytes read from a file given to `locate`: the YAML reader refuses anything larger.
+    constexpr std::size_t LOCATE_MAX_BYTES = 1024 * 1024 + 1;
+
+    /// locate: where each value named by `pointers` sits in the file, as a JSON array (byte offsets and the 1-based
+    /// line and column of its start), so a caller can replace exactly those bytes. Never prints a value.
+    int locate(const std::filesystem::path& filePath, const std::vector<std::string>& pointers)
+    {
+        std::ifstream in(filePath, std::ios::binary);
+        if (!in)
+        {
+            return reportInvalid({"", "configuration file cannot be read: " + filePath.string()});
+        }
+        std::string text(LOCATE_MAX_BYTES, '\0');
+        in.read(text.data(), static_cast<std::streamsize>(text.size()));
+        text.resize(static_cast<std::size_t>(in.gcount()));
+
+        const auto located = manager_config::yamlValueRanges(text, pointers);
+        if (const auto* error = std::get_if<manager_config::Error>(&located))
+        {
+            return reportInvalid(*error);
+        }
+        rapidjson::StringBuffer buffer;
+        rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+        writer.StartArray();
+        for (const auto& range : std::get<std::vector<manager_config::ValueRange>>(located))
+        {
+            writer.StartObject();
+            writer.Key("pointer");
+            writer.String(range.pointer.c_str(), static_cast<rapidjson::SizeType>(range.pointer.size()));
+            writer.Key("begin");
+            writer.Uint64(range.begin);
+            writer.Key("end");
+            writer.Uint64(range.end);
+            writer.Key("line");
+            writer.Uint64(range.beginLine);
+            writer.Key("column");
+            writer.Uint64(range.beginColumn);
+            writer.EndObject();
+        }
+        writer.EndArray();
+        std::printf("%s\n", buffer.GetString());
+        return 0;
+    }
+
     int run(int argc, char** argv)
     {
         std::string file;
@@ -541,6 +589,13 @@ namespace
             }
             key = positional[1];
         }
+        else if (command == "locate")
+        {
+            if (positional.size() < 2)
+            {
+                return usageError("'locate' takes one or more JSON pointers (e.g. /cluster/key)");
+            }
+        }
         else if (command == "validate" || command == "dump" || command == "migrate-to-yml")
         {
             if (positional.size() != 1)
@@ -563,10 +618,11 @@ namespace
 
         const std::filesystem::path homePath = resolveHome(home);
         // The configuration directory is fixed: -H moves the home (relative paths inside the file), never
-        // the default file.
-        const std::filesystem::path filePath = file.empty()
-                                                   ? std::filesystem::path(Utils::MANAGER_CONF_DIR) / DEFAULT_FILE_NAME
-                                                   : std::filesystem::path(file);
+        // the default file. migrate-to-yml converts the previous version's XML file; every other command reads YAML.
+        const std::string_view defaultName =
+            command == "migrate-to-yml" ? manager_config::LEGACY_CONFIG_FILE_NAME : manager_config::CONFIG_FILE_NAME;
+        const std::filesystem::path filePath =
+            file.empty() ? std::filesystem::path(Utils::MANAGER_CONF_DIR) / defaultName : std::filesystem::path(file);
         manager_config::LoadOptions options;
         options.checkFiles = !skipFileChecks;
         options.home = homePath;
@@ -589,6 +645,10 @@ namespace
                     {"", "configuration file cannot be read: " + filePath.string() + ": " + ec.message()});
             }
             std::fprintf(stderr, NO_CONFIG "\n", filePath.c_str());
+            if (const auto hint = manager_config::legacyConfigHint(filePath))
+            {
+                std::fprintf(stderr, "wazuh-manager-conf: %s.\n", hint->c_str());
+            }
             return EXIT_INVALID;
         }
         if (!std::filesystem::is_regular_file(fileStatus))
@@ -600,6 +660,11 @@ namespace
         if (command == "migrate-to-yml")
         {
             return migrate(filePath, options, output, check);
+        }
+
+        if (command == "locate")
+        {
+            return locate(filePath, std::vector<std::string>(positional.begin() + 1, positional.end()));
         }
 
         if (command == "validate")

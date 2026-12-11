@@ -9,8 +9,7 @@
 #include <utility>
 
 /**
- * @brief Manager configuration (/etc/wazuh-manager/wazuh-manager.conf, strict XML) as seen by the engine in manager
- * mode.
+ * @brief Manager configuration (/etc/wazuh-manager/wazuh-manager.yml) as seen by the engine in manager mode.
  *
  * Thin process-wide wrapper over shared_modules/manager_config: the effective document (schema
  * defaults applied) is loaded once in main() before any thread starts and only read afterwards.
@@ -30,10 +29,8 @@ namespace base::managerConfig
  */
 constexpr std::string_view MANAGER_CONF_DIR = "/etc/wazuh-manager";
 
-/// Configuration file name, inside MANAGER_CONF_DIR.
-constexpr std::string_view FILE_NAME = "wazuh-manager.conf";
-
-/// @return MANAGER_CONF_DIR/FILE_NAME, the file load() and validate() read by default.
+/// @return MANAGER_CONF_DIR/wazuh-manager.yml (the file name is manager_config's), the file load() and validate()
+/// read by default.
 std::filesystem::path filePath();
 
 /**

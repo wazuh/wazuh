@@ -43,9 +43,6 @@ from wazuh_testing.utils.services import control_service
 WAZUH_MERGED_MG_PATH = os.path.join(SHARED_CONFIGURATIONS_PATH, 'merged.mg')
 WAZUH_SHARED_AGENT_CONF_PATH = os.path.join(SHARED_CONFIGURATIONS_PATH, 'agent.conf')
 AUTHD_PENDING_PURGES_PATH = os.path.join(WAZUH_PATH, 'queue', 'authd', 'pending-purges')
-# The manager configuration directory is fixed: a custom installation home never moves it.
-MANAGER_CONF_DIR = '/etc/wazuh-manager'
-MANAGER_CERTS_DIR = os.path.join(MANAGER_CONF_DIR, 'certs')
 
 # - - - - - - - - - - - - - - - - - - - - - - - - -Pytest configuration - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -174,20 +171,6 @@ def load_wazuh_basic_configuration():
     # Load wazuh configuration file with all disabled settings
     minimal_configuration = configuration.get_minimal_configuration()
 
-    # The framework's template still points auth at etc/certs/authd.pem, which no 5.x installation
-    # has: the credential resolver issues remoted.pem and remoted-key.pem at installation (or the CI
-    # workflow provisions them with wazuh-certs-tool), and authd reuses that pair. Its certificate paths
-    # are also relative ('etc/certs/...'), which resolve against the installation home, while the
-    # certificates live in the fixed manager configuration directory. The strict loader checks the files
-    # at service start, so a stale path would abort the whole restart. It also names an indexer client
-    # pair, which no installation configures or stages, and the credential resolver refuses to start
-    # without a configured pair. Fix all three here until the template is updated in
-    # qa-integration-framework.
-    minimal_configuration = [re.sub(r'(?<![\w/])etc/certs/', MANAGER_CERTS_DIR + '/',
-                                    line.replace('etc/certs/authd.pem', 'etc/certs/remoted.pem')
-                                        .replace('etc/certs/authd-key.pem', 'etc/certs/remoted-key.pem'))
-                             for line in minimal_configuration if 'indexer-connector' not in line]
-
     # Make a backup from current configuration
     backup_ossec_configuration = configuration.get_wazuh_conf()
 
@@ -217,7 +200,9 @@ def set_wazuh_configuration(request: pytest.FixtureRequest, test_configuration: 
     """Set wazuh configuration
 
     Args:
-        test_configuration (dict): Configuration template data to write in the ossec.conf
+        test_configuration (dict): Configuration template data to write in the configuration file. Its `sections`
+            is a mapping of section name to content for the manager's YAML file, or a list of `section`/`elements`
+            entries for the agent's XML file.
     """
     # Save current configuration
     backup_config = configuration.get_wazuh_conf()
@@ -237,9 +222,11 @@ def set_wazuh_configuration(request: pytest.FixtureRequest, test_configuration: 
         else:
             template = file.read_file_lines(os.fspath(template_spec))
 
-    test_config = configuration.set_section_wazuh_conf(
-        test_configuration.get("sections"), template=template
-    )
+    sections = test_configuration.get("sections")
+    if isinstance(sections, dict):
+        test_config = configuration.set_manager_conf(sections, template=template)
+    else:
+        test_config = configuration.set_section_wazuh_conf(sections, template=template)
 
     # Set new configuration
     configuration.write_wazuh_conf(test_config)

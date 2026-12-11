@@ -45,10 +45,12 @@ namespace
         return buffer.str();
     }
 
+    // The converter's input: XML, the previous version's language.
     manager_config::LoadOptions noFiles()
     {
         manager_config::LoadOptions options;
         options.checkFiles = false;
+        options.format = manager_config::Format::Xml;
         return options;
     }
 

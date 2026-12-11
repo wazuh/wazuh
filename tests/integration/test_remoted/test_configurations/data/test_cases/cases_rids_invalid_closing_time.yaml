@@ -1,7 +1,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '0s'
   metadata:
@@ -15,7 +15,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '4S'
   metadata:

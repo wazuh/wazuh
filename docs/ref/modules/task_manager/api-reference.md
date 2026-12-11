@@ -28,7 +28,7 @@ The [README](README.md#http-interface) summarises the surface; this page is the 
 
 Every path is versioned, the two `GET`s included; an unversioned or unknown path answers `404`
 `{"error":"Unknown endpoint","code":404}`, and a known path with the wrong method `405`. All thirteen routes are registered on every start; the
-upgrade routes stay registered with `<upgrade_enabled>no</upgrade_enabled>` and refuse every agent
+upgrade routes stay registered with `task-manager.upgrade_enabled: false` and refuse every agent
 instead.
 
 **Classes** are the transport's shedding contract ([uds_http_server](../utils/uds-http-server/README.md)):
@@ -211,8 +211,8 @@ deliberate ways:
 | `agents` | both | yes | non-empty array of positive integer agent ids (missing or empty: error 2; a non-integer or non-positive id: error 3); more than [`upgrade_max_agents`](configuration.md#internal-options-the-upgrade-path-adds) (500) answers every agent with error 2 |
 | `request_time` | both | yes | number, Unix seconds, non-zero, within `[now - 1 year, now + 60 s]`; a fraction is accepted and truncated to whole seconds (`1767225600.9` is `1767225600`, and one that truncates to `0` is the missing case below); it becomes the task's `create_time`, so every cluster node derives the same task id. Missing or `0`: error 3 `Missing required parameter: request_time`; not a number: error 3; outside the window (any magnitude): error 2 `Parameter "request_time" is in the future` / `is too old (>1 year)` |
 | `version` | `/upgrade` | no | target version; defaults to the manager's own |
-| `wpk_repo` | `/upgrade` | no | repository for this request. Accepted only when it names the repository the manager uses anyway: [`<wpk_repository>`](configuration.md#xml-options) or, when that is not set, the built-in one for the target version (same host, path and scheme; the host is compared without regard to case). Any other value fails every agent of the request with code 19: which hosts the manager fetches from is set in its configuration, not by the requester |
-| `use_http` | `/upgrade` | no | boolean, default `false`. The scheme is the node's: `true` is accepted only when the node's [`<wpk_repository>`](configuration.md#xml-options) names its scheme (`http://` or `https://`), where it changes nothing; otherwise it fails every agent of the request with code 19. `false` changes nothing |
+| `wpk_repo` | `/upgrade` | no | repository for this request. Accepted only when it names the repository the manager uses anyway: [`task-manager.wpk_repository`](configuration.md#agent-upgrade-options) or, when that is not set, the built-in one for the target version (same host, path and scheme; the host is compared without regard to case). Any other value fails every agent of the request with code 19: which hosts the manager fetches from is set in its configuration, not by the requester |
+| `use_http` | `/upgrade` | no | boolean, default `false`. The scheme is the node's: `true` is accepted only when the node's [`task-manager.wpk_repository`](configuration.md#agent-upgrade-options) names its scheme (`http://` or `https://`), where it changes nothing; otherwise it fails every agent of the request with code 19. `false` changes nothing |
 | `force_upgrade` | `/upgrade` | no | boolean; lifts the version gates that can be forced ([Version constraints](agent-upgrades.md#version-constraints)) |
 | `package_type` | `/upgrade` | no | `rpm` or `deb` (anything else: error 3). Used only for a Linux target of v4.9.0 or later: for an agent that reports no package family; one that reports a different family keeps its own unless `force_upgrade` is set |
 | `file_path` | `/upgrade-custom` | yes | the WPK, which must resolve to a file directly inside `var/upgrade/`. Not checked at admission: an absent, empty or misplaced one answers each agent that passes the version and delivery checks with error 14 |
@@ -249,9 +249,9 @@ without an `agent`. The per-agent codes:
 | 14 | 1824 | `The WPK file does not exist` |
 | 15 | 1825 | `The WPK sha1 of the file is not valid` |
 | 16 | 1826 | `The manager's HTTPS verification_mode is not 'none'; …` |
-| 17 | 1827 | `Upgrade procedure could not start` — the answer to every agent while `<upgrade_enabled>` is `no`, and to an unexpected error while admitting the request |
+| 17 | 1827 | `Upgrade procedure could not start` — the answer to every agent while `task-manager.upgrade_enabled` is `false`, and to an unexpected error while admitting the request |
 | 18 | 1828 | `The agent is below v5.0.0 and the manager's legacy delivery (remote.legacy.enabled) is disabled; …` |
-| 19 | 1829 | `The WPK repository of the request is not the one this manager is configured to use; …` — a `wpk_repo` other than the node's repository, or `use_http` set while the node's `<wpk_repository>` names no scheme (or is unset). In a cluster each node judges it against its own `<wpk_repository>`, so set the same value on every node |
+| 19 | 1829 | `The WPK repository of the request is not the one this manager is configured to use; …` — a `wpk_repo` other than the node's repository, or `use_http` set while the node's `task-manager.wpk_repository` names no scheme (or is unset). In a cluster each node judges it against its own `task-manager.wpk_repository`, so set the same value on every node |
 | 20 | 1830 | `The WPK file exceeds the maximum size` — the repository served a file over 512 MiB; it is discarded and not downloaded again for the request |
 
 The Server API (`PUT /agents/upgrade`, `PUT /agents/upgrade_custom`) reports 6 to 16 and 18 to 20 per agent:

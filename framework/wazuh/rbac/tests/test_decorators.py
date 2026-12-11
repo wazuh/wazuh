@@ -784,48 +784,6 @@ def test_no_audit_line_for_a_group_file_without_credentials(db_setup):
     mock_info.assert_not_called()
 
 
-# Tests for unmask_xml_by_path (the write-side twin of the masking)
-
-_UNMASK_KEY = 'c98b62a9b6169ac5f67dae55ae4a9088'
-_UNMASK_XML = ("<wazuh_config>\n  <indexer>\n    <ssl>\n      <key>etc/certs/indexer-connector-key.pem</key>\n"
-               "    </ssl>\n  </indexer>\n  <cluster>\n    <name>wazuh</name>\n    <key>" + _UNMASK_KEY +
-               "</key>\n  </cluster>\n</wazuh_config>\n")
-
-
-def test_unmask_xml_by_path_reverts_the_mask(db_setup):
-    """What the read side masks, the write side restores: GET then PUT unchanged keeps the text byte for byte."""
-    masked = db_setup._mask_all_sensitive_fields(_UNMASK_XML, db_setup.MASK_DEFAULT)
-    assert _UNMASK_KEY not in masked
-
-    assert db_setup.unmask_xml_by_path(masked, 'cluster.key', _UNMASK_KEY) == _UNMASK_XML
-
-
-def test_unmask_xml_by_path_tolerates_whitespace_around_the_mask(db_setup):
-    masked = _UNMASK_XML.replace(f'<key>{_UNMASK_KEY}</key>', f'<key> {db_setup.MASK_DEFAULT}\n</key>')
-
-    assert db_setup.unmask_xml_by_path(masked, 'cluster.key', _UNMASK_KEY) == _UNMASK_XML
-
-
-@pytest.mark.parametrize('sent', [
-    'd4f1e0a57c2b9368a1e4f7c0b2d85e19',
-    '',
-    '****',
-    '*****x',
-])
-def test_unmask_xml_by_path_leaves_any_other_value_alone(db_setup, sent):
-    """Only the exact mask is replaced: a real value, or anything that merely resembles the mask, reaches the
-    caller's checks as written."""
-    text = _UNMASK_XML.replace(_UNMASK_KEY, sent)
-
-    assert db_setup.unmask_xml_by_path(text, 'cluster.key', _UNMASK_KEY) == text
-
-
-def test_unmask_xml_by_path_without_the_field(db_setup):
-    text = "<wazuh_config>\n  <cluster>\n    <name>wazuh</name>\n  </cluster>\n</wazuh_config>\n"
-
-    assert db_setup.unmask_xml_by_path(text, 'cluster.key', _UNMASK_KEY) == text
-
-
 _CREDENTIAL_JSON = {"wmodules": [
     {"aws-s3": {"buckets": [{"access_key": "S", "secret_key": "S", "aws_profile": "default"},
                             {"access_key": "S", "secret_key": "S"}]}},

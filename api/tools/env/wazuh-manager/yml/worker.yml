@@ -1,0 +1,18 @@
+cluster:
+  name: "wazuh"
+  node_name: "worker"
+  node_type: "worker"
+  key: "9d273b53510fef702b54a92e9cffc82e"
+  port: 1516
+  bind_addr: "0.0.0.0"
+  nodes:
+    - "wazuh.manager"
+  hidden: false
+indexer:
+  hosts:
+    - "https://wazuh.indexer:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/root-ca.pem"
+    certificate: "/etc/wazuh-manager/certs/wazuh.manager.pem"
+    key: "/etc/wazuh-manager/certs/wazuh.manager-key.pem"

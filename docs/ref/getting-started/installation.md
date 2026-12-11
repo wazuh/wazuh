@@ -47,12 +47,12 @@ The manager uses two directories, with no link between them:
 
 | Directory | Holds | Owner:group, mode |
 |---|---|---|
-| `/etc/wazuh-manager` | `wazuh-manager.conf`, `wazuh-manager-internal-options.conf`, `client.keys`, the agent groups under `shared/`, the enrollment password and token store; `ca/` and `export/`, root's only, hold the manager's CA and what it publishes for the dashboard ([Credentials](credentials.md#files-and-modes)) | `root:wazuh-manager`, `0770` |
+| `/etc/wazuh-manager` | `wazuh-manager.yml`, `wazuh-manager-internal-options.conf`, `client.keys`, the agent groups under `shared/`, the enrollment password and token store; `ca/` and `export/`, root's only, hold the manager's CA and what it publishes for the dashboard ([Credentials](credentials.md#files-and-modes)) | `root:wazuh-manager`, `0770` |
 | `/etc/wazuh-manager/certs` | every TLS certificate and key the daemons read (see [Credentials and certificates](#credentials-and-certificates)) | `root:wazuh-manager`, `0750`; every file `root:wazuh-manager`, `0640` |
 | `/var/wazuh-manager` | binaries, the Server API, databases, queues, logs and detection content | `root:wazuh-manager`, `0750` |
 
 The configuration directory is fixed: a source installation with a custom installation directory
-(`USER_DIR`) moves `/var/wazuh-manager` only. A relative path written in `wazuh-manager.conf` still
+(`USER_DIR`) moves `/var/wazuh-manager` only. A relative path written in `wazuh-manager.yml` still
 resolves against the installation directory. No daemon writes `certs/`; only root does (the credential resolver, and `wazuh-manager-certs` for the CA bundle). What
 `dpkg --purge` and `rpm -e` remove from each directory is described in [Uninstall](../uninstall.md).
 
@@ -64,7 +64,7 @@ owns. A copy left there by an earlier overlay outlives a package purge: see
 
 ### Installation variables
 
-The `<remote>` block of the generated `/etc/wazuh-manager/wazuh-manager.conf` can be customized at installation time through environment variables. They are honored by the DEB and RPM packages and by the source installer (`install.sh`, also through `etc/preloaded-vars.conf`). When a variable is not set, the default value is used.
+The `remote` section of the generated `/etc/wazuh-manager/wazuh-manager.yml` can be customized at installation time through environment variables. They are honored by the DEB and RPM packages and by the source installer (`install.sh`, also through `etc/preloaded-vars.conf`). When a variable is not set, the default value is used.
 
 ```bash
 sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' dpkg -i wazuh-manager_*.deb
@@ -75,11 +75,11 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' rpm -
 ```
 
 > [!NOTE]
-> When using `sudo`, the variables must be placed after `sudo` (as in the examples above) so they reach the package scriptlets. An invalid value aborts a fresh installation with `ERROR: Invalid value '<value>' for installation variable <NAME>: <reason>`, before the generated configuration is put in place. (On RPM no `wazuh-manager.conf` exists until then; on DEB the default `wazuh-manager.conf` the package ships stays in place, unused, while the package is half-configured, and is replaced once a configure succeeds.) A value that passes those checks is then validated with the generated file as a whole, and a fresh installation whose generated `wazuh-manager.conf` the validator refuses is aborted as well (`ERROR: the generated /etc/wazuh-manager/wazuh-manager.conf is not a valid manager configuration.` from the packages).
+> When using `sudo`, the variables must be placed after `sudo` (as in the examples above) so they reach the package scriptlets. An invalid value aborts a fresh installation with `ERROR: Invalid value '<value>' for installation variable <NAME>: <reason>`, before the generated configuration is put in place. (On RPM no `wazuh-manager.yml` exists until then; on DEB the default `wazuh-manager.yml` the package ships stays in place, unused, while the package is half-configured, and is replaced once a configure succeeds.) A value that passes those checks is then validated with the generated file as a whole, and a fresh installation whose generated `wazuh-manager.yml` the validator refuses is aborted as well (`ERROR: the generated /etc/wazuh-manager/wazuh-manager.yml is not a valid manager configuration.` from the packages).
 >
 > An aborted package installation leaves the package's files in place but unconfigured. On DEB, `dpkg -l wazuh-manager` shows it half-configured (state `iF`); finish it by configuring it again with a valid value, or with the variable unset to take the default: `sudo WAZUH_REMOTE_HTTPS_PORT='1517' dpkg --configure wazuh-manager`. On RPM the transaction reports that the `%post` scriptlet failed; remove the package with `sudo rpm -e wazuh-manager` and install it again with valid values.
 >
-> The variables apply whenever the configuration file is generated. On a fresh installation that is `wazuh-manager.conf`. On an RPM upgrade nothing is generated, so the variables have no effect. On a DEB upgrade the active configuration is never modified, but the variables do shape the regenerated `wazuh-manager.conf.new`; see [Upgrade](../upgrade.md).
+> The variables apply whenever the configuration file is generated. On a fresh installation that is `wazuh-manager.yml`. On an RPM upgrade nothing is generated, so the variables have no effect. On a DEB upgrade the variables never reach the active configuration (an upgrade from 5.0 converts the existing `wazuh-manager.conf` as it is), but they do shape the regenerated `wazuh-manager.yml.new`; see [Upgrade](../upgrade.md).
 
 | Variable | Configuration option | Default |
 |----------|----------------------|---------|
@@ -94,20 +94,20 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' rpm -
 | `WAZUH_REMOTE_HTTPS_CIPHERS` | `remote.https.ciphers` | not set (`TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256`, the three TLS 1.3 suites remoted applies) |
 | `WAZUH_REMOTE_HTTPS_GROUPS` | `remote.https.groups` | not set (the TLS library's groups, or those `OPENSSL_CONF` sets) |
 | `WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE` | `remote.https.max_body_size` | not set (`10M`, 10 MiB) |
-| `WAZUH_REMOTE_HTTPS_DUAL_STACK` | `remote.https.dual_stack` | not set (`no`) |
+| `WAZUH_REMOTE_HTTPS_DUAL_STACK` | `remote.https.dual_stack` | not set (`false`) |
 | `WAZUH_REMOTE_LEGACY_ENABLED` | `remote.legacy.enabled` | `yes` |
 | `WAZUH_REMOTE_LEGACY_PORT` | `remote.legacy.port` | `1514` |
 | `WAZUH_REMOTE_LEGACY_PROTOCOL` | `remote.legacy.protocol` | `tcp` |
 | `WAZUH_REMOTE_LEGACY_LOCAL_IP` | `remote.legacy.local_ip` | `0.0.0.0` (not written when `WAZUH_REMOTE_LEGACY_IPV6='yes'`, so remoted listens on `::`) |
 | `WAZUH_REMOTE_LEGACY_QUEUE_SIZE` | `remote.legacy.queue_size` | `131072` |
-| `WAZUH_REMOTE_LEGACY_IPV6` | `remote.legacy.ipv6` | not set (`no`) |
+| `WAZUH_REMOTE_LEGACY_IPV6` | `remote.legacy.ipv6` | not set (`false`) |
 | `WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME` | `remote.legacy.rids_closing_time` | not set (`5m`) |
 | `WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME` | `remote.legacy.connection_overtake_time` | not set (`60`) |
 | `WAZUH_REMOTE_AGENTS_ALLOW_HIGHER_VERSIONS` | `remote.agents.allow_higher_versions` | `no` |
 
 Options marked "not set" are only written to the configuration file when their variable is provided; the value in parentheses is the built-in default applied by `wazuh-manager-remoted`. See the [remoted configuration reference](../modules/remoted/configuration.md) for the meaning and accepted values of each option.
 
-The generated configuration always contains a `<legacy>` block with `<enabled>yes</enabled>`, so an installed manager listens for 4.x agents on port `1514/tcp` as well as on the HTTPS listener (`1517`). That is the installer's choice, not the configuration default: a `<remote>` block with no `<legacy>` block leaves the legacy listener off. Install with `WAZUH_REMOTE_LEGACY_ENABLED='no'`, or set [`legacy.enabled`](../modules/remoted/configuration.md#legacyenabled) to `no` afterwards, for a manager that serves 5.x agents only. The generated configuration does not write `<auth><legacy_enrollment>`: it follows the legacy listener, so port `1515` opens with it, and `wazuh-manager-conf get auth.legacy_enrollment` reports it as not set even though the listener is up.
+The generated configuration always contains a `remote.legacy` section with `enabled: true`, so an installed manager listens for 4.x agents on port `1514/tcp` as well as on the HTTPS listener (`1517`). That is the installer's choice, not the configuration default: a `remote` section with no `legacy` section leaves the legacy listener off. Install with `WAZUH_REMOTE_LEGACY_ENABLED='no'`, or set [`legacy.enabled`](../modules/remoted/configuration.md#legacyenabled) to `false` afterwards, for a manager that serves 5.x agents only. The generated configuration does not write `auth.legacy_enrollment`: it follows the legacy listener, so port `1515` opens with it, and `wazuh-manager-conf get auth.legacy_enrollment` reports it as not set even though the listener is up.
 
 Write `WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE` as the configuration accepts it — a byte count with an optional single-letter suffix (`B`, `K`, `M`, `G`), such as `20M`. The installer refuses anything else — a two-letter suffix such as `20MB`, zero, or more than `1G` (1073741824 bytes) — before writing the configuration.
 
@@ -116,7 +116,7 @@ Write `WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE` as the configuration accepts it — a b
 `WAZUH_REMOTE_HTTPS_GLOBAL_PREFIX` is the URL path every HTTPS endpoint is served under (for example, `/stateless` is exposed as `/wazuh-manager/stateless`). Set it to `/` to serve the endpoints unprefixed. Agents must be configured with the same prefix: the request signature covers the full request path exactly as sent, so a proxy in between must forward it untouched, and a prefix mismatch between agent and manager surfaces as `404`.
 
 > [!IMPORTANT]
-> `WAZUH_REMOTE_HTTPS_CERTIFICATE`, `WAZUH_REMOTE_HTTPS_KEY` and `WAZUH_REMOTE_HTTPS_CA_CERTIFICATE` must name files directly in `/etc/wazuh-manager/certs`, given as absolute paths as the defaults are, such as `/etc/wazuh-manager/certs/remoted.crt`. The installer refuses any other value before it writes the configuration (`ERROR: Invalid value '…' for installation variable WAZUH_REMOTE_HTTPS_CERTIFICATE: expected an absolute path to a file directly in /etc/wazuh-manager/certs …`, exit 1). A path edited into `wazuh-manager.conf` later is judged by the credential check that runs before every start, which refuses any other location, a relative path included (it resolves against the installation directory `/var/wazuh-manager`), with `Invalid credentials. Exiting` and `INVALID remote.https.certificate: … is outside /etc/wazuh-manager/certs, the only place the resolver checks …`; it also requires each file to be `root:wazuh-manager` `0640` (`Unsafe credentials. Exiting` otherwise). The credential resolver issues only the default `remoted.pem`/`remoted-key.pem` pair and `root-ca.pem` bundle: a file under another name is yours to provision before the manager is started, and while it is absent the start is refused with `Unresolved credentials. Exiting` (`MISSING …: configured as remote.https.certificate …; stage the pair …`). See [Configured file names](credentials.md#configured-file-names).
+> `WAZUH_REMOTE_HTTPS_CERTIFICATE`, `WAZUH_REMOTE_HTTPS_KEY` and `WAZUH_REMOTE_HTTPS_CA_CERTIFICATE` must name files directly in `/etc/wazuh-manager/certs`, given as absolute paths as the defaults are, such as `/etc/wazuh-manager/certs/remoted.crt`. The installer refuses any other value before it writes the configuration (`ERROR: Invalid value '…' for installation variable WAZUH_REMOTE_HTTPS_CERTIFICATE: expected an absolute path to a file directly in /etc/wazuh-manager/certs …`, exit 1). A path edited into `wazuh-manager.yml` later is judged by the credential check that runs before every start, which refuses any other location, a relative path included (it resolves against the installation directory `/var/wazuh-manager`), with `Invalid credentials. Exiting` and `INVALID remote.https.certificate: … is outside /etc/wazuh-manager/certs, the only place the resolver checks …`; it also requires each file to be `root:wazuh-manager` `0640` (`Unsafe credentials. Exiting` otherwise). The credential resolver issues only the default `remoted.pem`/`remoted-key.pem` pair and `root-ca.pem` bundle: a file under another name is yours to provision before the manager is started, and while it is absent the start is refused with `Unresolved credentials. Exiting` (`MISSING …: configured as remote.https.certificate …; stage the pair …`). See [Configured file names](credentials.md#configured-file-names).
 >
 > `WAZUH_REMOTE_HTTPS_CA` is not checked by the resolver. Give it as an absolute path; a relative one resolves against `/var/wazuh-manager` (every daemon runs with it as its working directory), so `wazuh-manager-remoted` opens a path exactly as `wazuh-manager-conf validate` checked it. Under the systemd unit (`ProtectHome=yes`, `PrivateTmp=yes`) a file under `/home`, `/root`, `/run/user`, or the host's `/tmp` or `/var/tmp` (both private to the unit) is not visible. When the file is missing, `wazuh-manager-control start` refuses to start anything (`(1244): Invalid configuration at '/remote/https/ca': file not found: …`); when it exists but the `wazuh-manager` user cannot read it and `verification_mode` is `certificate` or `full`, `wazuh-manager-remoted` exits at startup (`Cannot start the HTTPS agent listener: …`).
 
@@ -234,24 +234,20 @@ That is expected, not a broken bundle; see the [CA rotation runbook](../modules/
 
 #### Configure the indexer address
 
-Update the `<indexer>` block of `/etc/wazuh-manager/wazuh-manager.conf` with the indexer address.
+Update the `indexer` section of `/etc/wazuh-manager/wazuh-manager.yml` with the indexer address.
 The credentials are not configured here — they live in the manager's keystore, written by the
-credential resolver. The installer generates this block:
+credential resolver. The installer generates this section:
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://127.0.0.1:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
-    </certificate_authorities>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/indexer-ca.pem"
 ```
 
-Replace `127.0.0.1` with your indexer IP address if it's running on a different host. The `<ssl>`
+Replace `127.0.0.1` with your indexer IP address if it's running on a different host. The `indexer.ssl`
 files must stay directly in `/etc/wazuh-manager/certs`, given as absolute paths: a relative path resolves against
 the installation directory `/var/wazuh-manager`, and the credential check refuses any file outside `certs/`
 ([Configured file names](credentials.md#configured-file-names)). See the
@@ -296,7 +292,7 @@ refused it, or `<daemon> failed to start...`). `wazuh-manager-apid` is listed on
 `wazuh-manager-authd` only when `auth.disabled` is not set.
 
 If it refuses to start, `wazuh-manager-control` (and so the journal) prints one line ending in `Exiting`:
-`wazuh-manager.conf: Configuration error.` or `<daemon>: Configuration error.` for the configuration, or
+`wazuh-manager.yml: Configuration error.` or `<daemon>: Configuration error.` for the configuration, or
 `Unsafe credentials.`, `Invalid credentials.`, `Unresolved credentials.` or `Cannot check the credentials.` for the
 credentials. `/var/wazuh-manager/logs/wazuh-manager.log` records the reason: the `(1244)` verdict naming the
 option or file, or `wazuh-manager-control: ERROR: unresolved credentials` (or `unsafe`, `invalid`) followed by
@@ -351,69 +347,63 @@ See [Default users](../modules/server-api/authentication.md#default-users) for t
 
 ### Cluster configuration
 
-Every 5.x manager is a cluster node. The installer generates this block in
-`/etc/wazuh-manager/wazuh-manager.conf`, with a `<key>` of 32 random hexadecimal characters drawn
+Every 5.x manager is a cluster node. The installer generates this section in
+`/etc/wazuh-manager/wazuh-manager.yml`, with a `cluster.key` of 32 random hexadecimal characters drawn
 for each installation (shown here as `GENERATED_KEY`):
 
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>node01</node_name>
-  <node_type>master</node_type>
-  <key>GENERATED_KEY</key>
-  <port>1516</port>
-  <bind_addr>127.0.0.1</bind_addr>
-  <nodes>
-      <node>127.0.0.1</node>
-  </nodes>
-  <hidden>no</hidden>
-</cluster>
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "node01"
+  node_type: "master"
+  key: "GENERATED_KEY"
+  port: 1516
+  bind_addr: "127.0.0.1"
+  nodes:
+    - "127.0.0.1"
+  hidden: false
 ```
 
 #### Multi-node deployment
 
 A multi-node cluster has one master node and one or more worker nodes. Because each installation
-draws its own key, copy the master's `<key>` to every worker. Before installing the nodes, supply the
+draws its own key, copy the master's `cluster.key` to every worker. Before installing the nodes, supply the
 same credentials and CA to all of them — see
 [Cluster deployments](credentials.md#cluster-deployments).
 
-1. **On the master node**, edit `/etc/wazuh-manager/wazuh-manager.conf`:
+1. **On the master node**, edit `/etc/wazuh-manager/wazuh-manager.yml`:
 
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>master-node</node_name>
-  <node_type>master</node_type>
-  <key>MASTER_KEY</key>
-  <port>1516</port>
-  <bind_addr>MASTER_NODE_IP</bind_addr>
-  <nodes>
-      <node>MASTER_NODE_IP</node>
-  </nodes>
-  <hidden>no</hidden>
-</cluster>
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "master-node"
+  node_type: "master"
+  key: "MASTER_KEY"
+  port: 1516
+  bind_addr: "MASTER_NODE_IP"
+  nodes:
+    - "MASTER_NODE_IP"
+  hidden: false
 ```
 
-Keep the `<key>` the installer generated (shown here as `MASTER_KEY`), and replace `MASTER_NODE_IP`
+Keep the `key` the installer generated (shown here as `MASTER_KEY`), and replace `MASTER_NODE_IP`
 with the master's address on the management network, the one the workers reach it on. Only the master listens on
-the cluster port, on `<bind_addr>`; `0.0.0.0` would also expose it on interfaces that face agents or users, which
+the cluster port, on `bind_addr`; `0.0.0.0` would also expose it on interfaces that face agents or users, which
 the [cluster security model](../security/cluster-model.md#deployment-assumptions) does not support.
 
-2. **On each worker node**, edit `/etc/wazuh-manager/wazuh-manager.conf`:
+2. **On each worker node**, edit `/etc/wazuh-manager/wazuh-manager.yml`:
 
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>worker-node-01</node_name>
-  <node_type>worker</node_type>
-  <key>MASTER_KEY</key>
-  <port>1516</port>
-  <bind_addr>0.0.0.0</bind_addr>
-  <nodes>
-      <node>MASTER_NODE_IP</node>
-  </nodes>
-  <hidden>no</hidden>
-</cluster>
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "worker-node-01"
+  node_type: "worker"
+  key: "MASTER_KEY"
+  port: 1516
+  bind_addr: "0.0.0.0"
+  nodes:
+    - "MASTER_NODE_IP"
+  hidden: false
 ```
 
 Replace `MASTER_KEY` with the master's key, `MASTER_NODE_IP` with the actual IP address of the master
@@ -737,4 +727,4 @@ The variables that are not about registration — `WAZUH_AGENT_NAME`, `WAZUH_AGE
 An agent upgraded from 4.x keeps its identity and never enrolls again. A remote upgrade delivers the manager's CA over the upgrade channel. A local Linux package upgrade (`.deb` or `.rpm`) installs it when `WAZUH_ENROLLMENT_TOKEN` is set: the token re-points the manager address, and the agent installs the CA at its first start without enrolling again, keeping its id. Every other deployment variable is ignored on upgrade. An agent that was never enrolled (empty `client.keys`) enrolls with the token at its first start instead: the restart that ends the upgrade if the agent was running, its next start otherwise. If the manager refuses that enrollment on the first attempt, for example because another agent already has the name, the agent does not start; when that start is the upgrade's restart, the upgrade still completes and prints a notice. Starting the agent once the cause is fixed retries the enrollment with the same token, unless the manager refused the token itself, which then needs a new one. Without a token, the upgrade says so, and the agent runs unverified until [`wazuh-agent-auth --token-file <file> --certs-only`](../modules/client/README.md#enrolling-or-re-pointing-an-agent) installs one, keeping its id. See [Trust anchor delivery to legacy agents](../../guide/migration/remote-agent-upgrade.md#trust-anchor-delivery-to-legacy-agents) and the validation checklist on the same page.
 
 > [!NOTE]
-> **Manager-side mutual TLS blocks remote upgrades to 5.0.** Finish migrating the fleet before setting `<remote><https><verification_mode>` to anything other than `none`.
+> **Manager-side mutual TLS blocks remote upgrades to 5.0.** Finish migrating the fleet before setting `remote.https.verification_mode` to anything other than `none`.

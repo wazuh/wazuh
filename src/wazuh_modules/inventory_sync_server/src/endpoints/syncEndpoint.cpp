@@ -249,7 +249,7 @@ namespace invsync::endpoints::sync
                 {
                     LOGFN_WARN(logFn(),
                                "Rejected %llu session(s) with 503 %s: no configured indexer host is "
-                               "currently healthy. Check the <indexer> hosts and that the indexer is running.",
+                               "currently healthy. Check indexer.hosts and that the indexer is running.",
                                static_cast<unsigned long long>(decision.total),
                                decision.period().c_str());
                 }

@@ -50,7 +50,7 @@ E 1:/var/log/syslog:Oct  6 14:02:12 host sudo: pam_unix(sudo:session): session o
   `/stateful` identity mismatch is `403`. The sender **MUST** put the agent's own id there (the id
   it signs with, or in uds mode the one it sends as `X-Wazuh-Agent-Id`), or the batch is rejected
   before any of its events is queued.
-- Each **`E ` line** is one event: `E <location-id>:<location>:<raw log line>`. The `<location>` is
+- Each **`E ` line** is one event: `E <location-id>:<location>:<raw log line>`. The `location` is
   the source path the events belong to (`/var/log/syslog`, a Windows channel name, …), and the
   remainder is the raw line verbatim. A lane's engine source (a sample log file) provides these
   lines; the sender frames each into an `E` line, always with location id `1` and the step's
@@ -112,8 +112,8 @@ all agents start in lockstep, and a rejected batch is simply lost.
 
 | Field | Agent counterpart | Default |
 |---|---|---|
-| `batch_size_bytes` | `<agent><batch><size>`: buffered `E`-line bytes that trigger a flush, and the most one request carries | 1048576 (1 MiB) |
-| `batch_interval` | `<agent><batch><interval>`: flush anyway this long after the previous send ended | `10s` |
+| `batch_size_bytes` | `agent.batch.size`: buffered `E`-line bytes that trigger a flush, and the most one request carries | 1048576 (1 MiB) |
+| `batch_interval` | `agent.batch.interval`: flush anyway this long after the previous send ended | `10s` |
 | `retry_max_attempts` | `statelessMaxAttempts`: tries per flush, the first included (`1` = no retry) | `5` |
 | `start_jitter` | The agent's own start time: each agent waits a random time in `[0, start_jitter)` before its first pass. Also accepted by `count` steps | `batch_interval` (`agent`), `0` (`count`) |
 

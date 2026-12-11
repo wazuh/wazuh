@@ -116,34 +116,27 @@ write_sealed_bundle "$VALID_BUNDLE" "$(date +%s)" "$CONTENT_SHA256" "$PKI/ca-cer
 REJECTED_BUNDLE="$PKI/rejected-bundle.pem"
 write_sealed_bundle "$REJECTED_BUNDLE" "$(date +%s)" "$WRONG_SHA256" "$PKI/ca-cert.pem"
 
-# $1 = config path, $2 = certificate, $3 = ca_certificate. <key> is never opened by this tool
+# $1 = config path, $2 = certificate, $3 = ca_certificate. The key is never opened by this tool
 # (checkFiles=false), so it does not need to exist.
 write_config() {
     cat > "$1" << CONF
-<wazuh_config>
-  <remote>
-    <https>
-      <certificate>$2</certificate>
-      <key>$PKI/leaf-key.pem</key>
-      <ca_certificate>$3</ca_certificate>
-    </https>
-  </remote>
-  <cluster>
-    <key>0123456789abcdef0123456789abcdef</key>
-  </cluster>
-  <indexer>
-    <hosts>
-      <host>https://127.0.0.1:9200</host>
-    </hosts>
-  </indexer>
-</wazuh_config>
+remote:
+  https:
+    certificate: "$2"
+    key: "$PKI/leaf-key.pem"
+    ca_certificate: "$3"
+cluster:
+  key: "0123456789abcdef0123456789abcdef"
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
 CONF
 }
 
-CONFIG_VALID="$PKI/config-valid.conf"
+CONFIG_VALID="$PKI/config-valid.yml"
 write_config "$CONFIG_VALID" "$PKI/leaf-cert.pem" "$VALID_BUNDLE"
 
-CONFIG_REJECTED="$PKI/config-rejected.conf"
+CONFIG_REJECTED="$PKI/config-rejected.yml"
 write_config "$CONFIG_REJECTED" "$PKI/leaf-cert.pem" "$REJECTED_BUNDLE"
 
 # --------------------------------------------------------------- --version / --help, no config ---
@@ -186,8 +179,8 @@ else
 fi
 
 # ------------------------------------------------------------------------- environment (exit 2) ---
-rc=$(run "$CLI" -f "$TMP/does-not-exist.conf" inspect)
-if [ "$rc" = 2 ] && grep -q "does-not-exist.conf" "$TMP/err"; then
+rc=$(run "$CLI" -f "$TMP/does-not-exist.yml" inspect)
+if [ "$rc" = 2 ] && grep -q "does-not-exist.yml" "$TMP/err"; then
     pass cli_unreadable_config_exits_two
 else
     fail cli_unreadable_config_exits_two "exit $rc; err='$(cat "$TMP/err")'"
@@ -199,7 +192,7 @@ fi
 # a CA bundle path that does not exist. main.cpp reads the bundle before the leaf, so this fails on
 # the bundle regardless of the leaf's own content, and the diagnostic has to name the bundle's own
 # missing path, not just any exit-2 cause.
-CONFIG_NO_BUNDLE="$TMP/config-no-bundle.conf"
+CONFIG_NO_BUNDLE="$TMP/config-no-bundle.yml"
 write_config "$CONFIG_NO_BUNDLE" "$PKI/leaf-cert.pem" "$TMP/no-such-bundle.pem"
 
 rc=$(run "$CLI" -f "$CONFIG_NO_BUNDLE" inspect)
@@ -212,7 +205,7 @@ fi
 # Mirror: a REAL, well-formed bundle (so a bundle-reading bug could not accidentally satisfy this
 # test too — objection #9) and a leaf that does not exist; the diagnostic has to name the leaf's
 # own missing path.
-CONFIG_NO_LEAF="$TMP/config-no-leaf.conf"
+CONFIG_NO_LEAF="$TMP/config-no-leaf.yml"
 write_config "$CONFIG_NO_LEAF" "$TMP/no-such-leaf.pem" "$VALID_BUNDLE"
 
 rc=$(run "$CLI" -f "$CONFIG_NO_LEAF" inspect)
@@ -290,26 +283,19 @@ else
     # --- a worker refuses before it takes the lock -----------------------------------------------
     WORKER_BUNDLE="$PKI/worker-bundle.pem"
     write_sealed_bundle "$WORKER_BUNDLE" "$(date +%s)" "$CONTENT_SHA256" "$PKI/ca-cert.pem"
-    CONFIG_WORKER="$PKI/config-worker.conf"
+    CONFIG_WORKER="$PKI/config-worker.yml"
     cat > "$CONFIG_WORKER" << CONF
-<wazuh_config>
-  <remote>
-    <https>
-      <certificate>$PKI/leaf-cert.pem</certificate>
-      <key>$PKI/leaf-key.pem</key>
-      <ca_certificate>$WORKER_BUNDLE</ca_certificate>
-    </https>
-  </remote>
-  <cluster>
-    <node_type>worker</node_type>
-    <key>0123456789abcdef0123456789abcdef</key>
-  </cluster>
-  <indexer>
-    <hosts>
-      <host>https://127.0.0.1:9200</host>
-    </hosts>
-  </indexer>
-</wazuh_config>
+remote:
+  https:
+    certificate: "$PKI/leaf-cert.pem"
+    key: "$PKI/leaf-key.pem"
+    ca_certificate: "$WORKER_BUNDLE"
+cluster:
+  node_type: "worker"
+  key: "0123456789abcdef0123456789abcdef"
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
 CONF
     before_content=$(cat "$WORKER_BUNDLE")
     rc=$(run "$CLI" -f "$CONFIG_WORKER" add "$PKI/ca2-cert.pem")
@@ -329,7 +315,7 @@ CONF
     ORPHAN_BUNDLE="$PKI/orphan-bundle.pem"
     ORPHAN_SHA256=$(openssl x509 -in "$PKI/ca2-cert.pem" -outform DER | sha256sum | awk '{print $1}')
     write_sealed_bundle "$ORPHAN_BUNDLE" "$(date +%s)" "$ORPHAN_SHA256" "$PKI/ca2-cert.pem"
-    CONFIG_ORPHAN="$PKI/config-orphan.conf"
+    CONFIG_ORPHAN="$PKI/config-orphan.yml"
     write_config "$CONFIG_ORPHAN" "$PKI/leaf-cert.pem" "$ORPHAN_BUNDLE"
 
     before_content=$(cat "$ORPHAN_BUNDLE")
@@ -352,7 +338,7 @@ CONF
     # operator's CA disappears from the file the whole fleet trusts (C34f). With it, both land.
     SHARED_BUNDLE="$PKI/shared-bundle.pem"
     write_sealed_bundle "$SHARED_BUNDLE" "$(date +%s)" "$CONTENT_SHA256" "$PKI/ca-cert.pem"
-    CONFIG_SHARED="$PKI/config-shared.conf"
+    CONFIG_SHARED="$PKI/config-shared.yml"
     write_config "$CONFIG_SHARED" "$PKI/leaf-cert.pem" "$SHARED_BUNDLE"
 
     "$CLI" -f "$CONFIG_SHARED" add "$PKI/ca2-cert.pem" > "$TMP/add2.out" 2> "$TMP/add2.err" &
@@ -389,7 +375,7 @@ CONF
     # block, so `check` refuses it; afterwards the SAME certificates are published and it passes.
     STAMP_BUNDLE="$PKI/stamp-bundle.pem"
     cp "$PKI/ca-cert.pem" "$STAMP_BUNDLE"
-    CONFIG_STAMP="$PKI/config-stamp.conf"
+    CONFIG_STAMP="$PKI/config-stamp.yml"
     write_config "$CONFIG_STAMP" "$PKI/leaf-cert.pem" "$STAMP_BUNDLE"
 
     rc_before=$(run "$CLI" -f "$CONFIG_STAMP" check)
@@ -465,7 +451,7 @@ CONF
     # written, and a line telling the operator which command fixes it.
     UNSEALED_BUNDLE="$PKI/unsealed-bundle.pem"
     cp "$PKI/ca-cert.pem" "$UNSEALED_BUNDLE"
-    CONFIG_UNSEALED="$PKI/config-unsealed.conf"
+    CONFIG_UNSEALED="$PKI/config-unsealed.yml"
     write_config "$CONFIG_UNSEALED" "$PKI/leaf-cert.pem" "$UNSEALED_BUNDLE"
     before_content=$(cat "$UNSEALED_BUNDLE")
     before_mtime=$(stat -c %Y "$UNSEALED_BUNDLE" 2>/dev/null || stat -f %m "$UNSEALED_BUNDLE")

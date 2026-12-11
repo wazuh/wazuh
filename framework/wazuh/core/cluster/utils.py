@@ -45,7 +45,7 @@ START_LOCK_PID = os.path.join('var', 'start-script-lock', 'pid')
 
 
 def read_cluster_config(config_file=None) -> typing.Dict:
-    """Read the cluster configuration from etc/wazuh-manager.conf.
+    """Read the cluster configuration from etc/wazuh-manager.yml.
 
     The section comes from the effective document: every option the file omits takes the default of the schema
     (the same one the C daemons and the engine use), so there is no separate default table here.

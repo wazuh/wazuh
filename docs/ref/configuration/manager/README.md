@@ -1,55 +1,75 @@
 # Manager Configuration
 
-Configuration reference for Wazuh manager components. The manager configuration is a **strict XML**
-file validated against a JSON schema (the agent keeps its own XML `ossec.conf`, read by the legacy
-parser).
+Configuration reference for Wazuh manager components. The manager configuration is a **YAML** file validated
+against a JSON schema (the agent keeps its own XML `ossec.conf`, read by the legacy parser).
 
 ## Configuration Files
 
 | File | Location | Mode | Description |
 |------|----------|------|-------------|
-| `wazuh-manager.conf` | `/etc/wazuh-manager` | 660 `root:wazuh-manager` | Main configuration: a single `<wazuh_config>` root with one element per section (see [the generated reference](reference.md)) |
+| `wazuh-manager.yml` | `/etc/wazuh-manager` | 660 `root:wazuh-manager` | Main configuration: a YAML mapping with one top-level key per section (see [the generated reference](reference.md)) |
+| `wazuh-manager.yml.new` | `/etc/wazuh-manager` | 660 `root:wazuh-manager` | DEB upgrades only: the regenerated defaults, left next to the active file for comparison; nothing reads it |
+| `wazuh-manager.conf.deprecated_backup` | `/etc/wazuh-manager` | as the original | After an upgrade from 5.0: the XML file that was converted to `wazuh-manager.yml`, kept unchanged; nothing reads it |
 | `wazuh-manager.schema.json` | `/etc/wazuh-manager` | 640 `root:wazuh-manager` | JSON Schema (draft-04) of the file; installed copy of `src/shared_modules/manager_config/schema/wazuh-manager.schema.json`, replaced on every install and upgrade (product, not configuration). No binary reads it — each one embeds the copy it was built with, so editing it changes nothing they accept; the Python framework reads it for the section names |
 | `wazuh-manager-internal-options.conf` | `/etc/wazuh-manager` | 640 `root:wazuh-manager` | Internal tuning parameters (`key=value`); ships with comments only, the defaults are compiled in, and an existing file is kept |
 | `api.yaml` | `/var/wazuh-manager/api/configuration/` | 660 `root:wazuh-manager` | REST API configuration (see [Server API configuration](../../modules/server-api/configuration.md)). Also installed (660) on a worker, which runs no API but still checks it at every start (`wazuh-manager-apid -t`, error 20), and whose `wazuh-manager-clusterd` reads it when it starts and applies it to the requests the master forwards — for example the `upload_configuration` limits of a `PUT /cluster/{node_id}/configuration` aimed at that node |
 
-`wazuh-manager.conf` is **generated, not shipped**: the installer and the packages write it once
+`wazuh-manager.yml` is **generated, not shipped**: the installer and the packages write it once
 (`src/init/gen_wazuh.sh conf manager <dist> <version>` prints the same document) from the templates in
-`etc/templates/config/generic/` and the `<remote>` block `WriteRemote()` writes, validate it with
+`etc/templates/config/generic/manager/` and the `remote` section `WriteRemote()` writes, validate it with
 `wazuh-manager-conf --skip-file-checks validate` and install it. Upgrades preserve it; DEB upgrades leave the
-regenerated defaults next to it as `wazuh-manager.conf.new`.
+regenerated defaults next to it as `wazuh-manager.yml.new`. An upgrade from 5.0 converts the XML
+`wazuh-manager.conf` to `wazuh-manager.yml` (see `migrate-to-yml` below and [Upgrade](../../upgrade.md)).
 
 The generated file is the installer's choice, not the schema defaults: it enables the legacy listener
-(`remote.legacy`, `1514/tcp`, absent and so disabled by default), sets `auth.purge` to `yes` (default `no`),
+(`remote.legacy`, `1514/tcp`, absent and so disabled by default), sets `auth.purge` to `true` (default `false`),
 names `https://127.0.0.1:9200` in `indexer.hosts` with the CA
 `/etc/wazuh-manager/certs/indexer-ca.pem`, and writes a random `cluster.key`; it has no `wdb` or `task-manager`
 section, so those take their defaults. A source installation that answers no to the enrollment service
-writes `auth.disabled` and `auth.use_password` as `yes` and `no` instead (`auth.use_password` defaults to
-`yes`). The `WAZUH_REMOTE_*` variables that change the `<remote>` block at
+writes `auth.disabled` and `auth.use_password` as `true` and `false` instead (`auth.use_password` defaults to
+`true`). The `WAZUH_REMOTE_*` variables that change the `remote` section at
 installation are listed in [Installation variables](../../getting-started/installation.md#installation-variables).
 `wazuh-manager-conf dump` prints what is in effect.
 
-The file is parsed as **well-formed XML**: a single `<wazuh_config>` root without attributes, no
-unescaped `&` or `<`, `<!-- -->` comments only (with no `--` inside), at most 1 MiB and 16 levels of
-nesting. An XML declaration (`<?xml …?>`), a processing instruction or a `<!DOCTYPE …>` is accepted and
-ignored without a message; nothing declared in a DOCTYPE is applied, and a reference to an entity it declares
-is refused as a raw `&`. The predefined XML entities (`&amp;`, `&lt;`…) and character references are decoded
-into the values. Values are typed by the schema:
-booleans are written `yes`/`no` (any case; `true`/`false` are rejected), numbers as digits (an optional leading `-` or `+` is accepted: `<port>+1515</port>` is read as `1515`; leading zeros, decimals, hex and surrounding spaces are refused — except that a duration or a size, which also takes a string, keeps its leading zeros: `<agents_disconnection_time>0900</agents_disconnection_time>` is 900 seconds), enumerated
-values in any case, and lists in any of three forms: one child per item
-(`<hosts><host>…</host></hosts>`), a comma-separated value (`<protocol>tcp,udp</protocol>`), or the
-element repeated (`<log_format>plain</log_format><log_format>json</log_format>`). Any other repeated
-element is rejected as a duplicate.
+### YAML rules
+
+The file is one YAML document whose top-level keys are the sections; under them, options nest as in the
+reference (`remote.https.port` is `port` under `https` under `remote`). Values are typed by YAML 1.2 alone, and
+the schema then judges them:
+
+- **Booleans** are `true` and `false` only. `yes`, `no`, `on` and `off` are strings, so `use_password: yes` is
+  refused with a hint to write `true` or `false`.
+- **Numbers** are plain digits (`port: 1515`). A quoted value is always a string, so `port: "1515"` is refused.
+  Durations and sizes take either form (`interval: 300`, `interval: "5m"`).
+- **Strings** may be plain or quoted. Quote a value that YAML would otherwise read as another type (`"1.0"`,
+  `"true"`, `"0x10"`) or that holds `: ` or ` #`; `wazuh-manager-conf migrate-to-yml` quotes every string.
+- **Enumerated values** are written exactly as the schema spells them: `protocol: ["tcp", "udp"]`, not `TCP`.
+  The XML file of 5.0 accepted any case; a converted file already carries the schema's spelling.
+- **Lists** are YAML sequences, in block (`- "tcp"`) or flow (`["tcp", "udp"]`) style. A list with one item is
+  still a list.
+- **An empty value** (`key:` with nothing after it) is null and refused: write `""`, `[]` or `{}`.
+
+The whole file is refused, with only one line naming `invalid YAML: line L, column C: <reason>`, for a YAML
+syntax error, more than 1 MiB, more than 16 nested collections, a key longer than 256 bytes, an anchor or alias
+(`&a`, `*a`), a merge key (`<<`), a tag (`!!str`, `!x`), any directive other than `%YAML 1.2`, or a second document
+(`---` after content). A duplicate key (the first occurrence is kept), a key that is not a string (`1515: x`,
+`true: x`), and the NUL character in a quoted value or key (`"\0"`) are reported on their pointer while the rest of
+the file is still validated; past the first 100 such problems, one last line counts the rest
+(`N more problems in the YAML text are not listed`). Comments (`# …`) are allowed anywhere and ignored.
+
+A control character typed into the file as is (any but tab, line feed and carriage return, DEL included) makes the
+whole file invalid YAML, in a comment too. Written as an escape in a double-quoted string (`"\x01"`, `"\t"`), it is a
+value like any other: each option's own rules accept or refuse it. NUL alone is refused in every form.
 
 ## Validation and tools
 
 - `bin/wazuh-manager-conf [-f <file>] [-H <home>] [--skip-file-checks] <command>` reads
-  `/etc/wazuh-manager/wazuh-manager.conf` unless `-f` names another file (`-H` never moves it: it sets the
+  `/etc/wazuh-manager/wazuh-manager.yml` unless `-f` names another file (`-H` never moves it: it sets the
   home that relative paths inside the file resolve against); `-H` defaults to
   `$WAZUH_MANAGER_HOME`, else the parent of the `bin/` directory holding the program. `-V` prints the
   version. Exit status: `0` success, `1` invalid configuration, missing file or usage error, `2` key not
   set (`get`).
-  - `validate` checks the XML syntax, the schema (types, ranges, enums, unknown options, the address
+  - `validate` checks the YAML rules above, the schema (types, ranges, enums, unknown options, the address
     syntax of `remote.legacy.local_ip` and `remote.https.bind_addr`, the lengths the daemons cap), the
     cross-field rules (a certificate and its key set together — `remote.https.certificate`/`key` and
     `auth.ssl_manager_cert`/`ssl_manager_key` only; the `indexer.ssl` pair is not paired here — no `.`/`..` segment in
@@ -68,16 +88,16 @@ element is rejected as a duplicate.
     then verifies with; without it the line is
     `(1244): Invalid configuration at '/indexer/ssl/certificate_authorities': no certificate authority to verify the indexer with: [...]`.
     On success it prints one line on standard output naming the file it checked,
-    `/etc/wazuh-manager/wazuh-manager.conf: configuration is valid.` (with `(referenced files not checked)` before
+    `/etc/wazuh-manager/wazuh-manager.yml: configuration is valid.` (with `(referenced files not checked)` before
     the period under `--skip-file-checks`), and exits `0`; on failure it prints every problem it finds in one run, one line each,
     with the JSON pointer of the offending option:
     `(1244): Invalid configuration at '/remote/legacy/port': does not satisfy 'maximum' [...]`
     (`'/'` for syntax problems, which name the line instead). The lines come in three groups: duplicate
-    elements and stray text first, then the schema violations, each group in the order of the file, then
-    the cross-field rules in a fixed order. A
-    syntax error (malformed XML, a raw `&`, a wrong or second root element) is the only line, since
-    nothing after it can be read. An element the schema does not know (a 4.x section such as
-    `<syscheck>`) is one line however often it repeats and whatever it holds. `wazuh-manager-control`
+    and non-string keys first, then the schema violations, each group in the order of the file, then the
+    cross-field rules in a fixed order. A
+    whole-file refusal (a YAML syntax error or a construct the file may not use) is the only line, since
+    nothing after it can be read. A key the schema does not know (a 4.x section such as `syscheck`) is one
+    line whatever it holds. `wazuh-manager-control`
     runs the same `validate` before a start, so its refusal and the manager log list every problem too;
     the daemons' own `-t` and the other `wazuh-manager-conf` commands stop at the first. A missing file is
     `(1239): Configuration file not found: '<file>'.`; a file that exists but cannot be read is
@@ -137,19 +157,22 @@ element is rejected as a duplicate.
     `wazuh-manager-conf: '<key.path>' is not set` — an option with no default left out of the file, and
     equally a key the schema does not know (a misspelling is not reported as such). `dump` prints the whole
     effective document.
-  - `migrate-to-yml` converts the file to YAML, the format of the next version's `wazuh-manager.yml`. This
-    version still reads `wazuh-manager.conf` only: nothing else reads the YAML yet. The YAML holds only the options
-    the file sets (no defaults), in the file's order, every string in double quotes and booleans as `true`/`false`,
-    under a two-line comment naming the converted file; comments in the XML file are not carried over. Before it
-    is printed or written, the YAML is read back and must give exactly the same configuration. An invalid file
-    prints every problem as `validate` does, exits `1` and writes nothing. No message prints a secret: problems
-    name the option's pointer, and only the certificate, key and port rules quote the path or port they are about.
+  - `migrate-to-yml` converts the XML `wazuh-manager.conf` of 5.0 to YAML; without `-f` it reads
+    `/etc/wazuh-manager/wazuh-manager.conf`. The upgrade runs it for you (`--replace`, see
+    [Upgrade](../../upgrade.md)); run it by hand to preview a conversion or to convert a file kept elsewhere. The
+    YAML holds only the options the file sets (no defaults), in the file's order, every string in double quotes,
+    booleans as `true`/`false` and enumerated values in the schema's spelling, under a two-line comment naming
+    the converted file; comments in the XML file are not carried over. Before it is printed or written, the YAML is
+    read back and must give exactly the same configuration. An invalid file prints every problem as `validate`
+    does, exits `1` and writes nothing; a value that is not valid UTF-8 is refused on its pointer, with the hint to
+    re-encode the file. No message prints a secret: problems name the option's pointer, and only the
+    certificate, key and port rules quote the path or port they are about.
     - Without options, the YAML goes to standard output.
     - `-o <file>` writes it to a new file instead, never over an existing one
       (`wazuh-manager-conf: <file>: the output file already exists`, exit `1`). The file gets the source's
       permissions, and its owner when run as root; on any failure it is removed.
     - `--check` converts in memory and only sets the exit status.
-    - `--replace` performs the upgrade step in the directory of the file: it writes `wazuh-manager.yml` beside it
+    - `--replace` is the upgrade step, in the directory of the file: it writes `wazuh-manager.yml` beside it
       with the original's owner and permissions, checks the written file, and renames the original to
       `wazuh-manager.conf.deprecated_backup`. It never overwrites an existing file. When `wazuh-manager.yml` already
       exists it changes nothing and, if the XML file is still beside it, warns that the XML file is ignored. When
@@ -166,7 +189,7 @@ element is rejected as a duplicate.
 - `bin/wazuh-manager-control start|restart|reload|check` validates the file first (with
   `--skip-file-checks`) and refuses to start any daemon when it is invalid: the CLI's verdict on stderr
   and as `wazuh-manager-control: ERROR: (1244): …` in `logs/wazuh-manager.log`, then
-  `wazuh-manager.conf: Configuration error. Exiting` (`{"error":20,…}` with `-j`). After the credential
+  `wazuh-manager.yml: Configuration error. Exiting` (`{"error":20,…}` with `-j`). After the credential
   check (errors 22 and 21 — [Credentials](../../getting-started/credentials.md)) it validates the file
   again with the file checks on, then runs each daemon's `-t`; for the C daemons and the engine, `-t`
   validates the whole file, including the files it names. A daemon whose `-t` fails stops the sequence
@@ -180,21 +203,36 @@ element is rejected as a duplicate.
   CRITICAL `(1202): Configuration error at '<file>'.`, `wazuh-manager-db` the CRITICAL
   `Invalid configuration block for Wazuh-DB.`. The engine prints
   `Error loading configuration: <pointer>: <reason>` on stderr instead.
-  `WAZUH_CONF` (a file name under `/etc/wazuh-manager`, default `wazuh-manager.conf`) moves only what
+  `WAZUH_CONF` (a file name under `/etc/wazuh-manager`, default `wazuh-manager.yml`) moves only what
   the control script itself reads through `wazuh-manager-conf` — its two validations and the
   `cluster.node_type` and `auth.disabled` lookups that decide whether apid and authd start: the
   credential check and every daemon's `-t` read the live
-  `wazuh-manager.conf`, so a copy named by `WAZUH_CONF` that passes `check` may still be refused at a
+  `wazuh-manager.yml`, so a copy named by `WAZUH_CONF` that passes `check` may still be refused at a
   real start, and a TLS path outside `certs/` in the copy goes unnoticed.
 - The API serves the effective sections as JSON (`GET /cluster/{node_id}/configuration`, optional
-  `section`/`field`, `raw=true` for the XML text) and replaces the file with an XML document
-  (`PUT /cluster/{node_id}/configuration`, `application/xml` or `application/octet-stream`); a
-  malformed document is refused with error 1131 and an invalid one with error 1130 and the same JSON
-  pointer. A new `<cluster><key>`, or any change to `<indexer>`, needs `cluster:read_secrets` over the
+  `section`/`field`) or, with `raw=true`, the file itself as `application/yaml`; it replaces the file with a YAML
+  document (`PUT /cluster/{node_id}/configuration`, `application/yaml` or `application/octet-stream`;
+  `application/xml` is refused with HTTP 415, `Unsupported Media Type`, before the request reaches the handler, so
+  the body carries no Wazuh error code). A document that breaks the YAML rules above is refused
+  with error 1131, and an invalid one with error 1130 and the same JSON pointer; an XML text sent as YAML is one of
+  them: 1131 when it is not valid YAML (the file 5.0 generates is not, because of its header comment), 1130 when it
+  reads as a single string. A new `cluster.key`, or any change to `indexer`, needs `cluster:read_secrets` over the
   node (error 1132 otherwise); the `upload_configuration` block of the target node's `api.yaml` can
-  also forbid changing `<indexer>` (error 1127) or `agents.allow_higher_versions` under `auth` or
-  `remote` (error 1129) — see [Server API configuration](../../modules/server-api/configuration.md#upload_configuration); the `GET` returns the key masked as `*****` only to a caller without `cluster:read_secrets` over the node (one holding it, such as `administrator`, reads it in clear), and the masked value keeps the current key. After a `PUT` the file keeps its mode and
-  is owned by `wazuh-manager:wazuh-manager` (the API runs as that user).
+  also forbid changing `indexer` (error 1127) or `agents.allow_higher_versions` under `auth` or
+  `remote` (error 1129) — see [Server API configuration](../../modules/server-api/configuration.md#upload_configuration).
+  A caller without `cluster:read_secrets` over the node (one holding it, such as `administrator`, reads the key
+  in clear) gets the key masked as `*****`:
+  - in the JSON sections, the value of `cluster.key`;
+  - in the raw file, the value at `cluster.key`, located by its position in the text, and every other copy of the
+    current key in the text, comments included. A different, older key left in a comment is not recognised as a
+    secret. In a file that does not validate, a copy is recognised only when the key is written as is (plain or
+    quoted, without escapes or a block scalar). A file that is not valid YAML is not served to that caller (error 1131), since the key cannot be
+    located in it.
+
+  Sending the masked text back keeps the current key, but only where the mask stands as the value of
+  `cluster.key`, written quoted (`key: "*****"`); a mask anywhere else is plain text and never receives the key.
+  Unquoted, `*****` is a YAML alias, so the text is not valid YAML and the `PUT` is refused with error 1131.
+  After a `PUT` the file keeps its mode and is owned by `wazuh-manager:wazuh-manager` (the API runs as that user).
   `GET /cluster/{node_id}/configuration/{component}/{configuration}` returns what a running daemon
   reports instead (for example `request/internal` for remoted's `remoted.*` internal options).
 
@@ -276,8 +314,8 @@ with no flags, or with `-d` after `wazuh-manager-control enable debug`. Usage:
 | `-V` | Print the version and license and exit with status `0` |
 | `-d` | Raise the debug level by one; repeat it (`-dd`) for level 2. When given, `wazuh_modules.debug` is ignored |
 | `-f` | Run in the foreground instead of as a daemon |
-| `-t` | Test the configuration and exit: load `wazuh-manager.conf` and the internal options, read every section the modules use, then validate the whole file, including the certificate files it names. Exit `0` when valid, `1` otherwise — also when a module's reader refuses a section it borrows (the task manager reads `global` and `remote`): the reader logs a `WARNING` and falls back to its defaults, which a running daemon accepts and `-t` refuses. Implies `-f` |
-| `-c <config>` | Manager configuration file to read (default `/etc/wazuh-manager/wazuh-manager.conf`). A relative path is resolved against the directory the command runs from |
+| `-t` | Test the configuration and exit: load `wazuh-manager.yml` and the internal options, read every section the modules use, then validate the whole file, including the certificate files it names. Exit `0` when valid, `1` otherwise — also when a module's reader refuses a section it borrows (the task manager reads `global` and `remote`): the reader logs a `WARNING` and falls back to its defaults, which a running daemon accepts and `-t` refuses. Implies `-f` |
+| `-c <config>` | Manager configuration file to read (default `/etc/wazuh-manager/wazuh-manager.yml`). A relative path is resolved against the directory the command runs from |
 | `-u <user>` | User the daemon switches to at start, after raising its file descriptor limit (default `wazuh-manager`); the group is always `wazuh-manager` |
 | `-h` | Print the usage and exit with status `1` |
 

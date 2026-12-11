@@ -228,7 +228,7 @@ def test_merged_mg2json():
 
 SCHEMA_PATH = os.path.join(parent_directory, '..', '..', '..', 'src', 'shared_modules', 'manager_config', 'schema',
                            'wazuh-manager.schema.json')
-FIXTURE_CONF = os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager.conf')
+FIXTURE_CONF = os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager.yml')
 FIXTURE_EFFECTIVE = os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager.effective.json')
 
 

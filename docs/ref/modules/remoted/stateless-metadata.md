@@ -9,7 +9,7 @@ agent lookup to obtain those fields. The manager builds the header only on the l
 | Channel | Who builds the `H` header | Metadata source |
 | --- | --- | --- |
 | HTTPS agent API (`POST /stateless`, 5.x agents) | the **agent** | its own configuration and host |
-| Legacy TCP/UDP (`<remote><legacy>`, 4.x agents) | the **manager** | the metadata cache described below |
+| Legacy TCP/UDP (`remote.legacy`, 4.x agents) | the **manager** | the metadata cache described below |
 
 On the HTTPS path remoted does not enrich anything: it verifies that the header's
 `wazuh.agent.id` matches the authenticated agent and relays the batch to the engine unchanged. A
@@ -17,8 +17,8 @@ On the HTTPS path remoted does not enrich anything: it verifies that the header'
 writes that straight to wazuh-db — see
 [HTTPS Agent API](https-events-api.md#control-endpoint-post-control).
 
-**The cache below belongs to the legacy channel.** It runs only when `<remote><legacy>` is
-present and enabled — as the installer writes it; with `<legacy><enabled>no</enabled>`, none of it
+**The cache below belongs to the legacy channel.** It runs only when `remote.legacy` is
+present and enabled — as the installer writes it; with `remote.legacy.enabled: false`, none of it
 is active.
 
 <a id="how-it-works"></a>

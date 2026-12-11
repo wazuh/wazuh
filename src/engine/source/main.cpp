@@ -300,7 +300,7 @@ int main(int argc, char* argv[])
             return EXIT_FAILURE;
         }
 
-        // Manager configuration (/etc/wazuh-manager/wazuh-manager.conf; relative paths inside it resolve
+        // Manager configuration (/etc/wazuh-manager/wazuh-manager.yml; relative paths inside it resolve
         // against the home). -t validates it, including the files it references, and then the internal options;
         // a normal start loads it once (no file checks) before the first log.
         if (opts.testConfig)
@@ -678,7 +678,7 @@ int main(int argc, char* argv[])
 
             try
             {
-                // Get base configuration (from standalone or the `indexer` section of wazuh-manager.conf)
+                // Get base configuration (from standalone or the `indexer` section of wazuh-manager.yml)
                 const auto baseJsonCnf = base::process::isStandaloneModeEnable()
                                              ? standAloneConfig()
                                              : base::managerConfig::sectionJson("indexer");

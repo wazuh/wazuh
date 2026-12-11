@@ -1,7 +1,7 @@
 - name: Command config wazuh manager for valid local ip
   description: Command config wazuh manager for for valid local ip
   configuration_parameters:
-    IPV6: 'no'
+    IPV6: false
     LOCAL_IP: '9.9.9.9'
   metadata:
     IPV6: 'no'
@@ -11,7 +11,7 @@
 - name: Command config wazuh manager for valid local ip
   description: Command config wazuh manager for for valid local ip
   configuration_parameters:
-    IPV6: 'no'
+    IPV6: false
     LOCAL_IP: '1.1.1.1'
   metadata:
     IPV6: 'no'
@@ -21,7 +21,7 @@
 - name: Command config wazuh manager for valid local ip
   description: Command config wazuh manager for for valid local ip
   configuration_parameters:
-    IPV6: 'yes'
+    IPV6: true
     LOCAL_IP: '::ffff:909:909'
   metadata:
     IPV6: 'yes'
@@ -31,7 +31,7 @@
 - name: Command config wazuh manager for valid local ip
   description: Command config wazuh manager for for valid local ip
   configuration_parameters:
-    IPV6: 'yes'
+    IPV6: true
     LOCAL_IP: '::ffff:101:101'
   metadata:
     IPV6: 'yes'

@@ -1,8 +1,8 @@
 - name: Command config wazuh manager for invalid connections
   description: Command config wazuh manager for invalid connections
   configuration_parameters:
-    PORT: '1514'
-    PROTOCOL: 'TCP'
+    PORT: 1514
+    PROTOCOL: [tcp]
     CONNECTION: 'Testing'
   metadata:
     invalid: ".*ERROR: \\(1244\\): Invalid configuration at '/remote/connection': unknown option.*"

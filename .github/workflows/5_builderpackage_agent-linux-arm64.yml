@@ -74,10 +74,12 @@ on:
       # src/client-agent/src/agent_auth_cli.c).
       - "!src/win32/**"
       # install.sh reads the templates, internal options and wpk_root.pem from etc/ (src/init/inst-functions.sh
-      # InstallCommon/InstallAgent, src/init/gen_wazuh.sh); the three files below are read only for a manager
-      # (`InstallCommon()` for the first two, `InstallServer()` for agent.conf, in inst-functions.sh).
+      # InstallCommon/InstallAgent, src/init/gen_wazuh.sh); the files below are read only for a manager
+      # (`InstallCommon()` for the configuration and the internal options, `WriteManager()` for the manager
+      # templates, `InstallServer()` for agent.conf, in inst-functions.sh).
       - "etc/**"
-      - "!etc/wazuh-manager.conf"
+      - "!etc/wazuh-manager.yml"
+      - "!etc/templates/config/generic/manager/**"
       - "!etc/wazuh-manager-internal-options.conf"
       - "!etc/agent.conf"
       # SCA policies and wodles the package installs (debian/rules override_dh_install, the wazuh-agent.spec

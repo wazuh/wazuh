@@ -3,8 +3,8 @@
 `remoted` embeds a self-contained C++ module (`remoted_module`) that runs an **HTTPS listener** on
 port `1517`. This is the agent-manager transport in 5.0: a 5.x agent enrolls, reports and receives
 work over it exclusively. The classic encrypted (AES or Blowfish) TCP/UDP channel on port `1514` still exists, but
-only to keep serving 4.x agents, and only while `<remote><legacy>` is present and enabled: an absent
-`<legacy>` block leaves it off, but the installer writes `<enabled>yes</enabled>`, so an installed
+only to keep serving 4.x agents, and only while `remote.legacy` is present and enabled: an absent
+`remote.legacy` section leaves it off, but the installer writes `remote.legacy.enabled: true`, so an installed
 manager listens on `1514` until an operator turns it off — see
 [`legacy.enabled`](configuration.md#legacyenabled).
 
@@ -48,15 +48,15 @@ The listener is built on RESTinio + OpenSSL and authenticates every request with
   `remoted` at startup (see
   [Diagnosing rejections and capacity problems](#diagnosing-rejections-and-capacity-problems)).
 - **Message limits and timeouts:** max URL 2048 B, max header name 256 B, max header value 8192 B,
-  max 64 header fields, and a transport body cap of 10 MiB by default (`<remote><https><max_body_size>`);
+  max 64 header fields, and a transport body cap of 10 MiB by default (`remote.https.max_body_size`);
   read/handshake timeout 10 s, write timeout 10 s, request timeout 30 s. The header/URL/timeout
   limits are tunable via `remoted.http_*` internal options -- see [Configuration](#configuration)
   below.
 
 ### Bind address: IPv4, IPv6 and dual-stack
 
-`<remote><https><bind_addr>` accepts any literal IPv4 or IPv6 address (validated with the same
-`OS_IsValidIP()` check used for the classic `<remote><legacy><local_ip>`, so both families work
+`remote.https.bind_addr` accepts any literal IPv4 or IPv6 address (validated with the same
+`OS_IsValidIP()` check used for the classic `remote.legacy.local_ip`, so both families work
 with no extra configuration). A few things to know before choosing one:
 
 - **`0.0.0.0`** binds an IPv4-only socket. Only IPv4 clients can connect; there is no way for an
@@ -64,9 +64,9 @@ with no extra configuration). A few things to know before choosing one:
 - **`::`** binds an IPv6 socket that listens on every local address. Whether IPv4 clients can also
   reach it depends on the **`IPV6_V6ONLY`** socket option, which the server sets to `1` (IPv6-only)
   by default -- `::` alone does **not** accept IPv4 connections unless
-  `<remote><https><dual_stack>yes</dual_stack>` is explicitly configured -- see
+  `remote.https.dual_stack: true` is explicitly configured -- see
   [`https.dual_stack`](configuration.md#httpsdual_stack). It only applies when `bind_addr` is IPv6;
-  an explicit `yes` is ignored, with a warning, for an IPv4 `bind_addr`; `no`, the default, never
+  an explicit `true` is ignored, with a warning, for an IPv4 `bind_addr`; `false`, the default, never
   warns.
 - **A specific literal** (`10.0.0.5`, `2001:db8::1`, ...) binds only that address/family, same as
   today.
@@ -581,7 +581,7 @@ ships next to it in the book.
 
 Every setting of this listener is documented once, in the [Configuration Reference](configuration.md):
 
-- the user-facing `<remote><https>` options — bind address, port, `global_prefix`, `max_body_size`,
+- the user-facing `remote.https` options — bind address, port, `global_prefix`, `max_body_size`,
   the certificate, key and CA paths, `verification_mode`, `ciphers`, `groups`, `dual_stack` and the two rate
   limits — in [HTTPS Configuration](configuration.md#https-configuration). There is no `enabled`
   toggle: the listener always starts, and remoted refuses to start without its certificate and key;
@@ -609,7 +609,7 @@ plain `503` (the agent retries; `GET /` and `GET /cacerts` are exempt from the b
 
 All other enrollment behavior (whether it is enabled, whether a password or a client certificate is
 required, which agent versions are accepted) is not a `remoted` setting: it is read from `authd`'s
-own `<auth>` section, so the two enrollment paths can never disagree; see
+own `auth` section, so the two enrollment paths can never disagree; see
 [Enrollment endpoint](#enrollment-endpoint-post-enroll) below.
 
 ### client.keys hot-reload
@@ -814,7 +814,7 @@ global.db, and answers one of two statuses:
 | Cause | HTTP | wazuh-db `version` column |
 | --- | --- | --- |
 | Version is malformed (empty, over 64 characters, or not `[v]MAJOR[.MINOR[.PATCH[.EXTRA]]]` with an optional `+`/`-` suffix) | `400` | `N/A` sentinel — the framework's version parser raises on anything else, which would break the whole agent listing |
-| Version is well-formed but has a higher major or minor than the manager's (a higher patch alone is accepted), and `<remote><agents><allow_higher_versions>` is `no` | `409` | stored with a `v` prefix (`5.1.0` as `v5.1.0`) |
+| Version is well-formed but has a higher major or minor than the manager's (a higher patch alone is accepted), and `remote.agents.allow_higher_versions` is `false` | `409` | stored with a `v` prefix (`5.1.0` as `v5.1.0`) |
 
 Whatever spelling the agent sends — `5.0.0`, `v5.0.0` or `V5.0.0`, all accepted — the manager writes
 the version to wazuh-db as `v5.0.0`, on `startup` and on `notify` alike, so one version never
@@ -891,7 +891,7 @@ The response also carries `vd_feed_offset`: this node's current Vulnerability De
 offset (0 if the feed has never completed an update; while the VD module is unreachable, the last
 offset this node obtained from it, or 0 if it never obtained one — see
 [Scan endpoint](#scan-endpoint-post-scanvd) below). It is **omitted** while the
-module is disabled (`<vulnerability-detection><enabled>no</enabled>`): a disabled module refuses
+module is disabled (`vulnerability-detection.enabled: false`): a disabled module refuses
 every scan, and an agent that receives no offset requests none. The agent
 persists the highest offset it has seen; when a fresh notify reports a strictly higher offset than
 its stored value, that's this node's signal that the feed changed since the agent last synced, and
@@ -1062,7 +1062,7 @@ The two version rejections deliberately carry different statuses even though the
 message. A **malformed** version is a bad request: resending the same bytes can never succeed, so the
 agent treats it as terminal. A version that is merely **higher than this manager allows** is a
 `409 Conflict` — it can start succeeding without the agent changing anything (an operator sets
-`<remote><agents><allow_higher_versions>` to `yes`, or the manager is upgraded), so the agent enters
+`remote.agents.allow_higher_versions` to `true`, or the manager is upgraded), so the agent enters
 its `REJECTED` state and re-tries `startup` on a slow cadence instead of giving up.
 
 Auth failures (`401`) and body-too-large at transport layer (`413`) reuse the same responses as
@@ -1199,7 +1199,7 @@ operator can retire port 1515 while keeping `/enroll` (or disable both together 
 `remote_enrollment`).
 
 **The route is always registered**, regardless of configuration. When enrollment is
-administratively disabled (`<auth><disabled>yes</disabled>`, or `<auth><remote_enrollment>no</remote_enrollment></auth>`),
+administratively disabled (`auth.disabled: true`, or `auth.remote_enrollment: false`),
 it answers **`403`** rather than disappearing — a missing route (`404`) would mean "this manager
 doesn't support enrollment at all," which is a different, more permanent statement than "an operator
 turned this off."
@@ -1322,7 +1322,7 @@ replay store either: a captured token could be replayed inside its window, bound
 | Field | Required | Notes |
 | --- | --- | --- |
 | `name` | yes | 2-128 chars, no leading `.`, charset `[A-Za-z0-9._-]` only — `OS_IsValidName()`, the same rule the legacy port-1515 path applies, so both enrollment paths accept exactly the same names. `authd`'s local socket separately enforces a looser *storage-safety* floor (no whitespace/control bytes, no leading `#`/`!`, ≤128 chars) for all of its callers, the API included; this endpoint holds the tighter line itself rather than relying on that floor. |
-| `version` | yes | Must be well formed — an optional `v`/`V`, one to four dot-separated numbers and an optional `-`/`+` suffix of letters, digits, `.` and `-`, 64 bytes at most — or the answer is `400` (port 1515 answers `ERROR: Invalid version` to the same values). Rejected if its major or minor is higher than the manager's (a higher patch alone is accepted, as on port 1515) unless `authd`'s own `<auth><agents><allow_higher_versions>` is `yes` (not `remote`'s, which governs `/control`; this keeps `/enroll` in step with port 1515) — `authd`'s local socket performs no version check of its own, so this endpoint enforces it. |
+| `version` | yes | Must be well formed — an optional `v`/`V`, one to four dot-separated numbers and an optional `-`/`+` suffix of letters, digits, `.` and `-`, 64 bytes at most — or the answer is `400` (port 1515 answers `ERROR: Invalid version` to the same values). Rejected if its major or minor is higher than the manager's (a higher patch alone is accepted, as on port 1515) unless `authd`'s own `auth.agents.allow_higher_versions` is `true` (not `remote`'s, which governs `/control`; this keeps `/enroll` in step with port 1515) — `authd`'s local socket performs no version check of its own, so this endpoint enforces it. |
 | `groups` | no | Comma-separated, forwarded unchanged; `authd` drops repeated names. Applied by a first enrollment only: a re-enrollment keeps the groups of the agent's record and ignores this field. A list that names no group (`""`, `","`) is the same as no `groups` field: the agent joins `default`. Empty members next to real names (`"default,"`, `",default"`) are accepted and the agent's groups are recorded without them, whereas port 1515 refuses such a `G:` with `ERROR: Invalid group name`, and refuses an empty `G:''` too (`ERROR: Invalid group name: Empty Group`) where this endpoint treats `""` as no groups. |
 | `ip` | no | The grammar port 1515 accepts: an IPv4 or IPv6 address, optionally a network — `/<prefix>`, or for IPv4 a dotted mask (`10.5.0.0/255.255.0.0`) that is forwarded as its prefix length (`10.5.0.0/16`), the form the registry records either way. An empty prefix (`10.0.0.0/`), a prefix past 32/128, a non-contiguous mask and a leading `!` are `400`, and port 1515 refuses the same values (`ERROR: Invalid IP`). A full-length mask (`/32`, `/128`) names a single host: it is registered as the bare address, answered in that form, and refused with `409` when another agent already holds that address, exactly like the bare spelling. Networks (`10.5.0.0/16`) are never duplicates of one another, overlapping or identical, and a host is never a duplicate of a network: an agent registered as `10.5.0.0` (or any other address in that range) is accepted next to one registered as `10.5.0.0/16`. Port 1515 applies the same rules. Or one of two sentinels: `any` (no override), or `src` — mirrors legacy port 1515's own wire sentinel (an agent configured with its own client-side `use_source_ip` sends this instead of a literal address); see IP resolution below. |
 | `key_hash` | no | Opaque hash of the agent's current key, if it has one — drives `authd`'s force/key-mismatch decision, same as port 1515's `K:` field. |
@@ -1781,7 +1781,7 @@ vectors). Requires `pip install -r requirements.txt` (in the same `tools/` direc
 Run the following examples from `src/remoted/remoted_module/tools/` with an account that can read
 the manager's files. Authenticated senders need an existing `client.keys` entry: most default to
 agent `1001`; the download sender defaults to `001`. Override `--agent-id` for your test agent.
-The senders read the global prefix from the local manager's XML configuration; when running
+The senders read the global prefix from the local manager's configuration (through `wazuh-manager-conf`); when running
 elsewhere, pass `--global-prefix /wazuh-manager` for the installed default (or your configured prefix).
 
 ```bash
@@ -1921,7 +1921,7 @@ sudo python3 auth_class_matrix.py --url https://127.0.0.1:1517 --global-prefix /
 ## References
 
 - [Event Protocol Specification](event-protocol.md) — the `H`/`E` wire format for event batches.
-- [Configuration](configuration.md) — classic `remoted` (`<remote>`) options and internal options.
+- [Configuration](configuration.md) — classic `remoted` (`remote`) options and internal options.
 - [Architecture](architecture.md) — where the HTTPS listener sits in the `remoted` pipeline.
 - [Authd](../authd/README.md) / [Authd Configuration](../authd/configuration.md) — the enrollment
   service `/enroll` bridges to, and the `remote_enrollment`/`legacy_enrollment` flags that gate

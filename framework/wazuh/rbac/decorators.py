@@ -889,6 +889,24 @@ def audit_agent_keys_read(agent_ids: list):
         _audit_logger().warning(f"Could not audit a read of agent keys: {exception}")
 
 
+def audit_config_text_read(fields: list):
+    """Record that a configuration file was served in clear with the secrets named, never their value.
+
+    The raw configuration is YAML text, whose secrets `mask_sensitive_config` cannot find (it reads values, not
+    positions): the caller that locates them records the disclosure. Best effort, as `_audit_secret_read`.
+
+    Parameters
+    ----------
+    fields : list
+        Dotted names of the secrets the text holds (`cluster.key`). Nothing is recorded when empty.
+    """
+    try:
+        if fields:
+            _audit_logger().info(f"secret_read: user='{current_user.get()}' served in clear: {', '.join(fields)}")
+    except Exception as exception:  # pragma: no cover - defensive
+        _audit_logger().warning(f"Could not audit a read of sensitive configuration values: {exception}")
+
+
 def _build_xml_mask_pattern(path: str) -> tuple:
     """Build compiled regex patterns to locate a value in a nested XML structure.
 
@@ -1037,44 +1055,6 @@ def _mask_all_sensitive_fields(text: str, mask_text: str = "***") -> str:
     for path in SENSITIVE_FIELD_PATHS + SENSITIVE_FIELD_NAMES:
         text = _mask_xml_by_path(text, path, mask_text)
     return text
-
-
-def unmask_xml_by_path(text: str, path: str, value: str, mask_text: str = MASK_DEFAULT) -> str:
-    """Put ``value`` back where `_mask_xml_by_path` left ``mask_text``. Write-side twin of it, kept next to it so the
-    two locate the field with the same pattern.
-
-    A configuration read without the read-secrets action comes back masked; sending it back unchanged must keep the
-    current secret rather than try to store the mask. Only a value that is exactly the mask (surrounding whitespace
-    aside) is replaced, so any other value reaches the caller's checks as written.
-
-    Parameters
-    ----------
-    text : str
-        Input XML string to process.
-    path : str
-        Dotted path representing nested XML tags, e.g. ``"cluster.key"``.
-    value : str
-        Value to restore in place of the mask.
-    mask_text : str, optional
-        Mask to look for. Defaults to `MASK_DEFAULT`.
-
-    Returns
-    -------
-    str
-        A new string with the masked value replaced by ``value``, or the original string when it holds no mask there.
-    """
-    block_pattern, leaf_pattern = _build_xml_mask_pattern(path)
-
-    def restore(match: re.Match) -> str:
-        # An unclosed leaf is left as is, as `_mask_xml_by_path` does.
-        if match.group(3) is None or match.group(2).strip() != mask_text:
-            return match.group(0)
-        return f'{match.group(1)}{value}{match.group(3)}'
-
-    if block_pattern is None:
-        return leaf_pattern.sub(restore, text)
-
-    return block_pattern.sub(lambda m: leaf_pattern.sub(restore, m.group(0)), text)
 
 
 def _mask_paths_in_object(obj, dotted_path: str, mask_text: str):
