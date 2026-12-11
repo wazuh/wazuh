@@ -260,9 +260,10 @@ namespace manager_config::detail
                 if (m_ready)
                 {
                     // The encoding is left to libyaml's detection, which is what skips a UTF-8 byte order mark;
-                    // a text it detects as UTF-16 is refused on the stream start event.
-                    yaml_parser_set_input_string(
-                        &m_parser, reinterpret_cast<const unsigned char*>(text.data()), text.size());
+                    // a text it detects as UTF-16 is refused on the stream start event. libyaml asserts on a null
+                    // input, which an empty view may carry: that is the empty text.
+                    const char* const input = text.data() != nullptr ? text.data() : "";
+                    yaml_parser_set_input_string(&m_parser, reinterpret_cast<const unsigned char*>(input), text.size());
                 }
             }
             Reader(const Reader&) = delete;
