@@ -597,7 +597,8 @@ namespace manager_config::detail
             std::optional<Error> skipped(Event& event, int depth, rapidjson::Value& out, const std::string* pointer)
             {
                 const bool reporting = std::exchange(m_reporting, false);
-                const bool recording = std::exchange(m_recording, pointer != nullptr);
+                // A left-out node inside another is left out too, even where it has a pointer of its own (a duplicate).
+                const bool recording = std::exchange(m_recording, m_recording && pointer != nullptr);
                 auto error = node(event, pointer != nullptr ? *pointer : std::string {}, depth, out);
                 m_recording = recording;
                 m_reporting = reporting;
