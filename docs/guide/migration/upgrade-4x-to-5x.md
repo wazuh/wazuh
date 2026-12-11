@@ -161,7 +161,7 @@ An upgraded agent asks for the groups its `<enrollment>` block names. The manage
 
 ```console
 INFO: Enrolling as 'agent-01'. Groups: web,db,cache.
-ERROR: Enrollment rejected by the manager: a group in <enrollment><groups> ('web,db,cache') does not exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the group on the manager, or fix <groups> in this agent's configuration; the agent keeps retrying.
+ERROR: Enrollment rejected by the manager: a group in <enrollment><groups> ('web,db,cache') does not exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the group on the manager, or fix <groups> in this agent's configuration.
 ```
 
 with the manager naming the first one it could not find:

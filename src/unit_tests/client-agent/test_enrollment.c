@@ -562,8 +562,7 @@ static void test_process_response_400_unknown_group_names_the_configured_groups(
     static const char *const first =
         "Enrollment rejected by the manager: a group in <enrollment><groups> ('web,db') does not "
         "exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the "
-        "group on the manager, or fix <groups> in this agent's configuration; the agent keeps "
-        "retrying.";
+        "group on the manager, or fix <groups> in this agent's configuration.";
 
     os_strdup("web,db", agt->enrollment.groups);
     set_error_body(&result, 400, "9014", "Invalid Group(s) Name(s)");
