@@ -220,7 +220,8 @@ validated. Comments (`# …`) are allowed anywhere and ignored.
   - in the JSON sections, the value of `cluster.key`;
   - in the raw file, the value at `cluster.key`, located by its position in the text, and every other copy of the
     current key in the text, comments included. A different, older key left in a comment is not recognised as a
-    secret. A file that is not valid YAML is not served to that caller (error 1131), since the key cannot be
+    secret. In a file that does not validate, a copy is recognised only when the key is written as is (plain or
+    quoted, without escapes or a block scalar). A file that is not valid YAML is not served to that caller (error 1131), since the key cannot be
     located in it.
 
   Sending the masked text back keeps the current key, but only where the mask stands as the value of

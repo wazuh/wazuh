@@ -152,7 +152,8 @@ the schema judges it like any other value.
 
 The raw read (`raw=true`) masks the file by position: the value of `cluster.key`, and every other copy of
 the current key in the text, comments included. A different, older key left in a comment is not
-recognised. A file that is not valid YAML is not served to a caller without `cluster:read_secrets`
+recognised. In a file that does not validate, a copy is recognised only when the key is written as is
+(plain or quoted, without escapes or a block scalar). A file that is not valid YAML is not served to a caller without `cluster:read_secrets`
 (error `1131`), since the key cannot be located in it.
 
 It also guards the **indexer section**, which is not a secret but chooses where one goes. Every
