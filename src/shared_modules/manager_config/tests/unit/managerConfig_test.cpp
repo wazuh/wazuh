@@ -338,8 +338,10 @@ TEST(FileLoad, MissingYamlNamesTheLegacyFileBesideIt)
     const auto hint = manager_config::legacyConfigHint(yaml);
     ASSERT_TRUE(hint.has_value());
     EXPECT_EQ(*hint,
-              legacy + " is the previous version's configuration: convert it with 'wazuh-manager-conf migrate-to-yml "
-                       "--replace'");
+              legacy +
+                  " is the previous version's configuration: convert it with "
+                  "'/var/wazuh-manager/bin/wazuh-manager-conf -f " +
+                  legacy + " migrate-to-yml --replace'");
 
     // Every file loader carries it after its not-found error, so a daemon's message says it too.
     const auto expected = "configuration file not found: " + yaml.string() + "; " + *hint;

@@ -123,7 +123,7 @@ mkdir -p "$TMP/legacy"
 cp "$VALID/minimal-valid.conf" "$TMP/legacy/wazuh-manager.conf"
 rc=$(run "$CLI" validate -f "$TMP/legacy/wazuh-manager.yml")
 expected="(1239): Configuration file not found: '$TMP/legacy/wazuh-manager.yml'.
-wazuh-manager-conf: $TMP/legacy/wazuh-manager.conf is the previous version's configuration: convert it with 'wazuh-manager-conf migrate-to-yml --replace'."
+wazuh-manager-conf: $TMP/legacy/wazuh-manager.conf is the previous version's configuration: convert it with '/var/wazuh-manager/bin/wazuh-manager-conf -f $TMP/legacy/wazuh-manager.conf migrate-to-yml --replace'."
 if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && [ "$(cat "$TMP/err")" = "$expected" ]; then
     pass cli_missing_yaml_names_legacy_file
 else
