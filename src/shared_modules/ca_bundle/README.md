@@ -2,7 +2,8 @@
 
 Static C++17 library over the manager's CA bundle (`/etc/wazuh-manager/certs/root-ca.pem`): what certificates it
 carries, what content they hash to, whether the certificate the HTTPS listener serves **chains** to
-any of them, and whether the bundle was stamped by `wazuh-manager-certs`. Pure functions over bytes and
+any of them, and whether the bundle was stamped by `wazuh-manager-certs`. It also models the revocation lists kept next to the
+bundle (`crl.pem`, see "CRL file model"). Pure functions over bytes and
 `X509` objects — **no file reads, no logging, no configuration, no OpenSSL API in its public
 header** (`X509` stays an incomplete type, as in remoted's `tlsCertificateStatus.hpp`).
 
@@ -69,6 +70,7 @@ src/shared_modules/ca_bundle/
 ├── src/ca_bundle.cpp                # implementation; the PEM/DER/OpenSSL details live only here
 ├── test/
 │   ├── ca_bundle_test.cpp           # ca_bundle_utest (GTest), suite CaBundleTest
+│   ├── crl_test.cpp                 # ca_bundle_utest (GTest), the CRL model's suites (see Tests)
 │   ├── testPki.hpp                  # in-memory throwaway PKI (bounded copy, see Tests)
 │   └── CMakeLists.txt               # ctest labels: ca_bundle_utest;ca_bundle
 └── CMakeLists.txt                   # STATIC + `crypto` (vendored OpenSSL) PUBLIC
@@ -90,6 +92,21 @@ src/shared_modules/ca_bundle/
 | `renderBlock(block) -> string` | The eight `##` lines; only `wazuh-manager-certs` writes them |
 | `describe(cert, leaf) -> CertificateFacts` | Subject, issuer, identity, validity window, `isCa`, `signsLeaf` (the plain **signature** fact, deliberately not the chain verdict) — the tool's `inspect`/`check` |
 | `kMaxCertificates` (6), `kMaxSerializedBytes` (8191) | The caps `vouch()` enforces |
+| `kMaxCrlBytes` (64 KiB) | Largest serialized CRL set the tool writes and remoted reads or serves |
+| `X509CrlDeleter` / `X509CrlPtr` | Owning `X509_CRL` handle (the deleter is out of line so `X509_CRL` stays incomplete in the header) |
+| `IssuerId` | Who issued a CRL, or who a CA is: raw `nameDer` + raw `keyId`; `==`, `!=` and `<` are byte-wise on (`nameDer`, `keyId`) |
+| `keyIdOf(ca) -> string` | The CA's key identifier as raw bytes: its Subject Key Identifier octets, else (no such extension) the SHA-1 of the subjectPublicKey BIT STRING; empty when the extension is present but empty, repeated or undecodable, and for null |
+| `issuerIdOf(crl) -> optional<IssuerId>` | The CRL's issuer name plus its Authority Key Identifier key id; `nullopt` for a null CRL or one without an AKI key id |
+| `issuerIdOf(ca) -> IssuerId` | The CA as an issuer: subject name plus `keyIdOf()`; default `IssuerId` for null |
+| `crlSignedBy(crl, ca) -> bool` | Whether `ca` issued `crl`: same `IssuerId` AND the signature verifies with `ca`'s key; false for any null |
+| `serialHexOf(serial \| cert) -> string` | A serial in the one format every CRL comparison uses (upper-case hex, whole bytes); empty for negative or null |
+| `serialLess(left, right) -> bool` | Numeric order of `serialHexOf()` strings (shorter first, then lexicographic) |
+| `revokedSerialsOf(crl) -> vector<string>` | The CRL's revoked serials, `serialHexOf()` format, sorted with `serialLess()`, no duplicates; empty for null |
+| `crlNumberOf(crl) -> optional<int64_t>` | The CRL Number extension; `nullopt` when absent, negative, not fitting int64, or `crl` is null |
+| `crlPathFor(bundlePath) -> path` | The `crl.pem` that belongs to a bundle path |
+| `parseCrlFile(pem) -> ParsedCrlFile` | Every X509 CRL block of a document, in canonical order, and whether the file was understood whole (`wellFormed`) |
+| `serializeCrls(crls) -> string` | The PEM of a CRL set in canonical order; empty if any element is null or has no `issuerIdOf()` |
+| `crlContentSha256(crls) -> string` | Lower-case hex SHA-256 of the byte-sorted DER encodings: the `crl_generation` / `Wazuh-CRL-Digest` fingerprint |
 
 ### Publication block
 
@@ -118,6 +135,74 @@ them.
 contract, not an implementation detail. `no_ca_signs_leaf` keeps its spelling from before C33 for
 exactly that reason; what it means is `leafChainsToAnyCa()` — the leaf does not chain to any CA of
 the bundle.
+
+### CRL file model
+
+Besides the bundle, the library defines the file that carries revocations. It is `crl.pem`, in the
+same directory as the bundle (`crlPathFor(bundlePath)`; just `crl.pem` when the bundle path has no
+directory). `wazuh-manager-certs revoke` and `wazuh-manager-certs --from-master` write it (later
+stages); remoted reads it and serves it on `GET /crl`. Like the bundle functions, everything here is pure
+over bytes and OpenSSL objects: no file reads, no logging, and a null pointer never crashes (each
+function says what it returns for one).
+
+**One CRL per issuer.** The file holds at most one CRL for each issuer, identified by an `IssuerId`: the
+raw DER of the issuer name (`i2d_X509_NAME`, never a canonical name comparison) plus the raw key
+identifier. Two CAs with the same subject and different keys are different issuers. For a CA the key
+identifier is `keyIdOf()` (its Subject Key Identifier octets, else the SHA-1 of the subjectPublicKey BIT
+STRING); for a CRL it is the key identifier of its Authority Key Identifier extension. `IssuerId` is
+ordered byte-wise on (`nameDer`, `keyId`).
+
+**`parseCrlFile()`** reads a CRL file held in memory and clears the OpenSSL error queue before and after.
+The file must be **canonical**: exactly what `serializeCrls()` writes for the CRLs it contains, byte for
+byte. Only `wazuh-manager-certs` writes `crl.pem` and only `serializeCrls()` produces the body of
+`GET /crl`, so legitimate input always is. Rejecting by exact bytes, instead of skipping what the PEM reader
+does not recognise, is what keeps a damaged file from ever reading as a *smaller* set: OpenSSL skips as text
+anything that is not a header line it knows, so a shifted, indented or cut header would otherwise drop a
+CRL silently, and a caller that keeps its last good set (remoted) or refuses to overwrite revocations (the
+tool) must never take a damaged file for "fewer revocations". The only input that is well formed and
+carries no CRL is the empty one (zero bytes). What exact bytes cannot see: a file missing a *whole* block is
+canonical for the blocks left, and a file truncated to zero bytes reads as the empty set; the tool only ever
+replaces the file atomically, so neither is a way it gets damaged. The file is **not** well formed, and `crls` is then empty,
+when any of these holds:
+
+- it is larger than `kMaxCrlBytes` (it is not read);
+- the read does not end cleanly (the last queued error must be the PEM library's `PEM_R_NO_START_LINE`):
+  corrupt base64, a cut block, an encrypted block (the passphrase callback refuses, so an encrypted block is
+  a read failure rather than a passphrase request);
+- it is not empty and yields no CRL;
+- a CRL has no AKI key identifier, or no usable `crlNumberOf()` (absent, negative, or not fitting int64);
+- two CRLs have the same `IssuerId`;
+- it differs in any byte from `serializeCrls()` of the CRLs it holds: another block type (a certificate, a
+  key), text, whitespace, CRLF line endings, indentation, or CRLs out of canonical order.
+
+**Canonical order.** `parseCrlFile()` returns `crls` in `IssuerId` ascending order, and `serializeCrls()`
+writes them in that order whatever order they come in; it returns an empty string if any element is null
+or has no `issuerIdOf()`, and also for an empty set, so a caller that may hold none checks `crls.empty()`
+first. The PEM therefore depends only on the set.
+
+**`crlContentSha256()`** is the fingerprint published as `crl_generation` and `Wazuh-CRL-Digest`: the
+lower-case hex SHA-256 of the DER encodings of the CRLs, **sorted byte-wise** (unsigned; the shorter
+first on a common prefix) and concatenated with no separator. That order is **not** the order of
+`serializeCrls()`, so the hash cannot be taken from the served body's block order; anyone holding the
+served PEM re-parses it and recomputes it. The empty set gives the SHA-256 of the empty string; a null
+element, or one that cannot be encoded, gives an empty string.
+
+**Serials.** `serialHexOf()` is the one format every CRL comparison uses: upper-case hex of the value in
+whole bytes, without extra leading zero bytes (`"0A"`, `"0100"`), zero being `"00"`. A negative or null
+serial gives an empty string, which sorts first; a caller that revokes a certificate must refuse one whose
+serial is empty. `serialLess()` orders those strings numerically (shorter first, then lexicographic).
+It is **not** `std::string`'s `operator<`, so set algorithms over `revokedSerialsOf()` results must be
+given it: use `serialLess` in `std::includes` and `std::set_difference`.
+
+**`crlNumberOf()`** returns the CRL Number extension, or `nullopt` when it is absent, negative, does not
+fit in int64, or the CRL is null.
+
+**`crlSignedBy(crl, ca)`** is true only when `issuerIdOf(crl) == issuerIdOf(ca)` AND the CRL's signature
+verifies with `ca`'s public key. The signature alone is not enough: a CRL naming another issuer verifies
+under any key that signed it, so a signature check would accept a list about the wrong CA. False for any
+null argument.
+
+**`kMaxCrlBytes`** (64 KiB) is the largest serialized CRL set the tool writes and remoted reads or serves.
 
 ### Behaviour change in C33
 
@@ -159,7 +244,8 @@ mean "does not chain" now, which is what their log lines say.
 
 `ca_bundle_utest` (`cmake --build $WAZUH_REPO/src/build -j --target ca_bundle_utest` in a
 `UNIT_TEST=ON` tree, then the binary in `src/build/shared_modules/ca_bundle/test/`, or
-`ctest -L ca_bundle`; labels `ca_bundle_utest;ca_bundle`), suite `CaBundleTest`. CI:
+`ctest -L ca_bundle`; labels `ca_bundle_utest;ca_bundle`), 60 cases: suite `CaBundleTest`
+(`ca_bundle_test.cpp`) plus the CRL model's suites (`crl_test.cpp`). CI:
 `.github/workflows/5_testunit_cabundle.yml` (coverage and ASAN; Valgrind off):
 
 | Area | Cases |
@@ -170,6 +256,19 @@ mean "does not chain" now, which is what their log lines say.
 | `renderBlock` (RF-5) | The eight lines verbatim, and the round trip through `parseBundle()` |
 | `leafChainsToAnyCa` (C33) | The regression case — same public key, another subject: signs the leaf, does not anchor it; the root alone and among foreign CAs; an expired signer; a signer without `CA:TRUE`; an intermediate alone (default flags); an expired served LEAF; a self-signed leaf as its own anchor; null leaf, empty bundle, a null entry among the anchors; the instant given (`at`) honoured here and by `vouch()`'s chain guard; the same impostor through `vouch()`; `leafChainsToAnyCaIgnoringDates()` saying yes to an expired and a not-yet-valid CA and no to the impostor; `vouchGivenChain()` answering every guard as `vouch()` does, in the same order |
 | `identityOf` / `describe` | The identity against an independently computed SHA-256; subject/issuer/dates/`isCa`/`signsLeaf`, and where `signsLeaf` and `leafChainsToAnyCa()` deliberately disagree |
+| `CrlPathFor` | `DerivesFromBundleDirectory`: `crl.pem` next to the bundle, alone when the path has no directory; `kMaxCrlBytes` is 65536 |
+| `ParseCrlFile` | `AcceptsOnlyCanonicalOrder` (A+B accepted and round-trips; B+A rejected), `RejectsForeignBlocksAcceptsEmpty`, `RejectsAnyByteOutsideCanonicalForm` (a space, a tab-indented block, text or a NUL before a header, a header mid-line, trailing text, CRLF, a missing final newline, a 4-dash header, trailing DER), `AnyPemOrAsn1ErrorIsNotWellFormed` (empty error queue after each), `DuplicateIssuerIdIsNotWellFormed`, `RequiresAkiAndCrlNumber`, `NeverPromptsAndRejectsEncryptedBlocks` (an encrypted block is rejected; that it never prompts is guaranteed by the refusing callback, not observable without a terminal), `NonEmptyInputWithoutCrlIsNotWellFormed` (text, whitespace, raw DER, another label, a cut header; a canonical file of exactly `kMaxCrlBytes` is read and one byte more is not) |
+| `SerializeCrls` | `SortsHandBuiltVector`, `SameNameIssuersHaveOneOrder` (two CAs with the same subject and different keys serialize the same whatever the input order; only that order parses) |
+| `CrlNumberOf` | `ReadsAbsentNegativeAndOversized`: 1, 1700000000, INT64_MAX; `nullopt` when absent, negative, 2^63 or 2^70 |
+| `CrlSignedBy` | `RequiresNameKeyIdAndSignature`: true for the issuing CA (also with an explicit SKI); false for another CA, a same-subject CA with another key, a CRL naming another issuer with this CA's AKI and signature, a forged signature under this CA's name and AKI, an AKI of a same-subject CA, a CRL without AKI, an AKI that is the key hash when the CA declares another SKI, and null; empty error queue after a failed signature; false for a CRL carrying an RSA CA's name and AKI signed with an EC key, and the reverse |
+| `CrlContentSha256` | `WireDefinition`: independent of the input order, distinct per content, equal to a SHA-256 computed in the test over the byte-sorted DER (including a pair whose DER order is the inverse of its `IssuerId` order), and the SHA-256 of `""` for an empty set |
+| `KeyIdOf` | `UsesSkiBytesOrPublicKeySha1` (SKI octets, the SHA-1 fallback, empty for null); `DegenerateKeyIdentifiers` (an empty or repeated SKI gives no key identifier and matches no CRL; an AKI with an empty key identifier gives no `issuerIdOf()`) |
+| `IssuerIdOf` | `CrlAndCaAgree`: the CRL and CA forms agree for the issuing CA, also for an intermediate CA (its subject, not its issuer), and differ for a same-subject CA and another CA; `nullopt` for a null CRL |
+| `RevokedSerialsOf` | `FormatAndOrder`: `serialHexOf()` format, sorted with `serialLess()`, deduplicated |
+| `SerialHexOf` | `MatchesCertificate` (a certificate's serial, an `ASN1_INTEGER`, null); `NegativeAndLeadingZeros` (a negative serial gives `""` and never collides with its positive; leading zero bytes are dropped) |
+| `SerialLess` | `NumericOrder`: shorter first, then lexicographic; irreflexive |
+| `CrlModel` | `NullAndDegenerateArguments`: null arguments of `crlNumberOf()`, `revokedSerialsOf()`, `issuerIdOf()`; `serializeCrls()` over a null element, a CRL without AKI, or an empty set; `crlContentSha256()` over a null element |
+| `ParseBundle` | `StillSkipsCrlBlocks`: `parseBundle()` over a certificate followed by a CRL block is well formed and yields only the certificate |
 
 `test/testPki.hpp` builds its certificates in memory (EC P-256, `X509_sign`) — a bounded copy of
 `remoted_module/test/unit/testCertificates.hpp`, deliberately not a cross-module include: no shared
