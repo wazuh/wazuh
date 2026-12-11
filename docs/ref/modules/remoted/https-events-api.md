@@ -235,6 +235,64 @@ the manager; the Go benchmark simulator and the Python tools reproduce it with t
 libraries only, and all of them are pinned to the same frozen test vectors
 (`tools/manager_benchmark/tool_simulator/internal/wire/testdata/jwt_vectors.json`).
 
+### One key on more than one endpoint
+
+An endpoint cloned or restored with its `client.keys` holds a valid credential, so the manager serves
+its requests: the channel is stateless and every request is authenticated on its own. The clones then
+report as one agent, and their events and inventory are stored under one agent id.
+
+**The `agent-instance` header.** An agent of 5.0.1 or later sends it with every authenticated request:
+
+```text
+agent-instance: <11 base64url characters>
+```
+
+The value is 8 CSPRNG bytes drawn when the agent process starts. It is kept in memory only, so a
+cloned endpoint never starts with the value of its source, and it changes at every restart. It
+identifies the running agent, not the endpoint, and it is not a credential: the manager reads it only
+after the token verifies, a missing or malformed one never rejects a request, and it is not part of
+the token (a 5.0.0 manager rejects a token with a member it does not know, and ignores a header). A
+load balancer or reverse proxy must forward it unchanged, like `protocol-version`.
+
+**Detection.** For every verified request the auth middleware records the value in the agent's entry
+of the in-memory `client.keys` table, which keeps the last eight values seen for that agent (96 bytes
+per agent). An agent that restarts brings a value never seen before, and the previous one does not
+come back. Two running agents alternate, so a value that is not the latest one keeps returning. On the
+fifth return inside 300 seconds remoted logs:
+
+```text
+WARNING: Agent key in use by more than one running agent: agent '001' (latest request from '<address>'). Its requests alternate between agent instances, so more than one endpoint holds this agent's client.keys entry (a cloned or restored endpoint), and their data is stored under one agent. On each duplicate, remove client.keys and enroll it again with a name of its own.
+```
+
+The line is written at most once every 300 seconds per agent id, each agent id on its own, and
+consecutive lines of one agent id are triggered by different endpoints when possible, so the address
+changes from one line to the next. The requests are still served: both endpoints hold the same
+credential and nothing tells the manager which one was enrolled.
+
+**Fixing it.** On each duplicate: stop the agent, delete `client.keys`, give the endpoint a name of
+its own and enroll it again. A clone keeps the hostname of its source, and often an `<agent_name>` in
+its configuration; `authd` refuses the name of an agent that is active or has been disconnected for
+less than `force.disconnected_time` (1 h by default) with `Duplicate name`, so the enrollment fails
+until the name is different.
+
+**Limits.**
+
+- **5.0.0 agents do not send the header.** Their requests are tracked as one "no instance" value, so
+  two 5.0.0 agents that share a key are not told apart. An agent id used by an agent that sends the
+  header and by one that does not (a clone taken before the upgrade, or a tool that signs with the
+  agent's key) alternates between a value and "no instance" and is reported. Upgrading an agent from
+  5.0.0 is a single change and is not.
+- The table is per `remoted` process. In a cluster each node sees only the requests it receives:
+  behind a load balancer every node receives requests of every clone and each node reports it, but two
+  clones that each talk to a different node only are not detected.
+- Nine or more clones that take turns in a fixed order never repeat inside the eight values kept. Real
+  agents do not keep an order (each one mixes keepalives, events and inventory on its own timing), so
+  larger groups are reported as well, only later.
+- A request of a stopped agent that arrives after the first one of its successor counts as two
+  returns. Two such restarts inside 300 seconds stay below the limit; three would be reported.
+- The state of an agent is dropped when its key changes in `client.keys` and when `remoted` restarts.
+- It is a detection aid for an operator mistake, not a defense against a stolen key.
+
 ### Registered address (`ip` column)
 
 The same lookup also enforces the entry's `ip` column, matching what the classic listener does through

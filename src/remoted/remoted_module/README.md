@@ -2450,7 +2450,14 @@ of the agent's tests verify with). `AuthMiddleware::authenticate(protocolVersion
 peerAddress, now)` is a single call: `protocol-version` first, `Bearer` scheme (matched
 case-insensitively, RFC 7235 §2.1), `peekKid()` to
 resolve the CANDIDATE key from the keystore (and the registered-address verdict in the same pass),
-then the verifier, then `AuthError`. Nothing from the token is trusted before its signature except
+then the verifier, then `AuthError`. The `agent-instance` request header (8 random bytes drawn
+by the agent process at start, sent by 5.0.1 and later agents; `AuthGateway` hands it over) is then
+recorded with `IAgentKeystore::recordInstance()`: `Keystore` keeps the last eight values per agent next
+to its key (`auth/agentInstances.hpp`, state kept across a `client.keys` reload unless the key changes)
+and answers true on the fifth return of an earlier value inside 300 s, which only two running agents
+signing with one key produce, at most once every 300 s per agent id; the middleware then logs a
+WARNING and still serves the request. A request without the header (a 5.0.0 agent) is recorded as one
+fixed "no instance" value. Nothing from the token is trusted before its signature except
 the bounded `kid` used for the lookup, and the algorithm is fixed to HS256 — never read from the
 token. The JSON pre-parse (`StrictJsonObject`) is ASCII-only and length-bounded (rapidjson
 `MemoryStream`, not a NUL-terminated `StringStream`): the profile text never needs anything else, and

@@ -38,6 +38,8 @@ namespace remoted::auth
      *      of what the agent signs, and it is checked before any HMAC is computed).
      *   4. JwtRequestTokenVerifier::verify(): HS256 signature with that key, exact claims, identity
      *      equality (kid == sub == iss suffix), time policy, canonical jti.
+     *   5. The request's `agent-instance` header is recorded in the keystore entry; an agent id whose
+     *      requests alternate between instances is reported in the log, and still served.
      * The identity handed back is the token's verified `sub`, never the raw header text.
      */
     class AuthMiddleware
@@ -59,6 +61,8 @@ namespace remoted::auth
          *                               mismatch). Never part of the token.
          * @param currentUnixTimeSeconds Current time, for the token's time policy. Read once per request
          *                               by the caller so every rule sees the same instant.
+         * @param agentInstanceHeader    Value of the agent-instance header; empty means absent. Not a
+         *                               credential: it never rejects a request.
          * @return The verified agent, or the AuthError that rejected the request. Never throws for a
          *         malformed or hostile token; a keystore failure may propagate (the gateway's
          *         catch-all answers 500).
@@ -66,7 +70,8 @@ namespace remoted::auth
         std::variant<VerifiedAgent, AuthError> authenticate(std::string_view protocolVersionHeader,
                                                             std::string_view authorizationHeader,
                                                             std::string_view peerIp,
-                                                            std::int64_t currentUnixTimeSeconds) const;
+                                                            std::int64_t currentUnixTimeSeconds,
+                                                            std::string_view agentInstanceHeader = {}) const;
 
         /// @return The auth-protocol configuration this middleware was constructed with.
         const AuthConfig& config() const

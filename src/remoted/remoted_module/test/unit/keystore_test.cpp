@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <fstream>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 #include <atomic>
 #include <chrono>
@@ -411,6 +413,185 @@ namespace
         writeFile("3824 !debian10 any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n");
         EXPECT_EQ(keystore.reload(), 0);
         EXPECT_FALSE(keyOf(keystore, 3824).has_value());
+    }
+
+    // ---------------------------------------------------------------------------
+    // Agent instances
+    // ---------------------------------------------------------------------------
+
+    using remoted::auth::AgentInstances;
+    using remoted::auth::kInstanceReportIntervalSec;
+    using remoted::auth::kInstanceReturnLimit;
+    using remoted::auth::kInstanceWindowSec;
+    using remoted::auth::kNoAgentInstance;
+    using remoted::auth::parseAgentInstance;
+    using remoted::auth::recordInstance;
+
+    // Feeds `instances` in a cycle, one request per second from `start`, and returns the second
+    // of the first report (-1 if none in `requests` requests).
+    std::int64_t
+    firstReport(AgentInstances& entry, const std::vector<std::uint64_t>& instances, std::int64_t start, int requests)
+    {
+        for (int i = 0; i < requests; ++i)
+        {
+            if (recordInstance(entry, instances[static_cast<std::size_t>(i) % instances.size()], start + i))
+            {
+                return start + i;
+            }
+        }
+        return -1;
+    }
+
+    TEST(AgentInstances, HeaderIsEightCanonicalBytesOrNoInstance)
+    {
+        EXPECT_EQ(parseAgentInstance("AAECAwQFBgc"), 0x0001020304050607ull);
+        for (const char* bad :
+             {"", "AAECAwQFBg", "AAECAwQFBgcI", "AAECAwQFBgd", "AAECAwQFBg+", "AAECAwQFBgc=", "AAAAAAAAAAA"})
+        {
+            EXPECT_EQ(parseAgentInstance(bad), kNoAgentInstance) << bad;
+        }
+    }
+
+    TEST(AgentInstances, ARestartIsNeverAReturn)
+    {
+        AgentInstances entry;
+        for (std::uint64_t instance = 2; instance <= 60; ++instance)
+        {
+            EXPECT_FALSE(recordInstance(entry, instance, 1000));
+            EXPECT_FALSE(recordInstance(entry, instance, 1001));
+        }
+    }
+
+    TEST(AgentInstances, TwoAlternatingInstancesAreReportedOnTheFifthReturn)
+    {
+        AgentInstances entry;
+        // Requests 0 and 1 introduce the instances; requests 2..6 are returns 1..5.
+        EXPECT_EQ(firstReport(entry, {10, 20}, 1000, 20), 1006);
+    }
+
+    TEST(AgentInstances, AnAgentWithoutTheHeaderAndOneWithItAlternateToo)
+    {
+        AgentInstances entry;
+        EXPECT_EQ(firstReport(entry, {kNoAgentInstance, 20}, 1000, 20), 1006);
+    }
+
+    TEST(AgentInstances, RequestsWithoutTheHeaderAloneAreNeverReported)
+    {
+        AgentInstances entry;
+        EXPECT_EQ(firstReport(entry, {kNoAgentInstance}, 1000, 500), -1);
+    }
+
+    TEST(AgentInstances, EightInstancesInRotationAreReported)
+    {
+        AgentInstances entry;
+        EXPECT_NE(firstReport(entry, {11, 12, 13, 14, 15, 16, 17, 18}, 1000, 40), -1);
+    }
+
+    // A request of the stopped process that arrives after the first one of its successor costs two
+    // returns. Two restarts like that inside one window are four, below the limit.
+    TEST(AgentInstances, LateRequestsOfTwoRestartsAreNotReported)
+    {
+        AgentInstances entry;
+        EXPECT_EQ(firstReport(entry, {10, 20, 10, 20}, 1000, 4), -1); // restart 1, late request of 10
+        EXPECT_EQ(firstReport(entry, {20, 30, 20, 30}, 1060, 4), -1); // restart 2, late request of 20
+        EXPECT_EQ(firstReport(entry, {30}, 1100, 400), -1);
+    }
+
+    TEST(AgentInstances, ReturnsOutsideTheWindowDoNotAddUp)
+    {
+        AgentInstances entry;
+        std::uint64_t instance = 10;
+        for (std::int64_t now = 1000; now < 1000 + 20 * (kInstanceWindowSec + 1); now += kInstanceWindowSec / 4 + 1)
+        {
+            EXPECT_FALSE(recordInstance(entry, instance, now)) << now;
+            instance = 30 - instance;
+        }
+    }
+
+    // One line per agent id and interval, and consecutive lines come from different instances.
+    TEST(AgentInstances, ReportsArePacedAndAlternateBetweenInstances)
+    {
+        AgentInstances entry;
+        std::vector<std::pair<std::int64_t, std::uint64_t>> reports;
+        for (std::int64_t now = 1000; now < 1000 + 4 * kInstanceReportIntervalSec; ++now)
+        {
+            const std::uint64_t instance = now % 2 == 0 ? 10 : 20;
+            if (recordInstance(entry, instance, now))
+            {
+                reports.emplace_back(now, instance);
+            }
+        }
+        ASSERT_EQ(reports.size(), 4u);
+        for (std::size_t i = 1; i < reports.size(); ++i)
+        {
+            EXPECT_GE(reports[i].first - reports[i - 1].first, kInstanceReportIntervalSec);
+            EXPECT_LE(reports[i].first - reports[i - 1].first, kInstanceReportIntervalSec + 2);
+            EXPECT_NE(reports[i].second, reports[i - 1].second);
+        }
+    }
+
+    TEST_F(KeystoreTest, RecordInstanceReportsASharedKeyAndIgnoresUnknownAgents)
+    {
+        writeFile("001 a any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n");
+        Keystore keystore(m_path);
+
+        for (int i = 0; i < 20; ++i)
+        {
+            EXPECT_FALSE(keystore.recordInstance(2, 10 + i % 2, 1000 + i));
+        }
+        bool reported = false;
+        for (int i = 0; i < 7; ++i)
+        {
+            reported = keystore.recordInstance(1, 10 + i % 2, 1000 + i);
+        }
+        EXPECT_TRUE(reported);
+    }
+
+    // Two duplicated agents are reported each on its own.
+    TEST_F(KeystoreTest, EachDuplicatedAgentIsReported)
+    {
+        const std::string key = "ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751";
+        writeFile("001 a any " + key + "\n002 b any " + key + "\n");
+        Keystore keystore(m_path);
+
+        int reportsOfOne = 0;
+        int reportsOfTwo = 0;
+        for (int i = 0; i < 40; ++i)
+        {
+            reportsOfOne += keystore.recordInstance(1, 10 + i % 2, 1000 + i) ? 1 : 0;
+            if (i % 4 == 0) // a much quieter pair
+            {
+                reportsOfTwo += keystore.recordInstance(2, 30 + (i / 4) % 2, 1000 + i) ? 1 : 0;
+            }
+        }
+        EXPECT_EQ(reportsOfOne, 1);
+        EXPECT_EQ(reportsOfTwo, 1);
+    }
+
+    TEST_F(KeystoreTest, InstancesSurviveAReloadUnlessTheKeyChanges)
+    {
+        const std::string keyA = "ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751";
+        const std::string keyB = "cd3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751";
+        writeFile("001 a any " + keyA + "\n");
+        Keystore keystore(m_path);
+
+        for (int i = 0; i < 6; ++i) // four returns
+        {
+            EXPECT_FALSE(keystore.recordInstance(1, 10 + i % 2, 1000 + i));
+        }
+
+        // Another agent enrolls: the state of 001 is kept, so the next return is the fifth.
+        writeFile("001 a any " + keyA + "\n002 b any " + keyB + "\n");
+        ASSERT_EQ(keystore.reload(), 2);
+        EXPECT_TRUE(keystore.recordInstance(1, 10, 1006));
+
+        // 001 enrolls again with a new key: what was seen with the old one is dropped.
+        writeFile("001 a any " + keyB + "\n");
+        ASSERT_EQ(keystore.reload(), 1);
+        for (int i = 0; i < 6; ++i)
+        {
+            EXPECT_FALSE(keystore.recordInstance(1, 10 + i % 2, 2000 + i));
+        }
     }
 
     // ---------------------------------------------------------------------------
