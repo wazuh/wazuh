@@ -50,11 +50,12 @@ the schema then judges them:
 - **An empty value** (`key:` with nothing after it) is null and refused: write `""`, `[]` or `{}`.
 
 The whole file is refused, with only one line naming `invalid YAML: line L, column C: <reason>`, for a YAML
-syntax error, more than 1 MiB, more than 16 nested collections, an anchor or alias (`&a`, `*a`), a merge key
-(`<<`), a tag (`!!str`, `!x`), any directive other than `%YAML 1.2`, or a second document (`---` after content).
-A duplicate key (the first occurrence is kept), a key that is not a string (`1515: x`, `true: x`), and the NUL
-character in a quoted value or key (`"\0"`) are reported on their pointer while the rest of the file is still
-validated. Comments (`# …`) are allowed anywhere and ignored.
+syntax error, more than 1 MiB, more than 16 nested collections, a key longer than 256 bytes, an anchor or alias
+(`&a`, `*a`), a merge key (`<<`), a tag (`!!str`, `!x`), any directive other than `%YAML 1.2`, or a second document
+(`---` after content). A duplicate key (the first occurrence is kept), a key that is not a string (`1515: x`,
+`true: x`), and the NUL character in a quoted value or key (`"\0"`) are reported on their pointer while the rest of
+the file is still validated; past the first 100 such problems, one last line counts the rest
+(`N more problems in the YAML text are not listed`). Comments (`# …`) are allowed anywhere and ignored.
 
 A control character typed into the file as is (any but tab, line feed and carriage return, DEL included) makes the
 whole file invalid YAML, in a comment too. Written as an escape in a double-quoted string (`"\x01"`, `"\t"`), it is a
