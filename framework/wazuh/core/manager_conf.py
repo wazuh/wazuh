@@ -279,7 +279,10 @@ def mask_secrets(text: str, pointers: list, mask: str) -> str:
             if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
                 value = value[1:-1]
         copies.add(value)
-        data = data[:located['begin']] + quoted_mask + data[located['end']:]
+        begin, end = located['begin'], located['end']
+        # An empty value's range is zero-width just after its colon: without a space the mask would join the key.
+        separator = b' ' if begin == end and data[begin - 1:begin] == b':' else b''
+        data = data[:begin] + separator + quoted_mask + data[end:]
     masked = data.decode('utf-8')
     for value in copies:
         if len(value) >= _MIN_COPY_LENGTH:

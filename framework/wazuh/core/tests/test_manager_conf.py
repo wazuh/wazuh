@@ -202,6 +202,22 @@ def test_mask_secrets_flow_style(real_cli):
 
 
 @_needs_cli
+@pytest.mark.parametrize('text, expected', [
+    ('cluster:\n  name: "wazuh"\n  key:\n  port: 1516\n', 'cluster:\n  name: "wazuh"\n  key: "*****"\n  port: 1516\n'),
+    ('cluster:\n  key:  # set later\n', 'cluster:\n  key: "*****"  # set later\n'),
+    ('cluster: {name: "wazuh", key: }\n', 'cluster: {name: "wazuh", key: "*****"}\n'),
+])
+def test_mask_secrets_empty_value(real_cli, text, expected):
+    """An empty value has a zero-width range: the mask written there is still the option's value, and the text still
+    reads."""
+    masked = manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
+
+    assert masked == expected
+    located = manager_conf.locate_values(masked, ['/cluster/key'])
+    assert [masked.encode('utf-8')[item['begin']:item['end']] for item in located] == [b'"*****"']
+
+
+@_needs_cli
 def test_mask_secrets_without_the_secret(real_cli):
     text = 'cluster:\n  name: "wazuh"\n'
 
