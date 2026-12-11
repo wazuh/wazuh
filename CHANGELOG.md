@@ -83,6 +83,9 @@
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
 | [#42307](https://github.com/wazuh/wazuh/issues/42307) | Fixed an SCA policy variable with an empty name hanging the SCA module at 100% CPU or growing its memory without bound. The variable is now ignored with a warning. |
+| [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed Windows SCA registry checks evaluating a string with an odd byte count, or a `REG_DWORD`/`REG_QWORD` value shorter than its type, with bytes read past the value data instead of reporting the check as not applicable. |
+| [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading a registry value of another type as a string, or a value that is not a 4-byte `REG_DWORD` as a number. |
+| [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading past the data of an Internet Explorer extension name or a service DLL path whose size it did not expect. |
 
 ## Prior versions
 

@@ -12,6 +12,7 @@
 #include <iostream>
 #include <string>
 #include <algorithm>
+#include <cstring>
 #include <vector>
 
 std::string IEExtensionsProvider::getValueFromHKey(HKEY hKey)
@@ -79,19 +80,11 @@ std::string IEExtensionsProvider::getDefaultValueFromHKey(HKEY hKey)
                       &dataSize    // Size of data
                   );
 
-    if (result == ERROR_SUCCESS && valueType == REG_SZ)
+    if (result == ERROR_SUCCESS && valueType == REG_SZ && dataSize <= data.size())
     {
-        // Ensure data size is within bounds and null-terminated
-        if (dataSize > 0 && dataSize <= data.size())
-        {
-            // Ensure null termination
-            if (dataSize < data.size())
-            {
-                data[dataSize] = '\0';
-            }
-
-            return std::string(reinterpret_cast<char*>(data.data()));
-        }
+        // A value that fills the buffer has no terminator: never read past dataSize.
+        const auto chars = reinterpret_cast<const char*>(data.data());
+        return std::string(chars, strnlen(chars, dataSize));
     }
 
     return "";
