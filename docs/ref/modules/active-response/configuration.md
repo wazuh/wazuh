@@ -78,6 +78,32 @@ An address or network that no active response may target. Repeat the element for
   balancer that is the balancer's name only: the addresses of the individual manager nodes are not
   protected unless listed here
 
+### revert_on_stop
+
+Whether `wazuh-execd` reverts the pending stateful responses when it stops.
+
+- **Default value:** `yes`
+- **Allowed values:** `yes`, `no`; any other value is a configuration error
+  (`(1235): Invalid value for element 'revert_on_stop': <value>.`) and the agent does not start
+- **Note:** with `yes`, every stop (`wazuh-control stop`, `restart` and `reload`, the reloads the
+  agent starts after a centralized configuration change, upgrades) runs `disable` for every pending
+  response straight away, whatever time it has left, and logs
+  `(1314): Shutdown received. Deleting responses.` No response stays applied while the agent is down,
+  unless the stop is cut short before every `disable` has run: the next start then reverts the rest.
+- **Note:** with `no`, a stop leaves the pending responses applied and logs
+  `Shutdown received. Keeping <n> pending responses applied until their timeout (revert_on_stop is disabled).`
+  If they cannot be written to disk then, they are reverted instead (`Shutdown received. The pending
+  responses could not be recorded to be resumed (revert_on_stop is disabled): reverting them.`).
+  The next start resumes them with the time they have left, and reverts at once those whose timeout
+  ran out while the agent was down. A response stays applied while the agent is stopped, unless a
+  reboot undoes it (firewall rules that do not persist): the next matching event then applies it
+  again. One still pending when the agent is uninstalled is never reverted: revert it by hand.
+- **Note:** with several `<active-response>` blocks, the first one that sets this option wins.
+- **Note:** whatever this option says, the pending responses are kept in
+  `active-response/pending.json`, so a response pending when the agent stops uncleanly (a crash,
+  `kill -9`, power loss, a Windows shutdown) is resumed, or reverted if its time ran out, at the next
+  start. See [Stop, restart and unclean exit](architecture.md#stop-restart-and-unclean-exit).
+
 ### ca_store, ca_verification
 
 The installer also writes `<ca_store>` and `<ca_verification>` into this block. `wazuh-execd` does

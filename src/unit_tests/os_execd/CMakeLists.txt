@@ -43,14 +43,23 @@ if(${TARGET} STREQUAL "winagent")
                              -Wl,--wrap,remove -Wl,--wrap,fgetpos -Wl,--wrap=fgetc -Wl,--wrap,fwrite -Wl,--wrap,wfopen \
                              -Wl,--wrap=syscom_dispatch -Wl,--wrap=Start_win32_Syscheck -Wl,--wrap=is_fim_shutdown \
                              -Wl,--wrap=_imp__dbsync_initialize -Wl,--wrap=fim_db_teardown -Wl,--wrap,w_query_agentd \
-                             -Wl,--wrap,popen ${DEBUG_OP_WRAPPERS}")
+                             -Wl,--wrap,popen -Wl,--wrap,ExecdPendingSave -Wl,--wrap,ExecdPendingRemove \
+                             -Wl,--wrap,ExecdPendingLoad -Wl,--wrap,ExecdPendingAdd \
+                             -Wl,--wrap,ExecdPendingDelete ${DEBUG_OP_WRAPPERS}")
 else()
     list(APPEND execd_names "test_execd")
     list(APPEND execd_flags "-Wl,--wrap,time -Wl,--wrap,select -Wl,--wrap,OS_RecvUnix -Wl,--wrap,wfopen \
                              -Wl,--wrap,wpopenv -Wl,--wrap,wpclose -Wl,--wrap,fwrite \
                              -Wl,--wrap,fopen -Wl,--wrap,fclose -Wl,--wrap,fflush -Wl,--wrap,fgets -Wl,--wrap,fread -Wl,--wrap,fseek \
                              -Wl,--wrap,remove -Wl,--wrap,fgetpos -Wl,--wrap=fgetc -Wl,--wrap,fwrite \
-                             -Wl,--wrap,fprintf -Wl,--wrap,popen ${DEBUG_OP_WRAPPERS}")
+                             -Wl,--wrap,fprintf -Wl,--wrap,popen \
+                             -Wl,--wrap,ExecdPendingSave -Wl,--wrap,ExecdPendingRemove \
+                             -Wl,--wrap,ExecdPendingLoad -Wl,--wrap,ExecdPendingAdd \
+                             -Wl,--wrap,ExecdPendingDelete ${DEBUG_OP_WRAPPERS}")
+
+    # The timeout list file, with real files in a temporary folder and no other wrapper.
+    list(APPEND execd_names "test_execd_pending")
+    list(APPEND execd_flags "${DEBUG_OP_WRAPPERS}")
 
     # The local request listener, in its own binary so that wrapping close and accept does not
     # reach the other execd tests.

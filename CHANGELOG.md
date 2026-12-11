@@ -59,6 +59,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Added zstd decoding of `POST /download` configuration responses: the agent offers `Accept-Encoding: zstd` and libcurl decodes the reply. |
+| [#ISSUE](https://github.com/wazuh/wazuh/issues/ISSUE) | Added the `<active-response><revert_on_stop>` agent option to keep stateful active responses applied across agent restarts. |
 
 #### Changed
 
@@ -83,6 +84,7 @@
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
 | [#42307](https://github.com/wazuh/wazuh/issues/42307) | Fixed an SCA policy variable with an empty name hanging the SCA module at 100% CPU or growing its memory without bound. The variable is now ignored with a warning. |
+| [#ISSUE](https://github.com/wazuh/wazuh/issues/ISSUE) | Fixed stateful active responses never being reverted after the agent stopped uncleanly. |
 
 ## Prior versions
 

@@ -36,11 +36,22 @@ STATIC time_t repeated_window;
 STATIC time_t repeated_last_purge;
 STATIC time_t repeated_last_full_warn;
 
+/* Set by the stop, under the list's lock: responses received afterwards are not applied */
+STATIC bool execd_stopping;
+
+/* Guards the timeout list and its file: the main thread and, on Unix, the shutdown and startup threads */
+#ifdef WIN32
+static pthread_mutex_t timeout_list_mutex;
+#else
+static pthread_mutex_t timeout_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+#include <stdatomic.h>
+static atomic_bool startup_timeouts_stop;
+#endif
+
 #ifdef WIN32
 #ifdef WAZUH_UNIT_TESTING
     #include "../../unit_tests/wrappers/windows/libc/stdio_wrappers.h"
 #endif
-static pthread_mutex_t timeout_list_mutex;
 extern w_queue_t * winexec_queue;
 DWORD WINAPI win_exec_main(void * args);
 #endif
@@ -101,9 +112,7 @@ void FreeTimeoutEntry(timeout_data *timeout_entry)
 /* Free the timeout list
  */
 void FreeTimeoutList() {
-#ifdef WIN32
     w_mutex_lock(&timeout_list_mutex);
-#endif
     timeout_node = OSList_GetFirstNode(timeout_list);
     while (timeout_node) {
         FreeTimeoutEntry((timeout_data *)timeout_node->data);
@@ -111,9 +120,7 @@ void FreeTimeoutList() {
         timeout_node = OSList_GetCurrentlyNode(timeout_list);
     }
     os_free(timeout_list);
-#ifdef WIN32
     w_mutex_unlock(&timeout_list_mutex);
-#endif
 }
 
 /* Create the repeated offenders table if the option is configured */
@@ -213,48 +220,70 @@ STATIC int RepeatedOffendersCheck(const char *rkey, int timeout_value, time_t cu
     return timeout_value;
 }
 
-#ifdef WIN32
-void ExecdShutdown()
-#else
-void ExecdShutdown(int sig)
-#endif
+/* Run the stored disable command of a timeout entry */
+static void ExecdRunDisable(const timeout_data *entry)
 {
-    /* Remove pending active responses */
-    minfo(EXEC_SHUTDOWN);
+    wfd_t *wfd = wpopenv(entry->command[0], entry->command, W_BIND_STDIN);
+    if (wfd) {
+        /* Send alert to AR script */
+        fprintf(wfd->file_in, "%s\n", entry->parameters);
+        fflush(wfd->file_in);
+        LogArExitStatus(entry->command[0], wpclose(wfd));
+    } else {
+        merror(EXEC_CMD_FAIL, strerror(errno), errno);
+    }
+}
 
-#ifdef WIN32
+/* Stop: revert the pending responses, or keep them. On Unix it runs in the shutdown thread, not in the
+ * signal handler, so it may take the list's lock and write the file. */
+void ExecdShutdown(void)
+{
     w_mutex_lock(&timeout_list_mutex);
-#endif
-    timeout_node = timeout_list ? OSList_GetFirstNode(timeout_list) : NULL;
-    while (timeout_node) {
-        timeout_data *list_entry;
+    execd_stopping = true;
 
-        list_entry = (timeout_data *)timeout_node->data;
+    bool revert = ar_revert_on_stop;
 
-        mdebug2("Delete pending AR: '%s' '%s'", list_entry->command[0], list_entry->parameters);
-
-        wfd_t *wfd = wpopenv(list_entry->command[0], list_entry->command, W_BIND_STDIN);
-        if (wfd) {
-            /* Send alert to AR script */
-            fprintf(wfd->file_in, "%s\n", list_entry->parameters);
-            fflush(wfd->file_in);
-            LogArExitStatus(list_entry->command[0], wpclose(wfd));
+    if (!revert) {
+        /* Keep the pending responses applied, for the next start to resume. Rewriting the file also
+         * records any change a failed write left out; if that fails too, they are reverted. */
+        if (timeout_list && ExecdPendingSave(timeout_list) < 0) {
+            mwarn(EXEC_SHUTDOWN_KEEP_FAIL);
+            revert = true;
         } else {
-            merror(EXEC_CMD_FAIL, strerror(errno), errno);
+            minfo(EXEC_SHUTDOWN_KEEP, timeout_list ? timeout_list->currently_size : 0);
         }
-
-        /* Delete current node - already sets the pointer to next */
-        OSList_DeleteCurrentlyNode(timeout_list);
-        timeout_node = OSList_GetCurrentlyNode(timeout_list);
-
-        /* Clear the memory */
-        FreeTimeoutEntry(list_entry);
     }
 
-#ifndef WIN32
-    HandleSIG(sig);
-#else
+    if (revert) {
+        /* Remove pending active responses */
+        minfo(EXEC_SHUTDOWN);
+
+        /* Without a list, nothing was loaded yet: the file is left for the next start */
+        timeout_node = timeout_list ? OSList_GetFirstNode(timeout_list) : NULL;
+        while (timeout_node) {
+            timeout_data *list_entry;
+
+            list_entry = (timeout_data *)timeout_node->data;
+
+            mdebug2("Delete pending AR: '%s' '%s'", list_entry->command[0], list_entry->parameters);
+
+            ExecdRunDisable(list_entry);
+
+            /* Delete current node - already sets the pointer to next */
+            OSList_DeleteCurrentlyNode(timeout_list);
+            timeout_node = OSList_GetCurrentlyNode(timeout_list);
+
+            /* Recorded one by one, so a stop cut short (SIGKILL after the stop timeout) leaves only the
+             * ones not reverted yet */
+            ExecdPendingDelete(timeout_list, list_entry->rkey);
+
+            /* Clear the memory */
+            FreeTimeoutEntry(list_entry);
+        }
+    }
+
     w_mutex_unlock(&timeout_list_mutex);
+#ifdef WIN32
     w_mutex_destroy(&timeout_list_mutex);
 #endif
 }
@@ -267,9 +296,7 @@ void ExecdTimeoutRun(int *childcount)
 {
     time_t curr_time = time(NULL);
 
-#ifdef WIN32
     w_mutex_lock(&timeout_list_mutex);
-#endif
     /* Check if there is any timed out command to execute */
     timeout_node = OSList_GetFirstNode(timeout_list);
     while (timeout_node) {
@@ -283,9 +310,7 @@ void ExecdTimeoutRun(int *childcount)
             if (list_entry->command == NULL || list_entry->command[0] == NULL)
             {
                 merror("Timeout command is null.");
-#ifdef WIN32
                 w_mutex_unlock(&timeout_list_mutex);
-#endif
                 return;
             }
 
@@ -295,19 +320,13 @@ void ExecdTimeoutRun(int *childcount)
                 list_entry->time_to_block
             );
 
-            wfd_t *wfd = wpopenv(list_entry->command[0], list_entry->command, W_BIND_STDIN);
-            if (wfd) {
-                /* Send alert to AR script */
-                fprintf(wfd->file_in, "%s\n", list_entry->parameters);
-                fflush(wfd->file_in);
-                LogArExitStatus(list_entry->command[0], wpclose(wfd));
-            } else {
-                merror(EXEC_CMD_FAIL, strerror(errno), errno);
-            }
+            ExecdRunDisable(list_entry);
 
             /* Delete currently node - already sets the pointer to next */
             OSList_DeleteCurrentlyNode(timeout_list);
             timeout_node = OSList_GetCurrentlyNode(timeout_list);
+
+            ExecdPendingDelete(timeout_list, list_entry->rkey);
 
             /* Clear the memory */
             FreeTimeoutEntry(list_entry);
@@ -319,9 +338,7 @@ void ExecdTimeoutRun(int *childcount)
             timeout_node = OSList_GetNextNode(timeout_list);
         }
     }
-#ifdef WIN32
     w_mutex_unlock(&timeout_list_mutex);
-#endif
 }
 
 static bool ar_ip_in(const os_ip *entry, const struct sockaddr *sa)
@@ -626,6 +643,8 @@ void ExecdRun(char *exec_msg, int *childcount)
         }
 
         added_before = 0;
+        int reapplied = 0;
+        bool locked = false;
 
         /* We don't need to add to the list if the timeout_value == 0 */
         if (timeout_value) {
@@ -633,34 +652,48 @@ void ExecdRun(char *exec_msg, int *childcount)
                 timeout_value = RepeatedOffendersCheck(rkey, timeout_value, curr_time);
             }
 
-#ifdef WIN32
+            /* Held until the script has its answer, so a stop cannot revert this response before it is
+             * applied */
             w_mutex_lock(&timeout_list_mutex);
-#endif
+            locked = true;
+
+            if (execd_stopping) {
+                mdebug1("Stopping: not applying '%s'.", rkey);
+                added_before = 1;
+            }
+
             /* Check if this command was already executed */
-            timeout_node = OSList_GetFirstNode(timeout_list);
+            timeout_node = execd_stopping ? NULL : OSList_GetFirstNode(timeout_list);
             while (timeout_node) {
                 timeout_data *list_entry;
 
                 list_entry = (timeout_data *)timeout_node->data;
                 if (strcmp(list_entry->rkey, rkey) == 0) {
-                    /* Means we executed this command before and we don't need to add it again */
-                    added_before = 1;
+                    if (list_entry->other_boot) {
+                        /* Resumed from before a reboot, which may have undone it (a firewall rule): run it
+                         * again, keeping this entry for its reversal */
+                        mdebug1("Command received for a response applied before a reboot, applying it again.");
+                        list_entry->other_boot = false;
+                        reapplied = 1;
+                    } else {
+                        /* Means we executed this command before and we don't need to add it again */
+                        added_before = 1;
+                        mdebug1("Command already received, updating time of addition to now.");
+                    }
 
                     /* Update the timeout */
-                    mdebug1("Command already received, updating time of addition to now.");
                     list_entry->time_of_addition = curr_time;
                     list_entry->time_to_block = timeout_value;
+                    ExecdPendingAdd(timeout_list, list_entry);
                     break;
                 }
 
                 /* Continue with the next entry in timeout list */
                 timeout_node = OSList_GetNextNode(timeout_list);
             }
-#ifdef WIN32
-            w_mutex_unlock(&timeout_list_mutex);
-#endif
+
             /* If it wasn't added before, do it now */
-            if (!added_before) {
+            if (!added_before && !reapplied) {
                 /* Timeout parameters - change command to disable */
                 cJSON *existing_command = cJSON_GetObjectItem(json_root, "command");
                 if (existing_command) {
@@ -686,16 +719,13 @@ void ExecdRun(char *exec_msg, int *childcount)
                     timeout_entry->time_to_block
                 );
 
-#ifdef WIN32
-                w_mutex_lock(&timeout_list_mutex);
-#endif
                 if (!OSList_AddData(timeout_list, timeout_entry)) {
                     merror(LIST_ADD_ERROR);
                     FreeTimeoutEntry(timeout_entry);
+                } else {
+                    /* On disk before the script acts, so a crash in between cannot lose the reversal */
+                    ExecdPendingAdd(timeout_list, timeout_entry);
                 }
-#ifdef WIN32
-                w_mutex_unlock(&timeout_list_mutex);
-#endif
             }
         }
 
@@ -726,6 +756,9 @@ void ExecdRun(char *exec_msg, int *childcount)
         fflush(wfd->file_in);
 
         LogArExitStatus(cmd[0], wpclose(wfd));
+        if (locked) {
+            w_mutex_unlock(&timeout_list_mutex);
+        }
         os_free(cmd_copy);
 #ifndef WIN32
         (*childcount)++;
@@ -736,6 +769,93 @@ void ExecdRun(char *exec_msg, int *childcount)
 
     os_free(cmd_parameters);
     cJSON_Delete(json_root);
+}
+
+void ExecdPendingResume(void)
+{
+#ifndef WIN32
+    int childcount = 0;
+#endif
+
+    /* Under the lock: a stop waits until the list holds everything the file had */
+    w_mutex_lock(&timeout_list_mutex);
+
+#ifndef WIN32
+    if (!timeout_list && !(timeout_list = OSList_Create())) {
+        merror_exit(LIST_ERROR);
+    }
+#endif
+
+    int loaded = ExecdPendingLoad(timeout_list, time(NULL));
+
+    /* Start a new journal with what was loaded: the skipped entries and older lines go away. Not over a
+     * file that could not be read and is still there. */
+    if (loaded >= 0) {
+        ExecdPendingSave(timeout_list);
+    }
+
+    w_mutex_unlock(&timeout_list_mutex);
+
+    if (loaded > 0) {
+        minfo(EXEC_PENDING_RESUMED, loaded);
+
+        /* Revert now the ones whose timeout expired while execd was not running */
+#ifndef WIN32
+        ExecdTimeoutRun(&childcount);
+#else
+        ExecdTimeoutRun();
+#endif
+    }
+}
+
+#ifndef WIN32
+void *ExecdStartupTimeouts(__attribute__((unused)) void *arg)
+{
+    int childcount = 0;
+
+    while (!atomic_load(&startup_timeouts_stop)) {
+        ExecdTimeoutRun(&childcount);
+        sleep(EXECD_TIMEOUT);
+    }
+
+    return NULL;
+}
+
+void ExecdStartupTimeoutsStop(void)
+{
+    atomic_store(&startup_timeouts_stop, true);
+}
+#endif
+
+void ExecdPendingRevertAll(void)
+{
+    OSList *list = OSList_Create();
+
+    if (!list) {
+        merror(LIST_ERROR);
+        return;
+    }
+
+    int loaded = ExecdPendingLoad(list, time(NULL));
+
+    if (loaded > 0) {
+        minfo(EXEC_PENDING_REVERT_ALL, loaded);
+    }
+
+    for (OSListNode *node = list->first_node; node; node = node->next) {
+        timeout_data *entry = (timeout_data *)node->data;
+
+        mdebug2("Delete pending AR: '%s' '%s'", entry->command[0], entry->parameters);
+        ExecdRunDisable(entry);
+        FreeTimeoutEntry(entry);
+        node->data = NULL;
+    }
+
+    OSList_Destroy(list);
+
+    if (loaded >= 0) {
+        ExecdPendingRemove();
+    }
 }
 
 #ifndef WIN32
@@ -754,9 +874,8 @@ void ExecdStart(int q)
     memset(buffer, '\0', OS_MAXSTR + 1);
 
 #ifndef WAZUH_UNIT_TESTING
-    /* Create list for timeout */
-    timeout_list = OSList_Create();
-    if (!timeout_list) {
+    /* Create list for timeout, unless ExecdPendingResume() already did */
+    if (!timeout_list && !(timeout_list = OSList_Create())) {
         merror_exit(LIST_ERROR);
     }
 #endif
@@ -837,6 +956,7 @@ int WinExecdStart()
     /* Active response disabled */
     if (c == 1) {
         minfo(EXEC_DISABLED);
+        ExecdPendingRevertAll();
         return (0);
     }
 
@@ -851,7 +971,10 @@ int WinExecdStart()
     /* Mutex to access timeout list */
     w_mutex_init(&timeout_list_mutex, NULL);
 
-    /* Delete pending AR at succesfull exit */
+    /* Resume the responses a previous run left pending */
+    ExecdPendingResume();
+
+    /* Revert or keep the pending AR at succesfull exit */
     atexit(ExecdShutdown);
 
     /* Start up message */
