@@ -1044,16 +1044,17 @@ TEST(UnixCharacterizationTest, TimeoutAndShutdownErrorBodiesAreByteExact)
         EXPECT_EQ(0, invocations.load()) << "503 shutdown: no handler may run";
     }
 
-    // 503 Control session cap: the route admits one session; A holds it deferred, B is refused.
+    // 503 Control session cap: the Control class admits one session; A holds it deferred, B is refused.
     {
         const auto path = uniqueSocketPath("ch_ctl");
         Parking parking;
-        RouteOptions options {RouteClass::Control};
-        options.maxSessions = 1;
+        RouteOptions options {RouteClass::Control}; // route cap 0: the class cap is the one exercised
+        auto config = configFor(path);
+        config.controlPolicy.maxSessions = 1;
 
         auto server = makeUdsHttpServer();
         server->addRoute(Method::Get, "/c", parking.handler(false), options);
-        server->start(configFor(path));
+        server->start(config);
         ReleaseGuard guard {parking};
 
         UnixClient first;
