@@ -95,7 +95,7 @@
 <decoder name="ssh-failed">
   <parent>sshd</parent>
   <prematch>^Failed \S+ </prematch>
-  <regex offset="after_prematch">^for (\S+) from (\S+) port (\d+)</regex>
+  <regex type="pcre2" offset="after_prematch">^for (.+) from (\S+) port (\d+)</regex>
   <order>user, srcip, srcport</order>
 </decoder>
 
