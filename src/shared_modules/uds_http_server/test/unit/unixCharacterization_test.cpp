@@ -374,20 +374,41 @@ namespace
 } // namespace
 
 // Keep-alive and content-coding requests change nothing on this path: one plain, Content-Length
-// delimited answer, then the server closes.
+// delimited answer, then the server closes. Two requests are pipelined on the connection and the header
+// timeout outlasts the client's read deadline, so an EOF can only be the close that follows the first
+// answer, never a second read that timed out.
 TEST(UnixCharacterizationTest, KeepAliveAndAcceptEncodingAreIgnored)
 {
     const auto path = uniqueSocketPath("ch_ka");
     const std::string payload(4096, 'a');
+    std::atomic<int> invocations {0};
 
     auto server = makeUdsHttpServer();
-    server->addRoute(Method::Get, "/c", plainHandler(payload), liveness());
-    server->start(configFor(path));
+    server->addRoute(
+        Method::Get,
+        "/c",
+        [&invocations, handler = plainHandler(payload)](std::shared_ptr<const HttpRequest> request,
+                                                        std::shared_ptr<IHttpResponder> responder)
+        {
+            invocations.fetch_add(1);
+            handler(std::move(request), std::move(responder));
+        },
+        liveness());
+    auto config = configFor(path);
+    config.headerTimeoutSec = 30; // longer than READ_TIMEOUT
+    server->start(config);
 
-    const auto read = roundTrip(
-        path, baseRequest("Connection: keep-alive\r\nAccept-Encoding: zstd, gzip, deflate\r\n"), READ_TIMEOUT);
+    const auto request = baseRequest("Connection: keep-alive\r\nAccept-Encoding: zstd, gzip, deflate\r\n");
+    const auto read = roundTrip(path, request + request, READ_TIMEOUT);
 
     ASSERT_TRUE(endedOnEof(read));
+    EXPECT_EQ(1, invocations.load());
+    std::size_t statusLines {0};
+    for (auto at = read.bytes.find("HTTP/1."); at != std::string::npos; at = read.bytes.find("HTTP/1.", at + 1))
+    {
+        ++statusLines;
+    }
+    EXPECT_EQ(1U, statusLines) << read.bytes;
     const auto response = parseResponse(read.bytes);
     ASSERT_TRUE(response.hasHead) << read.bytes;
     EXPECT_EQ("HTTP/1.1 200 OK", response.statusLine);
@@ -814,6 +835,23 @@ TEST(UnixCharacterizationTest, LibraryErrorBodiesAreByteExact)
         EXPECT_EQ(before, invocations.load()) << "CONNECT: no handler may run";
     }
 
+    // CONNECT to an authority that IS a registered GET path: the target matches, the verb does not.
+    {
+        const auto path = uniqueSocketPath("ch_cnx");
+        std::atomic<int> invocations {0};
+
+        auto server = makeUdsHttpServer();
+        server->addRoute(Method::Get, "other.test:443", countingJsonHandler(invocations), liveness());
+        server->start(configFor(path));
+
+        EXPECT_TRUE(isLibraryError(roundTrip(path, "CONNECT other.test:443 HTTP/1.1\r\nHost: other.test:443\r\n\r\n"),
+                                   405,
+                                   "Method not allowed for this endpoint",
+                                   {{"Allow", "GET"}}))
+            << "CONNECT 405";
+        EXPECT_EQ(0, invocations.load()) << "CONNECT 405: the GET handler may not run";
+    }
+
     // Parser limits, each exceeded by exactly one byte while every other limit holds.
     {
         const auto path = uniqueSocketPath("ch_lim");
@@ -961,4 +999,95 @@ TEST(UnixCharacterizationTest, AnUnknownContentEncodingReachesTheHandlerUntouche
     std::lock_guard<std::mutex> lock {seenMutex};
     EXPECT_EQ("probe", seenEncoding);
     EXPECT_EQ(body, seenBody);
+}
+
+// The library's timeout and shutdown error bodies, entry by entry.
+TEST(UnixCharacterizationTest, TimeoutAndShutdownErrorBodiesAreByteExact)
+{
+    // 504: the handler keeps the responder and never answers; the route's backstop is one second.
+    {
+        const auto path = uniqueSocketPath("ch_504");
+        Parking parking;
+        RouteOptions options = liveness();
+        options.responseTimeoutSec = 1;
+
+        auto server = makeUdsHttpServer();
+        server->addRoute(Method::Get, "/c", parking.handler(false), options);
+        server->start(configFor(path));
+        ReleaseGuard guard {parking};
+
+        EXPECT_TRUE(
+            isLibraryError(roundTrip(path, baseRequest(), READ_TIMEOUT), 504, "Handler did not respond in time"))
+            << "504";
+        EXPECT_EQ(1, parking.enteredCount()) << "504: the request never reached its handler";
+    }
+
+    // 503 shutdown: a connection still reading its head when stopAccepting() is called.
+    {
+        const auto path = uniqueSocketPath("ch_shd");
+        std::atomic<int> invocations {0};
+        auto config = configFor(path);
+        config.headerTimeoutSec = 30; // longer than READ_TIMEOUT: only the shutdown answer can end the read
+
+        auto server = makeUdsHttpServer();
+        server->addRoute(Method::Get, "/c", countingJsonHandler(invocations), liveness());
+        server->start(config);
+
+        UnixClient client;
+        ASSERT_TRUE(client.connect(path));
+        ASSERT_TRUE(client.writeAll(BASE_REQUEST_HEAD));
+        ASSERT_TRUE(waitUntil([&] { return server->diagnostics().liveSessions == 1; })) << "no session was opened";
+        server->stopAccepting();
+
+        EXPECT_TRUE(isLibraryError(client.readUntilEof(READ_TIMEOUT), 503, "Server is shutting down"))
+            << "503 shutdown";
+        EXPECT_EQ(0, invocations.load()) << "503 shutdown: no handler may run";
+    }
+
+    // 503 Control session cap: the route admits one session; A holds it deferred, B is refused.
+    {
+        const auto path = uniqueSocketPath("ch_ctl");
+        Parking parking;
+        RouteOptions options {RouteClass::Control};
+        options.maxSessions = 1;
+
+        auto server = makeUdsHttpServer();
+        server->addRoute(Method::Get, "/c", parking.handler(false), options);
+        server->start(configFor(path));
+        ReleaseGuard guard {parking};
+
+        UnixClient first;
+        ASSERT_TRUE(first.connect(path));
+        ASSERT_TRUE(first.writeAll(baseRequest()));
+        ASSERT_TRUE(parking.waitForEntries(1)) << "A never reached its handler";
+
+        EXPECT_TRUE(isLibraryError(roundTrip(path, baseRequest(), READ_TIMEOUT), 503, "Control session limit reached"))
+            << "503 control";
+        EXPECT_EQ(1, parking.enteredCount()) << "503 control: B reached the handler";
+
+        guard.release();
+        const auto read = first.readUntilEof(READ_TIMEOUT);
+        ASSERT_TRUE(endedOnEof(read));
+        EXPECT_EQ("HTTP/1.1 200 OK", parseResponse(read.bytes).statusLine) << read.bytes;
+    }
+
+    // 400: answerBodyTimeout on, the head declares a body that never arrives.
+    {
+        const auto path = uniqueSocketPath("ch_bto");
+        std::atomic<int> invocations {0};
+        auto config = configFor(path);
+        config.answerBodyTimeout = true;
+        config.bodyTimeoutSec = 1;
+
+        auto server = makeUdsHttpServer();
+        server->addRoute(Method::Post, "/p", countingJsonHandler(invocations));
+        server->start(config);
+
+        EXPECT_TRUE(
+            isLibraryError(roundTrip(path, "POST /p HTTP/1.1\r\nHost: h\r\nContent-Length: 16\r\n\r\n", READ_TIMEOUT),
+                           400,
+                           "Request body not received in time"))
+            << "400 body timeout";
+        EXPECT_EQ(0, invocations.load()) << "400 body timeout: no handler may run";
+    }
 }
