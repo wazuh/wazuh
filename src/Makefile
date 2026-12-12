@@ -1168,8 +1168,12 @@ ifeq (${uname_S},Linux)
 ${DB_LIB}: $(EXTERNAL_LIBDB)Makefile
 	 ${MAKE} -C $(EXTERNAL_LIBDB) libdb.a
 
+# Berkeley DB 18.1 declares function pointers without prototypes, e.g. int (*)(),
+# which C23 (the default of GCC 15 and newer) reads as int (*)(void). Build it as
+# gnu99, which every supported GCC and clang accepts. It goes in CPPFLAGS, like
+# -fPIC, so CFLAGS stays as Berkeley DB's configure sets it.
 $(EXTERNAL_LIBDB)Makefile:
-	cd ${EXTERNAL_LIBDB} && CPPFLAGS=-fPIC ../dist/configure --with-cryptography=no --disable-queue --disable-heap --disable-partition --disable-mutexsupport --disable-replication --disable-verify --disable-statistics ac_cv_func_pthread_yield=no
+	cd ${EXTERNAL_LIBDB} && CPPFLAGS="-fPIC -std=gnu99" ../dist/configure --with-cryptography=no --disable-queue --disable-heap --disable-partition --disable-mutexsupport --disable-replication --disable-verify --disable-statistics ac_cv_func_pthread_yield=no
 endif
 
 #### libarchive ######
@@ -1811,6 +1815,13 @@ build_shared_modules: $(WAZUHEXT_LIB)
 	cd ${RSYNC} && mkdir -p build && cd build && cmake ${CMAKE_OPTS} ${RSYNC_TEST} ${SOLARIS_CMAKE_OPTS} ${SHARED_MODULES_RELEASE_TYPE} .. && ${MAKE}
 
 #### Sysinfo ##
+# On Linux, sysinfo includes Berkeley DB's db.h and links libdb (RPM package
+# parser). Nothing else builds libdb, so source-only builds (no precompiled deps)
+# failed unless it was built by hand first.
+ifeq (${uname_S},Linux)
+build_sysinfo: $(DB_LIB)
+endif
+
 build_sysinfo: $(WAZUHEXT_LIB)
 	cd ${SYSINFO} && mkdir -p build && cd build && cmake ${CMAKE_OPTS} ${SYSINFO_OS} ${SYSINFO_TEST} ${SYSINFO_RELEASE_TYPE} .. && ${MAKE}
 
