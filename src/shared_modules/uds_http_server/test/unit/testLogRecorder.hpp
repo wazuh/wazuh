@@ -16,6 +16,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -50,10 +51,32 @@ namespace wazuh::uds_http::test
             return instance;
         }
 
+        /// The thread that emitted each entry of lines(), index for index, kept under the same mutex.
+        static std::vector<std::thread::id>& lineThreads()
+        {
+            static std::vector<std::thread::id> instance;
+            return instance;
+        }
+
         static void clear()
         {
             std::lock_guard<std::mutex> lock {mutex()};
             lines().clear();
+            lineThreads().clear();
+        }
+
+        /// The thread that emitted the first recorded message containing @p needle, if any.
+        static std::optional<std::thread::id> threadOfFirstMessageContaining(const std::string& needle)
+        {
+            std::lock_guard<std::mutex> lock {mutex()};
+            for (std::size_t i = 0; i < lines().size() && i < lineThreads().size(); ++i)
+            {
+                if (lines()[i].find(needle) != std::string::npos)
+                {
+                    return lineThreads()[i];
+                }
+            }
+            return std::nullopt;
         }
 
         /// Whether any recorded message contains @p needle. Polls, because the module logs from its
@@ -141,6 +164,7 @@ namespace wazuh::uds_http::test
 
         std::lock_guard<std::mutex> lock {LogRecorder::mutex()};
         LogRecorder::lines().emplace_back(buffer);
+        LogRecorder::lineThreads().emplace_back(std::this_thread::get_id());
     }
 
 } // namespace wazuh::uds_http::test
