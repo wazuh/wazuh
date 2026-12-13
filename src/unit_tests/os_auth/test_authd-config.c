@@ -221,7 +221,7 @@ static void test_Read_Authd_JSON_disabled_true_and_invalid_port(void **state) {
     assert_int_equal(local_config.flags.disabled, 1);
     assert_int_equal(local_config.flags.use_password, 0);
 
-    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'port': 0.");
+    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'auth.port': 0.");
     assert_int_equal(Read_Authd_JSON(bad_port, &local_config), OS_INVALID);
 
     cJSON_Delete(disabled);

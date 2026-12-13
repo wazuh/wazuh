@@ -30,8 +30,8 @@ schema defaults and keeps the loaded document, one per process; `w_mconf_section
 one section (the caller deletes it). The daemons hand that section to the JSON readers below, which read its
 values with `w_mconf_json_bool()`, `w_mconf_json_time()` and `w_mconf_json_size()` (an integer, or a string through
 `w_parse_time()`/`w_parse_size()`; `-1` when neither) and report a value they still refuse with
-`w_mconf_json_invalid()` (`MCONF_VALUEERR`, `(1235): Invalid value for option '<option>': <value>.`, the value printed
-as JSON). An invalid file is
+`w_mconf_json_invalid()` (`MCONF_VALUEERR`, `(1235): Invalid value for option '<option>': <value>.`, the option by its
+dotted path, such as `auth.port`, and the value printed as JSON). An invalid file is
 logged as `(1244): Invalid configuration at '<file>': <pointer>: <reason>.` (a missing one as `(1244)` too, with
 `configuration file not found: <path>` as the reason: only `wazuh-manager-conf` prints `(1239)`). Inside libwazuh,
 `cluster_utils.c` and `debug_op.c` read `cluster` and `logging` through `w_mconf_hook_section()`

@@ -94,10 +94,10 @@ void test_Read_WazuhDB_JSON_rejects_zero_interval_and_max_files(void **state)
     cJSON *interval = cJSON_Parse("{\"backup\":{\"global\":{\"interval\":0}}}");
     cJSON *max_files = cJSON_Parse("{\"backup\":{\"global\":{\"max_files\":0}}}");
 
-    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'interval': 0.");
+    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'wdb.backup.global.interval': 0.");
     assert_int_equal(Read_WazuhDB_JSON(interval), OS_INVALID);
 
-    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'max_files': 0.");
+    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'wdb.backup.global.max_files': 0.");
     assert_int_equal(Read_WazuhDB_JSON(max_files), OS_INVALID);
 
     cJSON_Delete(interval);
@@ -109,7 +109,7 @@ void test_Read_WazuhDB_JSON_rejects_max_files_above_int_max(void **state)
     /* cJSON saturates valueint at INT_MAX: the value used to be accepted and silently clamped */
     cJSON *max_files = cJSON_Parse("{\"backup\":{\"global\":{\"max_files\":2147483648}}}");
 
-    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'max_files': 2147483648.");
+    expect_string(__wrap__merror, formatted_msg, "(1235): Invalid value for option 'wdb.backup.global.max_files': 2147483648.");
     assert_int_equal(Read_WazuhDB_JSON(max_files), OS_INVALID);
 
     cJSON_Delete(max_files);

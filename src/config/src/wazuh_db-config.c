@@ -60,7 +60,7 @@ int Read_WazuhDB_JSON(const struct cJSON *wdb) {
         long interval = w_mconf_json_time(item);
 
         if (interval <= 0) {
-            w_mconf_json_invalid("interval", item);
+            w_mconf_json_invalid("wdb.backup.global.interval", item);
             return OS_INVALID;
         }
         settings->interval = interval;
@@ -68,7 +68,7 @@ int Read_WazuhDB_JSON(const struct cJSON *wdb) {
 
     if (item = cJSON_GetObjectItem(global, "max_files"), item != NULL) {
         if (!cJSON_IsNumber(item) || item->valuedouble <= 0 || item->valuedouble > INT_MAX) {
-            w_mconf_json_invalid("max_files", item);
+            w_mconf_json_invalid("wdb.backup.global.max_files", item);
             return OS_INVALID;
         }
         settings->max_files = item->valueint;

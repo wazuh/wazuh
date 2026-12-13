@@ -31,7 +31,7 @@ int Read_Global_JSON(const struct cJSON *global, void *configp)
         long time = w_mconf_json_time(item);
 
         if (time < 1) {
-            w_mconf_json_invalid("agents_disconnection_time", item);
+            w_mconf_json_invalid("global.agents_disconnection_time", item);
             return (OS_INVALID);
         }
         Config->agents_disconnection_time = time;
