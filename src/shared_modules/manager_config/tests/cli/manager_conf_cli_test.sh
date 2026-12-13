@@ -253,6 +253,36 @@ else
     fail cli_locate_refuses_a_dotted_key "exit $rc / $rc_mixed; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
 fi
 
+# A block scalar's range is its indicator and its text, up to the line break that ends it.
+printf 'cluster:\n  name: "wazuh"\n  key: |-\n    %s\n  port: 1516\n' "$KEY" > "$TMP/block.yml"
+rc=$(run "$CLI" -f "$TMP/block.yml" locate /cluster/key)
+if [ "$rc" = 0 ] && [ "$(grep -o '"pointer"' "$TMP/out" | wc -l)" = 1 ] \
+    && [ "$(bytes "$TMP/block.yml" "$(field 1 begin)" "$(field 1 end)")" = "|-
+    $KEY" ] && ! grep -qF "$KEY" "$TMP/out"; then
+    pass cli_locate_block_scalar
+else
+    fail cli_locate_block_scalar "exit $rc; out='$(cat "$TMP/out")'"
+fi
+
+# A collection's range runs from its first item to the end of its last value, the outer one listed first; the
+# answer still names no value of either.
+printf 'cluster:\n  key: "%s"\n  nodes:\n    - "master"\n    - "worker"\n  port: 1516\n' "$KEY" > "$TMP/collection.yml"
+rc=$(run "$CLI" -f "$TMP/collection.yml" locate /cluster/nodes /cluster)
+if [ "$rc" = 0 ] && [ "$(grep -o '"pointer"' "$TMP/out" | wc -l)" = 2 ] \
+    && grep -q '^\[{"pointer":"/cluster","begin":' "$TMP/out" \
+    && [ "$(bytes "$TMP/collection.yml" "$(field 1 begin)" "$(field 1 end)")" = "key: \"$KEY\"
+  nodes:
+    - \"master\"
+    - \"worker\"
+  port: 1516" ] \
+    && [ "$(bytes "$TMP/collection.yml" "$(field 2 begin)" "$(field 2 end)")" = "- \"master\"
+    - \"worker\"" ] \
+    && ! grep -qF "$KEY" "$TMP/out" && ! grep -q 'master\|worker' "$TMP/out"; then
+    pass cli_locate_collection
+else
+    fail cli_locate_collection "exit $rc; out='$(cat "$TMP/out")'"
+fi
+
 # line and column are those of the value's start, the column in characters; begin and end stay byte offsets.
 printf '# \303\261and\303\272\ncluster: {name: "\303\261and\303\272", key: "%s"}\n' "$KEY" > "$TMP/positions.yml"
 rc=$(run "$CLI" -f "$TMP/positions.yml" locate /cluster/key /cluster/name)
