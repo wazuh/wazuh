@@ -218,10 +218,25 @@ def test_mask_secrets_empty_value(real_cli, text, expected):
 
 
 @_needs_cli
-def test_mask_secrets_without_the_secret(real_cli):
-    text = 'cluster:\n  name: "wazuh"\n'
+def test_mask_secrets_valid_text_without_the_secret(real_cli):
+    """A text that validates and has nothing at the pointer is returned as it is."""
+    text = f'cluster:\n  key: "{_KEY}"\nindexer:\n  hosts: ["https://127.0.0.1:9200"]\n'
 
-    assert manager_conf.mask_secrets(text, ['/cluster/key'], '*****') == text
+    assert manager_conf.mask_secrets(text, ['/remote/https/certificate'], '*****') == text
+
+
+@_needs_cli
+@pytest.mark.parametrize('text, reason', [
+    (f'key: "{_KEY}"\ncluster:\n  name: "wazuh"\nindexer:\n  hosts: ["https://127.0.0.1:9200"]\n',
+     '/key: unknown option'),
+    (f'cluster:\n  name: "wazuh"\nindexer:\n  key: "{_KEY}"\n  hosts: ["https://127.0.0.1:9200"]\n',
+     '/cluster: missing mandatory option'),
+])
+def test_mask_secrets_misplaced_secret_is_refused(real_cli, text, reason):
+    """A key written outside its option is found at no pointer, so nothing would mask it: a text that does not validate
+    is refused with the loader's reason instead of served."""
+    with pytest.raises(WazuhError, match=f'1130 .*{reason}'):
+        manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
 
 
 @_needs_cli

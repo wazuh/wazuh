@@ -227,7 +227,8 @@ value like any other: each option's own rules accept or refuse it. NUL alone is 
     current key in the text, comments included. A different, older key left in a comment is not recognised as a
     secret. In a file that does not validate, a copy is recognised only when the key is written as is (plain or
     quoted, without escapes or a block scalar). A file that is not valid YAML is not served to that caller (error 1131), since the key cannot be
-    located in it.
+    located in it. Nor is a file where nothing stands at `cluster.key` and that does not validate, such as one with
+    `key:` written under another section: that caller gets the validation error (1130) naming the problem instead.
 
   Sending the masked text back keeps the current key, but only where the mask stands as the value of
   `cluster.key`, written quoted (`key: "*****"`); a mask anywhere else is plain text and never receives the key.

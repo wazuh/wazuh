@@ -258,6 +258,9 @@ def mask_secrets(text: str, pointers: list, mask: str) -> str:
     ------
     WazuhError(1131), WazuhError(1908)
         As `locate_values`: the text cannot be located, so it is not served.
+    WazuhError(1130)
+        No secret is located and the text does not validate: a secret may sit under another key, where nothing would
+        mask it, so the text is not served.
 
     Returns
     -------
@@ -265,8 +268,13 @@ def mask_secrets(text: str, pointers: list, mask: str) -> str:
         The text with every copy of each secret replaced; nothing else changes.
     """
     located_values = locate_values(text, pointers)
+    if not located_values:
+        # A file that validates holds its secrets at their pointers (cluster.key is mandatory); one that does not may
+        # hold one under another key, so it is refused with the loader's own reason.
+        load_manager_conf_text(text)
+        return text
     try:
-        document = load_manager_conf_text(text) if located_values else None
+        document = load_manager_conf_text(text)
     except WazuhError:
         document = None
     data = text.encode('utf-8')
