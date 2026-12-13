@@ -220,7 +220,7 @@ void inventory_sync_server_stop(void);
 
 The config is a typed POD struct rather than a `cJSON*` blob: every field is a scalar or a path,
 so a typo in a key name is a compile error rather than a silently-ignored option. The one
-exception is `indexer` — the `<indexer>` block travels verbatim as nested `const cJSON*` because
+exception is `indexer` — the `indexer` section travels verbatim as nested `const cJSON*` because
 its schema belongs to the shared indexer connector, and mirroring it field-by-field here would
 mean chasing that schema forever. The extern "C" layer converts it once (print/parse) into the
 `nlohmann::json` the connectors consume.
@@ -254,7 +254,7 @@ memoised so a retry never rebuilds what already works:
 1. `AgentInFlightRegistry` — created FIRST (in the attempt's configuration snapshot) and reset
    LAST, because both the pipeline and the lane hold release listeners pointing into it.
 2. The `indexer_client` runtime handle — owned by modulesd's main thread and validated against
-   `<indexer>` before the fork; building the `Client` throws on nonsense but does NOT require the
+   `indexer` before the fork; building the `Client` throws on nonsense but does NOT require the
    indexer to be reachable. That split is the startup gate's contract: **gate on "configuration is valid",
    never on "host is up"**, so the indexer is free to start after modulesd.
 3. The `indexer_client` `Client` (one consumer, two buckets: `inventory` and `agent-state`, used by
@@ -355,7 +355,7 @@ adapter has no timer flush at all: every chunk is committed by the worker that s
 results are harvested by that worker, so "200 means confirmed" holds by construction. The
 `..._indexer_sync_flush_interval_seconds` internal option is accepted but ignored (a WARN says so).
 
-Two config families feed the indexer side and must not be crossed: the `<indexer>` block (hosts and
+Two config families feed the indexer side and must not be crossed: the `indexer` section (hosts and
 TLS, read by the process's `indexer_client` runtime) and the module's `indexer_sync_*` / `indexer_async_*`
 internal options. `indexer_sync_*` feed the `inventory` bucket (`inventoryBucketSpec()` and `budgets()` in
 `src/indexer/indexerClientSyncAdapter.*`); `indexer_async_*` feed the `agent-state` bucket

@@ -11,8 +11,8 @@ The fleet's identities come from **`POST /enroll` on the HTTPS listener** with a
 bearer (`--bootstrap enroll-token`, the default): the contract is
 [16-enroll-https.md](16-enroll-https.md), and the sender **MUST** keep the `id` and `key` of the
 `200` record as this agent's identity for the rest of the run. That is the only bootstrap that works
-against a manager whose `use_password` is the installed default (`yes`: the schema default is
-`true`, and the installer's `etc/templates/config/generic/auth.template` writes it explicitly), so
+against a manager whose `use_password` is the installed default (`true`: the schema default, which the installer's
+`etc/templates/config/generic/manager/auth.yml.template` also writes explicitly), so
 it is what the harness uses.
 
 `--bootstrap 1515` selects the legacy path below instead, kept for comparing the two.

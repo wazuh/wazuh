@@ -96,7 +96,7 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 - **`cluster.key` is required and has no default**: a well-known default key would be a shared secret; the installer
   always generates one. `cluster` and `indexer` are the only `required` properties at the document root:
   every manager runs as a cluster node, and `wazuh-manager-analysisd` cannot start with zero indexer hosts,
-  so a document that omits either section, or one whose `<cluster>` omits `<key>`, fails with `required` at
+  so a document that omits either section, or one whose `cluster` omits `key`, fails with `required` at
   `validate` time instead of leaving the effective document with a gap that only breaks a daemon on restart.
 - **The schema refuses what remoted's reader refuses**, so `validate` (and an API `PUT`) is the whole verdict on
   those options instead of a `wazuh-manager-remoted -t` at the next restart: `#/definitions/ip` (`remote.legacy.local_ip`,
