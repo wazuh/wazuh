@@ -390,11 +390,20 @@ TEST_F(WireTlsClientTest, ClassifiesACloseWhileTheClientIsStillWriting)
     options.sendBufferSize = 4096;
     WireTlsClient client {server.port(), options};
     ASSERT_TRUE(client.connect());
-    client.beginWrite(std::string(64 * 1024, 'x'), /*repeat=*/4096);
+    ASSERT_TRUE(client.beginWrite(std::string(64 * 1024, 'x'), /*repeat=*/4096)) << client.writeRefusal();
     ASSERT_TRUE(client.awaitWriteStall(Millis {300}, Millis {10000}))
         << "the write never stalled; accepted " << client.writtenBytes() << " bytes";
     ASSERT_TRUE(client.writePending()) << "the write must still be pending when the server closes";
     const auto acceptedAtStall = client.writtenBytes();
+
+    // A write still pending (as one whose deadline passed stays) keeps its buffer: a second write is
+    // refused at once, with its cause, and touches neither the pending write nor the byte count.
+    EXPECT_FALSE(client.write(kRequest, Millis {100})) << "a second write was accepted over a pending one";
+    EXPECT_FALSE(client.writeRefusal().empty()) << "the refusal carries no cause";
+    EXPECT_FALSE(client.beginWrite(kRequest)) << "a second beginWrite() was accepted over a pending one";
+    EXPECT_TRUE(client.writePending()) << "the refused write disturbed the pending one";
+    EXPECT_EQ(client.writtenBytes(), acceptedAtStall) << "the refused write moved the byte count";
+    EXPECT_FALSE(client.writeSide().error) << "a refusal is not a transport error: " << client.writeSide().describe();
     server.release.set();
 
     ASSERT_TRUE(client.awaitEnd(Millis {5000})) << "the client hung after the server closed";
@@ -413,11 +422,13 @@ TEST_F(WireTlsClientTest, SplitsTwoContiguousResponses)
 {
     const std::string chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
     const std::string sized = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nworld";
+    // A chunk-size token with a valid hexadecimal prefix and a trailing invalid character.
+    const std::string badChunkSize = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5z\r\nhello\r\n0\r\n\r\n";
     MiniTlsServer server {{},
                           [&](Stream& stream)
                           {
                               readHeads(stream, 2);
-                              writeAll(stream, chunked + sized); // one write, one record
+                              writeAll(stream, chunked + sized + badChunkSize); // one write, one record
                               server.release.wait(Millis {10000});
                           }};
     ASSERT_NE(server.port(), 0);
@@ -431,13 +442,20 @@ TEST_F(WireTlsClientTest, SplitsTwoContiguousResponses)
     EXPECT_EQ(first.response->framing, Framing::Chunked);
     EXPECT_EQ(first.response->body, "hello");
     EXPECT_EQ(first.response->raw, chunked);
+    // What is already buffered and unread is never silence.
+    EXPECT_FALSE(client.silentFor(Millis {50})) << "unread bytes counted as silence";
 
     const auto second = client.readResponse(Millis {5000});
     ASSERT_EQ(second.status, ReadStatus::Complete) << toString(second.status);
     EXPECT_EQ(second.response->framing, Framing::ContentLength);
     EXPECT_EQ(second.response->body, "world");
     EXPECT_EQ(second.response->raw, sized);
-    EXPECT_TRUE(client.unread().empty());
+
+    // The size must be the whole token: a prefix that parses is not enough.
+    const auto third = client.readResponse(Millis {5000});
+    EXPECT_EQ(third.status, ReadStatus::Incomplete) << toString(third.status);
+    EXPECT_FALSE(third.response.has_value()) << "a malformed chunk size was read as a response";
+    EXPECT_EQ(third.partial, badChunkSize);
     server.release.set();
 }
 

@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -211,6 +212,23 @@ namespace remoted::test::wire
         return frame;
     }
 
+    /// A service behind the listener that a sub-row's request reaches.
+    enum class ForwardService
+    {
+        Engine,        ///< The engine's event ingress.
+        InventorySync, ///< The inventory sync server.
+    };
+
+    /// The one request a sub-row that is served must make the service receive: its target, the agent
+    /// and the body as the agent wrote it before any content coding.
+    struct ExpectedForward
+    {
+        ForwardService service {ForwardService::Engine};
+        std::string target;
+        std::string agentId;
+        std::function<std::string()> plain;
+    };
+
     /// One sub-row.
     struct Subrow
     {
@@ -235,6 +253,8 @@ namespace remoted::test::wire
         /// Starts a harness of its own even when its configuration equals the previous sub-row's, so it
         /// inherits no state an earlier sub-row left (the sub-rows after it may share it).
         bool freshHarness {false};
+        /// Set for a sub-row whose request must reach a service: what that service must receive.
+        std::optional<ExpectedForward> forwards;
     };
 
     struct WireCase;
@@ -424,6 +444,35 @@ namespace remoted::test::wire
             observation.readTimeoutSec = harness.httpConfig().readTimeoutSec;
             observation.requestTimeoutSec = harness.httpConfig().requestTimeoutSec;
         }
+
+        inline FakeHttpService& serviceOf(AgentListenerHarness& harness, ForwardService service)
+        {
+            return service == ForwardService::Engine ? harness.engine() : harness.inventorySync();
+        }
+
+        /**
+         * @brief Records in @p observation what @p service received after its first @p before requests,
+         *        once the sub-row (its persistence probe included) is done. When the sub-row was answered,
+         *        the first arrival is awaited with a deadline before the snapshot.
+         */
+        inline void noteForwarded(Observation& observation,
+                                  AgentListenerHarness& harness,
+                                  ForwardService service,
+                                  std::size_t before)
+        {
+            auto& fake = serviceOf(harness, service);
+            if (!observation.responses.empty())
+            {
+                fake.awaitArrivals(before + 1, Millis {5000});
+            }
+            std::vector<ForwardedRequest> forwarded;
+            const auto requests = fake.requests();
+            for (std::size_t i = before; i < requests.size(); ++i)
+            {
+                forwarded.push_back({requests[i].target, requests[i].agentId, requests[i].body});
+            }
+            observation.forwarded = std::move(forwarded);
+        }
     } // namespace detail
 
     /**
@@ -462,6 +511,8 @@ namespace remoted::test::wire
             return observation;
         }
 
+        const auto forwardedBefore =
+            row.forwards ? detail::serviceOf(harness, row.forwards->service).requests().size() : std::size_t {0};
         WireTlsClient client {harness.port(), detail::clientOptions(row.client)};
         observation.mark("before.handshake");
         if (!client.connect())
@@ -495,6 +546,10 @@ namespace remoted::test::wire
             detail::probePersistence(observation, client, mode, row.followUp);
         }
         detail::finish(observation, client, started);
+        if (row.forwards)
+        {
+            detail::noteForwarded(observation, harness, row.forwards->service, forwardedBefore);
+        }
         return observation;
     }
 
@@ -713,6 +768,13 @@ namespace remoted::test::wire
             return post("/stateless", {{"protocol-version", "1"}}, statelessBody(900));
         }
 
+        /// The same request on @p route without its credential: the route's target, a valid body (ordinal
+        /// 2, so a forwarded one is told apart) and the version header, no Authorization.
+        inline std::string unauthenticatedOn(const BearerRoute& route)
+        {
+            return post(route.target, {{"protocol-version", "1"}}, route.body(2));
+        }
+
         inline std::function<std::string(AgentListenerHarness&)>
         expectHttp(std::function<bool(const remoted::http::HttpServerConfig&)> holds, std::string what)
         {
@@ -796,6 +858,13 @@ namespace remoted::test::wire
                     windowReservationFrame(),
                     statefulUndeclaredFrame(),
                     statefulSingleSegmentFrame()};
+        }
+
+        /// What a served request of agent A carrying @p frame must make @p service receive at @p target:
+        /// one request with the plain text the frame was made from.
+        inline ExpectedForward decodedTo(ForwardService service, std::string target, const FrameSpec& frame)
+        {
+            return {service, std::move(target), agentA().canonical, frame.plain};
         }
 
         inline std::string zstdStateless(const TestAgent& agent, const FrameSpec& frame, Headers extra = {})
@@ -1388,8 +1457,17 @@ namespace remoted::test::wire
                     detail::finish(observation, *clients.front(), started);
                     return {observation};
                 }
+                // The silence above is checked connection by connection; what closes the gap between
+                // those checks and the release is the pool route itself: none of its handlers may have
+                // been entered before the blocked worker was let go.
+                if (const auto early = harness->releaseBlocked(); early != 0)
+                {
+                    observation.failure = "pool.entered.before.release: " + std::to_string(early) +
+                                          " /test/pool handler(s) ran while the worker was blocked";
+                    detail::finish(observation, *clients.front(), started);
+                    return {observation};
+                }
                 observation.mark("silence.while.blocked");
-                harness->releaseBlocked();
                 observation.kind = OutcomeKind::Response;
                 for (auto& client : clients)
                 {
@@ -1439,7 +1517,11 @@ namespace remoted::test::wire
                     ++refused;
                 }
                 observation.mark("refused=" + std::to_string(refused));
-                harness->releaseBlocked();
+                if (const auto early = harness->releaseBlocked(); early != 0 && observation.failure.empty())
+                {
+                    observation.failure = "pool.entered.before.release: " + std::to_string(early) +
+                                          " /test/pool handler(s) ran while the worker was blocked";
+                }
                 std::size_t servedCount = 0;
                 for (std::size_t i = 0; i < clients.size() && observation.failure.empty(); ++i)
                 {
@@ -2604,6 +2686,18 @@ namespace remoted::test::wire
                     row("G5.zstd_undeclared_size",
                         "a zstd frame without a declared size (64 KiB window)",
                         coded("zstd", [] { return makeFrame(statelessUndeclaredFrame()); }))};
+                // The accepted frames reach the engine decoded: the plain text each frame was made from.
+                for (auto& r : rows)
+                {
+                    if (r.id == "G5.zstd_declared_size")
+                    {
+                        r.forwards = decodedTo(ForwardService::Engine, "/events/enriched", statelessDeclaredFrame());
+                    }
+                    else if (r.id == "G5.zstd_undeclared_size")
+                    {
+                        r.forwards = decodedTo(ForwardService::Engine, "/events/enriched", statelessUndeclaredFrame());
+                    }
+                }
                 {
                     auto over = row("G5.zstd_over_cap",
                                     "a zstd frame decoding to 1 MiB + 1 with the decoded cap at 1 MiB",
@@ -2635,6 +2729,10 @@ namespace remoted::test::wire
                                                                                : " alone"),
                         [] { return one(zstdStateless(agentA(), windowReservationFrame())); });
                     r.configure = reservation;
+                    if (std::string(id) == "G5.window_reservation.control")
+                    {
+                        r.forwards = decodedTo(ForwardService::Engine, "/events/enriched", windowReservationFrame());
+                    }
                     r.precondition = "maxBodySize 256 KiB, budget 448 KiB";
                     r.checkPrecondition =
                         expectHttp([](const remoted::http::HttpServerConfig& c)
@@ -2671,6 +2769,7 @@ namespace remoted::test::wire
                 auto alone = row("G6.stateful_alone",
                                  "/stateful, a 64 KiB-window frame decoding to 524 288 B, alone",
                                  stateful(statefulUndeclaredFrame()));
+                alone.forwards = decodedTo(ForwardService::InventorySync, "/stateful", statefulUndeclaredFrame());
                 auto held = row("G6.stateful_with_held_stateless",
                                 "the same while a /stateless of A is held by the engine",
                                 stateful(statefulUndeclaredFrame()));
@@ -2739,9 +2838,11 @@ namespace remoted::test::wire
                 {
                     auto r = row("G8." + route.name,
                                  "a minimal valid POST " + route.target +
-                                     ", then one without credentials on the same connection",
+                                     ", then the same route without credentials on the same connection",
                                  [route] { return one(agentRequest(agentA(), route.target, route.body(1))); });
-                    r.followUp = unauthenticatedStateless();
+                    // The credential of the first request must not carry over to the next one on the
+                    // connection: the same route, a valid body and the version header, no Authorization.
+                    r.followUp = unauthenticatedOn(route);
                     if (route.name == "config")
                     {
                         r.prepare = [](AgentListenerHarness& harness)
@@ -2931,7 +3032,10 @@ namespace remoted::test::wire
             return; // already reported by assertSubrow
         }
 
-        // Milestones, in order; and every milestone the table declares for the sub-row among them.
+        // Milestones, in order; and, under the common frozen row, every milestone the table declares for
+        // the sub-row among them. A profile's exception carries the one ordered list that applies under
+        // that backend (its script may take another branch, with other milestones), so the sub-row's
+        // declaration is not required on top of it.
         std::vector<std::string> names;
         for (const auto& milestone : observation.milestones)
         {
@@ -2941,8 +3045,11 @@ namespace remoted::test::wire
             << where << " field=milestones: " << joinedNames(names) << ", expected " << joinedNames(f.milestones)
             << "\n"
             << observation.summary();
+        // frozenFor() picks the exception whenever the profile names the sub-row.
+        const bool fromException = profile.exceptions.count(row.id) == 1;
+        const std::vector<std::string> noDeclared;
         auto next = names.begin();
-        for (const auto& declared : row.milestones)
+        for (const auto& declared : fromException ? noDeclared : row.milestones)
         {
             if (std::find(f.optionalMilestones.begin(), f.optionalMilestones.end(), declared) !=
                     f.optionalMilestones.end() &&
@@ -3059,6 +3166,30 @@ namespace remoted::test::wire
             ASSERT_TRUE(lower && upper && end) << where << " field=milestones (deadline marks)";
             EXPECT_GE(millisBetween(*lower, *end), 1000) << where << " field=deadline lower bound";
             EXPECT_LE(millisBetween(*upper, *end), 3500) << where << " field=deadline upper bound";
+        }
+
+        // A served request that must reach a service: exactly one arrival, at its target, under the agent,
+        // with the plain text the agent coded (so a decoder that corrupts the bytes fails here even when
+        // the byte accounting holds).
+        if (row.forwards)
+        {
+            const auto field = std::string(" field=forwarded(") +
+                               (row.forwards->service == ForwardService::Engine ? "engine" : "inventory sync") + ")";
+            ASSERT_TRUE(observation.forwarded.has_value()) << where << field << " not recorded";
+            const auto& forwarded = *observation.forwarded;
+            ASSERT_EQ(forwarded.size(), 1U) << where << field << " arrivals";
+            const auto& request = forwarded.front();
+            EXPECT_EQ(request.target, row.forwards->target) << where << field << " target";
+            EXPECT_EQ(request.agentId, row.forwards->agentId) << where << field << " X-Wazuh-Agent-Id";
+            const auto plain = row.forwards->plain();
+            if (request.body != plain)
+            {
+                const auto common = static_cast<std::ptrdiff_t>(std::min(request.body.size(), plain.size()));
+                const auto mismatch = std::mismatch(request.body.begin(), request.body.begin() + common, plain.begin());
+                ADD_FAILURE() << where << field << " body: " << request.body.size() << " bytes, expected the "
+                              << plain.size() << " plain bytes of the frame; first difference at offset "
+                              << (mismatch.first - request.body.begin());
+            }
         }
 
         // A streamed body: identical to the frozen digest, length and chunks.

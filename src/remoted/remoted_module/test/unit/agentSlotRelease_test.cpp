@@ -21,98 +21,57 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <condition_variable>
 #include <memory>
-#include <mutex>
-#include <optional>
-#include <thread>
 
 using remoted::endpoints::AdmittedResponder;
 using remoted::endpoints::AgentRequestLimiter;
 
 namespace
 {
-    /// An inner responder whose send() reports that it was entered, looks at the agent's slot from
-    /// inside the call, and then blocks until the test lets it return.
-    class BlockingResponder final : public remoted::http::IHttpResponder
+    /// An inner responder that, from inside send(), records that it was entered and looks at the
+    /// agent's slot, then returns. The delivery is synchronous: once the outer send() has returned,
+    /// what was seen inside is final.
+    class RecordingResponder final : public remoted::http::IHttpResponder
     {
     public:
-        explicit BlockingResponder(std::shared_ptr<AgentRequestLimiter> limiter)
+        explicit RecordingResponder(std::shared_ptr<AgentRequestLimiter> limiter)
             : m_limiter {std::move(limiter)}
         {
         }
 
         void send(remoted::http::HttpResponse) override
         {
-            std::unique_lock<std::mutex> lock {m_mutex};
-            m_openInside = m_limiter->openRequests("001");
+            entered = true;
+            openInside = m_limiter->openRequests("001");
             // Taking the agent's slot from inside the delivery: refused while the decorator still holds it.
             auto attempt = m_limiter->tryAcquire("001");
-            m_acquiredInside = attempt.has_value();
+            acquiredInside = attempt.has_value();
             attempt.reset();
-            m_inside = true;
-            m_cv.notify_all();
-            m_cv.wait_for(lock, std::chrono::seconds {10}, [this] { return m_mayReturn; });
         }
 
-        bool awaitInside()
-        {
-            std::unique_lock<std::mutex> lock {m_mutex};
-            return m_cv.wait_for(lock, std::chrono::seconds {10}, [this] { return m_inside; });
-        }
-
-        void letReturn()
-        {
-            {
-                std::lock_guard<std::mutex> lock {m_mutex};
-                m_mayReturn = true;
-            }
-            m_cv.notify_all();
-        }
-
-        std::size_t openInside()
-        {
-            std::lock_guard<std::mutex> lock {m_mutex};
-            return m_openInside;
-        }
-
-        bool acquiredInside()
-        {
-            std::lock_guard<std::mutex> lock {m_mutex};
-            return m_acquiredInside;
-        }
+        bool entered {false};
+        std::size_t openInside {0};
+        bool acquiredInside {true};
 
     private:
         std::shared_ptr<AgentRequestLimiter> m_limiter;
-        std::mutex m_mutex;
-        std::condition_variable m_cv;
-        bool m_inside {false};
-        bool m_mayReturn {false};
-        std::size_t m_openInside {0};
-        bool m_acquiredInside {true};
     };
 } // namespace
 
 TEST(AgentSlotReleaseTest, TheSlotIsStillHeldInsideTheInnerSend)
 {
     const auto limiter = std::make_shared<AgentRequestLimiter>(1);
-    const auto inner = std::make_shared<BlockingResponder>(limiter);
+    const auto inner = std::make_shared<RecordingResponder>(limiter);
     auto slot = limiter->tryAcquire("001");
     ASSERT_TRUE(slot.has_value());
     const auto responder = std::make_shared<AdmittedResponder>(inner, std::move(*slot));
 
-    std::thread delivery {[responder] { responder->send(remoted::http::HttpResponse::json(200, "{}")); }};
-    const bool entered = inner->awaitInside();
+    responder->send(remoted::http::HttpResponse::json(200, "{}"));
 
-    // While the inner delivery is inside the call, the agent's cap is still taken.
-    EXPECT_TRUE(entered) << "the inner send() was never entered";
-    EXPECT_EQ(inner->openInside(), 1U) << "the slot was given back before the reply was delivered";
-    EXPECT_FALSE(inner->acquiredInside()) << "the agent's slot could be taken while its reply was being delivered";
-    EXPECT_EQ(limiter->openRequests("001"), 1U);
-
-    inner->letReturn();
-    delivery.join();
+    // While the inner delivery was inside the call, the agent's cap was still taken.
+    EXPECT_TRUE(inner->entered) << "the inner send() was never entered";
+    EXPECT_EQ(inner->openInside, 1U) << "the slot was given back before the reply was delivered";
+    EXPECT_FALSE(inner->acquiredInside) << "the agent's slot could be taken while its reply was being delivered";
 
     // Once it has returned, the slot is free.
     EXPECT_EQ(limiter->openRequests("001"), 0U);

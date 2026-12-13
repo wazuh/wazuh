@@ -477,6 +477,8 @@ namespace remoted::test::wire
             budget;
         std::size_t blocked {0};
         bool blockReleased {false};
+        /// /test/pool handlers entered while blockReleased was still false.
+        std::size_t poolEnteredBeforeRelease {0};
         bool shutdown {false};
         long anonymous {-1}; ///< Key for a held request without an ordinal (negative, decreasing).
     };
@@ -764,14 +766,22 @@ namespace remoted::test::wire
             return true;
         }
 
-        /// Lets every worker /test/block holds go on.
-        void releaseBlocked()
+        /**
+         * @brief Lets every worker /test/block holds go on.
+         *
+         * @return How many /test/pool handlers had been entered before the release, read under the
+         *         same lock that sets it: any at all ran while the blocked workers were held.
+         */
+        std::size_t releaseBlocked()
         {
+            std::size_t poolEnteredBeforeRelease = 0;
             {
                 std::lock_guard<std::mutex> lock {m_routes->mutex};
+                poolEnteredBeforeRelease = m_routes->poolEnteredBeforeRelease;
                 m_routes->blockReleased = true;
             }
             m_routes->cv.notify_all();
+            return poolEnteredBeforeRelease;
         }
 
         /// Releases every hold (test routes and services) when it goes out of scope. Declare it after
@@ -1182,8 +1192,18 @@ namespace remoted::test::wire
                 m_server->addRoute(
                     method,
                     kPoolRoute,
-                    [](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
-                    { responder->send(ordinalResponse(ordinalOf(request->target, request->body).value_or(0))); },
+                    [state](std::shared_ptr<const HttpRequest> request, std::shared_ptr<IHttpResponder> responder)
+                    {
+                        {
+                            // Entry is counted against the release of /test/block under its own lock.
+                            std::lock_guard<std::mutex> lock {state->mutex};
+                            if (!state->blockReleased)
+                            {
+                                ++state->poolEnteredBeforeRelease;
+                            }
+                        }
+                        responder->send(ordinalResponse(ordinalOf(request->target, request->body).value_or(0)));
+                    },
                     /*countAgainstBudget=*/false);
             }
         }

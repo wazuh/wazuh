@@ -113,6 +113,14 @@ namespace remoted::test::wire
         SteadyClock::time_point at {};
     };
 
+    /// One request a service behind the listener received while a sub-row ran.
+    struct ForwardedRequest
+    {
+        std::string target;
+        std::string agentId; ///< X-Wazuh-Agent-Id.
+        std::string body;
+    };
+
     /// Everything one sub-row produced on the wire. Raw: nothing here is asserted.
     struct Observation
     {
@@ -134,6 +142,9 @@ namespace remoted::test::wire
         /// The deadlines the harness's transport configuration ran the sub-row under.
         std::optional<std::size_t> readTimeoutSec;
         std::optional<std::size_t> requestTimeoutSec;
+        /// For a sub-row that names the service it forwards to: what that service received while the
+        /// sub-row ran, in arrival order.
+        std::optional<std::vector<ForwardedRequest>> forwarded;
 
         bool reached(const std::string& name) const
         {

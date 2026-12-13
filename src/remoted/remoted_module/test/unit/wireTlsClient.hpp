@@ -48,6 +48,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -260,6 +261,48 @@ namespace remoted::test::wire
             return h.find(n) != std::string::npos;
         }
 
+        /**
+         * @brief Parses a chunk-size token: one or more hexadecimal digits and nothing else, without
+         *        overflowing a size_t.
+         *
+         * @return false for an empty token, any other character, or a value that does not fit.
+         */
+        inline bool parseChunkSize(std::string_view token, std::size_t& size)
+        {
+            if (token.empty())
+            {
+                return false;
+            }
+            std::size_t value = 0;
+            for (const char c : token)
+            {
+                std::size_t digit = 0;
+                if (c >= '0' && c <= '9')
+                {
+                    digit = static_cast<std::size_t>(c - '0');
+                }
+                else if (c >= 'a' && c <= 'f')
+                {
+                    digit = static_cast<std::size_t>(c - 'a' + 10);
+                }
+                else if (c >= 'A' && c <= 'F')
+                {
+                    digit = static_cast<std::size_t>(c - 'A' + 10);
+                }
+                else
+                {
+                    return false;
+                }
+                if (value > (std::numeric_limits<std::size_t>::max() - digit) / 16)
+                {
+                    return false;
+                }
+                value = value * 16 + digit;
+            }
+            size = value;
+            return true;
+        }
+
         enum class ParseStatus
         {
             NeedMore,
@@ -338,12 +381,10 @@ namespace remoted::test::wire
                     {
                         sizeText = sizeText.substr(0, semicolon);
                     }
+                    // The whole token must be the size: a valid prefix followed by anything else is a
+                    // malformed response, not a size.
                     std::size_t chunkSize = 0;
-                    try
-                    {
-                        chunkSize = static_cast<std::size_t>(std::stoul(std::string(sizeText), nullptr, 16));
-                    }
-                    catch (const std::exception&)
+                    if (!parseChunkSize(sizeText, chunkSize))
                     {
                         return ParseStatus::Malformed;
                     }
@@ -368,7 +409,9 @@ namespace remoted::test::wire
                         break;
                     }
                     const auto dataStart = lineEnd + 2;
-                    if (dataStart + chunkSize + 2 > data.size())
+                    // dataStart <= data.size() here; compared by subtraction so a huge size cannot wrap.
+                    const auto available = data.size() - dataStart;
+                    if (chunkSize > available || available - chunkSize < 2)
                     {
                         return ParseStatus::NeedMore;
                     }
@@ -384,16 +427,15 @@ namespace remoted::test::wire
             else if (!lengths.empty())
             {
                 out.framing = Framing::ContentLength;
-                std::size_t length = 0;
-                try
-                {
-                    length = static_cast<std::size_t>(std::stoull(lengths.front()));
-                }
-                catch (const std::exception&)
+                // Decimal digits and nothing else: a value with a trailing character is not a length.
+                const std::string& lengthText = lengths.front();
+                if (lengthText.empty() || lengthText.size() > 18 ||
+                    lengthText.find_first_not_of("0123456789") != std::string::npos)
                 {
                     return ParseStatus::Malformed;
                 }
-                if (bodyStart + length > data.size())
+                const auto length = static_cast<std::size_t>(std::stoull(lengthText));
+                if (length > data.size() - bodyStart)
                 {
                     return ParseStatus::NeedMore;
                 }
@@ -591,11 +633,15 @@ namespace remoted::test::wire
          * A failure does not abort anything: the error is recorded for the write direction and the read
          * side keeps draining, so whatever the server answered before closing is still read.
          *
-         * @return true when every byte was accepted by the transport.
+         * @return true when every byte was accepted by the transport; false as well, at once, when an
+         *         earlier write is still pending (see writeRefusal()).
          */
         bool write(std::string_view bytes, Millis timeout = Millis {5000})
         {
-            beginWrite(std::string(bytes));
+            if (!beginWrite(std::string(bytes)))
+            {
+                return false;
+            }
             const auto deadline = SteadyClock::now() + timeout;
             runUntil([this] { return !m_writePending; }, deadline);
             return !m_writePending && !m_write.error;
@@ -618,23 +664,42 @@ namespace remoted::test::wire
          * @brief Starts writing @p bytes without waiting: the write advances whenever the client's
          *        io_context runs. Used to keep a write pending while the server stops reading.
          *
+         * A write still pending (one that timed out included) owns the outgoing buffer until its
+         * operation completes: a new one is refused without touching the buffer, its offset or any
+         * counter, and the cause is kept in writeRefusal().
+         *
          * @param repeat Write @p bytes this many times in a row (one buffer, many records).
+         * @return false when the write was refused.
          */
-        void beginWrite(std::string bytes, std::size_t repeat = 1)
+        [[nodiscard]] bool beginWrite(std::string bytes, std::size_t repeat = 1)
         {
+            if (m_writePending)
+            {
+                m_writeRefusal = "an earlier write is still pending (" + std::to_string(m_outgoingOffset) + " of " +
+                                 std::to_string(m_outgoing.size()) + " bytes of its current pass written)";
+                return false;
+            }
+            m_writeRefusal.clear();
             m_outgoing = std::move(bytes);
             m_outgoingRepeats = repeat;
             m_outgoingOffset = 0;
-            if (!m_writePending && !m_writeEnded && !m_outgoing.empty() && repeat > 0)
+            if (!m_writeEnded && !m_outgoing.empty() && repeat > 0)
             {
                 m_writePending = true;
                 writeNext();
             }
+            return true;
         }
 
         bool writePending() const
         {
             return m_writePending;
+        }
+
+        /// Why the last beginWrite() or write() was refused; empty when it was not.
+        const std::string& writeRefusal() const
+        {
+            return m_writeRefusal;
         }
 
         /// Bytes the transport has accepted from the client so far.
@@ -726,9 +791,16 @@ namespace remoted::test::wire
         /**
          * @brief Silence: no byte and no end of the transport during @p window, with the read still
          *        pending when it closes. Says nothing about what happens after the window.
+         *
+         * Bytes already received and not yet read are not silence: with any at entry this is false at
+         * once.
          */
         bool silentFor(Millis window)
         {
+            if (m_rx.size() != m_consumed)
+            {
+                return false;
+            }
             const auto before = m_rx.size();
             const bool endedBefore = m_readEnded;
             runUntil([&] { return m_rx.size() != before || m_readEnded; }, SteadyClock::now() + window);
@@ -1008,6 +1080,7 @@ namespace remoted::test::wire
         std::size_t m_outgoingOffset {0};
         bool m_writePending {false};
         bool m_writeEnded {false};
+        std::string m_writeRefusal;
 
         DirectionRecord m_read;
         DirectionRecord m_write;

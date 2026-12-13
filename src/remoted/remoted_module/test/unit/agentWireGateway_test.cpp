@@ -12,7 +12,8 @@
 // run through the shared reader and asserted against its frozen row (runAndAssertCase()). The expectations are literals
 // -- status line, header fields in order and spelling (Date by format and wall clock), framing, body, persistence,
 // milestones -- and they describe what the server does today, nothing more. The success rows also check what each
-// service behind the listener received.
+// service behind the listener received, and the served compressed rows that the service got the plain text the
+// agent coded.
 //
 // Persistence is asserted by the row, not by a timer: a row that persists sends its second request
 // at once and reads the whole response.
@@ -423,7 +424,9 @@ namespace
         std::vector<std::string> vdScan;
     };
 
-    /// G8: each service received the request its endpoint sends, and nothing else.
+    /// G8: each service received the request its endpoint sends, and nothing else. The traffic is taken
+    /// after the sub-row's second request -- the same route without a credential, answered 401 -- so
+    /// these exact counts also prove that request caused no second operation.
     const std::map<std::string, ExpectedTraffic>& expectedTraffic()
     {
         static const std::map<std::string, ExpectedTraffic> traffic = []
