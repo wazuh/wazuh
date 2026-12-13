@@ -48,7 +48,10 @@ packages (DEB and RPM) and `install.sh` convert the XML `wazuh-manager.conf` to 
    `/etc/wazuh-manager/wazuh-manager.yml` with the original's owner and mode, and renames the original to
    `wazuh-manager.conf.deprecated_backup`. That file is kept for reference; nothing reads it.
 3. **If the conversion fails**, no file changes and the manager is not started. The upgrade prints the
-   commands that finish the job once the problem is fixed.
+   commands that finish the job once the problem is fixed. On DEB, `dpkg --configure -a` starts the manager
+   again if it was running before the upgrade; the RPM and `install.sh` commands start nothing, so start it
+   yourself if it should be running. If you install another package instead of retrying, check the service
+   afterwards (`systemctl is-active wazuh-manager`) and start it if it should be running.
 
 The YAML holds only the options your file sets, in the same order, with every string in double quotes and
 booleans as `true`/`false`. The comments of the XML file are not carried over. The conversion reads its own
