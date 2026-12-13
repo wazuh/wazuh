@@ -164,6 +164,58 @@ def test_every_yaml_writer_carries_the_same_core_schema_loader_and_dumper():
     assert len(dumpers) == 1
 
 
+INIT = os.path.join(ROOT, '..', 'devContainer', 'e2e', 'init.sh')
+INIT_CONF = '# the operator\'s note\nremote:\n  legacy:\n    local_ip: "127.0.0.1"\n'
+
+
+def _init_conf_edit(tmp_path, validate_rc=0):
+    """init.sh's conf_edit() on its own (the script around it installs certificates and drives Docker), called as
+    init.sh calls it: behind `||`, so errexit is off inside the function."""
+    home = tmp_path / 'home'
+    log = fake_conf_cli.install(str(home), validate_rc=validate_rc)
+    conf = tmp_path / 'wazuh-manager.yml'
+    conf.write_text(INIT_CONF)
+    script = (f'set -euo pipefail; eval "$(sed -n \'/^function conf_edit() {{/,/^}}/p\' {INIT})"; '
+              f'CONF_PYTHON={sys.executable}; CONF_TOOL={home}/bin/wazuh-manager-conf; '
+              'rc=0; conf_edit "$CONF" "$EDIT" || rc=$?; echo "rc=$rc"')
+    result = subprocess.run(['bash', '-c', script],
+                            env=_env(CONF=str(conf), EDIT='doc["remote"]["legacy"]["local_ip"] = "0.0.0.0"'),
+                            capture_output=True, text=True, timeout=30)
+    return result, conf, open(log).read().splitlines() if os.path.exists(log) else []
+
+
+def test_init_conf_edit_publishes_a_validated_edit_and_keeps_the_original(tmp_path):
+    result, conf, calls = _init_conf_edit(tmp_path)
+
+    assert result.stdout == 'rc=0\n', result.stderr
+    assert yaml.safe_load(conf.read_text())['remote']['legacy']['local_ip'] == '0.0.0.0'
+    assert (tmp_path / 'wazuh-manager.yml.bak').read_text() == INIT_CONF
+    assert not (tmp_path / 'wazuh-manager.yml.new').exists()
+    assert calls == [f'-f {conf}.new validate']
+
+
+def test_init_conf_edit_leaves_the_file_alone_when_validation_refuses_the_edit(tmp_path):
+    result, conf, _ = _init_conf_edit(tmp_path, validate_rc=1)
+
+    assert result.stdout == 'rc=1\n'
+    assert 'does not validate' in result.stderr, result.stderr
+    assert conf.read_text() == INIT_CONF
+    assert not (tmp_path / 'wazuh-manager.yml.bak').exists()
+    assert not (tmp_path / 'wazuh-manager.yml.new').exists()
+
+
+def test_init_conf_edit_leaves_the_file_alone_when_the_backup_cannot_be_written(tmp_path):
+    """The comments of the file live only in the backup, so an edit that cannot keep one is not published."""
+    (tmp_path / 'wazuh-manager.yml.bak').symlink_to(tmp_path / 'missing' / 'wazuh-manager.yml.bak')
+
+    result, conf, _ = _init_conf_edit(tmp_path)
+
+    assert result.stdout == 'rc=1\n'
+    assert 'could not keep the original' in result.stderr, result.stderr
+    assert conf.read_text() == INIT_CONF
+    assert not (tmp_path / 'wazuh-manager.yml.new').exists()
+
+
 def _prepare_mint(tmp_path, values):
     """prepare_manager.sh up to the mint, with no certificate on disk: it stops naming the listener certificate it
     resolved, before anything is minted."""
