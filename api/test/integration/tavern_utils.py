@@ -57,6 +57,17 @@ def test_raw_configuration_masks_the_cluster_key(response, secret, mask='*****')
     assert document['cluster']['key'] == mask, f"cluster.key is {document['cluster']['key']!r}, not the mask"
 
 
+def test_raw_configuration_shows_the_cluster_key(response, secret):
+    """The raw manager configuration (YAML text) served to a caller with cluster:read_secrets: the cluster key is the
+    node's own, in clear.
+
+    :param response: Request response
+    :param secret: The node's cluster key
+    """
+    document = yaml.safe_load(response.text)
+    assert document['cluster']['key'] == secret, 'the raw configuration does not carry the cluster key in clear'
+
+
 def test_token_raw_format(response):
     """
     :param response: Request response

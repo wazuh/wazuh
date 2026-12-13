@@ -545,6 +545,11 @@ stages:
       status_code: 200
       headers:
         content-type: application/yaml
+      verify_response_with:
+        # The administrator holds cluster:read_secrets
+        - function: tavern_utils:test_raw_configuration_shows_the_cluster_key
+          extra_kwargs:
+            secret: "9d273b53510fef702b54a92e9cffc82e"
 
   - name: Request (worker)
     request:

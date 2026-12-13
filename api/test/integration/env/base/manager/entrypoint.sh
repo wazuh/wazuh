@@ -3,6 +3,9 @@
 # The manager configuration directory is fixed, outside the installation home.
 CONF_DIR=/etc/wazuh-manager
 
+# A failure below is recorded here, where the test session reads it and stops with its text.
+rm -f /entrypoint_error
+
 # Copy a fixture tree laid out like the installed manager: its etc/ is the configuration directory, the
 # rest goes under the installation home.
 copy_manager_tree() {
@@ -36,8 +39,10 @@ remote:
   legacy:
     local_ip: "0.0.0.0"
 EOF
-/var/wazuh-manager/framework/python/bin/python3 /tools/merge_manager_conf.py $CONF_DIR/wazuh-manager.yml \
-  /tmp_volume/configuration_files/*.yml $NODE_FRAGMENT
+if ! /var/wazuh-manager/framework/python/bin/python3 /tools/merge_manager_conf.py $CONF_DIR/wazuh-manager.yml \
+    /tmp_volume/configuration_files/*.yml $NODE_FRAGMENT; then
+  echo "Could not merge the test configuration into $CONF_DIR/wazuh-manager.yml" > /entrypoint_error
+fi
 
 sed -i "s:validate_responses=False:validate_responses=True:g" /var/wazuh-manager/api/scripts/wazuh_manager_apid.py
 
@@ -81,7 +86,6 @@ if [ "$3" == "master" ]; then
   done
 
   exit_flag=0
-  [ -e /entrypoint_error ] && rm -f /entrypoint_error
   # Wait until Wazuh API is ready
   elapsed_time=0
   while [[ $(grep -c 'Listening on' /var/wazuh-manager/logs/api.log)  -eq 0 ]] && [[ $exit_flag -eq 0 ]]
