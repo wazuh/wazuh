@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <map>
 #include <set>
 #include <string>
@@ -61,16 +62,18 @@ namespace
      *        does not name, and every expected case registered, run and passed. Its findings are
      *        failures of the run; the pairs go to the XML report as properties keyed by profile and ID.
      *
-     * It acts only when the filter is the default `*`: any other filter -- a negative one, or one set
-     * through GTEST_FILTER -- turns it off. With --gtest_repeat it judges each iteration on its own:
-     * the record is emptied when an iteration starts (RecordPerIteration).
+     * It acts only when the filter is the default `*` and the run is not sharded: any other filter -- a
+     * negative one, or one set through GTEST_FILTER -- turns it off, and so does GTEST_TOTAL_SHARDS
+     * above 1 (each shard runs only part of the cases under the same filter). With --gtest_repeat it
+     * judges each iteration on its own: the record is emptied when an iteration starts
+     * (RecordPerIteration).
      */
     class WireManifestEnvironment final : public ::testing::Environment
     {
     public:
         void TearDown() override
         {
-            if (::testing::GTEST_FLAG(filter) != "*")
+            if (::testing::GTEST_FLAG(filter) != "*" || sharded())
             {
                 return;
             }
@@ -146,6 +149,18 @@ namespace
                 }
             }
             EXPECT_TRUE(notPassed.empty()) << "expected case(s) without a passing run:" << joined(notPassed);
+        }
+
+    private:
+        /// GoogleTest's own rule: sharding is on when GTEST_TOTAL_SHARDS is set to more than 1.
+        static bool sharded()
+        {
+            const char* total = std::getenv("GTEST_TOTAL_SHARDS");
+            if (total == nullptr || *total == '\0')
+            {
+                return false;
+            }
+            return std::strtol(total, nullptr, 10) != 1;
         }
     };
 

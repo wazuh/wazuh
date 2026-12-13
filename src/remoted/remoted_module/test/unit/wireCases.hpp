@@ -23,7 +23,7 @@
 // every sub-row against its frozen row (the profile's exception, or the common literal).
 
 #include "agentListenerHarness.hpp"
-#include "http_server/httpServerFactory.hpp"
+#include "http_server/RestinioHttpServer.hpp"
 #include "wireRow.hpp"
 #include "wireTlsClient.hpp"
 #include "zstdTestHelper.hpp"
@@ -54,7 +54,8 @@
 
 namespace remoted::test::wire
 {
-    /// The reference backend: the transport makeHttpServer() builds today.
+    /// The reference backend, built explicitly: it stays the same transport when the default factory
+    /// switches to another one.
     inline const BackendProfile& restinioProfile()
     {
         static const BackendProfile profile = []
@@ -63,7 +64,8 @@ namespace remoted::test::wire
             p.name = "Restinio";
             p.factory = []
             {
-                return std::shared_ptr<remoted::http::IHttpServer>(remoted::http::makeHttpServer());
+                return std::shared_ptr<remoted::http::IHttpServer>(
+                    std::make_shared<remoted::http::RestinioHttpServer>());
             };
             p.closeAfterResponse = EndCause::Truncated;
             p.closeWithoutResponse = EndCause::Truncated;
@@ -907,25 +909,54 @@ namespace remoted::test::wire
                    response.body == R"({"error":"Service unavailable","code":503})";
         }
 
-        /// A sub-row's plain run, re-tried only while the answer is the slot's 503
-        /// (the slot of an answered request is released just after its response is handed over).
-        /// Marks `attempts=<n>`.
-        inline Observation runRetryingOnSlot503(AgentListenerHarness& harness, const Subrow& row, PersistenceMode mode)
+        /**
+         * @brief A sub-row's plain run, once, after the per-agent limiter has no slot taken (the slot of
+         *        an answered request is released just after its response is handed over, so the wait
+         *        is on the limiter, not on the wire). Marks `attempts=1`.
+         *
+         * The probe's ordinal must then have reached the engine exactly once: a request processed
+         * twice downstream fails here even when its answer matches.
+         */
+        inline Observation
+        runOnceAfterSlotRelease(AgentListenerHarness& harness, const Subrow& row, PersistenceMode mode)
         {
-            const auto deadline = SteadyClock::now() + Millis {3000};
-            int attempts = 0;
-            while (true)
+            if (!harness.awaitAgentSlotsReleased(Millis {3000}))
             {
-                ++attempts;
-                auto observation = runSubrow(harness, row, mode);
-                const bool slot503 = observation.kind == OutcomeKind::Response && !observation.responses.empty() &&
-                                     isSlot503(observation.responses.front().wire);
-                if (!slot503 || SteadyClock::now() >= deadline)
+                return detail::failed(row.id,
+                                      "the per-agent limiter still had " +
+                                          std::to_string(harness.agentLimiter().trackedAgents()) +
+                                          " agent(s) with a slot taken after 3 s");
+            }
+            std::optional<long> ordinal;
+            try
+            {
+                const auto pieces = row.request();
+                ordinal = pieces.empty() ? std::nullopt : ordinalOf(std::string {}, pieces.front());
+            }
+            catch (const std::exception& e)
+            {
+                return detail::failed(row.id, std::string("generation: ") + e.what());
+            }
+            if (!ordinal)
+            {
+                return detail::failed(row.id, "the probe carries no ordinal");
+            }
+            auto observation = runSubrow(harness, row, mode);
+            observation.mark("attempts=1");
+            if (observation.failure.empty())
+            {
+                const auto requests = harness.engine().requests();
+                const auto arrivals =
+                    std::count_if(requests.begin(),
+                                  requests.end(),
+                                  [&](const RecordedRequest& request) { return request.ordinal == ordinal; });
+                if (arrivals != 1)
                 {
-                    observation.mark("attempts=" + std::to_string(attempts));
-                    return observation;
+                    observation.failure = "the probe's ordinal " + std::to_string(*ordinal) + " reached the engine " +
+                                          std::to_string(arrivals) + " time(s), expected exactly once";
                 }
             }
+            return observation;
         }
 
         /**
@@ -1557,8 +1588,8 @@ namespace remoted::test::wire
         }
 
         /// Holds a /stateless of agent A (ordinal @p ordinal) in the engine, the request re-sent on a new
-        /// connection while the answer is the slot's 503 (as runRetryingOnSlot503(): the
-        /// slot of A's previous request is released just after its response is handed over). Null when
+        /// connection while the answer is the slot's 503 (the slot of A's previous request is released
+        /// just after its response is handed over). Null when
         /// it was never held.
         inline std::unique_ptr<WireTlsClient> holdAgentA(AgentListenerHarness& harness, long ordinal)
         {
@@ -1740,7 +1771,7 @@ namespace remoted::test::wire
                 holder->readResponse(Millis {5000});
             }
             const auto* released = "G7.slot_probe.released";
-            out.push_back(runRetryingOnSlot503(*harness, wireCase.subrow(released), modeOf(released)));
+            out.push_back(runOnceAfterSlotRelease(*harness, wireCase.subrow(released), modeOf(released)));
             return out;
         }
 
@@ -1898,13 +1929,26 @@ namespace remoted::test::wire
                     upload.mark("service.held.ordinal=" + std::to_string(requests.empty() || !requests.back().ordinal
                                                                              ? -1
                                                                              : *requests.back().ordinal));
+                    // Connection 1 must still be waiting for its body, unanswered, while connection 2 is
+                    // held: a backend that took the slot at connection 2's head first would refuse
+                    // connection 1 here, before its body, with the same 503 it gets afterwards.
+                    const bool waiting = connection1->silentFor(Millis {300});
                     const auto sentAt = WallClock::now();
-                    if (connection1->write(body1))
+                    if (!waiting)
                     {
-                        upload.mark("upload.body.sent");
+                        upload.failure = "connection 1 was answered or ended before its body was sent, with connection "
+                                         "2 held (unread '" +
+                                         connection1->unread() + "', end=" + toString(connection1->endCause()) + ")";
                     }
-                    upload.kind = OutcomeKind::Response;
-                    detail::readOne(upload, *connection1, Millis {4000}, sentAt);
+                    else
+                    {
+                        if (connection1->write(body1))
+                        {
+                            upload.mark("upload.body.sent");
+                        }
+                        upload.kind = OutcomeKind::Response;
+                        detail::readOne(upload, *connection1, Millis {4000}, sentAt);
+                    }
                     harness->engine().releaseWhere(agentAHeld());
                     second.kind = OutcomeKind::Response;
                     detail::readOne(second, *connection2, Millis {5000}, sentAt);
@@ -1953,7 +1997,7 @@ namespace remoted::test::wire
             out.push_back(std::move(upload));
             out.push_back(std::move(second));
             const auto* probe = "G11.probe_after_release";
-            out.push_back(runRetryingOnSlot503(*harness, wireCase.subrow(probe), modeOf(probe)));
+            out.push_back(runOnceAfterSlotRelease(*harness, wireCase.subrow(probe), modeOf(probe)));
             return out;
         }
     } // namespace scripts
@@ -2470,6 +2514,34 @@ namespace remoted::test::wire
                         return one(post("/stateless", headers, makeFrame(statelessDeclaredFrame())));
                     };
                 };
+                // The batch split in two nonempty data chunks, the cut inside its event line: the engine
+                // must receive the two joined, byte for byte, in one request.
+                auto chunkedStateless =
+                    row("T15.chunked_stateless",
+                        "a valid POST /stateless with Transfer-Encoding: chunked, the batch in "
+                        "two data chunks",
+                        []
+                        {
+                            Headers headers = agentHeaders(agentA());
+                            headers.emplace_back("Transfer-Encoding", "chunked");
+                            const auto body = statelessBody(1);
+                            const auto cut = body.size() - 8;
+                            const auto chunk = [](const std::string& data)
+                            {
+                                char size[16];
+                                std::snprintf(size, sizeof(size), "%zx", data.size());
+                                return std::string(size) + "\r\n" + data + "\r\n";
+                            };
+                            RequestSpec spec {"POST",
+                                              "/stateless",
+                                              "HTTP/1.1",
+                                              headers,
+                                              chunk(body.substr(0, cut)) + chunk(body.substr(cut)) + "0\r\n\r\n",
+                                              "-"};
+                            return one(renderRequest(spec));
+                        });
+                chunkedStateless.forwards = ExpectedForward {
+                    ForwardService::Engine, "/events/enriched", agentA().canonical, [] { return statelessBody(1); }};
                 cases.push_back({"T15",
                                  suite,
                                  "RepeatedAndChunkedFraming",
@@ -2485,23 +2557,7 @@ namespace remoted::test::wire
                                   row("T15.content_encoding_repeated.gzip_first",
                                       "Content-Encoding gzip, then zstd; a zstd body",
                                       encoded("gzip", "zstd")),
-                                  row("T15.chunked_stateless",
-                                      "a valid POST /stateless with Transfer-Encoding: chunked",
-                                      []
-                                      {
-                                          Headers headers = agentHeaders(agentA());
-                                          headers.emplace_back("Transfer-Encoding", "chunked");
-                                          const auto body = statelessBody(1);
-                                          char size[16];
-                                          std::snprintf(size, sizeof(size), "%zx", body.size());
-                                          RequestSpec spec {"POST",
-                                                            "/stateless",
-                                                            "HTTP/1.1",
-                                                            headers,
-                                                            std::string(size) + "\r\n" + body + "\r\n0\r\n\r\n",
-                                                            "-"};
-                                          return one(renderRequest(spec));
-                                      })},
+                                  chunkedStateless},
                                  {}});
             }
 

@@ -588,6 +588,28 @@ namespace remoted::test::wire
                 }
             }
 
+            // The head byte for byte: the fields above are compared without the whitespace around each
+            // value, so the raw head must also equal the expected one serialized (status line, every
+            // field as `Name: value` in order, the blank line). Only Date's value is taken from the
+            // response, as it is validated above.
+            {
+                std::string serialized = expected.statusLine + "\r\n";
+                for (std::size_t i = 0; i < expected.headers.size(); ++i)
+                {
+                    const auto& header = expected.headers[i];
+                    const bool observedDate =
+                        header.imfDate && i < wire.headers.size() && wire.headers[i].first == header.name;
+                    serialized += header.name + ": " +
+                                  (header.imfDate ? (observedDate ? wire.headers[i].second : std::string("<Date>"))
+                                                  : header.value) +
+                                  "\r\n";
+                }
+                serialized += "\r\n";
+                const auto headEnd = wire.raw.find("\r\n\r\n");
+                const auto head = headEnd == std::string::npos ? wire.raw : wire.raw.substr(0, headEnd + 4);
+                EXPECT_EQ(head, serialized) << where << " field=raw-head";
+            }
+
             if (!expected.encodingOffered)
             {
                 EXPECT_TRUE(wire.values("Content-Encoding").empty())

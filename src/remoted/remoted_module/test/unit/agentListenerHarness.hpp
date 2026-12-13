@@ -513,14 +513,18 @@ namespace remoted::test::wire
 
     /**
      * @brief The module configuration every sub-row starts from: production defaults (a zeroed
-     *        struct) plus the forced deviations -- the certificates of the shared PKI, the cluster and
-     *        manager version /control needs -- and the two switches a zeroed struct would turn OFF but
-     *        remoted always resolves ON (request and response content coding).
+     *        struct) plus the forced deviations -- the loopback bind address, the certificates of the
+     *        shared PKI, the cluster and manager version /control needs -- and the two switches a
+     *        zeroed struct would turn OFF but remoted always resolves ON (request and response content
+     *        coding).
      */
     inline remoted_module_config_t baseModuleConfig()
     {
         const auto& pki = sharedWirePki();
         remoted_module_config_t config {};
+        // Forced deviation: the bind address (the default listens on every interface; the test
+        // listener, with its control routes, is reachable from this host only).
+        std::snprintf(config.bind_address, sizeof(config.bind_address), "%s", "127.0.0.1");
         // Forced deviation: certificates (the facade reads /etc/wazuh-manager/certs/...).
         std::snprintf(config.certificate_path, sizeof(config.certificate_path), "%s", pki.serverCertPath.c_str());
         std::snprintf(config.private_key_path, sizeof(config.private_key_path), "%s", pki.serverKeyPath.c_str());
@@ -671,6 +675,32 @@ namespace remoted::test::wire
         std::size_t maxRequestsPerAgent() const
         {
             return m_maxRequestsPerAgent;
+        }
+
+        /// The per-agent limiter the gateway admits through, for its read-only accessors.
+        const remoted::endpoints::AgentRequestLimiter& agentLimiter() const
+        {
+            return *m_agentLimiter;
+        }
+
+        /**
+         * @brief Waits until no agent holds a slot of the per-agent limiter, at most @p timeout.
+         *
+         * The limiter offers no notification, so its read-only count is polled against the deadline,
+         * yielding between reads: the wait ends as soon as the count reaches zero.
+         */
+        bool awaitAgentSlotsReleased(Millis timeout) const
+        {
+            const auto deadline = SteadyClock::now() + timeout;
+            while (m_agentLimiter->trackedAgents() != 0)
+            {
+                if (SteadyClock::now() >= deadline)
+                {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            return true;
         }
 
         FakeHttpService& engine()
@@ -969,11 +999,11 @@ namespace remoted::test::wire
             m_httpConfig.agentByteShare = agentByteShare;
             m_agentByteShare = agentByteShare;
             m_maxRequestsPerAgent = maxRequestsPerAgent;
-            m_gateway = std::make_unique<remoted::endpoints::AuthGateway>(
-                authConfig,
-                m_keystore,
-                bodyDecoder,
-                std::make_shared<remoted::endpoints::AgentRequestLimiter>(maxRequestsPerAgent, agentByteShare));
+            // Kept by the harness as well, for its read-only accessors (the facade does not keep it).
+            m_agentLimiter =
+                std::make_shared<remoted::endpoints::AgentRequestLimiter>(maxRequestsPerAgent, agentByteShare);
+            m_gateway =
+                std::make_unique<remoted::endpoints::AuthGateway>(authConfig, m_keystore, bodyDecoder, m_agentLimiter);
             const auto statefulBodyDecoder = std::make_shared<const remoted::decoding::BodyDecoder>(
                 *m_server, m_config.http_content_encoding_enabled, agentByteShare);
 
@@ -1126,7 +1156,12 @@ namespace remoted::test::wire
 
             // POST /enroll: added by its scenarios.
 
-            addTestRoutes();
+            // The control routes only on a loopback listener: a sub-row that binds a wider address
+            // (the dual-stack one) gets the facade's routes alone.
+            if (m_httpConfig.bindAddress == "127.0.0.1" || m_httpConfig.bindAddress == "::1")
+            {
+                addTestRoutes();
+            }
         }
 
         /// The test-only routes. Never part of the facade's route map.
@@ -1299,6 +1334,7 @@ namespace remoted::test::wire
 
         std::shared_ptr<remoted::http::IHttpServer> m_server;
         std::shared_ptr<remoted::auth::IAgentKeystore> m_keystore;
+        std::shared_ptr<remoted::endpoints::AgentRequestLimiter> m_agentLimiter;
         std::unique_ptr<remoted::endpoints::AuthGateway> m_gateway;
         std::shared_ptr<remoted::downstream::DeferredWorkLimiter> m_deferredLimiter;
         std::shared_ptr<remoted::downstream::AsioUdsHttpClient> m_downstreamClient;
