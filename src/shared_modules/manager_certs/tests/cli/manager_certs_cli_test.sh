@@ -186,6 +186,18 @@ else
     fail cli_unreadable_config_exits_two "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
+# A 5.0 installation that was never converted has only wazuh-manager.conf: the missing wazuh-manager.yml
+# names the command that converts it, as the configuration loader does for every other reader.
+mkdir -p "$TMP/legacy"
+: > "$TMP/legacy/wazuh-manager.conf"
+rc=$(run "$CLI" -f "$TMP/legacy/wazuh-manager.yml" inspect)
+if [ "$rc" = 2 ] && grep -qF "$TMP/legacy/wazuh-manager.conf is the previous version's configuration" "$TMP/err" \
+    && grep -qF -- "-f $TMP/legacy/wazuh-manager.conf migrate-to-yml --replace" "$TMP/err"; then
+    pass cli_missing_config_names_the_conversion
+else
+    fail cli_missing_config_names_the_conversion "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
 # A minimal, schema-valid configuration (cluster.key + indexer.hosts are the two fields with no
 # usable default -- manager_config/tests/vectors/valid/minimal-valid.conf's own comment) with a
 # REAL leaf (so a leaf-reading bug could not accidentally satisfy this test too — objection #9) and
