@@ -1660,6 +1660,7 @@ stages:
           failed_items:
             - error:
                 code: 1130
+                message: !re_search "/auth/use_password: "
               id:
                 - 'worker1'
           total_affected_items: 0
@@ -1735,7 +1736,7 @@ stages:
       url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
       method: PUT
       timeout: 15
-      data: "cluster:\n  name: \"wazuh\"\n  name: \"other\"\n"
+      data: "{duplicate_key_wazuh_conf:s}"
       headers:
         Authorization: "Bearer {test_login_token}"
         content-type: application/yaml
@@ -1748,6 +1749,7 @@ stages:
           failed_items:
             - error:
                 code: 1130
+                message: !re_search "/cluster/name: duplicate key 'name'"
               id:
                 - 'worker1'
           total_affected_items: 0

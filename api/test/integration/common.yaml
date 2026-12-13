@@ -245,9 +245,73 @@ variables:
         certificate_authorities:
           - "/etc/wazuh-manager/certs/indexer-ca.pem"
 
+  # valid_wazuh_conf with auth.use_password set to a string: valid YAML whose only schema violation is that boolean
   invalid_wazuh_conf: |
-    # Valid YAML that violates the schema: use_password is a boolean (1130 at /auth/use_password)
+    # /etc/wazuh-manager/wazuh-manager.yml of worker1 (1130 at /auth/use_password)
     auth:
       use_password: "maybe"
+    global:
+      agents_disconnection_time: "20s"
+    logging:
+      log_format:
+        - "plain"
+    remote:
+      legacy:
+        enabled: true
+        port: 1514
+        protocol:
+          - "tcp"
+        local_ip: "0.0.0.0"
+    vulnerability-detection:
+      enabled: false
+      feed-update-interval: "60m"
     cluster:
+      name: "wazuh"
+      node_name: "worker1"
+      node_type: "worker"
       key: "9d273b53510fef702b54a92e9cffc82e"
+      port: 1516
+      bind_addr: "0.0.0.0"
+      nodes:
+        - "wazuh-master"
+    indexer:
+      hosts:
+        - "https://127.0.0.1:9200"
+      ssl:
+        certificate_authorities:
+          - "/etc/wazuh-manager/certs/indexer-ca.pem"
+
+  # valid_wazuh_conf with cluster.name given twice: refused for the duplicate key alone
+  duplicate_key_wazuh_conf: |
+    # /etc/wazuh-manager/wazuh-manager.yml of worker1 (1130 at /cluster/name: duplicate key)
+    global:
+      agents_disconnection_time: "20s"
+    logging:
+      log_format:
+        - "plain"
+    remote:
+      legacy:
+        enabled: true
+        port: 1514
+        protocol:
+          - "tcp"
+        local_ip: "0.0.0.0"
+    vulnerability-detection:
+      enabled: false
+      feed-update-interval: "60m"
+    cluster:
+      name: "wazuh"
+      name: "other"
+      node_name: "worker1"
+      node_type: "worker"
+      key: "9d273b53510fef702b54a92e9cffc82e"
+      port: 1516
+      bind_addr: "0.0.0.0"
+      nodes:
+        - "wazuh-master"
+    indexer:
+      hosts:
+        - "https://127.0.0.1:9200"
+      ssl:
+        certificate_authorities:
+          - "/etc/wazuh-manager/certs/indexer-ca.pem"
