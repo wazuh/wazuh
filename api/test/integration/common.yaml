@@ -315,3 +315,108 @@ variables:
       ssl:
         certificate_authorities:
           - "/etc/wazuh-manager/certs/indexer-ca.pem"
+
+  # valid_wazuh_conf with auth.use_password: yes, a string in YAML 1.2, not a boolean
+  yes_boolean_wazuh_conf: |
+    # /etc/wazuh-manager/wazuh-manager.yml of worker1 (1130 at /auth/use_password)
+    global:
+      agents_disconnection_time: "20s"
+    logging:
+      log_format:
+        - "plain"
+    remote:
+      legacy:
+        enabled: true
+        port: 1514
+        protocol:
+          - "tcp"
+        local_ip: "0.0.0.0"
+    vulnerability-detection:
+      enabled: false
+      feed-update-interval: "60m"
+    auth:
+      use_password: yes
+    cluster:
+      name: "wazuh"
+      node_name: "worker1"
+      node_type: "worker"
+      key: "9d273b53510fef702b54a92e9cffc82e"
+      port: 1516
+      bind_addr: "0.0.0.0"
+      nodes:
+        - "wazuh-master"
+    indexer:
+      hosts:
+        - "https://127.0.0.1:9200"
+      ssl:
+        certificate_authorities:
+          - "/etc/wazuh-manager/certs/indexer-ca.pem"
+
+  # valid_wazuh_conf with cluster.key left empty: null, not a key
+  empty_key_wazuh_conf: |
+    # /etc/wazuh-manager/wazuh-manager.yml of worker1 (1130 at /cluster/key)
+    global:
+      agents_disconnection_time: "20s"
+    logging:
+      log_format:
+        - "plain"
+    remote:
+      legacy:
+        enabled: true
+        port: 1514
+        protocol:
+          - "tcp"
+        local_ip: "0.0.0.0"
+    vulnerability-detection:
+      enabled: false
+      feed-update-interval: "60m"
+    cluster:
+      name: "wazuh"
+      node_name: "worker1"
+      node_type: "worker"
+      key:
+      port: 1516
+      bind_addr: "0.0.0.0"
+      nodes:
+        - "wazuh-master"
+    indexer:
+      hosts:
+        - "https://127.0.0.1:9200"
+      ssl:
+        certificate_authorities:
+          - "/etc/wazuh-manager/certs/indexer-ca.pem"
+
+  # valid_wazuh_conf under a wazuh_config: key, as the XML root of 5.0 was
+  wrapped_wazuh_conf: |
+    # /etc/wazuh-manager/wazuh-manager.yml of worker1 (1130 at /wazuh_config)
+    wazuh_config:
+      global:
+        agents_disconnection_time: "20s"
+      logging:
+        log_format:
+          - "plain"
+      remote:
+        legacy:
+          enabled: true
+          port: 1514
+          protocol:
+            - "tcp"
+          local_ip: "0.0.0.0"
+      vulnerability-detection:
+        enabled: false
+        feed-update-interval: "60m"
+      cluster:
+        name: "wazuh"
+        node_name: "worker1"
+        node_type: "worker"
+        key: "9d273b53510fef702b54a92e9cffc82e"
+        port: 1516
+        bind_addr: "0.0.0.0"
+        nodes:
+          - "wazuh-master"
+      indexer:
+        hosts:
+          - "https://127.0.0.1:9200"
+        ssl:
+          certificate_authorities:
+            - "/etc/wazuh-manager/certs/indexer-ca.pem"

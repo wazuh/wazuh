@@ -1760,6 +1760,81 @@ stages:
           total_affected_items: 0
           total_failed_items: 1
 
+  - name: A YAML 1.1 boolean is a string, refused where a boolean goes
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
+      method: PUT
+      timeout: 15
+      data: "{yes_boolean_wazuh_conf:s}"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: application/yaml
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1130
+                message: !re_search "/auth/use_password: wrong value type.*booleans are true/false"
+              id:
+                - 'worker1'
+          total_affected_items: 0
+          total_failed_items: 1
+
+  - name: An empty value is null, refused where a value goes
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
+      method: PUT
+      timeout: 15
+      data: "{empty_key_wazuh_conf:s}"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: application/yaml
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1130
+                message: !re_search "/cluster/key: wrong value type.*empty value"
+              id:
+                - 'worker1'
+          total_affected_items: 0
+          total_failed_items: 1
+
+  - name: The sections under a wazuh_config key are refused
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/worker1/configuration"
+      method: PUT
+      timeout: 15
+      data: "{wrapped_wazuh_conf:s}"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: application/yaml
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1130
+                message: !re_search "/wazuh_config: unknown option"
+              id:
+                - 'worker1'
+          total_affected_items: 0
+          total_failed_items: 1
+
   - name: The configuration is not accepted as application/xml
     request:
       verify: False
