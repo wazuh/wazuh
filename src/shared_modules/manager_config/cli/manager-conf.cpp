@@ -595,6 +595,18 @@ namespace
             {
                 return usageError("'locate' takes one or more JSON pointers (e.g. /cluster/key)");
             }
+            // A dotted key (the 'get' syntax) matches nothing and would answer [] as an absent value does, which
+            // to a caller masking secrets reads as "nothing to mask". The empty pointer names the whole document,
+            // never a value.
+            for (std::size_t i = 1; i < positional.size(); ++i)
+            {
+                if (positional[i].empty() || positional[i].front() != '/')
+                {
+                    return usageError("'locate' takes JSON pointers, which start with '/' (e.g. /cluster/key, not "
+                                      "cluster.key): '" +
+                                      positional[i] + "'");
+                }
+            }
         }
         else if (command == "validate" || command == "dump" || command == "migrate-to-yml")
         {

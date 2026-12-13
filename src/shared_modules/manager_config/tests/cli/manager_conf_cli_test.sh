@@ -223,6 +223,16 @@ else
     fail cli_locate_missing_file_and_usage "exit $rc / $rc_usage; err='$(cat "$TMP/err")'"
 fi
 
+# A dotted key is not a pointer: refused, never answered with [] as an absent value is, even beside a real pointer.
+rc=$(run "$CLI" -f "$GEN_YML" locate cluster.key)
+rc_mixed=$(run "$CLI" -f "$GEN_YML" locate /cluster/key cluster.name)
+if [ "$rc" = 1 ] && [ "$rc_mixed" = 1 ] && [ ! -s "$TMP/out" ] \
+    && grep -qF "'locate' takes JSON pointers, which start with '/' (e.g. /cluster/key, not cluster.key): 'cluster.name'" "$TMP/err"; then
+    pass cli_locate_refuses_a_dotted_key
+else
+    fail cli_locate_refuses_a_dotted_key "exit $rc / $rc_mixed; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
 # line and column are those of the value's start, the column in characters; begin and end stay byte offsets.
 printf '# \303\261and\303\272\ncluster: {name: "\303\261and\303\272", key: "%s"}\n' "$KEY" > "$TMP/positions.yml"
 rc=$(run "$CLI" -f "$TMP/positions.yml" locate /cluster/key /cluster/name)
