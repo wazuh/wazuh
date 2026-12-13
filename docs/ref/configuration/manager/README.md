@@ -74,7 +74,8 @@ value like any other: each option's own rules accept or refuse it. NUL alone is 
   the not-found error adds the command that converts it,
   `<home>/bin/wazuh-manager-conf -f /etc/wazuh-manager/wazuh-manager.conf migrate-to-yml --replace`, naming the
   `wazuh-manager-conf` of the same installation; the daemons (in their `(1244)` line) and `wazuh-manager-certs`
-  add the same sentence.
+  add the same sentence. `validate` given an XML file (its first character is `<`, such as the 5.0 file passed
+  with `-f`) adds a last line saying so, with `wazuh-manager-conf -f <file> migrate-to-yml` to convert it.
   - `validate` checks the YAML rules above, the schema (types, ranges, enums, unknown options, the address
     syntax of `remote.legacy.local_ip` and `remote.https.bind_addr`, the lengths the daemons cap), the
     cross-field rules (a certificate and its key set together — `remote.https.certificate`/`key` and

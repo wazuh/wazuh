@@ -131,6 +131,26 @@ else
     fail cli_missing_yaml_names_legacy_file "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
+# The previous version's XML file given with -f fails as YAML (with its header comment) or as a lone string
+# (without it); validate says it is XML and names the conversion. A YAML file that fails gets no such line.
+cp "$VALID/minimal-valid.conf" "$TMP/legacy/with-comment.conf"
+sed -n '/<wazuh_config>/,$p' "$VALID/minimal-valid.conf" > "$TMP/legacy/no-comment.conf"
+xml_hint_ok=1
+for xml in "$TMP/legacy/with-comment.conf" "$TMP/legacy/no-comment.conf"; do
+    rc=$(run "$CLI" validate -f "$xml")
+    if [ "$rc" != 1 ] || ! grep -q "^(1244): " "$TMP/err" \
+        || [ "$(tail -n 1 "$TMP/err")" != "wazuh-manager-conf: $xml looks like XML, the previous version's format: convert it with '$(readlink -f "$CLI") -f $xml migrate-to-yml'." ]; then
+        xml_hint_ok=0
+    fi
+done
+printf 'cluster:\n  key: [\n' > "$TMP/broken-yaml.yml"
+rc_yaml=$(run "$CLI" validate -f "$TMP/broken-yaml.yml")
+if [ "$xml_hint_ok" = 1 ] && [ "$rc_yaml" = 1 ] && ! grep -q "looks like XML" "$TMP/err"; then
+    pass cli_validate_names_an_xml_file
+else
+    fail cli_validate_names_an_xml_file "exit $rc / $rc_yaml; err='$(cat "$TMP/err")'"
+fi
+
 # A path that exists but is not a readable file is not "not found": the reason is named instead.
 mkdir -p "$TMP/a-directory.yml"
 rc=$(run "$CLI" validate -f "$TMP/a-directory.yml")

@@ -122,6 +122,22 @@ namespace
         return std::filesystem::current_path(ec);
     }
 
+    /// Whether the file's first character, after a byte order mark and blanks, is '<': XML, never a YAML
+    /// configuration, most likely the previous version's wazuh-manager.conf given with -f.
+    bool looksLikeXml(const std::filesystem::path& file)
+    {
+        std::ifstream in(file, std::ios::binary);
+        std::string head(256, '\0');
+        in.read(head.data(), static_cast<std::streamsize>(head.size()));
+        head.resize(static_cast<std::size_t>(in.gcount()));
+        std::size_t i = head.rfind("\xEF\xBB\xBF", 0) == 0 ? 3 : 0;
+        while (i < head.size() && (head[i] == ' ' || head[i] == '\t' || head[i] == '\r' || head[i] == '\n'))
+        {
+            ++i;
+        }
+        return i < head.size() && head[i] == '<';
+    }
+
     /// `a.b.c` -> `/a/b/c` (RFC 6901 escaping of `~` and `/` inside a segment).
     std::string toJsonPointer(std::string_view dotted)
     {
@@ -690,6 +706,18 @@ namespace
             }
             if (!errors.empty())
             {
+                // The XML file reads as broken YAML or as a lone string: say what it is and how to convert it.
+                if (looksLikeXml(filePath))
+                {
+                    std::error_code ec;
+                    const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+                    std::fprintf(stderr,
+                                 "wazuh-manager-conf: %s looks like XML, the previous version's format: convert it "
+                                 "with '%s -f %s migrate-to-yml'.\n",
+                                 filePath.c_str(),
+                                 ec ? "wazuh-manager-conf" : self.c_str(),
+                                 filePath.c_str());
+                }
                 return EXIT_INVALID;
             }
             // One line on standard output, so an operator running it by hand can tell a checked file from a
