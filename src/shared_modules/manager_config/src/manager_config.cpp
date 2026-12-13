@@ -61,11 +61,21 @@ namespace manager_config
         {
             return std::nullopt;
         }
-        // The installed CLI by its path (its directory is not on PATH), told which file to convert: without -f it
-        // converts the one in /etc/wazuh-manager, whatever file was missing.
-        return legacy.string() +
-               " is the previous version's configuration: convert it with "
-               "'/var/wazuh-manager/bin/wazuh-manager-conf -f " +
+        // The CLI by its path (its directory is not on PATH): the one beside the running binary, since every daemon
+        // and tool of an installation shares <home>/bin with it, or the default installation's when there is none.
+        // It is told which file to convert: without -f it converts the one in /etc/wazuh-manager, whatever file
+        // was missing.
+        std::filesystem::path cli {"/var/wazuh-manager/bin/wazuh-manager-conf"};
+        const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec)
+        {
+            const auto beside = self.parent_path() / cli.filename();
+            if (std::filesystem::is_regular_file(beside, ec))
+            {
+                cli = beside;
+            }
+        }
+        return legacy.string() + " is the previous version's configuration: convert it with '" + cli.string() + " -f " +
                legacy.string() + " migrate-to-yml --replace'";
     }
 

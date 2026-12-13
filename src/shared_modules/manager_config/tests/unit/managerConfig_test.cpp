@@ -335,6 +335,7 @@ TEST(FileLoad, MissingYamlNamesTheLegacyFileBesideIt)
     const auto yaml = dir.path / manager_config::CONFIG_FILE_NAME;
     const auto legacy = (dir.path / manager_config::LEGACY_CONFIG_FILE_NAME).string();
 
+    // No wazuh-manager-conf sits beside this test binary, so the hint names the default installation's CLI.
     const auto hint = manager_config::legacyConfigHint(yaml);
     ASSERT_TRUE(hint.has_value());
     EXPECT_EQ(*hint,

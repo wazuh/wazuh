@@ -118,12 +118,13 @@ else
     fail cli_validate_missing_file_exact "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
-# A missing wazuh-manager.yml beside the previous version's wazuh-manager.conf says how to convert it.
+# A missing wazuh-manager.yml beside the previous version's wazuh-manager.conf says how to convert it, naming
+# the CLI that is running (the one in the installation's bin/), not the default installation's.
 mkdir -p "$TMP/legacy"
 cp "$VALID/minimal-valid.conf" "$TMP/legacy/wazuh-manager.conf"
 rc=$(run "$CLI" validate -f "$TMP/legacy/wazuh-manager.yml")
 expected="(1239): Configuration file not found: '$TMP/legacy/wazuh-manager.yml'.
-wazuh-manager-conf: $TMP/legacy/wazuh-manager.conf is the previous version's configuration: convert it with '/var/wazuh-manager/bin/wazuh-manager-conf -f $TMP/legacy/wazuh-manager.conf migrate-to-yml --replace'."
+wazuh-manager-conf: $TMP/legacy/wazuh-manager.conf is the previous version's configuration: convert it with '$(readlink -f "$CLI") -f $TMP/legacy/wazuh-manager.conf migrate-to-yml --replace'."
 if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && [ "$(cat "$TMP/err")" = "$expected" ]; then
     pass cli_missing_yaml_names_legacy_file
 else

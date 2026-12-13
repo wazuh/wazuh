@@ -298,7 +298,9 @@ manager_config/
   `Document::parse()`/`load()` and `validateAll()`/`validateFileAll()`; pass `Format::Xml` to read the previous
   version's file. `CONFIG_FILE_NAME` (`wazuh-manager.yml`) and `LEGACY_CONFIG_FILE_NAME` (`wazuh-manager.conf`) are the
   file names every C++ consumer uses (the engine, `wazuh-manager-certs`, the CLI); `legacyConfigHint(path)` is the
-  sentence the file loaders append to their not-found error, which the C daemons log inside `(1244)`. `convertToYaml(xmlText, sourceName, options)` and
+  sentence the file loaders append to their not-found error, which the C daemons log inside `(1244)`; it names the
+  `wazuh-manager-conf` beside the running binary (every daemon and tool of an installation is in its `bin/`), or
+  `/var/wazuh-manager/bin/wazuh-manager-conf` when there is none. `convertToYaml(xmlText, sourceName, options)` and
   `convertFileToYaml(file, options)` return the YAML text or every error of the XML file (they always read XML,
   whatever `format` says; `checkFiles` and `home` apply). `yamlValueRanges(text, pointers)` returns a `ValueRange`
   (pointer, byte `begin`/`end`, 1-based lines and character columns) per value found, in the order of the text, or
