@@ -50,7 +50,9 @@ Every HTTPS route of the manager lives under a **global endpoint prefix**
 (`remote.https.global_prefix`, default `/wazuh-manager/`), and agent mode must send it too.
 Exactly like the cluster name, it is read from the local manager's config when `--global-prefix` is
 not given, as the manager resolves it (`wazuh-manager-conf get remote.https.global_prefix`: the schema
-default `/wazuh-manager/` when the file does not set it), so a default installation needs no flag. A
+default `/wazuh-manager/` when the file does not set it), so a default installation needs no flag. When the
+file cannot be read (missing, not readable by the user running the script, or refused by `wazuh-manager-conf`),
+the run warns on stderr and sends no prefix: pass `--global-prefix` then. A
 **remote** `--manager` is not auto-detected, for the same reason as the cluster name, and `/` forces the unprefixed paths. Getting
 it wrong is not a soft failure: the prefix is part of the route, so every request answers `404` and
 the run looks like a broken manager. The prefix is not signed, because the bearer token binds only

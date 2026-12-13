@@ -213,7 +213,15 @@ fi
 # speaks HTTP to the manager; the UDS path never sees a URL.
 if [[ -z "$GLOBAL_PREFIX" ]] && $IS_LOCAL_MANAGER && [[ "$EFFECTIVE_MODE" == "agent" ]]; then
     GLOBAL_PREFIX="$(global_prefix_from_conf)"
-    [[ -n "$GLOBAL_PREFIX" ]] && echo "Global prefix not given; using '$GLOBAL_PREFIX' from $MANAGER_CONF"
+    if [[ -n "$GLOBAL_PREFIX" ]]; then
+        echo "Global prefix not given; using '$GLOBAL_PREFIX' from $MANAGER_CONF"
+    else
+        # A file that validates always yields one (the default is /wazuh-manager/), so nothing read means the
+        # file is missing, unreadable or refused; a manager that serves under a prefix answers 404 without it.
+        echo "Warning: could not read remote.https.global_prefix from $MANAGER_CONF (try sudo, or pass --conf);" >&2
+        echo "  sending no prefix. Pass --global-prefix with the manager's value (default /wazuh-manager/)," >&2
+        echo "  or every request is answered 404." >&2
+    fi
 fi
 
 # Build the sender if the binary is missing or stale.

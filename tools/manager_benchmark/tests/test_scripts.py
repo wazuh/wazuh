@@ -142,21 +142,26 @@ def test_prepare_reads_plain_scalars_as_yaml_1_2_does(tmp_path):
     assert 'node_name: "yes"' in text and 'port: 1514' in text and 'bind_addr: "1:30"' in text, text
 
 
-def test_every_yaml_writer_carries_the_same_core_schema_loader():
-    """The tooling's YAML writers run as standalone scripts (some inside containers), so each embeds the loader."""
+def test_every_yaml_writer_carries_the_same_core_schema_loader_and_dumper():
+    """The tooling's YAML writers run as standalone scripts (some inside containers), so each embeds the loader and
+    the dumper; the dumper's docstring may differ, its methods may not."""
     repo = os.path.join(ROOT, '..', '..')
     writers = ['tools/manager_benchmark/prepare_manager.sh', 'tools/devContainer/e2e/init.sh',
                'tools/devContainer/e2e/cluster/node/entrypoint.sh', 'tools/devContainer/e2e/cluster/setup-master.sh',
                'api/tools/env/wazuh-manager/entrypoint.sh', 'api/test/integration/env/tools/merge_manager_conf.py',
                'src/remoted/remoted_module/tools/load_balancer/base/manager/entrypoint.sh']
-    blocks = set()
+    loaders, dumpers = set(), set()
     for writer in writers:
         text = open(os.path.join(repo, writer)).read()
         assert 'safe_load' not in text, writer
         start = text.index('class YamlCore(yaml.SafeLoader):')
         end = text.index('YamlCore.add_constructor("tag:yaml.org,2002:int", _core_int)\n', start)
-        blocks.add(text[start:end])
-    assert len(blocks) == 1
+        loaders.add(text[start:end])
+        start = text.index('    def represent_str(self, data):', text.index('class QuotedStrings(yaml.SafeDumper):'))
+        end = text.index('QuotedStrings.add_representer(dict, QuotedStrings.represent_dict)\n', start)
+        dumpers.add(text[start:end])
+    assert len(loaders) == 1
+    assert len(dumpers) == 1
 
 
 def _prepare_mint(tmp_path, values):

@@ -218,7 +218,12 @@ PY
     echo "ERROR: the edited configuration does not validate; ${conf} was left unchanged." >&2
     return 1
   fi
-  [[ -e "${conf}.bak" ]] || cp -p "$conf" "${conf}.bak"
+  # Called under `|| return 1`, so errexit is off here: a backup that cannot be written stops the edit itself.
+  if [[ ! -e "${conf}.bak" ]] && ! cp -p "$conf" "${conf}.bak"; then
+    rm -f "$new"
+    echo "ERROR: could not keep the original as ${conf}.bak; ${conf} was left unchanged." >&2
+    return 1
+  fi
   cat "$new" > "$conf" && rm -f "$new"
 }
 
@@ -261,6 +266,11 @@ for section, key in (("legacy", "local_ip"), ("https", "bind_addr")):
     echo "==> Restart the manager to apply: ${WAZUH_MANAGER_HOME}/bin/wazuh-manager-control restart"
 }
 
+# ==============================================================================
+#                          Certificates
+# ==============================================================================
+# First "- name:" under "manager:" in the certs YAML. awk rather than yq so the same
+# helper works under sudo in wazuh_copy_certs.sh; comments and blank lines skipped.
 function manager_node_name() {
   awk '
     function indent(s) { match(s, /^[ \t]*/); return RLENGTH }
