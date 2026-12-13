@@ -58,15 +58,18 @@ booleans as `true`/`false`. The comments of the XML file are not carried over. T
 output back and refuses to write anything that would not give exactly the same configuration. A value that
 is not valid UTF-8 (a Latin-1 byte in a path, for example) is refused: re-encode the file as UTF-8 first.
 
-To preview the result, or to convert a copy kept elsewhere, run the same command by hand:
+To preview the result, or to convert a copy kept elsewhere, run the same command by hand once this version is
+installed (the 5.0 `wazuh-manager-conf` has no `migrate-to-yml`). Name the XML file with `-f`: after an upgrade it
+is `wazuh-manager.conf.deprecated_backup`, after a failed conversion it is still `wazuh-manager.conf`, and without
+`-f` the command reads `/etc/wazuh-manager/wazuh-manager.conf`.
 
 ```bash
-# Print the YAML the upgrade would write
-sudo /var/wazuh-manager/bin/wazuh-manager-conf migrate-to-yml
+# Print the YAML converted from the original the upgrade kept
+sudo /var/wazuh-manager/bin/wazuh-manager-conf -f /etc/wazuh-manager/wazuh-manager.conf.deprecated_backup migrate-to-yml
 # Write it to a new file instead (never over an existing one)
 sudo /var/wazuh-manager/bin/wazuh-manager-conf -f /path/to/wazuh-manager.conf -o /tmp/wazuh-manager.yml migrate-to-yml
 # Only check that the file converts
-sudo /var/wazuh-manager/bin/wazuh-manager-conf migrate-to-yml --check
+sudo /var/wazuh-manager/bin/wazuh-manager-conf -f /path/to/wazuh-manager.conf migrate-to-yml --check
 ```
 
 `--replace` publishes the new file with a hard link, so `/etc/wazuh-manager` must be on a file system that

@@ -117,7 +117,7 @@ class WazuhException(Exception):
                               'reports the same problem.'},
         1131: {'message': 'YAML syntax error',
                'remediation': 'Please, provide a single YAML document whose top-level keys are the sections, with no '
-                              'duplicate keys, anchors, aliases or tags; quote strings that YAML would read otherwise.'},
+                              'anchors, aliases or tags; quote strings that YAML would read otherwise.'},
         1132: {'message': 'Secret option was modified',
                'remediation': 'Changing the cluster key or the indexer section (hosts, TLS) requires the '
                               '`cluster:read_secrets` action over the node. Send the key back as returned by the API '

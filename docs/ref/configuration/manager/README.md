@@ -37,8 +37,8 @@ The file is one YAML document whose top-level keys are the sections; under them,
 reference (`remote.https.port` is `port` under `https` under `remote`). Values are typed by YAML 1.2 alone, and
 the schema then judges them:
 
-- **Booleans** are `true` and `false` only. `yes`, `no`, `on` and `off` are strings, so `use_password: yes` is
-  refused with a hint to write `true` or `false`.
+- **Booleans** are `true` and `false`, also written `True`, `TRUE`, `False` or `FALSE` (YAML 1.2's spellings).
+  `yes`, `no`, `on` and `off` are strings, so `use_password: yes` is refused with a hint to write `true` or `false`.
 - **Numbers** are plain digits (`port: 1515`). A quoted value is always a string, so `port: "1515"` is refused.
   Durations and sizes take either form (`interval: 300`, `interval: "5m"`).
 - **Strings** may be plain or quoted. Quote a value that YAML would otherwise read as another type (`"1.0"`,
@@ -47,15 +47,17 @@ the schema then judges them:
   The XML file of 5.0 accepted any case; a converted file already carries the schema's spelling.
 - **Lists** are YAML sequences, in block (`- "tcp"`) or flow (`["tcp", "udp"]`) style. A list with one item is
   still a list.
-- **An empty value** (`key:` with nothing after it) is null and refused: write `""`, `[]` or `{}`.
+- **An empty value** (`key:` with nothing after it) is null and refused, as are `null`, `Null`, `NULL` and `~`:
+  write `""`, `[]` or `{}`.
 
 The whole file is refused, with only one line naming `invalid YAML: line L, column C: <reason>`, for a YAML
-syntax error, more than 1 MiB, more than 16 nested collections, a key longer than 256 bytes, an anchor or alias
+syntax error, more than 16 nested collections, a key longer than 256 bytes, an anchor or alias
 (`&a`, `*a`), a merge key (`<<`), a tag (`!!str`, `!x`), any directive other than `%YAML 1.2`, or a second document
 (`---` after content). A duplicate key (the first occurrence is kept), a key that is not a string (`1515: x`,
 `true: x`), and the NUL character in a quoted value or key (`"\0"`) are reported on their pointer while the rest of
 the file is still validated; past the first 100 such problems, one last line counts the rest
-(`N more problems in the YAML text are not listed`). Comments (`# …`) are allowed anywhere and ignored.
+(`N more problems in the YAML text are not listed`). A file over 1 MiB is refused whole as well, with
+`configuration file larger than 1048576 bytes: <file>`. Comments (`# …`) are allowed anywhere and ignored.
 
 A control character typed into the file as is (any but tab, line feed and carriage return, DEL included) makes the
 whole file invalid YAML, in a comment too. Written as an escape in a double-quoted string (`"\x01"`, `"\t"`), it is a
@@ -68,7 +70,11 @@ value like any other: each option's own rules accept or refuse it. NUL alone is 
   home that relative paths inside the file resolve against); `-H` defaults to
   `$WAZUH_MANAGER_HOME`, else the parent of the `bin/` directory holding the program. `-V` prints the
   version. Exit status: `0` success, `1` invalid configuration, missing file or usage error, `2` key not
-  set (`get`).
+  set (`get`). When `wazuh-manager.yml` is missing and the previous version's `wazuh-manager.conf` is beside it,
+  the not-found error adds the command that converts it,
+  `<home>/bin/wazuh-manager-conf -f /etc/wazuh-manager/wazuh-manager.conf migrate-to-yml --replace`, naming the
+  `wazuh-manager-conf` of the same installation; the daemons (in their `(1244)` line) and `wazuh-manager-certs`
+  add the same sentence.
   - `validate` checks the YAML rules above, the schema (types, ranges, enums, unknown options, the address
     syntax of `remote.legacy.local_ip` and `remote.https.bind_addr`, the lengths the daemons cap), the
     cross-field rules (a certificate and its key set together — `remote.https.certificate`/`key` and
@@ -157,6 +163,13 @@ value like any other: each option's own rules accept or refuse it. NUL alone is 
     `wazuh-manager-conf: '<key.path>' is not set` — an option with no default left out of the file, and
     equally a key the schema does not know (a misspelling is not reported as such). `dump` prints the whole
     effective document.
+  - `locate <pointer>...` prints where the values at the JSON pointers given stand in the file, as one JSON array
+    with an object `{"pointer", "begin", "end", "line", "column"}` per value found, in the order of the file:
+    `begin`/`end` are byte offsets into the UTF-8 text (`end` exclusive), `line`/`column` the 1-based position of
+    `begin` (the column in characters). Every occurrence of a duplicate key is listed, and nothing found is `[]`.
+    An argument that is not a pointer (`cluster.key` instead of `/cluster/key`) is a usage error. It reads the YAML
+    only, with no schema or file checks, and never prints a value; the Server API uses it to mask `cluster.key` in
+    the raw file.
   - `migrate-to-yml` converts the XML `wazuh-manager.conf` of 5.0 to YAML; without `-f` it reads
     `/etc/wazuh-manager/wazuh-manager.conf`. The upgrade runs it for you (`--replace`, see
     [Upgrade](../../upgrade.md)); run it by hand to preview a conversion or to convert a file kept elsewhere. The
@@ -213,9 +226,10 @@ value like any other: each option's own rules accept or refuse it. NUL alone is 
   `section`/`field`) or, with `raw=true`, the file itself as `application/yaml`; it replaces the file with a YAML
   document (`PUT /cluster/{node_id}/configuration`, `application/yaml` or `application/octet-stream`;
   `application/xml` is refused with HTTP 415, `Unsupported Media Type`, before the request reaches the handler, so
-  the body carries no Wazuh error code). A document that breaks the YAML rules above is refused
-  with error 1131, and an invalid one with error 1130 and the same JSON pointer; an XML text sent as YAML is one of
-  them: 1131 when it is not valid YAML (the file 5.0 generates is not, because of its header comment), 1130 when it
+  the body carries no Wazuh error code). A document refused whole for its YAML (the `invalid YAML` line above) is
+  refused with error 1131; one over 1 MiB, one with a problem reported on its pointer (a duplicate key, a key
+  that is not a string, a NUL character) and one the schema refuses with error 1130, naming the same JSON
+  pointer. An XML text sent as YAML is one of them: 1131 when it is not valid YAML (the file 5.0 generates is not, because of its header comment), 1130 when it
   reads as a single string. A new `cluster.key`, or any change to `indexer`, needs `cluster:read_secrets` over the
   node (error 1132 otherwise); the `upload_configuration` block of the target node's `api.yaml` can
   also forbid changing `indexer` (error 1127) or `agents.allow_higher_versions` under `auth` or
