@@ -906,18 +906,22 @@ rm -f %{_sysconfdir}/systemd/system/wazuh-manager-service-control@.service \
 
 # Converts wazuh-manager.conf to wazuh-manager.yml once the snapshot is back (a no-op when there is
 # nothing to convert), then resolves the credentials, which read the converted file. A failure leaves the
-# .conf untouched and the manager stopped: a scriptlet cannot roll the transaction back.
+# .conf untouched and the manager stopped: a scriptlet cannot roll the transaction back. The commands
+# printed for the retry start nothing, so the start is named when the manager was running.
 %{wazuh_manager_resolve_credentials}
 if [ "${UPGRADED}" = "yes" ]; then
   if %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks -H %{_localstatedir} -f ${CONF_DIR}/wazuh-manager.conf migrate-to-yml --replace; then
     resolve_credentials --upgrade
     print_credential_steps
   else
-    rm -f %{_localstatedir}/tmp/wazuh.restart
     echo "ERROR: ${CONF_DIR}/wazuh-manager.conf could not be converted to wazuh-manager.yml (see above)." >&2
     echo "ERROR: The file is unchanged and the manager was not started. Fix it, then run:" >&2
     echo "ERROR:   %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks migrate-to-yml --replace" >&2
     echo "ERROR:   %{_localstatedir}/bin/wazuh-manager-resolve-credentials --upgrade -H %{_localstatedir}" >&2
+    if [ -f %{_localstatedir}/tmp/wazuh.restart ]; then
+      rm -f %{_localstatedir}/tmp/wazuh.restart
+      echo "ERROR: Then start the manager: it was running before the upgrade." >&2
+    fi
   fi
 fi
 
