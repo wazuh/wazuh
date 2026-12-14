@@ -981,8 +981,12 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
          * absent. Telling the operator to put the password in a file that already exists would
          * send them the wrong way. */
         const bool unusable_file = agt->enrollment.authorization_pass_path != NULL && IsFile(path) == 0;
+        /* Its own kind: an operator who answers "no password" by writing a file the agent cannot
+         * use must see the ERROR that says so at once, not an hour after the first one. */
+        const w_enroll_refusal_t kind =
+            unusable_file ? W_ENROLL_REFUSAL_UNUSABLE_PASSWORD_FILE : W_ENROLL_REFUSAL_NO_CREDENTIAL;
 
-        if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_NO_CREDENTIAL, time(NULL))) {
+        if (w_enrollment_refusal_is_due(kind, time(NULL))) {
             if (unusable_file) {
                 merror("Enrollment rejected by the manager: it requires an enrollment password or token, "
                        "and the agent could not use its password file '%s'%s%s%s. The file cannot be "

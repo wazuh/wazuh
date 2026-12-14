@@ -557,17 +557,30 @@ static void test_process_response_401_invalid_request_without_credential_names_t
     assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
-/* A password file the agent skipped (too short here; unreadable takes the same branch) is not "no password": the line says the file is there and cannot be used. */
+/* A password file the agent skipped (too short here; unreadable takes the same branch) is not
+ * "no password": the line says the file is there and cannot be used. It is its own refusal, so an
+ * operator who answers "no password" with such a file gets that ERROR at once, not in an hour. */
 static void test_process_response_401_invalid_request_with_unusable_password_file(void **state) {
     (void)state;
     hc_enroll_result_t result = {0};
-    FILE *fp = fopen(TEST_PASSWORD_FILE, "w");
+    FILE *fp = NULL;
 
+    unlink(TEST_PASSWORD_FILE);
+    os_strdup(TEST_PASSWORD_FILE, agt->enrollment.authorization_pass_path);
+    set_error_body(&result, 401, "\"invalid_request\"", "Invalid client authentication");
+
+    /* No file yet: the "neither" ERROR starts its own hour. */
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: it requires an enrollment password or token, "
+                  "and this agent has neither (Invalid client authentication). Put the manager's "
+                  "enrollment password in 'test_enrollment_password.tmp', or enroll with an "
+                  "enrollment token.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+
+    fp = fopen(TEST_PASSWORD_FILE, "w");
     assert_non_null(fp);
     fprintf(fp, "a\n"); /* Two bytes with the newline: too short for w_enrollment_load_password(). */
     fclose(fp);
-    os_strdup(TEST_PASSWORD_FILE, agt->enrollment.authorization_pass_path);
-    set_error_body(&result, 401, "\"invalid_request\"", "Invalid client authentication");
 
     expect_string(__wrap__merror, formatted_msg,
                   "Enrollment rejected by the manager: it requires an enrollment password or token, "

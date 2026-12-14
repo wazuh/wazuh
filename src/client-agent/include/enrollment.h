@@ -183,6 +183,7 @@ typedef enum {
     W_ENROLL_REFUSAL_GROUP,         /* authd 9014: a requested group is unknown or not accepted */
     W_ENROLL_REFUSAL_PASSWORD,      /* the enrollment password does not match the manager's */
     W_ENROLL_REFUSAL_NO_CREDENTIAL, /* the manager requires a password or token; there is none */
+    W_ENROLL_REFUSAL_UNUSABLE_PASSWORD_FILE, /* as above, but a password file is there and unusable */
     W_ENROLL_REFUSAL_COUNT,         /* not a refusal: the number of kinds */
 } w_enroll_refusal_t;
 
