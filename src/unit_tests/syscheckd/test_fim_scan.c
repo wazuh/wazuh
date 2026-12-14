@@ -2260,8 +2260,10 @@ static void test_fim_scan_db_full_double_scan(void **state) {
         will_return(__wrap_closedir, 0);
     }
 
+    // Full while the first pass walked, room freed once its stale entries were removed
     expect_wrapper_fim_db_get_count_file_entry(50000);
     expect_function_call_any(__wrap_fim_db_transaction_deleted_rows);
+    expect_wrapper_fim_db_get_count_file_entry(49990);
 
     // Second scan
     will_return(__wrap_fim_db_transaction_start, &mock_handle);
@@ -2289,6 +2291,8 @@ static void test_fim_scan_db_full_double_scan(void **state) {
         will_return(__wrap_readdir, NULL);
         will_return(__wrap_closedir, 0);
     }
+    // Second pass count, before its own stale entries are removed
+    expect_wrapper_fim_db_get_count_file_entry(50000);
     expect_wrapper_fim_db_get_count_file_entry(50000);
 
     // fim_check_db_state
@@ -2366,6 +2370,74 @@ static void test_fim_scan_db_full_not_double_scan(void **state) {
     expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_ENDED);
 
     expect_function_call_any(__wrap_process_pending_sync_updates);
+    expect_string(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates");
+    fim_scan();
+}
+
+static void test_fim_scan_db_full_no_room_freed_not_double_scan(void **state) {
+    struct stat directory_buf = { .st_mode = S_IFDIR };
+    directory_t *dir_it;
+    OSListNode *node_it;
+    TXN_HANDLE mock_handle = NULL;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    will_return(__wrap_fim_db_transaction_start, &mock_handle);
+
+    expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_STARTED);
+
+    // fim_diff_folder_size
+    expect_string(__wrap_IsDir, file, "queue/diff/local");
+    will_return(__wrap_IsDir, 0);
+
+    expect_string(__wrap_DirSize, path, "queue/diff/local");
+    will_return(__wrap_DirSize, 0.0);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "(6348): Size of 'queue/diff' folder: 0.00000 KB.");
+
+    // Single scan
+    OSList_foreach(node_it, syscheck.directories) {
+        dir_it = node_it->data;
+        expect_string(__wrap_IsLink, file, dir_it->path);
+        will_return(__wrap_IsLink, -1);
+
+        expect_string(__wrap_lstat, filename, dir_it->path);
+        will_return(__wrap_lstat, &directory_buf);
+        will_return(__wrap_lstat, 0);
+
+        expect_string(__wrap_HasFilesystem, path, dir_it->path);
+        will_return(__wrap_HasFilesystem, 0);
+
+        if (FIM_MODE(dir_it->options) == FIM_REALTIME) {
+            expect_string(__wrap_fim_add_inotify_watch, dir, dir_it->path);
+            will_return(__wrap_fim_add_inotify_watch, 0);
+        }
+
+        expect_string(__wrap_realtime_adddir, dir, dir_it->path);
+        will_return(__wrap_realtime_adddir, 0);
+
+        will_return(__wrap_opendir, 1);
+        will_return(__wrap_readdir, NULL);
+        will_return(__wrap_closedir, 0);
+    }
+
+    // Full while walking and still full after the stale entries were removed: a second pass could add nothing
+    expect_wrapper_fim_db_get_count_file_entry(50000);
+    expect_function_call_any(__wrap_fim_db_transaction_deleted_rows);
+    expect_wrapper_fim_db_get_count_file_entry(50000);
+
+    // fim_check_db_state
+    expect_wrapper_fim_db_get_count_file_entry(50000);
+    expect_string(__wrap__mwarn, formatted_msg, "(6926): File database is 100% full.");
+    expect_string(__wrap_send_log_msg, msg, "wazuh: FIM DB: {\"fim_db_table\":\"file_entry\",\"file_limit\":50000,\"file_count\":50000,\"alert_type\":\"full\"}");
+    will_return(__wrap_send_log_msg, 1);
+
+    expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_ENDED);
+
+    expect_function_call(__wrap_process_pending_sync_updates);
     expect_string(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates");
     fim_scan();
 }
@@ -2515,6 +2587,8 @@ static void test_fim_scan_no_limit(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates");
     fim_scan();
 }
+
+static struct stat fim_file_scan_dir_buf = { .st_mode = S_IFDIR };
 
 static int setup_fim_file_scan_symlink_test(void **state) {
     ignore_function_calls(__wrap_pthread_rwlock_wrlock);
@@ -2707,6 +2781,98 @@ static void test_fim_file_scan_holds_mutex_through_pending_sync_updates(void **s
     fim_file_scan();
 
     assert_int_equal(unlock_count_at_pending_sync_updates, 0);
+}
+
+static int setup_fim_file_scan_limit_test(void **state) {
+    if (setup_fim_file_scan_symlink_test(state) != 0) {
+        return -1;
+    }
+
+    syscheck.file_limit_enabled = true;
+    syscheck.file_entry_limit = 10;
+    return 0;
+}
+
+static int teardown_fim_file_scan_limit_test(void **state) {
+    is_fim_shutdown = false;
+    syscheck.file_limit_enabled = true;
+    syscheck.file_entry_limit = 50000;
+    return teardown_fim_file_scan_symlink_test(state);
+}
+
+static void ignore_fim_file_scan_locks() {
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+}
+
+// Expectations for one fim_file_scan() pass over the "/test/symdir" directory
+static void expect_fim_file_scan_pass(TXN_HANDLE *mock_handle) {
+    ignore_fim_file_scan_locks();
+    will_return(__wrap_fim_db_transaction_start, mock_handle);
+
+    expect_string(__wrap_IsLink, file, "/test/symdir");
+    will_return(__wrap_IsLink, -1);
+
+    expect_string(__wrap_lstat, filename, "/test/symdir");
+    will_return(__wrap_lstat, &fim_file_scan_dir_buf);
+    will_return(__wrap_lstat, 0);
+
+    expect_string(__wrap_HasFilesystem, path, "/test/symdir");
+    will_return(__wrap_HasFilesystem, 1);
+
+    expect_string(__wrap_realtime_adddir, dir, "/test/symdir");
+    will_return(__wrap_realtime_adddir, 0);
+
+    expect_function_call(__wrap_fim_db_transaction_deleted_rows);
+
+    expect_function_call(__wrap_process_pending_sync_updates);
+    expect_string(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates");
+}
+
+static void test_fim_file_scan_returns_limit_reached(void **state) {
+    TXN_HANDLE mock_handle = NULL;
+
+    expect_fim_file_scan_pass(&mock_handle);
+    expect_wrapper_fim_db_get_count_file_entry(10);
+
+    assert_true(fim_file_scan());
+}
+
+static void test_fim_file_scan_below_limit_returns_false(void **state) {
+    TXN_HANDLE mock_handle = NULL;
+
+    expect_fim_file_scan_pass(&mock_handle);
+    expect_wrapper_fim_db_get_count_file_entry(9);
+
+    assert_false(fim_file_scan());
+}
+
+static void test_fim_file_scan_limit_disabled_returns_false(void **state) {
+    TXN_HANDLE mock_handle = NULL;
+
+    syscheck.file_limit_enabled = false;
+
+    // No count is mocked: an unexpected count would fail the test
+    expect_fim_file_scan_pass(&mock_handle);
+
+    assert_false(fim_file_scan());
+}
+
+static void test_fim_file_scan_txn_start_fails_returns_false(void **state) {
+    ignore_fim_file_scan_locks();
+    will_return(__wrap_fim_db_transaction_start, NULL);
+    expect_string(__wrap__merror, formatted_msg, "(6719): Could not start DBSync transaction ({\"table\": \"file_entry\"})");
+
+    assert_false(fim_file_scan());
+}
+
+static void test_fim_file_scan_shutdown_returns_false(void **state) {
+    is_fim_shutdown = true;
+
+    assert_false(fim_file_scan());
 }
 
 #else
@@ -5753,6 +5919,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_scan_no_limit, setup_file_limit, teardown_file_limit),
 
 #ifndef TEST_WINAGENT
+        cmocka_unit_test_setup_teardown(test_fim_scan_db_full_no_room_freed_not_double_scan, setup_fim_not_double_scan,
+                                        teardown_fim_not_double_scan),
         cmocka_unit_test(test_fim_checker_unsupported_path),
 #else
         cmocka_unit_test(test_fim_checker_event_through_link),
@@ -5944,6 +6112,21 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_file_scan_holds_mutex_through_pending_sync_updates,
                                         setup_fim_file_scan_symlink_test,
                                         teardown_fim_file_scan_symlink_test),
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_returns_limit_reached,
+                                        setup_fim_file_scan_limit_test,
+                                        teardown_fim_file_scan_limit_test),
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_below_limit_returns_false,
+                                        setup_fim_file_scan_limit_test,
+                                        teardown_fim_file_scan_limit_test),
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_limit_disabled_returns_false,
+                                        setup_fim_file_scan_limit_test,
+                                        teardown_fim_file_scan_limit_test),
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_txn_start_fails_returns_false,
+                                        setup_fim_file_scan_limit_test,
+                                        teardown_fim_file_scan_limit_test),
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_shutdown_returns_false,
+                                        setup_fim_file_scan_limit_test,
+                                        teardown_fim_file_scan_limit_test),
     };
     retval += cmocka_run_group_tests(fim_file_scan_symlink_tests, NULL, NULL);
 #endif
