@@ -813,7 +813,14 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
         }
 
         if (create_merged) {
-            fclose(finalfp);
+            if (fclose(finalfp) != 0) {
+                merror("Unable to write the merged file of group '%s' due to [(%d)-(%s)].", group, errno, strerror(errno));
+                if (disk_storage) {
+                    unlink(merged_tmp);
+                }
+                os_free(finalbuf);
+                return;
+            }
 
             if (disk_storage) {
                 if (OS_MD5_File(merged_tmp, md5sum_tmp, OS_TEXT) != 0) {
@@ -830,14 +837,21 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                 if (disk_storage) {
                     OS_MoveFile(merged_tmp, merged);
                 } else {
-                    if (finalfp = wfopen(merged, "w"), finalfp == NULL) {
-                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged, errno, strerror(errno));
+                    // A failed write must not truncate the current merged file
+                    if (finalfp = wfopen(merged_tmp, "w"), finalfp == NULL) {
+                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                         os_free(finalbuf);
                         return;
                     }
-                    fwrite(finalbuf, finalsize, 1, finalfp);
-                    fclose(finalfp);
+                    merged_ok = fwrite(finalbuf, finalsize, 1, finalfp) == 1;
+                    if (fclose(finalfp) != 0 || !merged_ok) {
+                        merror("Unable to write file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
+                        unlink(merged_tmp);
+                        os_free(finalbuf);
+                        return;
+                    }
                     os_free(finalbuf);
+                    OS_MoveFile(merged_tmp, merged);
                 }
             } else {
                 if (disk_storage) {

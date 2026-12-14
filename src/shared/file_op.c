@@ -1280,7 +1280,11 @@ int MergeAppendFile(FILE *finalfp, const char *files, int path_offset)
         mwarn("File '%s' is empty.", files);
     }
 
-    fprintf(finalfp, "!%ld %s\n", files_size, files + path_offset);
+    if (fprintf(finalfp, "!%ld %s\n", files_size, files + path_offset) < 0) {
+        merror("Unable to write file '%s' to the merged file due to [(%d)-(%s)].", files, errno, strerror(errno));
+        fclose(fp);
+        return (0);
+    }
 
     if (fseek(fp, 0, SEEK_SET) != 0) {
         merror("Unable to set the offset in file: '%s', due to [(%d)-(%s)].", files, errno, strerror(errno));
@@ -1290,7 +1294,11 @@ int MergeAppendFile(FILE *finalfp, const char *files, int path_offset)
 
     while ((n = fread(buf, 1, sizeof(buf) - 1, fp)) > 0) {
         buf[n] = '\0';
-        fwrite(buf, n, 1, finalfp);
+        if (fwrite(buf, n, 1, finalfp) != 1) {
+            merror("Unable to write file '%s' to the merged file due to [(%d)-(%s)].", files, errno, strerror(errno));
+            fclose(fp);
+            return (0);
+        }
     }
 
     files_final_size = ftell(fp);
