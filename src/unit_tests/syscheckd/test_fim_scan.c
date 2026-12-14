@@ -705,6 +705,75 @@ static void test_fim_epoch_to_iso8601_buffer_too_small(void **state) {
     assert_false(fim_epoch_to_iso8601(1570184223, buffer, sizeof(buffer)));
 }
 
+/* fim_add_mtime_json / fim_add_mtime_json_item */
+#ifdef WIN32
+// time_t is 32 bits in the Windows agent, and gmtime_s() rejects negative values.
+#define UNCONVERTIBLE_MTIME     ((time_t)-1)
+#define UNCONVERTIBLE_MTIME_STR "-1"
+#else
+#define UNCONVERTIBLE_MTIME     ((time_t)LLONG_MAX)
+#define UNCONVERTIBLE_MTIME_STR "9223372036854775807"
+#endif
+
+static void test_fim_add_mtime_json_converted(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+
+    assert_true(fim_add_mtime_json(object, 1570184223));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "2019-10-04T10:17:03.000Z");
+
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_not_converted(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6385): The modification time '" UNCONVERTIBLE_MTIME_STR "' cannot be written as a date, so it is not sent.");
+
+    assert_false(fim_add_mtime_json(object, UNCONVERTIBLE_MTIME));
+    assert_null(cJSON_GetObjectItem(object, "mtime"));
+
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_number(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateNumber(123456789);
+
+    assert_true(fim_add_mtime_json_item(object, mtime));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "1973-11-29T21:33:09.000Z");
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_string(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateString("2019-10-04T10:17:03.000Z");
+
+    assert_true(fim_add_mtime_json_item(object, mtime));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "2019-10-04T10:17:03.000Z");
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_null(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateNull();
+
+    assert_false(fim_add_mtime_json_item(object, mtime));
+    assert_null(cJSON_GetObjectItem(object, "mtime"));
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
 static void test_fim_attributes_json(void **state) {
     fim_data_t *fim_data = *state;
     directory_t configuration = { .options = -1 };
@@ -5752,6 +5821,11 @@ int main(void) {
         cmocka_unit_test(test_fim_epoch_to_iso8601_known_date),
         cmocka_unit_test(test_fim_epoch_to_iso8601_epoch_zero),
         cmocka_unit_test(test_fim_epoch_to_iso8601_buffer_too_small),
+        cmocka_unit_test(test_fim_add_mtime_json_converted),
+        cmocka_unit_test(test_fim_add_mtime_json_not_converted),
+        cmocka_unit_test(test_fim_add_mtime_json_item_number),
+        cmocka_unit_test(test_fim_add_mtime_json_item_string),
+        cmocka_unit_test(test_fim_add_mtime_json_item_null),
     };
     int retval;
 
