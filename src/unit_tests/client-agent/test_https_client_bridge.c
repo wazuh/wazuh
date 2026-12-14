@@ -1645,6 +1645,60 @@ static void test_producer_pause_release_clears_the_lock_and_reports_connected(vo
     w_https_client_stop();
 }
 
+/* A pause the manager answered (here a 403) is released as accepted again, not as "reachable
+ * again": it was reachable all along. */
+static void test_producer_pause_release_after_an_answered_refusal_says_accepted(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Manager refuses this agent's connections (HTTP 403). Pausing module event production.");
+    expect_function_call(__wrap_os_setwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_FORBIDDEN, "", g_captured_callbacks.user_data);
+
+    expect_string(__wrap__minfo, formatted_msg, "Manager accepts this agent again. Resuming module event production.");
+    expect_function_call(__wrap_os_delwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_ACTIVE);
+    g_captured_callbacks.on_producer_pause(false, HC_PAUSE_NONE, "", g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* A pause that ends as unreachable keeps "reachable again", even if it started as a refusal: the
+ * last cause reported is the one being lifted. */
+static void test_producer_pause_release_after_a_cause_change_follows_the_last_cause(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Manager rejects this agent's credential. Pausing module event production.");
+    expect_function_call(__wrap_os_setwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_CREDENTIAL_REJECTED, "", g_captured_callbacks.user_data);
+
+    expect_string(__wrap__mwarn, formatted_msg, "Manager unreachable. Pausing module event production.");
+    expect_function_call(__wrap_os_setwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_NACTIVE);
+    g_captured_callbacks.on_producer_pause(true, HC_PAUSE_UNREACHABLE, "", g_captured_callbacks.user_data);
+
+    expect_string(__wrap__minfo, formatted_msg, "Manager reachable again. Resuming module event production.");
+    expect_function_call(__wrap_os_delwait);
+    expect_value(__wrap_w_agentd_state_update, type, UPDATE_STATUS);
+    expect_value(__wrap_w_agentd_state_update, data, GA_STATUS_ACTIVE);
+    g_captured_callbacks.on_producer_pause(false, HC_PAUSE_NONE, "", g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
 static void test_starting_state_maps_to_pending(void **state)
 {
     (void)state;
@@ -3673,6 +3727,8 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_producer_pause_for_a_rejected_version_does_not_say_unreachable, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_producer_pause_for_a_forbidden_connection_names_the_refusal, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_producer_pause_release_clears_the_lock_and_reports_connected, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_producer_pause_release_after_an_answered_refusal_says_accepted, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_producer_pause_release_after_a_cause_change_follows_the_last_cause, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_starting_state_maps_to_pending, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_stopped_state_maps_to_nactive, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_rejected_state_maps_to_nactive, setup_test, teardown_test),

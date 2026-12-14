@@ -49,23 +49,29 @@ STATIC int w_enrollment_fallback_credential_exists(void);
 /* An hour between two ERRORs for the same refusal (w_enrollment_refusal_is_due()). */
 #define W_ENROLL_REFUSAL_REMINDER_SECONDS 3600
 
+/* One slot per kind, so two refusals that alternate (cluster nodes that disagree behind a load
+ * balancer) are each logged once an hour rather than each time the other one comes back. */
 static struct {
-    w_enroll_refusal_t kind;
-    time_t logged;
-} w_enroll_refusal_note;
+    bool logged;
+    time_t at;
+} w_enroll_refusal_note[W_ENROLL_REFUSAL_COUNT];
 static pthread_mutex_t w_enroll_refusal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now) {
     bool due;
 
+    if (kind <= W_ENROLL_REFUSAL_NONE || kind >= W_ENROLL_REFUSAL_COUNT) {
+        return true;
+    }
+
     w_mutex_lock(&w_enroll_refusal_lock);
     /* A clock that went back counts as an hour gone by rather than holding the reminder off. */
-    due = kind != w_enroll_refusal_note.kind || now < w_enroll_refusal_note.logged ||
-          now - w_enroll_refusal_note.logged >= W_ENROLL_REFUSAL_REMINDER_SECONDS;
+    due = !w_enroll_refusal_note[kind].logged || now < w_enroll_refusal_note[kind].at ||
+          now - w_enroll_refusal_note[kind].at >= W_ENROLL_REFUSAL_REMINDER_SECONDS;
 
     if (due) {
-        w_enroll_refusal_note.kind = kind;
-        w_enroll_refusal_note.logged = now;
+        w_enroll_refusal_note[kind].logged = true;
+        w_enroll_refusal_note[kind].at = now;
     }
     w_mutex_unlock(&w_enroll_refusal_lock);
 
@@ -74,8 +80,7 @@ bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now) {
 
 void w_enrollment_refusal_reset(void) {
     w_mutex_lock(&w_enroll_refusal_lock);
-    w_enroll_refusal_note.kind = W_ENROLL_REFUSAL_NONE;
-    w_enroll_refusal_note.logged = 0;
+    memset(w_enroll_refusal_note, 0, sizeof(w_enroll_refusal_note));
     w_mutex_unlock(&w_enroll_refusal_lock);
 }
 
@@ -913,8 +918,12 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
          * that next attempt is an error, and it is logged as one. The same answer without a
          * re-enrollment secret behind it should not happen, and stays an error. */
         if (credential == W_ENROLL_CREDENTIAL_REENROLL) {
-            mwarn("The manager no longer knows this agent%s%s%s; it was probably removed on the "
-                  "manager. The agent discards its stored re-enrollment credential and enrolls again.",
+            /* authd answers this code both for an agent it does not have and for one whose row
+             * holds no re-enrollment secret (rebuilt from client.keys, say), so the line does not
+             * claim which. */
+            mwarn("The manager does not recognize this agent's re-enrollment credential%s%s%s; "
+                  "usually the agent was removed on the manager. The agent discards its stored "
+                  "re-enrollment credential and enrolls again.",
                   paren_open, detail, paren_close);
         } else {
             merror("The manager does not know the agent this re-enrollment was signed for%s%s. The "
@@ -943,7 +952,7 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
             if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, time(NULL))) {
                 merror("Enrollment rejected by the manager: the enrollment password in '%s' does not "
                        "match the manager's%s%s%s. Set the same enrollment password on this agent and "
-                       "on the manager; the agent keeps retrying.",
+                       "on the manager.",
                        path, paren_open, detail, paren_close);
             } else {
                 mdebug1("Enrollment still rejected by the manager: the enrollment password in '%s' "
@@ -967,15 +976,29 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
      * an error, since nothing will change until someone does. */
     if (strcmp(auth_class, "invalid_request") == 0 && credential == W_ENROLL_CREDENTIAL_NONE) {
         const char *path = w_enrollment_password_path();
+        /* The attempt presented no password, but the file may still be there: one the agent
+         * cannot read, or too short for w_enrollment_load_password() to take, is skipped as if
+         * absent. Telling the operator to put the password in a file that already exists would
+         * send them the wrong way. */
+        const bool unusable_file = agt->enrollment.authorization_pass_path != NULL && IsFile(path) == 0;
 
         if (w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_NO_CREDENTIAL, time(NULL))) {
-            merror("Enrollment rejected by the manager: it requires an enrollment password or token, "
-                   "and this agent has neither%s%s%s. Put the manager's enrollment password in '%s', "
-                   "or enroll with an enrollment token; the agent keeps retrying.",
-                   paren_open, detail, paren_close, path);
+            if (unusable_file) {
+                merror("Enrollment rejected by the manager: it requires an enrollment password or token, "
+                       "and the agent could not use its password file '%s'%s%s%s. The file cannot be "
+                       "read by the agent, or it is too short to hold a password. Fix its permissions "
+                       "or its contents, or enroll with an enrollment token.",
+                       path, paren_open, detail, paren_close);
+            } else {
+                merror("Enrollment rejected by the manager: it requires an enrollment password or token, "
+                       "and this agent has neither%s%s%s. Put the manager's enrollment password in '%s', "
+                       "or enroll with an enrollment token.",
+                       paren_open, detail, paren_close, path);
+            }
         } else {
             mdebug1("Enrollment still rejected by the manager: it requires an enrollment password or "
-                    "token, and this agent has neither; retrying.");
+                    "token, and %s; retrying.",
+                    unusable_file ? "the agent could not use its password file" : "this agent has neither");
         }
         return W_ENROLL_ERR_AUTH_RETRY;
     }

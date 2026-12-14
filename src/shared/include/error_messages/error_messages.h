@@ -542,6 +542,7 @@
 #define SERVER_VERSION_REJECTED "Manager rejects this agent's version. Pausing module event production."
 #define SERVER_FORBIDDEN        "Manager refuses this agent's connections (HTTP 403). Pausing module event production."
 #define SERVER_UP       "Manager reachable again. Resuming module event production."
+#define SERVER_ACCEPTED "Manager accepts this agent again. Resuming module event production."
 #define LOCK_RES        "Agent auto-restart locked for %ld seconds."
 
 /* Buffer alerts */

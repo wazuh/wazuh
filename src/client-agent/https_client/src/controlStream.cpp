@@ -47,19 +47,33 @@ namespace
     }
 
     /// The manager's transport answers a connection it refuses under
-    /// verification_mode "full" with exactly this "error" text, on every route.
+    /// verification_mode "full" with exactly this "error" text, on every route
+    /// (remoted's RestinioHttpServer.cpp). Compared verbatim: if the manager
+    /// rewords it, only the certificate advice is lost; the WARNING, quoting the
+    /// new text, and the pause still happen.
     constexpr std::string_view FORBIDDEN_PEER_ADDRESS_MISMATCH {"Client certificate does not match the peer address"};
 
     /// Longest part of a 403's "error" text the log quotes.
     constexpr std::size_t FORBIDDEN_DETAIL_MAX {200};
 
+    /// Largest 403 body forbiddenDetail() parses. The manager's is under 100 bytes;
+    /// anything far larger comes from something else, and parsing it on every
+    /// /control cycle would cost more than the line it could produce is worth.
+    constexpr std::size_t FORBIDDEN_BODY_MAX {4096};
+
     /// The "error" string of a 403 body, as the log may show it: at most FORBIDDEN_DETAIL_MAX
     /// bytes, each byte outside printable ASCII as \xHH, "..." when cut. Empty when the body is
-    /// not a JSON object with a string "error" -- a proxy's HTML page, say. The manager's
+    /// not a JSON object with a string "error" -- a proxy's HTML page, say -- and when it
+    /// is longer than FORBIDDEN_BODY_MAX, unparsed. The manager's
     /// certificate was verified, but the 403 can still come from a proxy in between, whose
     /// body is arbitrary, so it is never quoted raw.
     std::string forbiddenDetail(const std::string& body)
     {
+        if (body.size() > FORBIDDEN_BODY_MAX)
+        {
+            return {};
+        }
+
         const auto parsed = nlohmann::json::parse(body, nullptr, false);
 
         if (parsed.is_discarded() || !parsed.is_object())
@@ -741,6 +755,7 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
         if (m_producersPaused)
         {
             m_producersPaused = false;
+            m_pauseCause = HC_PAUSE_NONE;
             // Debug: the consumer emits the operator-facing line, so logging
             // louder here would double every transition.
             LOGFN_DEBUG1(m_logFn, "/control deliverable again; releasing the producer pause.");
@@ -856,14 +871,6 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
         return;
     }
 
-    if (m_producersPaused)
-    {
-        // Already paused: nothing to report, and the streak has served its
-        // purpose until a success resets it.
-        LOGFN_DEBUG1(m_logFn, "/control still undeliverable; event production stays paused.");
-        return;
-    }
-
     // Only Unreachable has a transport reason behind it: the others mean the
     // manager answered, so a stored curl error there is from an earlier and
     // unrelated incident -- and the auth-gate path reaches here having sent
@@ -876,6 +883,26 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
                                : (cause == HC_PAUSE_FORBIDDEN) ? m_lastForbiddenDetail
                                : std::string();
 
+    if (m_producersPaused)
+    {
+        if (cause != m_pauseCause)
+        {
+            // The consumer's pause line names the cause, so one that changed
+            // while paused (a 403 that became a manager going down) is
+            // reported again rather than left naming the first.
+            m_pauseCause = cause;
+            LOGFN_DEBUG1(m_logFn, "/control still undeliverable (%s), for another cause; event "
+                         "production stays paused%s.", outcomeName(outcome), transportReason(reason).c_str());
+            m_sink.onProducerPause(true, cause, reason);
+            return;
+        }
+
+        // Already paused for this cause: nothing to report, and the streak has
+        // served its purpose until a success resets it.
+        LOGFN_DEBUG1(m_logFn, "/control still undeliverable; event production stays paused.");
+        return;
+    }
+
     if (++m_undeliverableStreak < m_config.producerPauseThreshold)
     {
         LOGFN_DEBUG1(m_logFn, "/control undeliverable (%s) (%u/%u)%s.",
@@ -885,6 +912,7 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     }
 
     m_producersPaused = true;
+    m_pauseCause = cause;
     // Debug: the consumer emits the operator-facing line, and the reason rides
     // along so that line can name the cause instead of just "unreachable".
     LOGFN_DEBUG1(m_logFn, "/control undeliverable (%s) (%u/%u); pausing event production%s.",

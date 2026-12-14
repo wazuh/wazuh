@@ -126,6 +126,9 @@ static int log_line_contains(const LargestIntegralType value, const LargestInteg
 
 /* setup/teardown */
 
+/* The password file some tests write in the working directory; teardown_test() removes it. */
+#define TEST_PASSWORD_FILE "test_enrollment_password.tmp"
+
 static int setup_test(void **state) {
     (void)state;
     agt = (agent *)calloc(1, sizeof(agent));
@@ -145,6 +148,8 @@ static int setup_test(void **state) {
 
 static int teardown_test(void **state) {
     (void)state;
+    /* Here rather than at the end of the tests that write it: a failed assert returns before that. */
+    unlink(TEST_PASSWORD_FILE);
     if (agt) {
         os_free(agt->enrollment.agent_name);
         os_free(agt->enrollment.groups);
@@ -500,9 +505,9 @@ static void test_process_response_401_unknown_agent_with_reenroll_kid_is_a_warni
     set_error_body(&result, 401, "\"unknown_agent\"", "agent not found");
 
     expect_string(__wrap__mwarn, formatted_msg,
-                  "The manager no longer knows this agent (agent not found); it was probably removed "
-                  "on the manager. The agent discards its stored re-enrollment credential and enrolls "
-                  "again.");
+                  "The manager does not recognize this agent's re-enrollment credential (agent not "
+                  "found); usually the agent was removed on the manager. The agent discards its stored "
+                  "re-enrollment credential and enrolls again.");
 
     assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_IDENTITY_GONE);
 }
@@ -525,7 +530,7 @@ static void test_process_response_401_invalid_signature_with_password_names_the_
                   "Enrollment rejected by the manager: the enrollment password in "
                   "'test_enrollment_password.tmp' does not match the manager's (Invalid client "
                   "authentication). Set the same enrollment password on this agent and on the "
-                  "manager; the agent keeps retrying.");
+                  "manager.");
     assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 
     /* The retry ramp repeats it every minute at most: only the first is an ERROR. */
@@ -533,8 +538,6 @@ static void test_process_response_401_invalid_signature_with_password_names_the_
                   "Enrollment still rejected by the manager: the enrollment password in "
                   "'test_enrollment_password.tmp' does not match the manager's; retrying.");
     assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
-
-    remove(path);
 }
 
 /* A manager that requires a password, asked by an agent that has none: an ERROR naming where the
@@ -550,7 +553,33 @@ static void test_process_response_401_invalid_request_without_credential_names_t
                   "Enrollment rejected by the manager: it requires an enrollment password or token, "
                   "and this agent has neither (Invalid client authentication). Put the manager's "
                   "enrollment password in '/nonexistent/authd.pass', or enroll with an enrollment "
-                  "token; the agent keeps retrying.");
+                  "token.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+/* A password file the agent skipped (too short here; unreadable takes the same branch) is not "no password": the line says the file is there and cannot be used. */
+static void test_process_response_401_invalid_request_with_unusable_password_file(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+    FILE *fp = fopen(TEST_PASSWORD_FILE, "w");
+
+    assert_non_null(fp);
+    fprintf(fp, "a\n"); /* Two bytes with the newline: too short for w_enrollment_load_password(). */
+    fclose(fp);
+    os_strdup(TEST_PASSWORD_FILE, agt->enrollment.authorization_pass_path);
+    set_error_body(&result, 401, "\"invalid_request\"", "Invalid client authentication");
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: it requires an enrollment password or token, "
+                  "and the agent could not use its password file 'test_enrollment_password.tmp' "
+                  "(Invalid client authentication). The file cannot be read by the agent, or it is too "
+                  "short to hold a password. Fix its permissions or its contents, or enroll with an "
+                  "enrollment token.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Enrollment still rejected by the manager: it requires an enrollment password or "
+                  "token, and the agent could not use its password file; retrying.");
     assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
@@ -610,15 +639,19 @@ static void test_refusal_is_due_once_an_hour_per_kind(void **state) {
     assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3600));
     assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3601));
 
-    /* Another refusal is news, whatever the time. */
+    /* Another kind is news the first time, whatever the time; after that each keeps its own hour,
+     * so two kinds that alternate do not report each other as new. */
     assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3602));
-    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3603));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3603));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3604));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3602 + 3600));
 
     /* A clock set back must not hold the reminder off for the time it went back. */
     assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 500));
 
     w_enrollment_refusal_reset();
     assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 501));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 502));
 }
 
 /* Only the 401s that refuse the token itself stop the loop; no other class does. */
@@ -2251,6 +2284,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_process_response_401_unknown_agent_with_reenroll_kid_is_a_warning, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_invalid_signature_with_password_names_the_file, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_invalid_request_without_credential_names_the_file, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_401_invalid_request_with_unusable_password_file, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_400_unknown_group_names_the_configured_groups, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_400_other_codes_keep_the_generic_line, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_refusal_is_due_once_an_hour_per_kind, setup_test, teardown_test),

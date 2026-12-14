@@ -172,15 +172,18 @@ void w_enrollment_clear_outcome_unknown(void);
 
 /**
  * @brief Refusals the agent keeps retrying until someone changes the manager or this agent's
- *        configuration. Each is logged as an ERROR when it starts and then once an hour while it
- *        lasts; the attempts in between log at debug level, so the retry ramp does not repeat the
- *        same ERROR every minute.
+ *        configuration. Each kind is logged as an ERROR when it starts and then once an hour while
+ *        it lasts, on its own clock, so two kinds that alternate do not report each other as new;
+ *        the attempts in between log at debug level, so the retry ramp does not repeat the same
+ *        ERROR every minute. A kind that stays the same for a different reason (one wrong
+ *        password replaced by another) is the same refusal.
  */
 typedef enum {
     W_ENROLL_REFUSAL_NONE = 0,
     W_ENROLL_REFUSAL_GROUP,         /* authd 9014: a requested group is unknown or not accepted */
     W_ENROLL_REFUSAL_PASSWORD,      /* the enrollment password does not match the manager's */
     W_ENROLL_REFUSAL_NO_CREDENTIAL, /* the manager requires a password or token; there is none */
+    W_ENROLL_REFUSAL_COUNT,         /* not a refusal: the number of kinds */
 } w_enroll_refusal_t;
 
 /**
@@ -189,7 +192,8 @@ typedef enum {
  */
 bool w_enrollment_refusal_is_due(w_enroll_refusal_t kind, time_t now);
 
-/** @brief Ends the current run of refusals: the next one is logged at once. A stored key does it. */
+/** @brief Ends the current run of refusals of every kind: the next one is logged at once. A stored key
+ *         does it. */
 void w_enrollment_refusal_reset(void);
 
 /**

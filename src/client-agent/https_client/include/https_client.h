@@ -447,7 +447,8 @@ typedef struct hc_callbacks_t
     /// /control has been undeliverable for a threshold number of consecutive
     /// attempts (paused=true), or has succeeded again (paused=false). The
     /// consumer arms/disarms its producer lock so modules stop generating events
-    /// they cannot deliver.
+    /// they cannot deliver. While paused, paused=true comes again whenever the
+    /// cause changes, so arming must be idempotent.
     /// cause: what made it undeliverable (hc_pause_cause_t); HC_PAUSE_NONE on
     /// paused=false.
     /// reason: the detail behind the cause, for the consumer's own log line:

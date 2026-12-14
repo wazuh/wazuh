@@ -686,7 +686,8 @@ agent.https_download_attempts=2
 # Undeliverable means unreachable, a rejected key, a rejected version or connections the
 # manager refuses with HTTP 403. Answers that
 # clear on their own (5xx, 429, 503, 413, 400) are excluded and reset the streak, so
-# persistent 503s never reach this threshold.
+# persistent 503s never reach this threshold. The pause warning names the cause, and is
+# logged again if the cause changes while paused.
 agent.https_producer_pause_threshold=2
 ```
 

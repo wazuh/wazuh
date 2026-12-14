@@ -225,6 +225,10 @@ class ControlStream final
         /// at boot for its own reasons.
         bool m_producersPaused {false};
 
+        /// The cause the current pause was last reported with; HC_PAUSE_NONE when
+        /// not paused. A pause whose cause changes is reported again.
+        hc_pause_cause_t m_pauseCause {HC_PAUSE_NONE};
+
         /// One 404 report per incident: /control retries forever on its own cadence,
         /// so the condition would otherwise be announced every cycle for as long as
         /// it lasts. Cleared by a success, so a route that breaks again later is

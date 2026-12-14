@@ -1795,12 +1795,19 @@ static const char *bridge_pause_message(hc_pause_cause_t cause)
     }
 }
 
+/* The cause of the pause being lifted, for the release line: the manager answered all along in
+ * every pause but an unreachable one, so "reachable again" would be wrong there. Written and read
+ * only on the module's dispatcher thread, which runs these callbacks one at a time. */
+static hc_pause_cause_t g_bridge_pause_cause = HC_PAUSE_NONE;
+
 static void bridge_on_producer_pause(bool paused, hc_pause_cause_t cause, const char *reason, void *user_data)
 {
     (void)user_data;
 
     if (paused) {
         const char *message = bridge_pause_message(cause);
+
+        g_bridge_pause_cause = cause;
 
         if (reason && *reason) {
             mwarn("%s Reason: %s", message, reason);
@@ -1810,7 +1817,12 @@ static void bridge_on_producer_pause(bool paused, hc_pause_cause_t cause, const 
         os_setwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     } else {
-        minfo(SERVER_UP);
+        const bool answered = g_bridge_pause_cause == HC_PAUSE_CREDENTIAL_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_VERSION_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_FORBIDDEN;
+
+        g_bridge_pause_cause = HC_PAUSE_NONE;
+        minfo("%s", answered ? SERVER_ACCEPTED : SERVER_UP);
         os_delwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_ACTIVE);
     }
@@ -2490,6 +2502,9 @@ void w_https_client_stop(void)
         hc_destroy(g_https_client); /* Implies stop + join. */
         g_https_client = NULL;
     }
+
+    /* After the join: no callback is left to race. A client started again starts unpaused. */
+    g_bridge_pause_cause = HC_PAUSE_NONE;
 }
 
 void w_https_client_notify_config_reload_completed(void)

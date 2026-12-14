@@ -437,7 +437,8 @@ Client-certificate verification strictness.
     refused `/control` cycles it pauses event production (`Manager refuses this agent's
     connections (HTTP 403). Pausing module event production.`) and its
     `wazuh-agentd.state` file reports `disconnected`. Events are kept and retried; the first
-    accepted `/control` cycle lifts the pause.
+    accepted `/control` cycle lifts the pause (`Manager accepts this agent again. Resuming
+    module event production.`).
 - **What these modes authenticate:** whoever **opens the connection**. On a direct
   agent-to-manager connection that is the agent. Behind a TLS-terminating reverse proxy or
   load balancer it is the **proxy**, because the agent's TLS session ends there and a new one

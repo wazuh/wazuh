@@ -1771,6 +1771,125 @@ TEST_F(ControlStreamForbiddenTest, AServerErrorThatIsNotAForbiddenStaysSilentAnd
     EXPECT_TRUE(loggedAt(WARNING_LEVEL, "HTTP 403").empty());
 }
 
+TEST_F(ControlStreamForbiddenTest, AServerErrorBetweenTwoForbiddenStepsRestartsTheCount)
+{
+    // A 5xx is not a pause condition, so it breaks the run like any other answer that is not:
+    // a 403 on either side of it counts from 1 again.
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2.
+    current = response(TransportStatus::Ok, 500);
+    m_stream.step(m_waiter); // Breaks the run.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2 again: no pause.
+
+    // Each 403 is still reported, from the first; the second is inside the hour.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, TheOutcomeThatCrossesTheThresholdNamesThePause)
+{
+    // A run of pause conditions of different kinds pauses at the threshold like one of a single
+    // kind, and the pause is named after the outcome that crossed it, with that outcome's reason.
+    const std::string curlError = "(7) Failed to connect to manager port 27000";
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_UNREACHABLE, curlError)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2.
+    current = response(TransportStatus::ConnectFail, 0, {}, {}, curlError);
+    m_stream.step(m_waiter); // 2/2 -> pause, as unreachable.
+}
+
+TEST_F(ControlStreamForbiddenTest, ACauseThatChangesWhilePausedIsReportedAgain)
+{
+    // The consumer's pause line names the cause; a 403 pause whose manager then goes down must
+    // not keep saying 403. Reported once per change, not once per step.
+    const std::string curlError = "(28) Connection timed out";
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+
+    ::testing::InSequence sequence;
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_UNREACHABLE, curlError)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, HC_PAUSE_NONE, std::string())).Times(1);
+    m_waiter.script({true, true, true, true, true, true, true, true, true, true, true, true,
+                     true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2.
+    m_stream.step(m_waiter); // 2/2 -> pause, as 403.
+    current = response(TransportStatus::Timeout, 0, {}, {}, curlError);
+    m_stream.step(m_waiter); // Now unreachable: reported again.
+    m_stream.step(m_waiter); // Same cause: nothing new.
+    current = forbidden();
+    m_stream.step(m_waiter); // Refused again: reported again.
+    current = response(TransportStatus::Ok, 200, "{}");
+    m_stream.step(m_waiter); // Released.
+}
+
+TEST_F(ControlStreamForbiddenTest, ARefusalThatClearsBeforeTheThresholdLogsItsRecoveryWithoutAPause)
+{
+    // The WARNING comes at the first 403, before any pause, so its recovery line must not wait
+    // for one either: an operator who read the WARNING needs to see it cleared.
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2, reported.
+    current = response(TransportStatus::Ok, 200, "{}");
+    m_stream.step(m_waiter); // Accepted: recovery logged, nothing to release.
+
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+    EXPECT_EQ(1u, loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, AnOversizedForbiddenBodyIsNotParsedOrQuoted)
+{
+    // The manager's body is under 100 bytes. A far larger one is not read for a reason: the
+    // refusal is still reported and counted, just without the quote.
+    const std::string body = R"({"error":"Client certificate does not match the peer address","pad":")" +
+                             std::string(8192, 'x') + R"("})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden(body)));
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, std::string())).Times(1);
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter); // 1/2, reported without a quote.
+    m_stream.step(m_waiter); // 2/2 -> pause, with no reason.
+
+    EXPECT_TRUE(loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).empty());
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, "or a proxy in between, refuses this agent's connections (HTTP 403).").size());
+}
+
 TEST_F(ControlStreamTest, LatchedAuthFailurePausesProducersAcrossGatedCycles)
 {
     // WillRepeatedly, so the one-shot fresh-timestamp retry gets a 401 too and
