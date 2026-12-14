@@ -589,6 +589,13 @@ INSTANTIATE_TEST_SUITE_P(
                getDSVParser,
                {NAME, TARGET, {""}, {"|", "'", "\\", "a", "b"}}),
         ParseT(FAILURE, R"(z|'x\\\'|w)", {}, 1, getDSVParser, {NAME, TARGET, {""}, {"|", "'", "\\", "a", "b"}}),
+        // Another escape character: an escaped escape character before the closing quote.
+        ParseT(SUCCESS,
+               R"("x''"|z)",
+               j(fmt::format(R"({{"{}":{{"a":"x'","b":"z"}}}})", TARGET.substr(1))),
+               7,
+               getDSVParser,
+               {NAME, TARGET, {""}, {"|", "\"", "'", "a", "b"}}),
         ParseT(SUCCESS,
                R"('x\\\\'|z)",
                j(fmt::format(R"({{"{}":{{"a":"x\\\\","b":"z"}}}})", TARGET.substr(1))),
