@@ -181,7 +181,10 @@ network namespace, or 32768 when it cannot be read). Connections and the
 sockets a client uses to send, such as a DNS lookup, are not reported, and
 neither is a UDP server on a port inside the ephemeral range or one that
 connects its socket to a single peer. With `<ports all="yes">` in the
-`<wodle name="syscollector">` block, every socket is reported.
+`<wodle name="syscollector">` block, which the configuration installed with
+the agent sets, established connections and every UDP socket are reported
+too; a TCP socket that is opening or closing, such as one in `TIME_WAIT`, is
+not.
 
 A container is inventoried on the `interval` below, and as soon as the Container
 Instances module reports it added, changed or removed.

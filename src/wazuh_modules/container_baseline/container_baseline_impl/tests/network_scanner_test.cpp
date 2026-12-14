@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 
 using wazuh::container_baseline::DecodeHexAddress;
+using wazuh::container_baseline::IsKeptWithAllSockets;
 using wazuh::container_baseline::IsListeningRow;
 using wazuh::container_baseline::ParseEphemeralPortLow;
 using wazuh::container_baseline::PortBaselineRow;
@@ -159,6 +160,19 @@ TEST(IsListeningRow, KeepsUnconnectedUdpBelowTheEphemeralRange)
     EXPECT_FALSE(IsListeningRow(Row("udp", "established", 53), 32768));
 }
 
+TEST(IsKeptWithAllSockets, KeepsListenersConnectionsAndUdp)
+{
+    EXPECT_TRUE(IsKeptWithAllSockets(Row("tcp", "listen", 80)));
+    EXPECT_TRUE(IsKeptWithAllSockets(Row("tcp6", "established", 80)));
+    EXPECT_TRUE(IsKeptWithAllSockets(Row("udp", "close", 50000)));
+    EXPECT_TRUE(IsKeptWithAllSockets(Row("udp6", "established", 53)));
+
+    for (const char* state : {"syn_sent", "syn_recv", "fin_wait1", "fin_wait2", "time_wait",
+                              "close", "close_wait", "last_ack", "closing"}) {
+        EXPECT_FALSE(IsKeptWithAllSockets(Row("tcp", state, 80))) << state;
+    }
+}
+
 TEST(ParseEphemeralPortLow, ReadsTheLowerBound)
 {
     EXPECT_EQ(ParseEphemeralPortLow("40000\t40100", 32768), 40000);
@@ -194,7 +208,7 @@ TEST(ScanContainerNetwork, ReportsListenersButNotConnections)
     }));
 }
 
-TEST(ScanContainerNetwork, PortsAllReportsEverySocket)
+TEST(ScanContainerNetwork, PortsAllAddsConnectionsAndUdp)
 {
     wazuh::container_baseline::ContainerScope scope;
     scope.net = wazuh::container_baseline::ScopeKind::Container;
@@ -204,6 +218,15 @@ TEST(ScanContainerNetwork, PortsAllReportsEverySocket)
     BoundSocket ephemeralUdp(SOCK_DGRAM, false);
     ASSERT_GT(ephemeralUdp.port, 0);
 
+    // A loopback connection: its client end is established.
+    BoundSocket listener(SOCK_STREAM, true);
+    BoundSocket client(SOCK_STREAM, false);
+    sockaddr_in server {};
+    server.sin_family      = AF_INET;
+    server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    server.sin_port        = htons(static_cast<uint16_t>(listener.port));
+    ASSERT_EQ(::connect(client.fd, reinterpret_cast<sockaddr*>(&server), sizeof(server)), 0);
+
     EXPECT_FALSE(HasPort(wazuh::container_baseline::ScanContainerNetwork("abc", {::getpid()}, scope, false),
                          "udp", ephemeralUdp.port));
 
@@ -212,4 +235,5 @@ TEST(ScanContainerNetwork, PortsAllReportsEverySocket)
     SetReportAllContainerSockets(false);
 
     EXPECT_TRUE(HasPort(all, "udp", ephemeralUdp.port));
+    EXPECT_TRUE(HasPort(all, "tcp", client.port));
 }

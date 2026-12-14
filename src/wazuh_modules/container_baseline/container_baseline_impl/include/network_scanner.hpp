@@ -48,9 +48,10 @@ struct PortBaselineRow : ContainerScoped
 ///     is exclusive to this container (the Docker default), unattributed
 ///     sockets are still emitted, since they can only belong here.
 ///
-/// Only listening sockets are kept (IsListeningRow()) unless
-/// SetReportAllContainerSockets(true): connections and client sockets come and
-/// go with traffic and say nothing about what the container exposes.
+/// Only listening sockets are kept (IsListeningRow()): connections and client
+/// sockets come and go with traffic and say nothing about what the container
+/// exposes. SetReportAllContainerSockets(true) also keeps established
+/// connections and every UDP socket (IsKeptWithAllSockets()).
 ///
 /// @param container_id CRI container id, stamped onto every row.
 /// @param pids Live PIDs of this container (from PidIndex::pidsFor()).
@@ -63,8 +64,9 @@ std::vector<PortBaselineRow> ScanContainerNetwork(const std::string&        cont
                                                    const ContainerScope&     scope,
                                                    bool                      netns_shared);
 
-/// @brief Make every later ScanContainerNetwork() report all sockets
-/// (`<ports all="yes">`) rather than only listening ones.
+/// @brief Make every later ScanContainerNetwork() keep the sockets
+/// IsKeptWithAllSockets() accepts (`<ports all="yes">`) rather than only
+/// listening ones.
 void SetReportAllContainerSockets(bool all);
 
 /// @brief True for a socket a container's port inventory keeps: TCP in LISTEN,
@@ -72,6 +74,12 @@ void SetReportAllContainerSockets(bool all);
 /// ports; clients are given one from the ephemeral range.
 /// Exposed for unit testing.
 [[nodiscard]] bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low);
+
+/// @brief True for a socket kept with `<ports all="yes">`: a listener, an
+/// established connection or any UDP socket. A TCP socket opening or closing
+/// (TIME_WAIT and the like) is gone within seconds and is not kept.
+/// Exposed for unit testing.
+[[nodiscard]] bool IsKeptWithAllSockets(const PortBaselineRow& row);
 
 /// @brief The lower bound of an ip_local_port_range value ("32768\t60999"), or
 /// `fallback` when it does not parse. Exposed for unit testing.

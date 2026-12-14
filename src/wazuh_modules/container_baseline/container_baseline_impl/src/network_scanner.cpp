@@ -159,6 +159,11 @@ bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low)
     return row.interface_state == "listen";
 }
 
+bool IsKeptWithAllSockets(const PortBaselineRow& row)
+{
+    return IsUdp(row) || row.interface_state == "listen" || row.interface_state == "established";
+}
+
 int64_t ParseEphemeralPortLow(const std::string& range, int64_t fallback)
 {
     char*      end = nullptr;
@@ -254,7 +259,11 @@ std::vector<PortBaselineRow> ScanContainerNetwork(const std::string&        cont
     ParseNetFile(net_dir + "/udp",  "udp",  false, owners, netns_shared, rows);
     ParseNetFile(net_dir + "/udp6", "udp6", true,  owners, netns_shared, rows);
 
-    if (!g_report_all_sockets.load()) {
+    if (g_report_all_sockets.load()) {
+        rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                  [](const PortBaselineRow& row) { return !IsKeptWithAllSockets(row); }),
+                   rows.end());
+    } else {
         // The range matters only for unconnected UDP, so skip the namespace hop
         // when there is none.
         const int64_t ephemeral_low = std::any_of(rows.begin(), rows.end(), IsUnconnectedUdp)
