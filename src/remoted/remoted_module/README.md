@@ -1720,7 +1720,8 @@ token (`etoken_store_consume()`, answering 9022/9023/9024 when it disagrees with
 about the token's state); `reenroll` is the re-enrollment bearer and the agent id it named, both
 verbatim and **unverified**, for authd on the master to verify against that agent's `reenroll_secret`
 (`local_reenroll()`) and, when it verifies, rotate the agent's key and secret in place (9026/9027/
-9028 otherwise). Neither is present on the password and Open paths. authd's reply `data` carries `id`, `name`, `ip`, `key`
+9028 otherwise; 9001 → `500` when authd cannot read the agent's row from wazuh-db, which the agent
+retries with its secret intact). Neither is present on the password and Open paths. authd's reply `data` carries `id`, `name`, `ip`, `key`
 and — for every `add` — `reenroll_secret` (64 hex chars, generated next to the key and stored in
 `global.db`); `AuthdResult::reenrollSecret` is empty when an older authd sent none.
 **`deadline_ms` is the instant this module stops being able to deliver authd's answer**, absolute,
@@ -2539,7 +2540,7 @@ agent acts on, while the fine cause stays in the log and in `remoted.auth.reject
 | `token_unknown` / `token_expired` / `token_revoked` | `… error_description="token_…"` | `TokenUnknown` / `TokenExpired` / `TokenRevoked` — the `/enroll` enrollment-token states | asks the operator for a token |
 | `enrollment_key_unavailable` | `Bearer` (bare: the server could not judge the credential) | `EnrollmentKeyUnavailable` | retries later |
 
-On `/enroll`, authd's verdicts on a re-enrollment bearer (9026 unknown agent or no secret on record,
+On `/enroll`, authd's verdicts on a re-enrollment bearer (9026 unknown agent or no valid secret on record,
 9027 invalid credential, 9028 outside the accepted time window) are mapped back onto
 `UnknownAgent`/`InvalidSignature`/`StaleToken` before rendering (`reenrollmentRejection()`,
 `enrollment/enrollmentEndpoint.cpp`), so they take the same three classes and the same
