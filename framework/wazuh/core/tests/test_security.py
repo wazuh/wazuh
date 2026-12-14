@@ -228,7 +228,7 @@ def test_default_policies_are_valid():
     ({'OR': [{'MATCH': {'user': 'a'}}, {'FIND$': {'user': 'b'}}]}, True),
     ({'NOT': {'MATCH': {'user': 'a'}}}, True),
     ({'AND': [{'MATCH': {'user': 'a'}}, {'NOT': [{'FIND': {'group': 'b'}}]}]}, True),
-    # An object with several functions is one clause, also as the operand of an operator
+    # An operand may be an object of several functions
     ({'NOT': {'MATCH': {'team': 'x'}, 'FIND': {'level': 'y'}}}, True),
     # Keys the authorization context never evaluates
     ({'bogus': 1}, False),
