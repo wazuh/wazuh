@@ -180,12 +180,12 @@ it alone: [timing tuning, invariant 2](timing-tuning.md#3-invariants).
 
 ### Request outcomes — `remoted.http.<endpoint>.responses.<code>`
 
-What each endpoint actually answered its agents. Six endpoints carry this family — `stateless`,
-`stateful`, `stats`, `config`, `enroll` and `cacerts` (the only `GET` route with this
+What each endpoint actually answered its agents. Seven endpoints carry this family — `stateless`,
+`stateful`, `stats`, `config`, `enroll`, `cacerts` and `crl` (the only `GET` routes with this
 family) — each with the same
 closed set of nine status cells, so a scraper's columns line up across endpoints (some cells
 are structurally zero for a given endpoint, e.g. `/stateless` never answers 409, and
-`/cacerts`'s `404` lands in `other`). Every response is counted exactly once, at the single
+`/cacerts`'s and `/crl`'s `404` land in `other`). Every response is counted exactly once, at the single
 place it is sent. All units are `count`; all are counters.
 
 **`/control`, `/download` and `/scan/vd` have no `responses.*` family.** Do not read their absence
@@ -202,10 +202,10 @@ useful than the status —
 | `403` | Identity rejection relayed from the sync server (`/stateful` contract); on `/enroll`, enrollment administratively disabled, or `authd` refusing a verified enrollment token (9022/9023/9024) | diagnostic — the sync server's own view is [`sync.requests.total.*`](../inventory-sync-server/metrics.md#request-outcomes--syncrequeststotalcode); for `/enroll` see [`remoted.enroll.disabled`](#agent-enrollment--remotedenroll) and `remoted.enroll.token.*` |
 | `409` | Checksum mismatch relayed from the sync server (`/stateful` contract); on `/enroll`, `authd` reporting a duplicate ip/name/id (9007/9008/9012) or a re-enrollment already in progress (9030, also [`remoted.enroll.reenroll.rejected_in_progress`](#agent-enrollment--remotedenroll)) | diagnostic — same cross-reference as `403` |
 | `413` | Body over the accepted size, on the wire or once decoded | [`remoted.auth_max_body_size`](configuration.md#remotedauth_max_body_size), [`remoted.auth_max_decoded_body_size`](configuration.md#remotedauth_max_decoded_body_size), [`https.max_body_size`](configuration.md#httpsmax_body_size) |
-| `429` | The endpoint's rate limit refused the request: on `/cacerts` before the handler runs, on `/enroll` from the handler once the credential is classified (see [`remoted.enroll.rate_limited`](#agent-enrollment--remotedenroll)). Structurally zero except on those two routes | [the `remote.https` rate options](configuration.md#rate-limits-of-the-unauthenticated-routes); the cause is [`remoted.<endpoint>.rate_limited`](#rate-limits--remotedendpointrate_limit) |
+| `429` | The endpoint's rate limit refused the request: on `/cacerts` and `/crl` before the handler runs, on `/enroll` from the handler once the credential is classified (see [`remoted.enroll.rate_limited`](#agent-enrollment--remotedenroll)). Structurally zero except on those three routes | [the `remote.https` rate options](configuration.md#rate-limits-of-the-unauthenticated-routes); the cause is [`remoted.<endpoint>.rate_limited`](#rate-limits--remotedendpointrate_limit) |
 | `500` | Internal error while building the reply; on `/enroll`, also an `authd` internal/parse/key-generation failure (9001/9002/9009) or any `authd` code the route does not map | diagnostic — a bug signal, report it |
-| `503` | Downstream failure or a deferred-limiter shed; on `/enroll`, `authd` at `max_agents` (9013), a worker rejection or failed forward to the master (9015/9016), a credential it could not journal (9031), an enrollment discarded past this node's own deadline (9032, also [`remoted.enroll.discarded_late`](#agent-enrollment--remotedenroll) when it arrived while this node still waited) — all in `remoted.enroll.authd_error` — or no clean answer from `authd` (`remoted.enroll.authd_unavailable`); on `/cacerts`, the `ca_mismatch` refusal (`remoted.cacerts.ca_mismatch`) | [`remoted.max_deferred_requests`](configuration.md#remotedmax_deferred_requests) for the limiter share; the [downstream failures](#downstream-failures--remotedforwarder) family for the forwarded routes; the `enroll`/`cacerts` families for theirs |
-| `other` | Any status outside the set above. Includes `/enroll` authentication `401`/encoding `415` responses and `/cacerts`'s `404`; other routes' gateway rejections are excluded | [`remoted.http_content_encoding_enabled`](configuration.md#remotedhttp_content_encoding_enabled) for the `415` share, which [`remoted.auth.reject.bad_encoding`](#authentication-rejections--remotedauthreject) counts by cause |
+| `503` | Downstream failure or a deferred-limiter shed; on `/enroll`, `authd` at `max_agents` (9013), a worker rejection or failed forward to the master (9015/9016), a credential it could not journal (9031), an enrollment discarded past this node's own deadline (9032, also [`remoted.enroll.discarded_late`](#agent-enrollment--remotedenroll) when it arrived while this node still waited) — all in `remoted.enroll.authd_error` — or no clean answer from `authd` (`remoted.enroll.authd_unavailable`); on `/cacerts`, the `ca_mismatch` refusal (`remoted.cacerts.ca_mismatch`); `/crl` has no `503` | [`remoted.max_deferred_requests`](configuration.md#remotedmax_deferred_requests) for the limiter share; the [downstream failures](#downstream-failures--remotedforwarder) family for the forwarded routes; the `enroll`/`cacerts` families for theirs |
+| `other` | Any status outside the set above. Includes `/enroll` authentication `401`/encoding `415` responses and the `404` of `/cacerts` and `/crl`; other routes' gateway rejections are excluded | [`remoted.http_content_encoding_enabled`](configuration.md#remotedhttp_content_encoding_enabled) for the `415` share, which [`remoted.auth.reject.bad_encoding`](#authentication-rejections--remotedauthreject) counts by cause |
 
 Rejections produced by the **auth gateway** (bad MAC, clock skew, oversized body caught at
 authentication) happen before any endpoint handler runs and are therefore *not* in these
@@ -473,14 +473,34 @@ overlap window — see the [CA Rotation Runbook](ca-rotation.md).
 | `remoted.cacerts.ca_mismatch` | counter | count | 503: refused because the served certificate does not chain to the configured CA (a CA that merely signs it does not count: the chain, the validity windows and the CA bits are all validated) | diagnostic — make [`https.ca_certificate`](configuration.md#httpsca_certificate) the self-signed CA that issued [`https.certificate`](configuration.md#httpscertificate), still valid and marked `CA:TRUE`, then restart |
 | `remoted.cacerts.rate_limited` | counter | count | 429: the route was asked faster than its configured rate. The snapshot was never read — in none of the three rows above | [`https.cacerts_rate_limit`](configuration.md#httpscacerts_rate_limit) |
 
+### Leaf revocation — `remoted.crl.*`
+
+Outcomes of `GET /crl`, the unauthenticated route that publishes the certificate revocation lists
+`wazuh-manager-certs` wrote next to the CA bundle (`revoke`, `import-crl`, `--from-master`; see [Revoking a leaf
+certificate](ca-rotation.md#revoking-a-leaf-certificate)). The WHY behind `remoted.http.crl.responses.*`.
+That family has no `latency` sibling: the route is not timed.
+
+| Metric | Type | Unit | Meaning | Tuning |
+|---|---|---|---|---|
+| `remoted.crl.served` | counter | count | 200: the validated CRL set was served | — |
+| `remoted.crl.not_found` | counter | count | 404: no CRL is served (`crl.pem` is absent or empty, or none of its CRLs is signed by a certificate of the CA bundle) | diagnostic — expected until the first `wazuh-manager-certs revoke` or `import-crl` on this node (`--from-master` on a worker) |
+| `remoted.crl.rate_limited` | counter | count | 429: the route was asked faster than its configured rate. The handler never ran and no snapshot was taken | [`https.cacerts_rate_limit`](configuration.md#httpscacerts_rate_limit) |
+| `remoted.crl.invalid_dropped` | counter | count | CRLs of `crl.pem` not signed by any certificate of the CA bundle, added at each evaluation of the file: they are not served. Only delivered when a snapshot is taken, that is, with a `GET /crl` | diagnostic — a CRL left behind by a CA that is no longer in the bundle; the next `crl.pem` that `wazuh-manager-certs revoke`, `import-crl` or `--from-master` writes leaves it out |
+
+`remoted.http.crl.responses.*` counts the statuses: `2xx` for the `200`, `429`, and `other` for the `404`
+(there is no `404` cell); the other cells are structurally zero. `invalid_dropped` has a limit worth knowing:
+the warning of the CRL source does not wait for a `GET /crl` (an agent's notify rereads the file too), but the metric does, so a node nobody asks
+`GET /crl` shows `0` however many CRLs it drops. Each request reads `crl.pem` again, and the CA bundle too while the
+file holds at least one CRL.
+
 ### Rate limits — `remoted.<endpoint>.rate_limit.*`
 
-The live state of the three rate-limit **buckets** (`enroll`, `enroll.unverified`, `cacerts`).
+The live state of the four rate-limit **buckets** (`enroll`, `enroll.unverified`, `cacerts`, `crl`).
 `POST /enroll` has two buckets of the same configured rate: `remoted.enroll.rate_limit.*` is the one
 enrollments with a **verified** password or enrollment token with uses left are charged to, and
 `remoted.enroll.unverified.rate_limit.*` the one re-enrollments, credential-less (Open mode)
-enrollments and spent enrollment tokens are charged to. `remoted.cacerts.rate_limit.*` governs `GET /cacerts`. The **refusals** are not here — those are `remoted.enroll.rate_limited`
-and `remoted.cacerts.rate_limited` above, with the rest of each endpoint's outcomes. The three pulls below answer a different question: how much of the
+enrollments and spent enrollment tokens are charged to. `remoted.cacerts.rate_limit.*` governs `GET /cacerts` and `remoted.crl.rate_limit.*` governs `GET /crl`, each with its own bucket of the same configured rate. The **refusals** are not here — those are `remoted.enroll.rate_limited`,
+`remoted.cacerts.rate_limited` and `remoted.crl.rate_limited` above, with the rest of each endpoint's outcomes. The three pulls below answer a different question: how much of the
 bucket's budget is left?
 
 All are pull metrics (read at scrape time) and read `0` while the listener is down. Reading them
@@ -556,7 +576,8 @@ legacy daemon counters that same response has always carried:
                        "413": 1, "429": 0, "500": 0, "503": 4, "other": 0 },
         "stateful":  { "...": 0 }, "stats": { "...": 0 },
         "config":    { "...": 0 }, "enroll": { "...": 0 },
-        "cacerts":   { "total": 34, "2xx": 34, "...": 0 }
+        "cacerts":   { "total": 34, "2xx": 34, "...": 0 },
+        "crl":       { "...": 0 }
       },
       "latency": {
         "stateless": { "count": 98213, "sum": 210394821, "min": 312, "max": 90210,
@@ -575,6 +596,8 @@ legacy daemon counters that same response has always carried:
       "downloads":       { "started": 12, "bytes_total": 48213004, "...": 0 },
       "tls":             { "cert_expiry_days": 3649, "ca_matches_leaf": 1 },
       "cacerts":         { "served": 34, "not_found": 0, "ca_mismatch": 0, "rate_limited": 0,
+                           "rate_limit": { "limit": 50, "burst": 100, "available": 100 } },
+      "crl":             { "served": 2, "not_found": 31, "rate_limited": 0, "invalid_dropped": 0,
                            "rate_limit": { "limit": 50, "burst": 100, "available": 100 } },
       "vd_scan":         { "requests_total": 8, "accepted": 8, "...": 0 }
     }
@@ -597,6 +620,7 @@ The group names map onto the catalog sections above one-for-one:
 | `downloads` | [`remoted.download.{started, rejected, not_found, open_error, bytes.total}`](#downloads--remoteddownload) |
 | `tls` | [`remoted.server.tls.*`](#tls-listener-certificate--remotedservertls) — `cert_expiry_days` is the catalog's one signed (and double-valued) metric, negative once expired |
 | `cacerts` | [`remoted.cacerts.*`](#ca-distribution--remotedcacerts), with [`remoted.cacerts.rate_limit.*`](#rate-limits--remotedendpointrate_limit) under `rate_limit` |
+| `crl` | [`remoted.crl.*`](#leaf-revocation--remotedcrl), with [`remoted.crl.rate_limit.*`](#rate-limits--remotedendpointrate_limit) under `rate_limit` |
 | `vd_scan` | [`remoted.scanvd.*`](#vd-scan-admission--remotedscanvd) |
 
 Conventions worth knowing before reading a response:
@@ -643,7 +667,7 @@ These rules say what sums to what — read them before comparing families:
 - A **rate-limit** refusal sits with the deferred-limiter shed, not with the budget shed: it
   counts **both** as that endpoint's `responses.429` and in `remoted.<endpoint>.rate_limited`. It is
   in none of that endpoint's other outcome cells — nothing was forwarded for it to have an outcome
-  about (on `/cacerts` the handler never ran; on `/enroll` only the credential check had).
+  about (on `/cacerts` and `/crl` the handler never ran; on `/enroll` only the credential check had).
 - **`/enroll` is counted twice on purpose, in two different vocabularies**: once by outcome
   (`remoted.enroll.*` — why it ended that way) and once by HTTP status and latency
   (`remoted.http.enroll.*` — what the agent got, and how long it waited). The two families are

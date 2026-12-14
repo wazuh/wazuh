@@ -70,8 +70,11 @@ the master to the workers:
 else is synchronized: not `/etc/wazuh-manager/certs/`, not the RBAC database, not `var/upgrade/`, not
 `queue/tasks/`. In particular the CA bundle a worker publishes to agents
 (`/etc/wazuh-manager/certs/root-ca.pem`) does not follow the master's: a worker pulls it with
-`wazuh-manager-certs --from-master`, the only write `wazuh-manager-certs` accepts on a worker (see the
-[CA Bundle Rotation Runbook](../remoted/ca-rotation.md)). What that means for agents reaching the
+`wazuh-manager-certs --from-master`, the only command of `wazuh-manager-certs` that changes a worker's bundle. Nor does
+`crl.pem`, the revocation list next to it: `--from-master` imports the master's CRLs into the worker's, and `wazuh-manager-certs revoke`,
+which also runs on a worker, signs with the CA key of the node it runs on, and `wazuh-manager-certs import-crl`, which also runs on a worker, imports a CRL signed elsewhere (see the
+[CA Bundle Rotation Runbook](../remoted/ca-rotation.md) and
+[Revoking a leaf certificate](../remoted/ca-rotation.md#revoking-a-leaf-certificate)). What that means for agents reaching the
 cluster through a load balancer is described in [What the cluster replicates, and what it does not](lb.md#4-what-the-cluster-replicates-and-what-it-does-not).
 
 ---

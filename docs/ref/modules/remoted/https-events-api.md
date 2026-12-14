@@ -175,7 +175,7 @@ A CA and a leaf installed out of step make `GET /cacerts` answer `503` `{"error"
 
 ## Authentication (JWT bearer)
 
-**Enrollment uses a separate credential; `GET /` and `GET /cacerts` need no bearer.** The other endpoints require the agent<->manager
+**Enrollment uses a separate credential; `GET /`, `GET /cacerts` and `GET /crl` need no bearer.** The other endpoints require the agent<->manager
 bearer token described in this section, keyed by an agent's pre-shared `client.keys` entry. An
 enrolling agent has no such entry yet, so `/enroll` cannot use it — it authenticates with an
 independent credential instead: a client certificate, a `wazuh-enroll+jwt` bearer of its own (keyed
@@ -437,16 +437,16 @@ Unavailable`** (server-side load-shedding, not rate limiting -- that is the `429
 `Retry-After` — the agent runs its own retry/backoff): the **in-flight byte budget** bounds total
 unprocessed payload in memory (its `503` also closes the connection), and the **deferred-work
 limiter** bounds how many requests are parked awaiting the downstream service (its `503` is answered
-on the open connection). The liveness `GET /` and the trust-bootstrap `GET /cacerts` are
-exempt from the byte budget: its exhaustion does not reject either route. Connection limits and
+on the open connection). The liveness `GET /`, the trust-bootstrap `GET /cacerts` and the revocation list `GET /crl` are
+exempt from the byte budget: its exhaustion does not reject any of them. Connection limits and
 TLS checks still apply. See the memory settings below.
 
 Rate limiting is a **separate** mechanism and answers **`429 Too Many Requests`** with a
-`Retry-After`. It applies to the two routes no credential can gate, `POST /enroll` and
-`GET /cacerts`, and only to those: every other route is already bounded by what the presented agent
+`Retry-After`. It applies to the three routes no credential can gate, `POST /enroll`,
+`GET /cacerts` and `GET /crl`, and only to those: every other route is already bounded by what the presented agent
 key permits. The bucket belongs to the **endpoint** (`POST /enroll` has two of the same rate, one
-for requests that verified a password or an enrollment token with uses left, and one for the rest),
-so the configured
+for requests that verified a password or an enrollment token with uses left, and one for the rest;
+`GET /cacerts` and `GET /crl` each have their own, of the same size), so the configured
 rate is a ceiling for every caller of this node rather than an allowance per agent — one client
 asking fast enough can consume the route's budget. See
 [the `remote.https` rate options](configuration.md#rate-limits-of-the-unauthenticated-routes)
@@ -461,7 +461,7 @@ the downstream answer **is** the session result; and the `503` remoted answers w
 (20 s by default, `0` omits it), because the sync server is still applying that session.
 
 **Statuses remoted never sends.** `426 Upgrade Required` is not part of this contract, and `429`
-is answered only on the two rate-limited routes above — capacity is shed with `503`, never `429`.
+is answered only on the three rate-limited routes above — capacity is shed with `503`, never `429`.
 The agent's client classifies both as retryable anyway, so an agent that logs a `426`, or a `429`
 on any other route, has been answered by something between it and the manager (a load balancer, a
 proxy, a WAF) rather than by remoted. Treat it as a sign to look at the intermediary — see
@@ -469,8 +469,8 @@ proxy, a WAF) rather than by remoted. Treat it as a sign to look at the intermed
 
 ## Endpoints
 
-The listener exposes **ten** agent-facing routes. Every one of them except `GET /`, `GET /cacerts`
-and `POST /enroll` is authenticated with the bearer token above. Whether or not its bullet lists
+The listener exposes **eleven** agent-facing routes. Every one of them except `GET /`, `GET /cacerts`,
+`GET /crl` and `POST /enroll` is authenticated with the bearer token above. Whether or not its bullet lists
 them, every authenticated route can also answer the shared `503 Service unavailable` of the
 capacity limits (the byte budget, the deferred-work limiter, the agent's own share) and the
 `500 Internal server error` the gateway answers when a handler raises — see
@@ -506,6 +506,11 @@ manager-local Unix socket (`GET /`, `GET /metrics`, `GET /status`, `GET /tls` on
   service), or **`503`** `{"error":"ca_mismatch"}` when the certificate this listener serves does not chain to
   the configured CA — refusing to hand out a CA that would make every verifying agent fail. See
   [CA certificate endpoint](#ca-certificate-endpoint-get-cacerts) below.
+- **`GET /crl`** — unauthenticated revocation list: the certificate revocation lists (CRLs) that
+  `wazuh-manager-certs` wrote next to the CA bundle (`revoke`, `import-crl`, `--from-master`), as `Content-Type: application/x-pem-file`
+  with a `Wazuh-CRL-Digest` header. Returns **`200`** with the PEM, **`404`** `{"error":"not_found"}` when
+  there is no CRL to serve, or **`429`** `{"error":"rate_limited"}` with a `Retry-After`. See
+  [CRL endpoint](#crl-endpoint-get-crl) below.
 - **`POST /stateless`** — authenticated event ingestion. Once the signature is verified, the module
   checks the literal `H ` prefix and 8 KiB H-line slice limit (**`400`** on failure; the agent drops
   `groups` from an H line that would exceed 8 KiB, and keeps only the id if it still does). It
@@ -573,7 +578,7 @@ manager-local Unix socket (`GET /`, `GET /metrics`, `GET /status`, `GET /tls` on
   `{id,name,ip,key,reenroll_secret}` on success (`reenroll_secret` absent only when `authd` sent none), or a mapped `4xx`/`5xx` on failure. See
   [Enrollment endpoint](#enrollment-endpoint-post-enroll) below for details.
 
-The machine-readable contract is published as OpenAPI, covering all ten routes:
+The machine-readable contract is published as OpenAPI, covering all eleven routes:
 [`agent-api.yaml`](agent-api.yaml), rendered by the ReDoc viewer `agent-api-reference.html` that
 ships next to it in the book.
 
@@ -605,7 +610,7 @@ requests are parked awaiting a downstream service. Those four are shared by ever
 per-agent share stops one agent from holding all of them: it counts the requests each authenticated
 agent has open and the decoded bytes they hold, refusing one more request before its body is
 decoded and a body that does not fit what is left of the agent's share. Exhausting any of them → a
-plain `503` (the agent retries; `GET /` and `GET /cacerts` are exempt from the byte budget).
+plain `503` (the agent retries; `GET /`, `GET /cacerts` and `GET /crl` are exempt from the byte budget).
 
 All other enrollment behavior (whether it is enabled, whether a password or a client certificate is
 required, which agent versions are accepted) is not a `remoted` setting: it is read from `authd`'s
@@ -931,6 +936,7 @@ update), which had no equivalent once agent-manager connections became stateless
     "config_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
   "ca_generation": 1758000000,
+  "crl_generation": "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c",
   "settings_hash": "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592",
   "tasks": [],
   "vd_feed_offset": 12345678
@@ -938,7 +944,7 @@ update), which had no equivalent once agent-manager connections became stateless
 ```
 
 Every field above except `vd_feed_offset` (omitted while the VD module is disabled, see above) is
-**always present**, `tasks` included — it is an empty array when the manager has
+**always present** (`crl_generation` is absent only from a remoted that predates it, see below), `tasks` included — it is an empty array when the manager has
 no work to hand over, never an absent key. `config_hash` is likewise always a string: when the agent's
 selector resolves to no `merged.mg`, or the file cannot be hashed, the manager sends the literal `"0"`
 rather than omitting the field or sending an empty string. `config_token` is always a **non-empty**
@@ -953,6 +959,17 @@ and no guard vouched for it (an unstamped file, or one a guard refused); and `nu
 servable bundle at all (nothing configured, or the configured file yields no certificate). `nlohmann::json` serialises object keys alphabetically, so on
 the wire `ca_generation` lands between `agent` and `settings_hash`, exactly as in the examples above.
 
+**`crl_generation` is the revocation counterpart of `ca_generation`, and it has three states.** A string of 64
+hexadecimal digits when [`GET /crl`](#crl-endpoint-get-crl) is serving at least one CRL; `null` when there is nothing to
+serve (no `crl.pem`, an empty one, or none of its CRLs signed by a certificate of the CA bundle, or the listener is not
+running); and the key **absent** only when the notify is answered by a remoted that predates the function. On the
+wire it lands between `ca_generation` and `settings_hash`, as in the examples above.
+
+`crl_generation` is the lowercase hexadecimal SHA-256 of the DER encodings of the CRLs being served, concatenated with no separator after sorting them byte by byte as unsigned values (when one encoding is a prefix of another, the shorter one goes first). That order is the order of the hash, not the order of the PEM blocks in the body. It is a fingerprint, not a counter: two values carry no order, a different value only means a different set. It equals the `Wazuh-CRL-Digest` header of `GET /crl`, and anyone can recompute it from the body.
+
+The value in the notify is read at most once per second, while `GET /crl` reads the file on every
+request: the notify can be up to 1 second behind the header of a `GET /crl` answered at the same moment.
+
 **Response with tasks (`200 OK`):**
 ```json
 {
@@ -962,6 +979,7 @@ the wire `ca_generation` lands between `agent` and `settings_hash`, exactly as i
     "config_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
   },
   "ca_generation": 1758000000,
+  "crl_generation": "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c",
   "settings_hash": "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592",
   "tasks": [
     {
@@ -1771,6 +1789,46 @@ distribute the CA out of band SHOULD.
 `remoted.http.cacerts.responses.*` the statuses, and the two `remoted.server.tls.*` pulls publish the
 evaluation itself (`cert_expiry_days`, negative once expired, and `ca_matches_leaf`) — see
 [Metrics](metrics.md#tls-listener-certificate--remotedservertls).
+
+## CRL endpoint (`GET /crl`)
+
+`wazuh-manager-certs revoke` signs the CRL of this node's CA into `crl.pem`, which holds one CRL per issuer, next to the CA bundle (see
+[Revoking a leaf certificate](ca-rotation.md#revoking-a-leaf-certificate)); `import-crl` adds CRLs signed elsewhere and
+`--from-master` brings the master's. `GET /crl` publishes that file, so a
+worker can import it with `wazuh-manager-certs --from-master` and, later, an agent can check the leaves it is shown.
+Agents do not enforce the CRL yet: the manager publishes it, and revoking a leaf does not by itself stop an agent from trusting it.
+
+**No authentication, no `protocol-version`, no body.** Like `GET /cacerts`, the route is registered without the bearer
+gateway: anything sent besides the target is ignored, the route is exempt from the in-flight byte budget, and it is
+served under the [global prefix](#endpoints) (`GET /wazuh-manager/crl` with the shipped configuration; the bare path
+answers `404`). There is no `401`, `413` or `503` on this route.
+
+| Outcome | HTTP | Body | Meaning |
+| --- | --- | --- | --- |
+| Served | `200` | the CRLs that are valid, as canonical PEM, `Content-Type: application/x-pem-file`, plus a `Wazuh-CRL-Digest` header (64 lowercase hexadecimal digits, the value of `crl_generation`) | At least one CRL of `crl.pem` is signed by a certificate of the current CA bundle |
+| No CRL | `404` | `{"error":"not_found"}`, `Content-Type: application/json`, no `Wazuh-CRL-Digest` header | `crl.pem` is absent or empty, or none of its CRLs is signed by a certificate of the CA bundle, or the listener is stopping. Nothing was revoked on this node yet, or the file was removed |
+| Rate limited | `429` | `{"error":"rate_limited"}` + `Retry-After` | Over [`remote.https.cacerts_rate_limit`](configuration.md#httpscacerts_rate_limit); the route has a bucket of its own, of the same size as the one of `GET /cacerts` |
+
+**What is served.** Each request reads `crl.pem` again, and the CA bundle too when the file holds at least one CRL, and
+serves only the CRLs signed by a certificate of that bundle that may sign CRLs (no `keyUsage` extension, or one that
+includes `cRLSign`). A CRL whose CA is no longer in the bundle is not served;
+it is counted in [`remoted.crl.invalid_dropped`](metrics.md#leaf-revocation--remotedcrl) and logged as a warning. The
+`Wazuh-CRL-Digest` header is the fingerprint defined under [Notify (keepalive)](#notify-keepalive), computed over the CRLs of the body, so a
+client can recompute it from what it received.
+
+**When a file cannot be read.** If `crl.pem` is unreadable, larger than 64 KiB (65536 bytes) or not a canonical CRL
+file, or the CA bundle is unreadable or malformed, remoted keeps serving and announcing the last good set, and logs a
+warning at most once every 90 seconds (`CRL: keeping the last good CRL set: `, or `CRL: no CRL is served: ` when it is serving none). That set was validated against the bundle of the time: it can outlive the CA that signed it
+until the files are readable again. A file that is absent or empty is not an error: it ends the service at once.
+
+**Limits.** `remoted.crl.invalid_dropped` only counts on a `GET /crl`, while the warning of the source does not wait for a
+`GET /crl`: an agent's notify rereads the file too. A CRL made outside the tool (for instance by `openssl ca -gencrl`) is served once
+`wazuh-manager-certs import-crl` has brought it into `crl.pem`; see
+[Importing a CRL signed elsewhere](ca-rotation.md#importing-a-crl-signed-elsewhere).
+
+**Observability.** `remoted.crl.{served,not_found,rate_limited,invalid_dropped}` count the outcomes,
+`remoted.http.crl.responses.*` the statuses (the `404` lands in `other`; there is no latency histogram), and
+`remoted.crl.rate_limit.*` the bucket — see [Metrics](metrics.md#leaf-revocation--remotedcrl).
 
 ## Testing
  `src/remoted/remoted_module/tools/send_stateless.py` mints the `wazuh-agent+jwt` bearer and sends

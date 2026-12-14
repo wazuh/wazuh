@@ -35,7 +35,7 @@ flowchart LR
         direction TB
         subgraph HTTPS["HTTPS server (C++, remoted_module) — :1517"]
             AUTH["Auth middleware<br/>JWT bearer + registered address"]
-            EP["Endpoints<br/>/ · cacerts · enroll · stateless · stateful<br/>control · download · stats · config · scan/vd"]
+            EP["Endpoints<br/>/ · cacerts · crl · enroll · stateless · stateful<br/>control · download · stats · config · scan/vd"]
             BUD["In-flight byte budget<br/>+ deferred-work limiter"]
         end
         subgraph LEG["Legacy pipeline (C) — :1514"]
@@ -109,7 +109,7 @@ when it silently is not.
 
 ### Endpoints
 
-Ten agent-facing routes, each served under the
+Eleven agent-facing routes, each served under the
 [`https.global_prefix`](configuration.md#httpsglobal_prefix) (`/wazuh-manager/` by default). Full
 request/response contracts in [HTTPS Agent API](https-events-api.md); machine-readable in
 [`agent-api.yaml`](agent-api.yaml).
@@ -118,6 +118,7 @@ request/response contracts in [HTTPS Agent API](https-events-api.md); machine-re
 | --- | --- | --- |
 | `GET /` | Unauthenticated liveness probe | — |
 | `GET /cacerts` | Unauthenticated CA distribution; the agent must independently authenticate the CA, for example with a pin | filesystem |
+| `GET /crl` | Unauthenticated publication of the certificate revocation lists (`crl.pem`) with their `Wazuh-CRL-Digest`; agents do not enforce them yet | filesystem |
 | `POST /enroll` | Agent registration; bridges to `authd`, which keeps all enrollment logic | authd local socket |
 | `POST /stateless` | Event batches (H/E wire format) | Engine, `POST /events/enriched` |
 | `POST /stateful` | Whole inventory sync sessions, relayed opaquely | Inventory Sync Server |
@@ -133,16 +134,16 @@ The manager processes what it has capacity for rather than buffering into a fixe
 bounded in two phases, and excess load is shed with a plain `503`:
 
 1. **In-flight byte budget** — bounds the total unprocessed payload held in memory, reserved before
-   a route runs. `GET /` and `GET /cacerts` are exempt from this budget; its exhaustion does not
-   cause either route to return `503`. Connection limits and TLS checks still apply.
+   a route runs. `GET /`, `GET /cacerts` and `GET /crl` are exempt from this budget; its exhaustion does not
+   cause any of them to return `503`. Connection limits and TLS checks still apply.
 2. **Deferred-work limiter** — bounds how many requests are parked awaiting a downstream service.
 
 Neither sends `Retry-After`: this is server-side load-shedding, not rate limiting, and the
 agent runs its own retry/backoff. See [Configuration](configuration.md) for the sizing knobs and
 [Metrics](metrics.md) for what to watch.
 
-Rate limiting is the third, separate bound, on the two routes whose callers hold no agent
-credential: `GET /cacerts` has one token bucket in front of the route; `POST /enroll` has two of the
+Rate limiting is the third, separate bound, on the three routes whose callers hold no agent
+credential: `GET /cacerts` and `GET /crl` have each one token bucket of their own, of the same configured rate, in front of the route; `POST /enroll` has two of the
 same configured rate, charged by the handler once the credential is classified — one for
 enrollments whose password or enrollment token this node verified, one for everything else
 (re-enrollment bearers, no credential, spent tokens). Each bucket is a node-wide ceiling, not a
@@ -223,7 +224,7 @@ Agent sends event → listener → decrypt and validate → classify:
 ## Configuration
 
 The `<remote>` section of `/etc/wazuh-manager/wazuh-manager.conf` holds the listeners (`<https>`,
-`<legacy>`), the HTTPS body cap and the rate limits of the two unauthenticated routes, and the agent
+`<legacy>`), the HTTPS body cap and the rate limits of the three unauthenticated routes, and the agent
 version policy (`<agents>`); the block the installer writes is in
 [Configuration — Installed Configuration](configuration.md#installed-configuration). Everything
 else is an internal option in `/etc/wazuh-manager/wazuh-manager-internal-options.conf`: the HTTPS
@@ -234,7 +235,7 @@ server's transport, capacity and downstream knobs (`remoted.http_*`, `remoted.ma
 
 ## References
 
-- [HTTPS Agent API](https-events-api.md) — the agent-facing protocol and all ten endpoints
+- [HTTPS Agent API](https-events-api.md) — the agent-facing protocol and all eleven endpoints
 - [OpenAPI contract](agent-api.yaml) — the same contract as OpenAPI 3 (rendered in the book by the `agent-api-reference.html` viewer beside this page)
 - [Configuration](configuration.md)
 - [Metrics](metrics.md)
