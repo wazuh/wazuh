@@ -25,8 +25,9 @@
  *   </container_security>
  *
  * modulesd parses the same element for <container_instances> and <syscollector>
- * (see wmodules-container-instances.c); each daemon takes its own half and steps
- * over the other's, which is why both readers carry a known-siblings list.
+ * (see wmodules-container-instances.c); each daemon takes its own half. This reader
+ * steps over every other child silently: the runtime reader in modulesd sees the same
+ * block on the same agent and reports unknown children once.
  *
  * Two things follow from a <directories> entry living here rather than in the
  * top-level <syscheck>:
@@ -35,9 +36,7 @@
  *   - it is never walked on the host, which is why these entries go into their
  *     own list instead of syscheck->directories.
  */
-static const char* CS_XML_CONTAINER_INSTANCES = "container_instances";
 static const char* CS_XML_SYSCHECK = "syscheck";
-static const char* CS_XML_SYSCOLLECTOR = "syscollector";
 static const char* CS_XML_ENABLED = "enabled";
 static const char* CS_XML_DIRECTORIES = "directories";
 static const char* CS_XML_FREQUENCY = "frequency";
@@ -471,16 +470,12 @@ int Read_ContainerSecuritySyscheck(const OS_XML* xml, xml_node* node, void* d1)
                 break;
             }
         }
-        else if (strcmp(children[i]->element, CS_XML_CONTAINER_INSTANCES) == 0 ||
-                 strcmp(children[i]->element, CS_XML_SYSCOLLECTOR) == 0)
-        {
-            /* modulesd's half of the block. Step over it silently: warning here would
-             * fire on every correct configuration. */
-            continue;
-        }
         else
         {
-            mwarn("Unknown option '%s' in <container_security>.", children[i]->element);
+            /* Everything else is modulesd's half of the block. Its runtime reader parses
+             * the same block on this agent and reports unknown children once, so warning
+             * here would repeat it, and fire on every correct configuration. */
+            continue;
         }
     }
 

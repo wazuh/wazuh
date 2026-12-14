@@ -156,7 +156,7 @@ static void test_container_images_block_is_obsolete(void **state) {
  * instead of rejecting it as an unknown element. */
 static void test_container_security_is_valid_for_other_daemons(void **state) {
     if (write_conf("<container_security>"
-                   "<docker><enabled>yes</enabled></docker>"
+                   "<container_instances><type>docker</type></container_instances>"
                    "<images><enabled>yes</enabled></images>"
                    "</container_security>") != 0) {
         fail();
@@ -402,6 +402,49 @@ static wm_container_images_t *container_images_data(const wmodule *module) {
                       "No such tag '" child "' inside 'container_security', ignoring it.");          \
     } while (0)
 
+/* An unknown child is reported once. On a Linux agent the runtime reader of the same daemon reports it and the
+ * images reader stays quiet; everywhere else the images reader is the only one. */
+#if defined(__linux__) && defined(TEST_AGENT_TARGET)
+#define expect_unknown_container_security_child(child)                                               \
+    expect_string(__wrap__mwarn, formatted_msg, "Unknown option '" child "' in <container_security>.")
+#else
+#define expect_unknown_container_security_child(child) expect_unknown_child_reported(child)
+#endif
+
+/* On a Linux agent the runtime reader reads the block too. With no runtime child in it, it leaves runtime
+ * security off and says so once at debug level, with no error. */
+#if defined(__linux__) && defined(TEST_AGENT_TARGET)
+#define expect_runtime_reader_idle()                                                                 \
+    expect_string(__wrap__mdebug1, formatted_msg,                                                    \
+                  "<container_security> has no runtime security section. Runtime security stays disabled.")
+#else
+#define expect_runtime_reader_idle() do { } while (0)
+#endif
+
+/* What the runtime reader of a Linux agent logs for the engine blocks of a test. Nothing is logged elsewhere. */
+#if defined(__linux__) && defined(TEST_AGENT_TARGET)
+#define expect_runtime_reader_info(message) expect_string(__wrap__minfo, formatted_msg, message)
+#define expect_runtime_reader_warning(message) expect_string(__wrap__mwarn, formatted_msg, message)
+#define expect_runtime_reader_error(message) expect_string(__wrap__merror, formatted_msg, message)
+#else
+#define expect_runtime_reader_info(message) do { } while (0)
+#define expect_runtime_reader_warning(message) do { } while (0)
+#define expect_runtime_reader_error(message) do { } while (0)
+#endif
+
+/* The runtime reader of a Linux agent adds its own module to the list, so the images module is counted by tag. */
+static void assert_images_module_count(const wmodule *modules, int expected) {
+    int count = 0;
+
+    for (; modules; modules = modules->next) {
+        if (modules->tag && !strcmp(modules->tag, "container_images")) {
+            count++;
+        }
+    }
+
+    assert_int_equal(count, expected);
+}
+
 /* <images> alone is a valid <container_security> block: it configures the module with the
  * same options the top-level block had. */
 static void test_container_security_images_only(void **state) {
@@ -422,10 +465,12 @@ static void test_container_security_images_only(void **state) {
         fail();
     }
 
+    expect_runtime_reader_idle();
+
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
 
     wm_container_images_t *data = container_images_data(wmodules);
-    assert_null(wmodules->next);
+    assert_images_module_count(wmodules, 1);
     assert_int_equal(data->enabled, 1);
     assert_int_equal(data->scan_on_start, 0);
     assert_int_equal(data->interval, 7200);
@@ -443,21 +488,17 @@ static void test_container_security_linux_steps_over_runtime_children(void **sta
     wmodule *wmodules = NULL;
 
     if (write_conf("<container_security>"
-                   "<docker><enabled>yes</enabled></docker>"
                    "<container_instances><type>docker</type></container_instances>"
                    "<syscheck><directories>/etc</directories></syscheck>"
                    "<syscollector><interval>1h</interval></syscollector>"
-                   "<kubernetes>anything</kubernetes>"
                    "<images><enabled>no</enabled></images>"
                    "</container_security>") != 0) {
         fail();
     }
 
-    expect_runtime_child_reported("docker");
     expect_runtime_child_reported("container_instances");
     expect_runtime_child_reported("syscheck");
     expect_runtime_child_reported("syscollector");
-    expect_runtime_child_reported("kubernetes");
 
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
     assert_int_equal(container_images_data(wmodules)->enabled, 0);
@@ -478,7 +519,9 @@ static void test_container_security_without_images_registers_nothing(void **stat
     expect_runtime_child_reported("container_instances");
 
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
-    assert_null(wmodules);
+    assert_images_module_count(wmodules, 0);
+
+    wm_free(wmodules);
 }
 
 /* An unrecognised child is reported on every platform: no reader of the block knows it. */
@@ -492,7 +535,8 @@ static void test_container_security_other_children_follow_the_platform(void **st
         fail();
     }
 
-    expect_unknown_child_reported("unknown");
+    expect_unknown_container_security_child("unknown");
+    expect_runtime_reader_idle();
 
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
     assert_non_null(container_images_data(wmodules));
@@ -507,6 +551,8 @@ static void test_container_security_empty_images_uses_defaults(void **state) {
     if (write_conf("<container_security><images></images></container_security>") != 0) {
         fail();
     }
+
+    expect_runtime_reader_idle();
 
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
 
@@ -536,10 +582,13 @@ static void test_container_security_repeated_blocks_merge(void **state) {
         fail();
     }
 
+    expect_runtime_reader_idle();
+    expect_runtime_reader_idle();
+
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
 
     wm_container_images_t *data = container_images_data(wmodules);
-    assert_null(wmodules->next);
+    assert_images_module_count(wmodules, 1);
     assert_int_equal(data->enabled, 0);
     assert_int_equal(data->interval, 1800);
     assert_int_equal(data->references_count, 2);
@@ -561,6 +610,7 @@ static void test_container_security_beside_the_obsolete_block(void **state) {
     expect_string(__wrap__mwarn, formatted_msg,
                   "(1223): 'container_images' is no longer supported and will be ignored. "
                   "Image scanning is configured in <container_security><images>.");
+    expect_runtime_reader_idle();
 
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
 
@@ -621,8 +671,9 @@ static void test_local_docker_binds_the_container_instances_socket(void **state)
     wm_free(wmodules);
 }
 
-/* The <docker> tag of the proposed runtime configuration is bound the same way. */
-static void test_local_docker_binds_the_docker_tag_socket(void **state) {
+/* Runtime security does not parse a <docker> section, so the images module does not bind to one either: the
+ * entry is dropped as if no engine were configured. */
+static void test_local_docker_does_not_bind_a_docker_section(void **state) {
     wmodule *wmodules = NULL;
 
     if (write_conf("<container_security>"
@@ -632,11 +683,16 @@ static void test_local_docker_binds_the_docker_tag_socket(void **state) {
         fail();
     }
 
+    expect_unknown_container_security_child("docker");
+    expect_runtime_reader_idle();
+    expect_local_warning("The 'local' reference 'docker' at module 'container_images' needs the Docker engine of the "
+                         "same 'container_security' block, and none is configured. Ignoring it.");
+
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
 
     wm_container_images_t *data = container_images_data(wmodules);
-    assert_int_equal(data->references_count, 1);
-    assert_string_equal(data->docker_socket, "/run/podman.sock");
+    assert_int_equal(data->references_count, 0);
+    assert_null(data->docker_socket);
 
     wm_free(wmodules);
 }
@@ -671,6 +727,7 @@ static void test_local_docker_without_an_engine_is_dropped(void **state) {
         fail();
     }
 
+    expect_runtime_reader_idle();
     expect_local_warning("The 'local' reference 'docker' at module 'container_images' needs the Docker engine of the "
                          "same 'container_security' block, and none is configured. Ignoring it.");
 
@@ -695,6 +752,7 @@ static void test_local_docker_needs_an_enabled_docker_engine(void **state) {
         fail();
     }
 
+    expect_runtime_reader_warning("Unknown option 'socket_path' in a <container_instances> block of type 'kubernetes'.");
     expect_local_warning("The 'local' reference 'docker' at module 'container_images' needs the Docker engine of the "
                          "same 'container_security' block, and none is configured. Ignoring it.");
 
@@ -712,6 +770,9 @@ static void test_local_docker_needs_an_enabled_docker_engine(void **state) {
         fail();
     }
 
+    expect_runtime_reader_info("<container_instances> block of type 'docker' is disabled.");
+    expect_runtime_reader_error("Invalid <container_security> configuration: no enabled <container_instances> block of "
+                                "type 'docker' or 'kubernetes' was found. Module disabled.");
     expect_local_warning("The 'local' reference 'docker' at module 'container_images' needs the Docker engine of the "
                          "same 'container_security' block, and it is disabled. Ignoring it.");
 
@@ -725,12 +786,14 @@ static void test_local_docker_an_enabled_engine_wins_over_a_disabled_one(void **
     wmodule *wmodules = NULL;
 
     if (write_conf("<container_security>"
-                   "<docker><enabled>no</enabled><socket_path>/run/off.sock</socket_path></docker>"
+                   "<container_instances><enabled>no</enabled><type>docker</type><socket_path>/run/off.sock</socket_path></container_instances>"
                    "<images><references><local>docker</local></references></images>"
                    "<container_instances><type>docker</type><socket_path>/run/on.sock</socket_path></container_instances>"
                    "</container_security>") != 0) {
         fail();
     }
+
+    expect_runtime_reader_info("<container_instances> block of type 'docker' is disabled.");
 
     assert_int_equal(ReadConfig(CWMODULE, TEST_CONF_PATH, &wmodules, NULL), 0);
 
@@ -787,6 +850,9 @@ static void test_local_docker_repeated_keeps_the_first_socket(void **state) {
         fail();
     }
 
+    expect_runtime_reader_error("Duplicate <container_instances> block of type 'docker'.");
+    expect_runtime_reader_error("Invalid <container_security> configuration: two <container_instances> blocks share a "
+                                "<type>. Module disabled.");
     expect_local_warning("The 'local' reference 'docker' at module 'container_images' repeats one already configured, "
                          "ignoring it. Its Docker socket, '/run/one.sock', is used.");
     expect_local_warning("The 'local' reference 'docker' at module 'container_images' repeats one already configured, "
@@ -806,13 +872,13 @@ static void test_local_is_reported_outside_linux(void **state) {
     wmodule *wmodules = NULL;
 
     if (write_conf("<container_security>"
-                   "<docker><enabled>yes</enabled></docker>"
+                   "<container_instances><type>docker</type></container_instances>"
                    "<images><references><local>docker</local><archive>/var/tmp/a.tar</archive></references></images>"
                    "</container_security>") != 0) {
         fail();
     }
 
-    expect_runtime_child_reported("docker");
+    expect_runtime_child_reported("container_instances");
     expect_local_warning("The 'local' reference 'docker' at module 'container_images' needs a container engine, "
                          "which is only supported on Linux agents, ignoring it.");
 
@@ -948,7 +1014,7 @@ int main(void) {
         cmocka_unit_test_teardown(test_container_security_invalid_images_is_rejected, teardown_conf_file),
 #ifdef __linux__
         cmocka_unit_test_teardown(test_local_docker_binds_the_container_instances_socket, teardown_conf_file),
-        cmocka_unit_test_teardown(test_local_docker_binds_the_docker_tag_socket, teardown_conf_file),
+        cmocka_unit_test_teardown(test_local_docker_does_not_bind_a_docker_section, teardown_conf_file),
         cmocka_unit_test_teardown(test_local_docker_without_a_socket_uses_the_default, teardown_conf_file),
         cmocka_unit_test_teardown(test_local_docker_without_an_engine_is_dropped, teardown_conf_file),
         cmocka_unit_test_teardown(test_local_docker_needs_an_enabled_docker_engine, teardown_conf_file),

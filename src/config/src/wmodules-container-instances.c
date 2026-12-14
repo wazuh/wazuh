@@ -55,6 +55,8 @@ static const char* CI_XML_INTERVAL = "interval";
 /* syscheckd's half of <container_security>, parsed by Read_ContainerSecuritySyscheck.
  * Named here so this reader steps over it instead of warning about it. */
 static const char* CI_XML_SYSCHECK = "syscheck";
+/* The container images module's half of <container_security>, read by Read_ContainerSecurityImages. */
+static const char* CI_XML_IMAGES = "images";
 
 /* Invalid configurations disable the module but never abort agent startup
  * (fail closed). */
@@ -304,6 +306,9 @@ int wm_container_instances_read(const OS_XML* xml, xml_node** nodes, wmodule* mo
         return 0;
     }
 
+    int runtime_children = 0;
+    int block_invalid = 0;
+
     for (int i = 0; nodes[i]; i++)
     {
         if (!nodes[i]->element)
@@ -312,21 +317,32 @@ int wm_container_instances_read(const OS_XML* xml, xml_node** nodes, wmodule* mo
         }
         if (strcmp(nodes[i]->element, CI_XML_CONTAINER_INSTANCES) == 0)
         {
-            if (wm_container_instances_parse_block(xml, nodes[i], config) < 0)
+            /* Already invalidated and reported; fail closed, not fatal. The loop goes on so
+             * the unknown children after it are still reported, but no later block is parsed. */
+            if (!block_invalid && wm_container_instances_parse_block(xml, nodes[i], config) < 0)
             {
-                return 0; /* Already invalidated and reported; fail closed, not fatal. */
+                block_invalid = 1;
             }
+
+            runtime_children++;
         }
         else if (strcmp(nodes[i]->element, CI_XML_SYSCHECK) == 0)
         {
             /* syscheckd reads this one; warning here would fire on every correct
              * configuration. */
+            runtime_children++;
             continue;
         }
         else if (strcmp(nodes[i]->element, CI_XML_SYSCOLLECTOR) == 0)
         {
             /* Handled by Read_ContainerSecurity, which holds the module list this
              * block has to reach. */
+            runtime_children++;
+            continue;
+        }
+        else if (strcmp(nodes[i]->element, CI_XML_IMAGES) == 0)
+        {
+            /* The container images module reads this one, same as syscheck above. */
             continue;
         }
         else
@@ -335,11 +351,22 @@ int wm_container_instances_read(const OS_XML* xml, xml_node** nodes, wmodule* mo
         }
     }
 
+    if (block_invalid)
+    {
+        return 0;
+    }
+
     /* Each registered block is one enrichment source; both types enable
      * dual-runtime monitoring. */
     if (!config->kubernetes_present && !config->docker_present)
     {
-        if (!config->invalid)
+        if (!runtime_children)
+        {
+            /* A block with only <images> is not a runtime configuration, so there is
+             * nothing to be invalid. */
+            mdebug1("<container_security> has no runtime security section. Runtime security stays disabled.");
+        }
+        else if (!config->invalid)
         {
             wm_container_instances_invalidate(
                 config, "no enabled <container_instances> block of type 'docker' or 'kubernetes' was found");

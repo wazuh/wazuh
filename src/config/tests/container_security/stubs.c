@@ -150,3 +150,19 @@ void w_file_cloexec(FILE* fp)
 {
     (void)fp;
 }
+
+/* Used by wmodules-syscollector.c to spot its deprecated options. */
+int w_is_str_in_array(char* const* ar, const char* str)
+{
+    while (*ar)
+    {
+        if (strcmp(*ar, str) == 0)
+        {
+            return 1;
+        }
+
+        ar++;
+    }
+
+    return 0;
+}

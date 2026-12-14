@@ -433,6 +433,130 @@ static void CaseRetiredSyscollectorOptions(void)
     }
 }
 
+/* <images> belongs to the container images module, which reads it in the same daemon. */
+static void CaseImagesSiblingIgnored(void)
+{
+    printf("case 20: the images module's half of the block is stepped over silently\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <container_instances><type>docker</type></container_instances>"
+                                           "  <images><enabled>yes</enabled></images>"
+                                           "</container_security>");
+    Check(c && c->enabled == 1, "module still enabled");
+    Check(g_warn_count == 0, "no warning about <images>");
+    Check(!log_contains("Unknown option"), "not reported as an unknown option");
+}
+
+/* A block that only configures image scanning is not an invalid runtime configuration. */
+static void CaseImagesOnlyLeavesRuntimeOff(void)
+{
+    printf("case 21: a block with only <images> leaves runtime security off without an error\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <images><enabled>yes</enabled></images>"
+                                           "</container_security>");
+    Check(c && c->enabled == 0, "module disabled");
+    Check(c && c->invalid == 0, "not marked invalid");
+    Check(g_error_count == 0, "no error");
+    Check(g_warn_count == 0, "no warning");
+}
+
+/* Runtime children without an enabled engine block stay an error, <images> beside them or not. */
+static void CaseRuntimeChildrenWithoutEngineStayInvalid(void)
+{
+    printf("case 22: runtime children and no enabled engine block is still an error\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <syscheck><enabled>yes</enabled></syscheck>"
+                                           "  <images><enabled>yes</enabled></images>"
+                                           "</container_security>");
+    Check(c && c->enabled == 0, "module disabled");
+    Check(c && c->invalid == 1, "marked invalid");
+    Check(g_error_count == 1, "one error");
+    Check(log_contains("no enabled <container_instances> block"), "names the missing block");
+}
+
+/* The images module no longer binds to a <docker> section, so both readers agree on one shape:
+ * this reader does not parse it either, and says so. */
+static void CaseDockerSectionIsUnknown(void)
+{
+    printf("case 23: a <docker> section is not an engine block\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <docker><enabled>yes</enabled></docker>"
+                                           "  <images><enabled>yes</enabled></images>"
+                                           "</container_security>");
+    Check(c && c->enabled == 0, "module disabled");
+    Check(g_warn_count == 1, "one warning");
+    Check(log_contains("Unknown option 'docker' in <container_security>."), "reported as an unknown option");
+}
+
+/* The images module leaves unknown children to this reader on a Linux agent: one warning, from here. */
+static void CaseTypoIsReportedOnce(void)
+{
+    printf("case 24: a misspelt child is reported once\n");
+    log_reset();
+    ParseXml("<container_security>"
+             "  <container_instances><type>docker</type></container_instances>"
+             "  <image><enabled>yes</enabled></image>"
+             "</container_security>");
+    Check(g_warn_count == 1, "one warning");
+    Check(log_contains("Unknown option 'image' in <container_security>."), "names the child");
+}
+
+/* The runtime reader owns the unknown-child warning on a Linux agent, so an invalid engine block must not hide
+ * the children after it. The module stays disabled, and a valid block after the invalid one in the same section
+ * is not parsed. */
+static void CaseInvalidBlockDoesNotHideLaterChildren(void)
+{
+    printf("case 25: an invalid engine block still lets later unknown children be reported\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <container_instances><type>bogus</type></container_instances>"
+                                           "  <container_instances><type>docker</type></container_instances>"
+                                           "  <image><enabled>yes</enabled></image>"
+                                           "</container_security>");
+    Check(c && c->enabled == 0, "module disabled");
+    Check(c && c->invalid == 1, "marked invalid");
+    Check(c && c->docker_present == 0 && c->kubernetes_present == 0, "the valid block after it is not parsed");
+    Check(g_warn_count == 1, "one warning");
+    Check(log_contains("Unknown option 'image' in <container_security>."), "the later typo is reported");
+}
+
+/* ossec.conf and agent.conf can both carry the block: an images-only block must not disable the runtime
+ * configuration of the other, whichever is read first. */
+static void CaseImagesOnlyBlockMergesAfterRuntime(void)
+{
+    printf("case 26: a runtime block then an images-only block keeps runtime security on\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <container_instances><type>docker</type></container_instances>"
+                                           "</container_security>"
+                                           "<container_security>"
+                                           "  <images><enabled>yes</enabled></images>"
+                                           "</container_security>");
+    Check(c && c->enabled == 1, "module enabled");
+    Check(c && c->docker_present == 1, "docker source kept");
+    Check(g_error_count == 0, "no error");
+    Check(g_warn_count == 0, "no warning");
+}
+
+static void CaseImagesOnlyBlockMergesBeforeRuntime(void)
+{
+    printf("case 27: an images-only block then a runtime block keeps runtime security on\n");
+    log_reset();
+    wm_container_instances_t* c = ParseXml("<container_security>"
+                                           "  <images><enabled>yes</enabled></images>"
+                                           "</container_security>"
+                                           "<container_security>"
+                                           "  <container_instances><type>docker</type></container_instances>"
+                                           "</container_security>");
+    Check(c && c->enabled == 1, "module enabled");
+    Check(c && c->docker_present == 1, "docker source kept");
+    Check(g_error_count == 0, "no error");
+    Check(g_warn_count == 0, "no warning");
+}
+
 int main(void)
 {
     printf("<container_security> configuration parser contract\n\n");
@@ -456,6 +580,14 @@ int main(void)
     CaseSyscollectorBadInterval();
     CaseSyscheckSiblingIgnored();
     CaseRetiredSyscollectorOptions();
+    CaseImagesSiblingIgnored();
+    CaseImagesOnlyLeavesRuntimeOff();
+    CaseRuntimeChildrenWithoutEngineStayInvalid();
+    CaseDockerSectionIsUnknown();
+    CaseTypoIsReportedOnce();
+    CaseInvalidBlockDoesNotHideLaterChildren();
+    CaseImagesOnlyBlockMergesAfterRuntime();
+    CaseImagesOnlyBlockMergesBeforeRuntime();
 
     printf("\n%d check(s), %d failure(s)\n", g_checks, g_failures);
     if (g_failures)

@@ -51,14 +51,15 @@ This enables the module with default settings:
 
 ### The `<container_security>` Block
 
-`<container_security>` is shared with container runtime security, which reads its own children (`<container_instances>`, `<syscheck>`, `<syscollector>` and the engine sections). The images module reads only `<images>`.
+`<container_security>` is shared with container runtime security, which reads its own children (`<container_instances>`, `<syscheck>` and `<syscollector>`). The images module reads only `<images>`.
 
-| Platform | `<images>` | Other children of `<container_security>` |
-|----------|------------|------------------------------------------|
-| Linux | Read. | The runtime children (`<container_instances>`, `<syscheck>`, `<syscollector>`, `<docker>`, `<kubernetes>`) are left to runtime security: they are stepped over here and not reported. Any other child is reported once with `No such tag '<tag>' inside 'container_security', ignoring it.`, since nothing else validates it and a typo such as `<image>` would otherwise be silent. |
-| macOS and Windows | Read. | Runtime security is not available. Each runtime child is reported once with `The '<tag>' tag inside 'container_security' is only supported on Linux agents, ignoring it.`, any other child with `No such tag '<tag>' inside 'container_security', ignoring it.`, and the agent keeps running. |
+| Where the block is read | `<images>` | Other children of `<container_security>` |
+|-------------------------|------------|------------------------------------------|
+| Linux agent | Read. | The runtime children (`<container_instances>`, `<syscheck>`, `<syscollector>`) are left to runtime security and not reported here. Any other child, such as a `<docker>` section or a typo like `<image>`, is reported once, by the runtime security reader in `wazuh-modulesd`, with `Unknown option '<tag>' in <container_security>.`. The images module and `wazuh-syscheckd` stay silent about it. |
+| Manager validating a shared `agent.conf` | Read and validated. | Runtime security has no reader there. The runtime children are stepped over, and any other child is reported once by the images module with `No such tag '<tag>' inside 'container_security', ignoring it.`. |
+| macOS and Windows agents | Read. | Runtime security is not available. Each runtime child is reported once with `The '<tag>' tag inside 'container_security' is only supported on Linux agents, ignoring it.`, any other child with `No such tag '<tag>' inside 'container_security', ignoring it.`, and the agent keeps running. |
 
-A block that holds only `<images>` is valid. Settings can be split across `ossec.conf` and a shared `agent.conf`, and across several `<container_security>` blocks: every `<images>` section configures the same module. References and registry entries add up, and every other option keeps the last value read.
+A block that holds only `<images>` is valid: runtime security stays off without an error. Settings can be split across `ossec.conf` and a shared `agent.conf`, and across several `<container_security>` blocks: every `<images>` section configures the same module. References and registry entries add up, and every other option keeps the last value read.
 
 The top-level `<container_images>` block no longer exists. It is ignored, and each daemon that reads the configuration logs this line once, like any other obsolete setting:
 
@@ -149,12 +150,7 @@ The grammar holds three entry types.
 </container_security>
 ```
 
-The engine block is read as runtime security writes it. Both shapes are recognised, in any order inside the block, and the module reads only their `<socket_path>` and `<enabled>`; the rest is validated by runtime security:
-
-| Shape | Docker engine |
-|-------|---------------|
-| `<container_instances>` with `<type>docker</type>` | Today's shape. |
-| `<docker>` | The shape of the proposed runtime configuration. |
+The engine block is read as runtime security writes it: only a `<container_instances>` block with `<type>docker</type>` is the Docker engine, so both readers agree on which engine is configured. Its options may come in any order, and the module reads only its `<socket_path>` and `<enabled>`; the rest is validated by runtime security. A `<docker>` or `<kubernetes>` section is not an engine block: runtime security does not parse it, so `<local>docker</local>` does not bind to it.
 
 An image pulled by digest has no tag, so it is named by the repository its digest names. When the block holds several Docker engine blocks, an enabled one is used, whatever its position, over a disabled one.
 

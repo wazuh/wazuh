@@ -280,7 +280,7 @@ static void test_Test_WModule_sca_error_uses_program_tag(void **state) {
 static void test_Test_WModule_container_security_images_valid_content_is_accepted(void **state) {
     if (write_conf("<agent_config>"
                     "<container_security>"
-                    "<docker><enabled>yes</enabled></docker>"
+                    "<container_instances><type>docker</type></container_instances>"
                     "<images>"
                     "<enabled>yes</enabled>"
                     "<references><archive>/var/tmp/images/app.tar</archive></references>"
@@ -289,6 +289,24 @@ static void test_Test_WModule_container_security_images_valid_content_is_accepte
                     "</agent_config>") != 0) {
         fail();
     }
+
+    assert_int_equal(Test_WModule(TEST_CONF_PATH), 0);
+}
+
+/* The manager has no runtime security reader, so the images reader is the one that reports an unknown child of
+ * <container_security> in a shared agent.conf. */
+static void test_Test_WModule_container_security_unknown_child_is_reported_once(void **state) {
+    if (write_conf("<agent_config>"
+                    "<container_security>"
+                    "<image><enabled>yes</enabled></image>"
+                    "<images><enabled>yes</enabled></images>"
+                    "</container_security>"
+                    "</agent_config>") != 0) {
+        fail();
+    }
+
+    expect_any(__wrap__mtwarn, tag);
+    expect_string(__wrap__mtwarn, formatted_msg, "No such tag 'image' inside 'container_security', ignoring it.");
 
     assert_int_equal(Test_WModule(TEST_CONF_PATH), 0);
 }
@@ -351,6 +369,7 @@ int main(void) {
         cmocka_unit_test_teardown(test_Test_WModule_sca_error_uses_program_tag, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_sca_agent_policy_path_no_warning, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_container_security_images_valid_content_is_accepted, teardown_conf_file),
+        cmocka_unit_test_teardown(test_Test_WModule_container_security_unknown_child_is_reported_once, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_container_security_images_invalid_content_is_reported, teardown_conf_file),
         cmocka_unit_test(test_Read_WModule_syscollector_warns_without_agent_cfg),
     };
