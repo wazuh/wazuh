@@ -84,6 +84,10 @@ All notable changes to this project will be documented in this file.
 
 ### Ruleset
 
+#### Added
+
+- Added rules for the exploitation of NemesIIS (CVE-2026-142748) in IIS and ASP.NET and for the activity after it: NemesIIS URL markers in the IIS W3C log, `w3wp.exe` starting a shell, discovery tool or `vbc.exe` (Sysmon event 1 and event 4688), and reads of the ASP.NET machine keys. ([#42490](https://github.com/wazuh/wazuh/pull/42490))
+
 #### Fixed
 
 - Fixed SCA checks that failed compliant hosts or passed non-compliant ones: `compare =<` evaluated as equality in the CentOS 8, 9 and 10 and Oracle Linux 9 and 10 policies, the mail transfer agent local-only check inverted in 10 RHEL-family policies, the bootloader `audit=1` and `audit_backlog_limit` checks reading `/etc/default/grub` in the Debian 12, Debian 13 and Ubuntu 22.04 policies, and the sudo authentication timeout check failing compliant values in the Debian 12 and 13 policies. ([#41589](https://github.com/wazuh/wazuh/pull/41589))
