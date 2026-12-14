@@ -58,7 +58,7 @@ void fim_calculate_dbsync_difference(const directory_t *configuration,
 
     if (configuration->options & CHECK_SIZE) {
         if (aux = cJSON_GetObjectItem(old_data, "size"), aux != NULL) {
-            cJSON_AddNumberToObject(old_attributes, "size", aux->valueint);
+            cJSON_AddNumberToObject(old_attributes, "size", cJSON_GetNumberValue(aux));
             cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("file.size"));
         }
     }
@@ -321,7 +321,7 @@ cJSON * fim_attributes_json(const cJSON *dbsync_event, const fim_file_data *data
     } else {
         if (configuration->options & CHECK_SIZE) {
             if (aux = cJSON_GetObjectItem(dbsync_event, "size"), aux != NULL) {
-                cJSON_AddNumberToObject(attributes, "size", aux->valueint);
+                cJSON_AddNumberToObject(attributes, "size", cJSON_GetNumberValue(aux));
             }
         }
 

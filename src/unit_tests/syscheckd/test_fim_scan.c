@@ -5645,12 +5645,60 @@ static void test_fim_calculate_dbsync_difference_inode_number(void **state) {
     cJSON_Delete(changed_attributes);
 }
 
+/* Sizes >= 2 GiB must not be clamped to INT_MAX (cJSON valueint) in the deleted event attributes. */
+static void test_fim_attributes_json_size_above_int_max(void **state) {
+    (void) state;
+    directory_t configuration = { .options = CHECK_SIZE };
+    const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        cJSON *dbsync_event = cJSON_Parse(sizes[i]);
+        cJSON *attributes = fim_attributes_json(dbsync_event, NULL, &configuration);
+
+        assert_non_null(attributes);
+        cJSON *size = cJSON_GetObjectItem(attributes, "size");
+        assert_non_null(size);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
+
+        cJSON_Delete(dbsync_event);
+        cJSON_Delete(attributes);
+    }
+}
+
+/* Sizes >= 2 GiB must not be clamped to INT_MAX (cJSON valueint) in the previous size of modified events. */
+static void test_fim_calculate_dbsync_difference_size_above_int_max(void **state) {
+    (void) state;
+    directory_t configuration = { .options = CHECK_SIZE };
+    const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        cJSON *changed_data_json = cJSON_Parse(sizes[i]);
+        cJSON *old_attributes = cJSON_CreateObject();
+        cJSON *changed_attributes = cJSON_CreateArray();
+
+        fim_calculate_dbsync_difference(&configuration, changed_data_json, changed_attributes, old_attributes);
+
+        assert_int_equal(cJSON_GetArraySize(changed_attributes), 1);
+        assert_string_equal(cJSON_GetArrayItem(changed_attributes, 0)->valuestring, "file.size");
+        cJSON *size = cJSON_GetObjectItem(old_attributes, "size");
+        assert_non_null(size);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
+
+        cJSON_Delete(changed_data_json);
+        cJSON_Delete(old_attributes);
+        cJSON_Delete(changed_attributes);
+    }
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         /* fim_attributes_json */
         cmocka_unit_test_teardown(test_fim_attributes_json, teardown_delete_json),
         cmocka_unit_test_setup_teardown(test_dbsync_attributes_json, setup_json_event_attributes, teardown_json_event_attributes),
         cmocka_unit_test(test_fim_attributes_json_inode_number),
+        cmocka_unit_test(test_fim_attributes_json_size_above_int_max),
 
         /* fim_audit_json */
         cmocka_unit_test_teardown(test_fim_audit_json, teardown_delete_json),
@@ -5845,6 +5893,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_db_remove_entry, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test_setup_teardown(test_fim_db_process_missing_entry, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test(test_fim_calculate_dbsync_difference_inode_number),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_size_above_int_max),
     };
     const struct CMUnitTest fim_regex_tests[] = {
         /* fim_check_ignore */
