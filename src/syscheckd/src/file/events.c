@@ -157,7 +157,9 @@ void fim_calculate_dbsync_difference(const directory_t *configuration,
 
     if (configuration->options & CHECK_MTIME) {
         if (aux = cJSON_GetObjectItem(old_data, "mtime"), aux != NULL) {
-            if (fim_add_mtime_json_item(old_attributes, aux)) {
+            if (cJSON_IsString(aux) || cJSON_IsNumber(aux)) {
+                // Still a change when the previous value cannot be written, or the event would be dropped.
+                fim_add_mtime_json_item(old_attributes, aux);
                 cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("file.mtime"));
             }
         }
