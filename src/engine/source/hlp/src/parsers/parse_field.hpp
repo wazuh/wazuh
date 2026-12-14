@@ -60,9 +60,12 @@ public:
  * @param input The string to parse the field from.
  * @param delimiter The delimiter character used to separate fields.
  * @param quote The quote character used to enclose fields that contain delimiter characters.
- * @param escape The escape character used to escape quote or escape characters inside a field.
+ * @param escape The escape character. When it differs from @p quote, inside a quoted field it escapes the quote and
+ * itself, read left to right, so an escaped escape character does not escape the quote after it; before any other
+ * character, and outside quotes, it is plain data. When it is the quote, a doubled quote is an escaped quote.
  * @param strict Whether strict parsing should be used. If true, fields not enclosed in quotes cannot contain quotes.
- * @return An optional Field object containing the parsed field, or std::nullopt if the input is invalid.
+ * @return An optional Field object containing the parsed field, or std::nullopt if the input is invalid. The field
+ * is marked as escaped when it holds at least one escaped quote or escaped escape character.
  */
 std::optional<Field>
 getField(std::string_view input, const char delimiter, const char quote, const char escape, bool strict);

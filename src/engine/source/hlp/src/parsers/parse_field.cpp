@@ -37,8 +37,21 @@ getField(std::string_view input, const char delimiter, const char quote, const c
         {
             if (quote_opened && quote != escape && input[i] == escape)
             {
-                // Handle escape character
-                last_escape_location = i;
+                // The escape character consumes the quote or the escape character after it, which is then data.
+                // Before anything else it is data itself.
+                const auto escaped =
+                    escapedTokenLen(input, i, {std::string_view {&escape, 1}, std::string_view {&quote, 1}});
+                if (escaped > 0)
+                {
+                    isEscaped = true;
+                    i += escaped;
+                    if (i + 1 >= input.size())
+                    {
+                        // The input ends inside the quotes
+                        return {};
+                    }
+                    continue;
+                }
             }
             if (input[i] == quote)
             {
