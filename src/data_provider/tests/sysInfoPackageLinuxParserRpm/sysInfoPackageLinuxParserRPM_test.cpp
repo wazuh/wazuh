@@ -17,6 +17,8 @@
 #include <rpm/rpmts.h>
 #include <rpm/rpmmacro.h>
 #include <db.h>
+#include <filesystem>
+#include <fstream>
 
 
 using ::testing::_;
@@ -612,4 +614,64 @@ TEST(SysInfoPackageLinuxParserRPM_test, invalidPackageParsingRpmFallback)
     {
         wrapper.callbackMock(data);
     });
+}
+
+TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesRpmFallback)
+{
+    const auto root {std::filesystem::temp_directory_path() / "sysInfoPackageLinuxParserRPM_pythonPackages"};
+    const auto site {(root / "site").string()};
+    const auto writeFile {[](const std::string & path)
+    {
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+        std::ofstream {path};
+    }};
+
+    std::filesystem::remove_all(root);
+    writeFile(site + "/dir.dist-info/METADATA");
+    writeFile(site + "/dir.egg-info/PKG-INFO");
+    writeFile(site + "/file.egg-info");
+    writeFile(site + "/file.dist-info");
+    std::filesystem::create_directories(site + "/missing.dist-info");
+    std::filesystem::create_directories(site + "/missing.egg-info");
+    writeFile(site + "/upper.EGG-INFO/PKG-INFO");
+    writeFile(site + "/partial.egg-infox/PKG-INFO");
+    writeFile(site + "/module.py");
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return(
+                                                                site + "/dir.dist-info\n" +
+                                                                site + "/dir.dist-info\n" +
+                                                                site + "/dir.egg-info\n" +
+                                                                site + "/file.egg-info\n" +
+                                                                site + "/file.egg-info\n" +
+                                                                site + "/file.dist-info\n" +
+                                                                site + "/file.dist-info\r\n" +
+                                                                site + "/missing.dist-info\n" +
+                                                                site + "/missing.egg-info\n" +
+                                                                site + "/absent.dist-info\n" +
+                                                                site + "/upper.EGG-INFO\n" +
+                                                                site + "/partial.egg-infox\n" +
+                                                                site + "/module.py\n"));
+
+    std::unordered_set<std::string> pythonPackages {"/existing/METADATA"};
+    getRpmPythonPackages(pythonPackages);
+
+    const std::unordered_set<std::string> expected
+    {
+        "/existing/METADATA",
+        site + "/dir.dist-info/METADATA",
+        site + "/dir.egg-info/PKG-INFO",
+        site + "/file.egg-info",
+        site + "/file.dist-info"
+    };
+    EXPECT_EQ(pythonPackages, expected);
+
+    std::filesystem::remove_all(root);
 }
