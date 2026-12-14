@@ -71,6 +71,10 @@ All notable changes to this project will be documented in this file.
 
 ### Ruleset
 
+#### Added
+
+- Added rules for the exploitation of NemesIIS (CVE-2026-142748) in IIS and ASP.NET and for the activity after it: NemesIIS URL markers in the IIS W3C log, `w3wp.exe` starting a shell, discovery tool or `vbc.exe` (Sysmon event 1 and event 4688), and reads of the ASP.NET machine keys. ([#42490](https://github.com/wazuh/wazuh/pull/42490))
+
 #### Fixed
 
 - Fixed the CIS Oracle Linux 10 SCA check 38531 (bootloader password is set) failing on every host, including those with a GRUB2 password, because of a stray quote at the end of its rule. ([#41539](https://github.com/wazuh/wazuh/pull/41539))
