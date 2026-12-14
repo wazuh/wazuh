@@ -30,6 +30,7 @@ add_library(manager_certs_core STATIC
   src/commands/pruneExpired.cpp
   src/commands/stamp.cpp
   src/commands/masterTransport.cpp
+  src/commands/revoke.cpp
   src/commands/fromMaster.cpp)
 
 target_include_directories(manager_certs_core

@@ -67,6 +67,7 @@ namespace
                    "                      nothing expired it writes nothing.\n"
                    "  stamp               Publish the CA bundle's certificates unchanged, under a new\n"
                    "                      generation.\n"
+                   "  revoke <certificate>  Revoke a leaf issued by this node's CA: add its serial to crl.pem\n"
                    "\n"
                    "  --from-master [--master <host>] [--port <port>]\n"
                    "                      Worker nodes only: download the CA bundle the master publishes at\n"
@@ -90,6 +91,10 @@ namespace
                    "'add', 'remove', 'prune-expired' and 'stamp' write: they must run as root, on the\n"
                    "master node, and each takes an exclusive lock on <bundle>.lock while it reads, validates\n"
                    "and replaces the bundle. None of them creates the bundle.\n"
+                   "\n"
+                   "'revoke' writes crl.pem next to the CA bundle: run it as root on the node that holds the\n"
+                   "CA key, master or worker; it takes a shared lock on <config dir>/ca and the exclusive\n"
+                   "<bundle>.lock, each for at most 30 s.\n"
                    "\n"
                    "'--from-master' writes too, and mirrors that rule: root, on a WORKER node, under the same\n"
                    "lock -- taken before it connects, so the CA that verifies the master is the one the write\n"
@@ -507,7 +512,7 @@ namespace
         const bool writes = command == "add" || command == "remove" || command == "prune-expired" || command == "stamp";
         if (!fromMaster)
         {
-            if (command != "inspect" && command != "check" && !writes)
+            if (command != "inspect" && command != "check" && command != "revoke" && !writes)
             {
                 return usageError("'" + command + "' is not a wazuh-manager-certs command");
             }
@@ -519,6 +524,13 @@ namespace
                 {
                     return usageError("'" + command + "' takes exactly one argument: " +
                                       (command == "add" ? "the file to add" : "the identity to remove"));
+                }
+            }
+            else if (command == "revoke")
+            {
+                if (positional.size() != 2)
+                {
+                    return usageError("'revoke' takes exactly one argument: the certificate to revoke");
                 }
             }
             else if (positional.size() != 1)
@@ -580,6 +592,20 @@ namespace
             }
         }
 
+        // `revoke` gets G0 only: it writes crl.pem, which needs root, but it runs wherever the CA
+        // key is -- master or worker -- so G7 must not apply. An empty node type is what keeps
+        // writeEnvironmentFailure()'s worker check from ever firing here.
+        if (command == "revoke")
+        {
+            int guardExit = 0;
+            const std::string failure = manager_certs::writeEnvironmentFailure("revoke", ::geteuid(), "", guardExit);
+            if (!failure.empty())
+            {
+                std::fprintf(stderr, "wazuh-manager-certs: %s\n", failure.c_str());
+                return guardExit;
+            }
+        }
+
         const std::string bundlePathString = stringAt(json, "/remote/https/ca_certificate");
         const std::string leafPathString = stringAt(json, "/remote/https/certificate");
         if (bundlePathString.empty())
@@ -592,6 +618,34 @@ namespace
         }
         const std::filesystem::path bundlePath = resolvePath(bundlePathString, homePath);
         const std::filesystem::path leafPath = resolvePath(leafPathString, homePath);
+
+        if (command == "revoke")
+        {
+            // The certificate is read here, bounded and before any lock, like `add`'s input: main.cpp
+            // stays the piece that opens the files the operator names.
+            const std::filesystem::path inputPath {positional[1]};
+            const BoundedRead inputRead = readBounded(inputPath);
+            if (!inputRead.contents)
+            {
+                return environmentError(describeReadFailure("input file", inputPath, inputRead));
+            }
+
+            // ca/ sits next to the configuration file, the same <CONF>/ca the credential resolver
+            // manages; a bare relative -f has no parent, which means the current directory.
+            std::filesystem::path configDirectory = filePath.parent_path();
+            if (configDirectory.empty())
+            {
+                configDirectory = ".";
+            }
+
+            manager_certs::RevokeRequest request;
+            request.caDirectory = configDirectory / "ca";
+            request.bundlePath = bundlePath;
+            request.input = *inputRead.contents;
+            request.inputDisplay = inputPath.string();
+            request.nodeType = stringAt(json, "/cluster/node_type");
+            return manager_certs::runRevoke(request, std::cout, std::cerr);
+        }
 
         if (fromMaster)
         {
