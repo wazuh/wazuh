@@ -279,7 +279,7 @@ void performIOCSync(const std::weak_ptr<::ioc::kvdb::IKVDBManager>& weakKvdbMana
             std::string tmpDbName = std::string(entry.dbName) + tmpSuffix;
             std::string originalDbName = std::string(entry.dbName);
 
-            if (!kvdbManager->exists(originalDbName))
+            if (!kvdbManager->isRegistered(originalDbName))
             {
                 LOG_WARNING_L(lambdaName.c_str(),
                               "[{}] Original DB {} does not exist, skipping hot-swap for this DB",

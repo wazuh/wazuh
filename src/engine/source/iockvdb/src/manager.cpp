@@ -437,6 +437,17 @@ bool KVDBManager::exists(std::string_view dbName) const noexcept
     return it->second->hasInstance();
 }
 
+bool KVDBManager::isRegistered(std::string_view dbName) const noexcept
+{
+    std::shared_lock<std::shared_mutex> lk(m_registryMutex);
+    return m_handles.find(std::string(dbName)) != m_handles.end();
+}
+
+bool KVDBManager::isEmpty(std::string_view dbName) const
+{
+    return liveInstance(dbName)->isEmpty();
+}
+
 template<typename ReadFn>
 std::optional<json::Json> KVDBManager::readKey(std::string_view dbName, ReadFn&& read) const
 {

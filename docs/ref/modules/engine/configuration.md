@@ -600,6 +600,35 @@ grep wazuh-manager-analysisd /var/wazuh-manager/logs/wazuh-manager.log | grep -E
    `Failed to create PIT. … Status code: 503` or `Policy download for space '<space>' ended after <n> of <total>
    documents` mean the indexer could not answer for every shard, usually because a node was restarting. Nothing
    partial was imported and the deployed route stays; the next cycle synchronizes once the node is back.
+5. An IOC type that fails three cycles in a row logs one error, then warnings again while the failures go on:
+   ```
+   [IOC::Sync] IOC type '<type>' failed to synchronize 3 times in a row; IOC detection for it uses the previous version: <error>
+   ```
+   `the previous version` means the IOCs of the last successful synchronization are still used; `no data` means
+   detection has no IOCs of that type (none was synchronized, or its local database is missing or empty). A
+   cycle that fails before reaching the types (for example, the IOC index is missing) logs
+   `[IOC::Sync] IOC types '<type>', ... failed to synchronize 3 times in a row: <error>`.
+   Cycles skipped because the indexer content is not ready do not count. The count lives in memory and restarts
+   with the manager.
+6. `[IOC::Sync] Database '<db>' for IOC type '<type>' exists but holds no IOCs; forcing a full resync` means the
+   local IOC database holds no IOCs while its hash still matches the indexer's: the same cycle downloads it again.
+   It is also logged once after each restart for an IOC type that is empty in the indexer, which is then
+   downloaded once more.
+   An IOC database registered at start-up whose directory is missing no longer stops the engine; the next
+   synchronization, scheduled or manual, fills it.
+7. While an IOC type downloads, a page the indexer throttles (`429`, for example its heap circuit breaker), answers
+   `502`/`503`/`504` or does not answer is asked again on the same point in time, with half the IOCs, after a
+   growing wait (about 2 s with ±50 % jitter, up to 30 s); each retry logs:
+   ```
+   [indexer-connector] Page <n> of 'wazuh-threatintel-enrichments' failed (status <status>); retrying <n> of 5 with <hits> hits in <ms> ms
+   ```
+
+   A failure without an HTTP status (a timeout, a refused connection) reads `failed (status -1: <error>)`, where `<error>` is the
+   connector's whole message (curl's reason and a bounded excerpt of the answer, if any).
+   The download goes on from where it stopped. After 5 retries of the same page, or when the next wait would end
+   more than 240 s after the last request that went through, the type fails as in item 5; a stop of the manager
+   ends the wait at once. Retries that recur on every cycle mean the indexer is short of memory for the page
+   size: lower `analysisd.ioc_indexer_connector_sync_batch_size` or give the indexer more heap.
 
 ## See also
 

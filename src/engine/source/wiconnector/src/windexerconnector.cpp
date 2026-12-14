@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -37,8 +41,17 @@ constexpr std::string_view POLICY_INDEX {"wazuh-threatintel-policies"}; ///< Pol
 constexpr std::string_view IOC_INDEX {"wazuh-threatintel-enrichments"}; ///< IOC index name
 constexpr std::string_view IOC_HASHES_DOC_ID {"__ioc_type_hashes__"};   ///< IOC hash manifest document ID
 constexpr std::size_t SINGLE_RESULT_SIZE {1};                           ///< Size for single result queries
-constexpr std::size_t HASH_QUERY_SIZE {1};                        ///< Size for hash query (expecting single result)
-constexpr std::size_t SAFE_STREAM_PAGE_SIZE {1000};               ///< Hard cap for streaming page size
+constexpr std::size_t HASH_QUERY_SIZE {1};          ///< Size for hash query (expecting single result)
+constexpr std::size_t SAFE_STREAM_PAGE_SIZE {1000}; ///< Hard cap for streaming page size
+
+// Retry of one page of the IOC download that the indexer throttled or could not answer. The point in time is renewed
+// by every request the indexer receives, so the waits of a page must end within its keep-alive counted from the last
+// request that went through; the window leaves a 60 s margin before the 5 m keep-alive.
+constexpr std::size_t MAX_PAGE_RETRIES {5};                       ///< Retries of one page
+constexpr std::chrono::milliseconds PAGE_RETRY_BASE {2000};       ///< Wait before the first retry, before jitter
+constexpr std::chrono::milliseconds PAGE_RETRY_CAP {30000};       ///< Longest wait, after jitter
+constexpr std::chrono::milliseconds PAGE_RETRY_WINDOW {240000};   ///< Waits end within this of the last good request
+constexpr std::chrono::milliseconds PAGE_RETRY_SLICE {100};       ///< Longest sleep between two stop checks
 constexpr std::string_view REMOTE_CONF_INDEX {".wazuh-settings"}; ///< remote conf index name
 constexpr std::string_view CTI_CONSUMERS_INDEX {".wazuh-cti-consumers"}; ///< CTI consumers index name
 constexpr long HTTP_NOT_FOUND {404};                                     ///< Status of a search on a missing index
@@ -114,6 +127,33 @@ nlohmann::json getSortCriteria()
 }
 
 /**
+ * @brief Sort criteria of the consumer lookup inside a point in time.
+ *
+ * The lookup asks for one document by id, so there is no tie to break. Sorting it on `_id` would make the indexer build
+ * and keep loaded the `_id` fielddata of every index of the point in time, the data index included.
+ */
+nlohmann::json getConsumerSortCriteria()
+{
+    nlohmann::json sort = R"([{"_shard_doc": "asc"}])"_json;
+    return sort;
+}
+
+/**
+ * @brief Sort criteria of the paged searches of queryByBatches.
+ *
+ * `_shard_doc` only identifies a document inside its own index, so the tiebreaker has to tell apart documents of
+ * different indices of the same point in time. `document.id` does it, for the documents that carry it, with doc values,
+ * without loading the fielddata that sorting on `_id` makes the indexer build. `unmapped_type` is needed because the
+ * index of the point in time that holds the consumers has no such field.
+ */
+nlohmann::json getBatchSortCriteria()
+{
+    nlohmann::json sort =
+        R"([{"_shard_doc": "asc"}, {"document.id": {"order": "asc", "unmapped_type": "keyword"}}])"_json;
+    return sort;
+}
+
+/**
  * @brief The array of hits of a search answer.
  *
  * Every member of an answer is looked up through a check: the answer comes from the network, and looking up
@@ -166,8 +206,9 @@ nlohmann::json getSearchAfter(const nlohmann::json& hits)
 /**
  * @brief Cursor of the next page, which must differ from the one that produced this page.
  *
- * A point in time search sorted by `_shard_doc` never repeats a cursor. An answer that does would make the
- * next request identical to this one, and the loop endless.
+ * A point in time search sorted by `_shard_doc` plus a tiebreaker never repeats a cursor while the tiebreaker
+ * tells apart documents of different indices. An answer that does would make the next request identical to this
+ * one, and the loop endless.
  */
 nlohmann::json getNextSearchAfter(const nlohmann::json& hits, const std::optional<nlohmann::json>& current)
 {
@@ -355,7 +396,7 @@ std::vector<std::string> buildPitIndices(std::vector<std::string> baseIndices,
 bool validateConsumerReadyInPit(IIndexerConnectorAsync& async, const PointInTime& pit, std::string_view consumerId)
 {
     nlohmann::json consumerQuery = {{"ids", {{"values", {consumerId}}}}};
-    nlohmann::json consumerSort = getSortCriteria();
+    nlohmann::json consumerSort = getConsumerSortCriteria();
     nlohmann::json consumerSource = {{"includes", {"status"}}, {"excludes", nlohmann::json::array()}};
 
     nlohmann::json consumerHits =
@@ -390,6 +431,153 @@ bool validateConsumerReadyInPit(IIndexerConnectorAsync& async, const PointInTime
 
     LOG_DEBUG("[indexer-connector] Consumer '{}' PIT check: ready", std::string(consumerId));
     return true;
+}
+
+/**
+ * @brief Uniform jitter in [-0.5, 0.5], from an engine of the calling thread: a scheduled sync and a manual one may
+ * retry at the same time.
+ */
+double defaultRetryJitter()
+{
+    thread_local std::mt19937_64 engine {std::random_device {}()};
+    std::uniform_real_distribution<double> distribution(-0.5, 0.5);
+    return distribution(engine);
+}
+
+/// @brief @p timing with every empty member set to its default.
+RetryTiming completeRetryTiming(RetryTiming timing)
+{
+    if (!timing.now)
+    {
+        timing.now = []()
+        {
+            return std::chrono::steady_clock::now();
+        };
+    }
+    if (!timing.sleep)
+    {
+        timing.sleep = [](std::chrono::milliseconds duration)
+        {
+            std::this_thread::sleep_for(duration);
+        };
+    }
+    if (!timing.jitter)
+    {
+        timing.jitter = defaultRetryJitter;
+    }
+    return timing;
+}
+
+/**
+ * @brief Whether a failed page search is worth retrying on the same cursor.
+ *
+ * The indexer throttled it or could not answer it (429, 502, 503, 504), or no answer came at all: a transport
+ * failure, a timeout included, carries no HTTP status. A body that cannot be used is not transport (it is
+ * DocumentRejected), and any other status will not change by asking again.
+ */
+bool isTransientPageFailure(const IndexerConnectorException& e)
+{
+    const auto status = e.statusCode();
+    if (status == 429 || status == 502 || status == 503 || status == 504)
+    {
+        return true;
+    }
+    return status <= 0 && e.category() == IndexerConnectorException::Category::Other;
+}
+
+/// @brief Wait before retry @p retry (from 1): exponential, jittered, then capped.
+std::chrono::milliseconds pageRetryWait(std::size_t retry, double jitter)
+{
+    const double factor = 1.0 + std::clamp(jitter, -0.5, 0.5);
+    const double scaled = static_cast<double>(PAGE_RETRY_BASE.count()) * std::ldexp(1.0, static_cast<int>(retry - 1));
+    const auto wait = std::chrono::milliseconds {std::llround(scaled * factor)};
+    return std::min(PAGE_RETRY_CAP, wait);
+}
+
+/// @brief One page of a batched search, and the number of hits it was asked for.
+struct PageAnswer
+{
+    nlohmann::json hits;
+    std::size_t requestedSize;
+};
+
+/**
+ * @brief Searches one page, retrying it on the same point in time and cursor while the failure is transient.
+ *
+ * Every retry asks for half the hits of the previous attempt (at least one) after a wait that grows with the retry.
+ * It gives up, throwing the last failure, after MAX_PAGE_RETRIES retries, when the wait would end later than
+ * PAGE_RETRY_WINDOW after @p lastGoodSend, or when a stop is requested during the wait.
+ *
+ * @param lastGoodSend When the last request that went through was sent; moved to the send of this page on success.
+ */
+PageAnswer searchPageWithRetry(IIndexerConnectorAsync& async,
+                               const PointInTime& pit,
+                               std::size_t size,
+                               const nlohmann::json& query,
+                               const nlohmann::json& sort,
+                               const std::optional<nlohmann::json>& searchAfter,
+                               const std::optional<nlohmann::json>& source,
+                               const RetryTiming& timing,
+                               std::chrono::steady_clock::time_point& lastGoodSend,
+                               const std::atomic<bool>& shutdownRequested,
+                               std::string_view indexName,
+                               std::size_t page)
+{
+    std::size_t retry = 0;
+    while (true)
+    {
+        const auto sentAt = timing.now();
+        try
+        {
+            auto hits = async.search(pit, size, query, sort, searchAfter, source);
+            lastGoodSend = sentAt;
+            return {std::move(hits), size};
+        }
+        catch (const IndexerConnectorException& e)
+        {
+            if (!isTransientPageFailure(e))
+            {
+                throw;
+            }
+
+            ++retry;
+            const auto wait = pageRetryWait(retry, timing.jitter());
+            if (retry > MAX_PAGE_RETRIES || lastGoodSend + PAGE_RETRY_WINDOW < timing.now() + wait)
+            {
+                throw;
+            }
+
+            size = std::max<std::size_t>(1, size / 2);
+            // Without an HTTP status the status alone does not tell a timeout from a refused connection
+            const auto reason = e.statusCode() > 0 ? fmt::format("status {}", e.statusCode())
+                                                   : fmt::format("status {}: {}", e.statusCode(), e.what());
+            LOG_WARNING("[indexer-connector] Page {} of '{}' failed ({}); retrying {} of {} with {} hits in {} ms",
+                        page,
+                        indexName,
+                        reason,
+                        retry,
+                        MAX_PAGE_RETRIES,
+                        size,
+                        wait.count());
+
+            // Slept in slices so that a stop does not wait for the backoff
+            auto remaining = wait;
+            while (true)
+            {
+                if (shutdownRequested.load(std::memory_order_relaxed))
+                {
+                    throw;
+                }
+                if (remaining.count() <= 0)
+                {
+                    break;
+                }
+                const auto slice = std::min(PAGE_RETRY_SLICE, remaining);
+                timing.sleep(slice);
+                remaining -= slice;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -448,6 +636,7 @@ std::string Config::toJson() const
  * Wrapper of IndexerConnector class implementation
  ****************************************************************************************/
 WIndexerConnector::WIndexerConnector(std::string_view jsonOssecConfig, const std::size_t maxHitsPerRequest)
+    : m_retryTiming(completeRetryTiming({}))
 {
     if (maxHitsPerRequest == 0)
     {
@@ -479,6 +668,7 @@ WIndexerConnector::WIndexerConnector(std::string_view jsonOssecConfig, const std
 WIndexerConnector::WIndexerConnector(const Config& config,
                                      const LogFunctionType& logFunction,
                                      const std::size_t maxHitsPerRequest)
+    : m_retryTiming(completeRetryTiming({}))
 {
     if (maxHitsPerRequest == 0)
     {
@@ -501,7 +691,10 @@ WIndexerConnector::WIndexerConnector(const Config& config,
     m_indexerConnectorAsync = std::make_unique<IndexerConnectorAsyncAdapter>(std::move(inner));
 }
 
-WIndexerConnector::WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async, const std::size_t maxHitsPerRequest)
+WIndexerConnector::WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async,
+                                     const std::size_t maxHitsPerRequest,
+                                     RetryTiming timing)
+    : m_retryTiming(completeRetryTiming(std::move(timing)))
 {
     if (!async)
     {
@@ -1118,7 +1311,8 @@ WIndexerConnector::streamIocsByType(std::string_view iocType,
             ++streamedDocs;
         },
         sourceFilter,
-        consumerIdToValidate);
+        consumerIdToValidate,
+        /*retryThrottledPages=*/true);
 
     if (!result.has_value())
     {
@@ -1134,7 +1328,8 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
                                   std::size_t batchSize,
                                   const std::function<void(const json::Json&)>& onDocument,
                                   const std::optional<std::string_view>& sourceFilter,
-                                  const std::optional<std::string_view>& consumerIdToValidate)
+                                  const std::optional<std::string_view>& consumerIdToValidate,
+                                  bool retryThrottledPages)
 {
     std::shared_lock lock(m_mutex);
     if (!m_indexerConnectorAsync)
@@ -1170,23 +1365,29 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
     // Build PIT indices: include consumer index when consumer validation is requested
     auto pitIndices = buildPitIndices({std::string(indexName)}, consumerIdToValidate);
 
+    // Send time of the last request that went through: the retry window of a page is counted from it
+    auto lastGoodSend = m_retryTiming.now();
     auto pit = m_indexerConnectorAsync->createPointInTime(pitIndices, PIT_KEEP_ALIVE, true);
     auto pitGuard = makePitGuard(pit, *m_indexerConnectorAsync);
 
     // Validate consumer is ready within the PIT snapshot before streaming
     if (consumerIdToValidate.has_value())
     {
+        const auto sentAt = m_retryTiming.now();
         if (!validateConsumerReadyInPit(*m_indexerConnectorAsync, pit, *consumerIdToValidate))
         {
             return std::nullopt;
         }
+        lastGoodSend = sentAt;
     }
 
-    nlohmann::json sort = getSortCriteria();
+    nlohmann::json sort = getBatchSortCriteria();
     std::optional<nlohmann::json> searchAfter = std::nullopt;
     std::size_t processedDocs = 0;
     std::size_t pages = 0;
     std::size_t streamedBytes = 0;
+    // Hits asked for in the next page: a retried page asks for fewer, and the size grows back after it
+    std::size_t currentSize = effectiveBatchSize;
 
     while (true)
     {
@@ -1197,8 +1398,30 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
         }
         ++pages;
 
-        nlohmann::json hits =
-            m_indexerConnectorAsync->search(pit, effectiveBatchSize, query, sort, searchAfter, source);
+        nlohmann::json hits;
+        std::size_t requestedSize = currentSize;
+        if (retryThrottledPages)
+        {
+            auto answer = searchPageWithRetry(*m_indexerConnectorAsync,
+                                              pit,
+                                              currentSize,
+                                              query,
+                                              sort,
+                                              searchAfter,
+                                              source,
+                                              m_retryTiming,
+                                              lastGoodSend,
+                                              m_shutdownRequested,
+                                              indexName,
+                                              pages);
+            hits = std::move(answer.hits);
+            requestedSize = answer.requestedSize;
+        }
+        else
+        {
+            hits = m_indexerConnectorAsync->search(pit, currentSize, query, sort, searchAfter, source);
+        }
+        currentSize = std::min(effectiveBatchSize, requestedSize * 2);
 
         const auto* hitArray = findHitArray(hits);
         if (hitArray == nullptr || hitArray->empty())
@@ -1239,7 +1462,8 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
             }
         }
 
-        if (hitArray->size() < effectiveBatchSize)
+        // Compared with what this page asked for: a page cut down by a retry is not the last one
+        if (hitArray->size() < requestedSize)
         {
             break;
         }

@@ -125,7 +125,10 @@ inline std::string getTypeFromIOC(const json::Json& iocDoc)
 }
 
 /**
- * @brief Initialize the required databases in the KVDB if they don't already exist.
+ * @brief Initialize the required databases in the KVDB if they are not registered.
+ *
+ * A name registered without an instance (its data could not be reopened at start-up) is left as is: the next
+ * synchronization fills it through a hot-swap.
  *
  * @param manager The KVDB manager instance to use for DB operations.
  * @param suffix Optional suffix to append to database names (e.g., for temporary databases).
@@ -138,7 +141,7 @@ inline void initializeDBs(const std::shared_ptr<IKVDBManager>& manager, std::str
         std::string fullDbName =
             suffix.empty() ? std::string(entry.dbName) : std::string(entry.dbName) + std::string(suffix);
 
-        if (!manager->exists(fullDbName))
+        if (!manager->isRegistered(fullDbName))
         {
             manager->add(fullDbName);
         }
