@@ -196,13 +196,28 @@ void test_calculate_dbsync_difference_key_groupname_change(void **state) {
 
 void test_calculate_dbsync_difference_key_mtime_change(void **state) {
     key_difference_t *data = (key_difference_t *) *state;
-    const char* old_attributes_str = "{\"mtime\":98765432}";
+    const char* old_attributes_str = "{\"mtime\":\"1973-02-17T02:50:32.000Z\"}";
     registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_REGISTRY_ALL, 320, 0, NULL, NULL };
     cJSON *old_data = data->old_data;
     cJSON *changed_attributes = data->changed_attributes;
     cJSON *old_attributes = data->old_attributes;
 
     cJSON_AddNumberToObject(old_data, "mtime", 98765432);
+
+    fim_calculate_dbsync_difference_key(&configuration, old_data, changed_attributes, old_attributes);
+    assert_string_equal(cJSON_PrintUnformatted(changed_attributes), "[\"registry.mtime\"]");
+    assert_string_equal(cJSON_PrintUnformatted(old_attributes), old_attributes_str);
+}
+
+void test_calculate_dbsync_difference_key_mtime_string(void **state) {
+    key_difference_t *data = (key_difference_t *) *state;
+    const char* old_attributes_str = "{\"mtime\":\"2024-04-01T07:26:43.000Z\"}";
+    registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_REGISTRY_ALL, 320, 0, NULL, NULL };
+    cJSON *old_data = data->old_data;
+    cJSON *changed_attributes = data->changed_attributes;
+    cJSON *old_attributes = data->old_attributes;
+
+    cJSON_AddStringToObject(old_data, "mtime", "2024-04-01T07:26:43.000Z");
 
     fim_calculate_dbsync_difference_key(&configuration, old_data, changed_attributes, old_attributes);
     assert_string_equal(cJSON_PrintUnformatted(changed_attributes), "[\"registry.mtime\"]");
@@ -314,7 +329,7 @@ void test_registry_key_attributes_json_entry(void **state) {
         "\"owner\":\"user_old_name\","
         "\"gid\":\"220\","
         "\"group\":\"group_old_name\","
-        "\"mtime\":1100"
+        "\"mtime\":\"1970-01-01T00:18:20.000Z\""
         "}";
     fim_registry_key registry_data = DEFAULT_REGISTRY_KEY;
     registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_REGISTRY_ALL, 320, 0, NULL, NULL };
@@ -345,7 +360,7 @@ void test_registry_key_attributes_json_dbsync(void **state) {
         "\"owner\":\"user_old_name\","
         "\"gid\":\"220\","
         "\"group\":\"group_old_name\","
-        "\"mtime\":1100"
+        "\"mtime\":\"1970-01-01T00:18:20.000Z\""
         "}";
     registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_REGISTRY_ALL, 320, 0, NULL, NULL };
 
@@ -357,6 +372,21 @@ void test_registry_key_attributes_json_dbsync(void **state) {
     assert_string_equal(event_str, cJSON_PrintUnformatted(event));
 }
 
+
+void test_registry_key_attributes_json_mtime_iso8601(void **state) {
+    json_data_t *data = calloc(1, sizeof(json_data_t));
+    fim_registry_key registry_data = DEFAULT_REGISTRY_KEY;
+    registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_MTIME, 320, 0, NULL, NULL };
+
+    registry_data.mtime = 1711956403;
+
+    cJSON *event = fim_registry_key_attributes_json(NULL, &registry_data, &configuration);
+
+    data->data2 = event;
+    *state = data;
+
+    assert_string_equal("{\"mtime\":\"2024-04-01T07:26:43.000Z\"}", cJSON_PrintUnformatted(event));
+}
 
 void test_registry_value_attributes_json_entry(void **state) {
     json_data_t *data = calloc(1, sizeof(json_data_t));
@@ -456,6 +486,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_gid_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_groupname_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_mtime_change, setup_dbsync_difference, teardown_dbsync_difference),
+        cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_mtime_string, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_size_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_type_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_md5_change, setup_dbsync_difference, teardown_dbsync_difference),
@@ -464,6 +495,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_no_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_teardown(test_registry_key_attributes_json_entry, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_key_attributes_json_dbsync, teardown_cjson_data),
+        cmocka_unit_test_teardown(test_registry_key_attributes_json_mtime_iso8601, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_value_attributes_json_entry, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_value_attributes_json_dbsync, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_key_attributes_json_null_configuration_with_data, teardown_cjson_data),
