@@ -28,7 +28,8 @@ RetrySender::RetrySender(IHttpPerformer& performer,
                          CompressionGate* compressionGate,
                          AuthGate* authGate,
                          std::string serverEndpoint,
-                         std::chrono::milliseconds unknownAgentRetryBound)
+                         std::chrono::milliseconds unknownAgentRetryBound,
+                         const ClusterIdentity* cluster)
     : m_performer(performer)
     , m_signer(signer)
     , m_clock(clock)
@@ -38,6 +39,7 @@ RetrySender::RetrySender(IHttpPerformer& performer,
     , m_authGate(authGate)
     , m_serverEndpoint(std::move(serverEndpoint))
     , m_unknownAgentRetryBound(unknownAgentRetryBound)
+    , m_cluster(cluster)
 {
 }
 
@@ -305,6 +307,33 @@ std::chrono::milliseconds RetrySender::unknownAgentStep(uint32_t step)
 
 RetrySender::Result RetrySender::attemptOnce(const HttpRequestSpec& base)
 {
+    // A re-enrollment changed the id since the body was built: the manager would answer 403.
+    if (!base.agentId.empty() && base.agentId != m_signer.agentId())
+    {
+        LOGFN_INFO(m_logFn,
+                   "https_client: not sending a %s request built for agent '%s'; the agent is now '%s'.",
+                   base.target.c_str(),
+                   base.agentId.c_str(),
+                   m_signer.agentId().c_str());
+        return {OutcomeClass::Permanent, {}};
+    }
+
+    // Same for a cluster rename: the manager checks the cluster name too.
+    if (m_cluster != nullptr && !base.clusterName.empty())
+    {
+        const auto current = m_cluster->get().name;
+
+        if (!current.empty() && current != base.clusterName)
+        {
+            LOGFN_INFO(m_logFn,
+                       "https_client: not sending a %s request built for cluster '%s'; the cluster is now '%s'.",
+                       base.target.c_str(),
+                       base.clusterName.c_str(),
+                       current.c_str());
+            return {OutcomeClass::Permanent, {}};
+        }
+    }
+
     HttpRequestSpec attempt = base; // Fresh copy: the auth pair differs per attempt.
 
     // #38492/#38491: fold the configured endpoint into the target -- the
