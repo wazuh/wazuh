@@ -231,13 +231,15 @@ void test_calculate_dbsync_difference_key_mtime_not_converted(void **state) {
     cJSON *changed_attributes = data->changed_attributes;
     cJSON *old_attributes = data->old_attributes;
 
-    // time_t is 32 bits in the Windows agent, so a last write time after 2038 wraps to a negative value.
+    // time_t is 32 bits in the Windows agent and gmtime_s() rejects negative values, as a time
+    // before 1970 or after 2038-01-19 becomes.
     cJSON_AddNumberToObject(old_data, "mtime", -1);
 
     expect_string(__wrap__mdebug2, formatted_msg, "(6385): The modification time '-1' cannot be written as a date, so it is not sent.");
 
     fim_calculate_dbsync_difference_key(&configuration, old_data, changed_attributes, old_attributes);
-    assert_string_equal(cJSON_PrintUnformatted(changed_attributes), "[]");
+    // Still listed as changed, so the modified event is not dropped.
+    assert_string_equal(cJSON_PrintUnformatted(changed_attributes), "[\"registry.mtime\"]");
     assert_string_equal(cJSON_PrintUnformatted(old_attributes), "{}");
 }
 
