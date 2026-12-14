@@ -15,6 +15,8 @@
  * (rt_engine.c) per the calling consumer's rt_filter, not hardcoded here.
  */
 
+/* The host fixture compiles only the operation map and its two helpers. */
+#ifndef RT_FILE_OPERATIONS_TEST
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -165,6 +167,8 @@ struct
     __uint(max_entries, 1);
 } dir_prefix_heap SEC(".maps");
 
+#endif
+
 /* Operations whose event is waiting for its return probe, keyed by pid_tgid.
  *
  * LRU rather than a plain hash so a return probe that never fires -- the
@@ -179,6 +183,7 @@ struct
 struct rt_inflight
 {
     __u64 op_id;
+    __u64 begin_ns;
     __u32 event_type;
     __u32 _pad;
 };
@@ -191,16 +196,7 @@ struct
     __uint(max_entries, 1 << 14);
 } inflight_map SEC(".maps");
 
-/* Source of op ids. Starts at 0 and is pre-incremented, so a real op id is
- * never 0 and an event with op_id == 0 is one that is not being held. */
-struct
-{
-    __uint(type, BPF_MAP_TYPE_ARRAY);
-    __type(key, __u32);
-    __type(value, __u64);
-    __uint(max_entries, 1);
-} op_seq SEC(".maps");
-
+#ifndef RT_FILE_OPERATIONS_TEST
 /* Where each event is built before the used part of it is copied to the ring
  * buffer. bpf_ringbuf_reserve() cannot be used for a variable-size record --
  * its size argument has to be a compile-time constant -- so the record is
@@ -645,49 +641,60 @@ statfunc bool holds_until_complete(__u16 event_type)
     return event_type == RT_EV_FILE_ATTR || event_type == RT_EV_FILE_UNLINK || event_type == RT_EV_FILE_RENAME;
 }
 
+#endif
+
+/* The rename hooks normally run a few microseconds apart. Give them 100 us
+ * to share an id while limiting reuse after a missed return probe. Only a
+ * rename has two entry events. */
+#define RENAME_REUSE_NS 100000ULL
+
 /* The op id for this thread's current operation.
- *
- * An entry of the same type already in the map is normally the first half of a
- * rename reaching the second program, so both halves get the same id and one
- * completion releases both. It can also be a stale entry from an operation
- * that was refused before reaching the VFS layer and so never completed; that
- * one then rides out on this operation's completion instead, which is the same
- * best-effort outcome the consumer's idle flush would have given it.
  *
  * An entry of a DIFFERENT type belongs to an outer operation this one is
  * nested inside. Leaving it alone means the inner event is simply not held,
- * rather than consuming the outer one's completion.
+ * rather than consuming the outer one's completion: returns 0 then.
  *
- * Returns 0 when the event must not be held. */
+ * An entry of the SAME type is either the first half of a rename reaching the
+ * second program -- both halves share the id, so one completion releases both
+ * -- or a stale entry from an operation that was refused before reaching the
+ * VFS layer and so never completed. The two are told apart by age: only a
+ * rename has a second entry event, and only within RENAME_REUSE_NS. A stale
+ * entry is overwritten, and the event it was holding rides out on the
+ * consumer's expiry instead of being released by this operation's
+ * completion. */
 statfunc __u64 begin_operation(__u16 event_type)
 {
     __u64 id = bpf_get_current_pid_tgid();
     struct rt_inflight* existing = bpf_map_lookup_elem(&inflight_map, &id);
+    __u64 now = bpf_ktime_get_boot_ns();
 
     if (existing)
     {
-        return existing->event_type == event_type ? existing->op_id : 0;
+        if (existing->event_type != event_type)
+        {
+            return 0;
+        }
+
+        if (event_type == RT_EV_FILE_RENAME && now - existing->begin_ns < RENAME_REUSE_NS)
+        {
+            return existing->op_id;
+        }
     }
 
-    __u32 key = 0;
-    __u64* seq = bpf_map_lookup_elem(&op_seq, &key);
-    if (!seq)
-    {
-        return 0;
-    }
-
-    __u64 op_id = __sync_fetch_and_add(seq, 1) + 1;
-    struct rt_inflight entry = {.op_id = op_id, .event_type = event_type, ._pad = 0};
+    /* The low 16 bits hold CPU + 1. They distinguish simultaneous operations
+     * across CPUs and keep the id nonzero even when the timestamp wraps. */
+    __u64 op_id = (now << 16) | ((__u64)bpf_get_smp_processor_id() + 1);
+    struct rt_inflight entry = {.op_id = op_id, .begin_ns = now, .event_type = event_type, ._pad = 0};
     bpf_map_update_elem(&inflight_map, &id, &entry, BPF_ANY);
     return op_id;
 }
 
 /* Emits the completion for this thread's operation, if it has one. */
-statfunc int submit_done(long ret)
+statfunc int submit_done(__u16 event_type, long ret)
 {
     __u64 id = bpf_get_current_pid_tgid();
     struct rt_inflight* entry = bpf_map_lookup_elem(&inflight_map, &id);
-    if (!entry)
+    if (!entry || entry->event_type != event_type)
     {
         return 0;
     }
@@ -709,6 +716,8 @@ statfunc int submit_done(long ret)
     bpf_ringbuf_output(&rb, &done, sizeof(done), 0);
     return 0;
 }
+
+#ifndef RT_FILE_OPERATIONS_TEST
 
 /* The two counters are charged separately because they answer different
  * questions. The global one is the in-band count a delivered record carries, so
@@ -1509,19 +1518,19 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
 SEC("kretprobe/notify_change")
 int kretprobe__notify_change(struct pt_regs* ctx)
 {
-    return submit_done(PT_REGS_RC(ctx));
+    return submit_done(RT_EV_FILE_ATTR, PT_REGS_RC(ctx));
 }
 
 SEC("kretprobe/vfs_unlink")
 int kretprobe__vfs_unlink(struct pt_regs* ctx)
 {
-    return submit_done(PT_REGS_RC(ctx));
+    return submit_done(RT_EV_FILE_UNLINK, PT_REGS_RC(ctx));
 }
 
 SEC("kretprobe/vfs_rename")
 int kretprobe__vfs_rename(struct pt_regs* ctx)
 {
-    return submit_done(PT_REGS_RC(ctx));
+    return submit_done(RT_EV_FILE_RENAME, PT_REGS_RC(ctx));
 }
 
 /* ---- unlink (kprobe fallback) ---- */
@@ -1837,3 +1846,5 @@ int kprobe__udp_lib_unhash(struct pt_regs* ctx)
 }
 
 char LICENSE[] SEC("license") = "GPL";
+
+#endif /* RT_FILE_OPERATIONS_TEST */

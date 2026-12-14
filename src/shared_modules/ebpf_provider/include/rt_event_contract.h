@@ -34,9 +34,9 @@
 #define RT_ABI_MAJOR 2
 #define RT_ABI_MINOR 0
 /* MAJOR 2: the ring buffer now carries struct rt_file_event_packed instead of
- * struct rt_file_event. struct rt_file_event is byte-for-byte what it was and
- * is still what rt_sink_fn receives -- the engine decodes each record into one
- * -- so no consumer changes. The wire record changed shape, which ADR-003
+ * struct rt_file_event. The engine decodes each record into the struct
+ * rt_file_event delivered to rt_sink_fn. The decoded struct grew from 12,424
+ * to 12,440 bytes with op_id and ret. The wire record changed shape, which ADR-003
  * calls a MAJOR bump, and it has to be one: a MINOR-2 engine reading a MAJOR-2
  * object would otherwise reinterpret a ~200-byte record as a 12,424-byte
  * struct. The guard in the engine's ring callback refuses it instead.
