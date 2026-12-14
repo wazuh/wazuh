@@ -117,6 +117,7 @@
 | [#42521](https://github.com/wazuh/wazuh/issues/42521) | Fixed SCA directory rules with a regex file pattern reported as `Not applicable` ("Invalid pattern") when the walk reached a directory without regular files. |
 | [#42412](https://github.com/wazuh/wazuh/pull/42412) | Fixed the agent logging nothing and reporting `connected` in `wazuh-agentd.state` while the manager refuses its connections with HTTP 403, as `verification_mode` `full` does for a client certificate that does not list the agent's address. The agent now logs a warning with the manager's reason at the first refusal and hourly while it lasts, pauses event production and reports `disconnected` after `agent.https_producer_pause_threshold` refused cycles, and logs when the manager accepts it again. Events are kept and retried. |
 | [#42614](https://github.com/wazuh/wazuh/issues/42614) | Fixed the macOS agent package upgrade test in CI skipping every step and always reporting success. |
+| [#42373](https://github.com/wazuh/wazuh/issues/42373) | Fixed remote (WPK) upgrades aborting on a 5.x agent with no `<verification_mode>` and no trust anchor. |
 
 ## Prior versions
 
