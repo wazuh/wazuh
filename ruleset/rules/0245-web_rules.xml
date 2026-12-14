@@ -356,7 +356,8 @@
   <!--
     NemesIIS (CVE-2026-142748) request markers in IIS W3C logs (decoders web-accesslog-iis-default
     and web-accesslog-iis6; the iis6 layout is the IIS W3C log with s-sitename and s-computername).
-    IIS logs the decoded URL path, so the rule matches raw UTF-8 bytes, not percent-encoded forms.
+    IIS logs the URL path decoded and the query as received, so the rule matches the markers both as
+    raw UTF-8 bytes and percent-encoded.
     The url field holds the path and the query.
     Strong markers, alone: runs of /.../, a WinSxS path to aspnet_webadmin,
     line or paragraph separators (U+2028, U+2029).
@@ -370,14 +371,14 @@
   <rule id="31172" level="1">
     <if_sid>31101, 31103, 31104, 31105, 31108, 31109, 31110, 31120, 31121, 31122, 31123, 31164, 31165, 31170, 31171</if_sid>
     <decoded_as>web-accesslog-iis-default</decoded_as>
-    <url type="pcre2">(?i)(/\.\.\.){2,}/|winsxs.*aspnet_webadmin|\xE2\x80[\xA8\xA9]|^(?=.*\xE2\x80[\x9C\x9D]).*(\xEF\xBC\x82|shared(\+|%20|\s)sub(\+|%20|\s)new)|^(?=.*\xEF\xBC\x82).*shared(\+|%20|\s)sub(\+|%20|\s)new</url>
+    <url type="pcre2">(?i)((/|%2F)(\.|%2E){3}){2,}(/|%2F)|winsxs.*aspnet_webadmin|\xE2\x80[\xA8\xA9]|%E2%80%A[89]|^(?=.*(\xE2\x80[\x9C\x9D]|%E2%80%9[CD])).*(\xEF\xBC\x82|%EF%BC%82|shared(\+|%20|\s)sub(\+|%20|\s)new)|^(?=.*(\xEF\xBC\x82|%EF%BC%82)).*shared(\+|%20|\s)sub(\+|%20|\s)new</url>
     <description>IIS request with ASP.NET NemesIIS exploit markers in the URL.</description>
   </rule>
 
   <rule id="31174" level="1">
     <if_sid>31101, 31103, 31104, 31105, 31108, 31109, 31110, 31120, 31121, 31122, 31123, 31164, 31165, 31170, 31171</if_sid>
     <decoded_as>web-accesslog-iis6</decoded_as>
-    <url type="pcre2">(?i)(/\.\.\.){2,}/|winsxs.*aspnet_webadmin|\xE2\x80[\xA8\xA9]|^(?=.*\xE2\x80[\x9C\x9D]).*(\xEF\xBC\x82|shared(\+|%20|\s)sub(\+|%20|\s)new)|^(?=.*\xEF\xBC\x82).*shared(\+|%20|\s)sub(\+|%20|\s)new</url>
+    <url type="pcre2">(?i)((/|%2F)(\.|%2E){3}){2,}(/|%2F)|winsxs.*aspnet_webadmin|\xE2\x80[\xA8\xA9]|%E2%80%A[89]|^(?=.*(\xE2\x80[\x9C\x9D]|%E2%80%9[CD])).*(\xEF\xBC\x82|%EF%BC%82|shared(\+|%20|\s)sub(\+|%20|\s)new)|^(?=.*(\xEF\xBC\x82|%EF%BC%82)).*shared(\+|%20|\s)sub(\+|%20|\s)new</url>
     <description>IIS request with ASP.NET NemesIIS exploit markers in the URL.</description>
   </rule>
 
