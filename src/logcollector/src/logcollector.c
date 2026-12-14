@@ -3578,9 +3578,6 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         return -1;
     }
 
-    /* Without an <only-future-events> element the limit is not set: a delayed file is still given the default one */
-    long max_size = data->delayed && lf->diff_max_size <= 0 ? DIFF_DEFAULT_SIZE : lf->diff_max_size;
-
     if (strcmp(output, data->hash)) {
         if (data->delayed) {
             mwarn("File '%s' was replaced while the agent was stopped, with lines from the last run still waiting in it. "
@@ -3588,11 +3585,15 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         }
 
         result = w_set_to_pos(lf, 0, SEEK_SET);
-    } else if (stat_fd.st_size - data->offset > max_size) {
+    } else if (stat_fd.st_size - data->offset > lf->diff_max_size) {
         if (data->delayed) {
             mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the only-future-events "
                   "max-size (" FTELL_TT " byte(s)). They will not be collected.",
-                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 max_size);
+                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 lf->diff_max_size);
+        } else {
+            mwarn("File '%s' grew " FTELL_TT " byte(s) since it was last read, more than the only-future-events "
+                  "max-size (" FTELL_TT " byte(s)). They will not be collected.",
+                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 lf->diff_max_size);
         }
 
         result = w_set_to_pos(lf, 0, SEEK_END);

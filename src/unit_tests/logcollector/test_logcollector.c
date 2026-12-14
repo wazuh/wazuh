@@ -1261,6 +1261,7 @@ static int setup_handle_file(void ** state) {
     logff[0].logformat = "syslog";
     logff[0].file = ctx->path;
     logff[0].future = 1;
+    logff[0].diff_max_size = DIFF_DEFAULT_SIZE;
     *state = ctx;
     return 0;
 }
@@ -3596,8 +3597,7 @@ void test_w_set_to_last_line_read_not_delayed(void ** state) {
     set_to_last_line_read_matching(false, true);
 }
 
-/* A matching bookmark with a backlog: a delayed file resumes up to the limit, whatever the configuration set. Over it,
- * or without a limit for a file that was not delayed, the file skips to its end, and only a delayed one says so */
+/* With a matching bookmark, a backlog up to max_size resumes at the bookmark; over it the file skips to its end and warns */
 static void set_to_last_line_read_backlog(bool delayed, long max_size, long file_size, bool skips, const char * warning) {
     int mode = OS_BINARY;
     logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = max_size};
@@ -3656,13 +3656,12 @@ static void set_to_last_line_read_backlog(bool delayed, long max_size, long file
     assert_int_equal(log_reader.delayed, skips ? false : delayed);
 }
 
-/* Without an <only-future-events> element the limit is 0: a delayed file gets the default one */
-void test_w_set_to_last_line_read_delayed_without_limit_resumes(void ** state) {
-    set_to_last_line_read_backlog(true, 0, 10, false, NULL);
+void test_w_set_to_last_line_read_delayed_default_limit_resumes(void ** state) {
+    set_to_last_line_read_backlog(true, DIFF_DEFAULT_SIZE, 10, false, NULL);
 }
 
 void test_w_set_to_last_line_read_delayed_over_default_limit_warns(void ** state) {
-    set_to_last_line_read_backlog(true, 0, 1 + DIFF_DEFAULT_SIZE + 4, true,
+    set_to_last_line_read_backlog(true, DIFF_DEFAULT_SIZE, 1 + DIFF_DEFAULT_SIZE + 4, true,
                                   "File 'test' still had 10485764 byte(s) waiting from the last run, more than the "
                                   "only-future-events max-size (10485760 byte(s)). They will not be collected.");
 }
@@ -3673,13 +3672,14 @@ void test_w_set_to_last_line_read_delayed_over_configured_limit_warns(void ** st
                                   "only-future-events max-size (4 byte(s)). They will not be collected.");
 }
 
-/* A file that was not delayed keeps the behaviour it had */
-void test_w_set_to_last_line_read_not_delayed_without_limit_unchanged(void ** state) {
-    set_to_last_line_read_backlog(false, 0, 10, true, NULL);
+void test_w_set_to_last_line_read_not_delayed_default_limit_resumes(void ** state) {
+    set_to_last_line_read_backlog(false, DIFF_DEFAULT_SIZE, 10, false, NULL);
 }
 
-void test_w_set_to_last_line_read_not_delayed_over_limit_silent(void ** state) {
-    set_to_last_line_read_backlog(false, 4, 10, true, NULL);
+void test_w_set_to_last_line_read_not_delayed_over_limit_warns(void ** state) {
+    set_to_last_line_read_backlog(false, 4, 10, true,
+                                  "File 'test' grew 9 byte(s) since it was last read, more than the "
+                                  "only-future-events max-size (4 byte(s)). They will not be collected.");
 }
 
 /* The file was replaced while the agent was stopped: it is read from its start, and a delayed one says what it lost */
@@ -5548,11 +5548,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_same_file, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_restores_delayed, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed, setup_local_hashmap, teardown_local_hashmap),
-        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_without_limit_resumes, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_default_limit_resumes, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_over_default_limit_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_over_configured_limit_warns, setup_local_hashmap, teardown_local_hashmap),
-        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_without_limit_unchanged, setup_local_hashmap, teardown_local_hashmap),
-        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_over_limit_silent, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_default_limit_resumes, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_over_limit_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_replaced_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_replaced_silent, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_not_future, setup_local_hashmap, teardown_local_hashmap),
