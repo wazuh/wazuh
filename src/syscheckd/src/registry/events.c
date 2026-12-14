@@ -10,6 +10,7 @@
 #ifdef WIN32
 
 #include "syscheck.h"
+#include "file.h"
 
 static const char *VALUE_TYPE[] = {
     [REG_NONE] = "REG_NONE",
@@ -26,6 +27,25 @@ static const char *VALUE_TYPE[] = {
     [REG_QWORD] = "REG_QWORD",
     [REG_UNKNOWN] = "REG_UNKNOWN"
 };
+
+// The index maps mtime as a date and reads a bare number as milliseconds, so send ISO 8601.
+static void fim_registry_add_mtime(cJSON *object, time_t mtime) {
+    char mtime_str[25];
+
+    if (fim_epoch_to_iso8601(mtime, mtime_str, sizeof(mtime_str))) {
+        cJSON_AddStringToObject(object, "mtime", mtime_str);
+    } else {
+        cJSON_AddNumberToObject(object, "mtime", (double)mtime);
+    }
+}
+
+static void fim_registry_add_mtime_item(cJSON *object, const cJSON *mtime) {
+    if (cJSON_IsString(mtime)) {
+        cJSON_AddStringToObject(object, "mtime", cJSON_GetStringValue(mtime));
+    } else if (cJSON_IsNumber(mtime)) {
+        fim_registry_add_mtime(object, (time_t)cJSON_GetNumberValue(mtime));
+    }
+}
 
 
 void fim_calculate_dbsync_difference_key(const registry_t *configuration,
@@ -101,7 +121,7 @@ void fim_calculate_dbsync_difference_key(const registry_t *configuration,
 
     if (configuration->opts & CHECK_MTIME) {
          if (aux = cJSON_GetObjectItem(old_data, "mtime"), aux != NULL) {
-            cJSON_AddNumberToObject(old_attributes, "mtime", aux->valueint);
+            fim_registry_add_mtime_item(old_attributes, aux);
             cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("registry.mtime"));
         }
     }
@@ -372,7 +392,7 @@ cJSON *fim_registry_key_attributes_json(const cJSON* dbsync_event, const fim_reg
         }
 
         if (configuration->opts & CHECK_MTIME) {
-            cJSON_AddNumberToObject(attributes, "mtime", data->mtime);
+            fim_registry_add_mtime(attributes, data->mtime);
         }
 
     } else {
@@ -438,7 +458,7 @@ cJSON *fim_registry_key_attributes_json(const cJSON* dbsync_event, const fim_reg
 
         if (configuration->opts & CHECK_MTIME) {
             if (mtime = cJSON_GetObjectItem(dbsync_event, "mtime"), mtime != NULL) {
-                cJSON_AddNumberToObject(attributes, "mtime", mtime->valueint);
+                fim_registry_add_mtime_item(attributes, mtime);
             }
         }
     }
