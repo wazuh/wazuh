@@ -219,3 +219,28 @@ def test_customfilter():
     # Return False
     cf = wlogging.CustomFilter('testA')
     assert not cf.filter(MockedRecord('testB'))
+
+
+@pytest.mark.parametrize('handler_kwargs', [
+    {'cls': 'TimeBasedFileRotatingHandler', 'kwargs': {}},
+    {'cls': 'SizeBasedFileRotatingHandler', 'kwargs': {'maxBytes': 1, 'backupCount': 1}},
+])
+def test_rotating_handlers_keep_the_live_log_mode(handler_kwargs):
+    """The log file a handler opens, at creation and after a rollover, has `LOG_FILE_MODE` whatever the umask."""
+    import os
+
+    previous_umask = os.umask(0o022)
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            log_file = join(tmp_dir, 'test.log')
+            fh = getattr(wlogging, handler_kwargs['cls'])(filename=log_file, **handler_kwargs['kwargs'])
+            try:
+                assert os.stat(log_file).st_mode & 0o777 == wlogging.LOG_FILE_MODE
+                fh.stream.write('test string')
+                fh.stream.flush()
+                fh.doRollover()
+                assert os.stat(log_file).st_mode & 0o777 == wlogging.LOG_FILE_MODE
+            finally:
+                fh.close()
+    finally:
+        os.umask(previous_umask)

@@ -245,6 +245,9 @@ namespace manager_certs
         TimeSource time {};               ///< Empty fields fall back to systemTimeSource().
         IoPort io {};
         LockIo lockIo {};
+        /// What to do about a bundle that does not exist, appended to the refusal. Empty means the
+        /// instruction for a node that publishes: provision it and run `stamp`.
+        std::string missingBundleHint {};
     };
 
     /**

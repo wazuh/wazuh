@@ -1354,6 +1354,22 @@ well-behaved clients included (they get in by retrying); other addresses are not
   same instant, for example after a manager restart, and
   [`remoted.server.handshake.rejected_per_source.total`](metrics.md#public-transport-backpressure--remotedserverbudget)
   moves while no attack is under way.
+- **Note:** The cap separates addresses from each other; it does not separate the clients that share
+  one. While an address keeps more connections than this in the handshake, by not completing them
+  and opening new ones as the old ones are disconnected, every other client behind that address is
+  refused too, for as long as that lasts. When the listener only ever sees the address of a balancer
+  or NAT gateway, that address is the whole fleet, and the cap then lowers the number of unfinished
+  connections needed to keep agents out from the listener's own limit
+  ([`remoted.max_parallel_connections`](#remotedmax_parallel_connections)) to this value, without
+  protecting anyone. For such a listener:
+  - Set `remoted.max_handshakes_per_source=0`. The handshake deadline and the unauthenticated half
+    of `remoted.max_parallel_connections` (see above) still bound connections that never complete a
+    handshake, for all addresses together.
+  - Limit connections per client where the client address is still known: on the balancer or the
+    firewall in front of it.
+  - Or keep the default and make the manager see the client addresses (a balancer in transparent or
+    direct-server-return mode, or routing without source NAT). The listener does not read the PROXY
+    protocol, so a balancer cannot pass the address that way.
 
 #### remoted.max_deferred_requests
 

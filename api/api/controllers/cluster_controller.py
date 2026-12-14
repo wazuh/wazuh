@@ -16,8 +16,9 @@ from api.util import remove_nones_to_dict, parse_api_param, raise_if_exc
 from api.validator import check_component_configuration_pair
 from wazuh.core.cluster.control import get_system_nodes
 from wazuh.core.cluster.dapi.dapi import DistributedAPI
-from wazuh.core.exception import WazuhError
+from wazuh.core.exception import WazuhError, WazuhPermissionError
 from wazuh.core.results import AffectedItemsWazuhResult
+from wazuh.rbac.decorators import holds_action_on_any_node
 
 logger = logging.getLogger('wazuh-api')
 
@@ -619,6 +620,13 @@ async def _restart_or_reload(f: callable, result_kwargs: dict, nodes_list, prett
         worker_list = '*'
     else:
         requested = [nodes_list] if isinstance(nodes_list, str) else nodes_list
+        # A node judges the caller's right to restart it, and a name the cluster does not have reaches no
+        # node: a caller entitled to restart none is denied here, as it would be for a node that exists.
+        rbac_policies = request.context['token_info']['rbac_policies']
+        if any(node != master_node and node not in nodes for node in requested) \
+                and not holds_action_on_any_node('cluster:restart', [master_node, *nodes], rbac_policies):
+            raise_if_exc(WazuhPermissionError(4000, extra_message='Resource type: node:id',
+                                              title='Permission Denied'))
         includes_master = master_node in requested
         # The distributed request only knows the workers: a master left in its node list is reported
         # as a node that does not exist (1730) while the local request below restarts it.

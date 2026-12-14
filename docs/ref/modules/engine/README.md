@@ -29,6 +29,13 @@ expand into `wazuh.*`: a root member whose first segment is `wazuh` (`wazuh.clus
 dotted name inside the root `wazuh` object, at any depth. Dotted names elsewhere remain accepted.
 Violations return 400 before enqueueing. The cache validates once per distinct (id, exact header bytes) pair.
 
+A producer may also send one `X-Wazuh-Agent-Metadata` header: a JSON object with the agent's `name` and
+`groups` as its own registry holds them. `wazuh.agent.name` and `wazuh.agent.groups` of the events are then
+that object's members, and a member it lacks is removed, whatever the H line states. remoted sends it for
+every batch a 5.x agent posts, so those two fields are the manager's; `wazuh.agent.version` and
+`wazuh.agent.host.*` remain as the agent reported them. See
+[which fields the manager vouches for](../remoted/event-protocol.md#which-fields-the-manager-vouches-for).
+
 Of an accepted H line, only the objects `wazuh.agent` and `wazuh.cluster` reach the events, whole. Every other
 member of the root or of `wazuh` is dropped (as is a `wazuh.cluster` that is not an object), counted in
 `agent.cache.dropped.members` and reported in a warning at most once every 90 seconds; the batch is processed.

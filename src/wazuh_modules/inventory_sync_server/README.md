@@ -17,7 +17,7 @@ Three documentation layers cover this module, each with its own job:
 
 - **This README** — the developer's map: how the pieces fit, which invariants are load-bearing,
   where to touch what, and WHY it is built this way ([requirements](#requirements),
-  [design decisions](#design-decisions-d1d39), [developer FAQ](#developer-faq)).
+  [design decisions](#design-decisions-d1d40), [developer FAQ](#developer-faq)).
 - **[`docs/ref/modules/inventory-sync-server/`](../../../docs/ref/modules/inventory-sync-server/README.md)**
   — the operator- and integrator-facing reference:
   [architecture](../../../docs/ref/modules/inventory-sync-server/architecture.md),
@@ -38,7 +38,7 @@ purge means for enrollment.
 
 Distilled (and translated) from the migration's design corpus, where they were extracted from the
 legacy module's observable behavior before this rewrite. They are inlined here because the corpus
-is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d39)
+is not part of the repository, and the D-numbers they cite are the [design decisions](#design-decisions-d1d40)
 below. Status: **kept** = the module provides it; **superseded by D-n** = deliberately replaced.
 
 ### Functional (RF)
@@ -107,7 +107,7 @@ pipeline satisfies it structurally rather than by discipline:
 
 <a id="design-decisions-d1d31"></a>
 
-## Design decisions (D1–D39)
+## Design decisions (D1–D40)
 
 The numbered decisions the requirements above refer to, in their original numbering. The
 [official architecture page](../../../docs/ref/modules/inventory-sync-server/architecture.md)
@@ -154,6 +154,7 @@ carries the narrative version of the load-bearing ones; this is the complete cat
 | D37 | `/stats` and `/config` store the agent's `modules` as they arrive, by design: no allow-list of module names and no check of the keys inside a module. A module, metric or option the agent adds reaches the index with no change here and none in the index template, which is the property the two routes were built for. What judges the content is the template (`wazuh-agent-stats`, `wazuh-agent-config`, maintained in wazuh-indexer-plugins): `dynamic: strict_allow_templates`, a dynamic template under the module subtree only, and the index's field limit. The consequences are accepted and documented in the operator reference: the type of an undeclared key is set by its first writer, every new key counts against the field limit all agents share, and a document the indexer refuses is logged by the connector while the agent keeps its `200`. Mirroring the template here would be a second copy of the mapping to keep in step, the same reason D27 gives for the state indices | `configEndpoint.cpp`, `statsEndpoint.cpp` |
 | D38 | Two limits on D35's retries. First, the cause of a failure raised while staging is now typed in production: the adapter translates the connector's exception in `bulkIndex()` and `bulkDelete()` as it does in `flush()`, because staging flushes when the connector's buffer is full. Untranslated, a spent retry budget arrived as an untyped cause and was retried session by session, each retry opening a budget of its own. Second, an untyped refusal may belong to one session (an operation over the indexer's payload limit) or to none (an indexer that answers the health check and refuses every write), and the retry cannot tell which. Two sessions in a row refused that way on their own are read as the second case: the remaining sessions get the batch's answer without being staged. A success, or a refusal tied to a document, resets the count. The cost of a batch refused for no document is two extra requests whatever its size; the price is that two such sessions arriving next to each other fail the sessions behind them in that batch, as all of them did before D35. A cause of its own for the payload limit was the alternative; it belongs to the connector's exception categories, shared with the other consumers, and was left for a change there | `indexerConnectorSyncAdapter.hpp`, `syncPipeline.cpp` (`retryOneByOne`) |
 | D39 | Each `Start` string copied into every document of the session (`agentname`, `agentversion`, `architecture`, `hostname`, `osname`, `osplatform`, `ostype`, `osversion`) carries at most 255 bytes (`MAX_START_STRING_BYTES`, the `MAX_AGENT_HOST_FIELD_BYTES` that `/stats` and `/config` already apply to the same fields). The agent keeps each host string in a 256-byte buffer, and names and versions are far shorter. Anything over is `400` with the reason `Start.<field> exceeds 255 bytes`, for every payload type, checked right before D26's list caps and so before any copy. This completes D26, which bounded the two lists only. The eight fields are listed once in the validator (`stampedStrings()`), and both this cap and D29's UTF-8 check walk that list |
+| D40 | D37 stands (no allow-list, no copy of the template), with one addition: `/stats` and `/config` refuse a report whose fields the index could not hold, instead of accepting it for an asynchronous write the indexer then refuses unseen. `reportFieldsViolation()` walks `modules` once, iteratively, and answers `400` for more than 1000 distinct fields (`MAX_REPORT_FIELDS`, the index's `total_fields.limit`), more than 16 levels of member names (`MAX_REPORT_FIELD_DEPTH`, the index's `depth.limit` of 20 less the levels `modules` is mounted at), a member name over 255 bytes (`MAX_REPORT_FIELD_NAME_BYTES`, the value of the other agent-supplied strings), or a member name that is empty, holds a control character or has an empty dotted segment. Fields are counted as the indexer maps them: a name is split at its dots, an array adds no level and its elements share their fields, so the long lists a configuration carries cost what one entry does. The limits are compile-time constants restated from the index settings, not read from the indexer and not configurable: the reports the agent builds stay well inside them, and a limit an operator could raise past the index's own would bring the silent refusal back. The bounds are per report and do not partition the mapping between agents; that would need the template to stop mapping agent-named keys as fields, which is the template's to decide (D37) | `common/reportFieldBounds.hpp`, `configEndpoint.cpp`, `statsEndpoint.cpp` |
 
 ## Layout
 
@@ -170,7 +171,7 @@ inventory_sync_server/
 │   ├── schema/syncSchema.hpp          # THE binding to the generated FlatBuffers code (alias fb::)
 │   ├── common/                        # agentId (canonical id), clusterIdentity, metricNames (D18),
 │   │                                  #   jsonNestingDepth (D24), agentMetadataLimits (D26, D39 + /stats, /config),
-│   │                                  #   utf8 (D36)
+│   │                                  #   utf8 (D36), reportFieldBounds (D40)
 │   ├── http_server/                   # udsHttpServerConfig: C-ABI config -> the shared transport's config
 │   ├── endpoints/                     # route policies: syncEndpoint (POST /stateful),
 │   │                                  #   deleteAgentEndpoint (POST /_internal/agents/delete),
@@ -851,7 +852,7 @@ the transport configuration (`udsHttpServerConfig_test`; the transport itself is
 `src/shared_modules/uds_http_server/test/`), the remaining seams one file each
 (`agentInFlightRegistry_test`, `agentSessionLimiter_test`, `serverScanCoordinator_test`,
 `vdScanEndpoint_test`, `vdScannerAdapter_test`, `statsEndpoint_test`, `configEndpoint_test`,
-`reportedAgentMetadata_test`, `metricsEndpoint_test`, `jsonNestingDepth_test`, `clusterIdentity_test`,
+`reportedAgentMetadata_test`, `metricsEndpoint_test`, `jsonNestingDepth_test`, `reportFieldBounds_test`, `clusterIdentity_test`,
 `indexerConnectorConfig_test`, `indexerSyncSeam_test`, `inventorySyncServerModule_test`) — and
 `statefulEndpointE2E_test`, which boots the REAL module through the C ABI and drives the full
 contract matrix over a real socket with only the indexer faked.

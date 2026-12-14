@@ -14,8 +14,15 @@
 #include "downstream/deferredForwarder.hpp" // DownstreamTarget, DownstreamError/DownstreamResponse, DeferredForwarder
 #include "endpoint.hpp"                     // AuthenticatedHandler
 #include "http_server/IHttpServer.hpp"      // HttpResponse
+#include "iAgentGroupSource.hpp"
 
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace remoted::endpoints::stateless
 {
@@ -66,27 +73,75 @@ namespace remoted::endpoints::stateless
      */
     remoted::auth::AuthError validatePayloadIdentity(const remoted::auth::AuthenticatedRequest& req);
 
+    /// Name of the header that carries registryMetadata() to the engine, beside `X-Wazuh-Agent-Id`.
+    inline constexpr const char* kRegistryMetadataHeader = "X-Wazuh-Agent-Metadata";
+
+    /// Longest registryMetadata() value sent. A header line has to fit the engine's HTTP parser; the
+    /// agent's own H line is held to 8 KiB, and this travels next to it.
+    inline constexpr std::size_t kMaxRegistryMetadataSize = 4096;
+
     /**
-     * @brief Builds the complete `/stateless` AuthenticatedHandler: validate, then forward.
+     * @brief Where the handler reads what the manager itself holds about an authenticated agent.
+     *
+     * Both are optional. A source that is absent, or that cannot answer for an agent, contributes
+     * nothing: the field is then left out of registryMetadata(), never taken from the request.
+     */
+    struct RegistrySources
+    {
+        /// The name the agent is registered under (client.keys), or an empty string when the
+        /// manager holds none. Called on the handler's thread; must not block.
+        std::function<std::string(const std::string& agentId)> nameOf;
+        /// The agent's established group membership. Only a GroupVerdictKind::Selector verdict
+        /// names groups (its selector is their comma-separated list); every other verdict means
+        /// the membership is not established now.
+        std::shared_ptr<const remoted::endpoints::IAgentGroupSource> groups;
+    };
+
+    /**
+     * @brief The value of the `X-Wazuh-Agent-Metadata` header: the agent's name and groups as the
+     *        manager's registry holds them, as a compact JSON object.
+     *
+     * `{"name":"web-01","groups":["default","dmz"]}`. `name` is left out when @p name is empty and
+     * `groups` when @p groups is nullopt, so `{}` says the registry vouches for neither. The engine
+     * writes these members over `wazuh.agent.name` and `wazuh.agent.groups` of the batch header and
+     * removes the ones left out, so the events never carry a name or a group the request stated.
+     *
+     * The text is ASCII only (other bytes are JSON-escaped; invalid UTF-8 is replaced), so it is a
+     * valid header value whatever client.keys or the agent database hold. A value longer than
+     * kMaxRegistryMetadataSize drops `groups` first, then `name`.
+     */
+    std::string registryMetadata(std::string_view name, const std::optional<std::vector<std::string>>& groups);
+
+    /**
+     * @brief Builds the complete `/stateless` AuthenticatedHandler: validate, resolve what the
+     *        registry holds about the agent, then forward.
      *
      * On validation failure, answers via the same {"error","code"} shape every other auth rejection
      * uses (remoted::endpoints::errorResponseFor) and never calls forward(). On success, delegates to
-     * forwarder.forward(req, responder, target(socketPath, req->agentId), postProcess).
+     * forwarder.forward(req, responder, target(socketPath, req->agentId), postProcess), the target
+     * also carrying registryMetadata() built from @p sources. The header is always sent: with no
+     * source it is `{}`.
+     *
+     * The group membership is the one @p sources.groups already holds in memory
+     * (IAgentGroupSource::knownSelector()): the handler never waits for the agent database and never
+     * reads it, and forwards before it returns. A batch is never refused or held back because the
+     * membership is unknown: it is forwarded without groups.
      *
      * @warning The returned handler stores a reference to @p forwarder. The caller must guarantee
      * forwarder outlives every route registered with it -- i.e. the HTTP server (which owns the route
      * table holding this handler) must be stopped/destroyed before forwarder is destroyed.
      * RemotedModuleFacade::stop() already orders teardown this way.
      *
+     * @param sources What the manager holds about the agent; see RegistrySources.
      * @param metrics This endpoint's remoted.http.stateless.* metric set, or null for none. Must
      * point at storage that outlives the handler (a facade value member -- see
      * DownstreamTarget::httpMetrics). The handler counts its own pre-forward 400 and hands the
      * pointer to the forwarder, which counts every delivered status and observes latency.
      */
-    remoted::endpoints::AuthenticatedHandler
-    makeHandler(remoted::downstream::DeferredForwarder& forwarder,
-                std::string socketPath,
-                const remoted::metrics::EndpointHttpMetrics* metrics = nullptr);
+    remoted::endpoints::AuthenticatedHandler makeHandler(remoted::downstream::DeferredForwarder& forwarder,
+                                                         std::string socketPath,
+                                                         const remoted::metrics::EndpointHttpMetrics* metrics = nullptr,
+                                                         RegistrySources sources = {});
 
 } // namespace remoted::endpoints::stateless
 

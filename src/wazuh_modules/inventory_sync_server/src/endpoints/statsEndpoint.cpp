@@ -12,6 +12,7 @@
 
 #include "common/agentId.hpp"
 #include "common/jsonNestingDepth.hpp"
+#include "common/reportFieldBounds.hpp"
 #include "endpoints/reportedAgentMetadata.hpp"
 #include "loggerHelper.h"
 #include "timeHelper.h"
@@ -157,6 +158,15 @@ namespace invsync::endpoints::stats
             if (modules == payload.end() || !isStorableReport(*modules))
             {
                 responder->send(badRequest("Body must carry a usable modules object"));
+                return;
+            }
+
+            // The report is stored as it arrives, so the fields it names are the ones the index maps.
+            // One that the mapping could not hold is refused here: the write below is asynchronous, and
+            // the indexer's own refusal would never reach the agent.
+            if (const auto* reason = invsync::common::reportFieldsViolation(*modules))
+            {
+                responder->send(badRequest(reason));
                 return;
             }
 

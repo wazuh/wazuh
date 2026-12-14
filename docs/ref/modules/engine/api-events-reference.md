@@ -15,6 +15,11 @@ aliases, and malformed batch framing or H line return HTTP `400`. Identity failu
 event is enqueued. Unavailable internal services return HTTP `500`. See the
 [events specification](spec-events.yaml) for the complete request and error contract.
 
+A producer that relays a header written by the agent can add one `X-Wazuh-Agent-Metadata` header, a
+JSON object with the `name` and `groups` its own registry holds for the agent. The events then take
+`wazuh.agent.name` and `wazuh.agent.groups` from it and never from the H line; a member it leaves out
+is removed. A repeated or malformed one returns HTTP `400`.
+
 Admission rejected because of capacity or shutdown returns HTTP `503` before any event is enqueued.
 A response backstop that expires while the handler is pending returns HTTP `504`; a handler that drops
 its responder without answering returns `503`. These two failures may happen after work has started,

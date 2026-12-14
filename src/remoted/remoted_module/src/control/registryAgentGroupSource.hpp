@@ -15,10 +15,14 @@
 #include "endpoints/iAgentGroupSource.hpp"
 #include "registryLookup.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <unordered_map>
 
 namespace remoted::control
 {
@@ -41,6 +45,16 @@ namespace remoted::control
     class RegistryAgentGroupSource : public remoted::endpoints::IAgentGroupSource
     {
     public:
+        /// knownSelector(): an established membership older than this is read again in the background.
+        /// /control keeps the entry of an agent it serves far younger, so for such an agent
+        /// knownSelector() never reads wazuh-db.
+        static constexpr uint64_t kKnownRefreshSec = 60;
+        /// knownSelector(): with no established membership, the background read is retried at most
+        /// this often per agent.
+        static constexpr uint64_t kKnownRetrySec = 1;
+        /// knownSelector(): most agents whose last background read is remembered.
+        static constexpr std::size_t kKnownRefreshMaxAgents = 65536;
+
         /// @param lookup May be null: then anything not fresh is Deny (fail closed).
         RegistryAgentGroupSource(std::shared_ptr<const AgentRegistry> registry,
                                  std::shared_ptr<RegistryLookup> lookup,
@@ -52,10 +66,24 @@ namespace remoted::control
         void resolveSelector(const std::string& agentId,
                              std::function<void(remoted::endpoints::GroupVerdict)> done) const override;
 
+        /// @copydoc remoted::endpoints::IAgentGroupSource::knownSelector
+        ///
+        /// The registry entry's membership whatever its age, as long as it was established; an
+        /// invalidated or never-established one is nullopt. Costs one registry read. When the
+        /// membership is missing or older than kKnownRefreshSec, one RegistryLookup is started for
+        /// the agent and not waited for (at most one per kKnownRetrySec, or per kKnownRefreshSec
+        /// while a membership is held): the answer is for a later call.
+        std::optional<std::string> knownSelector(const std::string& agentId) const override;
+
     private:
+        void refreshInBackground(AgentId id, uint64_t nowSec, uint64_t minIntervalSec) const;
+
         std::shared_ptr<const AgentRegistry> m_registry;
         std::shared_ptr<RegistryLookup> m_lookup;
         uint32_t m_freshnessSec;
+
+        mutable std::mutex m_refreshMutex;                              ///< Guards m_lastRefreshSec.
+        mutable std::unordered_map<AgentId, uint64_t> m_lastRefreshSec; ///< Last background read, per agent.
     };
 } // namespace remoted::control
 

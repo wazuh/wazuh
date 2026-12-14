@@ -300,6 +300,12 @@ paths:
         decoded body is forwarded unchanged over a Unix-domain socket with `X-Wazuh-Agent-Id`
         authored by remoted from the JWT's verified canonical `sub`.
 
+        The events take `wazuh.agent.name` and `wazuh.agent.groups` from the manager's own records
+        (the name in `client.keys`, the membership in the agent database), not from the H line: a
+        different value sent there is discarded, and the groups are left out of the events while
+        the node has not established the agent's membership. `wazuh.agent.version` and
+        `wazuh.agent.host.*` are kept as sent.
+
         The engine parses the H line and requires `wazuh`, `wazuh.agent` and `wazuh.agent.id` each
         to appear exactly once, with object containers and a string id equal byte for byte to the
         carrier. Names are compared after JSON unescaping; off-path repetitions are not rejected
