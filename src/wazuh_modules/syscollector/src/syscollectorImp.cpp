@@ -270,7 +270,7 @@ static std::string epochSecondsToISO8601(int64_t seconds)
 // The users table stores the last password change as epoch seconds. Sending it as ISO 8601 requires the index
 // template to map user.password.last_change as a date, since the agent's schema validator is built from that
 // template. As a date, an epoch number would be read as milliseconds; as an integer, it overflows in 2038. Send it
-// as ISO 8601, and as null when it is unknown (0 or negative) or past year 9999.
+// as ISO 8601, and as null when it is unknown (below one second, including 0 and negative values) or past year 9999.
 static void setEpochSecondsAsISO8601(nlohmann::json& target,
                                      const nlohmann::json& source,
                                      const std::string& keyPath,
@@ -287,11 +287,12 @@ static void setEpochSecondsAsISO8601(nlohmann::json& target,
 
     if (source.contains(jsonKey) && source[jsonKey].is_number())
     {
-        const auto seconds {source[jsonKey].get<double>()};
+        const auto value {source[jsonKey].get<double>()};
 
-        if (seconds > 0 && seconds <= static_cast<double>(MAX_ISO8601_EPOCH_SECONDS))
+        // Below one second, fractions included, is as unknown as 0; from one second on, a fraction is truncated.
+        if (value >= 1 && value <= static_cast<double>(MAX_ISO8601_EPOCH_SECONDS))
         {
-            target[pointer] = epochSecondsToISO8601(static_cast<int64_t>(seconds));
+            target[pointer] = epochSecondsToISO8601(static_cast<int64_t>(value));
         }
     }
 }

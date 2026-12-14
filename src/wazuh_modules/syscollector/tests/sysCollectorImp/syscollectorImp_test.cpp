@@ -7319,7 +7319,7 @@ TEST_F(SyscollectorImpTest, UsersUnknownPasswordLastChangeIsSentAsNull)
 {
     auto& syscollector {Syscollector::instance()};
 
-    const std::vector<std::string> unknownValues {R"(0)", R"(-86400)", R"(253402300800)", R"(" ")", R"(null)"};
+    const std::vector<std::string> unknownValues {R"(0)", R"(0.5)", R"(-86400)", R"(253402300800)", R"(" ")", R"(null)"};
 
     for (const auto& value : unknownValues)
     {
