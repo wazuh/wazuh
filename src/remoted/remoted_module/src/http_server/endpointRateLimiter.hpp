@@ -16,10 +16,12 @@
  * @brief Token bucket for one endpoint as a whole: a ceiling on how fast a route may be served,
  *        whoever is asking.
  *
- * It exists for the two routes no credential can gate. `POST /enroll` cannot be gated: an enrolling
+ * It exists for the routes no credential can gate. `POST /enroll` cannot be gated: an enrolling
  * agent has no client.keys entry yet, so the bearer scheme has nothing to verify it against.
  * `GET /cacerts` cannot either: a caller fetching the trust anchor does not have one yet by
- * definition. Every other route is already bounded by what the presented agent key permits.
+ * definition. Nor `GET /crl`: anyone checking a certificate needs the revocation lists, credential
+ * or not; it gets its own bucket of the same rate as `/cacerts`. Every other route is already
+ * bounded by what the presented agent key permits.
  *
  * What it bounds is the WORK BEHIND the route, not the transport. The in-flight byte budget
  * (inFlightBudget.hpp) and max_parallel_connections already bound memory server-wide, and they shed
@@ -50,8 +52,8 @@ namespace remoted::http
      * @brief One endpoint's token bucket. Thread-safe; one instance per route.
      *
      * Deliberately NOT shared between routes: /enroll and /cacerts cost very different things, so
-     * they carry different rates, and separate instances also keep one route's traffic off the
-     * other's mutex.
+     * they carry different rates; /crl has an instance of its own at the /cacerts rate. Separate
+     * instances also keep one route's traffic off the others' mutexes.
      */
     class EndpointRateLimiter final
     {

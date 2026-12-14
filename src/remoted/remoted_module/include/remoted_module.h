@@ -208,10 +208,11 @@ extern "C"
         int verification_mode;         ///< REMOTED_MODULE_HTTPS_VERIFY_* (client-certificate verification).
         int dual_stack;                ///< REMOTED_MODULE_HTTPS_DUAL_STACK_*; only applies to an IPv6 bind address.
 
-        // Rate limits of the two UNAUTHENTICATED routes. Regular remote.https settings
-        // (wazuh-manager.conf), not internal options: an enrolling agent has no client.keys entry
-        // and a trust-bootstrapping one has no anchor yet, so neither route can sit behind the
-        // bearer-token gateway that bounds every other one. What they bound is the WORK BEHIND the
+        // Rate limits of the UNAUTHENTICATED routes. Regular remote.https settings
+        // (wazuh-manager.conf), not internal options: an enrolling agent has no client.keys entry,
+        // a trust-bootstrapping one has no anchor yet, and the revocation lists are for anyone
+        // checking a certificate, so none of these routes can sit behind the bearer-token gateway
+        // that bounds every other one. What they bound is the WORK BEHIND the
         // route (an authd round trip, and on a worker a cluster round trip to the master), not the
         // transport: the in-flight byte budget and max_parallel_connections remain the memory
         // bounds.
@@ -228,6 +229,7 @@ extern "C"
         int enroll_rate_limit;  ///< POST /enroll sustained requests/second, whole endpoint.
                                 ///< REMOTED_MODULE_RATE_LIMIT_UNSET -> module default, 0 -> no limit.
         int cacerts_rate_limit; ///< GET /cacerts sustained requests/second, whole endpoint.
+                                ///< GET /crl has its own bucket of this rate.
                                 ///< UNSET -> module default, 0 -> no limit.
                                 ///< The bucket depth is NOT part of this ABI: the module derives it
                                 ///< from the rate, so a short burst is absorbed without giving an

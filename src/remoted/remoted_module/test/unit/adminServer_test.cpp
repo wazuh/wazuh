@@ -815,3 +815,85 @@ TEST_F(AdminServerTest, StopUnlinksTheSocketAndARestartBringsItBack)
     const auto capacityEntry = response.response.body.substr(capacityAt, 200);
     EXPECT_NE(capacityEntry.find("\"value\":128"), std::string::npos) << capacityEntry;
 }
+
+// The GET /crl families reach the same dump as every other endpoint's: the WHY counters, the WHAT
+// cells and the route's own rate-limit pulls. The CA bundle is configured in the fixture's scratch
+// directory, so nothing under /etc/wazuh-manager is read.
+TEST_F(AdminServerTest, GetMetricsListsTheCrlFamilies)
+{
+    const auto port =
+        startModule(/*enrollUsePassword=*/false, /*enrollmentEnabled=*/true, /*serveOwnCertificateAsCa=*/true);
+    ASSERT_NE(port, 0);
+    ASSERT_FALSE(caPath().empty());
+
+    // One real request with no crl.pem next to the bundle: a 404, counted in both families. The
+    // registry outlives restarts, so the counts are deltas across this request.
+    const auto client = makeAdminClient();
+    const auto notFoundBefore = metricValue(*client, "remoted.crl.not_found");
+    const auto otherBefore = metricValue(*client, "remoted.http.crl.responses.other");
+    const auto crl = remoted::test::sendGetRequest(port, "/crl");
+    ASSERT_NE(crl.find(" 404 "), std::string::npos) << crl;
+    EXPECT_EQ(metricValue(*client, "remoted.crl.not_found") - notFoundBefore, 1.0);
+    EXPECT_EQ(metricValue(*client, "remoted.http.crl.responses.other") - otherBefore, 1.0);
+
+    const auto response = client->get("/metrics");
+    ASSERT_EQ(response.error, DownstreamError::None) << "GET /metrics failed: " << toString(response.error);
+    EXPECT_EQ(response.response.status, 200);
+    for (const auto* name : {"remoted.crl.served",
+                             "remoted.crl.not_found",
+                             "remoted.crl.rate_limited",
+                             "remoted.crl.invalid_dropped",
+                             "remoted.http.crl.responses.2xx",
+                             "remoted.crl.rate_limit.limit"})
+    {
+        EXPECT_NE(response.response.body.find(name), std::string::npos) << name;
+    }
+}
+
+// A burst on GET /crl with remote.https.cacerts_rate_limit at 1 request/s ends in 429s, counted as
+// remoted.crl.rate_limited in the same dump.
+TEST_F(AdminServerTest, GetMetricsCountsCrlRateLimitRefusals)
+{
+    const auto certificate = remoted::test::generateTestCertificate("rmt_admin_crl_utest");
+    ASSERT_TRUE(certificate.has_value()) << "could not generate a throwaway TLS certificate";
+    remoted::test::ScratchFileCleanup cleanup {{certificate->certPath, certificate->keyPath}};
+
+    // The bundle lives in the fixture's scratch directory (the cwd SetUp() moved into).
+    const auto caPathHere = (std::filesystem::current_path() / "root-ca.pem").string();
+    {
+        std::ifstream in {certificate->certPath, std::ios::binary};
+        std::ofstream out {caPathHere, std::ios::binary | std::ios::trunc};
+        out << in.rdbuf();
+    }
+
+    remoted_module_config_t cfg {};
+    cfg.port = findFreePort();
+    ASSERT_NE(cfg.port, 0);
+    cfg.worker_node = false;
+    cfg.enrollment_enabled = true;
+    cfg.rate_limit_set = 1;
+    cfg.enroll_rate_limit = REMOTED_MODULE_RATE_LIMIT_UNSET;
+    cfg.cacerts_rate_limit = 1;
+    std::snprintf(cfg.cluster_name, sizeof(cfg.cluster_name), "%s", "test-cluster");
+    std::snprintf(cfg.certificate_path, sizeof(cfg.certificate_path), "%s", certificate->certPath.c_str());
+    std::snprintf(cfg.private_key_path, sizeof(cfg.private_key_path), "%s", certificate->keyPath.c_str());
+    std::snprintf(cfg.ca_certificate_path, sizeof(cfg.ca_certificate_path), "%s", caPathHere.c_str());
+    remoted_module_start(remoted::test::testLogCallback, &cfg);
+    const auto port = static_cast<std::uint16_t>(cfg.port);
+
+    const auto client = makeAdminClient();
+    const auto rateLimitedBefore = metricValue(*client, "remoted.crl.rate_limited");
+    const auto c429Before = metricValue(*client, "remoted.http.crl.responses.429");
+
+    int refused = 0;
+    for (int request = 0; request < 50 && refused == 0; ++request)
+    {
+        if (remoted::test::sendGetRequest(port, "/crl").find(" 429 ") != std::string::npos)
+        {
+            ++refused;
+        }
+    }
+    ASSERT_GE(refused, 1) << "GET /crl never answered 429 at 1 request/s";
+    EXPECT_GE(metricValue(*client, "remoted.crl.rate_limited") - rateLimitedBefore, 1.0);
+    EXPECT_GE(metricValue(*client, "remoted.http.crl.responses.429") - c429Before, 1.0);
+}
