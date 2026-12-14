@@ -282,9 +282,10 @@ until the name is different.
   header and by one that does not (a clone taken before the upgrade, or a tool that signs with the
   agent's key) alternates between a value and "no instance" and is reported. Upgrading an agent from
   5.0.0 is a single change and is not.
-- The table is per `remoted` process. In a cluster each node sees only the requests it receives:
-  behind a load balancer every node receives requests of every clone and each node reports it, but two
-  clones that each talk to a different node only are not detected.
+- The table is per `remoted` process. In a cluster each node sees only the requests it receives, so a
+  node reports a shared key only when it receives requests of more than one of the clones. Clones that
+  each talk to a different node, directly or because the load balancer keeps sending each one to the
+  same node, are not detected. Behind a load balancer the address in the line is the balancer's.
 - Nine or more clones that take turns in a fixed order never repeat inside the eight values kept. Real
   agents do not keep an order (each one mixes keepalives, events and inventory on its own timing), so
   larger groups are reported as well, only later.
