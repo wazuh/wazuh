@@ -1053,8 +1053,9 @@ consists of a JSON object with the following key elements:
 
 A `date_nanos` field only stores dates from `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z`. The engine
 rejects a date outside that range when a map operation copies a `date` value (for example a reference to a `date`
-field) into a `date_nanos` field, but a date parsed into one, by `parse_date` or a decoder's parse expression, is not
-range-checked yet (nor is a copy between two `date_nanos` fields), and the indexer rejects that document.
+field) into a `date_nanos` field. A date parsed into one, by `parse_date` or a decoder's parse expression, is written
+as parsed and is not checked against that range yet (nor is a copy between two `date_nanos` fields), so the indexer
+rejects that document. The date parser itself only writes dates in the years 0000 to 9999 and fails outside them.
 
 ## Content Management: Managing the Engine's processing
 
@@ -2710,6 +2711,11 @@ Total size in bytes of the request bodies received on `POST /events/enriched`, r
 Total number of event lines `POST /events/enriched` handed to the router input queue. A line is counted before it
 is queued, so events the full queue then drops are included. An `E ` line without an
 event and an event over `analysisd.server_enriched_events_max_event_bytes` are not counted here.
+
+A counted line ends in one of `router.events.processed`, `router.events.dropped`, `router.events.malformed` or
+`router.events.id_failed`, so their sum equals this metric once the input queue is empty; while events are still
+queued (`router.queue.size`) the sum is lower by that many. The only line in none of them is one whose processing
+fails with the ERROR `Failed processing queued event in router worker`.
 
 **Used for:** input traffic accounting.
 
