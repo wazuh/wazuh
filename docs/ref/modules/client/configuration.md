@@ -143,7 +143,7 @@ How strictly the agent verifies the manager's TLS certificate.
   | An explicit `<verification_mode>` | That mode, `none` included |
   | `<certificate_authorities>`, no explicit mode | `certificate` (mirrors the manager's own inference for `<remote><https><ca>`), logged as a warning |
   | Neither, but the trust anchor is present | `full`, with the anchor as the CA |
-  | Nothing at all | `none` |
+  | Nothing at all | `none`, or a refusal to start with `(4125)` when `etc/certs/.anchor-committed` shows the agent has held an anchor |
 
   Two consequences worth reading twice:
 

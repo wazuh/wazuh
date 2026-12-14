@@ -36,6 +36,9 @@ on:
       # The macOS Wazuh-launcher darwin-init.sh writes, run against a stub wazuh-control.
       - "src/init/darwin-init.sh"
       - "src/init/tests/test_darwin_launcher.sh"
+      # The TLS gate of the Windows upgrade script, cut out of it and run under pwsh with stubs.
+      - "src/win32/do_upgrade.ps1"
+      - "src/win32/tests/test_do_upgrade_gate.ps1"
   workflow_dispatch:
 
 concurrency:
@@ -93,3 +96,8 @@ jobs:
       - name: macOS launcher exit on a failed start and log rotation (darwin-init.sh)
         if: ${{ !cancelled() }}
         run: bash src/init/tests/test_darwin_launcher.sh
+
+      # The runner image ships PowerShell 7.
+      - name: TLS gate of the Windows upgrade (do_upgrade.ps1)
+        if: ${{ !cancelled() }}
+        run: pwsh -NoProfile -File src/win32/tests/test_do_upgrade_gate.ps1

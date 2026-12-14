@@ -51,7 +51,7 @@ check() {
 
 }
 
-sed -n '/^probe_build_target() {/,/^}/p;/^probe_curl() {/,/^}/p;/^probe_tls_version_ok() {/,/^}/p;/^probe_server() {/,/^}/p;/^probe_server_verified() {/,/^}/p;/^probe_system_store() {/,/^}/p;/^probe_server_with_ca() {/,/^}/p' "${TARGET}" > "${WORK}/probe.sh"
+sed -n '/^probe_build_target() {/,/^}/p;/^probe_curl() {/,/^}/p;/^probe_tls_version_ok() {/,/^}/p;/^probe_server() {/,/^}/p;/^probe_curl_verdict() {/,/^}/p;/^probe_server_verified() {/,/^}/p;/^probe_system_store() {/,/^}/p;/^probe_server_with_ca() {/,/^}/p' "${TARGET}" > "${WORK}/probe.sh"
 
 # With --tlsv1.3 the stub exits STUB_TLS13_RC (default 4, option rejected). Without it, STUB_RETRY_RC
 # (default 35), or STUB_K_RC when the call also carries -k. A --cacert path that is not a file is
@@ -180,31 +180,40 @@ done
 check "retry exit 28 with nothing listening still fails through the TCP check" "1" \
     "$(run_probe probe_server 127.0.0.1 "${CLOSED_PORT}" 'export STUB_RETRY_RC=28')"
 
-# probe_server_verified() and probe_server_with_ca(). The log pattern is the line saying the HTTPS
-# check without --tlsv1.3 failed.
-NO_HTTPS='HTTPS check without --tlsv1.3 failed (curl exit 35), so the manager'"'"'s certificate could not be verified'
+# probe_server_verified(): 0 verified, 1 not verified, 2 could not be checked. The log pattern is
+# the line saying the certificate could not be checked.
+NOT_CHECKED='so the manager'"'"'s certificate could not be checked against the system trust store'
 check "verified, macOS: the retry succeeds over TLS 1.3" "0 0" \
-    "$(probe_and_log probe_server_verified "${MACOS_PASS}" 127.0.0.1 "${NO_HTTPS%%(curl exit*}")"
+    "$(probe_and_log probe_server_verified "${MACOS_PASS}" 127.0.0.1 "${NOT_CHECKED}")"
 check "verified, macOS: TLS 1.2 on the retry fails" "1 1" \
     "$(probe_and_log probe_server_verified "${MACOS_TLS12}" 127.0.0.1 'answered over TLSv1.2; the upgraded agent requires TLS 1.3')"
 check "verified, macOS: no handshake line passes as unconfirmed" "0 1" \
     "$(probe_and_log probe_server_verified "${MACOS_NO_LINE}" 127.0.0.1 "${UNCONFIRMED}")"
-# Any exit code: a certificate verdict must not be reported as a failed HTTPS check.
-ANY_FAILED_CHECK='certificate could not be verified'
+# A certificate verdict is not verified, and is not reported as a check that could not run.
 for rc in 51 60 83; do
-    check "verified, macOS: a certificate verdict (${rc} on the retry) is not logged as a failed check" "${rc} 0" \
-        "$(probe_and_log probe_server_verified "export STUB_RETRY_RC=${rc}" 127.0.0.1 "${ANY_FAILED_CHECK}")"
+    check "verified, macOS: a certificate verdict (${rc} on the retry) is not verified" "1 0" \
+        "$(probe_and_log probe_server_verified "export STUB_RETRY_RC=${rc}" 127.0.0.1 "${NOT_CHECKED}")"
 done
-check "verified, macOS: a refusal (7 on the retry) is logged with its exit code" "7 1" \
-    "$(probe_and_log probe_server_verified 'export STUB_RETRY_RC=7' 127.0.0.1 'HTTPS check without --tlsv1.3 failed (curl exit 7), so the manager')"
-check "verified, macOS: a timeout (28 on the retry) is logged with its exit code" "28 1" \
-    "$(probe_and_log probe_server_verified 'export STUB_RETRY_RC=28' 127.0.0.1 'HTTPS check without --tlsv1.3 failed (curl exit 28), so the manager')"
-check "verified, macOS: an HTTP error (22 on the retry) is not logged as a failed check" "22 0" \
-    "$(probe_and_log probe_server_verified 'export STUB_RETRY_RC=22' 127.0.0.1 "${NO_HTTPS%%(curl exit*}")"
-check "verified, AL2: 35 on the retry is logged with its exit code and stays fail-closed" "35 1" \
-    "$(probe_and_log probe_server_verified '' 127.0.0.1 "${NO_HTTPS}")"
-check "verified: 35 from a curl that takes --tlsv1.3 is not logged as a failed retry" "35 0" \
-    "$(probe_and_log probe_server_verified 'export STUB_TLS13_RC=35' 127.0.0.1 "${NO_HTTPS}")"
+check "verified, macOS: a refusal (7 on the retry) could not be checked, logged with its exit code" "2 1" \
+    "$(probe_and_log probe_server_verified 'export STUB_RETRY_RC=7' 127.0.0.1 "HTTPS check failed (curl exit 7), ${NOT_CHECKED}")"
+check "verified, macOS: a timeout (28 on the retry) could not be checked, logged with its exit code" "2 1" \
+    "$(probe_and_log probe_server_verified 'export STUB_RETRY_RC=28' 127.0.0.1 "HTTPS check failed (curl exit 28), ${NOT_CHECKED}")"
+check "verified, macOS: an HTTP error (22 on the retry) comes after a verified handshake" "0 0" \
+    "$(probe_and_log probe_server_verified "export STUB_RETRY_RC=22 STUB_HANDSHAKE='${TLS13_LINE}'" 127.0.0.1 "${NOT_CHECKED}")"
+check "verified, AL2: 35 on the retry and with -k could not be checked" "2 1" \
+    "$(probe_and_log probe_server_verified '' 127.0.0.1 "HTTPS check failed (curl exit 35), ${NOT_CHECKED}")"
+check "verified, macOS: 35 that succeeds with -k is a certificate that does not verify" "1 0" \
+    "$(probe_and_log probe_server_verified 'export STUB_RETRY_RC=35 STUB_K_RC=0' 127.0.0.1 "${NOT_CHECKED}")"
+check "verified: 35 from a curl that takes --tlsv1.3, and with -k, could not be checked" "2 1" \
+    "$(probe_and_log probe_server_verified 'export STUB_TLS13_RC=35' 127.0.0.1 "HTTPS check failed (curl exit 35), ${NOT_CHECKED}")"
+# Neither curl nor wget on the PATH.
+mkdir -p "${WORK}/nocurl"
+ln -sf "$(command -v date)" "${WORK}/nocurl/date"
+: > "${WORK}/logs/upgrade.log"
+check "verified, no curl or wget: could not be checked" "2" \
+    "$( cd "${WORK}" && PATH="${WORK}/nocurl" "$(command -v bash)" -c ". ./probe.sh; probe_server_verified 127.0.0.1 1 wazuh-manager; echo \$?" 2>/dev/null )"
+check "verified, no curl or wget: says so" "1" \
+    "$(grep -c 'Neither curl nor wget found, so the manager' "${WORK}/logs/upgrade.log")"
 
 NO_CHECK='HTTPS check without'
 check "with CA, macOS: the CA verifies (0 on the retry)" "0 0" \
@@ -233,18 +242,15 @@ probe_system_store_case() {
     : > "${WORK}/logs/upgrade.log"
     : > "${WORK}/calls"
     ( cd "${WORK}" && PATH="${WORK}/bin:${PATH}" STUB_CALLS="${WORK}/calls" STUB_TLS13_RC=0 \
-        bash -c ". ./probe.sh; OS=$1; SSL_VERIFICATION_MODE_EXPLICIT=$2
-                probe_system_store 127.0.0.1 1 wazuh-manager; echo \$?" 2>/dev/null )
+        bash -c ". ./probe.sh; OS=$1; probe_system_store 127.0.0.1 1 wazuh-manager; echo \$?" 2>/dev/null )
 }
 CANNOT_CHECK="cannot check the trust store the agent uses under 'system' on macOS"
-check "macOS with an explicit system is unverified, whatever curl says" "1" "$(probe_system_store_case Darwin 1)"
-check "macOS with an explicit system logs that the store cannot be checked" "1" \
+check "macOS: the store could not be checked, whatever curl says" "2" "$(probe_system_store_case Darwin)"
+check "macOS: logs that the store cannot be checked" "1" \
     "$(grep -c "${CANNOT_CHECK}" "${WORK}/logs/upgrade.log")"
-check "macOS with an explicit system does not ask curl" "0" "$(wc -l < "${WORK}/calls" | tr -d ' ')"
-check "macOS with the mode unset keeps curl's verdict" "0" "$(probe_system_store_case Darwin 0)"
-check "macOS with the mode unset does not log it" "0" "$(grep -c "${CANNOT_CHECK}" "${WORK}/logs/upgrade.log")"
-check "Linux with an explicit system keeps curl's verdict" "0" "$(probe_system_store_case Linux 1)"
-check "Linux with an explicit system does not log it" "0" "$(grep -c "${CANNOT_CHECK}" "${WORK}/logs/upgrade.log")"
+check "macOS: does not ask curl" "0" "$(wc -l < "${WORK}/calls" | tr -d ' ')"
+check "Linux keeps curl's verdict" "0" "$(probe_system_store_case Linux)"
+check "Linux does not log it" "0" "$(grep -c "${CANNOT_CHECK}" "${WORK}/logs/upgrade.log")"
 
 # The -v output curl is asked for on the retry stays in a variable: stderr is upgrade.log.
 probe_stderr() {
@@ -256,48 +262,52 @@ for function in probe_server probe_server_verified probe_server_with_ca; do
 done
 
 # The 'system' arm of the TLS gate, cut out of the script and driven with the real probes and the
-# stub curl, which verifies (the system curl's verdict, 0). Stands in for the whole script, which
-# cannot run as Darwin: it insists on /Library/Ossec.
+# stub curl. Stands in for the whole script, which cannot run as Darwin: it insists on
+# /Library/Ossec. Only an explicit 'system' reaches this arm.
 {
     echo 'abort_upgrade() { echo "ABORT $1" >> ./logs/upgrade.log; exit 1; }'
     echo 'SERVER_ADDRESS=127.0.0.1; SERVER_PORT=1517; SERVER_ENDPOINT=wazuh-manager'
-    echo 'DEFAULT_CA_FILE=./etc/certs/root-ca.pem; SSL_CA=""; CA_TOOL_HINT=""; IS_LEGACY_AGENT=0'
-    echo 'SYSTEM_ABORT_ADVICE=advice; LEGACY_ADVICE=advice; CURRENT_AGENT_VERSION=4.14.7'
+    echo 'DEFAULT_CA_FILE=./etc/certs/root-ca.pem; SSL_CA=""; CA_HINT_REF=hint'
     echo 'case system in'
     sed -n '/^    system)$/,/^    none)$/p' "${TARGET}" | sed '$d'
     echo 'esac'
 } > "${WORK}/gate.sh"
-# $1 = OS, $2 = verification_mode explicit (1) or not (0), $3 = anchor available. Fills the log.
+# $1 = OS, $2 = anchor available, $3 = what the stub curl answers with --tlsv1.3 (default 0,
+# verified). Fills the log.
 gate_case() {
     : > "${WORK}/logs/upgrade.log"
-    ( cd "${WORK}" && PATH="${WORK}/bin:${PATH}" STUB_TLS13_RC=0 OS="$1" SSL_VERIFICATION_MODE_EXPLICIT="$2" \
-        ANCHOR_AVAILABLE="$3" bash -c ". ./probe.sh; . ./gate.sh" > /dev/null 2>&1 )
+    ( cd "${WORK}" && PATH="${WORK}/bin:${PATH}" STUB_TLS13_RC="${3:-0}" OS="$1" ANCHOR_AVAILABLE="$2" \
+        bash -c ". ./probe.sh; . ./gate.sh" > /dev/null 2>&1 )
 }
 gate_log() {
     grep -c -e "$1" "${WORK}/logs/upgrade.log"
 }
-gate_case Darwin 1 0
-check "gate, macOS, explicit system: curl's verdict is not taken" "0" "$(gate_log 'already verifies')"
-check "gate, macOS, explicit system with no anchor: aborts" "1" "$(gate_log 'ABORT 2')"
-check "gate, macOS: the abort says the store was not checked" "1" "$(gate_log "explicitly 'system' but the system trust store was not checked, and no trust anchor")"
-check "gate, macOS: the abort does not claim the store does not verify" "0" "$(gate_log 'does not verify')"
-check "gate, macOS: the advice does not offer importing into the OS store" "0" "$(gate_log 'Import the manager')"
-check "gate, macOS: the advice offers the anchor and certificate mode" "1" \
-    "$(gate_log "Place the manager's CA at ./etc/certs/root-ca.pem and retry, or switch to <verification_mode>certificate")"
-gate_case Darwin 1 1
-check "gate, macOS, explicit system with an anchor: proceeds on the anchor" "1" \
-    "$(gate_log "explicitly 'system' and the system trust store was not checked, but a trust anchor is present")"
-check "gate, macOS, explicit system with an anchor: does not abort" "0" "$(gate_log 'ABORT')"
-gate_case Darwin 0 0
-check "gate, macOS, mode unset: curl's verdict is kept" "1" "$(gate_log 'already verifies')"
-gate_case Linux 1 0
-check "gate, Linux, explicit system: curl's verdict is kept" "1" "$(gate_log 'already verifies')"
-: > "${WORK}/logs/upgrade.log"
-( cd "${WORK}" && PATH="${WORK}/bin:${PATH}" STUB_TLS13_RC=60 OS=Linux SSL_VERIFICATION_MODE_EXPLICIT=1 ANCHOR_AVAILABLE=0 \
-    bash -c ". ./probe.sh; . ./gate.sh" > /dev/null 2>&1 )
-check "gate, Linux, explicit system, store does not verify: the abort keeps its wording" "1" \
+gate_case Darwin 0
+check "gate, macOS, no anchor: curl's verdict is not taken" "0" "$(gate_log 'already verifies')"
+check "gate, macOS, no anchor: proceeds, since the store could not be checked" "1" \
+    "$(gate_log "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 127.0.0.1:1517 from this host, and no trust anchor is present at ./etc/certs/root-ca.pem.*proceeding")"
+check "gate, macOS, no anchor: does not abort" "0" "$(gate_log 'ABORT')"
+check "gate, macOS: does not claim the store does not verify" "0" "$(gate_log 'does not verify')"
+gate_case Darwin 1
+check "gate, macOS, anchor: proceeds on the anchor" "1" \
+    "$(gate_log "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 127.0.0.1:1517, but a trust anchor is present")"
+check "gate, macOS, anchor: does not abort" "0" "$(gate_log 'ABORT')"
+gate_case Linux 0
+check "gate, Linux: curl's verdict is kept" "1" "$(gate_log 'already verifies')"
+gate_case Linux 0 60
+check "gate, Linux, store does not verify, no anchor: aborts" "1" "$(gate_log 'ABORT 2')"
+check "gate, Linux, store does not verify: the abort says so" "1" \
     "$(gate_log "explicitly 'system' but the system trust store does not verify the manager's certificate at 127.0.0.1:1517, and no trust anchor")"
-check "gate, Linux: the advice still offers importing into the OS store" "1" "$(gate_log 'Import the manager')"
+check "gate, Linux: the advice offers importing into the OS store" "1" "$(gate_log 'Import the manager')"
+check "gate, Linux: the advice points to the anchor recovery" "1" "$(gate_log 'hint Interrupting upgrade')"
+gate_case Linux 1 60
+check "gate, Linux, store does not verify, anchor: proceeds on the anchor" "1" \
+    "$(gate_log "explicitly 'system' and the system trust store does not verify the manager's certificate at 127.0.0.1:1517, but a trust anchor is present")"
+check "gate, Linux, store does not verify, anchor: does not abort" "0" "$(gate_log 'ABORT')"
+gate_case Linux 0 7
+check "gate, Linux, store could not be checked, no anchor: proceeds" "1" \
+    "$(gate_log "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 127.0.0.1:1517 from this host.*proceeding")"
+check "gate, Linux, store could not be checked: does not abort" "0" "$(gate_log 'ABORT')"
 
 # Whether --tlsv1.3 is detected once per run, not once per call.
 count_calls() {
@@ -313,17 +323,17 @@ run_all_probes() {
         probe_server_with_ca 127.0.0.1 \"\$0\" wazuh-manager \"\$1\"
         echo \$?" "${PORT}" "${WORK}/ca dir/ca.pem" 2>/dev/null )
 }
-# 35 on every retry: probe_server (--tlsv1.3 rejected, then the retry), probe_server again,
-# verified, and a CA check that repeats the handshake with -k: six curl calls.
+# 35 on every retry: probe_server (--tlsv1.3 rejected, then the retry), probe_server again, and
+# the verified and CA checks, each repeating the handshake with -k: seven curl calls.
 check "a host whose curl rejects --tlsv1.3 gets the verdict of the last probe" "1" \
     "$(run_all_probes 'export STUB_RETRY_RC=35 STUB_K_RC=0 STUB_HANDSHAKE="'"${TLS13_LINE}"'"')"
 check "--tlsv1.3 is attempted exactly once per run" "1" "$(count_calls '^--tlsv1.3 ')"
-check "every other call goes without it, asking for the handshake line" "5" "$(count_calls '^-v ')"
-check "that is six curl calls in all" "6" "$(wc -l < "${WORK}/calls" | tr -d ' ')"
+check "every other call goes without it, asking for the handshake line" "6" "$(count_calls '^-v ')"
+check "that is seven curl calls in all" "7" "$(wc -l < "${WORK}/calls" | tr -d ' ')"
 check "with a curl that takes --tlsv1.3 the CA check could not tell" "2" \
     "$(run_all_probes 'export STUB_TLS13_RC=35')"
 check "and never asks for the handshake line" "0" "$(count_calls '^-v ')"
-check "and every one of its five calls carries --tlsv1.3" "5" "$(count_calls '^--tlsv1.3 ')"
+check "and every one of its six calls carries --tlsv1.3" "6" "$(count_calls '^--tlsv1.3 ')"
 
 # A target that hangs: a listener that never accepts, its backlog filled so that the next connect is
 # dropped. With neither curl nor wget the TCP check must give up after PROBE_TIMEOUT, return 1 and
