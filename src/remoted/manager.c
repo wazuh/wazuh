@@ -791,6 +791,9 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
             if (create_merged) {
                 if (merged_ok = MergeAppendFile(finalfp, DEFAULTAR, -1), merged_ok == 0) {
                     fclose(finalfp);
+                    if (disk_storage) {
+                        unlink(merged_tmp);
+                    }
                     os_free(finalbuf);
                     // Never matches the next scan, so the group is built again at the next reload
                     ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
@@ -809,6 +812,9 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
         if (create_merged) {
             if (merged_ok == 0) {
                 fclose(finalfp);
+                if (disk_storage) {
+                    unlink(merged_tmp);
+                }
                 os_free(finalbuf);
                 ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
                 return;
