@@ -105,9 +105,8 @@
 | Issue | Comment |
 |-------|---------|
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed Windows SCA registry checks evaluating a string with an odd byte count, or a `REG_DWORD`/`REG_QWORD` value shorter than its type, with bytes read past the value data instead of reporting the check as not applicable. |
-| [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading a registry value of another type, or shorter than 4 bytes, as a `REG_DWORD` number. |
+| [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading a registry value of another type as a string, or a value that is not a 4-byte `REG_DWORD` as a number. |
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading past the data of an Internet Explorer extension name or a service DLL path whose size it did not expect. |
-| [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows agent skipping a registry value that grew between the size query and the read. |
 
 ## Prior versions
 
