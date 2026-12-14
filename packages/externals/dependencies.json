@@ -1003,7 +1003,8 @@
         "linux"
       ],
       "links": [
-        "bzip2"
+        "bzip2",
+        "zstd"
       ],
       "cpe": null,
       "purl": "pkg:github/facebook/rocksdb@v8.3.2",
