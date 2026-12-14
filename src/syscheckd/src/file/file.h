@@ -222,7 +222,8 @@ bool fim_epoch_to_iso8601(time_t timestamp, char* buffer, size_t buffer_size);
  * @brief Add "mtime" to a JSON object as an ISO 8601 date.
  *
  * The index maps mtime as a date and reads a bare number as milliseconds, so a value that cannot be
- * converted is left out instead of being sent as a number.
+ * converted is left out instead of being sent as a number. On the Windows agent time_t is 32 bits and
+ * gmtime_s() rejects negative values, so times before 1970 or after 2038-01-19 are left out.
  *
  * @param object JSON object to add the field to.
  * @param mtime Unix epoch timestamp (seconds).
