@@ -10,10 +10,12 @@ import pytest
 
 from freezegun import freeze_time
 
+from content_size_limit_asgi.errors import ContentSizeExceeded
+
 from connexion.exceptions import HTTPException, ProblemException, BadRequestProblem, Unauthorized
 from api.error_handler import _cleanup_detail_field, prevent_bruteforce_attack, \
     http_error_handler, problem_error_handler, unauthorized_error_handler, \
-    expect_failed_error_handler, ERROR_CONTENT_TYPE
+    expect_failed_error_handler, content_size_handler, ERROR_CONTENT_TYPE
 from api.middlewares import LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT
 from api.api_exception import ExpectFailedException
 
@@ -192,3 +194,23 @@ async def test_expect_failed_error_handler(query_param_pretty, expected_detail):
     if expected_detail:
         assert body["detail"] == expected_detail
 
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('query_param_pretty', ['true', 'false'])
+async def test_content_size_handler(query_param_pretty):
+    """Check that a body over the ceiling gets the same 413 shape as one refused at its Expect header."""
+    request = MagicMock()
+    request.query_params = {'pretty': query_param_pretty}
+    request.scope = {'path': '/groups/default/configuration'}
+    exc = ContentSizeExceeded('Maximum content size limit (10) exceeded (11 bytes read)')
+
+    with patch('api.error_handler.logger') as mock_logger:
+        response = await content_size_handler(request, exc)
+
+    assert response.status_code == 413
+    assert response.content_type == ERROR_CONTENT_TYPE
+    body = json.loads(response.body)
+    assert body == {'title': 'Request Entity Too Large', 'detail': str(exc), 'error': 413}
+    mock_logger.warning.assert_called_once()
+    assert '/groups/default/configuration' in mock_logger.warning.call_args[0][0]

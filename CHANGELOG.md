@@ -43,6 +43,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the pre-decoder reading past the end of a line made of a Suricata timestamp and a single space. ([#42159](https://github.com/wazuh/wazuh/pull/42159))
 - Fixed the manager start sometimes succeeding with `use_password` enabled and an empty `authd.pass`, which left every daemon running except `wazuh-authd`. `wazuh-authd` now checks the file before going to the background, so the start fails at once instead of after 60 seconds or not at all. ([#42341](https://github.com/wazuh/wazuh/pull/42341))
 - Fixed a spurious `StarletteDeprecationWarning` printed by `cluster_control`, `agent_groups`, `agent_upgrade` and other framework CLI tools at startup. ([#42406](https://github.com/wazuh/wazuh/pull/42406))
+- Fixed the API answering 500 to a request body over `max_upload_size`, and 417 before reading the body when the request carried `Expect: 100-continue`, which left the client without an answer. Both are now refused with 413 and a message that names the limit, which the API log also records. ([#42519](https://github.com/wazuh/wazuh/issues/42519))
 
 ### Agent
 
