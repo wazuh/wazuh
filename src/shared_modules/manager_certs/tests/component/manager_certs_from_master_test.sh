@@ -450,5 +450,143 @@ else
         "exit $rc; err='$(cat "$TMP/err")'; lock_exists=$([ -e "$BUNDLE.lock" ] && echo YES || echo no)"
 fi
 
+# ----------------------------------------------------------------------------- the CRL half ----
+# After the bundle half, --from-master asks the same master for GET <prefix>/crl and merges what it
+# serves into crl.pem beside the bundle. The test master answers that route with a 404 unless told
+# otherwise, which is exactly what a master without it does.
+CRL="$PKI/crl.pem"
+
+# A master without GET /crl: exit 0 and one line saying so, the CRL asked for after the bundle, and
+# no crl.pem created.
+reset_bundle
+rm -f "$CRL"
+start_master "$PKI/master-cert.pem" "$PKI/master-key.pem" --body "$PKI/served.pem" --generation "$NEW_PUBLICATION"
+write_config "$CONFIG" worker "$MASTER_PORT" 127.0.0.1 ""
+rc=$(run "$CLI" -f "$CONFIG" --from-master)
+if [ "$rc" = 0 ] && grep -q "the master serves no CRL; crl.pem left as it is" "$TMP/out" && [ ! -e "$CRL" ] \
+    && [ "$(cat "$TMP/requests")" = "$(printf '/wazuh-manager/cacerts\n/wazuh-manager/crl')" ]; then
+    pass from_master_crl_absent_on_the_master_is_not_an_error
+else
+    fail from_master_crl_absent_on_the_master_is_not_an_error \
+        "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' requests='$(cat "$TMP/requests")'"
+fi
+stop_master
+
+# The master's own crl.pem, made by `revoke` in a tree of its own (the master's ca/ holds the CA that
+# signs this worker's leaf), and the digest `revoke` printed for it.
+CM="$TMP/crl-master"
+require mkdir -p "$CM/ca" "$CM/certs"
+require chmod 0700 "$CM/ca"
+require cp "$PKI/ca-cert.pem" "$CM/ca/root-ca.pem"
+require openssl pkcs8 -topk8 -nocrypt -in "$PKI/ca-key.pem" -out "$CM/ca/root-ca.key"
+require chmod 0644 "$CM/ca/root-ca.pem"
+require chmod 0400 "$CM/ca/root-ca.key"
+require cp "$PKI/ca-cert.pem" "$CM/certs/ca-bundle.pem"
+require openssl ecparam -name prime256v1 -genkey -noout -out "$CM/revoked-key.pem"
+require openssl req -new -key "$CM/revoked-key.pem" -subj "/CN=from-master-test-revoked" -out "$CM/revoked.csr"
+printf 'basicConstraints=CA:FALSE\n' > "$CM/revoked.ext"
+require openssl x509 -req -in "$CM/revoked.csr" -CA "$PKI/ca-cert.pem" -CAkey "$PKI/ca-key.pem" \
+    -CAserial "$CM/ca.srl" -CAcreateserial -days 90 -sha256 -extfile "$CM/revoked.ext" -out "$CM/revoked.pem"
+cat > "$CM/wazuh-manager.conf" << CONF
+<wazuh_config>
+  <remote>
+    <https>
+      <certificate>$PKI/leaf-cert.pem</certificate>
+      <key>$PKI/leaf-key.pem</key>
+      <ca_certificate>$CM/certs/ca-bundle.pem</ca_certificate>
+    </https>
+  </remote>
+  <cluster>
+    <key>0123456789abcdef0123456789abcdef</key>
+  </cluster>
+  <indexer>
+    <hosts>
+      <host>https://127.0.0.1:9200</host>
+    </hosts>
+  </indexer>
+</wazuh_config>
+CONF
+rc=$(run "$CLI" -f "$CM/wazuh-manager.conf" revoke "$CM/revoked.pem")
+CRL_DIGEST=$(sed -n 's/.*; CRL digest \([0-9a-f]*\)$/\1/p' "$TMP/out")
+if [ "$rc" != 0 ] || [ -z "$CRL_DIGEST" ] || [ ! -s "$CM/certs/crl.pem" ]; then
+    echo "fixture setup failed: revoke in the master's tree (exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")')" >&2
+    exit 2
+fi
+
+# Served with its digest: imported verbatim, root:<the bundle's group> 0640.
+reset_bundle
+require chown 0:12345 "$BUNDLE"
+require chmod 0640 "$BUNDLE"
+rm -f "$CRL"
+start_master "$PKI/master-cert.pem" "$PKI/master-key.pem" --body "$PKI/served.pem" --generation "$NEW_PUBLICATION" \
+    --crl-status 200 --crl-body "$CM/certs/crl.pem" --crl-digest "$CRL_DIGEST"
+write_config "$CONFIG" worker "$MASTER_PORT" 127.0.0.1 ""
+rc=$(run "$CLI" -f "$CONFIG" --from-master)
+crl_perms=$(stat -c '%a %u %g' "$CRL" 2> /dev/null)
+if [ "$rc" = 0 ] && grep -q "imported 1 CRL(s) from https://127.0.0.1:$MASTER_PORT/wazuh-manager/crl; CRL digest $CRL_DIGEST" "$TMP/out" \
+    && cmp -s "$CM/certs/crl.pem" "$CRL" && [ "$crl_perms" = "640 0 12345" ]; then
+    pass from_master_crl_imported_verbatim
+else
+    fail from_master_crl_imported_verbatim \
+        "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' perms='$crl_perms'"
+fi
+stop_master
+
+# A digest that does not describe the body: exit 1, nothing written, and the bundle the bundle half
+# installed stays installed.
+reset_bundle
+rm -f "$CRL"
+start_master "$PKI/master-cert.pem" "$PKI/master-key.pem" --body "$PKI/served.pem" --generation "$NEW_PUBLICATION" \
+    --crl-status 200 --crl-body "$CM/certs/crl.pem" --crl-digest "$(printf '0%.0s' $(seq 1 64))"
+write_config "$CONFIG" worker "$MASTER_PORT" 127.0.0.1 ""
+rc=$(run "$CLI" -f "$CONFIG" --from-master)
+if [ "$rc" = 1 ] && grep -q "does not match its Wazuh-CRL-Digest header" "$TMP/err" && [ ! -e "$CRL" ] \
+    && grep -q "Publication: $NEW_PUBLICATION" "$BUNDLE"; then
+    pass from_master_crl_wrong_digest_rejected_bundle_kept
+else
+    fail from_master_crl_wrong_digest_rejected_bundle_kept "exit $rc; err='$(cat "$TMP/err")'"
+fi
+stop_master
+
+# A master that is rate limiting: exit 2, retryable.
+reset_bundle
+start_master "$PKI/master-cert.pem" "$PKI/master-key.pem" --body "$PKI/served.pem" --generation "$NEW_PUBLICATION" \
+    --crl-status 429
+write_config "$CONFIG" worker "$MASTER_PORT" 127.0.0.1 ""
+rc=$(run "$CLI" -f "$CONFIG" --from-master)
+if [ "$rc" = 2 ] && grep -q "is rate limiting (HTTP 429); retry" "$TMP/err" && [ ! -e "$CRL" ]; then
+    pass from_master_crl_rate_limited_is_retryable
+else
+    fail from_master_crl_rate_limited_is_retryable "exit $rc; err='$(cat "$TMP/err")'"
+fi
+stop_master
+
+# A real ca/ next to the configuration: root's 0700 is try-locked and the import goes through; any
+# other mode refuses (exit 2) without writing.
+require mkdir -p "$PKI/ca"
+require chmod 0700 "$PKI/ca"
+reset_bundle
+rm -f "$CRL"
+start_master "$PKI/master-cert.pem" "$PKI/master-key.pem" --body "$PKI/served.pem" --generation "$NEW_PUBLICATION" \
+    --crl-status 200 --crl-body "$CM/certs/crl.pem" --crl-digest "$CRL_DIGEST"
+write_config "$CONFIG" worker "$MASTER_PORT" 127.0.0.1 ""
+rc=$(run "$CLI" -f "$CONFIG" --from-master)
+if [ "$rc" = 0 ] && grep -q "imported 1 CRL(s)" "$TMP/out" && cmp -s "$CM/certs/crl.pem" "$CRL"; then
+    pass from_master_crl_private_ca_directory_imports
+else
+    fail from_master_crl_private_ca_directory_imports "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+require chmod 0755 "$PKI/ca"
+rm -f "$CRL"
+rc=$(run "$CLI" -f "$CONFIG" --from-master)
+if [ "$rc" = 2 ] && grep -q "is not root's 0700 directory" "$TMP/err" && [ ! -e "$CRL" ]; then
+    pass from_master_crl_open_ca_directory_refused
+else
+    fail from_master_crl_open_ca_directory_refused "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+stop_master
+rm -rf "$PKI/ca"
+
 echo "ran $TOTAL, failed $FAILS"
 [ "$FAILS" = 0 ]

@@ -463,6 +463,19 @@ namespace manager_certs
     int runStamp(WriteContext& context, std::ostream& out, std::ostream& err);
 
     /**
+     * @brief The CRL half of `--from-master`: present, it runs after the bundle half, under the same
+     *        bundle lock, and imports the CRLs the master serves at `GET <prefix>/crl` into crl.pem.
+     *
+     * crl.pem is "crl.pem" in the bundle's directory (crlPathFor() of the bundle); the clock and the
+     * IoPort are the write transaction's. See runFromMaster() for the whole contract.
+     */
+    struct FromMasterCrlRequest
+    {
+        std::filesystem::path caDirectory; ///< `<configuration directory>/ca`: only try-locked (shared), never read.
+        LockIo lockIo {}; ///< Inner flock of that try-lock; always wrapped in boundedLockIo(lockIo, time, 0).
+    };
+
+    /**
      * @brief Where the master is and how this node addresses it: components, never a literal URL
      *        (C39g).
      *
@@ -476,6 +489,9 @@ namespace manager_certs
         std::string port;             ///< `--port`, else `/remote/https/port`, verbatim.
         std::string globalPrefix;     ///< `/remote/https/global_prefix`; normalised here.
         MasterTransport transport {}; ///< Empty `get` means the real libcurl one.
+        /// The CRL half. Empty: `--from-master` behaves exactly as without it -- no second request,
+        /// not one byte of output more.
+        std::optional<FromMasterCrlRequest> crl {};
     };
 
     /**
@@ -493,6 +509,49 @@ namespace manager_certs
      * fine but may not install is 1 (a master that announces generation 0, one behind or equal to
      * ours -- equal is exit 0, a no-op --, a downloaded block that disagrees with the header, and
      * every guard finishWrite() runs).
+     *
+     * The CRL half (only when `fetch.crl` is set) runs from both exit-0 ends of the bundle half -- the
+     * no-op and the write -- after its line of output, which does not change; the command's exit code
+     * is then the CRL half's. Rules:
+     *  - Diagnostics go to @p err prefixed "wazuh-manager-certs: --from-master: CRL half: ", warnings
+     *    with "warning: " after that prefix; result lines to @p out. The wording is the tests' to
+     *    pin; the steps, their order and their exit class are the contract.
+     *  - Nothing prompts (every PEM read refuses a passphrase); the OpenSSL error queue is cleared after
+     *    each batch of crlSignedBy() and every OpenSSL failure; own opens use
+     *    O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC and require a regular file.
+     *  - No failure writes crl.pem or leaves a crl.pem.tmp.*; the bundle the bundle half published
+     *    stays published.
+     *  - Serial sets are compared with revokedSerialsOf() and std::includes ordered by
+     *    ca_bundle::serialLess; CRL number and dates are never compared.
+     *  - "Live" = crlSignedBy(crl, c) for some certificate c of the bundle read in C1.
+     * Steps, in order (exit class):
+     *  - C1 re-read the bundle under the lock (openat of the bundle in the transaction's directory,
+     *    fstat -- its group is crl.pem's --, at most 1 MiB, parseBundle); unopenable, not regular,
+     *    unreadable, too large, not well formed or without certificates -- 2.
+     *  - C2 GET <prefix>/crl with MasterFetch {url, trustBundle = the bytes of C1, headerName
+     *    "Wazuh-CRL-Digest", maxBodyBytes ca_bundle::kMaxCrlBytes}, judged before ca/ or crl.pem is
+     *    touched: request preparation failure -- 2; 404 -- 0, crl.pem left as it is; 429 -- 2; any
+     *    other status but 0 and 200 -- 1; transfer failure with status 0 or 200, or no failure with
+     *    status 0 -- 2; 200 without the header, with a body that is not a canonical CRL file, or
+     *    with a header different from crlContentSha256 of the body's CRLs -- 1.
+     *  - C3 only after a valid 200: lockDirectoryShared(caDirectory, boundedLockIo(lockIo, time, 0)) --
+     *    one LOCK_SH|LOCK_NB attempt, no wait; ENOENT goes on without a lock; any other failure -- 2.
+     *  - C4 the local crl.pem: absent means none (create). A symlink, not regular, not root's,
+     *    unreadable, over kMaxCrlBytes or not canonical -- 2, and it is never overwritten.
+     *  - C5 a local CRL that is not live is dead: it leaves the result and is not compared; it
+     *    warns only if something is written.
+     *  - C6 a master CRL that is not live is ignored, with a warning always. Per issuer, live master
+     *    against live local: no local -- taken; master's serials a subset of the local ones (equal
+     *    included) -- the local one is kept, the same object, byte for byte; local ones a proper
+     *    subset of the master's -- taken; issuer only local -- kept. Each side with serials the other
+     *    lacks -- 1, one line per issuer, nothing written.
+     *  - C7 result = kept local CRLs + taken ones. Empty: nothing is written; if crl.pem had CRLs (all
+     *    dead) -- 0 with a warning. serializeCrls(result) equal to the bytes read in C4, or an empty
+     *    result -- 0, nothing written. Empty serialisation of a non-empty result, or an empty
+     *    digest -- 2. Over kMaxCrlBytes -- 1. writeCrlFile() into the bundle's directory with the
+     *    group of C1 and the image of C4 (or none): not written -- 2, its message; written with a
+     *    message -- 0, warning with it; success -- 0, @p out gets the count of CRLs taken from the
+     *    master (0 when the only change was a pruning) and crlContentSha256(result).
      *
      * @param request The write transaction's own inputs (bundle path, leaf, seams); `command` is
      *                the word every diagnostic starts with.
@@ -582,6 +641,28 @@ namespace manager_certs
      * kept byte for byte unless dropped as above; the one being written is never dropped.
      */
     int runRevoke(const RevokeRequest& request, std::ostream& out, std::ostream& err);
+
+    /**
+     * @brief The CRL section of `inspect`, printed after runInspect(); it never changes the exit code.
+     *
+     * Reads @p crlPath itself (O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, regular, at most
+     * kMaxCrlBytes, parseCrlFile). Absent (ENOENT): not one byte on either stream. Unusable (symlink,
+     * not regular, not root's, unreadable, too large or not canonical): a warning on @p err, nothing
+     * on @p out. Otherwise, for each CRL in file order, @p out gets a blank line and its issuer, key
+     * id, number, dates and revoked serials (revokedSerialsOf() order); after the last CRL (or for an
+     * empty file) a blank line and the digest of the file (crlContentSha256).
+     */
+    void runInspectCrl(const std::filesystem::path& crlPath, std::ostream& out, std::ostream& err);
+
+    /**
+     * @brief The CRL checks of `check`, run after runCheck(); warnings only, never the exit code.
+     *
+     * Reads @p crlPath as runInspectCrl() does; every line goes to @p err prefixed
+     * "wazuh-manager-certs: check: warning: ". Absent or empty: nothing. Unusable: a warning. For
+     * each CRL whose IssuerId (subject DN + keyIdOf) is no certificate's in @p bundle, or whose
+     * issuer is in the bundle but crlSignedBy() is false: a warning that remoted will not serve it.
+     */
+    void runCheckCrl(const std::filesystem::path& crlPath, const ca_bundle::ParsedBundle& bundle, std::ostream& err);
 
 } // namespace manager_certs
 
