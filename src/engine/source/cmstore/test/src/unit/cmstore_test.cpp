@@ -283,6 +283,7 @@ TEST(NamespaceIdTest, ValidNames)
     EXPECT_NO_THROW(cm::store::NamespaceId("namespace_1"));
     EXPECT_NO_THROW(cm::store::NamespaceId("ABC123"));
     EXPECT_NO_THROW(cm::store::NamespaceId("a"));
+    EXPECT_NO_THROW(cm::store::NamespaceId(std::string(cm::store::NamespaceId::MAX_NAME_LENGTH, 'a')));
 }
 
 TEST(NamespaceIdTest, InvalidNamesThrow)
@@ -292,6 +293,8 @@ TEST(NamespaceIdTest, InvalidNamesThrow)
     EXPECT_THROW(cm::store::NamespaceId("illegal-dash"), std::runtime_error);
     EXPECT_THROW(cm::store::NamespaceId("dot.name"), std::runtime_error);
     EXPECT_THROW(cm::store::NamespaceId("path/traversal"), std::runtime_error);
+    EXPECT_THROW(cm::store::NamespaceId(std::string(cm::store::NamespaceId::MAX_NAME_LENGTH + 1, 'a')),
+                 std::runtime_error);
 }
 
 TEST(NamespaceIdTest, EqualityAndInequality)
@@ -1181,7 +1184,8 @@ TEST_F(CMStoreTest, GetNSNonexistentThrows)
 TEST_F(CMStoreTest, MissingNamespaceErrorTruncatesALongId)
 {
     auto store = makeStore();
-    const std::string longId(5000, 'a');
+    // The longest namespace id
+    const std::string longId(255, 'a');
     const cm::store::NamespaceId nsId(longId);
 
     const auto expectThrowsTruncated = [&](const std::function<void()>& call)
@@ -1195,7 +1199,7 @@ TEST_F(CMStoreTest, MissingNamespaceErrorTruncatesALongId)
         {
             const std::string what = e.what();
             EXPECT_EQ(what.find(longId), std::string::npos);
-            EXPECT_NE(what.find("Namespace does not exist: " + std::string(128, 'a') + "... (5000 bytes)"),
+            EXPECT_NE(what.find("Namespace does not exist: " + std::string(128, 'a') + "... (255 bytes)"),
                       std::string::npos)
                 << what;
         }
@@ -1493,16 +1497,33 @@ TEST(PolicyTest, ConstructorInvalidOriginSpaceThrows)
 
 TEST(PolicyTest, OriginSpaceValidationIsLinear)
 {
-    // 1M characters overflowed the stack with std::regex_match
+    // 1M characters overflowed the stack with std::regex_match; now they are scanned and refused for their length
     const std::string longValid(1'000'000, 'a');
-    EXPECT_NO_THROW(
-        cm::store::dataType::Policy("title", true, validUUID(), {}, {}, {}, {}, longValid, "", false, false, true));
+    EXPECT_THROW(
+        cm::store::dataType::Policy("title", true, validUUID(), {}, {}, {}, {}, longValid, "", false, false, true),
+        std::runtime_error);
 
     std::string longInvalid(1'000'000, 'a');
     longInvalid.back() = '-';
     EXPECT_THROW(
         cm::store::dataType::Policy("title", true, validUUID(), {}, {}, {}, {}, longInvalid, "", false, false, true),
         std::runtime_error);
+}
+
+TEST(PolicyTest, OriginSpaceLengthIsBounded)
+{
+    EXPECT_NO_THROW(cm::store::dataType::Policy(
+        "title", true, validUUID(), {}, {}, {}, {}, std::string(255, 'a'), "", false, false, true));
+    try
+    {
+        cm::store::dataType::Policy(
+            "title", true, validUUID(), {}, {}, {}, {}, std::string(256, 'a'), "", false, false, true);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(), "'origin_space' is too long: 256 characters. At most 255 are allowed.");
+    }
 }
 
 TEST(PolicyTest, InvalidOriginSpaceErrorTruncatesTheValue)
