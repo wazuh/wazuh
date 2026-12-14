@@ -119,45 +119,6 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages)
         }
     };
 
-    const auto filterPythonFiles
-    {
-        [&pythonPackages](const std::vector<std::string>& pFiles)
-        {
-            const auto PYTHON_INFO_FILES = std::array
-            {
-                std::make_pair(std::regex(R"(^.*\.egg-info$)"), "/PKG-INFO"),
-                std::make_pair(std::regex(R"(^.*\.dist-info$)"), "/METADATA")};
-
-            for (const auto& file : pFiles)
-            {
-                std::smatch match;
-                const file_system::FileSystemWrapper fileSystemWrapper;
-
-                for (const auto& [pattern, extraFile] : PYTHON_INFO_FILES)
-                {
-                    if (std::regex_search(file, match, pattern))
-                    {
-                        std::string baseInfoPath = match.str(0);
-
-                        if (fileSystemWrapper.is_regular_file(baseInfoPath))
-                        {
-                            pythonPackages.insert(std::move(baseInfoPath));
-                        }
-                        else
-                        {
-                            std::string fullPath = baseInfoPath + extraFile;
-
-                            if (fileSystemWrapper.exists(fullPath))
-                            {
-                                pythonPackages.insert(std::move(fullPath));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-
     if (!UtilsWrapperLinux::existsRegular(RPM_DATABASE))
     {
         // We are probably using RPM >= 4.16 – get Python package files from librpm.
@@ -196,8 +157,8 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages)
         }
     }
 
-    if (!pythonFiles.empty())
+    for (const auto& file : pythonFiles)
     {
-        filterPythonFiles(pythonFiles);
+        addPythonMetadataPath(file, pythonPackages);
     }
 }
