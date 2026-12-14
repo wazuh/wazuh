@@ -242,14 +242,18 @@ def test_a_graceful_stop_leaves_an_in_flight_row_for_the_next_boot(module, consu
     module.stop(graceful=True)
     elapsed = time.time() - started
 
-    # Inside modulesd's shared 30-second budget.
-    assert elapsed < 35
+    # The stop aborts the request rather than waiting out the consumer's 20 seconds.
+    assert elapsed < 10
 
     consumer.set_default(200, {'status': 'ok'}, stall=0)
     module.start()
 
     with module.client() as client:
-        client.wait_for_status('del-1', 'completed', timeout=30)
+        row = client.wait_for_status('del-1', 'completed', timeout=30)
+
+    # The aborted request ran again, and the stop was not charged to the row as an attempt.
+    assert row['attempts'] == 0
+    assert consumer.request_count('/_internal/agents/delete') >= 2
 
 
 def test_pending_work_survives_a_restart(module, consumer):

@@ -84,6 +84,11 @@ namespace task_manager::registry
                 case CURLE_OPERATION_TIMEDOUT_CODE:
                     return HandlerResult::of(Outcome::Timeout, "consumer did not answer before the deadline");
 
+                case CURLE_ABORTED_BY_CALLBACK_CODE:
+                    // Only the client's stop callback aborts: after a stop, every transfer without a
+                    // complete answer ends here, a dying peer included. One deferral, never an attempt.
+                    return HandlerResult::of(Outcome::NotReady, "shutting down with the request in flight");
+
                 default:
                     // Everything else reachable over a Unix socket is mid-transfer: RECV_ERROR,
                     // SEND_ERROR or GOT_NOTHING, i.e. the peer died with the request in flight.
