@@ -128,6 +128,118 @@ TEST(GetFieldTest, UnquotedFieldAtEndOfInput)
     EXPECT_FALSE(field->isQuoted());
 }
 
+TEST(EscapedTokenLen, EscapeBeforeToken)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(a\"b)", 1, {"\\", "\""}), 1);
+}
+
+TEST(EscapedTokenLen, EscapeBeforeEscape)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(a\\b)", 1, {"\\", "\""}), 1);
+}
+
+TEST(EscapedTokenLen, EscapeBeforeOtherByte)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(a\nb)", 1, {"\\", "\""}), 0);
+}
+
+TEST(EscapedTokenLen, EscapeAtEnd)
+{
+    GuardedInput input {R"(ab\)"};
+
+    EXPECT_EQ(hlp::escapedTokenLen(input.view(), 2, {"\\", "\""}), 0);
+}
+
+TEST(EscapedTokenLen, LongestTokenWins)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(\::=x)", 0, {":", "::="}), 3);
+    EXPECT_EQ(hlp::escapedTokenLen(R"(\::=x)", 0, {"::=", ":"}), 3);
+}
+
+TEST(EscapedTokenLen, MultiCharTokenCutShort)
+{
+    GuardedInput input {R"(\::)"};
+
+    EXPECT_EQ(hlp::escapedTokenLen(input.view(), 0, {"::="}), 0);
+}
+
+namespace
+{
+
+// The value after removing the escapes of an escaped backslash or double quote.
+std::string unescaped(std::string value)
+{
+    hlp::unescapeTokens(value, '\\', {"\\", "\""});
+    return value;
+}
+
+} // namespace
+
+TEST(UnescapeTokens, NoEscapeUntouched)
+{
+    EXPECT_EQ(unescaped("abc"), "abc");
+}
+
+TEST(UnescapeTokens, EmptyValue)
+{
+    EXPECT_EQ(unescaped(""), "");
+}
+
+TEST(UnescapeTokens, EscapedQuoteAndEscape)
+{
+    EXPECT_EQ(unescaped(R"(a\"b\\c)"), R"(a"b\c)");
+}
+
+TEST(UnescapeTokens, OtherEscapesKept)
+{
+    EXPECT_EQ(unescaped(R"(a\nb\"c\td)"), R"(a\nb"c\td)");
+}
+
+TEST(UnescapeTokens, TrailingEscapeKept)
+{
+    EXPECT_EQ(unescaped(R"(ab\)"), R"(ab\)");
+}
+
+// An odd run of escapes escapes the quote after it, an even run does not.
+TEST(UnescapeTokens, EscapeRuns)
+{
+    EXPECT_EQ(unescaped(R"(\")"), R"(")");
+    EXPECT_EQ(unescaped(R"(\\")"), R"(\")");
+    EXPECT_EQ(unescaped(R"(\\\")"), R"(\")");
+    EXPECT_EQ(unescaped(R"(\\\\")"), R"(\\")");
+}
+
+TEST(UnescapeTokens, EscapeRunsAtEnd)
+{
+    EXPECT_EQ(unescaped(R"(x\)"), R"(x\)");
+    EXPECT_EQ(unescaped(R"(x\\)"), R"(x\)");
+    EXPECT_EQ(unescaped(R"(x\\\)"), R"(x\\)");
+    EXPECT_EQ(unescaped(R"(x\\\\)"), R"(x\\)");
+}
+
+TEST(UnescapeTokens, MultiCharToken)
+{
+    std::string value {R"(a\ || b\\c\ |)"};
+
+    hlp::unescapeTokens(value, '\\', {"\\", " || "});
+
+    EXPECT_EQ(value, R"(a || b\c\ |)");
+}
+
+TEST(UnescapeTokens, EscapeNotListedIsNotEscaped)
+{
+    std::string value {R"(a\\"b)"};
+
+    hlp::unescapeTokens(value, '\\', {"\""});
+
+    EXPECT_EQ(value, R"(a\"b)");
+}
+
+TEST(UnescapeTokens, OnlyEscapes)
+{
+    EXPECT_EQ(unescaped(std::string(1024, '\\')), std::string(512, '\\'));
+}
+
 namespace
 {
 

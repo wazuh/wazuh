@@ -29481,8 +29481,8 @@ Behavior:
   the end of the input.
 - Inside the text the escape character must be followed by the quote or by the escape character;
   anything else makes the operation fail.
-- The stored value is the text between the quotes with every escape character removed: `\"` gives `"`
-  and an escaped escape `\\` disappears instead of giving one `\`.
+- The stored value is the text between the quotes, where each escape character is removed and the
+  character after it is kept: `\"` gives `"` and an escaped escape `\\` gives one `\`.
 - The string replaces the target field.
 
 Build errors:
@@ -29571,7 +29571,7 @@ normalize:
 
 ### Example 3
 
-An escaped escape character disappears entirely
+An escaped escape character gives one escape character
 
 #### Asset
 
@@ -29595,13 +29595,45 @@ normalize:
 ```json
 {
   "input": "\"a\\\\b\"",
-  "target_field": "ab"
+  "target_field": "a\\b"
 }
 ```
 
 *The operation was successful*
 
 ### Example 4
+
+An escaped escape character before the closing quote does not escape it
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_quoted($input)
+```
+
+#### Input Event
+
+```json
+{
+  "input": "\"C:\\\\Windows\\\\\"",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "\"C:\\\\Windows\\\\\"",
+  "target_field": "C:\\Windows\\"
+}
+```
+
+*The operation was successful*
+
+### Example 5
 
 The quote character can be changed
 
@@ -29633,7 +29665,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 5
+### Example 6
 
 Fails because the input does not start with the default quote character
 
@@ -29665,7 +29697,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 6
+### Example 7
 
 Fails because the input does not start with a quote
 
