@@ -353,4 +353,22 @@
    <group>attack,sqlinjection,pci_dss_6.5,pci_dss_11.4,pci_dss_6.5.1,gdpr_IV_35.7.d,</group>
   </rule>
 
+  <!--
+    NemesIIS (CVE-2026-142748) request markers. IIS W3C logs the decoded path,
+    so the rule matches raw UTF-8 bytes, not percent-encoded forms.
+    Markers: runs of /.../, WinSxS path to aspnet_webadmin, curly or fullwidth
+    quotes (U+201C, U+201D, U+FF02), line or paragraph separators (U+2028, U+2029),
+    VB.NET token "Shared Sub New".
+  -->
+  <rule id="31172" level="12">
+    <if_sid>31100, 31108</if_sid>
+    <url type="pcre2">(?i)(/\.\.\.){2,}/|winsxs.*aspnet_webadmin|\xE2\x80[\x9C\x9D\xA8\xA9]|\xEF\xBC\x82|shared(\+|%20|\s)sub(\+|%20|\s)new</url>
+    <description>Web request with ASP.NET NemesIIS exploit markers in the path (CVE-2026-142748).</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <info type="cve">CVE-2026-142748</info>
+    <group>attack,pci_dss_6.5,pci_dss_11.4,pci_dss_6.5.1,gdpr_IV_35.7.d,nist_800_53_SA.11,nist_800_53_SI.4,tsc_CC6.6,tsc_CC7.1,tsc_CC8.1,tsc_CC6.1,tsc_CC6.8,tsc_CC7.2,tsc_CC7.3,</group>
+  </rule>
+
 </group>

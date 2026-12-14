@@ -881,4 +881,59 @@
     </mitre>
   </rule>
 
+  <rule id="92082" level="12">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)findstr.+machinekey|\\+ASP\.NET\\+[\d.]+\\+AutoGenKeys</field>
+    <options>no_full_log</options>
+    <description>Command line reads ASP.NET machine keys (machineKey search in config files or AutoGenKeys registry read), possible key theft after IIS exploitation</description>
+    <mitre>
+      <id>T1552.001</id>
+      <id>T1552.002</id>
+    </mitre>
+  </rule>
+
+  <rule id="92083" level="12">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
+    <options>no_full_log</options>
+    <description>IIS worker process w3wp.exe started $(win.eventdata.image), possible web shell or IIS exploitation</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+  </rule>
+
+  <rule id="92084" level="4">
+    <if_group>sysmon_event1</if_group>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\vbc\.exe$</field>
+    <options>no_full_log</options>
+    <description>IIS worker process w3wp.exe started the VB.NET compiler vbc.exe. Normal on first compile of VB.NET pages, check for unexpected pages</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+  </rule>
+
+  <!-- Children of level 0 rules 92025 and 92028, which are evaluated before 92082 and 92083 -->
+  <rule id="92085" level="12">
+    <if_sid>92025</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\\+ASP\.NET\\+[\d.]+\\+AutoGenKeys</field>
+    <options>no_full_log</options>
+    <description>Reg.exe reads ASP.NET AutoGenKeys registry key, possible machine key theft after IIS exploitation</description>
+    <mitre>
+      <id>T1552.002</id>
+    </mitre>
+  </rule>
+
+  <rule id="92086" level="12">
+    <if_sid>92028</if_sid>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <options>no_full_log</options>
+    <description>IIS worker process w3wp.exe started PowerShell to run a script, possible web shell or IIS exploitation</description>
+    <mitre>
+      <id>T1505.003</id>
+      <id>T1059.001</id>
+    </mitre>
+  </rule>
+
 </group>
