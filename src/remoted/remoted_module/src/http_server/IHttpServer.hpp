@@ -13,6 +13,7 @@
 
 #include "caCertificateSource.hpp"
 #include "caRecordEvents.hpp"
+#include "crlSource.hpp"
 #include "inFlightBudget.hpp"
 #include "tlsCertificateStatus.hpp"
 #include "tlsInventory.hpp"
@@ -505,6 +506,38 @@ namespace remoted::http
          * anything (issue #39319, C26).
          */
         virtual CaCertificateSource::CaDescriptor caDescriptor() const
+        {
+            return {};
+        }
+
+        /**
+         * @brief Current state of the `crl.pem` next to the CA bundle: the CRLs some bundle
+         *        certificate signed and their digest, from one reread (CrlSource::snapshot()).
+         *
+         * What `GET /crl` answers with, and its ONLY production caller: this call CONSUMES
+         * `droppedPending` (each drop reaches exactly one snapshot). Rereads on every call. Not
+         * conditioned on the listener, like caCertificateSnapshot(): the implementation copies its
+         * source pointer under its own mutex and asks the source outside it. Callable from any
+         * thread; an empty snapshot before start() and on implementations that hold no CRL source,
+         * like the test fakes.
+         */
+        virtual CrlSnapshot crlSnapshot() const
+        {
+            return {};
+        }
+
+        /**
+         * @brief The digest of the served CRL set, from the cache the source rereads at most once
+         *        a second (CrlSource::descriptor()).
+         *
+         * What the control notify announces as `crl_generation`, through
+         * makeCrlGenerationProvider(): nullopt means no CRL is served (`null` on the wire). Only
+         * while the listener exists, like caDescriptor(): `{}` before start(), after stop() and on
+         * implementations that hold no CRL source, like the test fakes -- even while the source
+         * underneath still serves a valid set. Never consumes pending drops. Callable from any
+         * thread.
+         */
+        virtual CrlSource::CrlDescriptor crlDescriptor() const
         {
             return {};
         }

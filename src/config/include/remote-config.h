@@ -110,13 +110,14 @@ typedef struct _remoted_https_config {
     int verification_mode;     ///< REMOTED_HTTPS_VERIFY_*
     long max_body_size;        ///< bytes; 0 -> module default (the schema default "10M" is the same value)
     int dual_stack;            ///< REMOTED_HTTPS_DUAL_STACK_*; only applies to an IPv6 bind_addr
-    /* Rate limits of the two unauthenticated routes. An enrolling agent has no client.keys entry
-     * and a trust-bootstrapping one has no anchor yet, so neither route can be put behind the
+    /* Rate limits of the unauthenticated routes. An enrolling agent has no client.keys entry
+     * and a trust-bootstrapping one has no anchor yet, so none of these routes can be put behind the
      * bearer-token gateway that bounds every other one. The bucket is per ENDPOINT, so these are
      * fleet-wide ceilings, not per-caller allowances. REMOTED_HTTPS_RATE_LIMIT_UNSET -> module
      * default, 0 -> no limit, >0 -> requests per second. */
     int enroll_rate_limit;     ///< POST /enroll sustained requests/second, whole endpoint
-    int cacerts_rate_limit;    ///< GET /cacerts sustained requests/second, whole endpoint
+    int cacerts_rate_limit;    ///< GET /cacerts sustained requests/second, whole endpoint;
+                               ///< GET /crl has its own bucket of this rate
 } remoted_https_config;
 
 /* socklen_t header */

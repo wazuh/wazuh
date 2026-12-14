@@ -263,6 +263,28 @@ REMOTED_MODULE_SCALARS: tuple[tuple[str, str], ...] = (
     ("remoted.cacerts.rate_limit.limit", "cacerts_rate_limit_limit"),
     ("remoted.cacerts.rate_limit.burst", "cacerts_rate_limit_burst"),
     ("remoted.cacerts.rate_limit.available", "cacerts_rate_limit_available"),
+    # GET /crl (CRL distribution): same route class as /cacerts. Its 404 (no CRL served) lands in
+    # `other`.
+    ("remoted.http.crl.responses.2xx", "http_crl_responses_2xx"),
+    ("remoted.http.crl.responses.400", "http_crl_responses_400"),
+    ("remoted.http.crl.responses.403", "http_crl_responses_403"),
+    ("remoted.http.crl.responses.409", "http_crl_responses_409"),
+    ("remoted.http.crl.responses.413", "http_crl_responses_413"),
+    ("remoted.http.crl.responses.429", "http_crl_responses_429"),
+    ("remoted.http.crl.responses.500", "http_crl_responses_500"),
+    ("remoted.http.crl.responses.503", "http_crl_responses_503"),
+    ("remoted.http.crl.responses.other", "http_crl_responses_other"),
+    # GET /crl outcomes ("why"): served, nothing to serve, refused by the route's own rate limit
+    # before the CRL file was read, and CRLs of crl.pem left out because no certificate of the CA
+    # bundle signed them (counted once per evaluation, handed over by a GET /crl). The rate_limit
+    # trio is the route's own bucket, separate from /cacerts'.
+    ("remoted.crl.served", "crl_served"),
+    ("remoted.crl.not_found", "crl_not_found"),
+    ("remoted.crl.rate_limited", "crl_rate_limited"),
+    ("remoted.crl.invalid_dropped", "crl_invalid_dropped"),
+    ("remoted.crl.rate_limit.limit", "crl_rate_limit_limit"),
+    ("remoted.crl.rate_limit.burst", "crl_rate_limit_burst"),
+    ("remoted.crl.rate_limit.available", "crl_rate_limit_available"),
     # Enrollment outcomes ("why"), the companion of the status cells above. The queue trio is
     # what separates a saturated authd queue from an unreachable authd inside authd_unavailable.
     ("remoted.enroll.accepted", "enroll_accepted"),

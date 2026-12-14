@@ -66,8 +66,8 @@ namespace remoted::endpoints::ratelimit
         , m_httpMetrics {httpMetrics}
         , m_route {route != nullptr ? route : ""}
         , m_retryAfter {m_limiter ? std::to_string(m_limiter->retryAfterSeconds()) : std::string {}}
-        // One throttle per gate, not a file-static: /enroll and /cacerts must not silence each
-        // other's line, and a static would also outlive a restart of the module within one process.
+        // One throttle per gate, not a file-static: the routes must not silence each other's line,
+        // and a static would also outlive a restart of the module within one process.
         , m_throttle {std::make_shared<remoted::common::LogThrottle>()}
     {
     }

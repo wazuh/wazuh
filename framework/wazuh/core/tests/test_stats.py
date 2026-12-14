@@ -84,6 +84,8 @@ EXPECTED_HTTP_SERVER_METRICS = {
                    '429': 1509, '500': 1506, '503': 1507, 'other': 1508},
         'cacerts': {'total': 14445, '2xx': 1601, '400': 1602, '403': 1603, '409': 1604, '413': 1605,
                     '429': 1609, '500': 1606, '503': 1607, 'other': 1608},
+        'crl': {'total': 15345, '2xx': 1701, '400': 1702, '403': 1703, '409': 1704, '413': 1705,
+                '429': 1709, '500': 1706, '503': 1707, 'other': 1708},
     },
     'latency': {
         'stateless': {'count': 8100, 'sum': 8101, 'min': 8102, 'max': 8103, 'p50': 8104, 'p90': 8105,
@@ -121,6 +123,8 @@ EXPECTED_HTTP_SERVER_METRICS = {
     'tls': {'cert_expiry_days': 9001, 'ca_matches_leaf': 9002},
     'cacerts': {'served': 9101, 'not_found': 9102, 'ca_mismatch': 9103, 'rate_limited': 9104,
                 'rate_limit': {'limit': 9107, 'burst': 9106, 'available': 9105}},
+    'crl': {'served': 9201, 'not_found': 9202, 'rate_limited': 9203, 'invalid_dropped': 9204,
+            'rate_limit': {'limit': 9207, 'burst': 9206, 'available': 9205}},
     'vd_scan': {'requests_total': 8001, 'accepted': 8002, 'version_mismatch': 8003, 'queue_full': 8004,
                 'invalid_agent': 8005, 'vd_error': 8006, 'indexer_unavailable': 8007},
 }

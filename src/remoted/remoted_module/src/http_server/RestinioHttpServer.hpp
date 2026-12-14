@@ -77,6 +77,8 @@ namespace remoted::http
         TlsCertificateSnapshot certificateStatus() const override;
         CaCertificateSnapshot caCertificateSnapshot() const override;
         CaCertificateSource::CaDescriptor caDescriptor() const override;
+        CrlSnapshot crlSnapshot() const override;
+        CrlSource::CrlDescriptor crlDescriptor() const override;
         int caLeafSignerPem(char* buffer, std::size_t capacity) const override;
         TlsInventory tlsInventory() const override;
         void start(const HttpServerConfig& config) override;

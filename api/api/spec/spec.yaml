@@ -2153,6 +2153,10 @@ components:
                       allOf:
                         - $ref: '#/components/schemas/RemotedHttpResponseCounters'
                         - description: "`GET /cacerts` — CA distribution (the 404 for a missing CA file lands in `other`)"
+                    crl:
+                      allOf:
+                        - $ref: '#/components/schemas/RemotedHttpResponseCounters'
+                        - description: "`GET /crl` — CRL distribution (the 404 for no served CRL lands in `other`)"
                 latency:
                   type: object
                   description: "End-to-end request duration per endpoint, in microseconds, from request receipt to response delivery. Percentiles are log-linear bucket estimates (~12.5% relative error). Only the endpoints whose latency answers a tuning question are measured"
@@ -2499,6 +2503,30 @@ components:
                       allOf:
                         - $ref: '#/components/schemas/RemotedRateLimit'
                         - description: "The rate limit of `GET /cacerts`"
+                crl:
+                  type: object
+                  description: "Outcomes of `GET /crl`, the unauthenticated route that publishes the certificate revocation lists of the manager's CAs"
+                  properties:
+                    served:
+                      type: integer
+                      format: int64
+                      description: "Requests answered 200 with the validated CRL set"
+                    not_found:
+                      type: integer
+                      format: int64
+                      description: "Requests answered 404 because no CRL is served (`crl.pem` is absent or empty, or none of its CRLs is signed by a certificate of the CA bundle)"
+                    rate_limited:
+                      type: integer
+                      format: int64
+                      description: "Requests refused with 429 by the endpoint's rate limit (`remote.https.cacerts_rate_limit`, a bucket of its own), before any file was read. Counted in none of the outcomes above"
+                    invalid_dropped:
+                      type: integer
+                      format: int64
+                      description: "CRLs of `crl.pem` left out because no certificate of the CA bundle signed them, added at each evaluation of the file and only delivered by a `GET /crl`"
+                    rate_limit:
+                      allOf:
+                        - $ref: '#/components/schemas/RemotedRateLimit'
+                        - description: "The rate limit of `GET /crl`"
                 vd_scan:
                   type: object
                   description: "On-demand vulnerability scan requests admitted from agents over `POST /scan/vd`"
@@ -2569,7 +2597,7 @@ components:
         '429':
           type: integer
           format: int64
-          description: "The request was refused by the endpoint's rate limit before it was handled. Only `enroll` and `cacerts` carry a rate limit, so this cell is `0` for every other endpoint"
+          description: "The request was refused by the endpoint's rate limit before it was handled. Only `enroll`, `cacerts` and `crl` carry a rate limit, so this cell is `0` for every other endpoint"
         '500':
           type: integer
           format: int64
