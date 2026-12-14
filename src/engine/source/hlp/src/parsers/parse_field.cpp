@@ -125,6 +125,60 @@ void unescape(bool is_escaped, std::string& vs, std::string_view escape)
     vs.resize(write);
 }
 
+std::size_t escapedTokenLen(std::string_view text, std::size_t pos, EscapeTokens tokens)
+{
+    if (pos >= text.size())
+    {
+        return 0;
+    }
+
+    const auto rest = text.substr(pos + 1);
+    std::size_t longest = 0;
+    for (const auto token : tokens)
+    {
+        if (token.size() > longest && rest.compare(0, token.size(), token) == 0)
+        {
+            longest = token.size();
+        }
+    }
+    return longest;
+}
+
+void unescapeTokens(std::string& vs, char escape, EscapeTokens tokens)
+{
+    // One pass, as in unescape: every surviving byte is moved at most once, towards the start of the value.
+    // The bytes after the read index are never modified, so the tokens are always matched against the input.
+    std::size_t write = 0;
+    std::size_t read = 0;
+    const auto keep = [&](std::size_t count)
+    {
+        if (write != read && count > 0)
+        {
+            std::memmove(&vs[write], &vs[read], count);
+        }
+        write += count;
+        read += count;
+    };
+
+    for (auto found = vs.find(escape, read); found != std::string::npos; found = vs.find(escape, read))
+    {
+        const auto tokenLen = escapedTokenLen(vs, found, tokens);
+        if (tokenLen == 0)
+        {
+            // Plain data: kept together with the bytes before it
+            keep(found + 1 - read);
+            continue;
+        }
+
+        keep(found - read);
+        ++read;
+        keep(tokenLen);
+    }
+
+    keep(vs.size() - read);
+    vs.resize(write);
+}
+
 bool hasInvalidPointerEscape(std::string_view key)
 {
     for (auto pos = key.find('~'); pos != std::string_view::npos; pos = key.find('~', pos + 2))

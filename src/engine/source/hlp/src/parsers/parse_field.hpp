@@ -3,7 +3,10 @@
 #define WAZUH_ENGINE_PARSE_FIELD_HPP
 
 #include <base/json.hpp>
+#include <cstddef>
+#include <initializer_list>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <tuple>
 
@@ -78,6 +81,38 @@ getField(std::string_view input, const char delimiter, const char quote, const c
  * @param escape The escape sequence; every caller in the tree passes a single character.
  */
 void unescape(bool is_escaped, std::string& vs, std::string_view escape);
+
+/**
+ * @brief The tokens an escape character can escape. The views must outlive the call they are passed to.
+ */
+using EscapeTokens = std::initializer_list<std::string_view>;
+
+/**
+ * @brief Tells what the escape character at @p pos escapes.
+ *
+ * An escape character escapes the token that starts right after it. When several tokens match there, the longest
+ * one is taken, so the order of @p tokens does not matter.
+ *
+ * @param text The text being scanned.
+ * @param pos Position of an escape character in @p text.
+ * @param tokens The tokens that can be escaped.
+ * @return The length of the escaped token; 0 if no token starts at @p pos + 1, which includes an escape character
+ * at the end of @p text: that escape character is then plain data.
+ */
+std::size_t escapedTokenLen(std::string_view text, std::size_t pos, EscapeTokens tokens);
+
+/**
+ * @brief Removes the escape characters that escape one of @p tokens, in place and in one pass.
+ *
+ * Scanning left to right, an escape character followed by a token is dropped, the token is kept verbatim and the
+ * scan resumes after it; any other escape character is kept. An escape character escapes itself only if @p tokens
+ * lists it: then `a\\b` becomes `a\b`, and the second escape character does not escape what follows it.
+ *
+ * @param vs The value, modified in place and shortened to the unescaped length.
+ * @param escape The escape character.
+ * @param tokens The tokens that can be escaped.
+ */
+void unescapeTokens(std::string& vs, char escape, EscapeTokens tokens);
 
 /**
  * @brief Checks whether a key cannot be written as a JSON Pointer token.
