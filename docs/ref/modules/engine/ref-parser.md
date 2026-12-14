@@ -1605,7 +1605,9 @@ The `quoted` parser is designed to extract sequences of characters that are encl
 - The input must start with the delimiter; the parser consumes up to the first unescaped delimiter and stores the
   content between both delimiters. There is no nesting.
 - Inside the string, the escape character may only precede the delimiter or another escape character; any other
-  character after it makes the parse fail. Every escape character is removed from the stored value.
+  character after it makes the parse fail. In the stored value each escape character is removed and the character
+  after it is kept: an escaped delimiter gives the delimiter and an escaped escape character gives one escape
+  character, which does not escape what follows it (`"C:\\dir\\"` stores `C:\dir\`).
 - By default, the parser uses a double quotation mark (`"`) as the delimiter and a backslash (`\`) as the escape character, but both can be customized to fit different data formats
 - Each argument must be a single character, and the delimiter and the escape character must differ; at most two
   arguments are accepted. Otherwise the asset fails to build.
@@ -1619,8 +1621,8 @@ The `quoted` parser is designed to extract sequences of characters that are encl
 
 - `delim_char`: The character used to denote the beginning and end of the quoted string. The default is the double
     quotation mark (").
-- `esc_char`: The character used to escape the delimiter within the string, allowing the delimiter to be used as part of
-    the string content. The default is the backslash (`\`).
+- `esc_char`: The character used to escape the delimiter or itself within the string, allowing both to be used as part
+    of the string content. The default is the backslash (`\`).
 
 ### Examples with default delimiter and escape character
 
@@ -1695,6 +1697,26 @@ Output after parse
   "_temp_quoted": "It's escaped"
 }
 ```
+
+**Example 3**
+
+Input event
+```json
+{
+  "event.original": "msg='C:\\\\Windows\\\\'"
+}
+```
+
+Output after parse
+```json
+{
+  "event.original": "msg='C:\\\\Windows\\\\'",
+  "_temp_quoted": "C:\\Windows\\"
+}
+```
+
+The input holds `'C:\\Windows\\'` (each backslash is doubled in JSON): every escaped backslash gives one backslash, and
+the last one does not escape the closing delimiter.
 
 ## DSV
 
