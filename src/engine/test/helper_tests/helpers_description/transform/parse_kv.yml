@@ -9,8 +9,11 @@ metadata:
     - `separator` joins a key to its value and `delimiter` separates the pairs; both are literal strings of
       one or more characters and must differ. `quote` and `escape` are literal single characters.
     - The whole input must be a list of pairs with at least one pair. The text between quote characters is
-      one value even when it contains the separator or the delimiter, and an escaped quote is kept as a
-      literal character; unbalanced quotes fail.
+      one value even when it contains the separator or the delimiter; unbalanced quotes fail.
+    - The escape character before the quote, the separator, the delimiter or another escape character is
+      removed and what it escapes is kept as a literal: `\\` gives one `\`, which does not escape what
+      follows it. Before anything else the escape character is kept. When `quote` and `escape` are the same
+      character, a doubled quote inside a quoted value stands for one quote instead.
     - Every value is stored as a string with its outer quotes removed; an empty value becomes null.
     - Keys lose their outer quotes; a key with dots creates nested objects (`a.b=1` gives
       `{"a": {"b": "1"}}`); a key nested deeper than 256 levels fails; when a key is repeated the last
@@ -141,6 +144,42 @@ test:
       k1: v 1
       k2: v2
     description: A quoted value may contain the delimiter and loses its quotes
+  - arguments:
+      input: "a=x\\\\ b=z"
+      separator: "="
+      delimiter: " "
+      quote: "\""
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a: "x\\"
+      b: z
+    description: An escaped escape character gives one escape character and does not escape the delimiter
+  - arguments:
+      input: "a=\"C:\\\\Windows\\\\\" b=z"
+      separator: "="
+      delimiter: " "
+      quote: "\""
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a: "C:\\Windows\\"
+      b: z
+    description: An escaped escape character does not escape the closing quote
+  - arguments:
+      input: "a=x\\y\\,z,b=1"
+      separator: "="
+      delimiter: ","
+      quote: "\""
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a: "x\\y,z"
+      b: "1"
+    description: An escaped delimiter is kept and an escape character before any other character is kept as it is
   - arguments:
       input: "k1= k2=v2"
       separator: "="
