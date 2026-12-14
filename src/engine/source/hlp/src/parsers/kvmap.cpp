@@ -94,13 +94,14 @@ bool endsWithEscapedQuote(std::string_view value, const KvSyntax& kv)
         return value[value.size() - 2] == kv.esc;
     }
 
-    // An odd run of escape characters escapes the quote; in an even run they escape each other
-    size_t run = 0;
-    for (size_t i = value.size() - 1; i > 1 && value[i - 1] == kv.esc; --i)
+    // Read left to right, as findToken does: the quote is escaped when an escape character before it takes it
+    const size_t last = value.size() - 1;
+    size_t i = 1;
+    while (i < last)
     {
-        ++run;
+        i += 1 + (value[i] == kv.esc ? kv.escapedLen(value, i) : 0);
     }
-    return run % 2 == 1;
+    return i > last;
 }
 
 SemParser getSemParser(const std::string& targetField, const KvSyntax& kv)
