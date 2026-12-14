@@ -50,6 +50,16 @@ on:
       - "src/data_provider/**"
       # pytest harness for an installed agent; build.py never runs it
       - "!src/data_provider/qa/**"
+      # On Linux syscollector links container_baseline, rt_engine and container_attribution and
+      # includes the container_instances IPC client's headers (syscollector/CMakeLists.txt:37-39,
+      # 90-96); syscollectorimp_unit_test links the same three (tests/sysCollectorImp/CMakeLists.txt).
+      # Without these entries a change confined to one of those trees could break that suite without
+      # firing this workflow.
+      - "src/wazuh_modules/container_baseline/**"
+      - "!src/wazuh_modules/container_baseline/qa/**"
+      - "src/shared_modules/container_attribution/**"
+      - "src/shared_modules/ebpf_provider/**"
+      - "src/shared_modules/container_instances_client/**"
       # --- What they link. syscollector: sysinfo agent_sync_protocol dbsync schema_validator
       # (syscollector/CMakeLists.txt), agent_metadata (tests/sysCollectorImp/CMakeLists.txt). sysinfo:
       # FilesystemWrapper FileIO, urlrequest on Linux (data_provider/CMakeLists.txt).

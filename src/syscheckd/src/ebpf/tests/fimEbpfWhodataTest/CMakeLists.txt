@@ -48,4 +48,5 @@ foreach(TEST_FILE ${TEST_FILES})
 
     add_test(NAME ${TEST_NAME}
     COMMAND ${TEST_NAME})
+    set_tests_properties(${TEST_NAME} PROPERTIES LABELS "syscheckd")
 endforeach()
