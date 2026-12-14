@@ -680,5 +680,88 @@ CONF
     fi
 fi
 
+# ------------------------------------------------------------------- crl.pem in inspect/check ---
+# `inspect` lists crl.pem after the bundle and `check` warns about a CRL remoted would not serve,
+# never changing either command's exit code; without crl.pem both print exactly what they printed
+# before. crl.pem is only read when it is root's, and the CRL comes from `revoke`, so root only.
+if [ "$(id -u)" != 0 ]; then
+    skip cli_crl_report_cases "crl.pem is only read when it is root's (euid 0)"
+else
+    # --- inspect after revoke: the serial and the digest revoke printed -------------------------
+    require openssl ecparam -name prime256v1 -genkey -noout -out "$RV/leaf3-key.pem"
+    require openssl req -new -key "$RV/leaf3-key.pem" -subj "/CN=manager-certs-cli-revoke-leaf3" -out "$RV/leaf3.csr"
+    require openssl x509 -req -in "$RV/leaf3.csr" -CA "$RV_CA/root-ca.pem" -CAkey "$RV/ca-key.pem" \
+        -CAserial "$RV/ca.srl" -CAcreateserial -days 90 -sha256 -extfile "$RV/leaf.ext" -out "$RV/leaf3.pem"
+    rc=$(run "$CLI" -f "$RV_CONF" revoke "$RV/leaf3.pem")
+    rv3_serial=$(sed -n 's/^revoked serial \([0-9A-F]*\) of .*/\1/p' "$TMP/out")
+    rv3_digest=$(sed -n 's/.*; CRL digest \([0-9a-f]*\)$/\1/p' "$TMP/out")
+    rc_inspect=$(run "$CLI" -f "$RV_CONF" inspect)
+    if [ "$rc" = 0 ] && [ -n "$rv3_serial" ] && [ -n "$rv3_digest" ] && [ "$rc_inspect" = 0 ] \
+        && grep -qxF "crl revoked serial: $rv3_serial" "$TMP/out" && grep -qxF "crl digest: $rv3_digest" "$TMP/out"; then
+        pass cli_inspect_lists_the_revoked_serial_and_digest
+    else
+        fail cli_inspect_lists_the_revoked_serial_and_digest \
+            "revoke=$rc inspect=$rc_inspect serial='$rv3_serial' digest='$rv3_digest' out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+    fi
+
+    # Bundles of their own: one `check` vouches for, one it rejects (hash mismatch), each next to the
+    # CRL `revoke` wrote above -- whose CA is in neither bundle.
+    CK="$TMP/crl-check"
+    require mkdir -p "$CK/ok" "$CK/rejected"
+    write_sealed_bundle "$CK/ok/ca-bundle.pem" "$(date +%s)" "$CONTENT_SHA256" "$PKI/ca-cert.pem"
+    write_sealed_bundle "$CK/rejected/ca-bundle.pem" "$(date +%s)" "$WRONG_SHA256" "$PKI/ca-cert.pem"
+    write_config "$CK/ok.conf" "$PKI/leaf-cert.pem" "$CK/ok/ca-bundle.pem"
+    write_config "$CK/rejected.conf" "$PKI/leaf-cert.pem" "$CK/rejected/ca-bundle.pem"
+    rv_keyid=$(openssl x509 -in "$RV_CA/root-ca.pem" -noout -ext subjectKeyIdentifier 2> /dev/null | tail -n 1 \
+        | tr -d ' :' | tr 'A-F' 'a-f')
+    crl_warning="wazuh-manager-certs: check: warning: the issuer of the CRL of CN = manager-certs-cli-revoke-ca (keyid $rv_keyid) is not in the CA bundle; remoted will not serve it"
+
+    # --- without crl.pem: no CRL line, and check's stderr stays empty ----------------------------
+    rc_inspect=$(run "$CLI" -f "$CK/ok.conf" inspect)
+    cp "$TMP/out" "$CK/inspect-without.out"
+    crl_lines=$(grep -c '^crl ' "$CK/inspect-without.out")
+    rc_check=$(run "$CLI" -f "$CK/ok.conf" check)
+    if [ "$rc_inspect" = 0 ] && [ "$crl_lines" = 0 ] && [ "$rc_check" = 0 ] && [ ! -s "$TMP/err" ]; then
+        pass cli_without_crl_inspect_and_check_print_nothing_more
+    else
+        fail cli_without_crl_inspect_and_check_print_nothing_more \
+            "inspect=$rc_inspect crl_lines=$crl_lines check=$rc_check err='$(cat "$TMP/err")'"
+    fi
+
+    # --- with crl.pem: the same output, then the CRL section --------------------------------------
+    require cp "$RV_CRL" "$CK/ok/crl.pem"
+    rc_inspect=$(run "$CLI" -f "$CK/ok.conf" inspect)
+    without_lines=$(wc -l < "$CK/inspect-without.out")
+    head -n "$without_lines" "$TMP/out" > "$CK/inspect-head.out"
+    tail -n "+$((without_lines + 1))" "$TMP/out" > "$CK/inspect-tail.out"
+    foreign_lines=$(grep -cv -e '^$' -e '^crl ' "$CK/inspect-tail.out")
+    if [ "$rc_inspect" = 0 ] && cmp -s "$CK/inspect-without.out" "$CK/inspect-head.out" \
+        && [ "$foreign_lines" = 0 ] && grep -q '^crl issuer: CN = manager-certs-cli-revoke-ca$' "$CK/inspect-tail.out" \
+        && grep -q '^crl digest: ' "$CK/inspect-tail.out"; then
+        pass cli_inspect_appends_the_crl_section
+    else
+        fail cli_inspect_appends_the_crl_section \
+            "inspect=$rc_inspect foreign_lines=$foreign_lines out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+    fi
+
+    # --- check: a CRL whose CA is not in the bundle is a warning, not a failure ------------------
+    rc=$(run "$CLI" -f "$CK/ok.conf" check)
+    if [ "$rc" = 0 ] && [ -n "$rv_keyid" ] && grep -qF "$crl_warning" "$TMP/err"; then
+        pass cli_check_warns_about_a_crl_outside_the_bundle
+    else
+        fail cli_check_warns_about_a_crl_outside_the_bundle "exit $rc; keyid='$rv_keyid' err='$(cat "$TMP/err")'"
+    fi
+
+    # --- check rejected: still exit 1, the verdict first, the CRL warning after ------------------
+    require cp "$RV_CRL" "$CK/rejected/crl.pem"
+    rc=$(run "$CLI" -f "$CK/rejected.conf" check)
+    if [ "$rc" = 1 ] && head -n 1 "$TMP/err" | grep -q "content hash does not match" \
+        && grep -qF "$crl_warning" "$TMP/err"; then
+        pass cli_check_rejected_keeps_its_exit_and_still_warns
+    else
+        fail cli_check_rejected_keeps_its_exit_and_still_warns "exit $rc; err='$(cat "$TMP/err")'"
+    fi
+fi
+
 echo "manager_certs_cli_test: $((TOTAL - FAILS))/$TOTAL passed"
 [ "$FAILS" = 0 ]

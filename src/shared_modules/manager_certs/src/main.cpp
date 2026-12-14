@@ -101,9 +101,12 @@ namespace
                    "publishes over. The master's certificate is verified against this node's own bundle and\n"
                    "nothing else; no option relaxes that.\n"
                    "\n"
-                   "Exit status: 0 success; 1 the bundle or the certificate was rejected, or a usage error;\n"
-                   "2 environment error (configuration, bundle, leaf or input could not be read, or this is\n"
-                   "not a root process).\n",
+                   "'--from-master' then imports the CRLs the master serves at GET /crl into crl.pem;\n"
+                   "a master that serves none changes nothing.\n"
+                   "\n"
+                   "Exit status: 0 success; 1 the bundle, the certificate or a CRL was rejected, or a usage error;\n"
+                   "2 environment error (configuration, bundle, leaf, input, crl.pem or the CA key could not be\n"
+                   "read, a lock is busy, or this is not a root process).\n",
                    out);
     }
 
@@ -399,7 +402,8 @@ namespace
                              const std::string& masterOption,
                              const std::string& portOption,
                              const std::filesystem::path& bundlePath,
-                             const std::filesystem::path& leafPath)
+                             const std::filesystem::path& leafPath,
+                             const std::filesystem::path& caDirectory)
     {
         const BoundedRead leafRead = readBounded(leafPath);
         if (!leafRead.contents)
@@ -433,6 +437,10 @@ namespace
         fetch.host = masterOption.empty() ? stringAt(json, "/cluster/nodes/0") : masterOption;
         fetch.port = port;
         fetch.globalPrefix = stringAt(json, "/remote/https/global_prefix");
+        // Always requested: a master that serves no CRL answers 404, and that changes nothing here.
+        manager_certs::FromMasterCrlRequest crl;
+        crl.caDirectory = caDirectory;
+        fetch.crl = std::move(crl);
 
         return manager_certs::runFromMaster(std::move(request), std::move(fetch), std::cout, std::cerr);
     }
@@ -649,7 +657,13 @@ namespace
 
         if (fromMaster)
         {
-            return runFromMasterCommand(json, master, port, bundlePath, leafPath);
+            // The same <CONF>/ca `revoke` locks, derived the same way.
+            std::filesystem::path configDirectory = filePath.parent_path();
+            if (configDirectory.empty())
+            {
+                configDirectory = ".";
+            }
+            return runFromMasterCommand(json, master, port, bundlePath, leafPath, configDirectory / "ca");
         }
 
         if (writes)
@@ -680,7 +694,10 @@ namespace
 
         if (command == "inspect")
         {
-            return manager_certs::runInspect(bundle, leaf.get(), std::cout);
+            const int inspected = manager_certs::runInspect(bundle, leaf.get(), std::cout);
+            // The CRL section never changes the exit code, and prints nothing without crl.pem.
+            manager_certs::runInspectCrl(ca_bundle::crlPathFor(bundlePath), std::cout, std::cerr);
+            return inspected;
         }
         // command == "check"
         const auto serializedBytes = ca_bundle::serializeCertificates(bundle.certificates).size();
@@ -693,7 +710,10 @@ namespace
             // Same call remoted's buildLocked() makes for GET /cacerts (caCertificateSource.cpp:140).
             return environmentError("internal error: failed to re-serialise the CA bundle's certificates");
         }
-        return manager_certs::runCheck(bundle, leaf.get(), serializedBytes, std::cerr);
+        const int checked = manager_certs::runCheck(bundle, leaf.get(), serializedBytes, std::cerr);
+        // Warnings only, after the verdict and on all three of its paths; the exit stays runCheck()'s.
+        manager_certs::runCheckCrl(ca_bundle::crlPathFor(bundlePath), bundle, std::cerr);
+        return checked;
     }
 } // namespace
 

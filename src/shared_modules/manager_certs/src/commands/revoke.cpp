@@ -11,6 +11,7 @@
 #include "manager_certs/commands.hpp"
 
 #include "atomicWrite.hpp"
+#include "crlFile.hpp"
 #include "crlLocks.hpp"
 #include "writeLock.hpp"
 
@@ -48,11 +49,6 @@ namespace manager_certs
         /// The CA key is a few hundred bytes to a few KiB; anything past this is not a key the
         /// resolver wrote, and the cap bounds the one buffer that ever holds key material.
         constexpr off_t kMaxKeyBytes = 64 * 1024;
-
-        /// Same cap main.cpp and prepareWrite() apply to the bundle and the leaf: the bundle is
-        /// read here only to decide what to prune, and must never be read larger than it would be
-        /// anywhere else.
-        constexpr std::size_t kMaxPemBytes = 1024U * 1024U;
 
         /// Where to go when this node cannot sign: the CA's own node, or its CRL brought here.
         constexpr const char* kElsewhere =
@@ -186,33 +182,6 @@ namespace manager_certs
             return ca_bundle::describe(certificate, nullptr).subject;
         }
 
-        /// One-line issuer of @p crl, for the "dropped" warning.
-        std::string issuerOneline(const X509_CRL* crl)
-        {
-            char* text = X509_NAME_oneline(X509_CRL_get_issuer(crl), nullptr, 0);
-            if (text == nullptr)
-            {
-                ERR_clear_error();
-                return "unknown issuer";
-            }
-            std::string result {text};
-            OPENSSL_free(text);
-            return result;
-        }
-
-        std::string lowerHex(const std::string& bytes)
-        {
-            static constexpr char kDigits[] = "0123456789abcdef";
-            std::string hex;
-            hex.reserve(bytes.size() * 2);
-            for (const unsigned char byte : bytes)
-            {
-                hex.push_back(kDigits[byte >> 4]);
-                hex.push_back(kDigits[byte & 0x0F]);
-            }
-            return hex;
-        }
-
         /// Whether @p leaf names @p ca as its issuer and carries its signature. The AKI key id is
         /// compared only when the leaf has a readable one: a leaf without it is still identified by
         /// name and signature, while a leaf whose AKI names another key is not this CA's even if a CA with
@@ -282,7 +251,7 @@ namespace manager_certs
                 {
                     return caUnusable(caFile.reason);
                 }
-                const CappedRead read = readAtMost(caFile.fd.get(), kMaxPemBytes);
+                const CappedRead read = readAtMost(caFile.fd.get(), fsio::kMaxPemBytes);
                 if (read.error != 0)
                 {
                     return caUnusable(fsio::errnoText(read.error));
@@ -657,63 +626,19 @@ namespace manager_certs
                               "); refusing to overwrite existing revocations; restore it from a backup, or move it "
                               "aside and revoke again from the kept leaf PEMs");
         };
-        std::optional<DestinationImage> previousImage;
-        ca_bundle::ParsedCrlFile existing;
-        existing.wellFormed = true;
+        CrlFileRead local = readCrlFile(directoryFd.get(), crlName);
+        if (local.state == CrlFileRead::State::unusable)
         {
-            const fsio::Fd crlFd {::openat(directoryFd.get(), crlName.c_str(), fsio::kOpenFlags)};
-            if (crlFd.get() < 0)
-            {
-                const int cause = errno;
-                if (cause != ENOENT)
-                {
-                    return crlUnusable(fsio::openFailureText(cause));
-                }
-            }
-            else
-            {
-                struct stat attributes {};
-                if (::fstat(crlFd.get(), &attributes) != 0)
-                {
-                    return crlUnusable(fsio::errnoText(errno));
-                }
-                if (!S_ISREG(attributes.st_mode))
-                {
-                    return crlUnusable("not a regular file");
-                }
-                if (attributes.st_uid != 0)
-                {
-                    return crlUnusable("not owned by root");
-                }
-                const CappedRead read = readAtMost(crlFd.get(), ca_bundle::kMaxCrlBytes);
-                if (read.error != 0)
-                {
-                    return crlUnusable(fsio::errnoText(read.error));
-                }
-                if (read.tooLarge)
-                {
-                    return crlUnusable("larger than " + std::to_string(ca_bundle::kMaxCrlBytes) + " bytes");
-                }
-                existing = ca_bundle::parseCrlFile(read.bytes);
-                if (!existing.wellFormed)
-                {
-                    return crlUnusable("not a canonical CRL file");
-                }
-
-                DestinationImage image;
-                image.device = attributes.st_dev;
-                image.inode = attributes.st_ino;
-                image.sha256 = bytesSha256(read.bytes);
-                image.owner = attributes.st_uid;
-                image.group = attributes.st_gid;
-                image.mode = attributes.st_mode & 07777;
-                if (image.sha256.empty())
-                {
-                    return crlUnusable("cannot hash its contents");
-                }
-                previousImage = std::move(image);
-            }
+            return crlUnusable(local.reason);
         }
+        // An image whose digest failed (empty hash) is refused by the writer, which replaces only
+        // the file it was given the hash of.
+        std::optional<DestinationImage> previousImage;
+        if (local.state == CrlFileRead::State::read)
+        {
+            previousImage = local.image;
+        }
+        ca_bundle::ParsedCrlFile& existing = local.file;
 
         // This CA's own CRL, if the file has one: it has to be ours, or we would inherit and
         // re-sign entries somebody else put under our name.
@@ -779,88 +704,43 @@ namespace manager_certs
             }
         }
 
-        gid_t bundleGroup {0};
-        std::optional<ca_bundle::ParsedBundle> bundle;
+        const BundleNow bundleNow = readBundleNow(directoryFd.get(), bundleName);
+        if (bundleNow.failedBeforeReading)
         {
-            const fsio::Fd bundleFd {::openat(directoryFd.get(), bundleName.c_str(), fsio::kOpenFlags)};
-            if (bundleFd.get() < 0)
-            {
-                return refuse(2, bundleShown + " is not usable (" + fsio::openFailureText(errno) + ")");
-            }
-            struct stat attributes {};
-            if (::fstat(bundleFd.get(), &attributes) != 0)
-            {
-                return refuse(2, bundleShown + " is not usable (" + fsio::errnoText(errno) + ")");
-            }
-            if (!S_ISREG(attributes.st_mode))
-            {
-                return refuse(2, bundleShown + " is not usable (not a regular file)");
-            }
-            bundleGroup = attributes.st_gid;
+            return refuse(2, bundleShown + " is not usable (" + bundleNow.failure + ")");
+        }
+        const gid_t bundleGroup = bundleNow.group;
 
-            // From here on an unreadable bundle is only a reason not to prune: the CRL itself does
-            // not depend on it, and refusing would leave the leaf trusted.
-            const CappedRead read = readAtMost(bundleFd.get(), kMaxPemBytes);
-            std::string reason;
-            if (read.error != 0)
-            {
-                reason = fsio::errnoText(read.error);
-            }
-            else if (read.tooLarge)
-            {
-                reason = "larger than the 1 MiB cap";
-            }
-            else
-            {
-                ca_bundle::ParsedBundle parsed = ca_bundle::parseBundle(read.bytes);
-                if (!parsed.wellFormed)
-                {
-                    reason = "not well formed";
-                }
-                else if (parsed.certificates.empty())
-                {
-                    reason = "it holds no certificate";
-                }
-                else
-                {
-                    bundle = std::move(parsed);
-                }
-            }
-            if (!bundle)
-            {
-                warnings.push_back("cannot read the CA bundle (" + reason + "); no CRL was pruned");
-            }
+        // From here on an unreadable bundle is only a reason not to prune: the CRL itself does not
+        // depend on it, and refusing would leave the leaf trusted.
+        const ca_bundle::ParsedBundle* bundle = nullptr;
+        if (bundleNow.failure.empty())
+        {
+            bundle = &bundleNow.parsed;
+        }
+        else
+        {
+            warnings.push_back("cannot read the CA bundle (" + bundleNow.failure + "); no CRL was pruned");
         }
 
         std::vector<ca_bundle::X509CrlPtr> crlSet;
         crlSet.reserve(others.size() + 1);
         for (auto& crl : others)
         {
-            bool live = !bundle; // Without a readable bundle nothing can be judged dead.
-            for (std::size_t i = 0; bundle && !live && i < bundle->certificates.size(); ++i)
-            {
-                live = ca_bundle::crlSignedBy(crl.get(), bundle->certificates[i].get());
-            }
-            if (live)
+            // Without a readable bundle nothing can be judged dead.
+            if (bundle == nullptr || isLive(crl.get(), *bundle))
             {
                 crlSet.push_back(std::move(crl));
                 continue;
             }
-            const auto issuer = ca_bundle::issuerIdOf(crl.get());
-            warnings.push_back("dropped the CRL of " + issuerOneline(crl.get()) + " (keyid " +
-                               lowerHex(issuer ? issuer->keyId : std::string {}) +
-                               "): its CA is no longer in the CA bundle");
+            warnings.push_back(droppedCrlWarning(crl.get()));
         }
 
         // The CRL being written is never pruned, even when its CA is not in the bundle: the
         // operator asked for this revocation, and the bundle may be about to get its CA back.
-        bool caInBundle = false;
-        for (std::size_t i = 0; bundle && !caInBundle && i < bundle->certificates.size(); ++i)
-        {
-            caInBundle = ca_bundle::crlSignedBy(newCrl.get(), bundle->certificates[i].get());
-        }
-        // A CRL that does not verify against a certificate is the expected answer for every CA
-        // but its own; the failures those checks queued are not errors of this command.
+        const bool caInBundle = bundle != nullptr && isLive(newCrl.get(), *bundle);
+        // isLive() clears what its own checks queue; nothing left before them is an error of this
+        // command either, and the queue is empty from here on, with or without a bundle.
         ERR_clear_error();
         if (!caInBundle)
         {

@@ -50,6 +50,11 @@ namespace manager_certs::test
         bool truncate {false};  ///< Promise a longer body than is sent, then drop the connection.
         std::string requestLog; ///< Every requested path is appended here, one per line.
         std::string readyFile;  ///< Created once the socket is bound: the test waits on it.
+
+        // GET <prefix>/crl. The defaults are a master that predates it: every request is a 404.
+        int crlStatus {404};     ///< GET <prefix>/crl status; 404 is a master that serves no CRL.
+        std::string crlBodyPath; ///< The CRL file served when crlStatus is 200.
+        std::string crlDigest;   ///< `Wazuh-CRL-Digest`; empty means the header is NOT sent.
     };
 
     /// @p path read whole, or an empty string.
@@ -109,6 +114,30 @@ namespace manager_certs::test
             std::fprintf(stderr, "testHttpsMaster: the TLS context is not valid\n");
             return 2;
         }
+
+        // GET <prefix>/crl, registered before the catch-all below: cpp-httplib dispatches to the
+        // first pattern that matches, so without this every CRL request would get the bundle.
+        const std::string crlBody = readWhole(options.crlBodyPath);
+        server.Get(".*/crl",
+                   [&options, &crlBody](const httplib::Request& request, httplib::Response& response)
+                   {
+                       if (!options.requestLog.empty())
+                       {
+                           std::ofstream log {options.requestLog, std::ios::app};
+                           log << request.path << '\n';
+                       }
+
+                       response.status = options.crlStatus;
+                       if (options.crlStatus != 200)
+                       {
+                           return;
+                       }
+                       if (!options.crlDigest.empty())
+                       {
+                           response.set_header("Wazuh-CRL-Digest", options.crlDigest);
+                       }
+                       response.set_content(crlBody, "application/x-pem-file");
+                   });
 
         server.Get(".*",
                    [&options, &body](const httplib::Request& request, httplib::Response& response)

@@ -32,6 +32,9 @@ namespace
                    "  --pad-to <bytes>     Pad the body with comment lines to exactly <bytes>.\n"
                    "  --chunks <n>         Serve the body in <n> chunked pieces.\n"
                    "  --truncate           Promise more body than is sent, then drop the connection.\n"
+                   "  --crl-status <n>     HTTP status of GET <prefix>/crl (default 404).\n"
+                   "  --crl-body <file>    CRL file served by GET <prefix>/crl when its status is 200.\n"
+                   "  --crl-digest <value> Wazuh-CRL-Digest header of that answer; omitted when not given.\n"
                    "  --request-log <file> Append every requested path here.\n"
                    "  --ready-file <file>  Created once the socket is bound.\n",
                    stderr);
@@ -94,6 +97,18 @@ int main(int argc, char** argv)
         else if (argument == "--truncate")
         {
             options.truncate = true;
+        }
+        else if (argument == "--crl-status")
+        {
+            options.crlStatus = std::atoi(next().c_str());
+        }
+        else if (argument == "--crl-body")
+        {
+            options.crlBodyPath = next();
+        }
+        else if (argument == "--crl-digest")
+        {
+            options.crlDigest = next();
         }
         else if (argument == "--request-log")
         {
