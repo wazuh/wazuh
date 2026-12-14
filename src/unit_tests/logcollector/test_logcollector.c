@@ -3663,7 +3663,7 @@ void test_w_set_to_last_line_read_delayed_default_limit_resumes(void ** state) {
 void test_w_set_to_last_line_read_delayed_over_default_limit_warns(void ** state) {
     set_to_last_line_read_backlog(true, DIFF_DEFAULT_SIZE, 1 + DIFF_DEFAULT_SIZE + 4, true,
                                   "File 'test' still had 10485764 byte(s) waiting from the last run, more than the "
-                                  "only-future-events max-size (10485760 byte(s)). They will not be collected.");
+                                  "default limit (10485760 byte(s)). They will not be collected.");
 }
 
 void test_w_set_to_last_line_read_delayed_over_configured_limit_warns(void ** state) {
@@ -3674,6 +3674,12 @@ void test_w_set_to_last_line_read_delayed_over_configured_limit_warns(void ** st
 
 void test_w_set_to_last_line_read_not_delayed_default_limit_resumes(void ** state) {
     set_to_last_line_read_backlog(false, DIFF_DEFAULT_SIZE, 10, false, NULL);
+}
+
+void test_w_set_to_last_line_read_not_delayed_over_default_limit_warns(void ** state) {
+    set_to_last_line_read_backlog(false, DIFF_DEFAULT_SIZE, 1 + DIFF_DEFAULT_SIZE + 4, true,
+                                  "File 'test' grew 10485764 byte(s) since it was last read, more than the "
+                                  "default limit (10485760 byte(s)). They will not be collected.");
 }
 
 void test_w_set_to_last_line_read_not_delayed_over_limit_warns(void ** state) {
@@ -5552,6 +5558,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_over_default_limit_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_over_configured_limit_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_default_limit_resumes, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_over_default_limit_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_over_limit_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_replaced_warns, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_replaced_silent, setup_local_hashmap, teardown_local_hashmap),

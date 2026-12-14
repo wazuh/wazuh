@@ -3586,14 +3586,16 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
 
         result = w_set_to_pos(lf, 0, SEEK_SET);
     } else if (stat_fd.st_size - data->offset > lf->diff_max_size) {
+        const char * limit = lf->diff_max_size == DIFF_DEFAULT_SIZE ? "default limit" : "only-future-events max-size";
+
         if (data->delayed) {
-            mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the only-future-events "
-                  "max-size (" FTELL_TT " byte(s)). They will not be collected.",
-                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 lf->diff_max_size);
+            mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the %s "
+                  "(" FTELL_TT " byte(s)). They will not be collected.",
+                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), limit, FTELL_INT64 lf->diff_max_size);
         } else {
-            mwarn("File '%s' grew " FTELL_TT " byte(s) since it was last read, more than the only-future-events "
-                  "max-size (" FTELL_TT " byte(s)). They will not be collected.",
-                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 lf->diff_max_size);
+            mwarn("File '%s' grew " FTELL_TT " byte(s) since it was last read, more than the %s "
+                  "(" FTELL_TT " byte(s)). They will not be collected.",
+                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), limit, FTELL_INT64 lf->diff_max_size);
         }
 
         result = w_set_to_pos(lf, 0, SEEK_END);
