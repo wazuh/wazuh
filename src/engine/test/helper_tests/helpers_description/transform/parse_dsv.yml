@@ -8,8 +8,11 @@ metadata:
     Behavior:
     - `delimiter`, `quote` and `escape` are literal single characters.
     - The whole input is split on the delimiter; the text between quote characters is one value even when
-      it contains the delimiter, and an escaped quote inside a quoted value is a literal character.
-      Unbalanced quotes fail.
+      it contains the delimiter. Unbalanced quotes fail.
+    - Inside a quoted value the escape character before the quote or before another escape character is
+      removed and that character is kept as a literal: `\\` gives one `\`, which does not escape the closing
+      quote. Before any other character, and outside quotes, the escape character is kept. When `quote` and
+      `escape` are the same character, a doubled quote inside a quoted value stands for one quote instead.
     - The number of values must be exactly the number of output names; otherwise nothing is stored.
     - Every value is stored as a string, without type inference; an empty value becomes null.
     - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
@@ -116,6 +119,45 @@ test:
       out1: "a|b"
       out2: c
     description: A quoted value may contain the delimiter
+  - arguments:
+      input: "'a\\'b\\\\c'|z"
+      delimiter: "|"
+      quote: "'"
+      escape: "\\"
+      out1: out1
+      out2: out2
+    target_field: any_value
+    should_pass: true
+    expected:
+      out1: "a'b\\c"
+      out2: z
+    description: An escaped quote and an escaped escape character are kept without their escape character
+  - arguments:
+      input: "'a\\\\c'|z"
+      delimiter: "|"
+      quote: "'"
+      escape: "\\"
+      out1: out1
+      out2: out2
+    target_field: any_value
+    should_pass: true
+    expected:
+      out1: "a\\c"
+      out2: z
+    description: An escaped escape character gives one escape character
+  - arguments:
+      input: "'C:\\\\dir\\\\'|z"
+      delimiter: "|"
+      quote: "'"
+      escape: "\\"
+      out1: out1
+      out2: out2
+    target_field: any_value
+    should_pass: true
+    expected:
+      out1: "C:\\dir\\"
+      out2: z
+    description: An escaped escape character does not escape the closing quote
   - arguments:
       input: "key1:value1"
       delimiter: "|"

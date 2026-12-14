@@ -128,6 +128,82 @@ TEST(GetFieldTest, UnquotedFieldAtEndOfInput)
     EXPECT_FALSE(field->isQuoted());
 }
 
+// With an escape character different from the quote, an escaped escape character does not escape the quote.
+TEST(GetFieldTest, EscapedEscapeBeforeClosingQuote)
+{
+    GuardedInput input {R"("a\\",x)"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 5);
+    EXPECT_EQ(field->start(), 1);
+    EXPECT_EQ(field->len(), 3);
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_TRUE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapedQuoteKeepsFieldOpen)
+{
+    GuardedInput input {R"("a\",x")"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 7);
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_TRUE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapedEscapeAloneIsEscaped)
+{
+    GuardedInput input {R"("a\\c")"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 6);
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_TRUE(field->isEscaped());
+}
+
+TEST(GetFieldTest, OtherEscapeIsPlainData)
+{
+    GuardedInput input {R"("a\nc")"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_FALSE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapeOutsideQuotesIsPlainData)
+{
+    GuardedInput input {R"(a\\,x)"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 3);
+    EXPECT_FALSE(field->isQuoted());
+    EXPECT_FALSE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapedQuoteAtEndLeavesQuoteOpen)
+{
+    GuardedInput input {R"("a\")"};
+
+    EXPECT_FALSE(hlp::getField(input.view(), ',', '"', '\\', true).has_value());
+}
+
+TEST(GetFieldTest, EscapeAtEndOfUnclosedQuote)
+{
+    GuardedInput input {R"("a\)"};
+
+    EXPECT_FALSE(hlp::getField(input.view(), ',', '"', '\\', true).has_value());
+}
+
 TEST(EscapedTokenLen, EscapeBeforeToken)
 {
     EXPECT_EQ(hlp::escapedTokenLen(R"(a\"b)", 1, {"\\", "\""}), 1);

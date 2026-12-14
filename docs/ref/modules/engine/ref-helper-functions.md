@@ -27058,8 +27058,11 @@ Splits the delimiter-separated input string into the named output fields of the 
 Behavior:
 - `delimiter`, `quote` and `escape` are literal single characters.
 - The whole input is split on the delimiter; the text between quote characters is one value even when
-  it contains the delimiter, and an escaped quote inside a quoted value is a literal character.
-  Unbalanced quotes fail.
+  it contains the delimiter. Unbalanced quotes fail.
+- Inside a quoted value the escape character before the quote or before another escape character is
+  removed and that character is kept as a literal: `\\` gives one `\`, which does not escape the closing
+  quote. Before any other character, and outside quotes, the escape character is kept. When `quote` and
+  `escape` are the same character, a doubled quote inside a quoted value stands for one quote instead.
 - The number of values must be exactly the number of output names; otherwise nothing is stored.
 - Every value is stored as a string, without type inference; an empty value becomes null.
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
@@ -27200,6 +27203,111 @@ normalize:
 *The operation was successful*
 
 ### Example 4
+
+An escaped quote and an escaped escape character are kept without their escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_dsv($input, '|', "'", '\\', 'out1', 'out2')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "'a\\'b\\\\c'|z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "'a\\'b\\\\c'|z",
+  "target_field": {
+    "out1": "a'b\\c",
+    "out2": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 5
+
+An escaped escape character gives one escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_dsv($input, '|', "'", '\\', 'out1', 'out2')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "'a\\\\c'|z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "'a\\\\c'|z",
+  "target_field": {
+    "out1": "a\\c",
+    "out2": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 6
+
+An escaped escape character does not escape the closing quote
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_dsv($input, '|', "'", '\\', 'out1', 'out2')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "'C:\\\\dir\\\\'|z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "'C:\\\\dir\\\\'|z",
+  "target_field": {
+    "out1": "C:\\dir\\",
+    "out2": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 7
 
 Fails because the input holds fewer values than output names
 
