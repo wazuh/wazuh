@@ -219,6 +219,27 @@ void fim_file_scan();
 bool fim_epoch_to_iso8601(time_t timestamp, char* buffer, size_t buffer_size);
 
 /**
+ * @brief Add "mtime" to a JSON object as an ISO 8601 date.
+ *
+ * The index maps mtime as a date and reads a bare number as milliseconds, so a value that cannot be
+ * converted is left out instead of being sent as a number.
+ *
+ * @param object JSON object to add the field to.
+ * @param mtime Unix epoch timestamp (seconds).
+ * @return true if the field was added, false otherwise.
+ */
+bool fim_add_mtime_json(cJSON* object, time_t mtime);
+
+/**
+ * @brief Add "mtime" to a JSON object from a stored value: a string is copied, a number is converted.
+ *
+ * @param object JSON object to add the field to.
+ * @param mtime Stored value, as read from the database.
+ * @return true if the field was added, false otherwise.
+ */
+bool fim_add_mtime_json_item(cJSON* object, const cJSON* mtime);
+
+/**
  * @brief Create file attribute set JSON from a FIM entry structure
  *
  * @param dbsync_event Pointer to event dbsync JSON structure.

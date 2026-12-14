@@ -22,6 +22,29 @@ bool fim_epoch_to_iso8601(time_t timestamp, char *buffer, size_t buffer_size) {
     return false;
 }
 
+bool fim_add_mtime_json(cJSON *object, time_t mtime) {
+    char mtime_str[25];
+
+    if (!fim_epoch_to_iso8601(mtime, mtime_str, sizeof(mtime_str))) {
+        mdebug2(FIM_MTIME_NOT_CONVERTED, (long long)mtime);
+        return false;
+    }
+
+    return cJSON_AddStringToObject(object, "mtime", mtime_str) != NULL;
+}
+
+bool fim_add_mtime_json_item(cJSON *object, const cJSON *mtime) {
+    if (cJSON_IsString(mtime)) {
+        return cJSON_AddStringToObject(object, "mtime", cJSON_GetStringValue(mtime)) != NULL;
+    }
+
+    if (cJSON_IsNumber(mtime)) {
+        return fim_add_mtime_json(object, (time_t)cJSON_GetNumberValue(mtime));
+    }
+
+    return false;
+}
+
 void fim_calculate_dbsync_difference(const directory_t *configuration,
                                      const cJSON* old_data,
                                      cJSON* changed_attributes,
@@ -134,18 +157,9 @@ void fim_calculate_dbsync_difference(const directory_t *configuration,
 
     if (configuration->options & CHECK_MTIME) {
         if (aux = cJSON_GetObjectItem(old_data, "mtime"), aux != NULL) {
-            if (cJSON_IsString(aux)) {
-                cJSON_AddStringToObject(old_attributes, "mtime", cJSON_GetStringValue(aux));
-            } else if (cJSON_IsNumber(aux)) {
-                char mtime_str[25];
-                time_t t = (time_t)cJSON_GetNumberValue(aux);
-                if (fim_epoch_to_iso8601(t, mtime_str, sizeof(mtime_str))) {
-                    cJSON_AddStringToObject(old_attributes, "mtime", mtime_str);
-                } else {
-                    cJSON_AddNumberToObject(old_attributes, "mtime", cJSON_GetNumberValue(aux));
-                }
+            if (fim_add_mtime_json_item(old_attributes, aux)) {
+                cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("file.mtime"));
             }
-            cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("file.mtime"));
         }
     }
 
@@ -267,12 +281,7 @@ cJSON * fim_attributes_json(const cJSON *dbsync_event, const fim_file_data *data
         }
 
         if (configuration->options & CHECK_MTIME) {
-            char mtime_str[25];
-            if (fim_epoch_to_iso8601((time_t)data->mtime, mtime_str, sizeof(mtime_str))) {
-                cJSON_AddStringToObject(attributes, "mtime", mtime_str);
-            } else {
-                cJSON_AddNumberToObject(attributes, "mtime", data->mtime);
-            }
+            fim_add_mtime_json(attributes, (time_t)data->mtime);
         }
 
         bool has_hash = false;
@@ -412,17 +421,7 @@ cJSON * fim_attributes_json(const cJSON *dbsync_event, const fim_file_data *data
 
         if (configuration->options & CHECK_MTIME) {
             if (aux = cJSON_GetObjectItem(dbsync_event, "mtime"), aux != NULL) {
-                if (cJSON_IsString(aux)) {
-                    cJSON_AddStringToObject(attributes, "mtime", cJSON_GetStringValue(aux));
-                } else if (cJSON_IsNumber(aux)) {
-                    char mtime_str[25];
-                    time_t t = (time_t)cJSON_GetNumberValue(aux);
-                    if (fim_epoch_to_iso8601(t, mtime_str, sizeof(mtime_str))) {
-                        cJSON_AddStringToObject(attributes, "mtime", mtime_str);
-                    } else {
-                        cJSON_AddNumberToObject(attributes, "mtime", cJSON_GetNumberValue(aux));
-                    }
-                }
+                fim_add_mtime_json_item(attributes, aux);
             }
         }
 

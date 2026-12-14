@@ -224,6 +224,37 @@ void test_calculate_dbsync_difference_key_mtime_string(void **state) {
     assert_string_equal(cJSON_PrintUnformatted(old_attributes), old_attributes_str);
 }
 
+void test_calculate_dbsync_difference_key_mtime_not_converted(void **state) {
+    key_difference_t *data = (key_difference_t *) *state;
+    registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_REGISTRY_ALL, 320, 0, NULL, NULL };
+    cJSON *old_data = data->old_data;
+    cJSON *changed_attributes = data->changed_attributes;
+    cJSON *old_attributes = data->old_attributes;
+
+    // time_t is 32 bits in the Windows agent, so a last write time after 2038 wraps to a negative value.
+    cJSON_AddNumberToObject(old_data, "mtime", -1);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "(6385): The modification time '-1' cannot be written as a date, so it is not sent.");
+
+    fim_calculate_dbsync_difference_key(&configuration, old_data, changed_attributes, old_attributes);
+    assert_string_equal(cJSON_PrintUnformatted(changed_attributes), "[]");
+    assert_string_equal(cJSON_PrintUnformatted(old_attributes), "{}");
+}
+
+void test_calculate_dbsync_difference_key_mtime_null(void **state) {
+    key_difference_t *data = (key_difference_t *) *state;
+    registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_REGISTRY_ALL, 320, 0, NULL, NULL };
+    cJSON *old_data = data->old_data;
+    cJSON *changed_attributes = data->changed_attributes;
+    cJSON *old_attributes = data->old_attributes;
+
+    cJSON_AddNullToObject(old_data, "mtime");
+
+    fim_calculate_dbsync_difference_key(&configuration, old_data, changed_attributes, old_attributes);
+    assert_string_equal(cJSON_PrintUnformatted(changed_attributes), "[]");
+    assert_string_equal(cJSON_PrintUnformatted(old_attributes), "{}");
+}
+
 void test_calculate_dbsync_difference_value_size_change(void **state) {
     key_difference_t *data = (key_difference_t *) *state;
     const char *old_attributes_str = "{\"size\":98765432}";
@@ -388,6 +419,23 @@ void test_registry_key_attributes_json_mtime_iso8601(void **state) {
     assert_string_equal("{\"mtime\":\"2024-04-01T07:26:43.000Z\"}", cJSON_PrintUnformatted(event));
 }
 
+void test_registry_key_attributes_json_mtime_not_converted(void **state) {
+    json_data_t *data = calloc(1, sizeof(json_data_t));
+    fim_registry_key registry_data = DEFAULT_REGISTRY_KEY;
+    registry_t configuration = { "HKEY_USERS\\Some", ARCH_64BIT, CHECK_MTIME, 320, 0, NULL, NULL };
+
+    registry_data.mtime = -1;
+
+    expect_string(__wrap__mdebug2, formatted_msg, "(6385): The modification time '-1' cannot be written as a date, so it is not sent.");
+
+    cJSON *event = fim_registry_key_attributes_json(NULL, &registry_data, &configuration);
+
+    data->data2 = event;
+    *state = data;
+
+    assert_string_equal("{}", cJSON_PrintUnformatted(event));
+}
+
 void test_registry_value_attributes_json_entry(void **state) {
     json_data_t *data = calloc(1, sizeof(json_data_t));
     const char* event_str = "{\"size\":50,\"data\":{\"type\":\"REG_SZ\",\"hash\":{\"md5\":\"1234567890ABCDEF1234567890ABCDEF\",\"sha1\":\"1234567890ABCDEF1234567890ABCDEF12345678\",\"sha256\":\"1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF\"}}}";
@@ -487,6 +535,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_groupname_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_mtime_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_mtime_string, setup_dbsync_difference, teardown_dbsync_difference),
+        cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_mtime_not_converted, setup_dbsync_difference, teardown_dbsync_difference),
+        cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_key_mtime_null, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_size_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_type_change, setup_dbsync_difference, teardown_dbsync_difference),
         cmocka_unit_test_setup_teardown(test_calculate_dbsync_difference_value_md5_change, setup_dbsync_difference, teardown_dbsync_difference),
@@ -496,6 +546,7 @@ int main(void) {
         cmocka_unit_test_teardown(test_registry_key_attributes_json_entry, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_key_attributes_json_dbsync, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_key_attributes_json_mtime_iso8601, teardown_cjson_data),
+        cmocka_unit_test_teardown(test_registry_key_attributes_json_mtime_not_converted, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_value_attributes_json_entry, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_value_attributes_json_dbsync, teardown_cjson_data),
         cmocka_unit_test_teardown(test_registry_key_attributes_json_null_configuration_with_data, teardown_cjson_data),
