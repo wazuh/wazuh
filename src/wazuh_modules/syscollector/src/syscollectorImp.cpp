@@ -197,20 +197,11 @@ static const std::map<std::string, std::string> AGENTD_TO_INDEX_MAP
 
 static void sanitizeJsonValue(nlohmann::json& input)
 {
-    if (input.is_object())
+    if (input.is_structured())
     {
-        for (auto it = input.begin(); it != input.end(); ++it)
+        for (auto& value : input)
         {
-            auto& value = it.value();
-
             sanitizeJsonValue(value);
-        }
-    }
-    else if (input.is_array())
-    {
-        for (auto& item : input)
-        {
-            sanitizeJsonValue(item);
         }
     }
     else if (input.is_string())
@@ -228,9 +219,6 @@ static void sanitizeJsonValue(nlohmann::json& input)
         }
 
         input = std::move(stringValue);
-
-        // Collected strings (e.g. process names) may hold invalid UTF-8, which makes every later dump() throw.
-        input = nlohmann::json::parse(input.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
     }
 }
 
