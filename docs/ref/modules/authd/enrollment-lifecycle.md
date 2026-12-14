@@ -254,7 +254,7 @@ nine- and ten-digit agent ids reach authd but fail re-enrollment with `9027`. Se
 ## Step 4: remoted classifies the request
 
 `POST /enroll` uses enrollment credentials instead of the per-agent `wazuh-agent+jwt` bearer.
-`GET /` and `GET /cacerts` also bypass that bearer. TLS, including any required client certificate,
+`GET /`, `GET /cacerts` and `GET /crl` also bypass that bearer. TLS, including any required client certificate,
 is checked before HTTP dispatch. Once a request reaches the enrollment handler, checks run in this
 order:
 

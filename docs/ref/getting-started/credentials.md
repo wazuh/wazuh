@@ -42,6 +42,7 @@ all. The resolver never repairs an owner or a mode: an entry that does not match
 | `<CONF>/export/ca.pem` | `root:root 0644` | resolver | copy of `ca/root-ca.pem`: what clients verify the Server API with |
 | `<CONF>/certs/` | `root:wazuh-manager 0750`, exactly | installer | TLS material the daemons read |
 | `<CONF>/certs/root-ca.pem` | `root:wazuh-manager 0640`, exactly | resolver (only when absent) | the agents' CA bundle, served by remoted |
+| `<CONF>/certs/crl.pem` | `root:<the bundle's group> 0640` | `wazuh-manager-certs revoke`, `wazuh-manager-certs import-crl` and `--from-master` on a worker | the CRL of the leaves revoked, signed by the manager's CA (`revoke`) or by any CA of the bundle (`import-crl`: a CRL signed by a CA of the bundle, wherever its key is); created by those commands, never by the resolver; served by remoted on `GET /crl` ([Revoking a leaf certificate](../modules/remoted/ca-rotation.md#revoking-a-leaf-certificate), [Importing a CRL signed elsewhere](../modules/remoted/ca-rotation.md#importing-a-crl-signed-elsewhere)) |
 | `<CONF>/certs/remoted.pem`, `remoted-key.pem` | `root:wazuh-manager 0640`, exactly | resolver or you | agent listener pair |
 | `<CONF>/certs/apid.pem`, `apid-key.pem` | `root:wazuh-manager 0640`, exactly | resolver or you | Server API pair |
 | `<CONF>/certs/indexer-ca.pem` | `root:wazuh-manager 0640`, exactly | resolver (import) or you | the CA the indexer connector trusts |
@@ -649,12 +650,13 @@ It removes:
 
 - the two server pairs and `certs/root-ca.pem`;
 - the indexer files that carry an import marker, and their markers;
-- the CA in `ca/`, only when its mint marker is there;
+- the CA in `ca/`, only when its mint marker is there, and `certs/crl.pem`, the revocation list that CA
+  signed, with it;
 - the contents of `export/`;
 - `rbac.db` (and a leftover `rbac.db.tmp`);
 - the keystore's contents.
 
-It keeps a CA you staged, indexer files you staged and `local.env`, and says
+It keeps a CA you staged (and so the `certs/crl.pem` it signed), indexer files you staged and `local.env`, and says
 so for each:
 
 ```text

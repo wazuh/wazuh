@@ -105,6 +105,7 @@ src/shared_modules/ca_bundle/
 | `crlNumberOf(crl) -> optional<int64_t>` | The CRL Number extension; `nullopt` when absent, negative, not fitting int64, or `crl` is null |
 | `crlPathFor(bundlePath) -> path` | The `crl.pem` that belongs to a bundle path |
 | `parseCrlFile(pem) -> ParsedCrlFile` | Every X509 CRL block of a document, in canonical order, and whether the file was understood whole (`wellFormed`) |
+| `readPemCrls(pem) -> PemCrls` | Every `X509 CRL` block of an arbitrary input, in input order, and whether every block could be decoded (`readToEnd`); skips text and other block types, never prompts. It is the reader of the tool's `import-crl`, NOT of `crl.pem` (see [CRL file model](#crl-file-model)) |
 | `serializeCrls(crls) -> string` | The PEM of a CRL set in canonical order; empty if any element is null or has no `issuerIdOf()` |
 | `crlContentSha256(crls) -> string` | Lower-case hex SHA-256 of the byte-sorted DER encodings: the `crl_generation` / `Wazuh-CRL-Digest` fingerprint |
 
@@ -140,8 +141,8 @@ the bundle.
 
 Besides the bundle, the library defines the file that carries revocations. It is `crl.pem`, in the
 same directory as the bundle (`crlPathFor(bundlePath)`; just `crl.pem` when the bundle path has no
-directory). `wazuh-manager-certs revoke` and `wazuh-manager-certs --from-master` write it (later
-stages); remoted reads it and serves it on `GET /crl`. Like the bundle functions, everything here is pure
+directory). `wazuh-manager-certs revoke` and `wazuh-manager-certs --from-master` write it; remoted
+reads it and serves it on `GET /crl`. Like the bundle functions, everything here is pure
 over bytes and OpenSSL objects: no file reads, no logging, and a null pointer never crashes (each
 function says what it returns for one).
 
@@ -174,6 +175,8 @@ when any of these holds:
 - two CRLs have the same `IssuerId`;
 - it differs in any byte from `serializeCrls()` of the CRLs it holds: another block type (a certificate, a
   key), text, whitespace, CRLF line endings, indentation, or CRLs out of canonical order.
+
+**`readPemCrls()`** is the tolerant counterpart, for a file made by someone else (`wazuh-manager-certs import-crl`): it returns every `X509 CRL` block in input order and skips text and blocks of other types, which an `openssl crl -text` output is full of. It is not the reader of `crl.pem`, whose exactness is the point of `parseCrlFile()`: it takes no position on a missing block, so the caller judges what it got (profile, issuer, signature). A block it cannot decode, or one that is encrypted, sets `readToEnd` to false and empties `crls`, so a damaged file never reads as a smaller one.
 
 **Canonical order.** `parseCrlFile()` returns `crls` in `IssuerId` ascending order, and `serializeCrls()`
 writes them in that order whatever order they come in; it returns an empty string if any element is null
