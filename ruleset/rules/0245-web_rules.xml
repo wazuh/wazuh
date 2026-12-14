@@ -354,7 +354,8 @@
   </rule>
 
   <!--
-    NemesIIS (CVE-2026-142748) request markers in IIS W3C logs (decoder web-accesslog-iis-default).
+    NemesIIS (CVE-2026-142748) request markers in IIS W3C logs (decoders web-accesslog-iis-default
+    and web-accesslog-iis6; the iis6 layout is the IIS W3C log with s-sitename and s-computername).
     IIS logs the decoded URL path, so the rule matches raw UTF-8 bytes, not percent-encoded forms.
     The url field holds the path and the query.
     Strong markers, alone: runs of /.../, a WinSxS path to aspnet_webadmin,
@@ -362,8 +363,8 @@
     Weak markers, only two together: curly quotes (U+201C, U+201D), fullwidth quote (U+FF02),
     VB.NET token "Shared Sub New".
     Rule order: siblings are tried level 0 first, then from level 15 down to level 1.
-    31172 is level 1, so it is the last child of each parent tried: frequency rules
-    (31151, 31153, 31162), malicious IP rules (99905, 99906) and the other stock children
+    31172 and 31174 are level 1, so they are the last child of each parent tried: frequency
+    rules (31151, 31153, 31162), malicious IP rules (99905, 99906) and the other stock children
     keep their result. 31173 raises the alert level.
   -->
   <rule id="31172" level="1">
@@ -373,8 +374,15 @@
     <description>IIS request with ASP.NET NemesIIS exploit markers in the URL.</description>
   </rule>
 
+  <rule id="31174" level="1">
+    <if_sid>31101, 31103, 31104, 31105, 31108, 31109, 31110, 31120, 31121, 31122, 31123, 31164, 31165, 31170, 31171</if_sid>
+    <decoded_as>web-accesslog-iis6</decoded_as>
+    <url type="pcre2">(?i)(/\.\.\.){2,}/|winsxs.*aspnet_webadmin|\xE2\x80[\xA8\xA9]|^(?=.*\xE2\x80[\x9C\x9D]).*(\xEF\xBC\x82|shared(\+|%20|\s)sub(\+|%20|\s)new)|^(?=.*\xEF\xBC\x82).*shared(\+|%20|\s)sub(\+|%20|\s)new</url>
+    <description>IIS request with ASP.NET NemesIIS exploit markers in the URL.</description>
+  </rule>
+
   <rule id="31173" level="12">
-    <if_sid>31172</if_sid>
+    <if_sid>31172, 31174</if_sid>
     <description>IIS request with ASP.NET NemesIIS exploit markers in the URL path or query, status $(id) (CVE-2026-142748).</description>
     <mitre>
       <id>T1190</id>
