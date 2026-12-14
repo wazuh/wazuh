@@ -899,11 +899,15 @@
     keeps the stock result (for example 92007 to 92015, 92023 and 92024, 91006, 91007, 92040).
     92086 is also the last child of the generic stock rules that match every cmd.exe (92052),
     net.exe (92031) and PowerShell (92021, 92028) process, so these get the w3wp.exe context
-    when none of their own children matches. 92086 checks the image name, so an event
-    with any other image (for example a renamed binary) keeps the stock result.
+    when none of their own children matches. The same holds for the low level stock rules that
+    match net.exe account, share and configuration commands (92037, 92039, 92080), certutil
+    decoding (92072), rundll32 .lock files (92076), Defender preference changes (92007) and
+    PowerShell scripts in user folders (92029): their higher level children are tried first.
+    92086 checks the image name, so an event with any other image (for example a renamed binary)
+    keeps the stock result.
   -->
   <rule id="92086" level="1">
-    <if_sid>61603, 92021, 92028, 92031, 92052</if_sid>
+    <if_sid>61603, 92007, 92021, 92028, 92029, 92031, 92037, 92039, 92052, 92072, 92076, 92080</if_sid>
     <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
     <field name="win.eventdata.image" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|nslookup|sqlps|certutil|bitsadmin|mshta|rundll32|cscript|wscript|vbc)\.exe$</field>
     <options>no_full_log</options>
