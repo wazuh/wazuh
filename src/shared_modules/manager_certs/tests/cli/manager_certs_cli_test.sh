@@ -504,5 +504,181 @@ CONF
     fi
 fi
 
+# ---------------------------------------------------------------------------------- revoke -----
+# What only the compiled binary shows about `revoke`: main.cpp's usage text, arity, input read and
+# effective-UID guard, that the worker guard of the bundle writers does NOT apply to it, and a CRL
+# file that a third party (`openssl crl`) verifies against the node's own CA. stderr is matched by
+# substring: a coverage build adds its own `profiling:` lines.
+
+rc=$(run "$CLI" --help)
+if [ "$rc" = 0 ] && grep -q -F 'revoke <certificate>' "$TMP/out"; then
+    pass cli_help_lists_revoke
+else
+    fail cli_help_lists_revoke "exit $rc; out='$(cat "$TMP/out")'"
+fi
+
+revoke_arity_failures=""
+rc=$(run "$CLI" -f "$CONFIG_VALID" revoke)
+if [ "$rc" != 1 ] || ! grep -q -F "'revoke' takes exactly one argument" "$TMP/err"; then
+    revoke_arity_failures="$revoke_arity_failures none(exit=$rc)"
+fi
+rc=$(run "$CLI" -f "$CONFIG_VALID" revoke "$PKI/leaf-cert.pem" "$PKI/ca-cert.pem")
+if [ "$rc" != 1 ] || ! grep -q -F "'revoke' takes exactly one argument" "$TMP/err"; then
+    revoke_arity_failures="$revoke_arity_failures two(exit=$rc)"
+fi
+if [ -z "$revoke_arity_failures" ]; then
+    pass cli_revoke_takes_exactly_one_argument
+else
+    fail cli_revoke_takes_exactly_one_argument "failed:$revoke_arity_failures; err='$(cat "$TMP/err")'"
+fi
+
+if [ "$(id -u)" != 0 ]; then
+    skip cli_revoke_cases "revoke must run as root (euid 0); nothing here can exercise it"
+else
+    # A configuration directory of its own: `revoke` reads <config dir>/ca, which none of the
+    # configurations above has. The CA is the resolver's shape (SKI, keyUsage with cRLSign, PKCS#8
+    # key root 0400 in a root 0700 ca/); the leaves carry an AKI. The serial file stays out of ca/.
+    RV="$TMP/revoke"
+    RV_ETC="$RV/etc"
+    RV_CA="$RV_ETC/ca"
+    RV_CERTS="$RV_ETC/certs"
+    RV_BUNDLE="$RV_CERTS/ca-bundle.pem"
+    RV_CRL="$RV_CERTS/crl.pem"
+    RV_CONF="$RV_ETC/wazuh-manager.conf"
+    RV_WORKER_CONF="$RV_ETC/worker.conf"
+    require mkdir -p "$RV_CA" "$RV_CERTS"
+    require chmod 0700 "$RV_CA"
+    require openssl ecparam -name prime256v1 -genkey -noout -out "$RV/ca-key.pem"
+    require openssl req -new -x509 -key "$RV/ca-key.pem" -days 400 -sha256 \
+        -subj "/CN=manager-certs-cli-revoke-ca" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -addext "subjectKeyIdentifier=hash" \
+        -out "$RV_CA/root-ca.pem"
+    require openssl pkcs8 -topk8 -nocrypt -in "$RV/ca-key.pem" -out "$RV_CA/root-ca.key"
+    require chmod 0644 "$RV_CA/root-ca.pem"
+    require chmod 0400 "$RV_CA/root-ca.key"
+    printf 'basicConstraints=CA:FALSE\nauthorityKeyIdentifier=keyid:always\n' > "$RV/leaf.ext"
+    for rv_leaf in leaf leaf2; do
+        require openssl ecparam -name prime256v1 -genkey -noout -out "$RV/$rv_leaf-key.pem"
+        require openssl req -new -key "$RV/$rv_leaf-key.pem" -subj "/CN=manager-certs-cli-revoke-$rv_leaf" \
+            -out "$RV/$rv_leaf.csr"
+        require openssl x509 -req -in "$RV/$rv_leaf.csr" -CA "$RV_CA/root-ca.pem" -CAkey "$RV/ca-key.pem" \
+            -CAserial "$RV/ca.srl" -CAcreateserial -days 90 -sha256 -extfile "$RV/leaf.ext" -out "$RV/$rv_leaf.pem"
+    done
+    require cp "$RV_CA/root-ca.pem" "$RV_BUNDLE"
+    require chown 0:12345 "$RV_CERTS" "$RV_BUNDLE"
+    require chmod 0750 "$RV_CERTS"
+    require chmod 0640 "$RV_BUNDLE"
+    write_config "$RV_CONF" "$RV/leaf.pem" "$RV_BUNDLE"
+    cat > "$RV_WORKER_CONF" << CONF
+<wazuh_config>
+  <remote>
+    <https>
+      <certificate>$RV/leaf.pem</certificate>
+      <key>$RV/leaf-key.pem</key>
+      <ca_certificate>$RV_BUNDLE</ca_certificate>
+    </https>
+  </remote>
+  <cluster>
+    <node_type>worker</node_type>
+    <key>0123456789abcdef0123456789abcdef</key>
+  </cluster>
+  <indexer>
+    <hosts>
+      <host>https://127.0.0.1:9200</host>
+    </hosts>
+  </indexer>
+</wazuh_config>
+CONF
+    RV_SERIAL=$(openssl x509 -in "$RV/leaf.pem" -noout -serial | sed 's/^serial=//')
+    RV_SERIAL2=$(openssl x509 -in "$RV/leaf2.pem" -noout -serial | sed 's/^serial=//')
+
+    # --- end to end: a CRL `openssl crl` verifies, listing the serial, root:<bundle group> 0640 ----
+    rc=$(run "$CLI" -f "$RV_CONF" revoke "$RV/leaf.pem")
+    rv_out=$(cat "$TMP/out")
+    rv_err=$(cat "$TMP/err")
+    rv_verify=1
+    openssl crl -in "$RV_CRL" -CAfile "$RV_CA/root-ca.pem" -verify -noout > "$TMP/crl-verify.log" 2>&1 \
+        && grep -q "verify OK" "$TMP/crl-verify.log" && rv_verify=0
+    rv_listed=no
+    openssl crl -in "$RV_CRL" -noout -text 2> /dev/null | grep -q -F "Serial Number: $RV_SERIAL" && rv_listed=yes
+    rv_version=no
+    openssl crl -in "$RV_CRL" -noout -text 2> /dev/null | grep -q -F "Version 2 (0x1)" && rv_version=yes
+    rv_perms=$(stat -c '%a %u %g' "$RV_CRL" 2> /dev/null)
+    if [ "$rc" = 0 ] && printf '%s\n' "$rv_out" | grep -q -F "revoked serial " && [ "$rv_verify" = 0 ] \
+        && [ "$rv_listed" = yes ] && [ "$rv_version" = yes ] && [ "$rv_perms" = "640 0 12345" ]; then
+        pass cli_revoke_writes_a_crl_openssl_verifies
+    else
+        fail cli_revoke_writes_a_crl_openssl_verifies \
+            "exit $rc; out='$rv_out' err='$rv_err' verify=$rv_verify ($(cat "$TMP/crl-verify.log")) listed=$rv_listed version=$rv_version perms='$rv_perms'"
+    fi
+
+    # --- the same leaf again: exit 0 and the file byte for byte -----------------------------------
+    cp "$RV_CRL" "$RV/crl-before.pem" 2> /dev/null
+    rc=$(run "$CLI" -f "$RV_CONF" revoke "$RV/leaf.pem")
+    if [ "$rc" = 0 ] && grep -q -F "is already revoked by" "$TMP/out" && cmp -s "$RV/crl-before.pem" "$RV_CRL"; then
+        pass cli_revoke_twice_leaves_the_crl_unchanged
+    else
+        fail cli_revoke_twice_leaves_the_crl_unchanged "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+    fi
+
+    # --- a worker revokes too (the bundle writers' worker guard does not apply), with a warning ---
+    rc=$(run "$CLI" -f "$RV_WORKER_CONF" revoke "$RV/leaf2.pem")
+    rv_listed=no
+    openssl crl -in "$RV_CRL" -noout -text 2> /dev/null | grep -q -F "Serial Number: $RV_SERIAL2" && rv_listed=yes
+    if [ "$rc" = 0 ] && grep -q -F "with a shared CA, revoke on the master" "$TMP/err" && [ "$rv_listed" = yes ]; then
+        pass cli_revoke_on_worker_writes_with_a_warning
+    else
+        fail cli_revoke_on_worker_writes_with_a_warning \
+            "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' listed=$rv_listed"
+    fi
+
+    # --- an input that cannot be read: exit 2, nothing written ------------------------------------
+    cp "$RV_CRL" "$RV/crl-before.pem" 2> /dev/null
+    head -c 1048577 /dev/zero | tr '\0' 'A' > "$RV/too-large.pem"
+    revoke_input_failures=""
+    for rv_input in "$RV/does-not-exist.pem" "$RV/too-large.pem"; do
+        rc=$(run "$CLI" -f "$RV_CONF" revoke "$rv_input")
+        if [ "$rc" != 2 ] || ! grep -q -F "input file" "$TMP/err" || ! cmp -s "$RV/crl-before.pem" "$RV_CRL"; then
+            revoke_input_failures="$revoke_input_failures $(basename "$rv_input")(exit=$rc err='$(cat "$TMP/err")')"
+        fi
+    done
+    if [ -z "$revoke_input_failures" ]; then
+        pass cli_revoke_unreadable_input_exits_two
+    else
+        fail cli_revoke_unreadable_input_exits_two "failed:$revoke_input_failures"
+    fi
+
+    # --- not root: exit 2 before anything is created ----------------------------------------------
+    # $TMP is 0700, so the unprivileged run gets a directory of its own that it can traverse, with a
+    # configuration it can read; ca/ stays root's 0700 as in production.
+    if ! command -v setpriv > /dev/null 2>&1; then
+        fail cli_revoke_as_non_root_refuses "setpriv(1) is not available"
+    else
+        NR=$(mktemp -d /tmp/manager_certs_cli_revoke_nonroot.XXXXXX) || exit 2
+        # It holds a copy of the test CA key: removed on every exit, an aborting require included.
+        trap 'rm -rf "$TMP" "$NR"' EXIT INT TERM
+        require chmod 0755 "$NR"
+        require mkdir -p "$NR/ca" "$NR/certs"
+        require chmod 0700 "$NR/ca"
+        require cp "$RV_CA/root-ca.pem" "$RV_CA/root-ca.key" "$NR/ca/"
+        require cp "$RV_BUNDLE" "$NR/certs/ca-bundle.pem"
+        require cp "$RV/leaf.pem" "$NR/leaf.pem"
+        require chmod 0755 "$NR/certs"
+        require chmod 0644 "$NR/certs/ca-bundle.pem" "$NR/leaf.pem"
+        write_config "$NR/wazuh-manager.conf" "$NR/leaf.pem" "$NR/certs/ca-bundle.pem"
+        require chmod 0644 "$NR/wazuh-manager.conf"
+        rc=$(run setpriv --reuid 65534 --regid 65534 --clear-groups "$CLI" -f "$NR/wazuh-manager.conf" revoke "$NR/leaf.pem")
+        if [ "$rc" = 2 ] && grep -q -F "must run as root" "$TMP/err" \
+            && [ ! -e "$NR/certs/crl.pem" ] && [ ! -e "$NR/certs/ca-bundle.pem.lock" ]; then
+            pass cli_revoke_as_non_root_refuses
+        else
+            fail cli_revoke_as_non_root_refuses \
+                "exit $rc; err='$(cat "$TMP/err")' crl_exists=$([ -e "$NR/certs/crl.pem" ] && echo YES || echo no) lock_exists=$([ -e "$NR/certs/ca-bundle.pem.lock" ] && echo YES || echo no)"
+        fi
+        rm -rf "$NR"
+    fi
+fi
+
 echo "manager_certs_cli_test: $((TOTAL - FAILS))/$TOTAL passed"
 [ "$FAILS" = 0 ]
