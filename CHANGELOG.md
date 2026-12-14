@@ -110,6 +110,7 @@
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading a registry value of another type as a string, or a value that is not a 4-byte `REG_DWORD` as a number. |
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading past the data of an Internet Explorer extension name or a service DLL path whose size it did not expect. |
 | [#42614](https://github.com/wazuh/wazuh/issues/42614) | Fixed the macOS agent package upgrade test in CI skipping every step and always reporting success. |
+| [#42373](https://github.com/wazuh/wazuh/issues/42373) | Fixed remote (WPK) upgrades aborting on a 5.x agent with no `<verification_mode>` and no trust anchor. |
 
 ## Prior versions
 

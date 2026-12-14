@@ -374,16 +374,35 @@ probe_server() {
     return ${PROBE_RC}
 }
 
-# Same target as probe_server(), but without -k: succeeds only if the system's own
-# trust store actually verifies the manager's certificate. probe_server() cannot tell
-# us this -- it deliberately skips verification so a plain reachability check never
-# depends on TLS trust -- but it is exactly what AGENT_VERIFY_SYSTEM needs to work
-# post-upgrade. No TCP fallback here: a client that cannot do the real handshake
-# cannot tell us whether the cert is trusted, so treat that as "unverified" rather
-# than assume trust -- this deliberately stays fail-closed even for a host whose TLS
-# stack cannot do TLS 1.3 (see probe_curl), since there is no way to positively confirm
-# trust without the handshake; only the log message distinguishes the two causes for
-# the operator.
+# How a verifying curl ended, for the probes below: 0 the certificate verified, 1 it did not, 2
+# could not tell (no TLS 1.3 support, or no answer). Takes the exit code and the port; the target
+# is the one probe_build_target() set.
+probe_curl_verdict() {
+    case ${1} in
+        # 22 is an HTTP error status, which only comes after a verified handshake. A verified
+        # certificate answering below TLS 1.3 is not the manager.
+        0|22)
+            probe_tls_version_ok "${PROBE_HOST}:${2}" && return 0
+            return 1
+            ;;
+        51|60|83) return 1 ;;
+        # Some TLS backends report a failed verification as a generic handshake error: it was the
+        # certificate only if the same handshake succeeds without verification.
+        35)
+            probe_curl -k -s -f -m ${PROBE_TIMEOUT} -o /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
+            case $? in
+                0|22) return 1 ;;
+                *) return 2 ;;
+            esac
+            ;;
+        *) return 2 ;;
+    esac
+}
+
+# Same target as probe_server(), but without -k: whether the system's own trust store verifies the
+# manager's certificate, which is what AGENT_VERIFY_SYSTEM needs after the upgrade. 0 yes, 1 no, 2
+# could not be checked (no curl or wget, no TLS 1.3 support, or no answer). No TCP fallback: a
+# client that cannot do the handshake cannot tell, and the caller decides what that means.
 probe_server_verified() {
     PROBE_TIMEOUT=5
     probe_build_target "${1}" "${2}" "${3}"
@@ -391,35 +410,34 @@ probe_server_verified() {
     if command -v curl > /dev/null 2>&1; then
         probe_curl -s -f -m ${PROBE_TIMEOUT} -o /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
         RC=$?
-        [ "${PROBE_TLS13_ENFORCED}" = "1" ] && return ${RC}
-        if [ ${RC} -eq 0 ]; then
-            probe_tls_version_ok "${PROBE_HOST}:${2}"
-            return $?
+        probe_curl_verdict ${RC} "${2}"
+        VERDICT=$?
+        if [ ${VERDICT} -eq 2 ]; then
+            echo "$(date +"%Y/%m/%d %H:%M:%S") - HTTPS check failed (curl exit ${RC}), so the manager's certificate could not be checked against the system trust store (not the same as an untrusted certificate)." >> ./logs/upgrade.log
         fi
-        # Any failure without --tlsv1.3 that is not a verdict on the certificate or the HTTP status
-        # (22, 51, 60, 83) means no handshake was possible, not that the certificate was rejected --
-        # worth a distinct log line so an operator doesn't mistake one for the other.
-        if [ ${RC} -ne 22 ] && [ ${RC} -ne 51 ] && [ ${RC} -ne 60 ] && [ ${RC} -ne 83 ]; then
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - HTTPS check without --tlsv1.3 failed (curl exit ${RC}), so the manager's certificate could not be verified (not the same as an untrusted certificate)." >> ./logs/upgrade.log
-        fi
-        return ${RC}
+        return ${VERDICT}
     elif command -v wget > /dev/null 2>&1; then
         wget -q --timeout=${PROBE_TIMEOUT} --tries=1 -O /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
-        return $?
-    else
-        return 1
+        RC=$?
+        # 8 is an HTTP error status, after a verified handshake; 5 a failed verification.
+        case ${RC} in
+            0|8) return 0 ;;
+            5) return 1 ;;
+        esac
+        echo "$(date +"%Y/%m/%d %H:%M:%S") - HTTPS check failed (wget exit ${RC}), so the manager's certificate could not be checked against the system trust store (not the same as an untrusted certificate)." >> ./logs/upgrade.log
+        return 2
     fi
+    echo "$(date +"%Y/%m/%d %H:%M:%S") - Neither curl nor wget found, so the manager's certificate could not be checked against the system trust store." >> ./logs/upgrade.log
+    return 2
 }
 
-# Whether the trust store the agent will use under 'system' verifies the manager's certificate. On
-# macOS an explicit 'system' cannot be checked: the agent reads the store through its own TLS
-# library, which can disagree with the system curl, so it counts as unverified (fail closed).
-# With the mode unset the agent resolves from the anchor and never reads that store, so the curl
-# verdict stays.
+# Whether the trust store the agent uses under 'system' verifies the manager's certificate: 0 yes,
+# 1 no, 2 could not be checked. Never checked on macOS: the agent reads the store through its own
+# TLS library, which can disagree with the system curl.
 probe_system_store() {
-    if [ "${OS}" = "Darwin" ] && [ "${SSL_VERIFICATION_MODE_EXPLICIT}" = "1" ]; then
-        echo "$(date +"%Y/%m/%d %H:%M:%S") - The installer cannot check the trust store the agent uses under 'system' on macOS (its curl reads a different store than the agent's TLS library), so the manager's certificate is treated as unverified." >> ./logs/upgrade.log
-        return 1
+    if [ "${OS}" = "Darwin" ]; then
+        echo "$(date +"%Y/%m/%d %H:%M:%S") - The installer cannot check the trust store the agent uses under 'system' on macOS (its curl reads a different store than the agent's TLS library)." >> ./logs/upgrade.log
+        return 2
     fi
     probe_server_verified "$@"
 }
@@ -433,26 +451,7 @@ probe_server_with_ca() {
 
     command -v curl > /dev/null 2>&1 || return 2
     probe_curl --cacert "${4}" -s -f -m ${PROBE_TIMEOUT} -o /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
-    RC=$?
-    case ${RC} in
-        # 22 is an HTTP error status, which only comes after a verified handshake. A verified
-        # certificate answering below TLS 1.3 is not the manager.
-        0|22)
-            probe_tls_version_ok "${PROBE_HOST}:${2}" && return 0
-            return 1
-            ;;
-        51|60|83) return 1 ;;
-        # Some TLS backends report a failed verification as a generic handshake error: it was the
-        # CA only if the same handshake succeeds without verification.
-        35)
-            probe_curl -k -s -f -m ${PROBE_TIMEOUT} -o /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
-            case $? in
-                0|22) return 1 ;;
-                *) return 2 ;;
-            esac
-            ;;
-        *) return 2 ;;
-    esac
+    probe_curl_verdict $? "${2}"
 }
 
 # The most certificates a delivery may carry. Mirrors ca_bundle::kMaxCertificates -- the most
@@ -547,6 +546,10 @@ validate_ca_certificate() {
 # delivered by the manager (below). Resolves to /var/ossec/etc/certs/root-ca.pem on
 # a default install.
 DEFAULT_CA_FILE="./etc/certs/root-ca.pem"
+
+# Same path as AGENT_ANCHOR_MARKER (src/shared/include/defs.h): left by an agent that has held an
+# anchor.
+ANCHOR_MARKER_FILE="./etc/certs/.anchor-committed"
 
 # Detect and validate a manager-delivered CA. The manager streams its root
 # CA into var/incoming under this reserved filename over the com channel, before
@@ -804,11 +807,14 @@ SERVER_ENDPOINT=$(echo "${SERVER_ENDPOINT}" | sed -e 's|^/*||' -e 's|/*$||')
 
 # The token must name the address, port and prefix this agent already dials, or --certs-only
 # rewrites <manager><endpoint> to whatever the token names instead.
+CA_TOKEN_CMD="wazuh-manager-authd --create-enrollment-token --address ${SERVER_ADDRESS} --port ${SERVER_PORT}"
+if [ -n "${SERVER_ENDPOINT}" ]; then
+    CA_TOKEN_CMD="${CA_TOKEN_CMD} --prefix ${SERVER_ENDPOINT}"
+else
+    # Unprefixed endpoint: without an explicit '/' the token takes the master's global_prefix.
+    CA_TOKEN_CMD="${CA_TOKEN_CMD} --prefix /"
+fi
 if [ "${CA_TOOL_HINT_PENDING}" = "1" ]; then
-    CA_TOKEN_CMD="wazuh-manager-authd --create-enrollment-token --address ${SERVER_ADDRESS} --port ${SERVER_PORT}"
-    if [ -n "${SERVER_ENDPOINT}" ]; then
-        CA_TOKEN_CMD="${CA_TOKEN_CMD} --prefix ${SERVER_ENDPOINT}"
-    fi
     CA_TOOL_HINT="The manager's CA is already on this host at ${INCOMING_CA_FILE} but could not be validated: ${CA_TOOL} was not found. To enable verification, mint a token on the master (${CA_TOKEN_CMD} --no-credential), then stop the agent, run ./bin/wazuh-agent-auth --token-file <file> --certs-only and start the agent."
 fi
 
@@ -860,22 +866,14 @@ if [ -z "${SSL_VERIFICATION_MODE}" ]; then
         abort_upgrade "2"
     elif [ -n "${SSL_CA}" ]; then
         SSL_VERIFICATION_MODE="certificate"
-    else
-        SSL_VERIFICATION_MODE="system"
     fi
+    # Unset with no <certificate_authorities>: resolved further down, once it is known whether
+    # an anchor will be in place.
 fi
 
-# Whether the currently-installed (pre-upgrade) agent predates 5.0, queried now
-# because the package below replaces it. A genuine 4.x config is always
-# <client>-only -- Read_Legacy_Client() (config.c) never reads <ssl> under
-# <client> -- so that agent cannot express TLS verification via ossec.conf, edit or
-# not. It also does not need to for safety: under implicit 'system' mode,
-# w_agent_validate_ssl_ca() (config.c) only refuses to start when no OS CA bundle
-# exists at all, never when that bundle simply fails to verify this particular
-# manager -- so letting a legacy upgrade proceed past that specific failure below
-# does not risk the fail-closed outage this gate exists to prevent. An
-# already-5.x agent gets no such pass: it has had every chance to be configured
-# correctly, so the strict check remains in force for it.
+# Whether the currently-installed (pre-upgrade) agent predates 5.0, queried now because the
+# package below replaces it. Only picks the advice of the delivered CA check below: a 4.x agent
+# has no wazuh-agent-auth. Unknown on macOS, where no package manager answers.
 CURRENT_AGENT_VERSION=""
 if command -v dpkg-query > /dev/null 2>&1; then
     CURRENT_AGENT_VERSION=$(dpkg-query -W -f='${Version}' wazuh-agent 2>/dev/null)
@@ -890,16 +888,6 @@ case "${CURRENT_AGENT_MAJOR}" in
     ''|*[!0-9]*) ;; # unknown or unparsable (e.g. macOS, no package manager match) -- never assume legacy from a guess
     *) [ "${CURRENT_AGENT_MAJOR}" -lt 5 ] && IS_LEGACY_AGENT=1 ;;
 esac
-
-# Same path as AGENT_ANCHOR_CA (src/shared/include/defs.h), which the agent now reads
-# directly: a present, readable file here supplies the verification state for anything
-# <ssl> left unsaid, so the resolution this gate mirrors above is no longer the one the
-# upgraded binary applies. Two rows diverge: an unset <verification_mode>, which this gate
-# resolves to 'system' and the new binary to 'full' with the anchor present or 'none'
-# without it; and a config with no readable <certificate_authorities>, which this gate
-# aborts on and the new binary starts with. An explicit mode is honoured unchanged.
-# Reconciling the rest is still open; no verdict below was changed for it, but the state
-# that drives the divergence is logged.
 
 # A CA that validates on its own may still not be this manager's (rotated since it was delivered,
 # or the address is not in the certificate). Installed, it would take the agent off the air under
@@ -942,47 +930,45 @@ fi
 if [ "${ANCHOR_AVAILABLE}" = "1" ]; then
     echo "$(date +"%Y/%m/%d %H:%M:%S") - A trust anchor will be in place at ${DEFAULT_CA_FILE} for the upgraded agent. It verifies with 'full' against that file when <ssl> names no <verification_mode>, and uses it as the default <certificate_authorities>. An explicit <verification_mode> is honoured unchanged." >> ./logs/upgrade.log
 else
-    # No anchor at all -- neither delivered this run nor left over from a previous
-    # one -- and <ssl> left unset resolves to 'none' without it: the upgraded agent
-    # will run unverified. Say so plainly, since this is the one remaining path to
-    # an unverified 5.0 agent and it must be obvious, not silent.
+    # No anchor at all, neither delivered this run nor left over from a previous one. Said
+    # plainly, with the way to install one: an unset <ssl> runs unverified without it.
     NO_ANCHOR_ADVICE="${CA_TOOL_HINT}"
     if [ -z "${NO_ANCHOR_ADVICE}" ]; then
-        NO_ANCHOR_ADVICE="To enable verification: place the manager's CA at ${DEFAULT_CA_FILE} and re-run the upgrade, or configure <certificate_authorities> explicitly and restart the agent."
+        NO_ANCHOR_ADVICE="To enable verification, mint a token on the master (${CA_TOKEN_CMD} --no-credential), then stop the agent, run ./bin/wazuh-agent-auth --token-file <file> --certs-only and start the agent."
     fi
     echo "$(date +"%Y/%m/%d %H:%M:%S") - No trust anchor is present at ${DEFAULT_CA_FILE}; the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly. ${NO_ANCHOR_ADVICE}" >> ./logs/upgrade.log
 fi
 
 # The recovery is spelled out once, on the line above; the gate's lines below point back to it.
-if [ -n "${CA_TOOL_HINT}" ]; then
-    CA_HINT_REF="See the 'No trust anchor' line above for how to enable verification."
-    LEGACY_ADVICE="${CA_HINT_REF}"
-    SYSTEM_ABORT_ADVICE="${CA_HINT_REF} Interrupting upgrade."
-    ANCHOR_ABORT_ADVICE=". ${CA_HINT_REF} Interrupting upgrade."
-else
-    LEGACY_ADVICE="No trust anchor is present at ${DEFAULT_CA_FILE}; place one there and re-run the upgrade, or configure <certificate_authorities> explicitly after the upgrade, to enable verification."
-    SYSTEM_ABORT_ADVICE="Place the manager's CA there and retry, or configure <certificate_authorities> explicitly; interrupting upgrade."
-    ANCHOR_ABORT_ADVICE=", interrupting upgrade."
+CA_HINT_REF="See the 'No trust anchor' line above for how to install the anchor."
+
+# An unset <verification_mode> with no <certificate_authorities> resolves the way the agent
+# resolves it (w_agent_resolve_ssl_posture() in config.c): 'full' against the anchor, 'none'
+# without one. In that 'none' the agent refuses to start when the marker says it held an anchor.
+if [ -z "${SSL_VERIFICATION_MODE}" ]; then
+    if [ "${ANCHOR_AVAILABLE}" = "1" ]; then
+        SSL_VERIFICATION_MODE="full"
+    elif [ -f "${ANCHOR_MARKER_FILE}" ]; then
+        echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is unset and no trust anchor is present at ${DEFAULT_CA_FILE}, but ${ANCHOR_MARKER_FILE} shows this agent held one: the upgraded agent refuses to start this way, so as not to fall back to 'none' silently. Reinstall the anchor and retry, or set <ssl><verification_mode> explicitly. ${CA_HINT_REF} Interrupting upgrade." >> ./logs/upgrade.log
+        abort_upgrade "2"
+    else
+        SSL_VERIFICATION_MODE="none"
+        echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified, as the running agent does; proceeding. ${CA_HINT_REF}" >> ./logs/upgrade.log
+    fi
 fi
 
 case "${SSL_VERIFICATION_MODE}" in
     full|certificate)
-        # Two different questions, and the anchor only answers the second. A configured
-        # <certificate_authorities> must be usable on its own terms: the agent refuses to
-        # start on a path it cannot read and the anchor does not substitute for one the
-        # operator named, so that still aborts however the anchor looks. With no path
-        # configured the anchor is the CA, which is the row this gate used to abort on while
-        # the upgraded binary started -- the second of the two divergences named above, and
-        # now the default shape, since a clean 5.x config ships
-        # <verification_mode>full</verification_mode> with no <certificate_authorities> and a
-        # token install gets its anchor from the bootstrap rather than from ossec.conf.
+        # A configured <certificate_authorities> must be usable on its own terms: the agent
+        # refuses to start on a path it cannot read, and the anchor does not substitute for one
+        # the operator named. With no path configured the anchor is the CA.
         if [ -n "${SSL_CA}" ]; then
             if [ ! -f "${SSL_CA}" ] || [ ! -r "${SSL_CA}" ]; then
                 echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is '${SSL_VERIFICATION_MODE}' but <certificate_authorities> ('${SSL_CA}') is missing or unreadable, interrupting upgrade." >> ./logs/upgrade.log
                 abort_upgrade "2"
             fi
         elif [ "${ANCHOR_AVAILABLE}" != "1" ]; then
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is '${SSL_VERIFICATION_MODE}' but no <certificate_authorities> is configured and no trust anchor is present at ${DEFAULT_CA_FILE}${ANCHOR_ABORT_ADVICE}" >> ./logs/upgrade.log
+            echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is '${SSL_VERIFICATION_MODE}' but no <certificate_authorities> is configured and no trust anchor is present at ${DEFAULT_CA_FILE}. ${CA_HINT_REF} Interrupting upgrade." >> ./logs/upgrade.log
             abort_upgrade "2"
         fi
         ;;
@@ -997,65 +983,28 @@ case "${SSL_VERIFICATION_MODE}" in
             abort_upgrade "2"
         fi
 
-        # 'system' trusts the OS store, not a configured CA -- probe_server() above
-        # cannot tell us whether that store actually trusts THIS manager's
-        # certificate, since it deliberately skips verification (-k) so the plain
-        # reachability check never depends on TLS trust. Find out for real before
-        # assuming the freshly-upgraded agent will still be able to connect.
-        # On macOS an explicit 'system' is never checked (see probe_system_store), so the explicit
-        # arms below say the store was not checked and do not advise importing into it.
-        EXPLICIT_SYSTEM_STORE="the system trust store does not verify the manager's certificate at ${SERVER_ADDRESS}:${SERVER_PORT}"
-        [ "${OS}" = "Darwin" ] && EXPLICIT_SYSTEM_STORE="the system trust store was not checked"
+        # Only an explicit 'system' gets here. probe_server() above skips verification, so ask
+        # whether the OS trust store verifies this manager's certificate.
         if [ "${WAZUH_UPGRADE_TEST_SKIP_MANAGER_CHECK}" = "1" ]; then
             echo "$(date +"%Y/%m/%d %H:%M:%S") - System CA trust check skipped (test mode)." >> ./logs/upgrade.log
-        elif probe_system_store "${SERVER_ADDRESS}" "${SERVER_PORT}" "${SERVER_ENDPOINT}"; then
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - The system trust store already verifies the manager's certificate; proceeding under verify_mode=system." >> ./logs/upgrade.log
-        elif [ "${SSL_VERIFICATION_MODE_EXPLICIT}" = "1" ] && [ "${ANCHOR_AVAILABLE}" = "1" ]; then
-            # Under 'system' the agent falls back to the anchor when the OS trust store fails.
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and ${EXPLICIT_SYSTEM_STORE}, but a trust anchor is present at ${DEFAULT_CA_FILE} -- the upgraded agent falls back to it when the OS trust store fails, so proceeding." >> ./logs/upgrade.log
-        elif [ "${SSL_VERIFICATION_MODE_EXPLICIT}" = "1" ]; then
-            # Explicit 'system' with no anchor to fall back to. A <certificate_authorities> pin is
-            # rejected alongside 'system', so the fix is the operator's.
-            if [ "${OS}" = "Darwin" ]; then
-                EXPLICIT_SYSTEM_ADVICE="Place the manager's CA at ${DEFAULT_CA_FILE} and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path"
-            else
-                EXPLICIT_SYSTEM_ADVICE="Import the manager's CA into the OS trust store, place it at ${DEFAULT_CA_FILE} and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path"
-            fi
-            if [ -n "${CA_TOOL_HINT}" ]; then
-                EXPLICIT_SYSTEM_ADVICE="${EXPLICIT_SYSTEM_ADVICE}. ${CA_HINT_REF} Interrupting upgrade."
-            else
-                EXPLICIT_SYSTEM_ADVICE="${EXPLICIT_SYSTEM_ADVICE}, interrupting upgrade."
-            fi
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is explicitly 'system' but ${EXPLICIT_SYSTEM_STORE}, and no trust anchor is present at ${DEFAULT_CA_FILE} to fall back to. ${EXPLICIT_SYSTEM_ADVICE}" >> ./logs/upgrade.log
-            abort_upgrade "2"
-        elif [ "${ANCHOR_AVAILABLE}" = "1" ]; then
-            # <verification_mode> was left unset (not explicit), so the new binary
-            # resolves purely from anchor presence -- 'full' against DEFAULT_CA_FILE --
-            # regardless of what this gate's own 'system' resolution or the OS trust
-            # store say (see the divergence noted above). A usable
-            # anchor is available (validated this run and installed once the gates pass,
-            # or left over from a previous delivery), which is a different, equally
-            # sufficient path to a working post-upgrade connection -- this is precisely
-            # the scenario this feature exists for. Checked ahead of IS_LEGACY_AGENT
-            # since an already-5.x agent needs this path too: without it, a 5.x agent
-            # receiving its manager's CA for the first time would have the anchor
-            # installed and then abort anyway, never reaching a state where it takes
-            # effect.
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - The system trust store does not verify the manager's certificate at ${SERVER_ADDRESS}:${SERVER_PORT}, but a trust anchor is present at ${DEFAULT_CA_FILE} and <ssl><verification_mode> is unset -- the upgraded agent resolves to 'full' against that anchor regardless of the OS trust store, so proceeding." >> ./logs/upgrade.log
-        elif [ "${IS_LEGACY_AGENT}" = "1" ]; then
-            # The currently-installed agent (pre-upgrade) predates 5.0: its <client>-only
-            # config cannot express TLS verification regardless of what this script does
-            # (see CURRENT_AGENT_VERSION above), and 'system' mode's real fail-closed
-            # condition -- no OS CA bundle at all -- does not apply here. Proceed rather
-            # than block a legacy migration over a check that agent was never able to
-            # pass in the first place.
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - The system trust store does not verify the manager's certificate at ${SERVER_ADDRESS}:${SERVER_PORT}, but the currently-installed agent (${CURRENT_AGENT_VERSION}) predates 5.0 and its config cannot express TLS verification either way -- proceeding unverified. ${LEGACY_ADVICE}" >> ./logs/upgrade.log
         else
-            # Reached only when no usable anchor is present at all (the branch above
-            # already handles the case where one is) -- ossec.conf is never modified
-            # by this script, so there is genuinely nothing more it can do here.
-            echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. The system trust store does not verify the manager's certificate at ${SERVER_ADDRESS}:${SERVER_PORT}, and no trust anchor is present at ${DEFAULT_CA_FILE}. ${SYSTEM_ABORT_ADVICE}" >> ./logs/upgrade.log
-            abort_upgrade "2"
+            probe_system_store "${SERVER_ADDRESS}" "${SERVER_PORT}" "${SERVER_ENDPOINT}"
+            SYSTEM_STORE_RC=$?
+            SYSTEM_STORE_STATE="does not verify the manager's certificate at ${SERVER_ADDRESS}:${SERVER_PORT}"
+            [ ${SYSTEM_STORE_RC} -eq 2 ] && SYSTEM_STORE_STATE="could not be checked against the manager's certificate at ${SERVER_ADDRESS}:${SERVER_PORT}"
+            if [ ${SYSTEM_STORE_RC} -eq 0 ]; then
+                echo "$(date +"%Y/%m/%d %H:%M:%S") - The system trust store already verifies the manager's certificate; proceeding under verify_mode=system." >> ./logs/upgrade.log
+            elif [ "${ANCHOR_AVAILABLE}" = "1" ]; then
+                # Under 'system' the agent falls back to the anchor when the OS trust store fails.
+                echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE}, but a trust anchor is present at ${DEFAULT_CA_FILE} -- the upgraded agent falls back to it when the OS trust store fails, so proceeding." >> ./logs/upgrade.log
+            elif [ ${SYSTEM_STORE_RC} -eq 2 ]; then
+                # A WPK only reaches a connected agent, which under an explicit 'system' already
+                # verifies the manager against that store; the upgrade changes neither.
+                echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE} from this host, and no trust anchor is present at ${DEFAULT_CA_FILE}. The upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> ./logs/upgrade.log
+            else
+                echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is explicitly 'system' but the system trust store ${SYSTEM_STORE_STATE}, and no trust anchor is present at ${DEFAULT_CA_FILE} to fall back to. Import the manager's CA into the OS trust store or install the anchor and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path. ${CA_HINT_REF} Interrupting upgrade." >> ./logs/upgrade.log
+                abort_upgrade "2"
+            fi
         fi
         ;;
     none)
