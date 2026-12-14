@@ -25,6 +25,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41320](https://github.com/wazuh/wazuh/issues/41320) | Scoped CloudWatch Logs checkpoints to each AWS account and preserved them on stream-listing failures. On upgrade, legacy checkpoints are backed up and collection restarts from `only_logs_after` or the current UTC day, which can replay events once. |
 
 ### Agent
 
