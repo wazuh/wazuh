@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include "ebpf_mock_utils.hpp"
@@ -161,6 +165,46 @@ TEST_F(EbpfWhodataTest, OpensOnceAndHandsOffToPollingBeforeClose)
     EXPECT_EQ(closes, 1);
     EXPECT_EQ(polls, 5);
     EXPECT_EQ(ebpf_whodata(), 1);
+}
+
+TEST_F(EbpfWhodataTest, ReleasesAgedEventWhilePollsStayBusy)
+{
+    ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
+    static std::mutex delivered_mutex;
+    static std::condition_variable delivered_cv;
+    static bool delivered;
+    delivered = false;
+    fimebpf::instance().m_get_user = mock_get_user;
+    fimebpf::instance().m_get_group = mock_get_group;
+    fimebpf::instance().m_fim_whodata_event = [](whodata_evt* event)
+    {
+        std::lock_guard<std::mutex> lock(delivered_mutex);
+        EXPECT_STREQ(event->path, "/aged");
+        delivered = true;
+        delivered_cv.notify_one();
+    };
+    rt_engine_api.poll = [](rt_handle_t, rt_sink_fn sink, void* ctx, int)
+    {
+        if (polls++ == 4)
+        {
+            rt_file_event event {};
+            strcpy(event.filename, "/aged");
+            event.event_type = RT_EV_FILE_UNLINK;
+            event.op_id = 41;
+            sink(&event, ctx);
+            std::this_thread::sleep_for(std::chrono::milliseconds(550));
+        }
+        else
+        {
+            std::unique_lock<std::mutex> lock(delivered_mutex);
+            EXPECT_TRUE(delivered_cv.wait_for(lock, std::chrono::seconds(2), [] { return delivered; }));
+            shutdown_requested = true;
+        }
+        return 1;
+    };
+
+    EXPECT_EQ(ebpf_whodata(), 0);
+    EXPECT_EQ(polls, 6);
 }
 
 TEST_F(EbpfWhodataTest, RefusesAbiMajorMismatchBeforeOpening)
@@ -336,7 +380,7 @@ TEST_F(EbpfWhodataTest, ReappliesTheDirectoriesWhenTheEngineIsOpened)
     EXPECT_TRUE(dir_filter_calls.empty());
 }
 
-TEST_F(EbpfWhodataTest, WarnsWhenTheDirectoryMapIsFull)
+TEST_F(EbpfWhodataTest, WarnsWhenTheDirectoryFilterCannotBeFullyApplied)
 {
     ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
     static std::vector<std::string> warnings;

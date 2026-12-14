@@ -77,10 +77,9 @@ static char* num_to_str(T num)
 
 /* The engine reports the kernel's encoded s_dev (major << 20 | minor), but FIM
  * stores statbuf->st_dev from its scans and looks a row up by (inode, device)
- * once the path is gone. Take the device from the filesystem the path was seen
- * on; the kernel encoding is only the fallback when that stat fails, which is
- * the common case for an unlink, where the file itself is already gone but its
- * parent directory is not. */
+ * once the path is gone. Take the device from the parent directory, which
+ * normally survives an unlink. Decode the kernel device with makedev() if
+ * the parent stat fails. */
 static dev_t get_st_dev(std::string_view path, uint64_t kernel_dev)
 {
     struct stat dir_stat;
@@ -193,27 +192,64 @@ static void queue_event(std::unique_ptr<dynamic_file_event> event)
  * one key and are released together.
  *
  * An operation refused before it reaches the VFS layer never produces a
- * completion, so anything still waiting when the ring goes idle is released
- * rather than held forever: see flush_pending(). That is the same best-effort
- * guarantee the 4.14 implementation gave.
+ * completion, so pending events are released when the ring goes idle or
+ * their holding time expires.
  *
  * Only ever touched from the single thread inside rt_poll(). */
-static std::unordered_multimap<uint64_t, std::unique_ptr<dynamic_file_event>> g_pending;
+struct pending_event
+{
+    std::unique_ptr<dynamic_file_event> event;
+    std::chrono::steady_clock::time_point arrival;
+};
+
+static std::unordered_multimap<uint64_t, pending_event> g_pending;
 
 /* An operation per in-flight thread is the natural size of this; the cap only
  * exists so a kernel that stops sending completions cannot grow it without
  * bound. */
 static constexpr size_t PENDING_MAX = 4096;
+static constexpr auto PENDING_MAX_AGE = std::chrono::milliseconds(WAIT_MS);
+static bool pending_full_reported = false;
 
 void flush_pending()
 {
-    for (auto& [op_id, event] : g_pending)
+    for (auto& [op_id, pending] : g_pending)
     {
         (void)op_id;
-        queue_event(std::move(event));
+        queue_event(std::move(pending.event));
     }
 
     g_pending.clear();
+}
+
+/* Releases what a missing completion would otherwise hold forever. The ring is
+ * busy whenever this is called, so the sweep is rate-limited to once per half
+ * period: an event is held for at most one extra PENDING_MAX_AGE. */
+static void expire_pending()
+{
+    static auto last_sweep = std::chrono::steady_clock::time_point {};
+    const auto now = std::chrono::steady_clock::now();
+
+    if (g_pending.empty() || now - last_sweep < PENDING_MAX_AGE / 2)
+    {
+        return;
+    }
+
+    last_sweep = now;
+    const auto cutoff = now - PENDING_MAX_AGE;
+
+    for (auto it = g_pending.begin(); it != g_pending.end();)
+    {
+        if (it->second.arrival <= cutoff)
+        {
+            queue_event(std::move(it->second.event));
+            it = g_pending.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 static void complete_pending(uint64_t op_id, long long ret)
@@ -225,7 +261,7 @@ static void complete_pending(uint64_t op_id, long long ret)
         /* A failed operation changed nothing, so its event is dropped. */
         if (ret == 0)
         {
-            queue_event(std::move(it->second));
+            queue_event(std::move(it->second.event));
         }
     }
 
@@ -297,13 +333,22 @@ void handle_event(const struct rt_file_event* e, void* ctx)
 
         /* op_id is 0 on an event that is reported as it happens, and on every
          * event at all when completions were not asked for. */
-        if (e->op_id == 0 || g_pending.size() >= PENDING_MAX)
+        if (e->op_id != 0 && g_pending.size() < PENDING_MAX)
         {
-            queue_event(std::move(event));
+            g_pending.emplace(e->op_id, pending_event {std::move(event), std::chrono::steady_clock::now()});
             return;
         }
 
-        g_pending.emplace(e->op_id, std::move(event));
+        if (e->op_id != 0 && !pending_full_reported)
+        {
+            pending_full_reported = true;
+            if (auto log = fimebpf::instance().m_loggingFunction)
+            {
+                log(LOG_WARNING, FIM_WARN_EBPF_PENDING_FULL);
+            }
+        }
+
+        queue_event(std::move(event));
     }
 }
 
@@ -754,6 +799,10 @@ int ebpf_whodata()
             if (ret == 0)
             {
                 flush_pending();
+            }
+            else
+            {
+                expire_pending();
             }
         }
     });
