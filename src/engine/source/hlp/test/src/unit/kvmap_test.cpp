@@ -514,6 +514,27 @@ INSTANTIATE_TEST_SUITE_P(
                getKVParser,
                {NAME, TARGET, {}, {"=", " ", "\"", "\\"}}),
 
+        // A delimiter that contains the escape character: the escape character before the closing quote belongs
+        // to an escaped delimiter, so the quote closes the value and the outer quotes are removed.
+        ParseT(SUCCESS,
+               R"(a="x\;\")",
+               j(fmt::format(R"({{"{}":{{"a":"x;\\"}}}})", TARGET.substr(1))),
+               8,
+               getKVParser,
+               {NAME, TARGET, {}, {"=", ";\\", "\"", "\\"}}),
+        ParseT(SUCCESS,
+               R"(a="x\;\";\b=z)",
+               j(fmt::format(R"({{"{}":{{"a":"x;\\","b":"z"}}}})", TARGET.substr(1))),
+               13,
+               getKVParser,
+               {NAME, TARGET, {}, {"=", ";\\", "\"", "\\"}}),
+        ParseT(SUCCESS,
+               R"(a="x\\";\b=z)",
+               j(fmt::format(R"({{"{}":{{"a":"x\\","b":"z"}}}})", TARGET.substr(1))),
+               12,
+               getKVParser,
+               {NAME, TARGET, {}, {"=", ";\\", "\"", "\\"}}),
+
         // Runs of escape characters before the separator. The key is stored as written.
         ParseT(FAILURE, R"(k\=v)", {}, 0, getKVParser, {NAME, TARGET, {}, {"=", " ", "\"", "\\"}}),
         ParseT(SUCCESS,
