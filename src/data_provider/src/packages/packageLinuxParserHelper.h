@@ -59,94 +59,29 @@ namespace PackageLinuxHelper
          */
         if (!info.empty() && info.at("Status").find("ok installed") != std::string::npos)
         {
-            ret["name"] = info.at("Package");
-
-            std::string priority {UNKNOWN_VALUE};
-            std::string groups {UNKNOWN_VALUE};
-            // The multiarch field won't have a default value
-            std::string multiarch;
-            std::string architecture {UNKNOWN_VALUE};
-            std::string source {UNKNOWN_VALUE};
-            std::string version {UNKNOWN_VALUE};
-            std::string vendor {UNKNOWN_VALUE};
-            std::string description {UNKNOWN_VALUE};
-            int64_t size { 0 };
-
-            auto it{info.find("Priority")};
-
-            if (it != info.end())
+            const auto value
             {
-                priority = it->second;
-            }
+                [&info](const std::string & key, const std::string& defaultValue = UNKNOWN_VALUE)
+                {
+                    const auto it {info.find(key)};
+                    return it != info.end() ? it->second : defaultValue;
+                }
+            };
+            const auto size {info.find("Installed-Size")};
 
-            it = info.find("Section");
-
-            if (it != info.end())
-            {
-                groups = it->second;
-            }
-
-            it = info.find("Installed-Size");
-
-            if (it != info.end())
-            {
-                size = stoll(it->second) * 1024;
-            }
-
-            it = info.find("Multi-Arch");
-
-            if (it != info.end())
-            {
-                multiarch = it->second;
-            }
-
-            it = info.find("Architecture");
-
-            if (it != info.end())
-            {
-                architecture = it->second;
-            }
-
-            it = info.find("Source");
-
-            if (it != info.end())
-            {
-                source = it->second;
-            }
-
-            it = info.find("Version");
-
-            if (it != info.end())
-            {
-                version = it->second;
-            }
-
-            it = info.find("Maintainer");
-
-            if (it != info.end())
-            {
-                vendor = it->second;
-            }
-
-            it = info.find("Description");
-
-            if (it != info.end())
-            {
-                description = Utils::substrOnFirstOccurrence(it->second, "\n");
-            }
-
-            ret["priority"]     = priority;
-            ret["category"]     = groups;
-            ret["size"]         = size;
-            ret["multiarch"]    = multiarch;
-            ret["architecture"] = architecture;
-            ret["source"]       = source;
-            ret["version_"]     = version;
+            ret["name"]         = info.at("Package");
+            ret["priority"]     = value("Priority");
+            ret["category"]     = value("Section");
+            ret["size"]         = size != info.end() ? stoll(size->second) * 1024 : 0;
+            ret["multiarch"]    = value("Multi-Arch", "");
+            ret["architecture"] = value("Architecture");
+            ret["source"]       = value("Source");
+            ret["version_"]     = value("Version");
             ret["type"]         = "deb";
             ret["path"]         = UNKNOWN_VALUE;
-            ret["vendor"]       = vendor;
+            ret["vendor"]       = value("Maintainer");
             ret["installed"]    = UNKNOWN_VALUE;
-            ret["description"]  = description;
+            ret["description"]  = Utils::substrOnFirstOccurrence(value("Description"), "\n");
         }
 
         return ret;
