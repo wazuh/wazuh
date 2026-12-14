@@ -5537,7 +5537,7 @@ static void test_fim_attributes_json_size_above_int_max(void **state) {
     (void) state;
     directory_t configuration = { .options = CHECK_SIZE };
     const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
-    const double expected[] = { 2147483648.0, 3221225472.0 };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
 
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         cJSON *dbsync_event = cJSON_Parse(sizes[i]);
@@ -5546,7 +5546,7 @@ static void test_fim_attributes_json_size_above_int_max(void **state) {
         assert_non_null(attributes);
         cJSON *size = cJSON_GetObjectItem(attributes, "size");
         assert_non_null(size);
-        assert_true(cJSON_GetNumberValue(size) == expected[i]);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
 
         cJSON_Delete(dbsync_event);
         cJSON_Delete(attributes);
@@ -5558,7 +5558,7 @@ static void test_fim_calculate_dbsync_difference_size_above_int_max(void **state
     (void) state;
     directory_t configuration = { .options = CHECK_SIZE };
     const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
-    const double expected[] = { 2147483648.0, 3221225472.0 };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
 
     for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
         cJSON *changed_data_json = cJSON_Parse(sizes[i]);
@@ -5567,9 +5567,11 @@ static void test_fim_calculate_dbsync_difference_size_above_int_max(void **state
 
         fim_calculate_dbsync_difference(&configuration, changed_data_json, changed_attributes, old_attributes);
 
+        assert_int_equal(cJSON_GetArraySize(changed_attributes), 1);
+        assert_string_equal(cJSON_GetArrayItem(changed_attributes, 0)->valuestring, "file.size");
         cJSON *size = cJSON_GetObjectItem(old_attributes, "size");
         assert_non_null(size);
-        assert_true(cJSON_GetNumberValue(size) == expected[i]);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
 
         cJSON_Delete(changed_data_json);
         cJSON_Delete(old_attributes);
