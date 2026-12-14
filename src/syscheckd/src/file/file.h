@@ -205,8 +205,10 @@ void fim_handle_delete_by_path(const char* path,
 
 /**
  * @brief Main scheduled algorithm for file scan
+ *
+ * @return true if the file table was at its entry limit before stale entries were removed.
  */
-void fim_file_scan();
+bool fim_file_scan();
 
 /**
  * @brief Convert a Unix epoch timestamp to ISO8601 format (%Y-%m-%dT%H:%M:%S.000Z).
