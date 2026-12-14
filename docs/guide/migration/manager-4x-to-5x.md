@@ -867,9 +867,9 @@ it holds on disk still changes, and it is worth knowing before you upgrade a fle
    package manager's own output:
 
    ```console
-   wazuh-agent: removed the fleet-wide enrollment password at /var/ossec/etc/authd.pass. 5.0 enrols
-   with an enrollment token (WAZUH_ENROLLMENT_TOKEN); an agent enrolled before the upgrade holds no
-   re-enrollment secret and must be re-pointed with a token if the manager stops recognising its key.
+   wazuh-agent: removed the shared enrollment password at /var/ossec/etc/authd.pass. Wazuh 5.0 agents
+   enroll with an enrollment token (WAZUH_ENROLLMENT_TOKEN). An agent enrolled before this upgrade has
+   no re-enrollment secret: if the manager stops recognizing its key, enroll it again with a token.
    ```
 
 4. The agent restarts, reads the manager address out of its legacy `<client>` block, and connects
