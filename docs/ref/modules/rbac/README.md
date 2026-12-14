@@ -64,6 +64,10 @@ digits and `_` `.`, plus `*` `/` `-` in the value.
 non-empty object of operators: `AND`, `OR` and `NOT` hold one rule or a non-empty list of rules, `MATCH`,
 `MATCH$`, `FIND` and `FIND$` hold a non-empty object. Any other key, `{}` and `{"OR": []}` are refused.
 
+An object that holds several functions is one clause that matches if any of them matches, wherever it
+appears: as an operand it counts as one clause, so `{"NOT": {"MATCH": a, "FIND": b}}` is evaluated as
+`{"NOT": [{"MATCH": a, "FIND": b}]}` and excludes a context that matches `a` or `b`.
+
 Linking a role a user already has, or a policy a role already has, fails with `4017` or `4011` whether
 or not `position` is given: a link is never moved by linking it again. To reorder, unlink it and link it
 at the new `position`.

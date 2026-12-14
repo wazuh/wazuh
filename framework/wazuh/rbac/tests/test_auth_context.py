@@ -290,3 +290,42 @@ def test_check_rule_requires_every_rule_key(rule, auth_context, expected):
     """MATCH$ and logical operators evaluate dictionary rules with each rule key counted once."""
     checker = _make_checker(auth_context)
     assert bool(checker.check_rule(rule)) is expected
+
+
+_MULTI_KEY_CLAUSE = {"MATCH": {"team": "x"}, "FIND": {"level": "y"}}
+
+
+@pytest.mark.parametrize('operator, auth_context, expected', [
+    ('AND', {"team": "x", "level": "y"}, True),
+    ('AND', {"team": "x"}, True),
+    ('AND', {"level": "y"}, True),
+    ('AND', {"other": "z"}, False),
+    ('OR', {"team": "x", "level": "y"}, True),
+    ('OR', {"team": "x"}, True),
+    ('OR', {"level": "y"}, True),
+    ('OR', {"other": "z"}, False),
+    ('NOT', {"team": "x", "level": "y"}, False),
+    ('NOT', {"team": "x"}, False),
+    ('NOT', {"level": "y"}, False),
+    ('NOT', {"other": "z"}, True),
+])
+def test_check_rule_multi_key_operand_is_one_clause(operator, auth_context, expected):
+    """An object operand with several functions is one clause, holding if any of them holds, like a list of it."""
+    checker = _make_checker(auth_context)
+    as_object = bool(checker.check_rule({operator: _MULTI_KEY_CLAUSE}))
+    as_list = bool(checker.check_rule({operator: [_MULTI_KEY_CLAUSE]}))
+    assert as_object is expected
+    assert as_object is as_list
+
+
+@pytest.mark.parametrize('auth_context, expected', [
+    ({"team": "x", "level": "y"}, []),
+    ({"other": "z"}, [100]),
+])
+def test_get_user_roles_not_multi_key_operand(auth_context, expected):
+    """A user rule with NOT over an object of several functions does not grant its role to the context it excludes."""
+    checker = _make_checker(auth_context)
+    checker.user_id = 100
+    checker.roles_list = [{"id": 100, "rules": [{"id": 100, "rule": {"NOT": _MULTI_KEY_CLAUSE}}]}]
+
+    assert checker.get_user_roles() == expected

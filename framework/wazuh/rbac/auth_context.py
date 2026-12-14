@@ -32,6 +32,8 @@ class RBAChecker:
         OR: At least one of the clauses it contains must be correct for the operator to be evaluated as True.
         NOT: The clause enclosed by the NOT operator must give False for it to be evaluated as True.
         All these operations can be nested
+        An object with several functions is one clause that holds if any of them holds, whether it is the rule,
+          an element of a list or the operand of an operator: {"NOT": {a, b}} is {"NOT": [{a, b}]}.
     These are the functions available in our role based login system:
         MATCH: This operation checks that the clause or clauses that it encloses are in the authorization context
           that comes to us. If there is no occurrence, return False. If any clause in the context authorization
@@ -180,15 +182,15 @@ class RBAChecker:
 
         return mode
 
-    def check_logic_operation(self, rule_key: str, rule_value: dict, validator_counter: int) -> Union[bool, None]:
+    def check_logic_operation(self, rule_key: str, rule_value: list, validator_counter: int) -> Union[bool, None]:
         """Evaluate a specified logic operation role-auth_context.
 
         Parameters
         ----------
         rule_key : str
             Possible logic operation.
-        rule_value : dict
-            Clause to be evaluated.
+        rule_value : list
+            Clauses of the operation; an object operand is passed as a list of one clause.
         validator_counter : int
             Number of successes within the logical operation.
 
@@ -367,11 +369,12 @@ class RBAChecker:
         for rule_key, rule_value in rule.items():
             if rule_key in self._logical_operators:  # The current key is a logical operator
                 validator_counter = 0
+                # An object operand is one clause, like a list holding it, so len() counts clauses, not its keys
+                if isinstance(rule_value, dict):
+                    rule_value = [rule_value]
                 if isinstance(rule_value, list):
                     for element in rule_value:
                         validator_counter += self.check_rule(element)
-                elif isinstance(rule_value, dict):
-                    validator_counter += self.check_rule(rule_value)
                 result = self.check_logic_operation(rule_key, rule_value, validator_counter)
                 if isinstance(result, bool):
                     return result
