@@ -196,6 +196,7 @@
 #define FIM_AUDIT_PLUGIN_SYMLINK            "(6382): The Audit plugin configuration file '%s' is a symbolic link, its permissions are left as they are."
 #define FIM_LINK_SKIPPED                    "(6383): Skipping '%s': junctions and symbolic links are not followed."
 #define FIM_DIR_CHANGED                     "(6384): Directory '%s' was moved or replaced: its remaining entries are not checked."
+#define FIM_MTIME_NOT_CONVERTED             "(6385): The modification time '%lld' cannot be written as a date, so it is not sent."
 
 
 /* Modules messages */
