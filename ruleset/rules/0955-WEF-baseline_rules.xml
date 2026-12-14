@@ -228,4 +228,38 @@
   <!--Query 34: New User Account Created(4720), User Account Enabled (4722), User Account Disabled (4725), User Account Deleted (4726)
               Covereded by rules: 60109 and 60111 -->
   
+  <!-- Process create: IIS worker process children and ASP.NET key access. Needs command line in 4688 events. -->
+  <rule id="67030" level="12">
+    <if_sid>67027</if_sid>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)findstr.+machinekey|\\+ASP\.NET\\+[\d.]+\\+AutoGenKeys</field>
+    <description>Command line reads ASP.NET machine keys (machineKey search in config files or AutoGenKeys registry read), possible key theft after IIS exploitation</description>
+    <mitre>
+      <id>T1552.001</id>
+      <id>T1552.002</id>
+    </mitre>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="67031" level="12">
+    <if_sid>67027</if_sid>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|nslookup|sqlps|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
+    <description>IIS worker process w3wp.exe started $(win.eventdata.newProcessName), possible web shell or IIS exploitation</description>
+    <mitre>
+      <id>T1505.003</id>
+    </mitre>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="67032" level="4">
+    <if_sid>67027</if_sid>
+    <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\vbc\.exe$</field>
+    <description>IIS worker process w3wp.exe started the VB.NET compiler vbc.exe. Normal on first compile of VB.NET pages, check for unexpected pages</description>
+    <mitre>
+      <id>T1190</id>
+    </mitre>
+    <options>no_full_log</options>
+  </rule>
+
 </group>
