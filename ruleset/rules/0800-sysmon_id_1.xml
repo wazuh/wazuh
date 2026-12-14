@@ -892,10 +892,25 @@
     </mitre>
   </rule>
 
-  <rule id="92083" level="12">
-    <if_group>sysmon_event1</if_group>
+  <!--
+    Processes started by the IIS worker process w3wp.exe.
+    Rule order: siblings are tried level 0 first, then from level 15 down to level 1.
+    92086 is level 1, so it is the last child of 61603 tried: an event that any stock
+    rule matches keeps the stock result (for example 92007 to 92015, 92023 and 92024, 91006, 91007).
+    92083 is also a child of the generic stock rules that match every cmd.exe (92052),
+    net.exe (92031) and PowerShell (92021, 92028) process, so these get the w3wp.exe context.
+  -->
+  <rule id="92086" level="1">
+    <if_sid>61603</if_sid>
     <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
-    <field name="win.eventdata.image" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
+    <options>no_full_log</options>
+    <description>IIS worker process w3wp.exe started a process</description>
+  </rule>
+
+  <rule id="92083" level="12">
+    <if_sid>92086, 92021, 92028, 92031, 92052</if_sid>
+    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <field name="win.eventdata.image" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|nslookup|sqlps|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
     <options>no_full_log</options>
     <description>IIS worker process w3wp.exe started $(win.eventdata.image), possible web shell or IIS exploitation</description>
     <mitre>
@@ -904,8 +919,7 @@
   </rule>
 
   <rule id="92084" level="4">
-    <if_group>sysmon_event1</if_group>
-    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <if_sid>92086</if_sid>
     <field name="win.eventdata.image" type="pcre2">(?i)\\vbc\.exe$</field>
     <options>no_full_log</options>
     <description>IIS worker process w3wp.exe started the VB.NET compiler vbc.exe. Normal on first compile of VB.NET pages, check for unexpected pages</description>
@@ -914,25 +928,14 @@
     </mitre>
   </rule>
 
-  <!-- Children of level 0 rules 92025 and 92028, which are evaluated before 92082 and 92083 -->
+  <!-- Child of level 0 rule 92025, which is tried before 92082 -->
   <rule id="92085" level="12">
     <if_sid>92025</if_sid>
-    <field name="win.eventdata.commandLine" type="pcre2">(?i)\\+ASP\.NET\\+[\d.]+\\+AutoGenKeys</field>
+    <field name="win.eventdata.commandLine" type="pcre2">(?i)\s(query|export|save)\s.*\\+ASP\.NET\\+[\d.]+\\+AutoGenKeys</field>
     <options>no_full_log</options>
     <description>Reg.exe reads ASP.NET AutoGenKeys registry key, possible machine key theft after IIS exploitation</description>
     <mitre>
       <id>T1552.002</id>
-    </mitre>
-  </rule>
-
-  <rule id="92086" level="12">
-    <if_sid>92028</if_sid>
-    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
-    <options>no_full_log</options>
-    <description>IIS worker process w3wp.exe started PowerShell to run a script, possible web shell or IIS exploitation</description>
-    <mitre>
-      <id>T1505.003</id>
-      <id>T1059.001</id>
     </mitre>
   </rule>
 

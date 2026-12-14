@@ -243,7 +243,7 @@
   <rule id="67031" level="12">
     <if_sid>67027</if_sid>
     <field name="win.eventdata.parentProcessName" type="pcre2">(?i)\\w3wp\.exe$</field>
-    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
+    <field name="win.eventdata.newProcessName" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|nslookup|sqlps|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
     <description>IIS worker process w3wp.exe started $(win.eventdata.newProcessName), possible web shell or IIS exploitation</description>
     <mitre>
       <id>T1505.003</id>
