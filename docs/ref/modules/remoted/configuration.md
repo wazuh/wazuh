@@ -152,6 +152,9 @@ Communication protocol(s) to accept from agents.
 
 - **Default value:** `tcp`
 - **Allowed values:** `tcp`, `udp`, or both (`tcp,udp`)
+- **Note:** The remote upgrade of a 4.x agent is delivered only over TCP. An agent connected over UDP
+  keeps its events, keepalives and centralized configuration, but never receives a `remote_upgrade`
+  task. See [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)
 
 ### legacy.queue_size
 
@@ -727,8 +730,8 @@ Agent metadata cache expiration time in seconds.
 ### remoted.legacy_task_polling_interval
 
 Interval in seconds between polls of the Task Manager's pending tasks on behalf of connected
-agents older than v5.0.0. Every cycle, `remoted` checks each connected agent's self-reported
-version and, for agents confirmed below v5.0.0, asks the Task Manager for pending tasks and
+agents older than v5.0.0. Every cycle, `remoted` checks the self-reported version of each agent
+connected over TCP and, for agents confirmed below v5.0.0, asks the Task Manager for pending tasks and
 delivers any `remote_upgrade` (WPK) one over the agent's existing session — see
 [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md) for the full delivery flow.
 
@@ -738,6 +741,8 @@ delivers any `remote_upgrade` (WPK) one over the agent's existing session — se
   (default `3600`s, see [Task Manager configuration](../task_manager/configuration.md)) — a task created just
   after a poll cycle must still be `pending` when the next cycle runs, or it can flip to `expired` before
   ever being delivered.
+- **Note:** Agents connected over UDP are not polled: their `remote_upgrade` tasks stay `pending`
+  until they expire. See [`legacy.protocol`](#legacyprotocol)
 
 ### remoted.keyupdate_interval
 

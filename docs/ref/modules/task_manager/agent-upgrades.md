@@ -139,6 +139,9 @@ path. Delivery depends on the agent's version:
 - **Agents below v5.0.0** are served by `remoted`'s own task-polling thread, which pushes the WPK
   over the agent's existing session. See
   [`remoted.legacy_task_polling_interval`](../remoted/configuration.md).
+  Only agents connected over TCP are served: the task of an agent connected over UDP stays `pending`
+  until it expires (see
+  [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
 
 A 4.x agent installs the WPK with its own 4.x upgrade module, which is why a 5.0.0 WPK still has to
 be consumable by 4.x code: the WPK's `upgrade.sh` / `upgrade.bat` and `pkg_installer.sh` run under
