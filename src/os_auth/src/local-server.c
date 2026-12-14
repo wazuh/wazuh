@@ -1300,11 +1300,17 @@ static cJSON* local_reenroll(const char *kid, const char *bearer, const char *na
 
     /* The credential first, and BEFORE mutex_keys for the reason purge_is_pending() runs there: this is a
      * wazuh-db round trip on the request thread, and the keystore lock is the one every enrollment and the
-     * writer take. The row's reenroll_secret is the only thing that can authorise the request; no row, or a
-     * row without one (a worker's mirror of client.keys, an agent enrolled over 1515, a global.db rebuilt
-     * from client.keys -- see wm_database), and there is nothing to verify against: 9026. */
+     * writer take. A failed query (NULL) is a server-side database error, not evidence that the agent is
+     * unknown: return 9001 so the agent retries without discarding its valid credential. A successful
+     * query with no row, or a row without reenroll_secret (a worker's mirror of client.keys, an agent
+     * enrolled over 1515, a global.db rebuilt from client.keys -- see wm_database), has nothing to verify
+     * against and remains 9026. */
     agent_info = wdb_get_agent_info(atoi(kid), NULL);
-    if (agent_info) {
+    if (!agent_info) {
+        w_reenroll_abandon(kid);
+        return local_create_error_response(ERRORS[EINTERNAL].code, ERRORS[EINTERNAL].message);
+    }
+    if (agent_info->child) {
         j_secret = cJSON_GetObjectItem(agent_info->child, "reenroll_secret");
     }
     if (j_secret == NULL || !cJSON_IsString(j_secret) || !OS_IsValidReenrollSecret(j_secret->valuestring)) {
