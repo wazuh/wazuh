@@ -1281,3 +1281,31 @@ int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms)
     CloseHandle(snap);
     return running;
 }
+
+long installer_delete_dump_key(void)
+{
+    LSTATUS rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, KEY_WOW64_64KEY, 0);
+    HKEY parent;
+    DWORD subkeys = 0;
+    DWORD values = 0;
+
+    if (rc != ERROR_SUCCESS) {
+        return rc == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : rc;
+    }
+
+    /* An empty LocalDumps key enables crash dumps for every process. */
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &parent) !=
+        ERROR_SUCCESS) {
+        return ERROR_SUCCESS;
+    }
+
+    rc = RegQueryInfoKeyW(parent, NULL, NULL, NULL, &subkeys, NULL, NULL, &values, NULL, NULL, NULL, NULL);
+    RegCloseKey(parent);
+
+    if (rc != ERROR_SUCCESS || subkeys || values) {
+        return rc;
+    }
+
+    rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, KEY_WOW64_64KEY, 0);
+    return rc == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : rc;
+}
