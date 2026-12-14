@@ -895,21 +895,21 @@
   <!--
     Processes started by the IIS worker process w3wp.exe.
     Rule order: siblings are tried level 0 first, then from level 15 down to level 1.
-    92086 is level 1, so it is the last child of 61603 tried: an event that any stock
-    rule matches keeps the stock result (for example 92007 to 92015, 92023 and 92024, 91006, 91007).
-    92083 is also a child of the generic stock rules that match every cmd.exe (92052),
-    net.exe (92031) and PowerShell (92021, 92028) process, so these get the w3wp.exe context.
+    92086 is level 1, so it is the last child tried: an event that any stock rule matches
+    keeps the stock result (for example 92007 to 92015, 92023 and 92024, 91006, 91007, 92040).
+    92086 is also the last child of the generic stock rules that match every cmd.exe (92052),
+    net.exe (92031) and PowerShell (92021, 92028) process, so these get the w3wp.exe context
+    when none of their own children matches.
   -->
   <rule id="92086" level="1">
-    <if_sid>61603</if_sid>
+    <if_sid>61603, 92021, 92028, 92031, 92052</if_sid>
     <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
     <options>no_full_log</options>
     <description>IIS worker process w3wp.exe started a process</description>
   </rule>
 
   <rule id="92083" level="12">
-    <if_sid>92086, 92021, 92028, 92031, 92052</if_sid>
-    <field name="win.eventdata.parentImage" type="pcre2">(?i)\\w3wp\.exe$</field>
+    <if_sid>92086</if_sid>
     <field name="win.eventdata.image" type="pcre2">(?i)\\(cmd|powershell|pwsh|whoami|hostname|systeminfo|ipconfig|tasklist|net|net1|nltest|nslookup|sqlps|certutil|bitsadmin|mshta|rundll32|cscript|wscript)\.exe$</field>
     <options>no_full_log</options>
     <description>IIS worker process w3wp.exe started $(win.eventdata.image), possible web shell or IIS exploitation</description>
