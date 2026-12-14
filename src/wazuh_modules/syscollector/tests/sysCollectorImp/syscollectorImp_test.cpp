@@ -184,7 +184,7 @@ const auto expected_dbsync_groups
 };
 const auto expected_dbsync_users
 {
-    R"({"collector":"dbsync_users","data":{"event":{"changed_fields":[],"type":"created"},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}},"module":"inventory"})"
+    R"({"collector":"dbsync_users","data":{"event":{"changed_fields":[],"type":"created"},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":"2025-04-30T00:00:00.000Z","max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}},"module":"inventory"})"
 };
 const auto expected_dbsync_services
 {
@@ -409,7 +409,7 @@ static const auto expectedPersistGroup
 };
 static const auto expectedPersistUser
 {
-    R"({"checksum":{"hash":{"sha1":"953afad272bd71146fd17507337d5b9e891f215a"}},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}})"
+    R"({"checksum":{"hash":{"sha1":"953afad272bd71146fd17507337d5b9e891f215a"}},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":"2025-04-30T00:00:00.000Z","max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}})"
 };
 static const auto expectedPersistService
 {
@@ -7287,4 +7287,68 @@ TEST_F(SyscollectorImpTest, RepeatedScanFailureIsLoggedAsErrorOnce)
     ASSERT_GE(servicesCalls.load(), 2);
     EXPECT_EQ(count(LOG_ERROR), 1);
     EXPECT_EQ(count(LOG_DEBUG), servicesCalls.load() - 1);
+}
+
+TEST_F(SyscollectorImpTest, UsersPasswordLastChangeIsSentAsISO8601)
+{
+    auto& syscollector {Syscollector::instance()};
+
+    const auto recent = syscollector.ecsUsersData(R"({"user_name":"a","user_password_last_change":1745971200})"_json);
+    EXPECT_EQ(recent["user"]["password"]["last_change"], "2025-04-30T00:00:00.000Z");
+
+    // Past the signed 32-bit limit (2038-01-19): the value the integer mapping rejected.
+    const auto after2038 = syscollector.ecsUsersData(R"({"user_name":"a","user_password_last_change":2208988800})"_json);
+    EXPECT_EQ(after2038["user"]["password"]["last_change"], "2040-01-01T00:00:00.000Z");
+
+    // Past the unsigned 32-bit limit, and the last second with a four-digit year.
+    const auto after2106 = syscollector.ecsUsersData(R"({"user_name":"a","user_password_last_change":4294967296})"_json);
+    EXPECT_EQ(after2106["user"]["password"]["last_change"], "2106-02-07T06:28:16.000Z");
+    const auto lastSecond = syscollector.ecsUsersData(R"({"user_name":"a","user_password_last_change":253402300799})"_json);
+    EXPECT_EQ(lastSecond["user"]["password"]["last_change"], "9999-12-31T23:59:59.000Z");
+
+    // Leap day and the last second of a day.
+    const auto leapDay = syscollector.ecsUsersData(R"({"user_name":"a","user_password_last_change":951868799})"_json);
+    EXPECT_EQ(leapDay["user"]["password"]["last_change"], "2000-02-29T23:59:59.000Z");
+
+    // A floating-point value (the column is BIGINT, but the mapping does not rely on it).
+    const auto fromDouble = syscollector.ecsUsersData(R"({"user_name":"a","user_password_last_change":1745971200.0})"_json);
+    EXPECT_EQ(fromDouble["user"]["password"]["last_change"], "2025-04-30T00:00:00.000Z");
+}
+
+TEST_F(SyscollectorImpTest, UsersUnknownPasswordLastChangeIsSentAsNull)
+{
+    auto& syscollector {Syscollector::instance()};
+
+    const std::vector<std::string> unknownValues {R"(0)", R"(-86400)", R"(253402300800)", R"(" ")", R"(null)"};
+
+    for (const auto& value : unknownValues)
+    {
+        const auto input = nlohmann::json::parse(std::string(R"({"user_name":"a","user_password_last_change":)") + value + "}");
+        const auto output = syscollector.ecsUsersData(input);
+        ASSERT_TRUE(output["user"]["password"].contains("last_change")) << value;
+        EXPECT_TRUE(output["user"]["password"]["last_change"].is_null()) << value;
+    }
+
+    // A stateful document always carries the field, even when the row has no value.
+    const auto missing = syscollector.ecsUsersData(R"({"user_name":"a"})"_json);
+    EXPECT_TRUE(missing["user"]["password"]["last_change"].is_null());
+
+    // A stateless document only carries the fields the row has.
+    const auto stateless = syscollector.ecsUsersData(R"({"user_name":"a"})"_json, false);
+    EXPECT_FALSE(stateless.contains("user") && stateless["user"].contains("password"));
+}
+
+TEST_F(SyscollectorImpTest, UsersPreviousPasswordLastChangeIsSentAsISO8601)
+{
+    auto& syscollector {Syscollector::instance()};
+
+    // Same steps as a MODIFIED event in processEvent(): the old row is mapped without creating fields, and its
+    // values are attached to the new document as previous values.
+    auto current = syscollector.ecsData(R"({"user_name":"a","user_password_last_change":1780272000})"_json, "dbsync_users").first;
+    const auto previous = syscollector.ecsData(R"({"user_name":"a","user_password_last_change":1735689600})"_json, "dbsync_users", false).first;
+    const auto changedFields = syscollector.addPreviousFields(current, previous);
+
+    EXPECT_EQ(current["user"]["password"]["last_change"], "2026-06-01T00:00:00.000Z");
+    EXPECT_EQ(current["user"]["previous"]["password"]["last_change"], "2025-01-01T00:00:00.000Z");
+    EXPECT_NE(std::find(changedFields.begin(), changedFields.end(), "user.password.last_change"), changedFields.end());
 }

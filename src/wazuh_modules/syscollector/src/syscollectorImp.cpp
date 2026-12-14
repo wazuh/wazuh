@@ -16,6 +16,7 @@
 #include "defer.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <iostream>
 #include <stack>
 #include <set>
@@ -230,6 +231,68 @@ static void sanitizeJsonValue(nlohmann::json& input)
 
         // Collected strings (e.g. process names) may hold invalid UTF-8, which makes every later dump() throw.
         input = nlohmann::json::parse(input.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+    }
+}
+
+// Latest epoch second the ISO 8601 output can carry with a four-digit year (9999-12-31T23:59:59Z).
+constexpr int64_t MAX_ISO8601_EPOCH_SECONDS {253402300799};
+
+// Formats epoch seconds as UTC ISO 8601 with integer arithmetic instead of gmtime: the 32-bit Windows agent has a
+// 32-bit time_t, which cannot hold a date past 2038-01-19. The civil date comes from Howard Hinnant's
+// civil_from_days algorithm. Expects 0 <= seconds <= MAX_ISO8601_EPOCH_SECONDS.
+static std::string epochSecondsToISO8601(int64_t seconds)
+{
+    constexpr int64_t SECONDS_PER_DAY {86400};
+    const int64_t secondsOfDay {seconds % SECONDS_PER_DAY};
+    const int64_t shiftedDays {seconds / SECONDS_PER_DAY + 719468}; // Days since 0000-03-01.
+    const int64_t era {shiftedDays / 146097};
+    const int64_t dayOfEra {shiftedDays - era * 146097};
+    const int64_t yearOfEra {(dayOfEra - dayOfEra / 1460 + dayOfEra / 36524 - dayOfEra / 146096) / 365};
+    const int64_t dayOfYear {dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100)};
+    const int64_t monthIndex {(5 * dayOfYear + 2) / 153}; // 0 = March.
+    const int64_t day {dayOfYear - (153 * monthIndex + 2) / 5 + 1};
+    const int64_t month {monthIndex < 10 ? monthIndex + 3 : monthIndex - 9};
+    const int64_t year {yearOfEra + era * 400 + (month <= 2 ? 1 : 0)};
+
+    char buffer[64] {};
+    std::snprintf(buffer,
+                  sizeof(buffer),
+                  "%04d-%02d-%02dT%02d:%02d:%02d.000Z",
+                  static_cast<int>(year),
+                  static_cast<int>(month),
+                  static_cast<int>(day),
+                  static_cast<int>(secondsOfDay / 3600),
+                  static_cast<int>(secondsOfDay % 3600 / 60),
+                  static_cast<int>(secondsOfDay % 60));
+    return buffer;
+}
+
+// The users table stores the last password change as epoch seconds. Sending it as ISO 8601 requires the index
+// template to map user.password.last_change as a date, since the agent's schema validator is built from that
+// template. As a date, an epoch number would be read as milliseconds; as an integer, it overflows in 2038. Send it
+// as ISO 8601, and as null when it is unknown (0 or negative) or past year 9999.
+static void setEpochSecondsAsISO8601(nlohmann::json& target,
+                                     const nlohmann::json& source,
+                                     const std::string& keyPath,
+                                     const std::string& jsonKey,
+                                     bool createFields)
+{
+    if (!createFields && !source.contains(jsonKey))
+    {
+        return;
+    }
+
+    const nlohmann::json::json_pointer pointer(keyPath);
+    target[pointer] = nullptr;
+
+    if (source.contains(jsonKey) && source[jsonKey].is_number())
+    {
+        const auto seconds {source[jsonKey].get<double>()};
+
+        if (seconds > 0 && seconds <= static_cast<double>(MAX_ISO8601_EPOCH_SECONDS))
+        {
+            target[pointer] = epochSecondsToISO8601(static_cast<int64_t>(seconds));
+        }
     }
 }
 
@@ -1445,7 +1508,7 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
     setJsonField(ret, originalData, "/user/password/expiration_date", "user_password_expiration_date", createFields);
     setJsonField(ret, originalData, "/user/password/hash_algorithm", "user_password_hash_algorithm", createFields);
     setJsonField(ret, originalData, "/user/password/inactive_days", "user_password_inactive_days", createFields);
-    setJsonField(ret, originalData, "/user/password/last_change", "user_password_last_change", createFields);
+    setEpochSecondsAsISO8601(ret, originalData, "/user/password/last_change", "user_password_last_change", createFields);
     setJsonField(ret, originalData, "/user/password/max_days_between_changes", "user_password_max_days_between_changes", createFields);
     setJsonField(ret, originalData, "/user/password/min_days_between_changes", "user_password_min_days_between_changes", createFields);
     setJsonField(ret, originalData, "/user/password/status", "user_password_status", createFields);

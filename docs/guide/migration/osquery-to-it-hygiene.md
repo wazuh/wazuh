@@ -467,7 +467,7 @@ SELECT header FROM sudoers;
 | `logged_in_users` | `host` | `host.ip` | Array with the remote host of every open session |
 | `shadow` | `password_status` | `user.password.status` | Linux only |
 | `shadow` | `hash_alg` | `user.password.hash_algorithm` | Linux only |
-| `shadow` | `last_change` | `user.password.last_change` | Unix epoch |
+| `shadow` | `last_change` | `user.password.last_change` | ISO 8601 or `null` |
 | `shadow` | `min` / `max` | `user.password.min_days_between_changes` / `user.password.max_days_between_changes` | |
 | `shadow` | `warning` | `user.password.warning_days_before_expiration` | |
 | `shadow` | `inactive` | `user.password.inactive_days` | |
@@ -628,7 +628,7 @@ SELECT header FROM sudoers;
         "expiration_date": null,
         "hash_algorithm": "y",
         "inactive_days": -1,
-        "last_change": 1680134400,
+        "last_change": "2023-03-30T00:00:00.000Z",
         "max_days_between_changes": 99999,
         "min_days_between_changes": 0,
         "status": "active",

@@ -446,7 +446,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `user_last_login` | `user.last_login` |
 | `user_auth_failed_count` | `user.auth_failures.count` |
 | `user_auth_failed_timestamp` | `user.auth_failures.timestamp` |
-| `user_password_last_change` | `user.password.last_change` |
+| `user_password_last_change` | `user.password.last_change` (ISO 8601 date; epoch seconds in the local database, `null` when unknown) |
 | `user_password_expiration_date` | `user.password.expiration_date` |
 | `user_password_hash_algorithm` | `user.password.hash_algorithm` |
 | `user_password_inactive_days` | `user.password.inactive_days` |
@@ -511,7 +511,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
                 "expiration_date": "2026-10-28T00:00:00.000Z",
                 "hash_algorithm": "y",
                 "inactive_days": -1,
-                "last_change": 1745971200,
+                "last_change": "2025-04-30T00:00:00.000Z",
                 "max_days_between_changes": 99999,
                 "min_days_between_changes": 0,
                 "status": "active",
