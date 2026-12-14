@@ -2258,6 +2258,12 @@ nested delimiters or escape sequences.
   - Each key-value pair is split from others, given the `delimiter` token (may be multi‑character).
   - All the characters contained between the `quote` characters will be considered part of a single value,
     even the `separator` and `delimiter` tokens
+- The input is read left to right. The escape character before the quote, the separator, the delimiter or another
+  escape character is removed from the value and what it escapes is kept as a literal. An escaped escape character
+  gives one escape character and does not escape what follows it: with `\` as escape, `a=x\\ b=z` stores `x\` in `a`
+  and `z` in `b`, and `a="C:\\dir\\" b=z` stores `C:\dir\` in `a`. Before any other character the escape character
+  is kept as it is (`a=x\y` stores `x\y`). Keys are not unescaped: they are stored as written, without their outer
+  quotes.
 - Customizable delimiters and separator tokens. Exactly four arguments are required: the separator and the delimiter
   must be non-empty and different, the quote and the escape must be single characters; otherwise the asset fails to
   build.
@@ -2281,8 +2287,8 @@ nested delimiters or escape sequences.
 - `sep_token`: Token that separates keys from their corresponding values.
 - `delim_token`: Token that delimits one key-value pair from another.
 - `quote_char`: Character used for quoting complex values that may contain delimiters or separators as literal content.
-- `esc_char`: Character used to escape the quote character, the separator or the delimiter within values, allowing
-  them to be included as part of the data. When `esc_char` is the backslash it is written `\\` (see
+- `esc_char`: Character used to escape the quote character, the separator, the delimiter or itself within values,
+  allowing them to be included as part of the data. When `esc_char` is the backslash it is written `\\` (see
   [Literal](#literal)). When it equals `quote_char`, a doubled quote inside a quoted value stands for one quote.
 
 ### Examples: Simple Key-Value Pair Extraction
@@ -2341,6 +2347,31 @@ Output after parse
   }
 }
 ```
+
+An escaped escape character is one escape character, so a value can end with it:
+
+Input event
+```json
+{
+  "input": "path=C:\\\\Windows\\\\,name='x\\\\',other=a\\b"
+}
+```
+
+Output after parse
+```json
+{
+  "input": "path=C:\\\\Windows\\\\,name='x\\\\',other=a\\b",
+  "_outField": {
+    "path": "C:\\Windows\\",
+    "name": "x\\",
+    "other": "a\\b"
+  }
+}
+```
+
+The input holds `path=C:\\Windows\\,name='x\\',other=a\b` (each backslash is doubled in JSON). The last backslash of
+`path` and of `name` does not escape the delimiter or the closing quote, and the backslash of `other` is kept
+because `b` is not a character it escapes.
 
 ### Example: Multi-character separator and delimiter
 
