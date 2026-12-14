@@ -20,6 +20,7 @@
 // response and then the end of the transport within the client's 5 s.
 
 #include "wireCases.hpp"
+#include "wireFrozenRows.hpp"
 #include "wireRow.hpp"
 #include "wireTlsClient.hpp"
 
@@ -182,7 +183,8 @@ namespace
         return f;
     }
 
-    /// A probe sent up to the octet that triggers the rejection: a silent close, within 1 s of the request.
+    /// A probe sent up to the octet that triggers the rejection: a silent close within the reader's 5 s,
+    /// well inside the 10 s read deadline; the control one octet shorter stays open.
     Frozen cut(std::size_t length, std::string tail)
     {
         Frozen f;
@@ -191,7 +193,6 @@ namespace
         f.end = End::WithoutResponse;
         f.readTimeoutSec = 10;
         f.lastOctets = std::make_pair(length, std::move(tail));
-        f.endsBeforeTheClientDeadline = true;
         return f;
     }
 
@@ -218,6 +219,18 @@ namespace
         f.lastOctets = std::make_pair(length, std::move(tail));
         // The server may close before the write completes: then `request.sent` is not marked.
         f.optionalMilestones = {"request.sent"};
+        return f;
+    }
+
+    /// A head declaring a body over maxBodySize, the body never sent: nothing in transit, so the profile's
+    /// close without a response, every milestone required; within the reader's 5 s (half the read deadline).
+    Frozen headOnly()
+    {
+        Frozen f;
+        f.expect.kind = OutcomeKind::TransportEnd;
+        f.milestones = kEndMilestones;
+        f.end = End::WithoutResponse;
+        f.readTimeoutSec = 10;
         return f;
     }
 
@@ -297,6 +310,7 @@ namespace
             m["T6.count.65"] = cut(655, "v\r\nx-h62: v\r\nx-h63: v\r\nx");
             m["T6.count.65.shorter"] = shorter();
             m["T6.body.65537"] = inTransit(65595, "bbbbbbbbbbbbbbbbbbbbbbbb");
+            m["T6.body.65537.head_only"] = headOnly();
 
             // T7 ReadAndRequestDeadlinesCloseSilently
             m["T7.read.idle"] = deadline(1);
@@ -307,6 +321,17 @@ namespace
                 request.requestTimeoutSec = 1;
                 request.deadlineWindow = DeadlineMarks {"before.final.piece", "request.sent"};
                 m["T7.request.deferred_route"] = request;
+                // The last octet held back through 2.5 s of silence: the deadline counted from that octet.
+                auto split = request;
+                split.milestones = {"before.handshake",
+                                    "tls.handshake",
+                                    "silence",
+                                    "before.final.piece",
+                                    "request.sent",
+                                    "route.held",
+                                    "transport.end",
+                                    "pause.max="};
+                m["T7.request.split_final_octet"] = split;
             }
 
             // T8 HttpVersionsOnTheRequestLine
@@ -408,6 +433,7 @@ namespace
             m["T14.letters.uppercase"] = closes(notFound());
             m["T14.get_root_body_1k"] = persists(rootOk("keep-alive"));
             m["T14.get_root_body_over_cap"] = inTransit(65595, "bbbbbbbbbbbbbbbbbbbbbbbb");
+            m["T14.get_root_body_over_cap.head_only"] = headOnly();
             m["T14.prefix.bare"] = persists(rootOk("keep-alive"));
             m["T14.prefix.bare_slash"] = persists(rootOk("keep-alive"));
             m["T14.prefix.unprefixed_route"] = closes(notFound());
@@ -473,6 +499,11 @@ namespace
         return rows;
     }
 } // namespace
+
+const std::map<std::string, Frozen>& remoted::test::wire::frozen::transportRows()
+{
+    return frozenRows();
+}
 
 class AgentWireTransportTest : public ::testing::TestWithParam<BackendParam>
 {
@@ -575,7 +606,4 @@ TEST_P(AgentWireTransportTest, QueuedWorkIsServedNotRefused)
     runAndAssert("T18");
 }
 
-INSTANTIATE_TEST_SUITE_P(Backend,
-                         AgentWireTransportTest,
-                         ::testing::Values(BackendParam {restinioProfile()}),
-                         backendName);
+INSTANTIATE_TEST_SUITE_P(Backend, AgentWireTransportTest, ::testing::ValuesIn(backendParams()), backendName);

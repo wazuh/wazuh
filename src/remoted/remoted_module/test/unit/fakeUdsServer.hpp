@@ -29,6 +29,8 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -152,6 +154,24 @@ namespace remoted::test
             m_closeAfterReply.store(close);
         }
 
+        // A responder that may also stay silent: when set, it is called instead of the constructor's,
+        // and a nullopt leaves that request unanswered (as setDropResponses() does for every request) while
+        // the connection keeps reading. Unset by default; set it before the first connection.
+        void setReplyOrSilence(std::function<std::optional<std::string>(const std::string&)> responder)
+        {
+            std::lock_guard<std::mutex> lock(m_hookMutex);
+            m_replyOrSilence = std::move(responder);
+        }
+
+        // Runs on the connection's own thread right after a connection that wrote a whole reply was
+        // closed because of setCloseAfterReply(true): the instant the client can see the end of that
+        // reply. Unset by default (nothing runs); set it before the first connection.
+        void setOnReplyClosed(std::function<void()> hook)
+        {
+            std::lock_guard<std::mutex> lock(m_hookMutex);
+            m_onReplyClosed = std::move(hook);
+        }
+
         size_t requestCount() const
         {
             return m_requestCount.load();
@@ -183,6 +203,7 @@ namespace remoted::test
 
         void serveConnection(int fd)
         {
+            bool closedAfterReply = false;
             while (!m_stopping.load())
             {
                 uint32_t size = 0;
@@ -207,7 +228,25 @@ namespace remoted::test
                     continue; // deliberately hang the client's wait_for
                 }
 
-                std::string reply = m_responder(std::string(body.data(), body.size()));
+                std::function<std::optional<std::string>(const std::string&)> replyOrSilence;
+                {
+                    std::lock_guard<std::mutex> lock(m_hookMutex);
+                    replyOrSilence = m_replyOrSilence;
+                }
+                std::string reply;
+                if (replyOrSilence)
+                {
+                    auto scripted = replyOrSilence(std::string(body.data(), body.size()));
+                    if (!scripted)
+                    {
+                        continue;
+                    }
+                    reply = std::move(*scripted);
+                }
+                else
+                {
+                    reply = m_responder(std::string(body.data(), body.size()));
+                }
                 uint32_t replySize = static_cast<uint32_t>(reply.size());
                 if (!writeAll(fd, reinterpret_cast<const char*>(&replySize), sizeof(replySize)))
                 {
@@ -219,6 +258,7 @@ namespace remoted::test
                 }
                 if (m_closeAfterReply.load())
                 {
+                    closedAfterReply = true;
                     break;
                 }
             }
@@ -226,6 +266,18 @@ namespace remoted::test
             {
                 std::lock_guard<std::mutex> lock(m_connMutex);
                 m_activeFds.erase(std::remove(m_activeFds.begin(), m_activeFds.end(), fd), m_activeFds.end());
+            }
+            if (closedAfterReply)
+            {
+                std::function<void()> hook;
+                {
+                    std::lock_guard<std::mutex> lock(m_hookMutex);
+                    hook = m_onReplyClosed;
+                }
+                if (hook)
+                {
+                    hook();
+                }
             }
         }
 
@@ -287,6 +339,11 @@ namespace remoted::test
         std::atomic<bool> m_dropResponses {false};
         std::atomic<bool> m_closeAfterReply {false};
         std::atomic<size_t> m_requestCount {0};
+
+        // Guards the two optional hooks, which a test sets after construction.
+        std::mutex m_hookMutex;
+        std::function<std::optional<std::string>(const std::string&)> m_replyOrSilence;
+        std::function<void()> m_onReplyClosed;
 
         // Guards m_activeFds/m_connThreads: acceptLoop() (its own thread) appends to both, and
         // stop() (the destructor's thread) reads/shuts-down/joins them.

@@ -19,6 +19,7 @@
 // at once and reads the whole response.
 
 #include "wireCases.hpp"
+#include "wireFrozenRows.hpp"
 #include "wireRow.hpp"
 #include "wireTlsClient.hpp"
 
@@ -457,7 +458,9 @@ namespace
                 control.taskBody = R"({"agent_id":"001"})";
                 control.vdOffset = 1;
             }
-            // /scan/vd: the scan of agent A to the vulnerability detector.
+            // /scan/vd, on a freshly started harness: the feed offset from the vulnerability detector (no
+            // offset cached yet), then the scan of agent A.
+            m["G8.scan_vd"].vdOffset = 1;
             m["G8.scan_vd"].vdScan = {R"({"agent_id":"1"})"};
             return m;
         }();
@@ -502,6 +505,11 @@ namespace
         }
     }
 } // namespace
+
+const std::map<std::string, Frozen>& remoted::test::wire::frozen::gatewayRows()
+{
+    return frozenRows();
+}
 
 class AgentWireGatewayTest : public ::testing::TestWithParam<BackendParam>
 {
@@ -621,7 +629,4 @@ TEST_P(AgentWireGatewayTest, AnUploadInProgressHoldsNoAgentSlot)
     runAndAssert("G11");
 }
 
-INSTANTIATE_TEST_SUITE_P(Backend,
-                         AgentWireGatewayTest,
-                         ::testing::Values(BackendParam {restinioProfile()}),
-                         backendName);
+INSTANTIATE_TEST_SUITE_P(Backend, AgentWireGatewayTest, ::testing::ValuesIn(backendParams()), backendName);

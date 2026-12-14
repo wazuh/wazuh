@@ -15,21 +15,32 @@
 // returns: the wire matrix runs its sub-rows against this, and a later backend swaps only the profile.
 //
 // wire() copies the facade's startHttpServer() (remotedModuleFacade.hpp) piece by piece, in the same
-// order, with the same builders and the same derivations, for every route a bearer agent reaches:
-// GET /, /stateless, /stats, /config, /stateful, /download, /control and /scan/vd. GET /cacerts and
-// POST /enroll are not wired here: their scenarios add them in start(). What differs from the facade
-// is marked, and only that, by "Forced deviation" comments: the facade reads fixed host paths and
-// ports a test cannot use, and installs process-wide or log-only pieces a test must not.
+// order, with the same builders and the same derivations, for every route of the agent listener:
+// GET /, GET /cacerts, /stateless, /stats, /config, /stateful, /download, /control, /scan/vd and
+// POST /enroll. What differs from the facade is marked, and only that, by "Forced deviation"
+// comments: the facade reads fixed host paths and ports a test cannot use, and installs
+// process-wide or log-only pieces a test must not.
 //
-// The services behind the listener are the existing fakes plus a scripted HTTP-over-UDS one for the
-// engine and inventory sync; each records the request it received, and the engine and inventory
-// sync ones hold the requests a predicate selects. Test-only routes (/test/...) provide the holds,
-// the throwing handler, the worker blocker and the budget holder the scenarios need.
+// Declared deviation: the harness starts from a zeroed remoted_module_config_t, not from the defaults
+// secure.c fills in production (enrollment disabled, every rate, timeout and pool size at 0, i.e. the
+// module's own fallback). A sub-row that depends on one of those defaults sets it explicitly.
+//
+// The services behind the listener are the existing fakes, a scripted HTTP-over-UDS one for the
+// engine and inventory sync, and a scripted authd (fakeAuthdServer.hpp); each records the request it
+// received, and the engine, inventory sync and authd ones hold the requests the test selects. Each
+// one can be stopped on its own. Test-only routes (/test/...) provide the holds, the throwing
+// handler, the worker blocker and the budget holder the scenarios need.
+//
+// The read-only signals below (requests counted in flight, the authd client's queue depth, the
+// instants a blocked worker and the fake authd finished, the slot and deferred counters) exist to
+// synchronise a scenario on a state, never to be asserted as its outcome.
 //
 // Every wait in here has a deadline and waits on a predicate, never on arrival order.
 
 #include "auth/authTypes.hpp"
 #include "auth/keystore.hpp"
+#include "auth/passwordKeySource.hpp"
+#include "auth/tokenKeySource.hpp"
 #include "common/requestOutcomeMetrics.hpp"
 #include "common/vdClient.hpp"
 #include "control/agentRegistry.hpp"
@@ -49,20 +60,29 @@
 #include "downstream/forwarderMetrics.hpp"
 #include "endpoints/agentRequestLimiter.hpp"
 #include "endpoints/authGateway.hpp"
+#include "endpoints/cacertsEndpoint.hpp"
 #include "endpoints/configEndpoint.hpp"
 #include "endpoints/controlEndpoint.hpp"
 #include "endpoints/downloadEndpoint.hpp"
+#include "endpoints/rateLimitGate.hpp"
 #include "endpoints/scanVdEndpoint.hpp"
 #include "endpoints/statefulEndpoint.hpp"
 #include "endpoints/statelessEndpoint.hpp"
 #include "endpoints/statsEndpoint.hpp"
 #include "endpoints/taskManagerWpkAuthorizer.hpp"
+#include "enrollment/authdClient.hpp"
+#include "enrollment/enrollmentAuthenticator.hpp"
+#include "enrollment/enrollmentConfig.hpp"
+#include "enrollment/enrollmentEndpoint.hpp"
+#include "enrollment/metrics.hpp"
+#include "fakeAuthdServer.hpp"
 #include "fakeTaskServer.hpp"
 #include "fakeUdsServer.hpp"
 #include "fakeVdServer.hpp"
 #include "http_server/IHttpServer.hpp"
 #include "http_server/caCertificateSource.hpp"
 #include "http_server/caRecordEvents.hpp"
+#include "http_server/endpointRateLimiter.hpp"
 #include "http_server/httpServerConfig.hpp"
 #include "jwt/base64Url.hpp"
 #include "jwt/canonicalAgentId.hpp"
@@ -267,6 +287,8 @@ namespace remoted::test::wire
         int status {200};
         std::string body;
         std::string contentType {"application/json"};
+        /// Further header fields, in order, after Content-Type (e.g. Retry-After).
+        std::vector<std::pair<std::string, std::string>> headers;
     };
 
     /**
@@ -284,11 +306,11 @@ namespace remoted::test::wire
                         const std::vector<std::string>& paths,
                         ScriptedResponse defaultResponse)
             : m_defaultResponse {std::move(defaultResponse)}
-            , m_server {std::move(socketPath), std::move(name)}
+            , m_server {std::make_unique<UdsHttpTestServer>(std::move(socketPath), std::move(name))}
         {
             for (const auto& path : paths)
             {
-                m_server.addRoute(
+                m_server->addRoute(
                     wazuh::uds_http::Method::Post,
                     path,
                     wazuh::uds_http::RouteOptions {wazuh::uds_http::RouteClass::Data},
@@ -300,7 +322,7 @@ namespace remoted::test::wire
                             { handle(request, response); }};
                     });
             }
-            m_server.start();
+            m_server->start();
         }
 
         FakeHttpService(const FakeHttpService&) = delete;
@@ -309,6 +331,14 @@ namespace remoted::test::wire
         ~FakeHttpService()
         {
             shutdown();
+        }
+
+        /// Ends every hold and stops the service: once this returns its socket is gone, so a client
+        /// can no longer reach it. What it recorded stays readable.
+        void stop()
+        {
+            shutdown();
+            m_server.reset();
         }
 
         /// From now on, requests @p predicate selects are held until released.
@@ -433,6 +463,10 @@ namespace remoted::test::wire
             {
                 response.headers.emplace_back("Content-Type", scripted.contentType);
             }
+            for (const auto& header : scripted.headers)
+            {
+                response.headers.push_back(header);
+            }
         }
 
         mutable std::mutex m_mutex;
@@ -445,7 +479,7 @@ namespace remoted::test::wire
         std::vector<RecordedRequest> m_requests;
         bool m_shutdown {false};
         // Last on purpose: destroyed first, so its workers are joined while the state they use is here.
-        UdsHttpTestServer m_server;
+        std::unique_ptr<UdsHttpTestServer> m_server;
     };
 
     // ---------------------------------------------------------------------------------------------
@@ -477,6 +511,8 @@ namespace remoted::test::wire
             budget;
         std::size_t blocked {0};
         bool blockReleased {false};
+        /// Monotonic instant each /test/block handler finished (its response sent), in order.
+        std::vector<SteadyClock::time_point> blockEnds;
         /// /test/pool handlers entered while blockReleased was still false.
         std::size_t poolEnteredBeforeRelease {0};
         bool shutdown {false};
@@ -512,9 +548,10 @@ namespace remoted::test::wire
     };
 
     /**
-     * @brief The module configuration every sub-row starts from: production defaults (a zeroed
-     *        struct) plus the forced deviations -- the loopback bind address, the certificates of the
-     *        shared PKI, the cluster and manager version /control needs -- and the two switches a
+     * @brief The module configuration every sub-row starts from: a zeroed struct (not secure.c's
+     *        defaults: see the declared deviation at the top) plus the forced deviations -- the
+     *        loopback bind address, the certificates of the shared PKI, the cluster and manager
+     *        version /control needs -- and the two switches a
      *        zeroed struct would turn OFF but remoted always resolves ON (request and response content
      *        coding).
      */
@@ -553,16 +590,42 @@ namespace remoted::test::wire
     /// The offset the fake vulnerability detector reports.
     constexpr std::uint64_t kVdFeedOffset {12345};
 
+    /**
+     * @brief The two files /enroll's key sources read, written verbatim into the harness's directory
+     *        before anything is wired (both sources load them once, synchronously, as they are built).
+     *        Empty: the file does not exist.
+     */
+    struct EnrollmentFiles
+    {
+        std::optional<std::string> authdPassword; ///< authd.pass, the password mode's secret.
+        std::optional<std::string> tokenStore;    ///< enrollment_tokens.json, the enrollment tokens.
+    };
+
+    /// The fake services behind the listener, each of which can be stopped on its own.
+    enum class FakeService
+    {
+        Engine,
+        InventorySync,
+        WazuhDb,
+        TaskManager,
+        VulnerabilityDetector,
+        Authd,
+    };
+
     class AgentListenerHarness
     {
     public:
         /**
          * @param profile The backend: its factory builds the IHttpServer everything is wired on.
          * @param config  Fixed here, before anything is derived from it (decoding switch, caps, quotas).
+         * @param enrollmentFiles What /enroll's password and token sources find on disk.
          */
-        AgentListenerHarness(const BackendProfile& profile, const remoted_module_config_t& config)
+        AgentListenerHarness(const BackendProfile& profile,
+                             const remoted_module_config_t& config,
+                             EnrollmentFiles enrollmentFiles = {})
             : m_profile {profile}
             , m_config {config}
+            , m_enrollmentFiles {std::move(enrollmentFiles)}
         {
             char pattern[] = "/tmp/rmt_wire_harness_XXXXXX";
             const char* created = ::mkdtemp(pattern);
@@ -703,6 +766,98 @@ namespace remoted::test::wire
             return true;
         }
 
+        /**
+         * @brief Waits until no agent holds a slot of the per-agent limiter AND no deferred-work slot is
+         *        in use, at most @p timeout. Polled like awaitAgentSlotsReleased(): neither offers a
+         *        notification.
+         */
+        bool awaitAgentSlotsAndDeferredReleased(Millis timeout) const
+        {
+            const auto deadline = SteadyClock::now() + timeout;
+            while (m_agentLimiter->trackedAgents() != 0 || m_deferredLimiter->inFlight() != 0)
+            {
+                if (SteadyClock::now() >= deadline)
+                {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            return true;
+        }
+
+        /// The listener's transport counters right now, read in one place: what the synchronisation
+        /// predicates below look at, never an expectation.
+        remoted::http::TransportDiagnostics transportCounters() const
+        {
+            return m_server->diagnostics();
+        }
+
+        /// Requests holding a reservation of the in-flight byte budget right now (a synchronisation
+        /// predicate only, never an expectation).
+        std::size_t countedRequestsInFlight() const
+        {
+            return transportCounters().budgetInFlightCount;
+        }
+
+        /// Connections the listener holds open right now, from the start of their TLS handshake until it
+        /// has processed their close (a synchronisation predicate only, never an expectation).
+        std::size_t openConnections() const
+        {
+            return transportCounters().connectionsOpen;
+        }
+
+        /// Waits until openConnections() is @p count, at most @p timeout (polled).
+        bool awaitOpenConnections(std::size_t count, Millis timeout) const
+        {
+            const auto deadline = SteadyClock::now() + timeout;
+            while (openConnections() != count)
+            {
+                if (SteadyClock::now() >= deadline)
+                {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            return true;
+        }
+
+        /// Waits until countedRequestsInFlight() is @p count, at most @p timeout (polled).
+        bool awaitCountedRequestsInFlight(std::size_t count, Millis timeout) const
+        {
+            const auto deadline = SteadyClock::now() + timeout;
+            while (countedRequestsInFlight() != count)
+            {
+                if (SteadyClock::now() >= deadline)
+                {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            return true;
+        }
+
+        /// Enrollment requests waiting in the authd client's queue for a worker right now (a
+        /// synchronisation predicate only, never an expectation).
+        std::size_t authdQueueDepth() const
+        {
+            return m_authdClient->queueDiagnostics().depth;
+        }
+
+        /// Waits until authdQueueDepth() is @p depth, at most @p timeout (polled).
+        bool awaitAuthdQueueDepth(std::size_t depth, Millis timeout) const
+        {
+            const auto deadline = SteadyClock::now() + timeout;
+            while (authdQueueDepth() != depth)
+            {
+                if (SteadyClock::now() >= deadline)
+                {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+            return true;
+        }
+
         FakeHttpService& engine()
         {
             return *m_engine;
@@ -721,6 +876,31 @@ namespace remoted::test::wire
         FakeVdServer& vulnerabilityDetector()
         {
             return *m_vdServer;
+        }
+
+        /// The fake authd behind /enroll (its socket is the AuthdClient's).
+        FakeAuthdServer& authd()
+        {
+            return *m_authd;
+        }
+
+        /**
+         * @brief Stops one fake service: its socket goes away, so the listener's client for it can no
+         *        longer connect. Engine, inventory sync, wazuh-db and authd keep their records readable;
+         *        the task manager and the vulnerability detector are destroyed, and their accessors must
+         *        not be used afterwards.
+         */
+        void stopService(FakeService service)
+        {
+            switch (service)
+            {
+                case FakeService::Engine: m_engine->stop(); break;
+                case FakeService::InventorySync: m_inventorySync->stop(); break;
+                case FakeService::WazuhDb: m_wdbServer->stop(); break;
+                case FakeService::TaskManager: m_taskServer.reset(); break;
+                case FakeService::VulnerabilityDetector: m_vdServer.reset(); break;
+                case FakeService::Authd: m_authd->stop(); break;
+            }
         }
 
         /// The commands wazuh-db received, in order.
@@ -765,14 +945,24 @@ namespace remoted::test::wire
             return heldLocked(route);
         }
 
-        /// The ordinals /test/hold holds right now, ascending.
-        std::vector<long> heldOrdinals()
+        /// The ordinals @p route (/test/hold or /test/budget) holds right now, ascending.
+        std::vector<long> heldOrdinals(TestRoute route = TestRoute::Hold)
         {
             std::lock_guard<std::mutex> lock {m_routes->mutex};
             std::vector<long> out;
-            for (const auto& [ordinal, responder] : m_routes->held)
+            if (route == TestRoute::Hold)
             {
-                out.push_back(ordinal);
+                for (const auto& [ordinal, responder] : m_routes->held)
+                {
+                    out.push_back(ordinal);
+                }
+            }
+            else if (route == TestRoute::Budget)
+            {
+                for (const auto& [ordinal, entry] : m_routes->budget)
+                {
+                    out.push_back(ordinal);
+                }
             }
             return out;
         }
@@ -794,6 +984,49 @@ namespace remoted::test::wire
             }
             responder->send(std::move(response));
             return true;
+        }
+
+        /// sendHeld() for @p route: /test/hold as above; /test/budget drops the request it kept (and so
+        /// its reservation) before answering, as releaseEverything() does. Always false for /test/block.
+        bool sendHeld(TestRoute route, long ordinal, remoted::http::HttpResponse response)
+        {
+            if (route == TestRoute::Hold)
+            {
+                return sendHeld(ordinal, std::move(response));
+            }
+            if (route != TestRoute::Budget)
+            {
+                return false;
+            }
+            std::pair<std::shared_ptr<const remoted::http::HttpRequest>, std::shared_ptr<remoted::http::IHttpResponder>>
+                entry;
+            {
+                std::lock_guard<std::mutex> lock {m_routes->mutex};
+                const auto it = m_routes->budget.find(ordinal);
+                if (it == m_routes->budget.end())
+                {
+                    return false;
+                }
+                entry = std::move(it->second);
+                m_routes->budget.erase(it);
+            }
+            entry.first.reset();
+            entry.second->send(std::move(response));
+            return true;
+        }
+
+        /**
+         * @brief The monotonic instant the @p nth (1-based) /test/block handler finished, taken on its
+         *        worker; waits at most @p timeout for it. Empty if it did not finish in time.
+         */
+        std::optional<SteadyClock::time_point> awaitBlockHandlerEnd(std::size_t nth, Millis timeout)
+        {
+            std::unique_lock<std::mutex> lock {m_routes->mutex};
+            if (nth == 0 || !m_routes->cv.wait_for(lock, timeout, [&] { return m_routes->blockEnds.size() >= nth; }))
+            {
+                return std::nullopt;
+            }
+            return m_routes->blockEnds[nth - 1];
         }
 
         /**
@@ -855,6 +1088,10 @@ namespace remoted::test::wire
             {
                 forGood ? m_inventorySync->shutdown() : m_inventorySync->releaseAll();
             }
+            if (m_authd)
+            {
+                forGood ? m_authd->shutdown() : m_authd->releaseAll();
+            }
         }
 
     private:
@@ -901,6 +1138,20 @@ namespace remoted::test::wire
             std::filesystem::create_directories(m_root + "/run");
             std::ofstream resource {downloadResourcePath(), std::ios::binary};
             resource << downloadResourceContent();
+            // Forced deviation: authd.pass and the enrollment token store (the facade reads
+            // /etc/wazuh-manager/authd.pass and /etc/wazuh-manager/enrollment_tokens.json).
+            m_authdPasswordPath = m_root + "/authd.pass";
+            m_tokenStorePath = m_root + "/enrollment_tokens.json";
+            if (m_enrollmentFiles.authdPassword)
+            {
+                std::ofstream file {m_authdPasswordPath, std::ios::binary};
+                file << *m_enrollmentFiles.authdPassword;
+            }
+            if (m_enrollmentFiles.tokenStore)
+            {
+                std::ofstream file {m_tokenStorePath, std::ios::binary};
+                file << *m_enrollmentFiles.tokenStore;
+            }
         }
 
         void startServices()
@@ -912,6 +1163,7 @@ namespace remoted::test::wire
             m_wdbSocket = m_root + "/wdb.sock";
             m_taskSocket = m_root + "/task.sock";
             m_vdSocket = m_root + "/vd.sock";
+            m_authdSocket = m_root + "/auth.sock";
 
             // Scripted, fixed answers: engine 200; inventory sync 200 {}.
             m_engine = std::make_unique<FakeHttpService>(m_engineSocket,
@@ -950,13 +1202,18 @@ namespace remoted::test::wire
                     }
                     response = wazuh::uds_http::HttpResponse::json(200, "{}");
                 });
+            // Grants every name it has no script for.
+            m_authd = std::make_unique<FakeAuthdServer>(m_authdSocket);
         }
 
-        /// The facade's startHttpServer(), piece by piece, minus /cacerts and /enroll.
+        /// The facade's startHttpServer(), piece by piece.
         ///
-        /// Not copied, and nothing on the wire depends on them: the facade's registerKeystoreDiagnostics
-        /// (pull metrics and log lines about the keystore's health) and the warnIf... checks of each
-        /// endpoint's budget against the request deadline (log lines only).
+        /// Not copied, and nothing on the wire depends on them: the facade's registerKeystoreDiagnostics,
+        /// registerPasswordKeySourceDiagnostics, registerTokenKeySourceDiagnostics,
+        /// registerAuthdQueueDiagnostics and registerRateLimitDiagnostics (pull metrics, /status
+        /// reachability and log lines; the lock the facade takes around its rate limiters only guards
+        /// those pulls), and the warnIf... checks of each endpoint's budget against the request
+        /// deadline (log lines only).
         void wire()
         {
             m_httpConfig = remoted::http::buildHttpServerConfig(m_config);
@@ -1007,7 +1264,9 @@ namespace remoted::test::wire
             const auto statefulBodyDecoder = std::make_shared<const remoted::decoding::BodyDecoder>(
                 *m_server, m_config.http_content_encoding_enabled, agentByteShare);
 
-            // /enroll's own decoder belongs with /enroll (not wired here).
+            // /enroll's own decoder, capped by the endpoint's own constant.
+            const auto enrollBodyDecoder = std::make_shared<const remoted::decoding::BodyDecoder>(
+                *m_server, m_config.http_content_encoding_enabled, remoted::enrollment::kMaxEnrollBodySize);
 
             const auto maxDeferred = m_config.max_deferred_requests > 0
                                          ? static_cast<std::size_t>(m_config.max_deferred_requests)
@@ -1035,7 +1294,52 @@ namespace remoted::test::wire
                 { responder->send(remoted::http::HttpResponse::json(200, R"({"status":"ok","module":"remoted"})")); },
                 /*countAgainstBudget=*/false);
 
-            // GET /cacerts: added by its scenarios.
+            // Unlike the facade, the rate limiters are built without its diagnostics mutex: nothing reads
+            // them from another thread here. No effect on the wire.
+            m_cacertsRateLimiter = std::make_shared<remoted::http::EndpointRateLimiter>(
+                remoted::endpoints::ratelimit::buildCacertsSettings(m_config));
+
+            auto deliverCaRecordEvents = [caSourceHandle = m_caSourceHandle,
+                                          caMailboxHandle = m_caMailboxHandle,
+                                          emit = caRecordEmitter(cacertsRecordLogFn())]
+            {
+                const auto& mailbox = *caMailboxHandle;
+                if (!mailbox)
+                {
+                    return;
+                }
+                if (const auto& source = *caSourceHandle)
+                {
+                    remoted::http::deliverAndPersistRecordEvents(*source, *mailbox, emit);
+                }
+                else
+                {
+                    mailbox->deliver(emit);
+                }
+            };
+
+            m_server->addRoute(
+                remoted::http::Method::Get,
+                "/cacerts",
+                remoted::endpoints::ratelimit::wrap(remoted::endpoints::cacerts::makeHandler(
+                                                        [weak = std::weak_ptr<remoted::http::IHttpServer>(
+                                                             m_server)]() -> remoted::http::CaCertificateSnapshot
+                                                        {
+                                                            if (const auto server = weak.lock())
+                                                            {
+                                                                return server->caCertificateSnapshot();
+                                                            }
+                                                            return {};
+                                                        },
+                                                        m_cacertsMetrics,
+                                                        &m_cacertsHttpMetrics,
+                                                        std::move(deliverCaRecordEvents)),
+                                                    m_cacertsRateLimiter,
+                                                    &remoted::endpoints::cacerts::rateLimitedResponse,
+                                                    m_cacertsMetrics.rateLimited,
+                                                    &m_cacertsHttpMetrics,
+                                                    "GET /cacerts"),
+                /*countAgainstBudget=*/false);
 
             m_gateway->addAuthenticatedRoute(
                 *m_server,
@@ -1154,7 +1458,86 @@ namespace remoted::test::wire
                                              "/scan/vd",
                                              remoted::endpoints::scanvd::makeHandler(*m_scanVdHandler));
 
-            // POST /enroll: added by its scenarios.
+            // Unlike the facade, none of the key sources nor the authd client is registered for diagnostics
+            // (the admin server's /status and its pull metrics). No effect on the wire.
+            const auto enrollConfig = remoted::enrollment::buildEnrollmentConfig(m_config);
+
+            std::shared_ptr<remoted::auth::PasswordKeySource> enrollPasswordKeySource;
+            if (enrollConfig.enrollmentEnabled && enrollConfig.usePassword)
+            {
+                // Forced deviation: authd.pass's path (PasswordKeySource::kDefaultPath in the facade).
+                enrollPasswordKeySource = std::make_shared<remoted::auth::PasswordKeySource>(
+                    m_authdPasswordPath, enrollConfig.passwordRefreshIntervalSec, enrollConfig.isWorkerNode);
+            }
+
+            std::shared_ptr<remoted::auth::TokenKeySource> enrollTokenKeySource;
+            if (enrollConfig.enrollmentEnabled)
+            {
+                // Forced deviation: the token store's path (TokenKeySource::kDefaultPath in the facade).
+                enrollTokenKeySource = std::make_shared<remoted::auth::TokenKeySource>(
+                    m_tokenStorePath, enrollConfig.passwordRefreshIntervalSec, enrollConfig.isWorkerNode);
+            }
+
+            m_enrollmentAuthenticator = std::make_unique<remoted::enrollment::EnrollmentAuthenticator>(
+                remoted::enrollment::EnrollmentAuthConfig {
+                    enrollConfig.usePassword, enrollConfig.timePolicy, enrollConfig.maxBodySize},
+                enrollPasswordKeySource,
+                enrollTokenKeySource);
+
+            // Taken from the HTTP configuration already resolved, where the facade reads its own copy of
+            // it: the same request timeout, no effect on the wire.
+            const auto resolvedHttpRequestTimeoutMs =
+                static_cast<std::uint32_t>(static_cast<long long>(m_httpConfig.requestTimeoutSec) * 1000);
+            m_authdClient = std::make_shared<remoted::enrollment::AuthdClient>(
+                m_authdSocket, // Forced deviation: authd's socket (AuthdClient::kDefaultSocketPath in the facade).
+                m_config.worker_node,
+                enrollConfig.authdConnectTimeoutMs,
+                enrollConfig.authdResponseTimeoutMs,
+                enrollConfig.authdMaxQueueSize,
+                enrollConfig.authdWorkerThreads,
+                resolvedHttpRequestTimeoutMs);
+
+            m_enrollRateLimiter = std::make_shared<remoted::http::EndpointRateLimiter>(
+                remoted::endpoints::ratelimit::buildEnrollSettings(m_config));
+            m_enrollUnverifiedRateLimiter = std::make_shared<remoted::http::EndpointRateLimiter>(
+                remoted::endpoints::ratelimit::buildEnrollSettings(m_config));
+
+            const auto admissionThrough = [](std::shared_ptr<const remoted::endpoints::ratelimit::Gate> gate)
+                -> remoted::enrollment::RateGates::Admission
+            {
+                if (!gate->enabled())
+                {
+                    return nullptr;
+                }
+                return [gate = std::move(gate)](remoted::http::IHttpResponder& responder)
+                {
+                    return gate->admit(responder);
+                };
+            };
+
+            remoted::enrollment::RateGates enrollRateGates;
+            enrollRateGates.verified = admissionThrough(
+                std::make_shared<const remoted::endpoints::ratelimit::Gate>(m_enrollRateLimiter,
+                                                                            &remoted::enrollment::rateLimitedResponse,
+                                                                            m_enrollmentMetrics.rateLimited,
+                                                                            &m_enrollHttpMetrics,
+                                                                            "POST /enroll (verified credential)"));
+            enrollRateGates.unverified = admissionThrough(std::make_shared<const remoted::endpoints::ratelimit::Gate>(
+                m_enrollUnverifiedRateLimiter,
+                &remoted::enrollment::rateLimitedResponse,
+                m_enrollmentMetrics.rateLimited,
+                &m_enrollHttpMetrics,
+                "POST /enroll (unverified: re-enrollment, no credential or spent token)"));
+
+            m_server->addRoute(remoted::http::Method::Post,
+                               "/enroll",
+                               remoted::enrollment::makeHandler(*m_enrollmentAuthenticator,
+                                                                *m_authdClient,
+                                                                enrollConfig,
+                                                                m_enrollmentMetrics,
+                                                                enrollBodyDecoder,
+                                                                m_enrollHttpMetrics,
+                                                                std::move(enrollRateGates)));
 
             // The control routes only on a loopback listener: a sub-row that binds a wider address
             // (the dual-stack one) gets the facade's routes alone.
@@ -1221,6 +1604,13 @@ namespace remoted::test::wire
                             --state->blocked;
                         }
                         responder->send(ordinalResponse(ordinal));
+                        // Taken on the worker, as the handler ends: the instant the worker is free again.
+                        const auto finished = SteadyClock::now();
+                        {
+                            std::lock_guard<std::mutex> lock {state->mutex};
+                            state->blockEnds.push_back(finished);
+                        }
+                        state->cv.notify_all();
                     },
                     /*countAgainstBudget=*/false);
 
@@ -1261,6 +1651,7 @@ namespace remoted::test::wire
             }
             m_controlHandler.reset();
             m_scanVdHandler.reset();
+            m_enrollmentAuthenticator.reset();
             if (m_downstreamClient)
             {
                 m_downstreamClient->stop();
@@ -1269,11 +1660,19 @@ namespace remoted::test::wire
             {
                 m_vdHttpClient->stop();
             }
+            if (m_authdClient)
+            {
+                m_authdClient->stop();
+            }
             m_forwarder.reset();
             m_downstreamClient.reset();
             m_vdHttpClient.reset();
             m_deferredLimiter.reset();
+            m_authdClient.reset();
             m_wpkAuthorizer.reset();
+            m_enrollRateLimiter.reset();
+            m_enrollUnverifiedRateLimiter.reset();
+            m_cacertsRateLimiter.reset();
             if (m_server)
             {
                 m_server->stop();
@@ -1285,7 +1684,11 @@ namespace remoted::test::wire
 
         BackendProfile m_profile;
         remoted_module_config_t m_config;
+        EnrollmentFiles m_enrollmentFiles;
         std::string m_root;
+        std::string m_authdPasswordPath;
+        std::string m_tokenStorePath;
+        std::string m_authdSocket;
         std::string m_clientKeysPath;
         std::string m_engineSocket;
         std::string m_inventorySocket;
@@ -1304,6 +1707,7 @@ namespace remoted::test::wire
         std::unique_ptr<FakeUdsServer> m_wdbServer;
         std::unique_ptr<FakeTaskServer> m_taskServer;
         std::unique_ptr<FakeVdServer> m_vdServer;
+        std::unique_ptr<FakeAuthdServer> m_authd;
 
         // Metrics, as the facade's members, for the pieces wired here.
         std::shared_ptr<wazuh::metrics::IManager> m_metricsManager {std::make_shared<wazuh::metrics::Manager>()};
@@ -1321,6 +1725,14 @@ namespace remoted::test::wire
             remoted::metrics::makeEndpointHttpMetrics(*m_metricsManager, "stats", /*withLatency=*/false)};
         remoted::metrics::EndpointHttpMetrics m_configHttpMetrics {
             remoted::metrics::makeEndpointHttpMetrics(*m_metricsManager, "config", /*withLatency=*/false)};
+        remoted::enrollment::EnrollmentMetrics m_enrollmentMetrics {
+            remoted::enrollment::makeEnrollmentMetrics(*m_metricsManager)};
+        remoted::endpoints::cacerts::CacertsMetrics m_cacertsMetrics {
+            remoted::endpoints::cacerts::makeCacertsMetrics(*m_metricsManager)};
+        remoted::metrics::EndpointHttpMetrics m_enrollHttpMetrics {
+            remoted::metrics::makeEndpointHttpMetrics(*m_metricsManager, "enroll", /*withLatency=*/true)};
+        remoted::metrics::EndpointHttpMetrics m_cacertsHttpMetrics {
+            remoted::metrics::makeEndpointHttpMetrics(*m_metricsManager, "cacerts", /*withLatency=*/false, "GET")};
 
         std::shared_ptr<TestRouteState> m_routes {std::make_shared<TestRouteState>()};
         std::shared_ptr<std::shared_ptr<remoted::http::CaCertificateSource>> m_caSourceHandle;
@@ -1344,6 +1756,11 @@ namespace remoted::test::wire
         std::shared_ptr<remoted::downstream::AsioUdsHttpClient> m_vdHttpClient;
         std::unique_ptr<remoted::control::ControlHandler> m_controlHandler;
         std::unique_ptr<remoted::scanvd::ScanVdHandlerImpl> m_scanVdHandler;
+        std::unique_ptr<remoted::enrollment::EnrollmentAuthenticator> m_enrollmentAuthenticator;
+        std::shared_ptr<remoted::enrollment::AuthdClient> m_authdClient;
+        std::shared_ptr<remoted::http::EndpointRateLimiter> m_enrollRateLimiter;
+        std::shared_ptr<remoted::http::EndpointRateLimiter> m_enrollUnverifiedRateLimiter;
+        std::shared_ptr<remoted::http::EndpointRateLimiter> m_cacertsRateLimiter;
     };
 
 } // namespace remoted::test::wire

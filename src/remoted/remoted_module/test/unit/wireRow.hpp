@@ -145,6 +145,10 @@ namespace remoted::test::wire
         /// For a sub-row that names the service it forwards to: what that service received while the
         /// sub-row ran, in arrival order.
         std::optional<std::vector<ForwardedRequest>> forwarded;
+        /// For a sub-row that spreads its requests over several connections: one observation per
+        /// connection, in the order they were opened (each with its own responses, unread bytes, ALPN
+        /// and end cause). This observation keeps what the sub-row saw as a whole.
+        std::vector<Observation> connections;
 
         bool reached(const std::string& name) const
         {
@@ -315,9 +319,6 @@ namespace remoted::test::wire
         std::optional<std::size_t> requestTimeoutSec;
         /// A cut probe or a sub-row with input in transit: the length of its last write and its tail.
         std::optional<std::pair<std::size_t, std::string>> lastOctets;
-        /// A cut probe: the end must come within 1 s of the request, well before the client's 5 s, never from a clock
-        /// of the server.
-        bool endsBeforeTheClientDeadline {false};
         std::optional<int> readAlert; ///< The alert the client received, when the row names one.
         std::optional<DeadlineMarks> deadlineWindow;
         std::optional<StreamedBody> streamed;

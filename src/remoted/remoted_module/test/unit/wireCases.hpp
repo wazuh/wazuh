@@ -87,6 +87,37 @@ namespace remoted::test::wire
         return profile;
     }
 
+    /**
+     * @brief The one list of backend profiles: both suites are instantiated from it
+     *        (INSTANTIATE_TEST_SUITE_P(Backend, ..., ValuesIn(backendParams()))) and the manifest's
+     *        parametrized names are generated from its names. A backend joins the matrix here.
+     */
+    inline const std::vector<BackendProfile>& backendProfiles()
+    {
+        static const std::vector<BackendProfile> profiles {restinioProfile()};
+        return profiles;
+    }
+
+    inline std::vector<BackendParam> backendParams()
+    {
+        std::vector<BackendParam> params;
+        for (const auto& profile : backendProfiles())
+        {
+            params.push_back({profile});
+        }
+        return params;
+    }
+
+    inline std::vector<std::string> profileNames()
+    {
+        std::vector<std::string> names;
+        for (const auto& profile : backendProfiles())
+        {
+            names.push_back(profile.name);
+        }
+        return names;
+    }
+
     /// How the reader looks at persistence after a Response.
     enum class PersistenceMode
     {
@@ -257,6 +288,8 @@ namespace remoted::test::wire
         bool freshHarness {false};
         /// Set for a sub-row whose request must reach a service: what that service must receive.
         std::optional<ExpectedForward> forwards;
+        /// What /enroll's password and token sources find on disk when the sub-row's harness starts.
+        EnrollmentFiles enrollmentFiles;
     };
 
     struct WireCase;
@@ -475,13 +508,91 @@ namespace remoted::test::wire
             }
             observation.forwarded = std::move(forwarded);
         }
+
+        /**
+         * @brief A sub-row whose request is generated and whose connection is open (TLS handshake done),
+         *        with nothing written yet. When it is not ready, its observation is already final (a
+         *        generation failure, or a connection that did not complete).
+         */
+        struct OpenedSubrow
+        {
+            Observation observation;
+            std::unique_ptr<WireTlsClient> client;
+            std::vector<std::string> pieces;
+            SteadyClock::time_point started {};
+            std::size_t forwardedBefore {0};
+            bool ready {false};
+        };
+
+        /// Generates @p row's request and opens its connection to @p port; @p observation carries what the
+        /// caller noted so far, @p started the instant the sub-row began.
+        inline OpenedSubrow
+        openOn(std::uint16_t port, const Subrow& row, Observation observation, SteadyClock::time_point started)
+        {
+            OpenedSubrow opened;
+            opened.started = started;
+            try
+            {
+                opened.pieces = row.request();
+            }
+            catch (const std::exception& e)
+            {
+                observation.failure = std::string("generation: ") + e.what();
+                opened.observation = std::move(observation);
+                return opened;
+            }
+            opened.client = std::make_unique<WireTlsClient>(port, clientOptions(row.client));
+            observation.mark("before.handshake");
+            if (!opened.client->connect())
+            {
+                observation.kind = opened.client->endCause() == EndCause::HandshakeFailed || opened.client->ended()
+                                       ? OutcomeKind::TransportEnd
+                                       : OutcomeKind::Failure;
+                if (observation.kind == OutcomeKind::Failure)
+                {
+                    observation.failure = "connect: " + opened.client->readSide().describe();
+                }
+                finish(observation, *opened.client, started);
+                opened.observation = std::move(observation);
+                return opened;
+            }
+            observation.milestones.push_back({"tls.handshake", opened.client->handshakeDoneAt()});
+            opened.observation = std::move(observation);
+            opened.ready = true;
+            return opened;
+        }
+
+        /// On a ready @p opened: writes the request, reads its responses, probes persistence as @p mode
+        /// says and records how the transport ended.
+        inline void exchange(OpenedSubrow& opened, const Subrow& row, PersistenceMode mode)
+        {
+            auto& observation = opened.observation;
+            auto& client = *opened.client;
+            const auto sentAt = WallClock::now();
+            sendRequest(observation, client, opened.pieces);
+
+            observation.kind = OutcomeKind::Response;
+            for (std::size_t i = 0; i < row.responses; ++i)
+            {
+                if (!readOne(observation, client, row.window, sentAt))
+                {
+                    break;
+                }
+            }
+            if (observation.kind == OutcomeKind::Response && observation.responses.size() == row.responses &&
+                observation.failure.empty())
+            {
+                probePersistence(observation, client, mode, row.followUp);
+            }
+            finish(observation, client, opened.started);
+        }
     } // namespace detail
 
     /**
-     * @brief Runs one sub-row on an already started harness: a fresh connection, its writes, its
-     *        responses and the persistence probe. Asserts nothing.
+     * @brief The first half of runSubrow(): the sub-row's precondition and prepare step, its request
+     *        generated and its connection open, nothing written. completeSubrow() does the rest.
      */
-    inline Observation runSubrow(AgentListenerHarness& harness, const Subrow& row, PersistenceMode mode)
+    inline detail::OpenedSubrow openSubrow(AgentListenerHarness& harness, const Subrow& row)
     {
         Observation observation;
         observation.id = row.id;
@@ -494,65 +605,46 @@ namespace remoted::test::wire
             if (!observation.failure.empty())
             {
                 observation.failure = "precondition (" + row.precondition + "): " + observation.failure;
-                return observation;
+                detail::OpenedSubrow opened;
+                opened.observation = std::move(observation);
+                return opened;
             }
         }
         if (row.prepare)
         {
             row.prepare(harness);
         }
-
-        std::vector<std::string> pieces;
-        try
-        {
-            pieces = row.request();
-        }
-        catch (const std::exception& e)
-        {
-            observation.failure = std::string("generation: ") + e.what();
-            return observation;
-        }
-
         const auto forwardedBefore =
             row.forwards ? detail::serviceOf(harness, row.forwards->service).requests().size() : std::size_t {0};
-        WireTlsClient client {harness.port(), detail::clientOptions(row.client)};
-        observation.mark("before.handshake");
-        if (!client.connect())
-        {
-            observation.kind = client.endCause() == EndCause::HandshakeFailed || client.ended()
-                                   ? OutcomeKind::TransportEnd
-                                   : OutcomeKind::Failure;
-            if (observation.kind == OutcomeKind::Failure)
-            {
-                observation.failure = "connect: " + client.readSide().describe();
-            }
-            detail::finish(observation, client, started);
-            return observation;
-        }
-        observation.milestones.push_back({"tls.handshake", client.handshakeDoneAt()});
+        auto opened = detail::openOn(harness.port(), row, std::move(observation), started);
+        opened.forwardedBefore = forwardedBefore;
+        return opened;
+    }
 
-        const auto sentAt = WallClock::now();
-        detail::sendRequest(observation, client, pieces);
-
-        observation.kind = OutcomeKind::Response;
-        for (std::size_t i = 0; i < row.responses; ++i)
+    /// The second half of runSubrow(): on a ready @p opened, the exchange and what the forwarded-to
+    /// service received; otherwise the observation as it is.
+    inline Observation
+    completeSubrow(AgentListenerHarness& harness, const Subrow& row, PersistenceMode mode, detail::OpenedSubrow opened)
+    {
+        if (!opened.ready)
         {
-            if (!detail::readOne(observation, client, row.window, sentAt))
-            {
-                break;
-            }
+            return std::move(opened.observation);
         }
-        if (observation.kind == OutcomeKind::Response && observation.responses.size() == row.responses &&
-            observation.failure.empty())
-        {
-            detail::probePersistence(observation, client, mode, row.followUp);
-        }
-        detail::finish(observation, client, started);
+        detail::exchange(opened, row, mode);
         if (row.forwards)
         {
-            detail::noteForwarded(observation, harness, row.forwards->service, forwardedBefore);
+            detail::noteForwarded(opened.observation, harness, row.forwards->service, opened.forwardedBefore);
         }
-        return observation;
+        return std::move(opened.observation);
+    }
+
+    /**
+     * @brief Runs one sub-row on an already started harness: a fresh connection, its writes, its
+     *        responses and the persistence probe. Asserts nothing.
+     */
+    inline Observation runSubrow(AgentListenerHarness& harness, const Subrow& row, PersistenceMode mode)
+    {
+        return completeSubrow(harness, row, mode, openSubrow(harness, row));
     }
 
     namespace detail
@@ -567,13 +659,16 @@ namespace remoted::test::wire
             return config;
         }
 
-        /// A started harness for @p config, or the reason it could not start.
-        inline std::unique_ptr<AgentListenerHarness>
-        startHarness(const BackendProfile& profile, const remoted_module_config_t& config, std::string& error)
+        /// A started harness for @p config (and the enrollment files @p files), or the reason it could
+        /// not start.
+        inline std::unique_ptr<AgentListenerHarness> startHarness(const BackendProfile& profile,
+                                                                  const remoted_module_config_t& config,
+                                                                  std::string& error,
+                                                                  const EnrollmentFiles& files = {})
         {
             try
             {
-                auto harness = std::make_unique<AgentListenerHarness>(profile, config);
+                auto harness = std::make_unique<AgentListenerHarness>(profile, config, files);
                 error = harness->start();
                 if (!error.empty())
                 {
@@ -586,6 +681,11 @@ namespace remoted::test::wire
                 error = e.what();
                 return nullptr;
             }
+        }
+
+        inline bool sameFiles(const EnrollmentFiles& a, const EnrollmentFiles& b)
+        {
+            return a.authdPassword == b.authdPassword && a.tokenStore == b.tokenStore;
         }
 
         inline Observation failed(const std::string& id, const std::string& why)
@@ -601,7 +701,7 @@ namespace remoted::test::wire
     inline Observation observeSubrow(const BackendProfile& profile, const Subrow& row, PersistenceMode mode)
     {
         std::string error;
-        auto harness = detail::startHarness(profile, detail::configFor(row), error);
+        auto harness = detail::startHarness(profile, detail::configFor(row), error, row.enrollmentFiles);
         if (!harness)
         {
             return detail::failed(row.id, "harness: " + error);
@@ -615,8 +715,9 @@ namespace remoted::test::wire
 
     /**
      * @brief Plain sub-rows, each on a fresh connection; consecutive sub-rows whose module
-     *        configuration is the same byte for byte share one started harness (a harness costs about a
-     *        second to stop), any other one -- or one marked freshHarness -- gets its own. Asserts nothing.
+     *        configuration is the same byte for byte, with the same enrollment files, share one started
+     *        harness (a harness costs about a second to stop), any other one -- or one marked
+     *        freshHarness -- gets its own. Asserts nothing.
      */
     inline std::vector<Observation> runSharingHarness(const BackendProfile& profile,
                                                       const std::vector<Subrow>& rows,
@@ -627,19 +728,22 @@ namespace remoted::test::wire
         std::unique_ptr<AgentListenerHarness> harness;
         std::unique_ptr<ReleaseGuard> guard;
         remoted_module_config_t current {};
+        EnrollmentFiles currentFiles;
         std::string error;
         for (const auto& row : rows)
         {
             const auto config = detail::configFor(row);
-            if (!harness || row.freshHarness || std::memcmp(&config, &current, sizeof(config)) != 0)
+            if (!harness || row.freshHarness || std::memcmp(&config, &current, sizeof(config)) != 0 ||
+                !detail::sameFiles(row.enrollmentFiles, currentFiles))
             {
                 guard.reset();
                 harness.reset();
-                harness = detail::startHarness(profile, config, error);
+                harness = detail::startHarness(profile, config, error, row.enrollmentFiles);
                 if (harness)
                 {
                     guard = harness->releaseOnExit();
                     current = config;
+                    currentFiles = row.enrollmentFiles;
                 }
             }
             if (!harness)
@@ -1036,12 +1140,16 @@ namespace remoted::test::wire
             config.max_inflight_bytes = static_cast<long long>(68 * KiB);
         }
 
-        /// Holds a 64 KiB request in /test/budget; false when it was not held in time.
+        /// Holds a 64 KiB request in /test/budget (with @p headers); null when it was not held in time.
         inline std::unique_ptr<WireTlsClient>
-        holdBudget(AgentListenerHarness& harness, std::size_t bodySize, Observation& note)
+        holdBudget(AgentListenerHarness& harness, std::size_t bodySize, Observation& note, Headers headers = {})
         {
-            auto holder =
-                openAndWrite(harness, post(std::string(kBudgetRoute) + "?ordinal=1", {}, std::string(bodySize, 'b')));
+            // The hold takes the whole budget, and the reservation of a request already answered is
+            // returned after its response has been written: wait for it before sending the hold.
+            harness.awaitCountedRequestsInFlight(0, Millis {3000});
+            auto holder = openAndWrite(
+                harness,
+                post(std::string(kBudgetRoute) + "?ordinal=1", std::move(headers), std::string(bodySize, 'b')));
             if (holder && harness.awaitHeld(TestRoute::Budget, 1, Millis {5000}))
             {
                 note.mark("budget.held");
@@ -1079,8 +1187,11 @@ namespace remoted::test::wire
             std::vector<Observation> out;
             out.push_back(runSubrow(*harness, wireCase.subrow("T5.control_no_hold"), modeOf("T5.control_no_hold")));
 
+            // The holder carries an Authorization field no route interprets: what it holds is counted
+            // against the budget whatever the request bears.
             Observation holdNote;
-            const auto holder = holdBudget(*harness, 64 * KiB, holdNote);
+            const auto holder =
+                holdBudget(*harness, 64 * KiB, holdNote, {{"Authorization", "Inert wire-budget-holder"}});
             for (const auto* id : {"T5.budget_503", "T5.exempt_probe"})
             {
                 if (!holder)
@@ -1131,12 +1242,26 @@ namespace remoted::test::wire
                     return observation;
                 }
                 observation.milestones.push_back({"tls.handshake", client.handshakeDoneAt()});
-                // Every piece but the last goes first; the last completes the request (fourth sub-row).
+                // Every piece but the last goes first; the last completes the request. Split in more than
+                // one piece, the request waits before its last one through a window of silence (longer than
+                // the request deadline, shorter than the read deadline), and must then reach the deferring
+                // route: the request deadline is measured from that last octet.
+                const bool split = pieces.size() > 1;
                 bool whole = true;
                 for (std::size_t i = 0; i < pieces.size(); ++i)
                 {
                     if (i + 1 == pieces.size())
                     {
+                        if (split && !detail::expectSilence(observation,
+                                                            client,
+                                                            Millis {2500},
+                                                            "silence",
+                                                            "bytes arrived or the transport ended before the "
+                                                            "final piece was sent"))
+                        {
+                            detail::finish(observation, client, started);
+                            return observation;
+                        }
                         observation.mark("before.final.piece");
                     }
                     observation.requestBytes += pieces[i].size();
@@ -1149,6 +1274,16 @@ namespace remoted::test::wire
                 if (whole && client.writeSide().bytes == observation.requestBytes)
                 {
                     observation.mark("request.sent");
+                }
+                if (split)
+                {
+                    if (!harness->awaitHeld(TestRoute::Hold, 1, Millis {5000}))
+                    {
+                        observation.failure = "the request never reached the deferring route";
+                        detail::finish(observation, client, started);
+                        return observation;
+                    }
+                    observation.mark("route.held");
                 }
                 const auto outcome = client.readResponse(Millis {6000});
                 observation.kind = outcome.status == ReadStatus::TransportEnd ? OutcomeKind::TransportEnd
@@ -1429,7 +1564,13 @@ namespace remoted::test::wire
             return {observation};
         }
 
-        /// T18: one worker, busy; 16 requests for the pool on 16 connections that stay connected.
+        /**
+         * @brief T18: one worker, busy; 16 requests for the pool on 16 connections that stay connected.
+         *
+         * One observation per connection goes to `connections` (its response, unread bytes, ALPN and end
+         * cause), each compared by assertFrozen() on its own; the sub-row's observation keeps the
+         * sequence's milestones and, without a bound, every connection's response in connection order.
+         */
         inline std::vector<Observation> t18(const BackendProfile& profile, const WireCase& wireCase, const ModeOf&)
         {
             const auto& row = wireCase.subrows.front();
@@ -1467,9 +1608,20 @@ namespace remoted::test::wire
                 clients.push_back(std::move(client));
             }
             observation.mark("requests.sent");
-            const auto served = [](std::size_t index)
+            std::vector<Observation> connections(clients.size());
+            for (std::size_t i = 0; i < connections.size(); ++i)
             {
-                return "{\"ordinal\":" + std::to_string(index + 1) + "}";
+                connections[i].id = row.id;
+                connections[i].kind = OutcomeKind::Response;
+            }
+            const auto finishAll = [&]
+            {
+                for (std::size_t i = 0; i < clients.size(); ++i)
+                {
+                    detail::finish(connections[i], *clients[i], started);
+                }
+                detail::finish(observation, *clients.front(), started);
+                observation.connections = std::move(connections);
             };
 
             const auto bound = profile.workerQueueBound(config);
@@ -1485,7 +1637,7 @@ namespace remoted::test::wire
                 if (!silent)
                 {
                     observation.failure = "silence.while.blocked: bytes arrived while the worker was blocked";
-                    detail::finish(observation, *clients.front(), started);
+                    finishAll();
                     return {observation};
                 }
                 // The silence above is checked connection by connection; what closes the gap between
@@ -1495,27 +1647,43 @@ namespace remoted::test::wire
                 {
                     observation.failure = "pool.entered.before.release: " + std::to_string(early) +
                                           " /test/pool handler(s) ran while the worker was blocked";
-                    detail::finish(observation, *clients.front(), started);
+                    finishAll();
                     return {observation};
                 }
                 observation.mark("silence.while.blocked");
                 observation.kind = OutcomeKind::Response;
-                for (auto& client : clients)
+                for (std::size_t i = 0; i < clients.size(); ++i)
                 {
-                    if (!detail::readOne(observation, *client, Millis {5000}, sentAt))
+                    auto& connection = connections[i];
+                    if (!detail::readOne(connection, *clients[i], Millis {5000}, sentAt))
                     {
+                        // As readOne() judges a single connection: an end before any response is an
+                        // outcome, anything else a failure naming the connection.
+                        if (observation.responses.empty() && connection.kind == OutcomeKind::TransportEnd)
+                        {
+                            observation.kind = OutcomeKind::TransportEnd;
+                        }
+                        else
+                        {
+                            observation.failure = "connection " + std::to_string(i + 1) + ": " +
+                                                  toString(connection.kind) +
+                                                  (connection.failure.empty() ? "" : " " + connection.failure);
+                        }
                         break;
                     }
+                    observation.responses.push_back(connection.responses.back());
+                    observation.mark("response." + std::to_string(observation.responses.size() - 1));
                 }
             }
             else
             {
                 // With a bound q: the worker stays blocked until the refusals were read. Only the refusals,
                 // all alike, go to `responses`; how many were refused and served goes to the milestones
-                // (`refused=<n>`, `served=<m>`), and each served connection's ordinal is checked here,
-                // never which connection won. Written for a bounded backend; not run against the
-                // reference one. A refusal is a response with the status line and body of the frozen
-                // row the profile gives for this sub-row (its responses are the refusals).
+                // (`refused=<n>`, `served=<m>`) and each connection is marked `refused` or `served`, so
+                // assertFrozen() checks the counts across the connections, never which connection won.
+                // Written for a bounded backend; not run against the reference one. A refusal is a
+                // response with the status line and body of the frozen row the profile gives for this
+                // sub-row (its responses are the refusals).
                 std::optional<ExpectedResponse> refusal;
                 if (const auto it = profile.exceptions.find(row.id);
                     it != profile.exceptions.end() && !it->second.expected.expect.responses.empty())
@@ -1527,7 +1695,6 @@ namespace remoted::test::wire
                     return refusal && wire.statusLine == refusal->statusLine && wire.body == refusal->body;
                 };
                 observation.kind = OutcomeKind::Response;
-                std::vector<bool> refusedAt(clients.size(), false);
                 std::size_t refused = 0;
                 for (std::size_t i = 0; i < clients.size() && observation.failure.empty(); ++i)
                 {
@@ -1543,8 +1710,9 @@ namespace remoted::test::wire
                                               outcome.response->statusLine + " " + outcome.response->body;
                         break;
                     }
+                    connections[i].responses.push_back({*outcome.response, sentAt});
+                    connections[i].mark("refused");
                     observation.responses.push_back({*outcome.response, sentAt});
-                    refusedAt[i] = true;
                     ++refused;
                 }
                 observation.mark("refused=" + std::to_string(refused));
@@ -1556,23 +1724,23 @@ namespace remoted::test::wire
                 std::size_t servedCount = 0;
                 for (std::size_t i = 0; i < clients.size() && observation.failure.empty(); ++i)
                 {
-                    if (refusedAt[i])
+                    auto& connection = connections[i];
+                    if (connection.reached("refused"))
                     {
                         continue;
                     }
-                    const auto outcome = clients[i]->readResponse(Millis {5000});
-                    if (outcome.status != ReadStatus::Complete || outcome.response->body != served(i))
+                    if (!detail::readOne(connection, *clients[i], Millis {5000}, sentAt))
                     {
-                        observation.failure = "connection " + std::to_string(i + 1) + ": not served its ordinal (" +
-                                              toString(outcome.status) + " '" +
-                                              (outcome.response ? outcome.response->body : outcome.partial) + "')";
+                        observation.failure = "connection " + std::to_string(i + 1) + ": not served (" +
+                                              toString(connection.kind) + " " + connection.failure + ")";
                         break;
                     }
+                    connection.mark("served");
                     ++servedCount;
                 }
                 observation.mark("served=" + std::to_string(servedCount));
             }
-            detail::finish(observation, *clients.front(), started);
+            finishAll();
             return {observation};
         }
 
@@ -1587,40 +1755,25 @@ namespace remoted::test::wire
             };
         }
 
-        /// Holds a /stateless of agent A (ordinal @p ordinal) in the engine, the request re-sent on a new
-        /// connection while the answer is the slot's 503 (the slot of A's previous request is released
-        /// just after its response is handed over). Null when
-        /// it was never held.
+        /**
+         * @brief Holds a /stateless of agent A (ordinal @p ordinal) in the engine: once the per-agent
+         *        limiter has no slot taken (the slot of A's previous request is released just after its
+         *        response is handed over), one request, held by the engine within a deadline. Null when
+         *        it was never held.
+         */
         inline std::unique_ptr<WireTlsClient> holdAgentA(AgentListenerHarness& harness, long ordinal)
         {
             harness.engine().holdWhere(agentAHeld(ordinal));
-            const auto deadline = SteadyClock::now() + Millis {4000};
-            while (SteadyClock::now() < deadline)
+            if (!harness.awaitAgentSlotsReleased(Millis {3000}))
             {
-                auto holder = openAndWrite(harness, agentRequest(agentA(), "/stateless", statelessBody(ordinal)));
-                if (!holder)
-                {
-                    return nullptr;
-                }
-                // Two predicates with a deadline each, in turn: held by the engine, or answered.
-                while (SteadyClock::now() < deadline)
-                {
-                    if (harness.engine().awaitHeldCount(1, Millis {20}))
-                    {
-                        return holder;
-                    }
-                    const auto answer = holder->readResponse(Millis {20});
-                    if (answer.status == ReadStatus::Complete && isSlot503(*answer.response))
-                    {
-                        break; // the slot was not given back yet: once more, on a new connection
-                    }
-                    if (answer.status != ReadStatus::Timeout)
-                    {
-                        return nullptr;
-                    }
-                }
+                return nullptr;
             }
-            return nullptr;
+            auto holder = openAndWrite(harness, agentRequest(agentA(), "/stateless", statelessBody(ordinal)));
+            if (!holder || !harness.engine().awaitHeldCount(1, Millis {4000}))
+            {
+                return nullptr;
+            }
+            return holder;
         }
 
         /// G4: agent A at its cap of 1.
@@ -1957,16 +2110,15 @@ namespace remoted::test::wire
             else
             {
                 // Slot taken at the head (written for such a backend; not run against the reference one):
-                // prove the head of connection 1 was admitted -- a small probe of A outside the predicate,
-                // each attempt to its end, until the slot's 503 byte for byte -- then connection 2 is
-                // refused.
-                const auto& probe = wireCase.subrow("G11.probe_after_release");
+                // the head of connection 1 is admitted once the per-agent limiter counts a slot of A while
+                // connection 1, still without its body, is A's only request -- a read-only signal, polled
+                // against a deadline -- and only then is connection 2 sent, once: it must be refused.
                 const auto deadline = SteadyClock::now() + Millis {3000};
-                bool admitted = false;
+                bool admitted = harness->agentLimiter().openRequests(agentA().canonical) == 1;
                 while (!admitted && SteadyClock::now() < deadline)
                 {
-                    const auto attempt = runSubrow(*harness, probe, PersistenceMode::Skip);
-                    admitted = !attempt.responses.empty() && isSlot503(attempt.responses.front().wire);
+                    std::this_thread::yield();
+                    admitted = harness->agentLimiter().openRequests(agentA().canonical) == 1;
                 }
                 if (admitted)
                 {
@@ -2034,13 +2186,13 @@ namespace remoted::test::wire
             return r;
         }
 
-        /// The control of a cut probe: the same prefix one octet shorter, still valid: stays open.
+        /// The control of a cut probe: the same prefix one octet shorter, still valid: stays open through the same
+        /// reader window as its cut probe (the default), so a close the last octet did not cause shows on both.
         inline Subrow shorterRow(std::string id,
                                  std::function<std::string()> prefix,
                                  std::function<void(remoted_module_config_t&)> configure = {})
         {
             Subrow r = row(std::move(id), "the cut prefix one octet shorter", [prefix] { return one(prefix()); });
-            r.window = Millis {1000};
             r.configure = std::move(configure);
             r.milestones = {"before.handshake", "tls.handshake", "request.sent", "silence"};
             return r;
@@ -2049,6 +2201,27 @@ namespace remoted::test::wire
         inline void readTimeout10(remoted_module_config_t& config)
         {
             config.http_read_timeout = 10;
+        }
+
+        /**
+         * @brief The head alone of a request declaring a body one byte over maxBodySize (64 KiB), the body
+         *        never sent: nothing is left in transit, so the end is the profile's close without a
+         *        response. The reader's 5 s window, half the 10 s read deadline, is what tells the rejection
+         *        of the declared length from the deadline: an end only the deadline would explain comes
+         *        after it, as a Silence.
+         */
+        inline Subrow headOnlyOverCap(std::string id, std::function<void(remoted_module_config_t&)> configure)
+        {
+            auto r = row(std::move(id),
+                         "GET / declaring Content-Length: 65537 (maxBodySize 64 KiB), the body never sent",
+                         [] { return one(renderRequest({"GET", "/", "HTTP/1.1", {}, "", "65537"})); });
+            r.configure = std::move(configure);
+            r.checkPrecondition = expectHttp([](const remoted::http::HttpServerConfig& c)
+                                             { return c.maxBodySize == 64 * KiB && c.readTimeoutSec == 10; },
+                                             "maxBodySize is not 64 KiB or readTimeoutSec is not 10");
+            r.window = Millis {5000};
+            r.milestones = {"before.handshake", "tls.handshake", "request.sent", "transport.end"};
+            return r;
         }
 
         inline std::vector<Subrow> t6Rows()
@@ -2210,6 +2383,7 @@ namespace remoted::test::wire
                 }
                 rows.push_back(std::move(r));
             }
+            rows.push_back(headOnlyOverCap("T6.body.65537.head_only", body64));
             return rows;
         }
 
@@ -2261,6 +2435,12 @@ namespace remoted::test::wire
                 r.milestones = {"before.handshake", "tls.handshake", "request.sent", "transport.end"};
                 rows.push_back(std::move(r));
             }
+            rows.push_back(headOnlyOverCap("T14.get_root_body_over_cap.head_only",
+                                           [](remoted_module_config_t& config)
+                                           {
+                                               readTimeout10(config);
+                                               config.http_max_body_size = static_cast<long>(64 * KiB);
+                                           }));
             const auto prefixed = [](remoted_module_config_t& config)
             {
                 std::snprintf(config.global_prefix, sizeof(config.global_prefix), "%s", "/wazuh-manager");
@@ -2391,8 +2571,30 @@ namespace remoted::test::wire
                 };
                 request.milestones = {
                     "before.handshake", "tls.handshake", "before.final.piece", "request.sent", "transport.end"};
-                cases.push_back(
-                    {"T7", suite, "ReadAndRequestDeadlinesCloseSilently", {idle, head, body, request}, &scripts::t7});
+                // The same request to the deferring route, its last octet held back for 2.5 s: the request
+                // deadline must be counted from that octet, not from the connection.
+                auto split = row("T7.request.split_final_octet",
+                                 "the request to the deferring route without its last octet, 2.5 s of silence, "
+                                 "then the last octet (requestTimeoutSec 1)",
+                                 []
+                                 {
+                                     const auto whole = get(std::string(kHoldRoute) + "?ordinal=1");
+                                     return std::vector<std::string> {whole.substr(0, whole.size() - 1),
+                                                                      whole.substr(whole.size() - 1)};
+                                 });
+                split.configure = request.configure;
+                split.milestones = {"before.handshake",
+                                    "tls.handshake",
+                                    "silence",
+                                    "before.final.piece",
+                                    "request.sent",
+                                    "route.held",
+                                    "transport.end"};
+                cases.push_back({"T7",
+                                 suite,
+                                 "ReadAndRequestDeadlinesCloseSilently",
+                                 {idle, head, body, request, split},
+                                 &scripts::t7});
             }
 
             cases.push_back({"T8",
@@ -2919,6 +3121,12 @@ namespace remoted::test::wire
                         // left by /download and always looks them up.
                         r.freshHarness = true;
                     }
+                    if (route.name == "scan_vd")
+                    {
+                        // A freshly started harness: /scan/vd inherits no feed offset cached by /control and
+                        // asks the vulnerability detector for it.
+                        r.freshHarness = true;
+                    }
                     r.milestones = {
                         "before.handshake", "tls.handshake", "request.sent", "response.0", "persistence.probe"};
                     rows.push_back(std::move(r));
@@ -3000,7 +3208,17 @@ namespace remoted::test::wire
         }
     } // namespace detail
 
-    /// The whole table: T1-T18, then G1-G11.
+    namespace detail
+    {
+        /// E1-E9 (POST /enroll) and C1-C4 (GET /cacerts): wireCasesEnroll.hpp.
+        inline std::vector<WireCase> enrollmentCases();
+        /// O1-O4 (outcomes): wireCasesOutcomes.hpp.
+        inline std::vector<WireCase> outcomeCases();
+        /// The sub-rows only the facade's checks need, each filed under its own case: wireCasesOutcomes.hpp.
+        inline void addFacadeRows(std::vector<WireCase>& table);
+    } // namespace detail
+
+    /// The whole table: T1-T18, then G1-G11, then E1-E9 and C1-C4, then O1-O4.
     inline const std::vector<WireCase>& wireCases()
     {
         static const std::vector<WireCase> table = []
@@ -3008,6 +3226,11 @@ namespace remoted::test::wire
             auto all = detail::transportCases();
             auto gateway = detail::gatewayCases();
             all.insert(all.end(), gateway.begin(), gateway.end());
+            auto enrollment = detail::enrollmentCases();
+            all.insert(all.end(), enrollment.begin(), enrollment.end());
+            auto outcomes = detail::outcomeCases();
+            all.insert(all.end(), outcomes.begin(), outcomes.end());
+            detail::addFacadeRows(all);
             return all;
         }();
         return table;
@@ -3060,9 +3283,94 @@ namespace remoted::test::wire
         return it == common.end() ? nullptr : &it->second;
     }
 
-    /// The frozen row @p f of @p observation: assertSubrow() first, then what the row adds.
-    inline void
-    assertFrozen(const BackendProfile& profile, const Subrow& row, const Observation& observation, const Frozen& f)
+    /**
+     * @brief One observation per connection (Observation::connections), each compared on its own: its one
+     *        response with the response comparator, no bytes after it, the ALPN and -- for a served one --
+     *        the end the row gives.
+     *
+     * Connection i, served, must carry the response @p served lists at i (the common frozen row's, which
+     * a profile's exception cannot reorder); a connection marked `refused` carries the refusal, the first
+     * response of @p f. When the sub-row counted refusals (a `refused=<n>` milestone) or any connection
+     * was refused, the counts across the connections must be its `refused=<n>` and `served=<m>`
+     * milestones, and add up to every connection.
+     */
+    inline void assertConnections(const BackendProfile& profile,
+                                  const Observation& observation,
+                                  const Frozen& f,
+                                  const Frozen& served)
+    {
+        const std::string where = "[" + profile.name + "] " + observation.id;
+        ASSERT_EQ(observation.connections.size(), served.expect.responses.size()) << where << " field=connections";
+        std::size_t refused = 0;
+        std::size_t servedCount = 0;
+        for (std::size_t i = 0; i < observation.connections.size(); ++i)
+        {
+            const auto& connection = observation.connections[i];
+            const auto at = where + " connection[" + std::to_string(i) + "]";
+            EXPECT_TRUE(connection.failure.empty()) << at << " field=harness: " << connection.failure;
+            EXPECT_EQ(std::string(toString(connection.kind)), "Response") << at << " field=outcome";
+            if (connection.responses.size() != 1)
+            {
+                ADD_FAILURE() << at << " field=responses: " << connection.responses.size() << ", expected 1\n"
+                              << connection.summary();
+                continue;
+            }
+            const bool isRefused = connection.reached("refused");
+            if (isRefused && f.expect.responses.empty())
+            {
+                ADD_FAILURE() << at << " field=refusal: the frozen row names no refusal";
+                continue;
+            }
+            detail::expectOneResponse(
+                at, connection.responses.front(), isRefused ? f.expect.responses.front() : served.expect.responses[i]);
+            EXPECT_TRUE(connection.unreadBytes.empty())
+                << at << " field=bytes after the response: '" << connection.unreadBytes << "'";
+            EXPECT_EQ(connection.alpn, f.alpn) << at << " field=alpn";
+            if (isRefused)
+            {
+                ++refused;
+                continue;
+            }
+            ++servedCount;
+            if (f.end == End::Open)
+            {
+                EXPECT_EQ(connection.endCause, EndCause::None)
+                    << at << " field=end-cause " << toString(connection.endCause);
+            }
+            else if (f.end == End::AfterResponse)
+            {
+                EXPECT_EQ(connection.endCause, profile.closeAfterResponse)
+                    << at << " field=end-cause " << toString(connection.endCause);
+            }
+        }
+        const bool counted =
+            std::any_of(observation.milestones.begin(),
+                        observation.milestones.end(),
+                        [](const Milestone& milestone) { return milestone.name.rfind("refused=", 0) == 0; });
+        if (refused > 0 || counted)
+        {
+            EXPECT_TRUE(observation.reached("refused=" + std::to_string(refused)))
+                << where << " field=refused: " << refused << " connection(s) refused, not the sub-row's count\n"
+                << observation.summary();
+            EXPECT_TRUE(observation.reached("served=" + std::to_string(servedCount)))
+                << where << " field=served: " << servedCount << " connection(s) served, not the sub-row's count\n"
+                << observation.summary();
+            EXPECT_EQ(refused + servedCount, observation.connections.size()) << where << " field=refused+served";
+        }
+    }
+
+    /**
+     * @brief The frozen row @p f of @p observation: assertSubrow() first, then what the row adds.
+     *
+     * @p common is the common frozen row of the sub-row when there is one (it lists the answers of a
+     * sub-row spread over several connections, connection by connection, even when @p f is a profile's
+     * exception).
+     */
+    inline void assertFrozen(const BackendProfile& profile,
+                             const Subrow& row,
+                             const Observation& observation,
+                             const Frozen& f,
+                             const Frozen* common = nullptr)
     {
         const std::string where = "[" + profile.name + "] " + observation.id;
         SCOPED_TRACE(row.id + ": " + row.input);
@@ -3199,21 +3507,10 @@ namespace remoted::test::wire
                 << where << " field=last-octets tail (" << row.cut << ")";
         }
 
-        // A cut probe closes on the octet that triggers the parser: within 1 s of the request (the read
-        // deadline is 10 s, the client's window 5 s), so an end that came from a clock of the server,
-        // even a short one, fails.
-        if (f.endsBeforeTheClientDeadline)
-        {
-            const auto sent = observation.at("request.sent");
-            const auto end = observation.at("transport.end");
-            ASSERT_TRUE(sent && end) << where << " field=milestones (request.sent, transport.end)";
-            EXPECT_LT(millisBetween(*sent, *end), 1000) << where << " field=end-since-sent (" << row.cut << ")";
-        }
-
         // A deadline: at least 1 s from the lower mark (so an immediate close fails too), at most 3.5 s
         // from the upper one (the deadline of 1 s, the backend's periodic check of 1 s and scheduling
         // slack). In T7 the pause watcher's verdict is the script's: an inconclusive second measure
-        // arrives as a harness failure.
+        // arrives as an inconclusive failure (runAndAssertCase()).
         if (f.deadlineWindow)
         {
             const auto lower = observation.at(f.deadlineWindow->lower);
@@ -3248,6 +3545,12 @@ namespace remoted::test::wire
             }
         }
 
+        // A sub-row spread over several connections: every connection, not only the first.
+        if (!observation.connections.empty())
+        {
+            assertConnections(profile, observation, f, common != nullptr ? *common : f);
+        }
+
         // A streamed body: identical to the frozen digest, length and chunks.
         if (f.streamed)
         {
@@ -3262,23 +3565,57 @@ namespace remoted::test::wire
         }
     }
 
+    /// What a suite adds to runAndAssertCase() for one case; every member is optional.
+    struct CaseChecks
+    {
+        /// The case must run through its script (never through the shared harnesses).
+        bool scripted {false};
+        /// When set, the sub-rows whose scenario checks a precondition before sending: every sub-row's
+        /// checker must be present exactly when its ID is here.
+        const std::set<std::string>* preconditions {nullptr};
+        /// Compares one observation with its frozen row in place of assertFrozen() (same arguments).
+        std::function<void(const Subrow&, const Observation&, const Frozen&, const Frozen* common)> compare;
+        /// Runs after the frozen row was asserted, for an observation the script reported no failure for:
+        /// what the sub-row caused besides the wire. Gets the failure prefix and the observation.
+        std::function<void(const std::string& where, const Observation&)> after;
+    };
+
+    /// A measure the script could not make in time: a failure under that name, never a wire outcome.
+    inline bool inconclusive(const Observation& observation)
+    {
+        return observation.failure.rfind("inconclusive", 0) == 0;
+    }
+
     /**
      * @brief Runs the case @p caseId under @p profile -- its script, or its plain sub-rows on shared
      *        harnesses (@p hook around each) -- and asserts every sub-row against its frozen row: the
-     *        profile's exception when it names the sub-row, the literal of @p common otherwise.
+     *        profile's exception when it names the sub-row, the literal of @p common otherwise. A sub-row
+     *        whose script reports an inconclusive measure is recorded once and fails under that name,
+     *        without being compared as wire. @p checks adds the suite's own checks (CaseChecks).
      */
     inline void runAndAssertCase(const BackendProfile& profile,
                                  const std::string& caseId,
                                  const std::map<std::string, Frozen>& common,
-                                 const RowHook& hook = {})
+                                 const RowHook& hook = {},
+                                 const CaseChecks& checks = {})
     {
         const auto& entry = wireCase(caseId);
+        ASSERT_FALSE(hook && entry.script) << caseId << " runs a script: its hook would never be called";
+        if (checks.scripted)
+        {
+            ASSERT_TRUE(static_cast<bool>(entry.script)) << caseId << " has no script";
+        }
         std::map<std::string, const Frozen*> rows;
         for (const auto& row : entry.subrows)
         {
             const auto* frozen = frozenFor(profile, common, row.id);
             ASSERT_NE(frozen, nullptr) << "[" << profile.name << "] " << row.id << " has no frozen row";
             rows[row.id] = frozen;
+            if (checks.preconditions != nullptr)
+            {
+                EXPECT_EQ(static_cast<bool>(row.checkPrecondition), checks.preconditions->count(row.id) == 1)
+                    << "[" << profile.name << "] " << row.id << " field=precondition checker";
+            }
         }
         const ModeOf modeOf = [&rows](const std::string& id)
         {
@@ -3302,10 +3639,37 @@ namespace remoted::test::wire
 
         for (const auto& observation : observations)
         {
-            assertFrozen(profile, entry.subrow(observation.id), observation, *rows.at(observation.id));
+            const std::string where = "[" + profile.name + "] " + observation.id;
+            if (inconclusive(observation))
+            {
+                AssertedSubrows::instance().record(profile.name, observation.id);
+                ADD_FAILURE() << where << " INCONCLUSIVE (not a wire outcome): " << observation.failure;
+                continue;
+            }
+            const auto& row = entry.subrow(observation.id);
+            const auto& f = *rows.at(observation.id);
+            const auto commonRow = common.find(observation.id);
+            const auto* commonFrozen = commonRow == common.end() ? nullptr : &commonRow->second;
+            if (checks.compare)
+            {
+                checks.compare(row, observation, f, commonFrozen);
+            }
+            else
+            {
+                assertFrozen(profile, row, observation, f, commonFrozen);
+            }
+            if (checks.after && observation.failure.empty())
+            {
+                checks.after(where, observation);
+            }
         }
     }
 
 } // namespace remoted::test::wire
+
+// The /enroll and /cacerts sub-rows, with their scripts and generators: they build on everything above.
+#include "wireCasesEnroll.hpp"
+// The outcome sub-rows (O1-O4), with their scripts: they build on everything above and on the /enroll ones.
+#include "wireCasesOutcomes.hpp"
 
 #endif // _REMOTED_TEST_WIRE_CASES_HPP
