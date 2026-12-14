@@ -1729,6 +1729,12 @@ CSV files or similar structured data streams.
 
 - The parser splits the input based on the specified delimiter while respecting quoted sections and recognizing
     escape characters.
+- Inside a quoted element the escape character escapes the quote character and itself, read left to right: it is
+  removed and the character after it is kept as a literal. An escaped escape character gives one escape character
+  and does not escape the quote after it, so with `'` as quote and `\` as escape `'C:\\dir\\'` stores `C:\dir\`.
+  Before any other character, and outside quoted elements, the escape character is kept as it is. When the quote
+  and the escape are the same character, a doubled quote inside a quoted element stands for one quote, as in the
+  `csv` parser.
 - Supports a wide range of delimiter characters, including commas, tabs, and custom characters.
 - Ensures all expected elements are present; fails if the count of extracted values does not match the expected number.
 - Values are stored as strings, an empty value as `null`; a `.` in an output name nests the value (`a.b` stores
@@ -1753,8 +1759,8 @@ CSV files or similar structured data streams.
 - `delim_char`: The character used to separate individual elements within the input string.
 - `quote_char`: The character used to enclose elements, allowing delimiters within the quoted text to be ignored as
     separators.
-- `esc_char`: The character used to escape the quote character within quoted elements, facilitating the inclusion of
-    quote characters as part of the field data.
+- `esc_char`: The character used to escape the quote character or itself within quoted elements, facilitating the
+    inclusion of both as part of the field data.
 - `out[i]`: The specific field names within the output object where the parsed values will be stored. This argument is
     variadic, allowing multiple fields to be defined for extraction. Each field corresponds to a column in the DSV data.
 
@@ -1831,6 +1837,37 @@ Output after parse
   }
 }
 ```
+
+**Example 3**
+
+With a backslash as escape character, the parser configuration is:
+```yaml
+parse|input:
+- <_outField/dsv/|/'/\\/out1/out2/out3>
+```
+
+Input event
+```json
+{
+  "input": "'it\\'s'|'C:\\\\dir\\\\'|'a\\nb'"
+}
+```
+
+Output after parse
+```json
+{
+  "input": "'it\\'s'|'C:\\\\dir\\\\'|'a\\nb'",
+  "_outField": {
+    "out1": "it's",
+    "out2": "C:\\dir\\",
+    "out3": "a\\nb"
+  }
+}
+```
+
+The input holds `'it\'s'|'C:\\dir\\'|'a\nb'` (each backslash is doubled in JSON). The escaped quote and the escaped
+backslashes lose their escape character, the last backslash of the second element does not escape its closing
+quote, and the backslash of `\n` is kept because `n` is not a character it escapes.
 
 ## CSV
 
