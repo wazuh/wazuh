@@ -128,15 +128,21 @@ namespace Utils
          * @param readCacheSize Size in bytes of the private block cache.
          * @param lockRetryTimeout How long the constructor keeps retrying, with a bounded backoff, while
          *                        the database lock is held by another handle or process. Zero tries once.
+         * @param compression Compression of the SST files written from now on. Falls back to NONE, with a warning,
+         *                    when the loaded RocksDB library does not support it.
+         * @param isSupported Support check for @p compression. The default asks the loaded RocksDB library.
          */
         explicit TRocksDBWrapper(std::string dbPath,
                                  const bool enableWal = true,
                                  const bool repairIfCorrupt = true,
                                  const bool useSharedBuffers = false,
                                  const size_t readCacheSize = 16 * 1024 * 1024,
-                                 const std::chrono::milliseconds lockRetryTimeout = ROCKSDB_DEFAULT_LOCK_RETRY_TIMEOUT)
+                                 const std::chrono::milliseconds lockRetryTimeout = ROCKSDB_DEFAULT_LOCK_RETRY_TIMEOUT,
+                                 const RocksDBCompression compression = RocksDBCompression::NONE,
+                                 bool (*isSupported)(RocksDBCompression) = RocksDBOptions::isCompressionSupported)
             : m_enableWal {enableWal}
             , m_path {std::move(dbPath)}
+            , m_compression {RocksDBOptions::effectiveCompression(compression, m_path, isSupported)}
             , m_logFn(makeLibLogFn("rocksdb"))
         {
 
@@ -153,7 +159,8 @@ namespace Utils
             }
 
             rocksdb::Options options = RocksDBOptions::buildDBOptions(m_writeManager, m_readCache);
-            rocksdb::ColumnFamilyOptions columnFamilyOptions = RocksDBOptions::buildColumnFamilyOptions(m_readCache);
+            rocksdb::ColumnFamilyOptions columnFamilyOptions =
+                RocksDBOptions::buildColumnFamilyOptions(m_readCache, m_compression);
 
             T* dbRawPtr {nullptr};
             std::vector<rocksdb::ColumnFamilyDescriptor> columnsDescriptors;
@@ -565,7 +572,7 @@ namespace Utils
             rocksdb::ColumnFamilyHandle* pColumnFamily;
 
             if (const auto status {m_db->CreateColumnFamily(
-                    RocksDBOptions::buildColumnFamilyOptions(m_readCache), columnName, &pColumnFamily)};
+                    RocksDBOptions::buildColumnFamilyOptions(m_readCache, m_compression), columnName, &pColumnFamily)};
                 !status.ok())
             {
                 throw std::runtime_error {"Couldn't create column family: " + std::string {status.getState()}};
@@ -827,6 +834,7 @@ namespace Utils
         std::unordered_map<std::string, size_t> m_columnsIndex;      ///< Column name.
         const bool m_enableWal;                                      ///< Whether to enable WAL or not.
         const std::string m_path;                                    ///< Location of the DB.
+        const RocksDBCompression m_compression;                      ///< Effective compression of the SST files.
         std::shared_ptr<rocksdb::Cache> m_readCache;                 ///< Cache for read operations.
         std::shared_ptr<rocksdb::WriteBufferManager> m_writeManager; ///< Write buffer manager.
         LogFn m_logFn;

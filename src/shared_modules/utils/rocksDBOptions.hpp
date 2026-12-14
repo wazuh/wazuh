@@ -13,9 +13,13 @@
 #ifndef _ROCKS_DB_OPTIONS_HPP
 #define _ROCKS_DB_OPTIONS_HPP
 
+#include "loggerHelper.h"
+#include <algorithm>
 #include <memory>
+#include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
 #include <rocksdb/table.h>
+#include <string>
 
 namespace Utils
 {
@@ -25,6 +29,14 @@ namespace Utils
     constexpr auto ROCKSDB_MAX_OPEN_FILES = 256;
     constexpr auto ROCKSDB_NUM_LEVELS = 4;
     constexpr auto ROCKSDB_BLOCK_CACHE_SIZE = 16 * 1024 * 1024;
+    constexpr auto ROCKSDB_ZSTD_COMPRESSION_LEVEL = 3;
+
+    /// Compression applied to the SST files a database writes.
+    enum class RocksDBCompression
+    {
+        NONE, ///< RocksDB default. Nothing is set.
+        ZSTD  ///< zstd on every level.
+    };
 
     class RocksDBOptions final
     {
@@ -47,10 +59,67 @@ namespace Utils
 
     public:
         /**
+         * @brief Checks whether the loaded RocksDB library supports the given compression.
+         * @param compression Compression to check.
+         * @return true if the codec it needs is available (always true for NONE).
+         */
+        static bool isCompressionSupported(const RocksDBCompression compression)
+        {
+            if (compression == RocksDBCompression::NONE)
+            {
+                return true;
+            }
+
+            const auto supported = rocksdb::GetSupportedCompressions();
+            return std::find(supported.begin(), supported.end(), rocksdb::kZSTD) != supported.end();
+        }
+
+        /**
+         * @brief Returns the compression a database can use: the requested one, or NONE with a warning when the
+         * loaded RocksDB library does not support it.
+         * @param compression Requested compression.
+         * @param path Database path, for the warning.
+         * @param isSupported Support check. The default asks the loaded RocksDB library.
+         * @return RocksDBCompression Effective compression.
+         */
+        static RocksDBCompression effectiveCompression(const RocksDBCompression compression,
+                                                       const std::string& path,
+                                                       bool (*isSupported)(RocksDBCompression) = isCompressionSupported)
+        {
+            if (isSupported(compression))
+            {
+                return compression;
+            }
+
+            logWarn(LOGGER_DEFAULT_TAG,
+                    "RocksDB was built without zstd support. Database '%s' is stored without compression.",
+                    path.c_str());
+            return RocksDBCompression::NONE;
+        }
+
+        /**
+         * @brief Sets the compression of the SST files written from now on. NONE leaves the options untouched.
+         * @param options Options to update; rocksdb::Options can be passed too.
+         * @param compression Compression to apply.
+         */
+        static void applyCompression(rocksdb::ColumnFamilyOptions& options, const RocksDBCompression compression)
+        {
+            if (compression == RocksDBCompression::ZSTD)
+            {
+                options.compression = rocksdb::kZSTD;
+                options.compression_opts.level = ROCKSDB_ZSTD_COMPRESSION_LEVEL;
+            }
+        }
+
+        /**
          * @brief Builds the column family options for the RocksDB instance.
+         * @param readCache Block cache shared by the column families.
+         * @param compression Compression of the SST files written from now on.
          * @return rocksdb::ColumnFamilyOptions Column family options.
          */
-        static rocksdb::ColumnFamilyOptions buildColumnFamilyOptions(const std::shared_ptr<rocksdb::Cache>& readCache)
+        static rocksdb::ColumnFamilyOptions
+        buildColumnFamilyOptions(const std::shared_ptr<rocksdb::Cache>& readCache,
+                                 const RocksDBCompression compression = RocksDBCompression::NONE)
         {
             rocksdb::ColumnFamilyOptions columnFamilyOptions;
             // Amount of data to build up in memory (backed by an unsorted log
@@ -62,6 +131,7 @@ namespace Utils
             columnFamilyOptions.num_levels = ROCKSDB_NUM_LEVELS;
             // The size of the LRU cache used to prevent cold reads.
             columnFamilyOptions.table_factory.reset(rocksdb::NewBlockBasedTableFactory(buildTableOptions(readCache)));
+            applyCompression(columnFamilyOptions, compression);
 
             return columnFamilyOptions;
         }
