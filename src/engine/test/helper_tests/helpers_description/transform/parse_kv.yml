@@ -12,12 +12,13 @@ metadata:
       one value even when it contains the separator or the delimiter; unbalanced quotes fail.
     - The escape character before the quote, the separator, the delimiter or another escape character is
       removed and what it escapes is kept as a literal: `\\` gives one `\`, which does not escape what
-      follows it. Before anything else the escape character is kept. When `quote` and `escape` are the same
-      character, a doubled quote inside a quoted value stands for one quote instead.
+      follows it. Before anything else the escape character is kept. When several of them match right after
+      an escape character, the longest one is taken. When `quote` and `escape` are the same character, a
+      doubled quote inside a quoted value stands for one quote instead.
     - Every value is stored as a string with its outer quotes removed; an empty value becomes null.
-    - Keys lose their outer quotes; a key with dots creates nested objects (`a.b=1` gives
-      `{"a": {"b": "1"}}`); a key nested deeper than 256 levels fails; when a key is repeated the last
-      value wins.
+    - Keys lose their outer quotes and nothing else: the escape characters of a key are kept as written. A
+      key with dots creates nested objects (`a.b=1` gives `{"a": {"b": "1"}}`); a key nested deeper than 256
+      levels fails; when a key is repeated the last value wins.
     - Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (the key `a~1b` maps to
       the member `a/b`); a `~` followed by any other character, or at the end of the key, fails the parse.
     - The resulting object replaces the target field.

@@ -2299,8 +2299,9 @@ nested delimiters or escape sequences.
   escape character is removed from the value and what it escapes is kept as a literal. An escaped escape character
   gives one escape character and does not escape what follows it: with `\` as escape, `a=x\\ b=z` stores `x\` in `a`
   and `z` in `b`, and `a="C:\\dir\\" b=z` stores `C:\dir\` in `a`. Before any other character the escape character
-  is kept as it is (`a=x\y` stores `x\y`). Keys are not unescaped: they are stored as written, without their outer
-  quotes.
+  is kept as it is (`a=x\y` stores `x\y`). When several of them match right after an escape character, the longest
+  one is taken, which matters for separators and delimiters of more than one character. Keys are not unescaped:
+  they are stored as written, without their outer quotes.
 - Customizable delimiters and separator tokens. Exactly four arguments are required: the separator and the delimiter
   must be non-empty and different, the quote and the escape must be single characters; otherwise the asset fails to
   build.
