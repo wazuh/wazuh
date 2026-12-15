@@ -223,7 +223,7 @@ deliberate ways:
 ```json
 {"error": 0,
  "data": [{"error": 0,  "message": "Success", "agent": 4},
-          {"error": 12, "message": "The repository is not reachable", "agent": 5}],
+          {"error": 12, "message": "The repository is not reachable: https://packages.wazuh.com/5.x/wpk/linux/deb/amd64/versions. Check that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)", "agent": 5}],
  "message": "Success"}
 ```
 
@@ -244,9 +244,9 @@ without an `agent`. The per-agent codes:
 | 9 | 1819 | `Direct upgrade to v5.0.0 is not supported. Please upgrade to v4.14.x first` |
 | 10 | 1820 | `Current agent version is greater or equal` |
 | 11 | 1821 | `Upgrading an agent to a version higher than the manager requires the force flag` |
-| 12 | 1822 | `The repository is not reachable` — also when the batch runs out of `upgrade_batch_deadline` |
+| 12 | 1822 | `The repository is not reachable: <url>. Check that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)`, naming the `versions` file or the WPK that failed — also when the batch runs out of `upgrade_batch_deadline` |
 | 13 | 1823 | `The version of the WPK does not exist in the repository` |
-| 14 | 1824 | `The WPK file does not exist` |
+| 14 | 1824 | `The WPK file does not exist` — when a repository download produced no file, followed by the WPK URL and the same next step as code 12 |
 | 15 | 1825 | `The WPK sha1 of the file is not valid` |
 | 16 | 1826 | `The manager's HTTPS verification_mode is not 'none'; …` |
 | 17 | 1827 | `Upgrade procedure could not start` — the answer to every agent while `<upgrade_enabled>` is `no`, and to an unexpected error while admitting the request |

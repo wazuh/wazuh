@@ -15,8 +15,10 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace task_manager;
@@ -373,7 +375,79 @@ TEST_F(OrchestratorTest, AnUnreachableRepositoryFailsOnlyTheAgentsThatNeededIt)
     const auto outcomes {m_orchestrator->process(requestFor({1, 2}), permissive(), m_stop)};
 
     EXPECT_EQ(outcomes[0].error, UpgradeError::UrlNotFound);
+    EXPECT_EQ(outcomes[0].message,
+              "The repository is not reachable: "
+              "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/versions. Check "
+              "that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
     EXPECT_EQ(outcomes[1].error, UpgradeError::Success);
+    EXPECT_TRUE(outcomes[1].message.empty());
+}
+
+TEST_F(OrchestratorTest, AFailedDownloadNamesTheWpkUrl)
+{
+    m_hostOps.agentRows[1] = ubuntuRow();
+    // The versions file answers; the WPK it lists does not.
+    m_repository.scriptVersions("https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/versions",
+                                {true, VERSIONS_BODY, 200, 0});
+
+    const auto outcomes {m_orchestrator->process(requestFor({1}), permissive(), m_stop)};
+
+    EXPECT_EQ(outcomes[0].error, UpgradeError::WpkFileDoesNotExist);
+    EXPECT_EQ(outcomes[0].message,
+              "The WPK file does not exist: "
+              "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/wazuh_agent_v5.0.0_linux_amd64.deb.wpk "
+              "could not be downloaded or stored in var/upgrade/. Check that the manager can reach the repository "
+              "and write to var/upgrade/, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
+}
+
+TEST_F(OrchestratorTest, AnExpiredBatchDeadlineNamesTheWpkUrl)
+{
+    m_hostOps.agentRows[1] = ubuntuRow();
+    scriptRepo("linux/deb/amd64/", "wazuh_agent_v5.0.0_linux_amd64.deb.wpk");
+
+    UpgradeOrchestrator::Options options;
+    options.managerVersion = "v5.0.0";
+    options.upgradeDir = m_dir.path();
+    options.batchDeadline = std::chrono::seconds {0};
+    UpgradeOrchestrator expired {m_hostOps, *m_store, m_pendingCache, *m_wpkCache, *m_versionsCache, options};
+
+    const auto outcomes {expired.process(requestFor({1}), permissive(), m_stop)};
+
+    EXPECT_EQ(outcomes[0].error, UpgradeError::UrlNotFound);
+    EXPECT_EQ(
+        outcomes[0].message,
+        "The repository is not reachable: "
+        "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/wazuh_agent_v5.0.0_linux_amd64.deb.wpk. Check "
+        "that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
+}
+
+TEST_F(OrchestratorTest, AStopBetweenGroupsCarriesNoRepositoryMessage)
+{
+    m_hostOps.agentRows[1] = ubuntuRow();
+    m_hostOps.agentRows[2] = windowsRow();
+    scriptRepo("linux/deb/amd64/", "wazuh_agent_v5.0.0_linux_amd64.deb.wpk");
+    scriptRepo("windows/", "wazuh_agent_v5.0.0_windows.wpk");
+
+    // Groups run in WPK file name order, so the Linux download is the one in flight when the stop
+    // arrives, and the Windows group is skipped by the stop check between groups.
+    FakeWpkRepository::DownloadScript slow;
+    slow.content = CONTENT;
+    slow.delay = std::chrono::milliseconds {300};
+    m_repository.scriptDownload(
+        "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/wazuh_agent_v5.0.0_linux_amd64.deb.wpk", slow);
+
+    std::thread stopper {[this]
+                         {
+                             std::this_thread::sleep_for(std::chrono::milliseconds {50});
+                             m_stop.requestStop();
+                         }};
+    const auto outcomes {m_orchestrator->process(requestFor({1, 2}), permissive(), m_stop)};
+    stopper.join();
+
+    ASSERT_EQ(outcomes.size(), 2U);
+    EXPECT_EQ(outcomes[1].error, UpgradeError::TaskManagerCommunication);
+    EXPECT_TRUE(outcomes[1].message.empty());
+    EXPECT_TRUE(outcomes[0].message.empty());
 }
 
 TEST_F(OrchestratorTest, AVersionMissingFromTheRepositoryIsItsOwnError)

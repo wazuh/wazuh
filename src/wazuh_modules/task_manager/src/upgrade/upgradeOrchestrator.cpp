@@ -41,6 +41,22 @@ namespace
         return text;
     }
 
+    /// @brief The code's own text plus the URL it failed on and the way around it: the code alone
+    ///        does not say which repository, and a manager with no route to it needs the WPK file route.
+    ///        WpkFileDoesNotExist also covers a download that could not be stored (disk, permissions),
+    ///        so its text does not blame the repository alone.
+    std::string repositoryFailureMessage(const UpgradeError error, const std::string& url)
+    {
+        if (error == UpgradeError::WpkFileDoesNotExist)
+        {
+            return std::string {errorMessage(error)} + ": " + url +
+                   " could not be downloaded or stored in var/upgrade/. Check that the manager can reach the "
+                   "repository and write to var/upgrade/, or upgrade with a WPK file (PUT /agents/upgrade_custom)";
+        }
+        return std::string {errorMessage(error)} + ": " + url +
+               ". Check that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)";
+    }
+
     /// @brief Windows agents run a .bat; everything else a shell script.
     std::string defaultInstaller(const std::string& platform)
     {
@@ -308,6 +324,10 @@ namespace task_manager::upgrade
                 for (auto* member : members)
                 {
                     member->error = stopping ? UpgradeError::TaskManagerCommunication : UpgradeError::UrlNotFound;
+                    if (!stopping)
+                    {
+                        member->message = repositoryFailureMessage(member->error, member->wpkUrl);
+                    }
                 }
                 continue;
             }
@@ -320,6 +340,7 @@ namespace task_manager::upgrade
                 for (auto* member : members)
                 {
                     member->error = versions.error;
+                    member->message = repositoryFailureMessage(versions.error, first->versionsUrl);
                 }
                 continue;
             }
@@ -342,10 +363,16 @@ namespace task_manager::upgrade
             // and discards the envelope. Handing the cache the same instant lets it stop between
             // attempts instead.
             const auto fetched {m_wpkCache.ensure({first->wpkUrl, first->wpkFile, *sha1, deadline}, stop)};
+            const bool notDownloaded {fetched == UpgradeError::UrlNotFound ||
+                                      fetched == UpgradeError::WpkFileDoesNotExist};
             for (auto* member : members)
             {
                 member->error = fetched;
                 member->wpkSha1 = *sha1;
+                if (notDownloaded)
+                {
+                    member->message = repositoryFailureMessage(fetched, first->wpkUrl);
+                }
             }
         }
     }
@@ -431,7 +458,7 @@ namespace task_manager::upgrade
 
         for (std::size_t index = 0; index < candidates.size(); ++index)
         {
-            outcomes.push_back({candidates[index].agentId, candidates[index].error, {}});
+            outcomes.push_back({candidates[index].agentId, candidates[index].error, candidates[index].message});
         }
 
         for (std::size_t row = 0; row < rowOwners.size(); ++row)
