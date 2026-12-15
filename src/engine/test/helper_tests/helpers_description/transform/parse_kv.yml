@@ -27,6 +27,7 @@ metadata:
     - `input` is not a reference, or references a schema field that is not a string.
     - `separator` or `delimiter` is empty, or both are equal.
     - `quote` or `escape` is not a single character.
+    - `escape` is equal to `separator`.
     - An option is not a literal string, or the number of arguments is not 5.
     - The target field is a schema field that is not an object.
 
@@ -215,6 +216,15 @@ test:
     target_field: any_value
     should_pass: false
     description: Rejected at build time because the separator and the delimiter are equal
+  - arguments:
+      input: "a\\1 b\\2"
+      separator: "\\"
+      delimiter: " "
+      quote: "'"
+      escape: "\\"
+    target_field: any_value
+    should_pass: false
+    description: Rejected at build time because the escape character is equal to the separator
   - arguments:
       input: "a~0b=1 c~1d=2"
       separator: "="
