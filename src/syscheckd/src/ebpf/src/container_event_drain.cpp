@@ -233,8 +233,9 @@ namespace fim_container_events
 
             if (ev->event_type == RT_EV_FILE_RENAME)
             {
-                /* The event names the destination only; the source path is never
-                 * reported by anything. See C21 and ContainerEventRouter::onRename. */
+                /* Both halves of a rename arrive as separate events, unordered,
+                 * and neither names the side it is, so the paths cannot be staged
+                 * directly. See C21 and ContainerEventRouter::onRename. */
                 router.onRename(ev->cgroup_id);
                 return;
             }
