@@ -18,6 +18,7 @@
 #include "filesystemHelper.h"
 #include "stringHelper.h"
 #include "rpmlib.h"
+#include <filesystem>
 
 void getRpmInfo(std::function<void(nlohmann::json&)> callback)
 {

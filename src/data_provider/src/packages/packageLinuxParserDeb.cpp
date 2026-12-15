@@ -11,6 +11,7 @@
 
 #include "sharedDefs.h"
 #include "packageLinuxParserHelper.h"
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <unordered_set>
