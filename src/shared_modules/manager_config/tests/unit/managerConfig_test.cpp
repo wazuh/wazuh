@@ -350,8 +350,10 @@ TEST(Schema, IpOptionsAcceptOnlyWhatRemotedAccepts)
                                 "::ffff:10.0.0.1",
                                 "::FFFF:10.0.0.1"})
     {
-        parseOk(wrap(std::string("<remote><https><bind_addr>") + address + "</bind_addr></https><legacy><local_ip>" +
-                     address + "</local_ip></legacy></remote>"));
+        // The legacy listener takes an IPv6 address only as an IPv6 listener.
+        const std::string ipv6 = std::string(address).find(':') != std::string::npos ? "<ipv6>yes</ipv6>" : "";
+        parseOk(wrap(std::string("<remote><https><bind_addr>") + address + "</bind_addr></https><legacy>" + ipv6 +
+                     "<local_ip>" + address + "</local_ip></legacy></remote>"));
     }
     for (const char* address : {"not-an-ip",
                                 "999.1.1.1",
@@ -742,6 +744,36 @@ TEST(Semantics, AuthPortIsReservedOnlyWhileAuthdBindsIt)
     parseOk(wrap("<auth><disabled>yes</disabled><legacy_enrollment>yes</legacy_enrollment><port>1517</port></auth>"));
 }
 
+TEST(Semantics, LegacyLocalIpMustMatchTheListenerFamily)
+{
+    // remoted cannot bind an address of the other family, and used to listen on every interface instead.
+    const auto legacy = [](const std::string& options)
+    {
+        return wrap("<remote><legacy>" + options + "</legacy></remote>");
+    };
+    for (const std::string options :
+         {"<local_ip>::1</local_ip>", "<local_ip>::ffff:10.0.0.1</local_ip>", "<ipv6>no</ipv6><local_ip>::</local_ip>"})
+    {
+        const auto error = parseKo(legacy(options));
+        EXPECT_EQ(error.pointer, "/remote/legacy/local_ip") << options;
+        EXPECT_NE(error.message.find("an IPv6 address needs <ipv6>yes</ipv6>"), std::string::npos) << error.what();
+    }
+    const auto error = parseKo(legacy("<ipv6>yes</ipv6><local_ip>127.0.0.1</local_ip>"));
+    EXPECT_EQ(error.pointer, "/remote/legacy/local_ip");
+    EXPECT_NE(error.message.find("an IPv4 address cannot be used with <ipv6>yes</ipv6>"), std::string::npos)
+        << error.what();
+
+    // 0.0.0.0 on an IPv6 listener is every interface, which is what the listener does without an address.
+    parseOk(legacy("<ipv6>yes</ipv6><local_ip>0.0.0.0</local_ip>"));
+    parseOk(legacy("<ipv6>yes</ipv6><local_ip>::1</local_ip>"));
+    parseOk(legacy("<ipv6>yes</ipv6><local_ip>::ffff:10.0.0.1</local_ip>"));
+    parseOk(legacy("<ipv6>yes</ipv6>"));
+    parseOk(legacy("<local_ip>127.0.0.1</local_ip>"));
+    // a disabled listener binds nothing
+    parseOk(legacy("<enabled>no</enabled><ipv6>yes</ipv6><local_ip>127.0.0.1</local_ip>"));
+    parseOk(legacy("<enabled>no</enabled><local_ip>::1</local_ip>"));
+}
+
 TEST(Semantics, CheckFilesResolvesRelativeToHome)
 {
     const auto dir = std::filesystem::temp_directory_path() / "manager_config_utest_home";
@@ -993,6 +1025,16 @@ TEST(ValidateAll, SemanticsRunAlongsideSchemaErrors)
                                                     noFiles());
     const std::vector<std::string> expected {"/remote/https/foo", "/auth/ssl_manager_key", "/cluster/port"};
     EXPECT_EQ(pointers(errors), expected) << render(errors);
+}
+
+TEST(ValidateAll, AMalformedLegacyLocalIpIsReportedOnce)
+{
+    // The schema already refuses the address: its family is not reported on top of that.
+    const auto errors = manager_config::validateAll(
+        wrap("<remote><legacy><ipv6>yes</ipv6><local_ip>10.0.0.0/8</local_ip></legacy></remote>"), noFiles());
+    ASSERT_EQ(errors.size(), 1u) << render(errors);
+    EXPECT_EQ(errors[0].pointer, "/remote/legacy/local_ip");
+    EXPECT_NE(errors[0].message.find("pattern"), std::string::npos) << errors[0].what();
 }
 
 TEST(ValidateAll, StructuralProblemsDoNotHideTheRest)
