@@ -101,13 +101,15 @@ class BufferLevelLadder final
                     break;
 
                 case HC_BUFFER_FULL:
-                    if (occupancyPercent <= m_normalLevel)
+
+                    // A drop proves there is no room even at 0 % (cap smaller than one event): never a recovery.
+                    if (!eventDropped && occupancyPercent <= m_normalLevel)
                     {
                         m_level = HC_BUFFER_NORMAL;
                         return Transition {true, m_level};
                     }
 
-                    if (occupancyPercent <= m_warnLevel)
+                    if (!eventDropped && occupancyPercent <= m_warnLevel)
                     {
                         m_level = HC_BUFFER_WARNING; // Quiet step down, as in buffer.c.
                         return Transition {false, m_level};
@@ -122,13 +124,13 @@ class BufferLevelLadder final
                     break;
 
                 case HC_BUFFER_FLOOD:
-                    if (occupancyPercent <= m_normalLevel)
+                    if (!eventDropped && occupancyPercent <= m_normalLevel)
                     {
                         m_level = HC_BUFFER_NORMAL;
                         return Transition {true, m_level};
                     }
 
-                    if (occupancyPercent <= m_warnLevel)
+                    if (!eventDropped && occupancyPercent <= m_warnLevel)
                     {
                         m_level = HC_BUFFER_WARNING; // Quiet step down, as in buffer.c.
                         return Transition {false, m_level};
