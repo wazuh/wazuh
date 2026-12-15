@@ -14,8 +14,10 @@ namespace wazuh::container_baseline {
 namespace {
 
 // Bounds a source directory that is not what it claims to be; a distroless
-// status.d holds tens of files.
-constexpr std::size_t kMaxDirectoryEntries = 4096;
+// status.d holds tens of files. The one bound: the package scan fails a
+// status.d with more entries than this, so it never holds one the fingerprint
+// does not cover.
+constexpr std::size_t kMaxDirectoryEntries = MAX_STATUS_D_ENTRIES;
 
 // Nanoseconds: an in-place write keeps size and inode, and a trigger re-scans
 // in the same second as the write.
@@ -192,6 +194,36 @@ std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::store(const s
     return stored;
 }
 
+bool ImageContentCache::noteTimedOutRead(const std::string& key)
+{
+    if (key.empty())
+    {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    // Bounded like the entries: a run of timeouts of an image that left is not worth keeping.
+    if (m_timedOut.size() > MAX_ENTRIES && m_timedOut.find(key) == m_timedOut.end())
+    {
+        m_timedOut.clear();
+    }
+
+    if (++m_timedOut[key] < MAX_TIMED_OUT_READS)
+    {
+        return false;
+    }
+
+    m_timedOut.erase(key);
+    return true;
+}
+
+void ImageContentCache::forgetTimedOutReads(const std::string& key)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_timedOut.erase(key);
+}
+
 void ImageContentCache::evictIfNeededLocked()
 {
     // One at a time: store() is the only growth path, so the map can exceed the
@@ -273,7 +305,30 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     ImageContentCache::Entry fresh;
     fresh.fingerprint = fingerprint;
     scan(fresh);
-    return cache.store(key, std::move(fresh));
+
+    // A failure of the machine says nothing about the image: retained, it would serve the gap until a file changes.
+    // One that is the image's own (a damaged or oversize database) would fail the same way on every scan of
+    // every replica, so it is kept, still marked incomplete. A timeout is the machine's until it repeats.
+    bool retain = true;
+
+    if (fresh.complete)
+    {
+        cache.forgetTimedOutReads(key);
+    }
+    else if (fresh.retry)
+    {
+        retain = false;
+    }
+    else if (fresh.timed_out)
+    {
+        retain = cache.noteTimedOutRead(key);
+    }
+    else
+    {
+        cache.forgetTimedOutReads(key);
+    }
+
+    return cache.store(retain ? key : std::string {}, std::move(fresh));
 }
 
 } // namespace wazuh::container_baseline

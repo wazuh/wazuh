@@ -145,6 +145,8 @@
     FRIEND_TEST(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopThePass);                      \
     FRIEND_TEST(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDeletesNothing);                \
     FRIEND_TEST(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows);                               \
+    FRIEND_TEST(SyscollectorImpTest, APackageDatabaseThatWasNotReadInFullDoesNotDeleteStoredPackages);                 \
+    FRIEND_TEST(SyscollectorImpTest, AnIncompleteWalkStillCreatesAndModifiesWhatItReadAndKeepsTheRest);                \
     FRIEND_TEST(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersExit);                          \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderExits);                         \
     FRIEND_TEST(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds);                                   \

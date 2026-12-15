@@ -119,7 +119,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     -Wl,--wrap=cbaseline_run_syscollector_dbsync
     -Wl,--wrap=cbaseline_run_syscollector_dbsync_for
     -Wl,--wrap=cbaseline_list_containers_ex
-    -Wl,--wrap=cbaseline_lifecycle_since)
+    -Wl,--wrap=cbaseline_lifecycle_since
+    -Wl,--wrap=cbaseline_set_log_function
+    -Wl,--wrap=cbaseline_set_stopping)
 endif()
 
 add_test(NAME syscollectorimp_unit_test COMMAND syscollectorimp_unit_test)

@@ -79,7 +79,7 @@ int main(int argc, char** argv)
         }
     }
     if (what == "all" || what == "packages") {
-        for (auto row : ScanContainerPackages(pid)) {
+        for (auto row : ScanContainerPackages(pid).rows) {
             ApplyIdentity(row, identity);
             const auto [id, json] = BuildPackageJson(row);
             std::printf("%s | wazuh-states-inventory-packages | %s\n", id.c_str(), json.c_str());

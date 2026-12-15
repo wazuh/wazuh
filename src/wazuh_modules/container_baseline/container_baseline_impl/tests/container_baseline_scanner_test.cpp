@@ -1,5 +1,7 @@
 #include "baseline_rows.hpp"
 #include "container_baseline_scanner.hpp"
+#include "image_content_cache.hpp"
+#include "package_scanner.hpp"
 #include "pid_resolver.hpp"
 
 #include <sys/stat.h>
@@ -21,6 +23,7 @@ using wazuh::container_baseline::ContainerStatus;
 using wazuh::container_baseline::DbsyncRow;
 using wazuh::container_baseline::MonitoredPath;
 using wazuh::container_baseline::PidIndex;
+using wazuh::container_baseline::SetPackageScanStopping;
 using wazuh::container_baseline::RunFimDbsyncBaselineFrom;
 using wazuh::container_baseline::RunSyscollectorDbsyncBaselineFrom;
 
@@ -970,4 +973,54 @@ TEST(SingleContainerBaseline, ARefusedContextSkipsTheContainerEntirely)
     EXPECT_TRUE(rec.rows.empty()) << "rows were emitted for a container with no stored context";
     EXPECT_TRUE(rec.statuses.empty());
     EXPECT_EQ(1u, rec.contexts.size()) << "the sink should be asked exactly once before giving up";
+}
+
+TEST(BaselineOrchestrator, AnIncompletePackageReadIsNotCachedAndSuppressesPackageDeletions)
+{
+    // A stop request makes the package read incomplete whatever the image holds.
+    SetPackageScanStopping(true);
+
+    Recorder rec;
+    const auto discover = []() -> std::vector<ContainerIdentity>
+    {
+        return {MakeIdentity("c1", "sha256:incomplete")};
+    };
+
+    const auto self = ::getpid();
+    const auto pids = PidIndex::FromMap({{"c1", {self}}});
+    const std::map<std::string, unsigned> classes {{"c1", wazuh::container_baseline::SCAN_PACKAGES | wazuh::container_baseline::SCAN_OS}};
+
+    const auto size = wazuh::container_baseline::SharedImageContentCache().size();
+    RunSyscollectorDbsyncBaselineFrom(discover, pids, rec.rowSink(), rec.statusSink(), {},
+                                      [&classes](const std::string& id) { return classes.at(id); });
+    SetPackageScanStopping(false);
+
+    const auto* status = rec.statusFor("c1");
+    ASSERT_NE(status, nullptr);
+    EXPECT_TRUE(status->packages_incomplete);
+    EXPECT_FALSE(status->partial) << "only the packages table is affected";
+    EXPECT_EQ(wazuh::container_baseline::SharedImageContentCache().size(), size + 1)
+            << "the OS part is cached, the packages part is not";
+}
+
+TEST(BaselineOrchestrator, ATableThatWasNotReadIsNotReportedIncomplete)
+{
+    SetPackageScanStopping(true);
+
+    Recorder rec;
+    const auto discover = []() -> std::vector<ContainerIdentity>
+    {
+        return {MakeIdentity("c1", "sha256:notread")};
+    };
+
+    const auto pids = PidIndex::FromMap({{"c1", {::getpid()}}});
+    const std::map<std::string, unsigned> classes {{"c1", wazuh::container_baseline::SCAN_OS}};
+
+    RunSyscollectorDbsyncBaselineFrom(discover, pids, rec.rowSink(), rec.statusSink(), {},
+                                      [&classes](const std::string& id) { return classes.at(id); });
+    SetPackageScanStopping(false);
+
+    const auto* status = rec.statusFor("c1");
+    ASSERT_NE(status, nullptr);
+    EXPECT_FALSE(status->packages_incomplete);
 }

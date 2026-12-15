@@ -659,6 +659,10 @@ Syscollector::Syscollector()
     , m_failedItems { nullptr }
     , m_itemsToUpdateSync { nullptr }
 {
+#if defined(__linux__)
+    // The library's flag follows m_stopping, which starts true.
+    cbaseline_set_stopping(1);
+#endif
     m_asyncFlushController = std::make_unique<Utils::AsyncFlushController>(
                                  "Syscollector",
                                  [this]()
@@ -1174,6 +1178,16 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_reportDiffFunction = std::move(reportDiffFunction);
     m_persistDiffFunction = std::move(persistDiffFunction);
     m_logFunction = std::move(logFunction);
+#if defined(__linux__)
+    // What the container package scan could not read is logged with this module's tag.
+    cbaseline_set_log_function([](cb_log_level_t level, const char* message)
+    {
+        if (const auto & log {Syscollector::instance().m_logFunction}; log)
+        {
+            log(level == CB_LOG_WARNING ? LOG_WARNING : LOG_DEBUG, message);
+        }
+    });
+#endif
     m_intervalValue = interval;
     m_scanOnStart = scanOnStart;
     m_hardware = hardware;
@@ -1197,6 +1211,9 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_containerBaseline = containerBaseline;
     m_containerBaselineInterval = containerBaselineInterval;
     m_stopping = false;
+#if defined(__linux__)
+    cbaseline_set_stopping(0);
+#endif
     m_scanErrors.clear();
 
     // The singleton outlives a module restart; requests from the last run
@@ -1261,6 +1278,9 @@ void Syscollector::start()
         }
 
         m_stopping = false;
+#if defined(__linux__)
+        cbaseline_set_stopping(0);
+#endif
     }
 
     // Reset sync protocol stop flag to allow restarting operations
@@ -1574,6 +1594,10 @@ void Syscollector::quiesce()
         // (e.g. a scan/sync finishing on its own) happens to wake it instead.
         std::lock_guard<std::mutex> lock(m_pauseMutex);
         m_stopping = true;
+#if defined(__linux__)
+        // A container package read in progress is cancelled, not waited for.
+        cbaseline_set_stopping(1);
+#endif
         m_pauseCv.notify_all();
     }
     m_cv.notify_all();
@@ -3882,6 +3906,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             bool partial{false};          // scan truncated / path missing
             bool netnsHostScoped{false};  // shares the host netns; rows are the node's, not the container's
             bool netnsUnreadable{false};  // could not enter the netns (CAP_SYS_ADMIN)
+            bool packagesIncomplete{false}; // a package database could not be read in full
         };
 
         // Delete detection must be suppressed for exactly the tables whose rows
@@ -3892,6 +3917,11 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
         static bool detectDeletionsFor(const std::string& table, const Absence& absence)
         {
             if (absence.partial)
+            {
+                return false;
+            }
+
+            if (absence.packagesIncomplete && table == PACKAGES_TABLE)
             {
                 return false;
             }
@@ -4012,7 +4042,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             ++rowCount;
         }
 
-        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns)
+        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, bool packagesIncomplete)
         {
             if (!containerId)
             {
@@ -4031,6 +4061,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             absence.partial = partial;
             absence.netnsHostScoped = hostNetns;
             absence.netnsUnreadable = unreadableNetns;
+            absence.packagesIncomplete = packagesIncomplete;
 
             if (partial)
             {
@@ -4100,7 +4131,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             a->onStatus(status->container_id,
                         status->partial != 0,
                         status->netns_host_scoped != 0,
-                        status->netns_unreadable != 0);
+                        status->netns_unreadable != 0,
+                        status->packages_incomplete != 0);
         }
     };
 

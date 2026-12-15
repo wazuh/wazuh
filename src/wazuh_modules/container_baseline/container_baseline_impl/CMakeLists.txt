@@ -23,10 +23,9 @@ include_directories(
   ${SRC_FOLDER}/shared_modules/container_instances_client/include
   ${SRC_FOLDER}/external/nlohmann
   ${SRC_FOLDER}/external/openssl/include
-  # M4 package scanning reuses sysinfo's header-only parse helpers (parseDpkg,
-  # parseRpm, BerkeleyRpmDBReader) without linking libsysinfo — see
-  # package_scanner.cpp. They need the vendored libdb, linked below, and
-  # sqlite3, which comes from wazuhext.
+  # Package scanning reads through the header-only shared parser (PackageDb::read)
+  # without linking libsysinfo — see package_scanner.cpp. It needs the vendored
+  # libdb, linked below, and sqlite3, which comes from wazuhext.
   ${SRC_FOLDER}/data_provider/src
   ${SRC_FOLDER}/data_provider/src/packages
   ${SRC_FOLDER}/shared_modules/utils

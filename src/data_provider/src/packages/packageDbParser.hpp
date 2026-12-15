@@ -129,8 +129,8 @@ namespace PackageDb
     constexpr auto FORMAT_RPM { "rpm" };
 
     constexpr auto DPKG_STATUS_PATH { "var/lib/dpkg/status" };
-    /// Read only when `status` is absent: a distroless image has no `status`, and a
-    /// Debian one that has both is described by `status`.
+    /// Read together with `status`: a distroless image has no `status`, and when an image has both,
+    /// a package in both is the one `status` describes.
     constexpr auto DPKG_STATUS_D_DIRECTORY { "var/lib/dpkg/status.d" };
     constexpr auto DPKG_CHECKSUM_SUFFIX { ".md5sums" };
 

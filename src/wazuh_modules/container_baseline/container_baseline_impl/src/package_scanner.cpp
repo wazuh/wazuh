@@ -1,397 +1,463 @@
 #include "package_scanner.hpp"
 
-// Reused verbatim from sysinfo (data_provider) — parse helpers are header-only,
-// so including them costs no sysinfo link (see package_scanner.hpp rationale):
-//   - PackageLinuxHelper::parseDpkg()  (packageLinuxParserHelper.h)
-//   - PackageLinuxHelper::parseRpm()   (packageLinuxRpmParserHelperLegacy.h)
-//   - BerkeleyRpmDBReader + BerkeleyDbWrapper (vendored libdb)
-#include "berkeleyDbWrapper.h"
-#include "berkeleyRpmDbHelper.h"
-#include "packageLinuxParserHelper.h"
-#include "packageLinuxRpmParserHelperLegacy.h"
+// The one parser of package databases, shared with container image scanning.
+// It works on file contents, so this file only decides which files of the
+// container are handed over, reads them without leaving the container's root,
+// and maps the packages it returns.
+#include "packageDbParser.hpp"
 
-#include <sqlite3.h>
-#include <stdlib.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <memory>
-#include <string>
+#include <deque>
+#include <mutex>
+#include <set>
+#include <utility>
 #include <vector>
 
 namespace wazuh::container_baseline {
 
 namespace {
 
-constexpr auto kDpkgStatusPath   = "/var/lib/dpkg/status";
-constexpr auto kDpkgStatusDDir   = "/var/lib/dpkg/status.d";
-constexpr auto kApkInstalledPath = "/lib/apk/db/installed";
+std::atomic<bool> g_stopping{false};
 
-// rpm keeps its db under /var/lib/rpm classically; newer Fedora moved it to
-// /usr/lib/sysimage/rpm with /var/lib/rpm a symlink there. The symlink case is
-// already covered by the first probe — /proc/<pid>/root is a chroot-like view,
-// so absolute symlinks inside it resolve against the *container's* root — but
-// probe both in case an image ships only the sysimage location. First hit wins
-// so a symlinked layout is never scanned twice.
-constexpr const char* kRpmSqliteProbes[] = {"/var/lib/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/rpmdb.sqlite"};
-constexpr const char* kRpmBdbProbes[]    = {"/var/lib/rpm/Packages", "/usr/lib/sysimage/rpm/Packages"};
+std::mutex   g_logMutex;
+ScanLogSink  g_logSink;
 
-[[nodiscard]] bool RegularFileExists(const std::string& path)
+void Log(ScanLogLevel level, const std::string& message)
 {
-    std::error_code ec;
-    return std::filesystem::is_regular_file(path, ec);
-}
-
-[[nodiscard]] std::string FirstExisting(const std::string& rootfs, const char* const (&probes)[2])
-{
-    for (const auto* probe : probes) {
-        if (auto path = rootfs + probe; RegularFileExists(path)) return path;
+    ScanLogSink sink;
+    {
+        std::lock_guard<std::mutex> lock{g_logMutex};
+        sink = g_logSink;
     }
-    return {};
+    if (sink) sink(level, message);
 }
 
-/// sqlite's unix VFS canonicalizes the database path (symlinks fully
-/// resolved), and /proc/<pid>/root is a magic symlink to the container's "/":
-/// canonicalization collapses the path onto the *host's* filesystem, where it
-/// doesn't exist — sqlite3_open_v2() on the /proc path fails outright, even
-/// though plain open()/read() on it works. The db is therefore copied to a
-/// private temp dir and opened there. That also solves two problems a direct
-/// open would have anyway: no lock/journal side-files ever touch the
-/// container's rootfs (which may be a read-only layer), and a pending -wal
-/// left by rpm can be applied, since the copy is ours to write.
-class TempDbCopy final
+class Fd final
 {
     public:
-        explicit TempDbCopy(const std::string& db_path)
-        {
-            char tmpl[] = "/tmp/wazuh_cbaseline_rpmdb_XXXXXX";
-            if (::mkdtemp(tmpl) == nullptr) {
-                throw std::runtime_error{"Failed to create temp dir for rpmdb copy"};
-            }
-            m_dir  = tmpl;
-            m_copy = m_dir + "/rpmdb.sqlite";
+        explicit Fd(int fd = -1) : m_fd{fd} {}
+        ~Fd() { reset(); }
+        Fd(const Fd&) = delete;
+        Fd& operator=(const Fd&) = delete;
+        Fd(Fd&& other) noexcept : m_fd{other.m_fd} { other.m_fd = -1; }
 
-            std::filesystem::copy_file(db_path, m_copy);
-            std::error_code ec;
-            std::filesystem::copy_file(db_path + "-wal", m_copy + "-wal", ec); // optional sidecar.
+        Fd& operator=(Fd&& other) noexcept
+        {
+            if (this != &other) reset(std::exchange(other.m_fd, -1));
+            return *this;
         }
 
-        ~TempDbCopy()
+        [[nodiscard]] int get() const noexcept { return m_fd; }
+        [[nodiscard]] explicit operator bool() const noexcept { return m_fd >= 0; }
+
+        [[nodiscard]] int release() noexcept { return std::exchange(m_fd, -1); }
+
+        void reset(int fd = -1) noexcept
         {
-            std::error_code ec;
-            std::filesystem::remove_all(m_dir, ec);
-        }
-
-        TempDbCopy(const TempDbCopy&) = delete;
-        TempDbCopy& operator=(const TempDbCopy&) = delete;
-
-        [[nodiscard]] const std::string& path() const noexcept { return m_copy; }
-
-    private:
-        std::string m_dir;
-        std::string m_copy;
-};
-
-/// Serves rpmdb.sqlite package-header blobs through the same one-method
-/// interface BerkeleyDbWrapper implements, so BerkeleyRpmDBReader's
-/// backend-agnostic header-blob parser handles both RPM backends unchanged.
-class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
-{
-    public:
-        explicit SqliteRpmDbWrapper(const std::string& db_path)
-            : m_temp_copy{db_path}
-        {
-            sqlite3* db = nullptr;
-
-            // READWRITE on the private copy: lets sqlite recover/apply the
-            // copied -wal, which a read-only open is not allowed to do.
-            if (sqlite3_open_v2(m_temp_copy.path().c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) {
-                const std::string msg = (db != nullptr) ? sqlite3_errmsg(db) : "out of memory";
-                sqlite3_close(db);
-                throw std::runtime_error{"Failed to open rpmdb '" + db_path + "': " + msg};
-            }
-            m_db.reset(db);
-
-            sqlite3_stmt* stmt = nullptr;
-
-            if (sqlite3_prepare_v2(m_db.get(), "SELECT blob FROM Packages ORDER BY hnum;", -1, &stmt, nullptr) !=
-                    SQLITE_OK) {
-                throw std::runtime_error{"Failed to query rpmdb '" + db_path + "': " + sqlite3_errmsg(m_db.get())};
-            }
-            m_stmt.reset(stmt);
-        }
-
-        int32_t getRow(DBT& key, DBT& data) override
-        {
-            std::memset(&key, 0, sizeof(DBT));
-            std::memset(&data, 0, sizeof(DBT));
-
-            // BerkeleyRpmDBReader unconditionally skips the first row it reads
-            // (the BDB Packages file starts with a metadata record). sqlite has
-            // no such record, so serve one synthetic empty row for that skip.
-            if (m_synthetic_first_row) {
-                m_synthetic_first_row = false;
-                return 0;
-            }
-
-            if (sqlite3_step(m_stmt.get()) != SQLITE_ROW) return 1; // non-zero = cursor end.
-
-            const auto* blob = sqlite3_column_blob(m_stmt.get(), 0);
-            const auto  size = sqlite3_column_bytes(m_stmt.get(), 0);
-            if (blob == nullptr || size <= 0) return getRow(key, data); // NULL blob row: skip to the next.
-
-            m_current_blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
-            data.data = m_current_blob.data();
-            data.size = static_cast<u_int32_t>(m_current_blob.size());
-            return 0;
+            if (m_fd >= 0) ::close(m_fd);
+            m_fd = fd;
         }
 
     private:
-        struct SqliteCloser
-        {
-            void operator()(sqlite3* db) const { sqlite3_close(db); }
-            void operator()(sqlite3_stmt* stmt) const { sqlite3_finalize(stmt); }
-        };
-
-        TempDbCopy                                  m_temp_copy;
-        std::unique_ptr<sqlite3, SqliteCloser>      m_db;
-        std::unique_ptr<sqlite3_stmt, SqliteCloser> m_stmt;
-        std::vector<uint8_t>                        m_current_blob;
-        bool                                        m_synthetic_first_row{true};
+        int m_fd;
 };
 
-[[nodiscard]] std::string JsonField(const nlohmann::json& j, const char* key)
+// Declared here rather than taken from <linux/openat2.h>, which the package
+// builders' older system headers do not have. Stable kernel ABI since 5.6.
+struct OpenHow
 {
-    const auto it = j.find(key);
-    if (it == j.end() || !it->is_string()) return {};
-    auto value = it->get<std::string>();
-    return (value == UNKNOWN_VALUE) ? std::string{} : value; // sysinfo's "unknown" is a single space.
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+
+#ifndef O_PATH
+#define O_PATH 010000000 // Same reason: missing from the builders' <fcntl.h>. Kernel ABI since 2.6.39.
+#endif
+
+constexpr uint64_t kResolveNoMagicLinks = 0x02;
+constexpr uint64_t kResolveInRoot       = 0x10;
+constexpr long     kSysOpenat2          = 437;
+constexpr int      kMaxSymlinks         = 40;
+constexpr int      kOpenat2Retries      = 3;
+
+std::atomic<bool> g_noOpenat2{false};
+
+[[nodiscard]] int OpenWithOpenat2(int root_fd, const std::string& path, int flags)
+{
+    OpenHow how{};
+    how.flags   = static_cast<uint64_t>(flags);
+    how.resolve = kResolveInRoot | kResolveNoMagicLinks;
+
+    int fd = -1;
+    // EAGAIN: a concurrent rename or mount made the kernel unable to vouch for the resolution.
+    for (int attempt = 0; attempt < kOpenat2Retries; ++attempt) {
+        fd = static_cast<int>(::syscall(kSysOpenat2, root_fd, path.c_str(), &how, sizeof(how)));
+        if (fd >= 0 || errno != EAGAIN) break;
+    }
+    return fd;
 }
 
-[[nodiscard]] PackageBaselineRow RowFromHelperJson(const nlohmann::json& j, std::string format)
+[[nodiscard]] std::deque<std::string> SplitPath(const std::string& path)
 {
-    PackageBaselineRow row;
-    row.name         = JsonField(j, "name");
-    row.version      = JsonField(j, "version_"); // dbsync column name, both helpers emit it.
-    row.architecture = JsonField(j, "architecture");
-    row.description  = JsonField(j, "description");
-    row.size         = j.value("size", static_cast<int64_t>(0));
-    row.vendor       = JsonField(j, "vendor");
-    row.install_time = JsonField(j, "installed");
-    row.category     = JsonField(j, "category");
-    row.source       = JsonField(j, "source");
-    row.format       = std::move(format);
-    return row;
+    std::deque<std::string> parts;
+    size_t begin = 0;
+
+    while (begin <= path.size()) {
+        auto end = path.find('/', begin);
+        if (end == std::string::npos) end = path.size();
+        if (end > begin && path.compare(begin, end - begin, ".") != 0) parts.emplace_back(path.substr(begin, end - begin));
+        begin = end + 1;
+    }
+    return parts;
 }
 
-void ScanDpkg(const std::string& status_path, std::vector<PackageBaselineRow>& out)
+/// Resolves `path` one component at a time from the container's root. No
+/// component is opened without O_NOFOLLOW: a symlink is read and its target
+/// spliced into what is left to resolve, so an absolute one restarts at the
+/// root and ".." never goes above it, whatever the container swaps meanwhile.
+[[nodiscard]] int WalkOpen(int root_fd, const std::string& path, int flags)
 {
-    std::ifstream file{status_path};
-    if (!file) return;
+    std::vector<Fd> dirs;
+    dirs.emplace_back(::fcntl(root_fd, F_DUPFD_CLOEXEC, 0));
+    if (!dirs.back()) return -1;
 
-    // Same block-splitting shape as sysinfo's getDpkgInfo() — that function is
-    // directly reusable (it takes the status-file path), but compiling its TU
-    // drags FileSystemWrapper + the python-package walker into this module, so
-    // the 20-line loop lives here and the actual parser is the reused one.
-    std::string line;
-    std::vector<std::string> block;
+    auto pending = SplitPath(path);
+    int links = 0;
 
-    const auto flush = [&out, &block]() {
-        if (block.empty()) return;
-        try {
-            if (auto pkg = PackageLinuxHelper::parseDpkg(block); !pkg.empty()) {
-                out.push_back(RowFromHelperJson(pkg, "deb"));
-            }
-        } catch (...) {
-            // A malformed block (no Status field, non-numeric size) aborts that
-            // package only, never the scan.
-        }
-        block.clear();
+    const auto fail = [](int error) {
+        errno = error;
+        return -1;
     };
 
-    while (std::getline(file, line)) {
-        if (line.empty()) {
-            flush();
-        } else if (!block.empty() && line.front() == ' ') {
-            block.back() += "\n" + line; // continuation (multi-line Description).
-        } else {
-            block.push_back(line);
+    while (!pending.empty()) {
+        const auto name = pending.front();
+        pending.pop_front();
+
+        if (name == "..") {
+            if (dirs.size() > 1) dirs.pop_back();
+            continue;
         }
+
+        struct stat st {};
+        if (::fstatat(dirs.back().get(), name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+
+        if (S_ISLNK(st.st_mode)) {
+            if (++links > kMaxSymlinks) return fail(ELOOP);
+
+            char target[4096];
+            const auto length = ::readlinkat(dirs.back().get(), name.c_str(), target, sizeof(target));
+            if (length < 0) return -1;
+            if (static_cast<size_t>(length) >= sizeof(target)) return fail(ENAMETOOLONG);
+
+            const std::string link{target, static_cast<size_t>(length)};
+            if (!link.empty() && link.front() == '/') dirs.resize(1);
+
+            const auto parts = SplitPath(link);
+            pending.insert(pending.begin(), parts.begin(), parts.end());
+            continue;
+        }
+
+        if (pending.empty()) return ::openat(dirs.back().get(), name.c_str(), flags | O_NOFOLLOW);
+
+        if (!S_ISDIR(st.st_mode)) return fail(ENOTDIR);
+
+        Fd next{::openat(dirs.back().get(), name.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+        if (!next) return -1;
+        dirs.push_back(std::move(next));
     }
-    flush();
+
+    // The path names the root itself, or a directory a symlink led back to.
+    return ::openat(dirs.back().get(), ".", flags);
 }
 
-void ScanDpkgStatusD(const std::string& status_d_dir, std::vector<PackageBaselineRow>& out)
+[[nodiscard]] bool IsAbsent(int error)
 {
-    // Distroless images ship no /var/lib/dpkg/status; each package instead has
-    // its own status-format file under status.d/ (usually without a Status
-    // line, since dpkg itself never ran). parseDpkg() requires "ok installed",
-    // so a synthetic Status line is appended when the block lacks one — every
-    // file present in status.d/ is an installed package by construction.
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator{status_d_dir, ec}) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension() == ".md5sums") continue; // checksum sidecars, not package blocks.
-
-        std::ifstream file{entry.path()};
-        if (!file) continue;
-
-        std::string line;
-        std::vector<std::string> block;
-        bool has_status = false;
-
-        while (std::getline(file, line)) {
-            if (line.empty()) continue; // one package per file: blank lines never split.
-            if (!block.empty() && line.front() == ' ') {
-                block.back() += "\n" + line;
-            } else {
-                has_status = has_status || line.rfind("Status:", 0) == 0;
-                block.push_back(line);
-            }
-        }
-
-        if (block.empty()) continue;
-        if (!has_status) block.emplace_back("Status: install ok installed");
-
-        try {
-            if (auto pkg = PackageLinuxHelper::parseDpkg(block); !pkg.empty()) {
-                out.push_back(RowFromHelperJson(pkg, "deb"));
-            }
-        } catch (...) {
-            // Same per-package containment as the classic status file.
-        }
-    }
+    return error == ENOENT || error == ENOTDIR;
 }
 
-void ScanRpm(std::shared_ptr<IBerkeleyDbWrapper> wrapper, std::vector<PackageBaselineRow>& out)
+enum class Outcome
 {
-    BerkeleyRpmDBReader reader{std::move(wrapper)};
+    Absent,  ///< Not there, or not a regular file.
+    Read,    ///< Read in full.
+    Failed,  ///< There, and not read in full for a reason of the machine; already logged.
+    Damaged, ///< There, and not readable by any attempt (over the cap, a symlink loop); already logged.
+};
 
-    for (auto row_str = reader.getNext(); !row_str.empty(); row_str = reader.getNext()) {
-        try {
-            if (auto pkg = PackageLinuxHelper::parseRpm(row_str); !pkg.empty()) {
-                out.push_back(RowFromHelperJson(pkg, "rpm"));
-            }
-        } catch (...) {
-            // Same per-package containment as dpkg.
-        }
-    }
+/// Opening a path that loops or is too long fails the same way every time.
+[[nodiscard]] bool IsPermanentOpenError(int error)
+{
+    return error == ELOOP || error == ENAMETOOLONG;
 }
 
-void ScanApk(const std::string& installed_path, std::vector<PackageBaselineRow>& out)
+[[nodiscard]] Outcome ReadDatabase(int root_fd, const std::string& relative_path, const std::string& name, std::string& content)
 {
-    std::ifstream file{installed_path};
-    if (!file) return;
-
-    std::string line;
-    std::vector<std::string> block;
-
-    const auto flush = [&out, &block]() {
-        if (block.empty()) return;
-        PackageBaselineRow row;
-        if (ParseApkBlock(block, row)) out.push_back(std::move(row));
-        block.clear();
-    };
-
-    while (std::getline(file, line)) {
-        if (line.empty()) {
-            flush();
-        } else {
-            block.push_back(line);
-        }
+    Fd fd{OpenInRoot(root_fd, relative_path, O_RDONLY)};
+    if (!fd) {
+        if (IsAbsent(errno)) return Outcome::Absent;
+        const int error = errno;
+        Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be opened: " + std::strerror(error));
+        return IsPermanentOpenError(error) ? Outcome::Damaged : Outcome::Failed;
     }
-    flush();
+
+    switch (ReadRegularFile(fd.get(), MAX_PACKAGE_DB_SIZE, content)) {
+        case FileReadStatus::Ok:
+            return Outcome::Read;
+        case FileReadStatus::NotRegular:
+            return Outcome::Absent;
+        case FileReadStatus::TooLarge:
+            Log(ScanLogLevel::Warning, "Package database '" + name + "' is larger than the supported size, skipping it.");
+            return Outcome::Damaged;
+        case FileReadStatus::Failed:
+            Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be read: " + std::strerror(errno));
+            return Outcome::Failed;
+    }
+    return Outcome::Failed;
+}
+
+/// The status.d entries as a group. `Read` when they were all read (or there
+/// are none), in which case they are added to `files`; otherwise the group is
+/// dropped and `files` is left alone.
+[[nodiscard]] Outcome CollectStatusD(int root_fd, const std::string& rootfs, PackageDb::Files& files)
+{
+    const std::string directory{PackageDb::DPKG_STATUS_D_DIRECTORY};
+    const auto name = rootfs + "/" + directory;
+
+    Fd dirFd{OpenInRoot(root_fd, directory, O_RDONLY | O_DIRECTORY)};
+    if (!dirFd) {
+        const int error = errno;
+        if (IsAbsent(error)) return Outcome::Read;
+        Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be opened: " + std::strerror(error));
+        return IsPermanentOpenError(error) ? Outcome::Damaged : Outcome::Failed;
+    }
+
+    std::vector<std::string> names;
+    {
+        DIR* dir = ::fdopendir(dirFd.get());
+        if (dir == nullptr) {
+            Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be listed: " + std::strerror(errno));
+            return Outcome::Failed;
+        }
+        static_cast<void>(dirFd.release()); // owned by `dir` now.
+
+        while (const dirent* entry = ::readdir(dir)) {
+            const std::string entryName = entry->d_name;
+            if (entryName == "." || entryName == "..") continue;
+            names.push_back(entryName);
+            if (names.size() > MAX_STATUS_D_ENTRIES) break;
+        }
+        ::closedir(dir);
+    }
+
+    if (names.size() > MAX_STATUS_D_ENTRIES) {
+        Log(ScanLogLevel::Warning, "Package database '" + name + "' has more entries than the supported number, skipping it.");
+        return Outcome::Damaged;
+    }
+
+    PackageDb::Files entries;
+    std::uintmax_t   bytes = 0;
+
+    for (const auto& entryName : names) {
+        const auto key = directory + "/" + entryName;
+        if (!PackageDb::isStatusDEntry(key)) continue;
+
+        std::string content;
+        const auto outcome = ReadDatabase(root_fd, key, rootfs + "/" + key, content);
+        if (outcome == Outcome::Failed || outcome == Outcome::Damaged) return outcome;
+        if (outcome == Outcome::Absent) continue;
+
+        bytes += content.size();
+        if (bytes > MAX_PACKAGE_DB_SIZE) {
+            Log(ScanLogLevel::Warning, "Package database '" + name + "' is larger than the supported size, skipping it.");
+            return Outcome::Damaged;
+        }
+        entries[key] = std::move(content);
+    }
+
+    files.merge(entries);
+    return Outcome::Read;
 }
 
 } // namespace
 
-bool ParseApkBlock(const std::vector<std::string>& block, PackageBaselineRow& row)
+int OpenInRoot(int root_fd, const std::string& path, int flags, bool walk_only)
 {
-    row = PackageBaselineRow{};
-    row.format = "apk";
+    flags |= O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
 
-    for (const auto& line : block) {
-        if (line.size() < 2 || line[1] != ':') continue;
-        const auto value = line.substr(2);
+    if (!walk_only && !g_noOpenat2.load()) {
+        const int fd = OpenWithOpenat2(root_fd, path, flags);
+        if (fd >= 0) return fd;
 
-        switch (line.front()) {
-            case 'P': row.name = value; break;
-            case 'V': row.version = value; break;
-            case 'A': row.architecture = value; break;
-            case 'T': row.description = value; break;
-            case 'm': row.vendor = value; break;
-            case 'o': row.source = value; break;
-            case 'I':
-                try {
-                    row.size = std::stoll(value);
-                } catch (...) {
-                    row.size = 0;
-                }
-                break;
-            default: break; // dependency/checksum lines are not inventory fields.
+        // No openat2 here: an old kernel (ENOSYS) or a seccomp filter that refuses it (EPERM, which the
+        // RESOLVE_* flags never produce). The walk resolves the same way, so it stands in for good.
+        if (errno == ENOSYS || errno == EPERM) {
+            g_noOpenat2.store(true);
+        } else if (errno != EAGAIN) {
+            return -1;
         }
+        // EAGAIN after the retries: the kernel could not vouch for this resolution, the walk can.
     }
-
-    return !row.name.empty();
+    return WalkOpen(root_fd, path, flags);
 }
 
-std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs)
+FileReadStatus ReadRegularFile(int fd, std::uintmax_t cap, std::string& content)
 {
-    std::vector<PackageDbFormat> found;
+    content.clear();
 
-    if (RegularFileExists(rootfs + kDpkgStatusPath)) {
-        found.push_back(PackageDbFormat::Dpkg);
-    } else {
-        std::error_code ec;
-        if (std::filesystem::is_directory(rootfs + kDpkgStatusDDir, ec)) {
-            found.push_back(PackageDbFormat::DpkgStatusD);
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) return FileReadStatus::Failed;
+    if (!S_ISREG(st.st_mode)) return FileReadStatus::NotRegular;
+    if (st.st_size > 0 && static_cast<std::uintmax_t>(st.st_size) > cap) return FileReadStatus::TooLarge;
+    if (st.st_size > 0) content.reserve(static_cast<size_t>(st.st_size));
+
+    char buffer[64 * 1024];
+    for (;;) {
+        const auto count = ::read(fd, buffer, sizeof(buffer));
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            return FileReadStatus::Failed;
+        }
+        if (count == 0) return FileReadStatus::Ok;
+
+        content.append(buffer, static_cast<size_t>(count));
+        if (content.size() > cap) {
+            content.clear();
+            return FileReadStatus::TooLarge;
         }
     }
-    if (RegularFileExists(rootfs + kApkInstalledPath)) found.push_back(PackageDbFormat::Apk);
-
-    if (!FirstExisting(rootfs, kRpmSqliteProbes).empty()) {
-        found.push_back(PackageDbFormat::RpmSqlite);
-    } else if (!FirstExisting(rootfs, kRpmBdbProbes).empty()) {
-        // rpm ≥ 4.16 may leave a stale BDB Packages file next to rpmdb.sqlite;
-        // BDB is only the truth when no sqlite db exists.
-        found.push_back(PackageDbFormat::RpmBdb);
-    }
-
-    return found;
 }
 
-std::vector<PackageBaselineRow> ScanContainerPackages(pid_t pid)
+void SetScanLogSink(ScanLogSink sink)
 {
-    std::vector<PackageBaselineRow> out;
-    const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
+    std::lock_guard<std::mutex> lock{g_logMutex};
+    g_logSink = std::move(sink);
+}
 
-    for (const auto format : DetectPackageDbs(rootfs)) {
-        try {
-            switch (format) {
-                case PackageDbFormat::Dpkg:
-                    ScanDpkg(rootfs + kDpkgStatusPath, out);
-                    break;
-                case PackageDbFormat::DpkgStatusD:
-                    ScanDpkgStatusD(rootfs + kDpkgStatusDDir, out);
-                    break;
-                case PackageDbFormat::Apk:
-                    ScanApk(rootfs + kApkInstalledPath, out);
-                    break;
-                case PackageDbFormat::RpmSqlite:
-                    ScanRpm(std::make_shared<SqliteRpmDbWrapper>(FirstExisting(rootfs, kRpmSqliteProbes)), out);
-                    break;
-                case PackageDbFormat::RpmBdb:
-                    ScanRpm(std::make_shared<BerkeleyDbWrapper>(FirstExisting(rootfs, kRpmBdbProbes)), out);
-                    break;
-            }
-        } catch (...) {
-            // An unreadable/corrupt database yields whatever was parsed before
-            // the failure; other databases (and the rest of the baseline) go on.
+void SetPackageScanStopping(bool stopping)
+{
+    g_stopping.store(stopping);
+}
+
+CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs)
+{
+    CollectedPackageFiles collected;
+
+    Fd rootFd{::open(rootfs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)};
+    if (!rootFd) {
+        // A container that exited meanwhile is the ordinary reason, and says nothing worth a warning.
+        if (errno != ENOENT) {
+            Log(ScanLogLevel::Warning, "The root '" + rootfs + "' could not be opened: " + std::strerror(errno));
+        }
+        collected.complete = false;
+        collected.retry    = true;
+        return collected;
+    }
+
+    std::set<std::string> formatsSettled;
+
+    for (const auto& location : PackageDb::databaseLocations()) {
+        if (formatsSettled.count(location.format) > 0) continue; // the parser would skip it.
+
+        std::string content;
+        const auto outcome = ReadDatabase(rootFd.get(), location.path, rootfs + "/" + location.path, content);
+        if (outcome == Outcome::Absent) continue;
+
+        // A preferred location that cannot be read is not replaced by an older one of the same format.
+        formatsSettled.insert(location.format);
+
+        if (outcome == Outcome::Failed || outcome == Outcome::Damaged) {
+            collected.complete = false;
+            if (outcome == Outcome::Failed) collected.retry = true;
+            continue;
+        }
+        collected.files[location.path] = std::move(content);
+    }
+
+    const auto statusD = CollectStatusD(rootFd.get(), rootfs, collected.files);
+    if (statusD == Outcome::Failed || statusD == Outcome::Damaged) {
+        collected.complete = false;
+        if (statusD == Outcome::Failed) collected.retry = true;
+    }
+
+    return collected;
+}
+
+PackageBaselineRow ToBaselineRow(PackageDb::Package&& package)
+{
+    PackageBaselineRow row;
+    row.name         = std::move(package.name);
+    row.version      = std::move(package.version);
+    row.architecture = std::move(package.architecture);
+    row.description  = std::move(package.description);
+    row.size         = package.size;
+    row.vendor       = std::move(package.vendor);
+    row.install_time = std::move(package.installed);
+    row.category     = std::move(package.category);
+    row.source       = std::move(package.source);
+    row.format       = std::move(package.type);
+    return row;
+}
+
+PackageScanResult ScanRootfsPackages(const std::string& rootfs, const PackageDb::BerkeleyDbOptions* berkeley_db)
+{
+    PackageScanResult result;
+
+    PackageDb::BerkeleyDbOptions options;
+    if (berkeley_db != nullptr) options = *berkeley_db;
+    options.stop = [] { return g_stopping.load(); };
+
+    PackageDb::Result read;
+    try {
+        auto collected = CollectPackageDbFiles(rootfs);
+        result.complete = collected.complete;
+        result.retry    = collected.retry;
+        read = PackageDb::read(collected.files, options);
+    } catch (const std::exception& e) {
+        // The parser reports instead of throwing; this is the machine (memory), and the rest of the baseline goes on.
+        Log(ScanLogLevel::Warning, "Package databases of '" + rootfs + "' could not be read: " + e.what());
+        result.complete = false;
+        result.retry    = true;
+        return result;
+    }
+
+    // A read cut short by a shutdown is not a finding about the database.
+    const bool stopping = g_stopping.load();
+
+    for (const auto& database : read.databases) {
+        const auto name = "Package database '" + database.path + "' of '" + rootfs + "'";
+
+        if (!database.error.empty()) {
+            result.complete = false;
+            if (database.timedOut) result.timed_out = true;
+            else if (database.transient) result.retry = true;
+            if (!stopping) Log(ScanLogLevel::Warning, name + " could not be read: " + database.error);
+        }
+        if (!database.warning.empty()) {
+            Log(ScanLogLevel::Warning, name + ": " + database.warning);
         }
     }
 
-    return out;
+    if (stopping) {
+        result.complete = false;
+        result.retry    = true;
+    }
+
+    result.rows.reserve(read.packages.size());
+    for (auto& package : read.packages) result.rows.push_back(ToBaselineRow(std::move(package)));
+    return result;
+}
+
+PackageScanResult ScanContainerPackages(pid_t pid)
+{
+    return ScanRootfsPackages("/proc/" + std::to_string(pid) + "/root");
 }
 
 } // namespace wazuh::container_baseline

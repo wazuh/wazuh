@@ -7,6 +7,9 @@
 
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -347,6 +350,23 @@ TEST(FingerprintImageSources, StatusDirectoryEntriesAreFingerprinted)
     EXPECT_NE(rewritten, root.fingerprint());
 }
 
+TEST(FingerprintImageSources, StatusDirectoryEntriesUpToThePackageScanBoundAreAllFingerprinted)
+{
+    // The package scan reads a status.d of up to MAX_STATUS_D_ENTRIES entries and fails a bigger one, so
+    // the fingerprint has to see a change to the last entry it may have read.
+    TempRootfs root;
+    for (std::size_t i = 0; i < wazuh::container_baseline::MAX_STATUS_D_ENTRIES; ++i)
+    {
+        root.write(std::string(kStatusDir) + "/p" + std::to_string(i), "a");
+    }
+    root.setMtime(kStatusDir);
+    const auto before = root.fingerprint();
+
+    root.write(std::string(kStatusDir) + "/p999", "b");
+    root.setMtime(kStatusDir);
+    EXPECT_NE(before, root.fingerprint());
+}
+
 TEST(FingerprintImageSources, ASymlinkedSourceFollowsItsTarget)
 {
     // The scanners read through the link, so the target is what counts.
@@ -446,4 +466,169 @@ TEST(FindOrScanImagePart, AnEmptyDigestScansEveryTime)
     ASSERT_TRUE(FindOrScan(cache, "", ImagePart::os, root, scans));
     EXPECT_EQ(scans, 2);
     EXPECT_EQ(cache.size(), 0U);
+}
+
+namespace {
+
+// A packages scan of `root` that fails the way `configure` says, counting the scans it makes.
+std::shared_ptr<const ImageContentCache::Entry>
+FindOrScanFailing(ImageContentCache& cache, const TempRootfs& root, int& scans,
+                  const std::function<void(ImageContentCache::Entry&)>& configure)
+{
+    return FindOrScanImagePart(cache, "sha256:a", ImagePart::packages, root.at(""),
+                               [&scans, &configure](ImageContentCache::Entry& entry)
+    {
+        ++scans;
+        entry.complete = false;
+        configure(entry);
+    });
+}
+
+} // namespace
+
+TEST(FindOrScanImagePart, AnIncompleteScanOfAFailureOfTheMachineIsReturnedButNeverCached)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto machine = [](ImageContentCache::Entry& entry)
+    {
+        entry.retry = true;
+    };
+
+    const auto first = FindOrScanFailing(cache, root, scans, machine);
+    ASSERT_TRUE(first);
+    EXPECT_FALSE(first->complete);
+
+    static_cast<void>(FindOrScanFailing(cache, root, scans, machine));
+    EXPECT_EQ(scans, 2) << "a read that failed for a reason of the machine is read again";
+    EXPECT_EQ(cache.size(), 0U);
+}
+
+TEST(FindOrScanImagePart, AnIncompleteScanOfAnImagePropertyIsCachedAndStaysIncomplete)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto image = [](ImageContentCache::Entry&) {};
+
+    static_cast<void>(FindOrScanFailing(cache, root, scans, image));
+    const auto second = FindOrScanFailing(cache, root, scans, image);
+
+    EXPECT_EQ(scans, 1) << "a damaged or oversize database is not read again for every replica";
+    ASSERT_TRUE(second);
+    EXPECT_FALSE(second->complete) << "the cached entry still reports the gap, so no row is read as a deletion";
+    EXPECT_EQ(cache.size(), 1U);
+    EXPECT_EQ(cache.hits(), 1U);
+
+    root.write("var/lib/dpkg/status", "Package: a\nPackage: b");
+    root.setMtime("var/lib/dpkg/status", 12345);
+    static_cast<void>(FindOrScanFailing(cache, root, scans, image));
+    EXPECT_EQ(scans, 2) << "a changed database is read again";
+}
+
+TEST(FindOrScanImagePart, ATimeoutIsRetriedTwiceAndKeptOnTheThirdInARow)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+
+    for (std::size_t scan = 1; scan < ImageContentCache::MAX_TIMED_OUT_READS; ++scan)
+    {
+        static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+        EXPECT_EQ(cache.size(), 0U) << "timeout " << scan << " is the machine's until it repeats";
+    }
+
+    const auto last = FindOrScanFailing(cache, root, scans, timedOut);
+    EXPECT_EQ(scans, static_cast<int>(ImageContentCache::MAX_TIMED_OUT_READS));
+    EXPECT_FALSE(last->complete);
+    EXPECT_EQ(cache.size(), 1U) << "the third timeout in a row is kept";
+
+    const auto hit = FindOrScanFailing(cache, root, scans, timedOut);
+    EXPECT_EQ(scans, static_cast<int>(ImageContentCache::MAX_TIMED_OUT_READS)) << "and no longer scanned";
+    EXPECT_FALSE(hit->complete);
+}
+
+TEST(ImageContentCache, AScanThatDidNotTimeOutEndsTheRunOfTimeouts)
+{
+    ImageContentCache cache;
+
+    EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    cache.forgetTimedOutReads("k");
+
+    EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    EXPECT_TRUE(cache.noteTimedOutRead("k")) << "three in a row after the break, not five";
+    EXPECT_FALSE(cache.noteTimedOutRead("k")) << "and the count starts over once it is kept";
+}
+
+TEST(ImageContentCache, AChangedFingerprintDoesNotStartANewRunOfTimeouts)
+{
+    ImageContentCache cache;
+
+    // The run is the container's, not the file's: touching the database between scans does not buy a fresh start.
+    EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    EXPECT_TRUE(cache.noteTimedOutRead("k"));
+    EXPECT_FALSE(cache.noteTimedOutRead("other"));
+}
+
+TEST(FindOrScanImagePart, ATimeoutRunSurvivesAChangeOfTheFilesBetweenScans)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+
+    static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    root.write("var/lib/dpkg/status", "Package: b");
+    root.setMtime("var/lib/dpkg/status", 111);
+    static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    root.write("var/lib/dpkg/status", "Package: c");
+    root.setMtime("var/lib/dpkg/status", 222);
+    static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+
+    EXPECT_EQ(scans, 3);
+    EXPECT_EQ(cache.size(), 1U) << "the third timeout in a row is kept, whatever the files did meanwhile";
+}
+
+TEST(ImageContentCache, AnEmptyKeyNeverCountsTimeouts)
+{
+    ImageContentCache cache;
+
+    for (std::size_t i = 0; i < ImageContentCache::MAX_TIMED_OUT_READS + 1; ++i)
+    {
+        EXPECT_FALSE(cache.noteTimedOutRead(""));
+    }
+}
+
+TEST(FindOrScanImagePart, ACompleteScanIsStillCached)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+
+    const auto scan = [&scans](ImageContentCache::Entry& entry)
+    {
+        ++scans;
+        entry.complete = true;
+    };
+
+    static_cast<void>(FindOrScanImagePart(cache, "sha256:a", ImagePart::packages, root.at(""), scan));
+    EXPECT_TRUE(FindOrScanImagePart(cache, "sha256:a", ImagePart::packages, root.at(""), scan)->complete);
+    EXPECT_EQ(scans, 1);
+    EXPECT_EQ(cache.size(), 1U);
 }

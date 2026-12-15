@@ -2,6 +2,8 @@
 
 #include "container_baseline_scanner.hpp"
 #include "container_instances_client.hpp"
+#include "container_status_c.hpp"
+#include "package_scanner.hpp"
 
 #include <cstddef>
 #include <functional>
@@ -99,17 +101,7 @@ ContainerStatusSink MakeStatusSink(cb_container_status_sink_t sink, void* user_d
     if (sink == nullptr) return {};
 
     return [sink, user_data](const ContainerStatus& status) {
-        cb_container_status_t out{};
-
-        out.container_id      = status.container_id.c_str();
-        out.partial           = status.partial ? 1 : 0;
-        out.row_cap_hit       = status.row_cap_hit ? 1 : 0;
-        out.rootfs_unreadable = status.rootfs_unreadable ? 1 : 0;
-        out.paths_rejected    = status.paths_rejected ? 1 : 0;
-        out.roots_missing     = status.roots_missing;
-        out.roots_scanned     = status.roots_scanned;
-        out.netns_host_scoped = status.netns_host_scoped ? 1 : 0;
-        out.netns_unreadable  = status.netns_unreadable ? 1 : 0;
+        const auto out = wazuh::container_baseline::ToCStatus(status);
 
         /* `out` and the string it borrows both outlive the call: the sink
          * contract is synchronous, and a consumer that keeps the pointer past
@@ -359,4 +351,21 @@ extern "C" int cbaseline_list_containers_ex(const char*            connector_soc
 extern "C" int cbaseline_list_containers(const char* connector_socket_path, cb_container_id_sink_t sink, void* user_data)
 {
     return cbaseline_list_containers_ex(connector_socket_path, sink, user_data, nullptr);
+}
+
+extern "C" void cbaseline_set_log_function(cb_log_fn_t log)
+{
+    if (log == nullptr) {
+        wazuh::container_baseline::SetScanLogSink({});
+        return;
+    }
+
+    wazuh::container_baseline::SetScanLogSink([log](wazuh::container_baseline::ScanLogLevel level, const std::string& message) {
+        log(level == wazuh::container_baseline::ScanLogLevel::Warning ? CB_LOG_WARNING : CB_LOG_DEBUG, message.c_str());
+    });
+}
+
+extern "C" void cbaseline_set_stopping(int stopping)
+{
+    wazuh::container_baseline::SetPackageScanStopping(stopping != 0);
 }

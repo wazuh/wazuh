@@ -159,6 +159,11 @@ typedef struct cb_container_status
      * of CAP_SYS_ADMIN — worth logging, since interface rows are then absent
      * for an environmental reason rather than a factual one. */
     int netns_unreadable;
+
+    /* != 0 means the container's package databases could not all be read in
+     * full, so the absence of package rows is not a removal. Concerns the
+     * packages table only; `partial` is unaffected. */
+    int packages_incomplete;
 } cb_container_status_t;
 
 typedef void (*cb_container_status_sink_t)(const cb_container_status_t* status, void* user_data);
@@ -475,6 +480,25 @@ EXPORTED int cbaseline_list_containers_ex(const char*            connector_socke
                                           cb_container_id_sink_t sink,
                                           void*                  user_data,
                                           cb_list_status_t*      out_status);
+
+/* --- package scan reporting ------------------------------------------------ */
+
+typedef enum cb_log_level_t {
+    CB_LOG_DEBUG   = 0,
+    CB_LOG_WARNING = 1
+} cb_log_level_t;
+
+typedef void (*cb_log_fn_t)(cb_log_level_t level, const char* message);
+
+/* Where the package scan reports what it could not read. NULL drops the
+ * messages. Set before the first baseline run; the callback may be called from
+ * any scan thread. */
+EXPORTED void cbaseline_set_log_function(cb_log_fn_t log);
+
+/* Tells a baseline in progress that the caller is shutting down, so a package
+ * database read that is still running is cancelled instead of waited for. Set
+ * back to 0 when the caller starts again. */
+EXPORTED void cbaseline_set_stopping(int stopping);
 
 #ifdef __cplusplus
 }

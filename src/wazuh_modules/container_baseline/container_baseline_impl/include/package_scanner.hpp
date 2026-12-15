@@ -4,18 +4,25 @@
 
 #include <sys/types.h>
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <string>
 #include <vector>
+
+namespace PackageDb {
+struct Package;
+struct BerkeleyDbOptions;
+}
 
 namespace wazuh::container_baseline {
 
 /// @brief One installed package read from a container's own package database.
 ///
-/// Field names mirror the json PackageLinuxHelper::parseDpkg()/parseRpm()
-/// emit (data_provider/src/packages/*.h) — those two helpers are reused
-/// verbatim, so this struct is just their common key set plus container
-/// context. `format` is "deb", "rpm" or "apk".
+/// Mirrors PackageDb::Package (the parser container image scanning uses) minus
+/// the fields no column stores, plus container context. `format` is "deb",
+/// "rpm" or "apk".
 struct PackageBaselineRow : ContainerScoped
 {
     std::string name;
@@ -30,43 +37,124 @@ struct PackageBaselineRow : ContainerScoped
     std::string format;
 };
 
-/// @brief Which package database(s) a rootfs carries. A normal image has
-/// exactly one; distroless/scratch has none (empty result, not an error).
-enum class PackageDbFormat
+/// @brief Largest package database file read; a bigger one is a failed read.
+/// Same bound as the images side.
+inline constexpr std::uintmax_t MAX_PACKAGE_DB_SIZE = 64ull * 1024 * 1024;
+
+/// @brief Most entries read from the dpkg status.d directory. The image content
+/// cache fingerprints no more than this many, so a bigger directory is a failed
+/// read rather than one the cache cannot see change.
+inline constexpr std::size_t MAX_STATUS_D_ENTRIES = 4096;
+
+enum class ScanLogLevel
 {
-    Dpkg,        ///< /var/lib/dpkg/status               (Debian, Ubuntu)
-    DpkgStatusD, ///< /var/lib/dpkg/status.d/<pkg>       (distroless: one status block per file)
-    Apk,         ///< /lib/apk/db/installed              (Alpine)
-    RpmSqlite,   ///< /var/lib/rpm/rpmdb.sqlite          (RHEL 9+, Fedora 37+)
-    RpmBdb,      ///< /var/lib/rpm/Packages, BerkeleyDB  (RHEL 7/8, CentOS)
+    Debug,
+    Warning,
 };
 
-/// @brief Probe `rootfs` (a "/proc/<pid>/root"-style prefix) for known package
-/// databases. Order is fixed: dpkg, apk, rpm-sqlite, rpm-bdb; rpm-bdb is only
-/// reported when no rpmdb.sqlite exists (rpm ≥ 4.16 leaves both, sqlite wins).
-[[nodiscard]] std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs);
+/// @brief Where the package scan reports what it could not read. Empty (the
+/// default) drops the messages.
+using ScanLogSink = std::function<void(ScanLogLevel, const std::string&)>;
+void SetScanLogSink(ScanLogSink sink);
 
-/// @brief Parse one apk "installed" block (blank-line-separated, one-letter
-/// "K:value" lines: P=name V=version A=arch T=description I=size m=maintainer
-/// o=origin t=build-time). Exposed for unit testing.
-/// @return false if the block has no P (name) line.
-[[nodiscard]] bool ParseApkBlock(const std::vector<std::string>& block, PackageBaselineRow& row);
+/// @brief Tells a package read in progress that the module is shutting down:
+/// the Berkeley DB child is killed at once instead of being waited for.
+void SetPackageScanStopping(bool stopping);
 
-/// @brief Read every installed package from the container addressed by a live
-/// `pid`, via /proc/<pid>/root/<db path>, across all databases DetectPackageDbs()
-/// finds:
-///   - dpkg:       PackageLinuxHelper::parseDpkg() reused verbatim (sysinfo's
-///                 getDpkgInfo() is equally reusable — it already takes the
-///                 status-file path — but linking it drags the python-package
-///                 walker and FileSystemWrapper along, so only the parser
-///                 header is included and the 20-line block loop is local).
-///   - rpm (both backends): BerkeleyRpmDBReader reused verbatim — its blob
-///                 parser is backend-agnostic behind IBerkeleyDbWrapper, so the
-///                 BDB backend uses sysinfo's BerkeleyDbWrapper (vendored
-///                 libdb, already on the shipped stack — contra the options
-///                 matrix, which assumed no BDB parser existed) and the sqlite
-///                 backend a local SqliteRpmDbWrapper over vendored sqlite3.
-///   - apk:        local parser (no apk support exists anywhere in sysinfo).
-[[nodiscard]] std::vector<PackageBaselineRow> ScanContainerPackages(pid_t pid);
+/// @brief How reading one open file ended.
+enum class FileReadStatus
+{
+    Ok,         ///< The whole content was read.
+    NotRegular, ///< The file is a directory, FIFO or other special file; nothing was read.
+    TooLarge,   ///< The content is over the cap; nothing usable was read.
+    Failed,     ///< A read(2) error; `errno` says which.
+};
+
+/// @brief Open `path` inside the container whose root is the directory `root_fd`,
+/// never leaving it: an absolute symlink resolves against that root, `..` stops
+/// at it, and /proc magic links are refused. Uses openat2(RESOLVE_IN_ROOT |
+/// RESOLVE_NO_MAGICLINKS) and, where the kernel has none (ENOSYS) or
+/// `walk_only` is set, a component-by-component walk that never follows a
+/// symlink it has not resolved itself.
+///
+/// The descriptor is opened O_CLOEXEC | O_NONBLOCK | O_NOCTTY on top of `flags`,
+/// so opening a FIFO a container swapped in does not block.
+/// @return The descriptor, or -1 with `errno` set.
+[[nodiscard]] int OpenInRoot(int root_fd, const std::string& path, int flags, bool walk_only = false);
+
+/// @brief Read an open file whole, at most `cap` bytes.
+///
+/// The size is checked on the descriptor and the read itself stops at `cap + 1`
+/// bytes, so a file that grows, or one that reports no size, cannot take more.
+[[nodiscard]] FileReadStatus ReadRegularFile(int fd, std::uintmax_t cap, std::string& content);
+
+/// @brief The files of a container the shared parser reads.
+struct CollectedPackageFiles
+{
+    /// Keyed by their relative path as PackageDb::Files expects.
+    std::map<std::string, std::string> files;
+
+    /// False when a database that is there could not be read in full (it is
+    /// over the cap, unreadable, a read failed, or the root could not be
+    /// opened), so the files are not all there is.
+    bool complete{true};
+
+    /// With `complete` false: the failure is the machine's (the root is gone, a
+    /// read error, a refused open) and says nothing about the image, so reading
+    /// again can succeed. False for what the image itself is: a file over the
+    /// cap, a symlink loop, a directory with too many entries.
+    bool retry{false};
+};
+
+/// @brief Collect the files of `rootfs` (a "/proc/<pid>/root"-style directory)
+/// the shared parser reads.
+///
+/// Resolved inside the container's root, regular files only, each at most
+/// MAX_PACKAGE_DB_SIZE. Of the locations of one format only the first present is
+/// read, in the parser's own order; when that one cannot be read the format is
+/// reported incomplete and no older location stands in for it. The dpkg status.d
+/// entries are read as a group, and dropped as a group on any failure.
+[[nodiscard]] CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs);
+
+/// @brief The row for a package the shared parser read.
+[[nodiscard]] PackageBaselineRow ToBaselineRow(PackageDb::Package&& package);
+
+/// @brief The packages of a container, and whether that is all of them.
+struct PackageScanResult
+{
+    std::vector<PackageBaselineRow> rows;
+
+    /// False when something that exists could not be read: a database failed or
+    /// was cut short (a deadline, a stop, a process that could not start), was
+    /// over the cap, or the root could not be opened. An empty `rows` is then
+    /// not "no packages": the caller must not read the absence of rows as
+    /// deletions.
+    bool complete{true};
+
+    /// With `complete` false: the failure is the machine's and not a property
+    /// of the image (a stop, a process that could not start, a missing account,
+    /// a refused open or a read error, the root gone), so the result must not be
+    /// cached: the next scan may succeed. False for a damaged or oversize
+    /// database, which every scan of the same files would meet again.
+    bool retry{false};
+
+    /// With `complete` false: a database read ran past its deadline. Retry
+    /// bounded, not unbounded: the same file hangs the reader every time, and
+    /// the caller gives up on it after a few consecutive ones.
+    bool timed_out{false};
+};
+
+/// @brief Read every installed package of `rootfs` through PackageDb::read():
+/// dpkg (status and status.d), apk, and rpm in sqlite, ndb or Berkeley DB.
+/// Errors per database are logged through the ScanLogSink and cost only that
+/// database's packages.
+/// @param berkeley_db Options of the Berkeley DB read, for tests; its `stop` is
+/// always replaced by the module's stop flag.
+[[nodiscard]] PackageScanResult ScanRootfsPackages(const std::string& rootfs,
+                                                   const PackageDb::BerkeleyDbOptions* berkeley_db = nullptr);
+
+/// @brief ScanRootfsPackages() on the container addressed by a live `pid`,
+/// through /proc/<pid>/root.
+[[nodiscard]] PackageScanResult ScanContainerPackages(pid_t pid);
 
 } // namespace wazuh::container_baseline

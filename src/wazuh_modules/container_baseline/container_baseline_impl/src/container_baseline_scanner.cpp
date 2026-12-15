@@ -561,6 +561,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         // one of them in its writable layer re-reads that part only.
         const auto imageDigest = identity.context ? identity.context->image_digest : std::string {};
         const auto rootfs = "/proc/" + std::to_string(pid) + "/root";
+        bool packagesIncomplete = false;
 
         if (reads(SCAN_ACCOUNTS)) {
             const auto accounts = FindOrScanImagePart(imageContent, imageDigest, ImagePart::accounts, rootfs,
@@ -584,8 +585,14 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         if (reads(SCAN_PACKAGES)) {
             const auto packages = FindOrScanImagePart(imageContent, imageDigest, ImagePart::packages, rootfs,
                                                       [pid](ImageContentCache::Entry& entry) {
-                                                          entry.packages = ScanContainerPackages(pid);
+                                                          auto scan       = ScanContainerPackages(pid);
+                                                          entry.packages  = std::move(scan.rows);
+                                                          entry.complete  = scan.complete;
+                                                          entry.retry     = scan.retry;
+                                                          entry.timed_out = scan.timed_out;
                                                       });
+
+            packagesIncomplete = !packages->complete;
 
             for (auto row : packages->packages) {
                 ApplyIdentity(row, identity);
@@ -654,6 +661,10 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
             // silently truncates them the same way it does the FIM walk.
             status.rootfs_unreadable = !RootfsStillAddressable(pid);
             status.partial           = status.rootfs_unreadable;
+
+            // The packages table alone: a read that failed or was cut short is
+            // not an empty image, and its absent rows are not removals.
+            status.packages_incomplete = packagesIncomplete;
 
             // The two network flags are reported separately rather than folded
             // into `partial` because they say precisely WHICH data classes are

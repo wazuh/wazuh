@@ -49,6 +49,21 @@ class ImageContentCache
             std::vector<GroupBaselineRow>   groups;
             std::vector<PackageBaselineRow> packages;
             std::vector<OsBaselineRow>      os;
+
+            /// False when the scan that filled this entry could not read all of
+            /// its source (see PackageScanResult::complete). A retained entry
+            /// keeps the flag, so a hit reports the gap as the scan did.
+            bool                            complete{true};
+
+            /// With `complete` false: the failure is the machine's, not the
+            /// image's (PackageScanResult::retry). Such an entry is returned
+            /// to the caller but never retained.
+            bool                            retry{false};
+
+            /// With `complete` false: a read ran past its deadline
+            /// (PackageScanResult::timed_out). Retained only on the
+            /// MAX_TIMED_OUT_READS-th consecutive one.
+            bool                            timed_out{false};
         };
 
         /// @brief Cached rows for `key` (an image digest and part, see
@@ -69,6 +84,21 @@ class ImageContentCache
         /// empty key, so a container whose metadata never resolved is always
         /// scanned.
         std::shared_ptr<const Entry> store(const std::string& key, Entry entry);
+
+        /// @brief Consecutive timed-out scans of `key` before one is kept for
+        /// good: the images side gives up on an image after the same number of
+        /// transient reads.
+        static constexpr std::size_t MAX_TIMED_OUT_READS = 3;
+
+        /// @brief Count one more timed-out scan of `key`. The run is per key, not
+        /// per fingerprint: a workload that rewrites its own database between
+        /// scans must not start the count again.
+        /// @return True when that is the MAX_TIMED_OUT_READS-th in a row, and the
+        /// count starts over; false for an empty key, which is never counted.
+        bool noteTimedOutRead(const std::string& key);
+
+        /// @brief A scan of `key` that did not time out ends the run of timeouts.
+        void forgetTimedOutReads(const std::string& key);
 
         [[nodiscard]] std::size_t hits() const noexcept;
         [[nodiscard]] std::size_t misses() const noexcept;
@@ -99,6 +129,7 @@ class ImageContentCache
 
         void evictIfNeededLocked();
 
+
         /// Guards everything below. The cache is shared across whatever calls
         /// into the scanner now that it outlives one invocation, so it can no
         /// longer assume the single-threaded lifetime it was written for.
@@ -107,6 +138,7 @@ class ImageContentCache
         /// find() has to record it. The observable state — which rows a key
         /// maps to — is unchanged by a lookup; only the eviction order moves.
         mutable std::unordered_map<std::string, Slot> m_byKey;
+        std::unordered_map<std::string, std::size_t> m_timedOut;
         mutable std::uint64_t                  m_clock{0};
         mutable std::size_t                    m_hits{0};
         mutable std::size_t                    m_misses{0};
@@ -150,8 +182,14 @@ enum class ImagePart
 /// them with `scan` when the part's source files no longer match the cache.
 ///
 /// `rootfs` is the container's root (`/proc/<pid>/root`); `scan` fills the
-/// part's vectors of the entry it is handed. An empty `image_digest` scans
-/// every time.
+/// part's vectors of the entry it is handed, and clears `complete` when it could
+/// not read everything. What happens to that entry depends on why:
+///   - `retry` set (the machine failed): returned, not cached; the next scan reads again.
+///   - `timed_out` set: not cached for the first MAX_TIMED_OUT_READS - 1 scans in a
+///     row, then cached like the next case.
+///   - otherwise (the image is what it is): cached with `complete` false, so a hit
+///     does not read the same files again and still reports the gap.
+/// An empty `image_digest` scans every time.
 [[nodiscard]] std::shared_ptr<const ImageContentCache::Entry>
 FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, ImagePart part,
                     const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan);

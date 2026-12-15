@@ -4,21 +4,25 @@ namespace wazuh::container_baseline {
 
 namespace {
 
-// Keep in sync with user_scanner.cpp, os_scanner.cpp and package_scanner.cpp.
+// Keep in sync with user_scanner.cpp and os_scanner.cpp, and with the locations
+// PackageDb::databaseLocations() reads (checked in image_source_files_test.cpp).
 constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/etc/passwd", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/group", IMAGE_SOURCE_USERS, ImageSourceKind::File},
     {"/etc/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/usr/lib/os-release", IMAGE_SOURCE_OS, ImageSourceKind::File},
     {"/var/lib/dpkg/status", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
-    // Distroless dpkg: one status-format file per package, read when status is absent.
+    // One status-format file per package, read together with status.
     {"/var/lib/dpkg/status.d", IMAGE_SOURCE_PACKAGES, ImageSourceKind::Directory},
     {"/lib/apk/db/installed", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/usr/lib/apk/db/installed", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/rpmdb.sqlite", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/rpmdb.sqlite", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/var/lib/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
+    {"/usr/lib/sysimage/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
-    // The package scanner applies a non-empty WAL to its copy of the database.
+    // The parser reads the database as of its last checkpoint, so a WAL change only costs a rescan that finds the same packages.
     {"/var/lib/rpm/rpmdb.sqlite-wal", IMAGE_SOURCE_PACKAGES, ImageSourceKind::Wal},
     {"/usr/lib/sysimage/rpm/rpmdb.sqlite-wal", IMAGE_SOURCE_PACKAGES, ImageSourceKind::Wal},
 };

@@ -120,6 +120,13 @@ struct ContainerStatus
     /// missing CAP_SYS_ADMIN). Worth logging: interface/address rows are absent
     /// for an environmental reason, not because the container has none.
     bool netns_unreadable{false};
+
+    /// The container's package databases could not all be read in full (a
+    /// failed or cancelled read, a file over the size cap). The packages table
+    /// is then not collected: its absent rows are not removals, so a consumer
+    /// must not derive deletions from them. Unlike `partial` it concerns this
+    /// table only.
+    bool packages_incomplete{false};
 };
 
 using ContainerStatusSink = std::function<void(const ContainerStatus&)>;
