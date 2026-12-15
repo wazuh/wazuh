@@ -194,7 +194,9 @@ Enable IPv6 support for agent connections.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** Allows agents to connect using IPv6 addresses
+- **Note:** With `yes` the listener's socket is IPv6, so agents can connect using IPv6 addresses
+- **Note:** A [`legacy.local_ip`](#legacylocal_ip), when set, must then be an IPv6 address. `0.0.0.0` is
+  accepted and means every interface
 
 ### legacy.local_ip
 
@@ -206,6 +208,21 @@ Bind remoted to a specific local IP address.
 - **Note:** Restricts remoted to listen only on the specified interface. The installer writes the
   `0.0.0.0` default explicitly (and leaves the option out when it is told to enable `ipv6` without
   an address); set a specific address (or `127.0.0.1`) to accept agents only through that interface.
+- **Note:** The address must be of the listener's family, which [`legacy.ipv6`](#legacyipv6) selects:
+  an IPv6 address (any address containing `:`, the `::ffff:a.b.c.d` form included) needs `ipv6` set to
+  `yes`, and with `ipv6` set to `yes` an IPv4 address other than `0.0.0.0` is refused. remoted cannot
+  bind an address of the other family, so the configuration check
+  (`wazuh-manager-conf validate`, and with it the start of the manager) refuses the combination while
+  the legacy listener is enabled:
+
+  ```
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4.
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 address cannot be used with <ipv6>yes</ipv6> (0.0.0.0 or no local_ip listens on every interface).
+  ```
+
+  Earlier versions accepted such a configuration and listened on **every** interface instead of the
+  configured one. A manager that carries it does not start after the upgrade until `local_ip` or
+  `ipv6` is corrected.
 
 ### legacy.rids_closing_time
 
