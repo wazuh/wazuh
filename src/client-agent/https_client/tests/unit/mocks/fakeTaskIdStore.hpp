@@ -19,24 +19,38 @@
 /**
  * @brief In-memory ITaskIdStore double for ControlStream tests.
  *
- * Mirrors the real durable registry's contract (checkAndRecord: true once
- * per id, false thereafter) without any IPC/persistence, so tests can drive
- * "restart" or "TTL expiry" scenarios explicitly via forget()/forceDuplicate
- * rather than depending on the real registry's timing.
+ * Mirrors the real durable registry's contract (checkAndRecord: Recorded once
+ * per id, Duplicate thereafter) without any IPC/persistence, so tests can drive
+ * "restart", "TTL expiry" or "registry not answering" scenarios explicitly via
+ * forget()/forceDuplicate()/setUnavailable() rather than depending on the real
+ * registry's timing.
  */
 class FakeTaskIdStore final : public ITaskIdStore
 {
     public:
-        bool checkAndRecord(const std::string& taskId) override
+        TaskRecordOutcome checkAndRecord(const std::string& taskId) override
         {
             m_calls.push_back(taskId);
 
-            if (m_forcedDuplicates.count(taskId) != 0)
+            if (m_unavailable)
             {
-                return false;
+                return TaskRecordOutcome::Unavailable;
             }
 
-            return m_seen.insert(taskId).second; // true only the first time.
+            if (m_forcedDuplicates.count(taskId) != 0)
+            {
+                return TaskRecordOutcome::Duplicate;
+            }
+
+            // Recorded only the first time.
+            return m_seen.insert(taskId).second ? TaskRecordOutcome::Recorded : TaskRecordOutcome::Duplicate;
+        }
+
+        /// Simulates the registry not answering (agent-info not started yet): nothing is
+        /// recorded, and nothing is reported as a duplicate either.
+        void setUnavailable(bool unavailable)
+        {
+            m_unavailable = unavailable;
         }
 
         /// Simulates a restart/TTL expiry: the next checkAndRecord(taskId)
@@ -46,9 +60,8 @@ class FakeTaskIdStore final : public ITaskIdStore
             m_seen.erase(taskId);
         }
 
-        /// Simulates the registry being unreachable/erroring for this id: the
-        /// fail-closed contract (checkAndRecord returns false) applies even
-        /// though the id was never actually seen before.
+        /// Makes the registry report this id as already recorded even though it
+        /// was never actually seen before.
         void forceDuplicate(const std::string& taskId)
         {
             m_forcedDuplicates.insert(taskId);
@@ -63,6 +76,7 @@ class FakeTaskIdStore final : public ITaskIdStore
         std::unordered_set<std::string> m_seen;
         std::unordered_set<std::string> m_forcedDuplicates;
         std::vector<std::string> m_calls;
+        bool m_unavailable {false};
 };
 
 #endif // _HC_FAKE_TASK_ID_STORE_HPP

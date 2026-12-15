@@ -27,11 +27,14 @@
 #include "sysSeams.hpp"
 #include "taskBatch.hpp"
 #include "taskIdStore.hpp"
+#include "taskReadiness.hpp"
 #include "vdOffsetStore.hpp"
 #include "wpkFetcher.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -43,9 +46,11 @@
  *
  * Drives the pure ControlStateMachine: nextAction() decides the request,
  * step() performs it and feeds the result back as an event. Startup applies
- * the handshake JSON and releases the producer gate; Notify dispatches the
- * planned task batch and compares the manager-reported hashes (config_hash
- * -> /download, settings_hash -> startup refresh).
+ * the handshake JSON and releases the producer gate; Notify queues the tasks
+ * it delivers, dispatches the ones the consumer is ready for, and compares the
+ * manager-reported hashes (config_hash -> /download, settings_hash -> startup
+ * refresh). A configuration change waits for the tasks queued or running when
+ * it arrives (see deferConfigApply()).
  */
 class ControlStream final
 {
@@ -56,7 +61,8 @@ class ControlStream final
                       CaPublicationState& caPublication,
                       ClusterIdentity& cluster, AuthGate& authGate, CompressionGate& compressionGate,
                       ITaskIdStore& taskStore, IVdOffsetStore& vdOffsetStore,
-                      std::function<std::string()> collectHost = {});
+                      std::function<std::string()> collectHost = {},
+                      ITaskReadiness* readiness = nullptr);
 
         /// Safety net for any destruction path that doesn't go through HttpsClientFacade::
         /// stop() first (e.g. a test constructing a bare ControlStream): joins m_upgradeThread
@@ -120,6 +126,13 @@ class ControlStream final
         void joinUpgradeWork();
 
     private:
+        /// A task a Notify delivered that has not been recorded and dispatched yet.
+        struct PendingTask
+        {
+            NotifyTask task;
+            std::chrono::steady_clock::time_point receivedAt;
+        };
+
         /// One iteration's worth of work, returning what it observed so step()
         /// has a single place to feed the producer-pause decision.
         OutcomeClass runStep(Waiter& waiter);
@@ -132,6 +145,20 @@ class ControlStream final
         std::string computeSettingsHash(const std::string& startupBody) const;
         void applyClusterIdentity(const std::string& startupBody);
         void handleNotifyBody(const std::string& body, Waiter& waiter);
+        /// Queues the tasks a Notify delivered that are not already queued, up to
+        /// kMaxPendingTasks.
+        void enqueueTasks(std::vector<NotifyTask> tasks);
+        /// Records and dispatches the queued tasks the consumer is ready for, gives up on the
+        /// ones that waited longer than configDeferMaxS, and keeps the rest for the next step.
+        void drainPendingTasks(Waiter& waiter);
+        /// Gives up on every queued task, reporting each through onTaskFailed().
+        void failPendingTasks(const std::string& reason);
+        /// Whether the configuration change @p managerHash announces has to wait for the
+        /// queued or running tasks (true: skip the download this Notify).
+        bool deferConfigApply(const std::string& managerHash);
+        /// Whether this module is fetching a WPK or handed one over less than
+        /// kUpgradeHandoffGrace ago (before the consumer can report the upgrade itself).
+        bool upgradeFetchBusy() const;
         void dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& waiter);
         void dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter);
         void maybeArmSettingsRefresh(const std::string& incoming);
@@ -166,6 +193,29 @@ class ControlStream final
         ControlStateMachine m_machine;
         ITaskIdStore& m_taskStore;
         IVdOffsetStore& m_vdOffsetStore;
+        ITaskReadiness& m_readiness;
+
+        /// Tasks delivered by a Notify, waiting for the consumer to be ready for them (its
+        /// daemons started, not being restarted, no upgrade running). The manager marks a task
+        /// delivered as soon as a Notify carries it and never sends it again, so dropping one
+        /// here because the consumer was not ready yet would lose it. Control thread only.
+        std::deque<PendingTask> m_pendingTasks;
+
+        /// When the current configuration change started waiting for tasks (see
+        /// deferConfigApply()); unset when none is waiting.
+        std::optional<std::chrono::steady_clock::time_point> m_configDeferredSince;
+
+        /// Set on the control thread before the WPK fetch thread starts, cleared by that thread
+        /// when it ends; with m_upgradeHandedOffAt, read by upgradeFetchBusy().
+        std::atomic<bool> m_upgradeFetchActive {false};
+
+        /// An agent_restart/agent_reload went to the consumer during this step. The consumer
+        /// starts its work for it on the dispatcher thread, so its config_apply_blocker() may
+        /// not report that work yet; a configuration change on this same Notify waits for the
+        /// next one. Reset at the start of every step(). Control thread only.
+        bool m_controlTaskDispatchedThisStep {false};
+        std::atomic<bool> m_upgradeHandedOff {false};
+        std::atomic<std::chrono::steady_clock::rep> m_upgradeHandedOffAt {0};
         RescanRequester m_rescanRequester;
         /// Pull-source for the Notify host block, fed from the agent's
         /// metadata_provider. Empty/unset -> no host block (metadata not ready).

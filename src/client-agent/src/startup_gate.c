@@ -33,6 +33,15 @@ static bool startup_gate_download_pending = false;
  * startup_gate_is_settled(). */
 static time_t startup_gate_ready_since = 0;
 
+/* The last reload (or restart) this process asked for, and the last one it
+ * saw complete (agentd's SIGUSR1 handler). Kept apart from
+ * startup_gate_download_pending: that flag only tracks a configuration apply
+ * and stays set when no reload follows it, while /control tasks need to know
+ * whether the daemons they are handed to are being restarted right now,
+ * whatever asked for it. */
+static time_t startup_gate_reload_dispatched_at = 0;
+static time_t startup_gate_reload_completed_at = 0;
+
 static void startup_gate_set_locked(bool ready, const char *reason) {
     startup_gate_ready = ready;
     startup_gate_ready_since = ready ? time(NULL) : 0;
@@ -51,6 +60,8 @@ void startup_gate_initialize(void) {
 
     startup_gate_enabled = enabled;
     startup_gate_download_pending = false;
+    startup_gate_reload_dispatched_at = 0;
+    startup_gate_reload_completed_at = 0;
 
     if (enabled) {
         startup_gate_set_locked(false, "waiting_config_hash");
@@ -94,6 +105,116 @@ void startup_gate_release_from_https_apply(void) {
     }
 
     w_mutex_unlock(&startup_gate_mutex);
+}
+
+bool startup_gate_release_for_tasks(const char *manager_sha256) {
+    os_sha256 local_sha256;
+    bool hash_match = false;
+
+    w_mutex_lock(&startup_gate_mutex);
+    const bool open = !startup_gate_enabled || startup_gate_ready;
+    const bool pending = startup_gate_download_pending;
+    w_mutex_unlock(&startup_gate_mutex);
+
+    if (open) {
+        return true;
+    }
+
+    if (pending) {
+        // A downloaded configuration is being applied: its reload opens the
+        // gate, and opening it now would start the modules a moment before
+        // that reload restarts them.
+        return false;
+    }
+
+    if (OS_SHA256_File(SHAREDCFG_FILE, local_sha256, OS_BINARY) != 0) {
+        // Nothing the manager ever validated is on disk (a fresh install):
+        // the modules have no configuration to start with but the one about
+        // to be downloaded.
+        return false;
+    }
+
+    hash_match = manager_sha256 && strcmp(local_sha256, manager_sha256) == 0;
+
+    w_mutex_lock(&startup_gate_mutex);
+
+    if (startup_gate_ready) {
+        w_mutex_unlock(&startup_gate_mutex);
+        return true;
+    }
+
+    if (startup_gate_download_pending) {
+        // An apply started while the file was being hashed.
+        w_mutex_unlock(&startup_gate_mutex);
+        return false;
+    }
+
+    startup_gate_set_locked(true, hash_match ? "https_hash_match" : "pending_tasks");
+    w_mutex_unlock(&startup_gate_mutex);
+
+    if (hash_match) {
+        mdebug1("Startup hash gate: manager config hash (SHA-256) matches local, gate released.");
+    } else {
+        minfo("Starting with the current configuration to run the pending tasks; the new shared "
+              "configuration is applied once they are dispatched.");
+    }
+
+    return true;
+}
+
+void startup_gate_note_reload_dispatched(void) {
+    w_mutex_lock(&startup_gate_mutex);
+    startup_gate_reload_dispatched_at = time(NULL);
+    w_mutex_unlock(&startup_gate_mutex);
+}
+
+void startup_gate_note_reload_not_dispatched(void) {
+    w_mutex_lock(&startup_gate_mutex);
+    startup_gate_reload_dispatched_at = 0;
+    w_mutex_unlock(&startup_gate_mutex);
+}
+
+void startup_gate_note_reload_completed(void) {
+    w_mutex_lock(&startup_gate_mutex);
+    startup_gate_reload_dispatched_at = 0;
+    startup_gate_reload_completed_at = time(NULL);
+    w_mutex_unlock(&startup_gate_mutex);
+}
+
+bool startup_gate_tasks_ready(void) {
+    w_mutex_lock(&startup_gate_mutex);
+    const bool ready = startup_gate_ready;
+    const time_t ready_since = startup_gate_ready_since;
+    const time_t dispatched_at = startup_gate_reload_dispatched_at;
+    const time_t completed_at = startup_gate_reload_completed_at;
+    w_mutex_unlock(&startup_gate_mutex);
+
+    const time_t now = time(NULL);
+
+    if (!ready) {
+        return false;
+    }
+
+    // The daemons poll the gate on their own interval and then still have to
+    // open their sockets (see startup_gate_is_settled()).
+    if (now - ready_since < REPORT_STARTUP_SETTLE_SECONDS) {
+        return false;
+    }
+
+    // The daemons are being restarted. A reload whose completion never
+    // arrives (the reload chain failed after it was dispatched) stops
+    // blocking after STARTUP_GATE_RELOAD_MAX_WAIT seconds.
+    if (dispatched_at != 0 && now - dispatched_at < STARTUP_GATE_RELOAD_MAX_WAIT) {
+        return false;
+    }
+
+    // Same grace as for the gate itself: the restarted daemons still have to
+    // open their sockets.
+    if (completed_at != 0 && now - completed_at < REPORT_STARTUP_SETTLE_SECONDS) {
+        return false;
+    }
+
+    return true;
 }
 
 void startup_gate_check_manager_config_hash(const char *manager_sha256) {

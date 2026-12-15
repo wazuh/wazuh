@@ -193,6 +193,32 @@ void startup_gate_mark_download_pending(void);
 // failed, so no reload will follow to clear it.
 void startup_gate_clear_download_pending(void);
 
+// Open the startup gate so the /control tasks a Notify delivered can run
+// before the new shared configuration it announced (manager_sha256) is
+// downloaded and applied. The modules start with the configuration already on
+// disk. Returns true when the gate is open on return (it already was, the
+// local merged.mg matches manager_sha256, or it was released for the tasks),
+// and false when it stays closed: a downloaded configuration is being applied
+// (its reload opens the gate), or there is no local merged.mg to start with.
+bool startup_gate_release_for_tasks(const char *manager_sha256);
+
+// Record that a reload or restart of the agent's daemons was dispatched, that
+// dispatching it failed, or that a reload finished (agentd's SIGUSR1 handler).
+// startup_gate_tasks_ready() holds /control tasks while one is in progress.
+void startup_gate_note_reload_dispatched(void);
+void startup_gate_note_reload_not_dispatched(void);
+void startup_gate_note_reload_completed(void);
+
+// Whether /control tasks can be handed to the daemons now: the gate is open
+// and has been for REPORT_STARTUP_SETTLE_SECONDS, and no reload is in progress
+// or finished less than REPORT_STARTUP_SETTLE_SECONDS ago. A dispatched reload
+// that never reports completion stops counting after
+// STARTUP_GATE_RELOAD_MAX_WAIT seconds.
+bool startup_gate_tasks_ready(void);
+
+// Longest a dispatched reload holds /control tasks without completing.
+#define STARTUP_GATE_RELOAD_MAX_WAIT 180
+
 // Read current startup gate state.
 void startup_gate_get_status(bool *ready, char *reason, size_t reason_size);
 

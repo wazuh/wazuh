@@ -75,6 +75,7 @@ ModuleConfig ModuleConfig::fromC(const hc_config_t& config)
     typed.statefulMaxAttempts = orDefault<uint32_t>(config.stateful_max_attempts, 5);
     typed.downloadMaxAttempts = orDefault<uint32_t>(config.download_max_attempts, 2);
     typed.producerPauseThreshold = orDefault<uint32_t>(config.producer_pause_threshold, 2);
+    typed.configDeferMaxS = orDefault<uint32_t>(config.config_defer_max_s, 300);
     typed.spoolDir = boundedString(config.spool_dir, sizeof(config.spool_dir));
     typed.syncSocketPath = boundedString(config.sync_socket_path, sizeof(config.sync_socket_path));
     typed.httpsCompressionEnabled = config.https_compression_enabled;

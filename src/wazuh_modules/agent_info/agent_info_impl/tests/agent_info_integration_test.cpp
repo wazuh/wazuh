@@ -160,11 +160,11 @@ TEST_F(AgentInfoRealDBSyncTest, CheckAndRecordTaskDedupsAgainstRealDatabase)
     m_agentInfo = std::make_shared<AgentInfoImpl>(
                       ":memory:", m_reportDiffFunc, m_logFunc, m_queryModuleFunc, nullptr);
 
-    EXPECT_TRUE(m_agentInfo->checkAndRecordTask("real-db-task-1"));
-    EXPECT_FALSE(m_agentInfo->checkAndRecordTask("real-db-task-1"));
+    EXPECT_EQ(TaskRecordResult::Recorded, m_agentInfo->checkAndRecordTask("real-db-task-1"));
+    EXPECT_EQ(TaskRecordResult::Duplicate, m_agentInfo->checkAndRecordTask("real-db-task-1"));
 
     // A distinct task_id is unaffected by the first one already being recorded.
-    EXPECT_TRUE(m_agentInfo->checkAndRecordTask("real-db-task-2"));
+    EXPECT_EQ(TaskRecordResult::Recorded, m_agentInfo->checkAndRecordTask("real-db-task-2"));
     EXPECT_EQ(2u, m_agentInfo->countTasks());
 }
 
@@ -173,12 +173,12 @@ TEST_F(AgentInfoRealDBSyncTest, CleanupExpiredTasksAllowsATaskIdToBeAcceptedAgai
     m_agentInfo = std::make_shared<AgentInfoImpl>(
                       ":memory:", m_reportDiffFunc, m_logFunc, m_queryModuleFunc, nullptr);
 
-    EXPECT_TRUE(m_agentInfo->checkAndRecordTask("ttl-task"));
-    EXPECT_FALSE(m_agentInfo->checkAndRecordTask("ttl-task")); // still a duplicate before the TTL elapses
+    EXPECT_EQ(TaskRecordResult::Recorded, m_agentInfo->checkAndRecordTask("ttl-task"));
+    EXPECT_EQ(TaskRecordResult::Duplicate, m_agentInfo->checkAndRecordTask("ttl-task")); // still a duplicate before the TTL elapses
 
     std::this_thread::sleep_for(std::chrono::seconds(2));
     m_agentInfo->cleanupExpiredTasks(/*ttlSeconds=*/1, /*maxEntries=*/4096);
 
     EXPECT_EQ(0u, m_agentInfo->countTasks());
-    EXPECT_TRUE(m_agentInfo->checkAndRecordTask("ttl-task")); // treated as new again post-expiry
+    EXPECT_EQ(TaskRecordResult::Recorded, m_agentInfo->checkAndRecordTask("ttl-task")); // treated as new again post-expiry
 }

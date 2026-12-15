@@ -26,18 +26,26 @@
  * this ordering guarantee is what makes a remote_upgrade idempotent across
  * the restart it itself triggers.
  */
+/// Outcome of ITaskIdStore::checkAndRecord().
+enum class TaskRecordOutcome
+{
+    /// `taskId` was new and is now recorded: dispatch it.
+    Recorded,
+    /// `taskId` was already recorded: drop it.
+    Duplicate,
+    /// The durable record could not be confirmed (e.g. agent-info not
+    /// answering yet). The task must not run -- a task whose durability we
+    /// cannot vouch for could run twice, a remote_upgrade included -- but it
+    /// is not a duplicate either: keep it and ask again later.
+    Unavailable
+};
+
 class ITaskIdStore
 {
     public:
         virtual ~ITaskIdStore() = default;
 
-        /// @return true when `taskId` was newly recorded (dispatch it);
-        ///         false when it is a duplicate, OR the durable record could
-        ///         not be confirmed (e.g. agent-info unreachable) -- fail
-        ///         closed: a task whose durability we cannot vouch for must
-        ///         not run, since re-dispatch on an IPC hiccup could execute
-        ///         a remote_upgrade twice.
-        virtual bool checkAndRecord(const std::string& taskId) = 0;
+        virtual TaskRecordOutcome checkAndRecord(const std::string& taskId) = 0;
 };
 
 #endif // _HC_TASK_ID_STORE_HPP

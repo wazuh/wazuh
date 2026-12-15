@@ -109,6 +109,7 @@ class HttpsClientFacade final
         CaPublicationState m_caPublication;
         ClusterIdentity m_cluster;
         TaskIdStoreAdapter m_taskStore;
+        TaskReadinessAdapter m_taskReadiness;
         VdOffsetStoreAdapter m_vdOffsetStore;
         // Wakes the control loop so it publishes AUTH_ERROR / recovers promptly.
         // The wake lambda runs later, so referencing m_controlWaiter (declared

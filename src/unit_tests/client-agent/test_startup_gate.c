@@ -45,6 +45,19 @@ int __wrap_OS_SHA256_File(const char *fname, os_sha256 output, int mode) {
     return (int)mock();
 }
 
+/* A settable clock rather than a queued mock: every gate transition reads it,
+ * so a mock would need an answer queued for each one. Only the readiness tests
+ * below move it. */
+static time_t g_now = 100000;
+
+time_t __wrap_time(time_t *t) {
+    if (t) {
+        *t = g_now;
+    }
+
+    return g_now;
+}
+
 static void expect_local_sha256(const char *hash, int retval) {
     expect_string(__wrap_OS_SHA256_File, fname, SHAREDCFG_FILE);
     expect_value(__wrap_OS_SHA256_File, mode, OS_BINARY);
@@ -66,6 +79,7 @@ static void assert_gate_state(bool expected_ready, const char *expected_reason) 
 static int setup_remote_conf_enabled(void **state) {
     (void)state;
     test_mode = 1;
+    g_now = 100000;
     agt = (agent *)calloc(1, sizeof(agent));
     agt->flags.remote_conf = 1;
     startup_gate_initialize();
@@ -75,6 +89,7 @@ static int setup_remote_conf_enabled(void **state) {
 static int setup_remote_conf_disabled(void **state) {
     (void)state;
     test_mode = 1;
+    g_now = 100000;
     agt = (agent *)calloc(1, sizeof(agent));
     agt->flags.remote_conf = 0;
     startup_gate_initialize();
@@ -279,6 +294,120 @@ static void test_clear_download_pending_restores_hash_check_and_release_guard(vo
     assert_gate_state(true, "https_hash_match");
 }
 
+/* --- startup_gate_release_for_tasks ------------------------------------ */
+
+/* A Notify brought tasks and a configuration change: the gate opens with the
+ * configuration on disk so the tasks run first, and says so. */
+static void test_release_for_tasks_opens_the_gate_with_the_local_configuration(void **state) {
+    (void)state;
+    expect_local_sha256(OTHER_SHA256, 0);
+    expect_string(__wrap__minfo, formatted_msg,
+                  "Starting with the current configuration to run the pending tasks; the new shared "
+                  "configuration is applied once they are dispatched.");
+
+    assert_true(startup_gate_release_for_tasks(MANAGER_SHA256));
+
+    assert_gate_state(true, "pending_tasks");
+}
+
+/* Already in sync: the release is the ordinary hash match. */
+static void test_release_for_tasks_with_matching_hash_is_a_hash_match(void **state) {
+    (void)state;
+    expect_local_sha256(MANAGER_SHA256, 0);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Startup hash gate: manager config hash (SHA-256) matches local, gate released.");
+
+    assert_true(startup_gate_release_for_tasks(MANAGER_SHA256));
+
+    assert_gate_state(true, "https_hash_match");
+}
+
+/* A downloaded configuration being applied: its reload opens the gate, and
+ * opening it now would start the modules just before that reload restarts
+ * them. No hash is computed. */
+static void test_release_for_tasks_refuses_while_a_download_is_applied(void **state) {
+    (void)state;
+    startup_gate_mark_download_pending();
+
+    assert_false(startup_gate_release_for_tasks(MANAGER_SHA256));
+
+    assert_gate_state(false, "waiting_config_hash");
+}
+
+/* Nothing validated on disk (a fresh install): the modules have no
+ * configuration to start with but the one about to be downloaded. */
+static void test_release_for_tasks_refuses_without_a_local_configuration(void **state) {
+    (void)state;
+    expect_local_sha256(NULL, -1);
+
+    assert_false(startup_gate_release_for_tasks(MANAGER_SHA256));
+
+    assert_gate_state(false, "waiting_config_hash");
+}
+
+/* Open already (remote_conf disabled, or released earlier): nothing to do. */
+static void test_release_for_tasks_is_true_when_the_gate_is_open(void **state) {
+    (void)state;
+    assert_true(startup_gate_release_for_tasks(MANAGER_SHA256));
+
+    assert_gate_state(true, "disabled");
+}
+
+/* --- startup_gate_tasks_ready ------------------------------------------- */
+
+static void test_tasks_ready_waits_for_the_gate_and_its_settle_time(void **state) {
+    (void)state;
+    assert_false(startup_gate_tasks_ready());
+
+    startup_gate_mark_download_pending();
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Startup hash gate released via HTTPS configuration apply (https_config_applied).");
+    startup_gate_release_from_https_apply();
+    assert_false(startup_gate_tasks_ready());
+
+    g_now += REPORT_STARTUP_SETTLE_SECONDS - 1;
+    assert_false(startup_gate_tasks_ready());
+
+    g_now += 1;
+    assert_true(startup_gate_tasks_ready());
+}
+
+/* The daemons a task is handed to are being restarted: wait until the reload
+ * completes, then give them the same settle time as at start. */
+static void test_tasks_ready_waits_for_a_dispatched_reload_to_complete(void **state) {
+    (void)state;
+    g_now += REPORT_STARTUP_SETTLE_SECONDS;
+    assert_true(startup_gate_tasks_ready());
+
+    startup_gate_note_reload_dispatched();
+    g_now += 60;
+    assert_false(startup_gate_tasks_ready());
+
+    startup_gate_note_reload_completed();
+    assert_false(startup_gate_tasks_ready());
+
+    g_now += REPORT_STARTUP_SETTLE_SECONDS;
+    assert_true(startup_gate_tasks_ready());
+}
+
+/* A reload whose dispatch failed holds nothing; one that never reports back
+ * stops holding after STARTUP_GATE_RELOAD_MAX_WAIT. */
+static void test_tasks_ready_after_a_reload_that_did_not_go_through(void **state) {
+    (void)state;
+    g_now += REPORT_STARTUP_SETTLE_SECONDS;
+
+    startup_gate_note_reload_dispatched();
+    startup_gate_note_reload_not_dispatched();
+    assert_true(startup_gate_tasks_ready());
+
+    startup_gate_note_reload_dispatched();
+    g_now += STARTUP_GATE_RELOAD_MAX_WAIT - 1;
+    assert_false(startup_gate_tasks_ready());
+
+    g_now += 1;
+    assert_true(startup_gate_tasks_ready());
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_initialize_remote_conf_disabled_releases_gate,
@@ -311,6 +440,22 @@ int main(void) {
                                         setup_remote_conf_enabled, teardown_gate),
         cmocka_unit_test_setup_teardown(test_release_from_https_apply_is_noop_once_already_released,
                                         setup_remote_conf_enabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_release_for_tasks_opens_the_gate_with_the_local_configuration,
+                                        setup_remote_conf_enabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_release_for_tasks_with_matching_hash_is_a_hash_match,
+                                        setup_remote_conf_enabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_release_for_tasks_refuses_while_a_download_is_applied,
+                                        setup_remote_conf_enabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_release_for_tasks_refuses_without_a_local_configuration,
+                                        setup_remote_conf_enabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_release_for_tasks_is_true_when_the_gate_is_open,
+                                        setup_remote_conf_disabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_tasks_ready_waits_for_the_gate_and_its_settle_time,
+                                        setup_remote_conf_enabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_tasks_ready_waits_for_a_dispatched_reload_to_complete,
+                                        setup_remote_conf_disabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_tasks_ready_after_a_reload_that_did_not_go_through,
+                                        setup_remote_conf_disabled, teardown_gate),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

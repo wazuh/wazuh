@@ -17,6 +17,7 @@
 
 #include "external/nlohmann/json.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <string_view>
 
@@ -161,13 +162,10 @@ namespace
         return csv.empty() ? "default" : csv;
     }
 
-    /// The Notify batch after dedup: fresh, identifiable tasks only.
-    /// Deliberately deduped BEFORE planning, against the DURABLE registry,
-    /// so a task dropped as redundant by planTaskBatch is still
-    /// marked seen (recorded before this function returns) and an
-    /// at-least-once redelivery -- even across a restart, notably the one a
-    /// remote_upgrade itself triggers -- stays dropped.
-    std::vector<NotifyTask> collectFreshTasks(const nlohmann::json& parsed, ITaskIdStore& taskStore, const LogFn& logFn)
+    /// The Notify's identifiable tasks, in the order it lists them. Nothing is
+    /// recorded here: a task is checked against the durable registry only when it is
+    /// about to be dispatched (ControlStream::drainPendingTasks()).
+    std::vector<NotifyTask> collectNotifyTasks(const nlohmann::json& parsed, const LogFn& logFn)
     {
         std::vector<NotifyTask> batch;
         const auto tasks = parsed.find("tasks");
@@ -182,9 +180,6 @@ namespace
             std::string taskId = jsonField(task, "task_id");
             std::string taskType = jsonField(task, "task_type");
 
-            // Two very different reasons to skip, so trace them separately.
-            // Both stay at debug: a drop is expected traffic, not an operator
-            // problem, which is the level buffer.c uses for the same thing.
             if (taskId.empty())
             {
                 // Every task carries a task_id, so one without
@@ -196,21 +191,53 @@ namespace
                 continue;
             }
 
-            if (!taskStore.checkAndRecord(taskId))
-            {
-                // Routine: delivery is at-least-once, so a redelivery inside
-                // the durable registry's TTL is the mechanism working (or, on
-                // an IPC hiccup with agent-info, the fail-closed guard: either
-                // way the safe move is to not dispatch again).
-                LOGFN_DEBUG2(logFn, "Dropping /control task %s: already seen (or its durable "
-                             "record could not be confirmed).", taskId.c_str());
-                continue;
-            }
-
             batch.push_back({std::move(taskId), std::move(taskType), jsonField(task, "payload")});
         }
 
         return batch;
+    }
+
+    /// Bound on the tasks waiting to be dispatched. The manager hands out at most 100 per
+    /// Notify, and they wait at most configDeferMaxS, so this is only reached by a manager
+    /// queueing far more than an agent could ever run.
+    constexpr std::size_t kMaxPendingTasks {512};
+
+    /// After a WPK is handed over, how long this module keeps treating the upgrade as its own
+    /// business: the hand-off reaches the consumer through the dispatcher, and only from then
+    /// on can the consumer report the upgrade itself (config_apply_blocker, task_readiness).
+    constexpr std::chrono::seconds kUpgradeHandoffGrace {30};
+
+    /// What ControlStream uses when it is given no ITaskReadiness: tasks run on the Notify
+    /// that delivers them, as when nothing on the consumer side has to start first.
+    class AlwaysReady final : public ITaskReadiness
+    {
+        public:
+            bool mayDispatch(const std::string&) override
+            {
+                return true;
+            }
+
+            ConfigApplyBlocker configApplyBlocker() override
+            {
+                return ConfigApplyBlocker::None;
+            }
+
+            bool releaseGateForTasks(const std::string&) override
+            {
+                return true;
+            }
+    };
+
+    ITaskReadiness& readinessOrAlwaysReady(ITaskReadiness* readiness)
+    {
+        static AlwaysReady instance;
+
+        if (readiness == nullptr)
+        {
+            return instance;
+        }
+
+        return *readiness;
     }
 } // namespace
 
@@ -221,7 +248,8 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
                              ClusterIdentity& cluster,
                              AuthGate& authGate, CompressionGate& compressionGate,
                              ITaskIdStore& taskStore, IVdOffsetStore& vdOffsetStore,
-                             std::function<std::string()> collectHost)
+                             std::function<std::string()> collectHost,
+                             ITaskReadiness* readiness)
     : m_config(config)
     , m_backoff(config.backoffBaseMs, config.backoffCapMs, random)
     , m_sender(performer, signer, clock, m_backoff, config.httpsCompressionEnabled, &compressionGate, &authGate,
@@ -237,6 +265,7 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
     , m_authGate(authGate)
     , m_taskStore(taskStore)
     , m_vdOffsetStore(vdOffsetStore)
+    , m_readiness(readinessOrAlwaysReady(readiness))
     , m_rescanRequester(config, performer, signer, clock, random, authGate, compressionGate, vdOffsetStore)
     , m_collectHost(std::move(collectHost))
     , m_certVerificationLimiter(clock)
@@ -251,6 +280,11 @@ ControlStream::~ControlStream()
 
 bool ControlStream::step(Waiter& waiter)
 {
+    // Tasks queued by an earlier Notify run as soon as the consumer is ready for them, on
+    // whatever this step sends: a settings refresh is a Startup, not a Notify.
+    m_controlTaskDispatchedThisStep = false;
+    drainPendingTasks(waiter);
+
     const OutcomeClass outcome = runStep(waiter);
     m_lastOutcome = outcome;
     updateProducerPause(outcome);
@@ -517,8 +551,10 @@ void ControlStream::handleNotifyBody(const std::string& body, Waiter& waiter)
     }
 
     // Tasks first, then the hash checks: a slow config download must never
-    // delay task delivery.
-    dispatchPlannedTasks(collectFreshTasks(parsed, m_taskStore, m_logFn), waiter);
+    // delay task delivery, and a configuration change waits for the tasks
+    // still queued after this (deferConfigApply()).
+    enqueueTasks(collectNotifyTasks(parsed, m_logFn));
+    drainPendingTasks(waiter);
     maybeArmSettingsRefresh(jsonField(parsed, "settings_hash"));
 
     const auto agent = parsed.find("agent");
@@ -537,7 +573,11 @@ void ControlStream::handleNotifyBody(const std::string& body, Waiter& waiter)
         // no agent change at all. groupsCsv() is the pre-config_token path, kept only so a
         // manager that reports no token behaves exactly as it did before the field existed.
         const std::string configToken = jsonField(*agent, "config_token");
-        maybeDownloadConfig(managerHash, configToken.empty() ? groupsCsv(*agent) : configToken, waiter);
+
+        if (!deferConfigApply(managerHash))
+        {
+            maybeDownloadConfig(managerHash, configToken.empty() ? groupsCsv(*agent) : configToken, waiter);
+        }
 
         // Deliberately NOT the token: this is the agent's group identity (agcom's gethandshake,
         // /stats and /config tagging), which stays the manager-reported group list itself.
@@ -921,6 +961,207 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     m_sink.onProducerPause(true, cause, reason);
 }
 
+void ControlStream::enqueueTasks(std::vector<NotifyTask> tasks)
+{
+    const auto now = m_clock.steadyNow();
+
+    for (auto& task : tasks)
+    {
+        const bool queued = std::any_of(m_pendingTasks.begin(), m_pendingTasks.end(),
+                                        [&task](const PendingTask & pending)
+        {
+            return pending.task.id == task.id;
+        });
+
+        if (queued)
+        {
+            LOGFN_DEBUG2(m_logFn, "/control task %s is already pending.", task.id.c_str());
+            continue;
+        }
+
+        if (m_pendingTasks.size() >= kMaxPendingTasks)
+        {
+            LOGFN_WARN(m_logFn, "Dropping /control task %s (%s): %zu tasks are already waiting "
+                       "to be dispatched.", task.id.c_str(), task.type.c_str(), m_pendingTasks.size());
+            m_sink.onTaskFailed(task.id, task.type, "too many tasks waiting to be dispatched");
+            continue;
+        }
+
+        m_pendingTasks.push_back({std::move(task), now});
+    }
+}
+
+void ControlStream::drainPendingTasks(Waiter& waiter)
+{
+    if (m_pendingTasks.empty())
+    {
+        return;
+    }
+
+    const auto now = m_clock.steadyNow();
+    const std::chrono::seconds maxWait {m_config.configDeferMaxS};
+    const bool upgradeFetching = upgradeFetchBusy();
+    std::deque<PendingTask> kept;
+    std::vector<NotifyTask> batch;
+    bool registryAnswering = true;
+    std::size_t expired = 0;
+
+    for (auto& pending : m_pendingTasks)
+    {
+        if (now - pending.receivedAt >= maxWait)
+        {
+            ++expired;
+            m_sink.onTaskFailed(pending.task.id, pending.task.type,
+                                "the agent was not ready to run it within " +
+                                std::to_string(m_config.configDeferMaxS) + " seconds");
+            continue;
+        }
+
+        // An active response does not restart anything, so it does not wait for an upgrade
+        // to finish; every other task type would interrupt one.
+        const bool waitsForUpgrade = upgradeFetching && pending.task.type != "active_response";
+
+        // Once the registry has not answered, it is not asked again this step: each attempt
+        // costs a bounded wait, and the control thread must not pay it once per task.
+        if (!registryAnswering || waitsForUpgrade || !m_readiness.mayDispatch(pending.task.type))
+        {
+            kept.push_back(std::move(pending));
+            continue;
+        }
+
+        // Recorded before planning, so a task planTaskBatch drops as redundant is still
+        // marked seen, and an at-least-once redelivery -- even across a restart, notably the
+        // one a remote_upgrade itself triggers -- stays dropped.
+        switch (m_taskStore.checkAndRecord(pending.task.id))
+        {
+            case TaskRecordOutcome::Recorded:
+                batch.push_back(std::move(pending.task));
+                break;
+
+            case TaskRecordOutcome::Duplicate:
+                // Routine: delivery is at-least-once, so a redelivery inside the durable
+                // registry's TTL is the mechanism working.
+                LOGFN_DEBUG2(m_logFn, "Dropping /control task %s: already seen.", pending.task.id.c_str());
+                break;
+
+            case TaskRecordOutcome::Unavailable:
+                LOGFN_DEBUG1(m_logFn, "The task registry did not answer; /control task %s stays "
+                             "pending.", pending.task.id.c_str());
+                registryAnswering = false;
+                kept.push_back(std::move(pending));
+                break;
+        }
+    }
+
+    m_pendingTasks = std::move(kept);
+
+    if (expired > 0)
+    {
+        LOGFN_WARN(m_logFn, "%zu /control task(s) not dispatched: the agent was not ready to run "
+                   "them within %u seconds.", expired, m_config.configDeferMaxS);
+    }
+
+    if (!batch.empty())
+    {
+        dispatchPlannedTasks(std::move(batch), waiter);
+    }
+}
+
+void ControlStream::failPendingTasks(const std::string& reason)
+{
+    for (const auto& pending : m_pendingTasks)
+    {
+        m_sink.onTaskFailed(pending.task.id, pending.task.type, reason);
+    }
+
+    m_pendingTasks.clear();
+}
+
+bool ControlStream::deferConfigApply(const std::string& managerHash)
+{
+    if (managerHash.empty() || managerHash == "0" || managerHash == m_configHash.get())
+    {
+        // Nothing to download (maybeDownloadConfig() says so), or the download already
+        // happened and its apply is under way or was rejected: nothing left to defer.
+        m_configDeferredSince.reset();
+        return false;
+    }
+
+    ConfigApplyBlocker blocker =
+        upgradeFetchBusy() ? ConfigApplyBlocker::Upgrade : m_readiness.configApplyBlocker();
+
+    if (blocker == ConfigApplyBlocker::None && m_controlTaskDispatchedThisStep)
+    {
+        blocker = ConfigApplyBlocker::Tasks;
+    }
+
+    if (m_pendingTasks.empty() && blocker == ConfigApplyBlocker::None)
+    {
+        m_configDeferredSince.reset();
+        return false;
+    }
+
+    // Applying the configuration reloads or restarts the agent's daemons: a task queued now
+    // would be handed to daemons about to restart -- or lost with the whole process, where a
+    // reload is a service restart -- and one still running would be cut short. So the tasks
+    // go first, with the configuration already on disk, and the new one follows. When the
+    // consumer cannot start with what is on disk, the configuration goes first after all and
+    // the tasks wait for the gate its apply opens.
+    if (!m_readiness.releaseGateForTasks(managerHash))
+    {
+        m_configDeferredSince.reset();
+        return false;
+    }
+
+    const auto now = m_clock.steadyNow();
+
+    if (!m_configDeferredSince)
+    {
+        m_configDeferredSince = now;
+        LOGFN_INFO(m_logFn, "The shared configuration changed (hash=%s); applying it once %s.",
+                   managerHash.c_str(),
+                   blocker == ConfigApplyBlocker::Upgrade ? "the upgrade in progress finishes"
+                   : "the pending tasks are dispatched");
+    }
+
+    if (blocker == ConfigApplyBlocker::Upgrade)
+    {
+        return true; // Restarting mid-upgrade could leave the agent half upgraded.
+    }
+
+    if (now - *m_configDeferredSince < std::chrono::seconds {m_config.configDeferMaxS})
+    {
+        return true;
+    }
+
+    if (!m_pendingTasks.empty())
+    {
+        LOGFN_WARN(m_logFn, "Applying the new shared configuration (hash=%s) after waiting %u "
+                   "seconds; %zu pending /control task(s) are not dispatched.", managerHash.c_str(),
+                   m_config.configDeferMaxS, m_pendingTasks.size());
+        failPendingTasks("the shared configuration could not wait any longer for it");
+    }
+
+    m_configDeferredSince.reset();
+    return false;
+}
+
+bool ControlStream::upgradeFetchBusy() const
+{
+    if (m_upgradeFetchActive.load())
+    {
+        return true;
+    }
+
+    if (!m_upgradeHandedOff.load())
+    {
+        return false;
+    }
+
+    const std::chrono::steady_clock::duration handedOffAt {m_upgradeHandedOffAt.load()};
+    return m_clock.steadyNow().time_since_epoch() - handedOffAt < kUpgradeHandoffGrace;
+}
+
 void ControlStream::dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& waiter)
 {
     auto plan = planTaskBatch(std::move(batch));
@@ -943,6 +1184,11 @@ void ControlStream::dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& 
             // successful outcome ends in the agent restarting.
             dispatchUpgradeTask(task, waiter);
             continue;
+        }
+
+        if (task.type == "agent_restart" || task.type == "agent_reload")
+        {
+            m_controlTaskDispatchedThisStep = true;
         }
 
         m_sink.onTask(task.id, task.type, task.payloadJson);
@@ -989,6 +1235,8 @@ void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
         m_upgradeThread.join();
     }
 
+    m_upgradeFetchActive.store(true);
+
     m_upgradeThread = std::thread(
                           [this, taskId = task.id, taskType = task.type, wpkFile, wpkSha1, installer, &waiter]()
     {
@@ -998,10 +1246,14 @@ void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
         {
             // Already logged by the fetcher (download failure or sha1 mismatch).
             m_sink.onTaskFailed(taskId, taskType, "WPK download or sha1 verification failed");
+            m_upgradeFetchActive.store(false);
             return;
         }
 
         m_sink.onUpgradeReady(taskId, wpkFile, std::move(file), installer);
+        m_upgradeHandedOffAt.store(m_clock.steadyNow().time_since_epoch().count());
+        m_upgradeHandedOff.store(true);
+        m_upgradeFetchActive.store(false);
     });
 }
 
