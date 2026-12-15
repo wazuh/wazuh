@@ -10,6 +10,7 @@ import logging.handlers
 import os
 import re
 import shutil
+import time
 from datetime import date
 
 from wazuh.core import common, utils
@@ -24,6 +25,9 @@ class ServiceLogFileMixin:
 
     The daemons create their log before the handlers exist, but a rollover opens a new one, which
     would otherwise get whatever the process umask leaves.
+
+    Forked workers inherit the handler, so a rollover first checks whether another process sharing
+    the file already rotated it.
     """
 
     def _open(self):
@@ -36,6 +40,28 @@ class ServiceLogFileMixin:
             pass
         return stream
 
+    def _reopen_if_replaced(self) -> bool:
+        """Reopen the log file if the open stream no longer points to the file on disk.
+
+        Returns
+        -------
+        bool
+            True if another process rotated or removed the file and the stream was reopened, False otherwise.
+        """
+        if self.stream is None:
+            return False
+        try:
+            disk = os.stat(self.baseFilename)
+            own = os.fstat(self.stream.fileno())
+            if (disk.st_dev, disk.st_ino) == (own.st_dev, own.st_ino):
+                return False
+        except FileNotFoundError:
+            pass
+        self.stream.close()
+        self.stream = None  # If _open() raises, the next emit opens the file again
+        self.stream = self._open()
+        return True
+
 
 class TimeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.TimedRotatingFileHandler):
     """
@@ -44,6 +70,10 @@ class TimeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.TimedRo
 
     def doRollover(self):
         """Override base class method to make the set the appropriate permissions to the new log file."""
+        if self._reopen_if_replaced():
+            self.rolloverAt = self.computeRollover(int(time.time()))
+            return
+
         # Rotate the file first
         logging.handlers.TimedRotatingFileHandler.doRollover(self)
 
@@ -51,7 +81,8 @@ class TimeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.TimedRo
         rotated_file = glob.glob("{}.*".format(self.baseFilename))[0]
 
         new_rotated_file = self.compute_log_directory(rotated_file)
-        with open(rotated_file, 'rb') as f_in, gzip.open(new_rotated_file, 'wb') as f_out:
+        # Appending keeps an archive of the same day that already exists: a multi-member gzip file is valid.
+        with open(rotated_file, 'rb') as f_in, gzip.open(new_rotated_file, 'ab') as f_out:
             shutil.copyfileobj(f_in, f_out)
         os.chmod(new_rotated_file, 0o640)
         os.unlink(rotated_file)
@@ -84,6 +115,9 @@ class SizeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.Rotatin
 
     def doRollover(self):
         """Override base class method to make the set the appropriate permissions to the new log file.'"""
+        if self._reopen_if_replaced():
+            return
+
         # Rotate the file first
         logging.handlers.RotatingFileHandler.doRollover(self)
 
