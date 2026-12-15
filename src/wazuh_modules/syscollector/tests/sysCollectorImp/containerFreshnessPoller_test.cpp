@@ -51,6 +51,7 @@ namespace
         unsigned long long cgroupId;
         unsigned short port;
         unsigned char opened;
+        unsigned short flags {0};
     };
 
     // The engine's state. Plain functions read it, because the engine seam is
@@ -94,6 +95,8 @@ namespace
         // What each poll of a listener handle delivers.
         std::deque<std::vector<FakeSocketEvent>> socketEvents;
         std::deque<std::vector<std::pair<unsigned long long, unsigned int>>> drops;
+        // What each drain of a listener handle reports lost.
+        std::deque<std::vector<std::pair<unsigned long long, unsigned int>>> listenerDrops;
 
         // Raises the poller's list-refresh flag during this poll, as a
         // lifecycle notification would.
@@ -154,6 +157,7 @@ namespace
             event.protocol = IPPROTO_TCP;
             event.port = fake.port;
             event.opened = fake.opened;
+            event.flags = fake.flags;
             std::strncpy(event.comm, "nginx", sizeof(event.comm) - 1);
             sinks->socket(&event, user);
         }
@@ -239,20 +243,23 @@ namespace
         return 0;
     }
 
-    int FakeDrainDrops(rt_handle_t, rt_drop_fn cb, void* user)
+    int FakeDrainDrops(rt_handle_t handle, rt_drop_fn cb, void* user)
     {
         if (g_engine.dropsUnavailable)
         {
             return -1;
         }
 
-        if (g_engine.drops.empty())
+        const auto id = reinterpret_cast<std::uintptr_t>(handle);
+        auto& drops = (g_engine.handleTypes[id] & RT_SOCKET_LISTEN_BIT) != 0 ? g_engine.listenerDrops : g_engine.drops;
+
+        if (drops.empty())
         {
             return 0;
         }
 
-        const auto batch = g_engine.drops.front();
-        g_engine.drops.pop_front();
+        const auto batch = drops.front();
+        drops.pop_front();
 
         for (const auto& [cgroupId, count] : batch)
         {
@@ -664,6 +671,30 @@ TEST_F(ContainerFreshnessPollerTest, AListenerEventReportsItsContainer)
     EXPECT_EQ(listenerChanges, (std::vector<std::string> {"a", "a"}));
     EXPECT_TRUE(fileEvents.empty());
     EXPECT_TRUE(changed.empty()) << "cgroup 99 resolved to no container";
+}
+
+TEST_F(ContainerFreshnessPollerTest, LostListenerEventsAskOnlyForAPortsRefresh)
+{
+    lists.push_back(FullList({Container("a", 11), Container("b", 21)}));
+    listenerEventsOn = true;
+    g_engine.listenerDrops.push_back({{11, 40}});
+    g_engine.maxPolls = 2;
+    run();
+    EXPECT_EQ(listenerChanges, (std::vector<std::string> {"a"}));
+    EXPECT_TRUE(changed.empty()) << "the listener handle carries no other table's events";
+
+    g_engine = {};
+    listenerChanges.clear();
+    lists.push_back(FullList({Container("a", 11), Container("b", 21)}));
+    fileEventsOn = false;
+    g_engine.dropsUnavailable = true;
+    g_engine.socketEvents.push_back({});
+    g_engine.socketEvents.push_back({{11, 8080, 1, RT_F_DROPS_BEFORE}});
+    g_engine.maxPolls = 2;
+    run();
+    EXPECT_EQ(std::set<std::string>(listenerChanges.begin(), listenerChanges.end()), (std::set<std::string> {"a", "b"}))
+            << "loss no cgroup can be charged with could have been any container's listeners";
+    EXPECT_TRUE(changed.empty());
 }
 
 TEST_F(ContainerFreshnessPollerTest, AListenerHandleThatCannotOpenLeavesFileEvents)

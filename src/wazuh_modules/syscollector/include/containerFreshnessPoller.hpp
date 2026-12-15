@@ -127,12 +127,15 @@ class ContainerFreshnessPoller
             rt_handle_t handle {nullptr};
             /// What it detects, for the logs.
             std::string detection;
+            /// Its lost events can only have been listener changes.
+            bool listeners {false};
             int pollErrors {0};
         };
 
         bool startEngine();
         /// Adds the handle to m_handles, or logs why it cannot.
-        void openHandle(const struct rt_filter& filter, const std::string& detection, const std::string& fallback);
+        void openHandle(const struct rt_filter& filter, const std::string& detection, const std::string& fallback,
+                        bool listeners);
         void closeHandles();
         void pollHandles();
         /// Every open handle delivers every event again.
@@ -143,14 +146,16 @@ class ContainerFreshnessPoller
         void resolvePending();
         void onEvent(const struct rt_file_event* event);
         void onSocketEvent(const struct rt_socket_event* event);
-        void onDrops(unsigned long long cgroupId, unsigned int drops);
+        void onDrops(unsigned long long cgroupId, unsigned int drops, bool listeners);
         void allContainersChanged();
+        void allListenersChanged();
         void log(LogLevel level, const std::string& message) const;
 
         static void engineLogTrampoline(int level, const char* message, void* user);
         static void eventTrampoline(const struct rt_file_event* event, void* user);
         static void socketTrampoline(const struct rt_socket_event* event, void* user);
         static void dropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user);
+        static void listenerDropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user);
 
         Config                                    m_config;
         Callbacks                                 m_callbacks;

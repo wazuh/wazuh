@@ -95,7 +95,7 @@ void ContainerFreshnessPoller::engineLogTrampoline(int, const char* message, voi
 }
 
 void ContainerFreshnessPoller::openHandle(const struct rt_filter& filter, const std::string& detection,
-                                          const std::string& fallback)
+                                          const std::string& fallback, bool listeners)
 {
     rt_handle_t handle = m_engine.open(&filter);
 
@@ -140,7 +140,7 @@ void ContainerFreshnessPoller::openHandle(const struct rt_filter& filter, const 
         return;
     }
 
-    m_handles.push_back(Handle {handle, detection, 0});
+    m_handles.push_back(Handle {handle, detection, listeners, 0});
 }
 
 void ContainerFreshnessPoller::closeHandles()
@@ -191,14 +191,14 @@ bool ContainerFreshnessPoller::startEngine()
         files.type_mask = m_config.allFileEvents ? RT_FILE_ALL_BITS : RT_FILE_OPEN_BIT;
         files.skip_mask = RT_SKIP_PROC_CONTEXT;
         files.name_filter = m_config.fileNames.empty() ? nullptr : fileNames.data();
-        openHandle(files, "change detection", "container changes");
+        openHandle(files, "change detection", "container changes", false);
     }
 
     if (m_config.listenerEvents)
     {
         rt_filter listeners = filter;
         listeners.type_mask = RT_SOCKET_LISTEN_BIT;
-        openHandle(listeners, "detection of listening ports", "container ports");
+        openHandle(listeners, "detection of listening ports", "container ports", true);
     }
 
     if (m_handles.empty())
@@ -277,7 +277,9 @@ void ContainerFreshnessPoller::run()
 
             for (const auto& handle : m_handles)
             {
-                if (!m_perCgroupDropsUnavailable && m_engine.drainDrops(handle.handle, dropTrampoline, this) < 0)
+                if (!m_perCgroupDropsUnavailable &&
+                        m_engine.drainDrops(handle.handle, handle.listeners ? listenerDropTrampoline : dropTrampoline,
+                                            this) < 0)
                 {
                     // From here on loss is only known in-band, and to no cgroup.
                     m_perCgroupDropsUnavailable = true;
@@ -529,7 +531,7 @@ void ContainerFreshnessPoller::onSocketEvent(const struct rt_socket_event* event
 {
     if (m_perCgroupDropsUnavailable && (event->flags & RT_F_DROPS_BEFORE) != 0)
     {
-        allContainersChanged();
+        allListenersChanged();
     }
 
     const auto resolution = m_map.classify(event->cgroup_id);
@@ -545,7 +547,7 @@ void ContainerFreshnessPoller::onSocketEvent(const struct rt_socket_event* event
     }
 }
 
-void ContainerFreshnessPoller::onDrops(unsigned long long cgroupId, unsigned int drops)
+void ContainerFreshnessPoller::onDrops(unsigned long long cgroupId, unsigned int drops, bool listeners)
 {
     if (drops == 0)
     {
@@ -556,7 +558,16 @@ void ContainerFreshnessPoller::onDrops(unsigned long long cgroupId, unsigned int
     // container then, through noteContainer().
     const auto resolution = m_map.classify(cgroupId);
 
-    if (resolution.klass == container_attribution::CgroupClass::container)
+    if (resolution.klass != container_attribution::CgroupClass::container)
+    {
+        return;
+    }
+
+    if (listeners)
+    {
+        m_callbacks.listenerChanged(resolution.container_id);
+    }
+    else
     {
         m_callbacks.containerChanged(resolution.container_id);
     }
@@ -567,6 +578,14 @@ void ContainerFreshnessPoller::allContainersChanged()
     for (const auto& containerId : m_map.mappedContainerIds())
     {
         m_callbacks.containerChanged(containerId);
+    }
+}
+
+void ContainerFreshnessPoller::allListenersChanged()
+{
+    for (const auto& containerId : m_map.mappedContainerIds())
+    {
+        m_callbacks.listenerChanged(containerId);
     }
 }
 
@@ -621,7 +640,26 @@ void ContainerFreshnessPoller::dropTrampoline(unsigned long long cgroupId, unsig
 
     try
     {
-        self->onDrops(cgroupId, drops);
+        self->onDrops(cgroupId, drops, false);
+    }
+    catch (const std::exception& e)
+    {
+        self->log(LogLevel::error, std::string {"change detection error: "} + e.what());
+    }
+}
+
+void ContainerFreshnessPoller::listenerDropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user)
+{
+    if (user == nullptr)
+    {
+        return;
+    }
+
+    auto* self = static_cast<ContainerFreshnessPoller*>(user);
+
+    try
+    {
+        self->onDrops(cgroupId, drops, true);
     }
     catch (const std::exception& e)
     {
