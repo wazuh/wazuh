@@ -313,6 +313,34 @@ def test_timebasedfilerotatinghandler_follows_a_log_rotated_by_another_process(r
             fh.close()
 
 
+def test_timebasedfilerotatinghandler_follows_a_rotated_log_when_closing_the_old_stream_fails():
+    """A flush that fails while closing the stream of a rotated log does not stop the handler from following it."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        log_file = join(tmp_dir, 'test.log')
+        fh = wlogging.TimeBasedFileRotatingHandler(filename=log_file, when='midnight')
+        try:
+            # Pending data on a descriptor that fails every write with ENOSPC: close() raises.
+            fh.stream.write('pending line\n')
+            full = os.open('/dev/full', os.O_WRONLY)
+            os.dup2(full, fh.stream.fileno())
+            os.close(full)
+            os.rename(log_file, join(tmp_dir, 'rotated'))
+            with open(log_file, 'w') as f:
+                f.write('other process line\n')
+            fh.rolloverAt = int(time.time()) - 1
+
+            with patch.object(fh, 'handleError') as mock_handle_error:
+                fh.emit(logging.makeLogRecord({'msg': 'own line'}))
+
+            mock_handle_error.assert_not_called()
+            with open(log_file) as f:
+                assert f.read() == 'other process line\nown line\n'
+            assert fh.rolloverAt > time.time()
+            assert not exists(join(tmp_dir, 'test'))
+        finally:
+            fh.close()
+
+
 @pytest.mark.parametrize('written', [200, 50])
 def test_sizebasedfilerotatinghandler_follows_a_log_rotated_by_another_process(written):
     """A handler whose log another process rotated reopens the file on disk instead of rotating it.

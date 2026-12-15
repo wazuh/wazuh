@@ -57,8 +57,12 @@ class ServiceLogFileMixin:
                 return False
         except FileNotFoundError:
             pass
-        self.stream.close()
-        self.stream = None  # If _open() raises, the next emit opens the file again
+        stream, self.stream = self.stream, None  # If _open() raises, the next emit opens the file again
+        try:
+            stream.close()
+        except OSError:
+            # The flush failed (e.g. a full disk); what it held was bound for the rotated file.
+            pass
         self.stream = self._open()
         return True
 
