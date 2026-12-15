@@ -282,9 +282,9 @@ EXPORTED int cbaseline_run_syscollector_dbsync_for(const char*                co
                                                    cb_container_status_sink_t status_sink,
                                                    void*                      user_data);
 
-/* Report each container's established connections and every UDP socket too
- * (`<ports all="yes">`), not only its listening sockets. Applies from the
- * next walk. */
+/* Report every socket of each container except TCP sockets in TIME_WAIT
+ * (`<ports all="yes">`), not only its listening ones. Applies from the next
+ * walk. */
 EXPORTED void cbaseline_set_ports_all(int all);
 
 /* --- container lifecycle delta ------------------------------------------- *

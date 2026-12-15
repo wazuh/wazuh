@@ -50,8 +50,9 @@ struct PortBaselineRow : ContainerScoped
 ///
 /// Only listening sockets are kept (IsListeningRow()): connections and client
 /// sockets come and go with traffic and say nothing about what the container
-/// exposes. SetReportAllContainerSockets(true) also keeps established
-/// connections and every UDP socket (IsKeptWithAllSockets()).
+/// exposes. SetReportAllContainerSockets(true) keeps every socket but TCP ones
+/// in TIME_WAIT (IsKeptWithAllSockets()). Rows that share a key are reported
+/// once (DropDuplicateKeys()).
 ///
 /// @param container_id CRI container id, stamped onto every row.
 /// @param pids Live PIDs of this container (from PidIndex::pidsFor()).
@@ -75,11 +76,18 @@ void SetReportAllContainerSockets(bool all);
 /// Exposed for unit testing.
 [[nodiscard]] bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low);
 
-/// @brief True for a socket kept with `<ports all="yes">`: a listener, an
-/// established connection or any UDP socket. A TCP socket opening or closing
-/// (TIME_WAIT and the like) is gone within seconds and is not kept.
-/// Exposed for unit testing.
+/// @brief True for a socket kept with `<ports all="yes">`: every socket but a
+/// TCP one in TIME_WAIT, which remains for 60 s after its connection closed,
+/// so a container making short connections would report a new set of them on
+/// every walk. Exposed for unit testing.
 [[nodiscard]] bool IsKeptWithAllSockets(const PortBaselineRow& row);
+
+/// @brief Keep the first row of each key syscollector stores port rows under
+/// (inode, transport, source address and port). A socket without a file, such
+/// as a connection a listener has not accepted yet or is still closing, has
+/// inode 0 and the listener's address, so several share one key and would
+/// otherwise be reported as modified on every walk. Exposed for unit testing.
+void DropDuplicateKeys(std::vector<PortBaselineRow>& rows);
 
 /// @brief The lower bound of an ip_local_port_range value ("32768\t60999"), or
 /// `fallback` when it does not parse. Exposed for unit testing.

@@ -182,9 +182,10 @@ sockets a client uses to send, such as a DNS lookup, are not reported, and
 neither is a UDP server on a port inside the ephemeral range or one that
 connects its socket to a single peer. With `<ports all="yes">` in the
 `<wodle name="syscollector">` block, which the configuration installed with
-the agent sets, established connections and every UDP socket are reported
-too; a TCP socket that is opening or closing, such as one in `TIME_WAIT`, is
-not.
+the agent sets, every socket is reported except TCP sockets in `TIME_WAIT`,
+which remain for 60 seconds after a connection closes. Sockets with the same
+address, port and inode, such as connections a listener has not accepted yet,
+are reported once.
 
 A container is inventoried on the `interval` below, and as soon as the Container
 Instances module reports it added, changed or removed.

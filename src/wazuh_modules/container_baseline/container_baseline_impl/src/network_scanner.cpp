@@ -11,7 +11,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 
 namespace wazuh::container_baseline {
@@ -161,7 +163,20 @@ bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low)
 
 bool IsKeptWithAllSockets(const PortBaselineRow& row)
 {
-    return IsUdp(row) || row.interface_state == "listen" || row.interface_state == "established";
+    return IsUdp(row) || row.interface_state != "time_wait";
+}
+
+void DropDuplicateKeys(std::vector<PortBaselineRow>& rows)
+{
+    std::set<std::tuple<uint64_t, std::string, std::string, int64_t>> seen;
+    std::vector<PortBaselineRow> kept;
+    kept.reserve(rows.size());
+    for (auto& row : rows) {
+        if (seen.emplace(row.file_inode, row.network_transport, row.source_ip, row.source_port).second) {
+            kept.push_back(std::move(row));
+        }
+    }
+    rows.swap(kept);
 }
 
 int64_t ParseEphemeralPortLow(const std::string& range, int64_t fallback)
@@ -276,6 +291,7 @@ std::vector<PortBaselineRow> ScanContainerNetwork(const std::string&        cont
                    rows.end());
     }
 
+    DropDuplicateKeys(rows);
     for (auto& row : rows) row.container_id = container_id;
     return rows;
 }

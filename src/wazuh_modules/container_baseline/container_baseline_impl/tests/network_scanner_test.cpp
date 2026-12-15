@@ -160,17 +160,43 @@ TEST(IsListeningRow, KeepsUnconnectedUdpBelowTheEphemeralRange)
     EXPECT_FALSE(IsListeningRow(Row("udp", "established", 53), 32768));
 }
 
-TEST(IsKeptWithAllSockets, KeepsListenersConnectionsAndUdp)
+TEST(IsKeptWithAllSockets, KeepsEverySocketButTimeWait)
 {
-    EXPECT_TRUE(IsKeptWithAllSockets(Row("tcp", "listen", 80)));
-    EXPECT_TRUE(IsKeptWithAllSockets(Row("tcp6", "established", 80)));
+    for (const char* state : {"listen", "established", "syn_sent", "syn_recv", "fin_wait1", "fin_wait2",
+                              "close", "close_wait", "last_ack", "closing"}) {
+        EXPECT_TRUE(IsKeptWithAllSockets(Row("tcp", state, 80))) << state;
+    }
     EXPECT_TRUE(IsKeptWithAllSockets(Row("udp", "close", 50000)));
     EXPECT_TRUE(IsKeptWithAllSockets(Row("udp6", "established", 53)));
 
-    for (const char* state : {"syn_sent", "syn_recv", "fin_wait1", "fin_wait2", "time_wait",
-                              "close", "close_wait", "last_ack", "closing"}) {
-        EXPECT_FALSE(IsKeptWithAllSockets(Row("tcp", state, 80))) << state;
-    }
+    EXPECT_FALSE(IsKeptWithAllSockets(Row("tcp", "time_wait", 80)));
+    EXPECT_FALSE(IsKeptWithAllSockets(Row("tcp6", "time_wait", 80)));
+}
+
+TEST(DropDuplicateKeys, KeepsTheFirstRowOfEachKey)
+{
+    // Two connections a listener on 8080 has not accepted yet: no file, so
+    // inode 0 and the listener's address, with different peers.
+    PortBaselineRow pending1 = Row("tcp", "syn_recv", 8080);
+    pending1.source_ip      = "10.0.0.2";
+    pending1.destination_ip = "10.0.0.7";
+    PortBaselineRow pending2 = pending1;
+    pending2.destination_ip  = "10.0.0.8";
+
+    PortBaselineRow listener = Row("tcp", "listen", 8080);
+    listener.source_ip       = "10.0.0.2";
+    listener.file_inode      = 1234;
+
+    PortBaselineRow pending6 = pending1;
+    pending6.network_transport = "tcp6";
+
+    std::vector<PortBaselineRow> rows {pending1, listener, pending2, pending6};
+    wazuh::container_baseline::DropDuplicateKeys(rows);
+
+    ASSERT_EQ(rows.size(), 3U);
+    EXPECT_EQ(rows[0].destination_ip, "10.0.0.7");
+    EXPECT_EQ(rows[1].file_inode, 1234U);
+    EXPECT_EQ(rows[2].network_transport, "tcp6");
 }
 
 TEST(ParseEphemeralPortLow, ReadsTheLowerBound)
