@@ -324,6 +324,22 @@ TEST_F(TaskRegistryIpcComponentTest, DuplicateSurvivesARealRestartOfTheRegistry)
     }
 }
 
+// A registry that cannot check anything (its database already released) is
+// neither a new task nor a duplicate: the client gets ERROR, so the task is
+// kept and asked about again instead of being dropped as already seen.
+TEST_F(TaskRegistryIpcComponentTest, RegistryWithoutItsDatabaseAnswersErrorNotDuplicate)
+{
+    agent_info_cleanup();
+
+    int serverSock = OS_BindUnixDomain(WM_LOCAL_SOCK, SOCK_STREAM, OS_MAXSTR);
+    ASSERT_GE(serverSock, 0);
+    std::thread server(runModuleSideDispatchLoop, serverSock, /*requestCount=*/1);
+
+    EXPECT_EQ(task_registry_check_and_record("ipc-no-db-task"), TASK_REGISTRY_RESULT_ERROR);
+
+    server.join();
+}
+
 // Pins wm_agent_info_query()'s unknown-command envelope against a real
 // round trip: it must echo the offending command back under "data.command",
 // the same shape SCA's and Syscollector's own query() unknown-command

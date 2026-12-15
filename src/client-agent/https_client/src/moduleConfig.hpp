@@ -112,6 +112,10 @@ struct ModuleConfig
         /// Consecutive undeliverable /control steps before producers pause.
         uint32_t producerPauseThreshold {2};
 
+        /// Longest a /control task waits to be dispatched, and longest a new shared
+        /// configuration waits for pending or running tasks (see hc_config_t).
+        uint32_t configDeferMaxS {300};
+
         std::string spoolDir;
 
         // #37843 periodic reporters. Struct defaults only; fromC() always overrides
