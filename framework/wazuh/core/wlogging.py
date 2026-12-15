@@ -113,11 +113,13 @@ class TimeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.TimedRo
 class SizeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.RotatingFileHandler):
     """Wazuh log rotation. It rotates when the logging file size exceeds the maximum number of bytes configured."""
 
+    def shouldRollover(self, record):
+        """Follow a log another process already rotated before measuring it against maxBytes."""
+        self._reopen_if_replaced()
+        return super().shouldRollover(record)
+
     def doRollover(self):
         """Override base class method to make the set the appropriate permissions to the new log file.'"""
-        if self._reopen_if_replaced():
-            return
-
         # Rotate the file first
         logging.handlers.RotatingFileHandler.doRollover(self)
 

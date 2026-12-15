@@ -313,14 +313,18 @@ def test_timebasedfilerotatinghandler_follows_a_log_rotated_by_another_process(r
             fh.close()
 
 
-def test_sizebasedfilerotatinghandler_follows_a_log_rotated_by_another_process():
-    """A handler whose log another process rotated reopens the file on disk instead of rotating it."""
+@pytest.mark.parametrize('written', [200, 50])
+def test_sizebasedfilerotatinghandler_follows_a_log_rotated_by_another_process(written):
+    """A handler whose log another process rotated reopens the file on disk instead of rotating it.
+
+    The stream offset of the rotated file can be past maxBytes or below it: a forked worker shares it with the
+    parent, which rotates before writing the record that would exceed the limit.
+    """
     with tempfile.TemporaryDirectory() as tmp_dir:
         log_file = join(tmp_dir, 'test.log')
         fh = wlogging.SizeBasedFileRotatingHandler(filename=log_file, maxBytes=100, backupCount=1)
         try:
-            # The stream offset of the rotated file is already past maxBytes.
-            fh.stream.write('x' * 200)
+            fh.stream.write('x' * written)
             fh.stream.flush()
             os.rename(log_file, join(tmp_dir, 'rotated'))
             with open(log_file, 'w') as f:
