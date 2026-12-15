@@ -96,6 +96,36 @@ def install_package(package_path):
         except Exception as e:
             print(f"Warning: Unable to process msiexec log file: {e}")
 
+def set_dummy_manager_endpoint():
+    """
+    Points the installed agent to a dummy manager, as the Linux test does. A 5.x installer ignores
+    WAZUH_MANAGER and leaves the endpoint at 0.0.0.0 until the agent is enrolled, and an agent
+    without a manager does not start. A 4.x one already has 1.1.1.1 from WAZUH_MANAGER.
+    """
+    agent_conf = r"C:\Program Files (x86)\ossec-agent\ossec.conf"
+    try:
+        with open(agent_conf, 'rb') as f:
+            content = f.read()
+        with open(agent_conf, 'wb') as f:
+            f.write(content.replace(b"<endpoint>0.0.0.0:", b"<endpoint>1.1.1.1:"))
+    except OSError as e:
+        print(f"Error: Unable to set the manager endpoint in {agent_conf}: {e}")
+        sys.exit(1)
+
+def print_agent_log(lines=80):
+    """
+    Prints the end of the agent's log, which says why the service did not start.
+    """
+    agent_log = r"C:\Program Files (x86)\ossec-agent\ossec.log"
+    print(f"=== Last {lines} lines of {agent_log} ===")
+    try:
+        with open(agent_log, 'r', encoding='utf-8', errors='replace') as f:
+            for line in f.readlines()[-lines:]:
+                print(line, end='')
+    except OSError as e:
+        print(f"Unable to read {agent_log}: {e}")
+    print("=== End of agent log ===")
+
 def verify_installation(expected_version):
     success_pattern = "Product: Wazuh Agent -- Installation completed successfully"
 
@@ -184,6 +214,7 @@ def main():
     # 2. Download & install old package
     old_package_path = download_package(old_package_url)
     install_package(old_package_path)
+    set_dummy_manager_endpoint()
 
     # 3. Find & install new package
     new_pkg_dir = r"C:\win-agent-base"
@@ -201,6 +232,7 @@ def main():
     # 4. Check upgrade
     print("Performing post-installation checks...")
     if not verify_installation(expected_upgrade_version):
+        print_agent_log()
         print("Post-installation checks failed.")
         sys.exit(1)
 
