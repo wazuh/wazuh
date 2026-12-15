@@ -1227,6 +1227,36 @@ void test_update_fname_next_date_silent_if_not_delayed(void ** state) {
     assert_string_equal(lf->file, "/var/log/fixed.log");
 }
 
+/* A name with a time-of-day token changes more than once within the same day */
+void test_update_fname_follows_name_within_the_day(void ** state) {
+    logreader * lf = *state;
+
+    expect_string(__wrap__minfo, formatted_msg, "(1952): Monitoring variable log file: '/var/log/fixed.log'.");
+    assert_int_equal(update_fname(0, -1), 1);
+    assert_int_equal(update_fname(0, -1), 0);
+
+    // The name expanded an hour ago
+    os_free(lf->file);
+    os_strdup("/var/log/previous_hour.log", lf->file);
+
+    expect_string(__wrap__minfo, formatted_msg, "(1952): Monitoring variable log file: '/var/log/fixed.log'.");
+    assert_int_equal(update_fname(0, -1), 1);
+    assert_string_equal(lf->file, "/var/log/fixed.log");
+}
+
+/* Giving up on the previous name must not stop the new one from being opened */
+void test_update_fname_new_name_resets_open_attempts(void ** state) {
+    logreader * lf = *state;
+
+    lf->ign = 999;
+
+    expect_string(__wrap__minfo, formatted_msg, "(1952): Monitoring variable log file: '/var/log/fixed.log'.");
+
+    assert_int_equal(update_fname(0, -1), 1);
+
+    assert_int_equal(lf->ign, 0);
+}
+
 /* handle_file: a file opened at startup with only-future-events */
 
 static logreader * handle_logff_bak;
@@ -5572,6 +5602,8 @@ int main(void) {
         cmocka_unit_test(test_w_file_at_end_read_error),
         cmocka_unit_test_setup_teardown(test_update_fname_next_date_warns_if_delayed, setup_update_fname, teardown_update_fname),
         cmocka_unit_test_setup_teardown(test_update_fname_next_date_silent_if_not_delayed, setup_update_fname, teardown_update_fname),
+        cmocka_unit_test_setup_teardown(test_update_fname_follows_name_within_the_day, setup_update_fname, teardown_update_fname),
+        cmocka_unit_test_setup_teardown(test_update_fname_new_name_resets_open_attempts, setup_update_fname, teardown_update_fname),
         cmocka_unit_test_setup_teardown(test_handle_file_future_resumes_delayed_bookmark, setup_handle_file, teardown_handle_file),
         cmocka_unit_test_setup_teardown(test_handle_file_future_not_delayed_starts_at_end, setup_handle_file, teardown_handle_file),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_same_file_rotate, setup_local_hashmap, teardown_local_hashmap),

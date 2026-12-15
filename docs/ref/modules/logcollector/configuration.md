@@ -38,7 +38,7 @@ Specifies the path to the log file or log source to monitor.
 - **Default value:** None (required)
 - **Allowed values:**
   - Static file paths (e.g., `/var/log/syslog`)
-  - Date-based patterns using `strftime` format (e.g., `/var/log/app-%y-%m-%d.log`)
+  - Date-based patterns using `strftime` format (e.g., `/var/log/app-%y-%m-%d.log`; the name is expanded again on each `logcollector.vcheck_files` cycle)
   - Wildcard patterns (e.g., `/var/log/app*.log`)
   - Windows environment variables (Windows only, e.g., `%WINDIR%\Logs\file.log`)
   - Special values: `macos` (macOS ULS), `journald` (systemd journal)
