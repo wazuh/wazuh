@@ -43,13 +43,13 @@ Before (4.x):
 ```
 
 After (5.x; both options are optional — `upgrade_enabled` defaults to `yes`, and with no
-`wpk_repository` the repository is picked from the target version, `packages.wazuh.com/5.x/wpk/` for
-a 5.x target):
+`wpk_repository` the repository is picked from the target version,
+`packages.wazuh.com/production/5.x/wpk/` for a 5.x target):
 
 ```xml
 <task-manager>
   <upgrade_enabled>yes</upgrade_enabled>
-  <wpk_repository>packages.wazuh.com/5.x/wpk/</wpk_repository>
+  <wpk_repository>packages.wazuh.com/production/5.x/wpk/</wpk_repository>
 </task-manager>
 ```
 
@@ -431,7 +431,7 @@ Optional query parameters:
 
 | Parameter         | Type    | Default            | Description                                                                                                      |
 | ----------------- | ------- | ------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `wpk_repo`        | string  | `<wpk_repository>`, else `packages.wazuh.com/<major>.x/wpk/` for the target | WPK repository base URL. Must be the repository the manager uses anyway (the default shown); to use another one, set `<wpk_repository>` |
+| `wpk_repo`        | string  | `<wpk_repository>`, else `packages.wazuh.com/production/<major>.x/wpk/` for the target (`packages.wazuh.com/4.x/wpk/` for 4.x) | WPK repository base URL. Must be the repository the manager uses anyway (the default shown); to use another one, set `<wpk_repository>` |
 | `upgrade_version` | string  | Manager version    | Target version (e.g. `v5.0.0`)                                                                                   |
 | `use_http`        | boolean | `false`            | Accepted only when `<wpk_repository>` names its scheme (`http://` or `https://`), which it keeps, so `use_http` changes nothing; when `<wpk_repository>` is unset or has no scheme, each agent fails with error `1829`. The scheme comes from `<wpk_repository>` |
 | `force`           | boolean | `false`            | Bypass same-version and version-exceeds-manager checks; does **not** bypass the v4.14.0 intermediate requirement |
