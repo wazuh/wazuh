@@ -346,6 +346,9 @@ int DecodeSyscheck(Eventinfo *lf, _sdb *sdb)
     //Change in Windows paths all slashes for backslashes for compatibility agent<3.4 with manager>=3.4
     normalize_path(f_name);
 
+    // Free_Eventinfo() releases fields up to nfields, so set it before the first copy to cover rejected events
+    lf->nfields = FIM_NFIELDS;
+
     // Get diff
     char *diff = strchr(f_name, '\n');
     if (diff) {
@@ -1321,6 +1324,9 @@ static int fim_process_alert(_sdb * sdb, Eventinfo *lf, cJSON * event) {
     char *entry_type = NULL;
     fim_decoders_t *decoder = NULL;
     syscheck_event_t event_type;
+
+    // Free_Eventinfo() releases fields up to nfields, so set it before the first copy to cover rejected events
+    lf->nfields = FIM_NFIELDS;
 
     cJSON_ArrayForEach(object, event) {
         if (object->string == NULL) {
