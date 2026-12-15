@@ -226,6 +226,13 @@ TEST(EscapedTokenLen, EscapeAtEnd)
     EXPECT_EQ(hlp::escapedTokenLen(input.view(), 2, {"\\", "\""}), 0);
 }
 
+TEST(EscapedTokenLen, PositionAtOrPastTheEnd)
+{
+    EXPECT_EQ(hlp::escapedTokenLen("ab", 2, {"\\", "\""}), 0);
+    EXPECT_EQ(hlp::escapedTokenLen("ab", 5, {"\\", "\""}), 0);
+    EXPECT_EQ(hlp::escapedTokenLen("", 0, {"\\", "\""}), 0);
+}
+
 TEST(EscapedTokenLen, LongestTokenWins)
 {
     EXPECT_EQ(hlp::escapedTokenLen(R"(\::=x)", 0, {":", "::="}), 3);
