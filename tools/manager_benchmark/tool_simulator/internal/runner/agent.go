@@ -275,6 +275,10 @@ func (a *agent) runStep(ctx context.Context, lane string, step scenario.Step) {
 		a.runCacerts(ctx, lane)
 		return
 	}
+	if step.Kind == "crl" {
+		a.runCrl(ctx, lane)
+		return
+	}
 	if step.Kind == "enroll_https" {
 		a.runEnrollHTTPS(ctx, lane)
 		return

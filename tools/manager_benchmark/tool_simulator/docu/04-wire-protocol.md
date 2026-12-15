@@ -107,7 +107,7 @@ which is the interoperability proof — no manager needed.
   `Content-Type: application/octet-stream` and the FlatBuffers body, `POST /stateless` with the
   H/E log-event batch (see [13](13-engine-event-streams.md)) when the scenario has an engine lane,
   and, when a scenario has the matching step, `POST /scan/vd` ([14](14-scan-vd.md)),
-  `GET /cacerts` ([15](15-cacerts.md)) and `POST /enroll` ([16](16-enroll-https.md)).
+  `GET /cacerts` ([15](15-cacerts.md)), `GET /crl` ([17](17-crl.md)) and `POST /enroll` ([16](16-enroll-https.md)).
 - All of those routes are served under the manager's global endpoint prefix
   (`<remote><https><global_prefix>`, default `/wazuh-manager/`), and `--global-prefix` **MUST**
   match it exactly (a mismatch is a `404`, see above). The sender normalizes the value once (`""`

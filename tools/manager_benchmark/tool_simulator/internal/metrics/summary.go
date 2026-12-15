@@ -87,6 +87,11 @@ func bucketJSON(s CountersSnapshot) map[string]any {
 			"sent": c.CacertsSent, "s200": c.Cacerts200, "s404": c.Cacerts404,
 			"s503": c.Cacerts503, "s429": c.Cacerts429, "other": c.CacertsOther,
 		},
+		// GET /crl: s200 = a CRL PEM handed out; see RecordCrl.
+		"crl": map[string]any{
+			"sent": c.CrlSent, "s200": c.Crl200, "s404": c.Crl404,
+			"s429": c.Crl429, "other": c.CrlOther,
+		},
 		// POST /enroll with an enrollment token: s200 = an agent created; see RecordEnrollHTTPS.
 		"enroll_https": map[string]any{
 			"sent": c.EnrollHTTPSSent, "s200": c.EnrollHTTPS200, "s401": c.EnrollHTTPS401,

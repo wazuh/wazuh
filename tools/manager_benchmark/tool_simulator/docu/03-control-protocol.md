@@ -104,6 +104,7 @@ Response:
   },
   "settings_hash": "<sha256 hex>",
   "ca_generation": 0,
+  "crl_generation": "<hex fingerprint or null>",
   "tasks": [ { "task_id": 1, "task_type": "...", "payload": {} } ],
   "vd_feed_offset": 849527
 }
@@ -111,6 +112,8 @@ Response:
 
 `ca_generation` is the generation the served CA bundle is published under: a timestamp, `0` when a
 bundle is served but no guard vouched for it, `null` when there is no servable bundle.
+`crl_generation` is the hexadecimal fingerprint of the CRLs the manager serves (equal to the `Wazuh-CRL-Digest`
+header of `GET /crl`, [17](17-crl.md)), or `null`; the sender does not read it.
 `vd_feed_offset` is the node's current VD feed offset, the one field the sender reads (see
 [below](#what-the-sender-does-with-the-response)); it is absent while vulnerability detection is
 disabled on the node, and the sender then keeps `0`.

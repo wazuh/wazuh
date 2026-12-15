@@ -1,0 +1,22 @@
+{
+  "name": "crl",
+  "description": "Contract test for GET /crl: a fleet of 20 agents each fetches the manager's certificate revocation lists 10 times over the HTTPS listener. Every request must be answered 200 with an application/x-pem-file body carrying an X509 CRL block, with no transport errors. The route is unauthenticated and body-less. Precondition: the manager under test must have a servable CRL, that is, a certificate revoked with `wazuh-manager-certs revoke <certificate>`; without one all 200 requests receive 404 and the verdict fails deliberately. Any status other than 200, 404 or 429 (503 included, the route has none) invalidates the run.",
+  "mode": "agent",
+  "defaults": {
+    "module": "syscollector",
+    "option": "Sync",
+    "cluster_name": "cluster01",
+    "retry": { "enabled": false }
+  },
+  "lanes": {
+    "crl": [
+      { "kind": "crl", "repeat_count": 10 }
+    ]
+  },
+  "fleets": [
+    { "name": "linux", "agents": 20, "first_id": 32000, "lanes": ["crl"],
+      "start": { "osname": "Ubuntu", "osplatform": "ubuntu", "ostype": "linux", "osversion": "22.04", "architecture": "x86_64", "agentversion": "5.0.0" } }
+  ],
+  "pacing": { "concurrent_agents": 0, "requests_per_second": 0, "repeat_until": "0", "drain_timeout": "30s" },
+  "expected": { "crl": { "sent": { "eq": 200 }, "s200": { "eq": 200 }, "other": { "eq": 0 } }, "transport_errors": { "eq": 0 } }
+}
