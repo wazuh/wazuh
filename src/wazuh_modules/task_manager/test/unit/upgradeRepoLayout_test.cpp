@@ -64,13 +64,13 @@ TEST(UpgradeRepoLayout, BuildsEveryPublishedRepositoryShape)
         {"windows",
          agentOn("windows", "x86_64", "msi"),
          "v5.0.0",
-         "https://packages.wazuh.com/5.x/wpk/windows/",
+         "https://packages.wazuh.com/production/5.x/wpk/windows/",
          "wazuh_agent_v5.0.0_windows.wpk"},
 
         {"macOS, new structure: <pkg>/<translated arch>",
          agentOn("darwin", "x86_64", "pkg"),
          "v5.0.0",
-         "https://packages.wazuh.com/5.x/wpk/macos/pkg/intel64/",
+         "https://packages.wazuh.com/production/5.x/wpk/macos/pkg/intel64/",
          "wazuh_agent_v5.0.0_macos_intel64.pkg.wpk"},
 
         {"macOS, old structure: <raw arch>/<pkg> -- the two components INVERT across v4.9.0",
@@ -82,7 +82,7 @@ TEST(UpgradeRepoLayout, BuildsEveryPublishedRepositoryShape)
         {"linux, new structure: <pkg>/<translated arch>",
          agentOn("ubuntu", "x86_64", "deb", "22", "04"),
          "v5.0.0",
-         "https://packages.wazuh.com/5.x/wpk/linux/deb/amd64/",
+         "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/",
          "wazuh_agent_v5.0.0_linux_amd64.deb.wpk"},
 
         {"linux, flat structure between v3.4.0 and v4.9.0",
@@ -123,8 +123,10 @@ TEST(UpgradeRepoLayout, PicksTheDefaultRepositoryByTargetMajor)
 {
     EXPECT_EQ(resolveRepositoryUrl(requestFor("v3.9.0")).value_or(""), "https://packages.wazuh.com/wpk/");
     EXPECT_EQ(resolveRepositoryUrl(requestFor("v4.0.0")).value_or(""), "https://packages.wazuh.com/4.x/wpk/");
-    EXPECT_EQ(resolveRepositoryUrl(requestFor("v5.0.0")).value_or(""), "https://packages.wazuh.com/5.x/wpk/");
-    EXPECT_EQ(resolveRepositoryUrl(requestFor("v10.1.2")).value_or(""), "https://packages.wazuh.com/10.x/wpk/");
+    EXPECT_EQ(resolveRepositoryUrl(requestFor("v5.0.0")).value_or(""),
+              "https://packages.wazuh.com/production/5.x/wpk/");
+    EXPECT_EQ(resolveRepositoryUrl(requestFor("v10.1.2")).value_or(""),
+              "https://packages.wazuh.com/production/10.x/wpk/");
 }
 
 TEST(UpgradeRepoLayout, TheRequestBeatsTheConfigWhichBeatsTheDefault)
@@ -148,7 +150,7 @@ TEST(UpgradeRepoLayout, UseHttpOnlyAppliesWhenNoSchemeWasWritten)
 {
     auto request {requestFor("v5.0.0")};
     request.useHttp = true;
-    EXPECT_EQ(resolveRepositoryUrl(request).value_or(""), "http://packages.wazuh.com/5.x/wpk/");
+    EXPECT_EQ(resolveRepositoryUrl(request).value_or(""), "http://packages.wazuh.com/production/5.x/wpk/");
 
     // An operator who spelled out https keeps it, even against use_http. Preserved deliberately:
     // silently downgrading a URL the operator wrote is not a reasonable reading of "use_http".
@@ -187,9 +189,13 @@ TEST(UpgradeRepoLayout, ARequestCannotNameAnotherRepository)
     EXPECT_FALSE(isRequestedRepositoryAllowed(request));
     EXPECT_EQ(resolveRepoLayout(agent, request).error, UpgradeError::WpkRepositoryNotAllowed);
 
-    request.requestedRepository = "packages.wazuh.com/5.x/wpk";
+    request.requestedRepository = "packages.wazuh.com/production/5.x/wpk";
     EXPECT_TRUE(isRequestedRepositoryAllowed(request));
     EXPECT_EQ(resolveRepoLayout(agent, request).error, UpgradeError::Success);
+
+    // The 5.x packages are published under production/ only: the path without it is another repository
+    request.requestedRepository = "packages.wazuh.com/5.x/wpk/";
+    EXPECT_FALSE(isRequestedRepositoryAllowed(request));
 
     // With <wpk_repository>: only that one, scheme included
     request.configuredRepository = "https://repo.example/wpk/";
@@ -223,7 +229,7 @@ TEST(UpgradeRepoLayout, UseHttpIsAcceptedOnlyWhenTheNodesRepositoryIsAlreadyHttp
     EXPECT_FALSE(isRequestedRepositoryAllowed(request));
     EXPECT_EQ(resolveRepoLayout(agent, request).error, UpgradeError::WpkRepositoryNotAllowed);
 
-    request.requestedRepository = "packages.wazuh.com/5.x/wpk/";
+    request.requestedRepository = "packages.wazuh.com/production/5.x/wpk/";
     EXPECT_FALSE(isRequestedRepositoryAllowed(request));
 
     // A configured repository with no scheme is https too
@@ -253,7 +259,7 @@ TEST(UpgradeRepoLayout, UseHttpIsAcceptedOnlyWhenTheNodesRepositoryIsAlreadyHttp
     request.useHttp = false;
     result = resolveRepoLayout(agent, request);
     EXPECT_EQ(result.error, UpgradeError::Success);
-    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/5.x/wpk/windows/");
+    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/production/5.x/wpk/windows/");
 }
 
 TEST(UpgradeRepoLayout, AnEmptyTargetVersionIsRefused)
@@ -276,14 +282,14 @@ TEST(UpgradeRepoLayout, TheAgentsOwnPackageTypeWinsAMismatchUnlessForced)
     EXPECT_EQ(result.error, UpgradeError::Success);
     EXPECT_EQ(result.notice, PackageTypeNotice::MismatchIgnored);
     EXPECT_EQ(result.layout.packageType, "rpm");
-    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/5.x/wpk/linux/rpm/x86_64/");
+    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/production/5.x/wpk/linux/rpm/x86_64/");
 
     request.forceUpgrade = true;
     result = resolveRepoLayout(agent, request);
     EXPECT_EQ(result.notice, PackageTypeNotice::ForcedOverride);
     EXPECT_EQ(result.layout.packageType, "deb");
     // Forcing deb also changes the architecture spelling, because translateArch keys on the family.
-    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/5.x/wpk/linux/deb/amd64/");
+    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/");
     EXPECT_EQ(result.layout.fileName, "wazuh_agent_v5.0.0_linux_amd64.deb.wpk");
 }
 
@@ -295,7 +301,7 @@ TEST(UpgradeRepoLayout, TheRequestSuppliesAPackageTypeTheDistributionDidNot)
     const auto result {resolveRepoLayout(agentOn("alpine", "x86_64", "", "3"), request)};
     EXPECT_EQ(result.error, UpgradeError::Success);
     EXPECT_EQ(result.notice, PackageTypeNotice::DefaultedFromRequest);
-    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/5.x/wpk/linux/rpm/x86_64/");
+    EXPECT_EQ(result.layout.pathUrl, "https://packages.wazuh.com/production/5.x/wpk/linux/rpm/x86_64/");
 }
 
 TEST(UpgradeRepoLayout, AnUnknownDistributionWithNoPackageTypeHasNoUrlAtAll)
