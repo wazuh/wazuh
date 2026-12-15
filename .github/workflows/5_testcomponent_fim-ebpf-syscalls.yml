@@ -174,7 +174,6 @@ jobs:
             - mount -o ro LABEL=cidata /mnt && bash /mnt/test.sh > /dev/ttyS1 2>&1; poweroff
           EOF
           cat > seed/test.sh <<'EOF'
-          export WAZUH_MANAGER=127.0.0.1
           if command -v dnf >/dev/null; then
               dnf install -y -q /mnt/wazuh-agent_*.rpm >/dev/null
           else
@@ -183,6 +182,20 @@ jobs:
           # Deliberately nothing is copied into /var/ossec/lib: this leg is the only test of what the
           # package actually ships, and overwriting its rt_file.bpf.o would hide a packaging omission.
           install -m 0750 /mnt/ebpf_syscalls_test /var/ossec/bin/
+
+          # The package ships <endpoint>MANAGER_IP</endpoint> and an empty client.keys, and 5.x
+          # refuses to start without a resolvable manager and a key: "(4128): This agent is not
+          # enrolled yet" then "(1215): No client configured. Exiting.". wazuh-control start then
+          # returns 1, systemd marks the unit failed and wazuh-syscheckd never runs. The address is
+          # substituted the way the Linux integration tests do it, and a key is written so agentd
+          # takes the enrolled path -- it never reaches a manager here, and does not need to: this
+          # leg only needs the agent's own FIM to come up.
+          sed -i 's/MANAGER_IP/127.0.0.1/g' /var/ossec/etc/ossec.conf
+          printf '001 fim-ebpf any %s\n' "$(tr -dc 'a-f0-9' </dev/urandom | head -c 64)" \
+              > /var/ossec/etc/client.keys
+          chown root:wazuh /var/ossec/etc/client.keys
+          chmod 640 /var/ossec/etc/client.keys
+
           mkdir -p /root/fim
           cat >> /var/ossec/etc/ossec.conf <<'CONF'
           <ossec_config>
@@ -192,11 +205,21 @@ jobs:
             </syscheck>
           </ossec_config>
           CONF
-          systemctl restart wazuh-agent
+          systemctl restart wazuh-agent || true
           log=/var/ossec/logs/ossec.log
           for _ in $(seq 120); do grep -qE '\((6048|6959)\)' "${log}" && break; sleep 5; done
           echo "Kernel: $(uname -r), LSM: $(cat /sys/kernel/security/lsm), agent: $(/var/ossec/bin/wazuh-control info -v)"
           grep -E 'syscheckd: (ERROR|CRITICAL)|eBPF|BPF|libbpf' "${log}"
+          # Without this, an agent that fails to start leaves nothing in the log to explain why:
+          # the grep above matches no line and the leg reports only FAIL.
+          if ! grep -q '(6048)' "${log}"; then
+              echo "--- systemctl status wazuh-agent"
+              systemctl status wazuh-agent --no-pager -l 2>&1 | tail -n 20
+              echo "--- journalctl -u wazuh-agent"
+              journalctl -u wazuh-agent --no-pager 2>&1 | tail -n 30
+              echo "--- ${log}"
+              tail -n 40 "${log}" 2>&1
+          fi
           rc=0
           grep -q '(6048)' "${log}" && ! grep -qE 'syscheckd: (ERROR|CRITICAL)|\(6959\)' "${log}" || rc=1
           cd /tmp
