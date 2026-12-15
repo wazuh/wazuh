@@ -18,8 +18,11 @@
 #include <sca_impl.hpp>
 #include <sca_sca_mock.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -42,7 +45,10 @@ class SCADataCleanTest : public ::testing::Test
             // Set up logging callback
             LoggingHelper::setLogCallback([this](const modules_log_level_t /* level */, const std::string & log)
             {
+                // Locked: some tests read the log while Run() is still writing it from its own thread.
+                std::lock_guard<std::mutex> lock(m_logMutex);
                 m_logOutput += log + "\n";
+                m_logCv.notify_all();
             });
 
             m_mockDBSync = std::make_shared<MockDBSync>();
@@ -120,11 +126,78 @@ class SCADataCleanTest : public ::testing::Test
             }));
         }
 
+        // One enabled policy whose file fails to parse on the first load and parses on every later one.
+        void setupWithPolicyThatFailsFirstLoad(bool scanOnStart, std::chrono::seconds interval, int rowsInDB)
+        {
+            EXPECT_CALL(*m_mockFileSystem, exists(::testing::_))
+            .WillRepeatedly(::testing::Return(true));
+
+            // Only the row counts read by hasDataInDatabase() get an answer.
+            EXPECT_CALL(*m_mockDBSync, selectRows(::testing::_, ::testing::_))
+            .WillRepeatedly(::testing::Invoke([rowsInDB](const nlohmann::json & query,
+                                                         std::function<void(ReturnTypeCallback, const nlohmann::json&)> callback)
+            {
+                if (query.dump().find("COUNT(*) AS count") != std::string::npos)
+                {
+                    callback(SELECTED, nlohmann::json {{"count", rowsInDB}});
+                }
+            }));
+
+            EXPECT_CALL(*m_mockDBSync, syncRow(::testing::_, ::testing::_))
+            .WillRepeatedly(::testing::Return());
+
+            const auto yamlToJson = [this](const std::string&) -> nlohmann::json
+            {
+                // No "policy" object on the first load, as with a broken file: the parser rejects it.
+                return m_loadAttempts.fetch_add(1) == 0 ? nlohmann::json::object() : validPolicy();
+            };
+
+            m_sca->Setup(true, scanOnStart, interval, 30, false, {{"policy1.yaml", true, false}}, yamlToJson);
+            m_sca->setSyncProtocol(m_mockSyncProtocol);
+        }
+
+        static nlohmann::json validPolicy()
+        {
+            nlohmann::json policy;
+            policy["policy"] = {{"id", "test_policy"}, {"name", "Test Policy"}};
+            policy["checks"] = nlohmann::json::array(
+            {
+                {
+                    {"id", "check1"},
+                    {"title", "Test Check"},
+                    {"condition", "all"},
+                    {"rules", nlohmann::json::array({"f:/etc/passwd"})}
+                }
+            });
+            return policy;
+        }
+
+        // Stop the way wm_sca does: release the resources only after Run() has returned, since it may still be
+        // writing to the database when it is told to stop.
+        void stopRun(std::thread& runThread)
+        {
+            m_sca->quiesce();
+            runThread.join();
+            m_sca->releaseResources();
+        }
+
+        bool waitForLog(const std::string& text, std::chrono::milliseconds timeout)
+        {
+            std::unique_lock<std::mutex> lock(m_logMutex);
+            return m_logCv.wait_for(lock, timeout, [this, &text]
+            {
+                return m_logOutput.find(text) != std::string::npos;
+            });
+        }
+
         std::shared_ptr<MockDBSync> m_mockDBSync;
         std::shared_ptr<MockFileSystemWrapper> m_mockFileSystem;
         std::shared_ptr<MockAgentSyncProtocol> m_mockSyncProtocol;
         std::shared_ptr<SCAMock> m_sca;
         std::string m_logOutput;
+        std::mutex m_logMutex;
+        std::condition_variable m_logCv;
+        std::atomic<int> m_loadAttempts {0};
 };
 
 // Test: All policies removed at startup triggers DataClean
@@ -426,4 +499,69 @@ TEST_F(SCADataCleanTest, DataClean_WaitsForSyncInProgress)
     EXPECT_TRUE(m_logOutput.find("Waiting for sync to complete before DataClean") != std::string::npos);
     EXPECT_TRUE(m_logOutput.find("Proceeding with DataClean") != std::string::npos);
     EXPECT_TRUE(m_logOutput.find("DataClean notification sent successfully") != std::string::npos);
+}
+
+// Test: a scan where no configured policy loads keeps the results and the module scans again (issue 42522)
+TEST_F(SCADataCleanTest, NoPolicyLoadsAtAScan_KeepsResultsAndScansAgain)
+{
+    setupWithPolicyThatFailsFirstLoad(true, std::chrono::seconds(1), 5);
+
+    EXPECT_CALL(*m_mockSyncProtocol, notifyDataClean(::testing::_, ::testing::_, ::testing::_))
+    .Times(0);
+
+    std::thread runThread([this]()
+    {
+        m_sca->Run();
+    });
+
+    const bool scannedAfterTheFix = waitForLog("Scan ended.", std::chrono::seconds(10));
+
+    stopRun(runThread);
+
+    EXPECT_TRUE(scannedAfterTheFix);
+    EXPECT_NE(m_logOutput.find("No SCA policy could be loaded. Skipping this scan"), std::string::npos);
+    EXPECT_EQ(m_logOutput.find("SCA databases deleted"), std::string::npos);
+    EXPECT_EQ(m_logOutput.find("SCA module exiting"), std::string::npos);
+}
+
+// Test: with nothing in the database the module does not exit either, and scans once the policy loads
+TEST_F(SCADataCleanTest, NoPolicyLoadsWithEmptyDatabase_KeepsRunning)
+{
+    setupWithPolicyThatFailsFirstLoad(true, std::chrono::seconds(1), 0);
+
+    EXPECT_CALL(*m_mockSyncProtocol, notifyDataClean(::testing::_, ::testing::_, ::testing::_))
+    .Times(0);
+
+    std::thread runThread([this]()
+    {
+        m_sca->Run();
+    });
+
+    const bool scannedAfterTheFix = waitForLog("Scan ended.", std::chrono::seconds(10));
+
+    stopRun(runThread);
+
+    EXPECT_TRUE(scannedAfterTheFix);
+    EXPECT_NE(m_logOutput.find("No SCA policy could be loaded. Skipping this scan"), std::string::npos);
+    EXPECT_EQ(m_logOutput.find("SCA module exiting"), std::string::npos);
+}
+
+// Test: a scan_on_start scan where no policy loads waits the interval before the next attempt (no busy loop)
+TEST_F(SCADataCleanTest, NoPolicyLoadsOnScanOnStart_WaitsTheInterval)
+{
+    setupWithPolicyThatFailsFirstLoad(true, std::chrono::seconds(100), 0);
+
+    std::thread runThread([this]()
+    {
+        m_sca->Run();
+    });
+
+    const bool skipped = waitForLog("No SCA policy could be loaded. Skipping this scan", std::chrono::seconds(10));
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const int loadAttempts = m_loadAttempts.load();
+
+    stopRun(runThread);
+
+    EXPECT_TRUE(skipped);
+    EXPECT_EQ(loadAttempts, 1);
 }
