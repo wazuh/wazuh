@@ -872,7 +872,7 @@ build_python: build-external
 
 install_python:
 ifneq (,$(wildcard ${EXTERNAL_CPYTHON}))
-	cd ${EXTERNAL_CPYTHON} && ${MAKE} install TEST_MODULES=no
+	cd ${EXTERNAL_CPYTHON} && ${MAKE} install TEST_MODULES=no RUNSHARED="LD_LIBRARY_PATH=${ROUTE_PATH}/external/cpython:${ROUTE_PATH}/build/lib"
 else
 	mkdir -p ${WPYTHON_DIR}
 	cp external/${WPYTHON_TAR} ${WPYTHON_DIR}/${WPYTHON_TAR} && ${TAR} ${WPYTHON_DIR}/${WPYTHON_TAR} -C ${WPYTHON_DIR} && rm -rf ${WPYTHON_DIR}/${WPYTHON_TAR}

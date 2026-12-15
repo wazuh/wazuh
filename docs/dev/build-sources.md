@@ -19,6 +19,18 @@ make -C src TARGET=manager
 
 `TARGET=server` is accepted as an alias and rewritten to `manager`. Running `make server`, `make agent` or `make winagent` as a goal (without `TARGET=`) stops with an error, and `make -C src` with no `TARGET` only prints the usage and exits 0, having built nothing.
 
+### Build the dependencies from sources
+
+To build the external dependencies from their sources instead of using the precompiled ones, build them in their own step before the manager:
+
+```bash
+make -C src TARGET=manager deps EXTERNAL_SRC_ONLY=yes
+make -C src TARGET=manager build-external
+make -C src TARGET=manager
+```
+
+This route may be required on RHEL 9, where the default route does not link (see [Installation on RHEL 9](setup.md#installation-on-rhel-9) for the reason and the packages it needs). `install.sh` works after it; `cpython` still comes prebuilt, and on RHEL 9 `install.sh` needs `libxcrypt-compat` for it (see [Build External Dependencies](build-external-dependencies.md)).
+
 ### Build Options
 
 You can customize the build with the following options:
