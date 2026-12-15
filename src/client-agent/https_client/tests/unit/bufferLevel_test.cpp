@@ -143,3 +143,58 @@ TEST(BufferLevelLadderTest, InvertedThresholdsAreClampedLikeInternalOptions)
     EXPECT_TRUE(ladder.observe(49, false, 0).announce);
     EXPECT_EQ(HC_BUFFER_NORMAL, ladder.level());
 }
+
+TEST(BufferLevelLadderTest, DropsWhileFullAtZeroOccupancyDoNotAnnounceAReturnToNormal)
+{
+    auto ladder = defaultLadder();
+    EXPECT_TRUE(ladder.observe(0, true, 0).announce);
+
+    // A cap smaller than one event never fills, so occupancy stays 0 while every event is dropped.
+    for (int i = 0; i < 1000; ++i)
+    {
+        EXPECT_FALSE(ladder.observe(0, true, 0).announce);
+        EXPECT_EQ(HC_BUFFER_FULL, ladder.level());
+    }
+}
+
+TEST(BufferLevelLadderTest, ADropInFullDoesNotStepDownToWarning)
+{
+    auto ladder = defaultLadder();
+    ladder.observe(99, true, 0);
+
+    EXPECT_FALSE(ladder.observe(85, true, 0).announce);
+    EXPECT_EQ(HC_BUFFER_FULL, ladder.level());
+}
+
+TEST(BufferLevelLadderTest, DropsWhileFloodedKeepTheFloodLevel)
+{
+    auto ladder = defaultLadder();
+    ladder.observe(0, true, 0);
+    ladder.observe(0, true, 60);
+    EXPECT_EQ(HC_BUFFER_FLOOD, ladder.level());
+
+    EXPECT_FALSE(ladder.observe(0, true, 61).announce);
+    EXPECT_FALSE(ladder.observe(50, true, 62).announce);
+    EXPECT_EQ(HC_BUFFER_FLOOD, ladder.level());
+}
+
+TEST(BufferLevelLadderTest, ZeroOccupancyDropsStillEscalateToFloodAfterTolerance)
+{
+    auto ladder = defaultLadder();
+    ladder.observe(0, true, 1000);
+    EXPECT_FALSE(ladder.observe(0, true, 1014).announce);
+
+    const auto flooded = ladder.observe(0, true, 1015);
+    EXPECT_TRUE(flooded.announce);
+    EXPECT_EQ(HC_BUFFER_FLOOD, flooded.level);
+}
+
+TEST(BufferLevelLadderTest, AnObservationWithoutADropStillRecoversFromFull)
+{
+    auto ladder = defaultLadder();
+    ladder.observe(0, true, 0);
+
+    const auto recovered = ladder.observe(0, false, 1);
+    EXPECT_TRUE(recovered.announce);
+    EXPECT_EQ(HC_BUFFER_NORMAL, recovered.level);
+}

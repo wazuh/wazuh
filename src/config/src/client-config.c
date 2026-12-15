@@ -1017,6 +1017,9 @@ int Read_Agent_Batch(XML_NODE node, agent * logr)
      * takes as "unset". A gigabyte is already far past useful: the stateless
      * accumulator reserves a multiple of this, and one sync session is held to it. */
     const long long max_size = 1024LL * 1024 * 1024;
+    /* Lower bound so the agent's own status events fit in the accumulator, which is capped
+     * at a multiple of this value. Below it nothing would ever be buffered or sent. */
+    const long long min_size = 1024;
 
     for (int j = 0; node[j]; j++) {
         if (!node[j]->element) {
@@ -1028,7 +1031,7 @@ int Read_Agent_Batch(XML_NODE node, agent * logr)
         } else if (strcmp(node[j]->element, xml_size) == 0) {
             const long long size = w_validate_bytes(node[j]->content);
 
-            if (size <= 0 || size > max_size) {
+            if (size < min_size || size > max_size) {
                 merror(XML_VALUEERR, node[j]->element, node[j]->content);
                 return (OS_INVALID);
             }

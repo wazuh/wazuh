@@ -497,7 +497,7 @@ for one `/stateful` session.
 </agent>
 ```
 
-- **`size`** — Default `1MB`. Positive byte count with the usual suffixes, up to `1GB`.
+- **`size`** — Default `1MB`. Byte count from `1KB` (1024 bytes) up to `1GB`, with an optional `K`, `M` or `G` suffix (case-insensitive) that may be followed by `B`. Anything else after the number, such as `1.5MB`, `1 MB` or `512 KB`, is rejected with `(1235): Invalid value for element 'size'`, as is a value outside the range.
 - **`interval`** — Default `10s`. Positive duration, up to one day.
 - **Note:** `size` has to stay under the manager's request-body caps, which the agent cannot see.
   Up to `remoted.auth_max_body_size` (5 MiB by default) an oversized batch is answered `413` and the

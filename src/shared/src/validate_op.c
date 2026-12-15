@@ -1349,7 +1349,7 @@ int w_validate_interval(int interval, int force) {
 
 long long w_validate_bytes(const char *content) {
 
-    long long converted_value = 0;
+    long long multiplier = 1;
     char * end;
     long read_value = strtol(content, &end, 10);
 
@@ -1360,20 +1360,31 @@ long long w_validate_bytes(const char *content) {
     switch (*end) {
         case 'K':
         case 'k':
-            converted_value = read_value * 1024LL;
+            multiplier = 1024LL;
+            end++;
             break;
         case 'M':
         case 'm':
-            converted_value = read_value * (1024 * 1024LL);
+            multiplier = 1024 * 1024LL;
+            end++;
             break;
         case 'G':
         case 'g':
-            converted_value = read_value * (1024 * 1024 * 1024LL);
+            multiplier = 1024 * 1024 * 1024LL;
+            end++;
             break;
         default:
-            converted_value = read_value;
             break;
     }
 
-    return converted_value;
+    // An optional "B" may follow, and nothing else: "1.5MB" or "1 MB" are typos, not 1 byte.
+    if (*end == 'B' || *end == 'b') {
+        end++;
+    }
+
+    if (*end != '\0' || read_value > LLONG_MAX / multiplier) {
+        return -1;
+    }
+
+    return read_value * multiplier;
 }

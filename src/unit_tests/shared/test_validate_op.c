@@ -70,6 +70,38 @@ void w_validate_bytes_gigabytes (void **state)
     assert_memory_equal(&ret, &expected_value, sizeof(long long));
 }
 
+void w_validate_bytes_accepted_forms (void **state)
+{
+    assert_int_equal(w_validate_bytes("1MB"), 1024 * 1024);
+    assert_int_equal(w_validate_bytes("1M"), 1024 * 1024);
+    assert_int_equal(w_validate_bytes("1mb"), 1024 * 1024);
+    assert_int_equal(w_validate_bytes("2k"), 2048);
+    assert_int_equal(w_validate_bytes("1g"), 1024LL * 1024 * 1024);
+    assert_int_equal(w_validate_bytes("512"), 512);
+    assert_int_equal(w_validate_bytes("0"), 0);
+}
+
+void w_validate_bytes_typos_are_rejected (void **state)
+{
+    assert_int_equal(w_validate_bytes("1.5MB"), -1);
+    assert_int_equal(w_validate_bytes("1 MB"), -1);
+    assert_int_equal(w_validate_bytes("512 KB"), -1);
+    assert_int_equal(w_validate_bytes("1MBx"), -1);
+    assert_int_equal(w_validate_bytes("1M B"), -1);
+    assert_int_equal(w_validate_bytes("1MM"), -1);
+    assert_int_equal(w_validate_bytes("10X"), -1);
+    assert_int_equal(w_validate_bytes("1.5"), -1);
+    assert_int_equal(w_validate_bytes("1 "), -1);
+    assert_int_equal(w_validate_bytes(""), -1);
+    assert_int_equal(w_validate_bytes("-1MB"), -1);
+}
+
+void w_validate_bytes_overflow_is_rejected (void **state)
+{
+    assert_int_equal(w_validate_bytes("9223372036854775G"), -1);
+    assert_int_equal(w_validate_bytes("99999999999999999999"), -1);
+}
+
 void OS_IsValidIP_null(void **state)
 {
     int ret = OS_IsValidIP(NULL, NULL);
@@ -1938,6 +1970,9 @@ int main(void) {
         cmocka_unit_test(w_validate_bytes_kilobytes),
         cmocka_unit_test(w_validate_bytes_megabytes),
         cmocka_unit_test(w_validate_bytes_gigabytes),
+        cmocka_unit_test(w_validate_bytes_accepted_forms),
+        cmocka_unit_test(w_validate_bytes_typos_are_rejected),
+        cmocka_unit_test(w_validate_bytes_overflow_is_rejected),
         // Test OS_IsValidIP
         cmocka_unit_test(OS_IsValidIP_null),
         cmocka_unit_test(OS_IsValidIP_any),
