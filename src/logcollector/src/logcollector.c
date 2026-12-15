@@ -3224,6 +3224,7 @@ int w_update_file_status(const char * path, int64_t pos, EVP_MD_CTX * context) {
     data->offset = pos;
     old = OSHash_Get_ex(files_status, path);
     data->delayed = old ? old->delayed : false;
+    data->from_last_run = false;
     w_set_file_head(path, data, old, NULL);
 
     if (OSHash_Update_ex(files_status, path, data) != 1) {
@@ -3419,6 +3420,7 @@ STATIC void w_load_files_status(cJSON * global_json) {
         memcpy(data->hash, hash_str, sizeof(os_sha1));
         data->offset = value_offset;
         data->delayed = cJSON_IsTrue(cJSON_GetObjectItem(localfile_item, OS_LOGCOLLECTOR_JSON_DELAYED));
+        data->from_last_run = true;
 
         EVP_MD_CTX *context = EVP_MD_CTX_new();
         os_sha1 output;
@@ -3603,6 +3605,7 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         EVP_MD_CTX_free(context);
         /* The lines the last run left waiting are still after the bookmark */
         lf->delayed = data->delayed;
+        data->from_last_run = false;
         return w_set_to_pos(lf, data->offset, SEEK_SET);
     }
 
@@ -3628,6 +3631,7 @@ STATIC int w_update_hash_node(char * path, int64_t pos) {
 
     data->offset = pos;
     data->delayed = false;
+    data->from_last_run = false;
 
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     os_sha1 output;
@@ -3655,18 +3659,24 @@ STATIC int w_update_hash_node(char * path, int64_t pos) {
 
 STATIC bool w_start_from_bookmark(logreader * lf) {
     const os_file_status_t * data;
+    bool startup_completed = atomic_int_get(&_startup_completed);
 
-    if (lf->future == 0 || atomic_int_get(&_startup_completed)) {
+    if (lf->future == 0) {
         return true;
     }
 
     if (lf->file == NULL) {
-        return false;
+        return startup_completed;
     }
 
     data = OSHash_Get_ex(files_status, lf->file);
 
-    return data != NULL && data->delayed;
+    if (data != NULL && data->delayed) {
+        return true;
+    }
+
+    /* A bookmark the last run left and this one has not resumed yet skips to the end, as at startup */
+    return startup_completed && (data == NULL || !data->from_last_run);
 }
 
 STATIC void w_update_delayed(logreader * lf, bool reached_eof) {

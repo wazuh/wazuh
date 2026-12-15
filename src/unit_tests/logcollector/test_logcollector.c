@@ -469,6 +469,7 @@ void test_w_update_file_status_keeps_delayed(void ** state) {
     os_calloc(1, sizeof(os_file_status_t), old);
     old->context = EVP_MD_CTX_new();
     old->delayed = true;
+    old->from_last_run = true;
 
     __real_OSHash_Add_ex(mock_hashmap, path, old);
 
@@ -484,6 +485,7 @@ void test_w_update_file_status_keeps_delayed(void ** state) {
 
     assert_non_null(updated);
     assert_true(updated->delayed);
+    assert_false(updated->from_last_run);
 }
 
 void test_w_update_file_status_new_file_not_delayed(void ** state) {
@@ -506,6 +508,7 @@ void test_w_update_file_status_new_file_not_delayed(void ** state) {
 
     assert_non_null(added);
     assert_false(added->delayed);
+    assert_false(added->from_last_run);
 }
 
 /* w_set_to_pos */
@@ -978,8 +981,48 @@ void test_w_start_from_bookmark_not_future(void ** state) {
     assert_true(w_start_from_bookmark(&lf));
 }
 
+/* only-future-events at runtime: a bookmark from this run resumes (for example after age) */
 void test_w_start_from_bookmark_startup_completed(void ** state) {
     logreader lf = { .file = "test", .future = 1 };
+    os_file_status_t data = { .offset = 10, .delayed = false, .from_last_run = false };
+
+    atomic_int_set(&_startup_completed, 1);
+    expect_status_lookup("test", &data);
+    assert_true(w_start_from_bookmark(&lf));
+}
+
+/* only-future-events at runtime, no bookmark: read from the beginning, as before */
+void test_w_start_from_bookmark_runtime_without_bookmark(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+
+    atomic_int_set(&_startup_completed, 1);
+    expect_status_lookup("test", NULL);
+    assert_true(w_start_from_bookmark(&lf));
+}
+
+/* only-future-events at runtime, bookmark the last run left (for example no max_files slot at startup): the end of the file */
+void test_w_start_from_bookmark_runtime_last_run_bookmark(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+    os_file_status_t data = { .offset = 10, .delayed = false, .from_last_run = true };
+
+    atomic_int_set(&_startup_completed, 1);
+    expect_status_lookup("test", &data);
+    assert_false(w_start_from_bookmark(&lf));
+}
+
+/* only-future-events at runtime, bookmark the last run left with lines waiting: they are read, as at startup */
+void test_w_start_from_bookmark_runtime_last_run_delayed(void ** state) {
+    logreader lf = { .file = "test", .future = 1 };
+    os_file_status_t data = { .offset = 10, .delayed = true, .from_last_run = true };
+
+    atomic_int_set(&_startup_completed, 1);
+    expect_status_lookup("test", &data);
+    assert_true(w_start_from_bookmark(&lf));
+}
+
+/* No file name at runtime: nothing to look up, w_set_to_last_line_read() handles it */
+void test_w_start_from_bookmark_runtime_without_file(void ** state) {
+    logreader lf = { .file = NULL, .future = 1 };
 
     atomic_int_set(&_startup_completed, 1);
     assert_true(w_start_from_bookmark(&lf));
@@ -2517,6 +2560,7 @@ void test_w_load_files_status_delayed(void ** state) {
     os_file_status_t * loaded = __real_OSHash_Get(mock_hashmap, file);
     assert_non_null(loaded);
     assert_true(loaded->delayed);
+    assert_true(loaded->from_last_run);
     free(delayed_item);
 }
 
@@ -3194,6 +3238,7 @@ void test_w_update_hash_node_OK(void ** state) {
     os_file_status_t * data;
     os_malloc(sizeof(os_file_status_t), data);
     data->context = EVP_MD_CTX_new();
+    data->from_last_run = true;
 
     __real_OSHash_Add_ex(mock_hashmap, path, data);
 
@@ -3208,6 +3253,10 @@ void test_w_update_hash_node_OK(void ** state) {
     int ret = w_update_hash_node(path, 0);
 
     assert_int_equal(ret, 0);
+
+    os_file_status_t * updated = __real_OSHash_Get(mock_hashmap, path);
+    assert_non_null(updated);
+    assert_false(updated->from_last_run);
 }
 
 /*  w_set_to_last_line_read */
@@ -3518,7 +3567,7 @@ void test_w_set_to_last_line_read_same_file(void ** state) {
     int mode = OS_BINARY;
 
     os_file_status_t data = {.hash = "1234", .offset = 1};
-    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = DIFF_DEFAULT_SIZE};
 
     expect_any(__wrap_OSHash_Get_ex, self);
     expect_string(__wrap_OSHash_Get_ex, key, "test");
@@ -3557,8 +3606,8 @@ void test_w_set_to_last_line_read_same_file(void ** state) {
 static void set_to_last_line_read_matching(bool saved_delayed, bool reader_delayed) {
     int mode = OS_BINARY;
 
-    os_file_status_t data = {.hash = "1234", .offset = 1, .delayed = saved_delayed};
-    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0, .delayed = reader_delayed};
+    os_file_status_t data = {.hash = "1234", .offset = 1, .delayed = saved_delayed, .from_last_run = true};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = DIFF_DEFAULT_SIZE, .delayed = reader_delayed};
 
     expect_any(__wrap_OSHash_Get_ex, self);
     expect_string(__wrap_OSHash_Get_ex, key, "test");
@@ -3587,6 +3636,8 @@ static void set_to_last_line_read_matching(bool saved_delayed, bool reader_delay
 
     assert_int_equal(w_set_to_last_line_read(&log_reader), 1);
     assert_int_equal(log_reader.delayed, saved_delayed);
+    /* Resumed in this run: a later reopen resumes it again */
+    assert_false(data.from_last_run);
 }
 
 void test_w_set_to_last_line_read_restores_delayed(void ** state) {
@@ -3691,7 +3742,7 @@ void test_w_set_to_last_line_read_not_delayed_over_limit_warns(void ** state) {
 /* The file was replaced while the agent was stopped: it is read from its start, and a delayed one says what it lost */
 static void set_to_last_line_read_replaced(bool delayed) {
     int mode = OS_BINARY;
-    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = DIFF_DEFAULT_SIZE};
     os_file_status_t data = {.hash = "1234", .offset = 1, .delayed = delayed};
     os_file_status_t * stored;
 
@@ -5570,6 +5621,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed_replaced_silent, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_not_future, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_startup_completed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_runtime_without_bookmark, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_runtime_last_run_bookmark, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_runtime_last_run_delayed, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_runtime_without_file, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_without_bookmark, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_not_delayed, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_start_from_bookmark_future_delayed, setup_local_hashmap, teardown_local_hashmap),

@@ -314,6 +314,7 @@ typedef struct file_status
     int64_t head_offset; ///< Bytes covered by head_hash, up to FILE_HEAD_SIZE
     os_sha1 head_hash;   ///< SHA1 hash of the first head_offset bytes
     bool delayed;        ///< Lines may be waiting in the file: a pass was refused a queue slot and none reached the end since
+    bool from_last_run;  ///< Loaded from the last run and not resumed yet in this one
 } os_file_status_t;
 
 extern w_input_range_t* w_input_threads_range;
