@@ -48,6 +48,14 @@ int __wrap_nb_mark_associated(__attribute__((unused)) netbuffer_t * buffer, int 
     return mock();
 }
 
+int __wrap_nb_queue_nowait(__attribute__((unused)) netbuffer_t * buffer, int socket, const char * msg, size_t msg_size) {
+    check_expected(socket);
+    check_expected(msg);
+    check_expected(msg_size);
+
+    return mock();
+}
+
 void __wrap_nb_open(__attribute__((unused)) netbuffer_t * buffer, int sock, const struct sockaddr_storage * peer_info) {
     check_expected(sock);
     check_expected_ptr(peer_info);
