@@ -96,6 +96,7 @@
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading a registry value of another type as a string, or a value that is not a 4-byte `REG_DWORD` as a number. |
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading past the data of an Internet Explorer extension name or a service DLL path whose size it did not expect. |
 | [#42469](https://github.com/wazuh/wazuh/issues/42469) | Fixed FIM reporting 2147483647 as the size of files of 2 GiB or more in the previous size of modified events, in deleted events, and in file inventory documents rebuilt from the FIM database. |
+| [#42521](https://github.com/wazuh/wazuh/issues/42521) | Fixed SCA directory rules with a regex file pattern reported as `Not applicable` ("Invalid pattern") when the walk reached a directory without regular files. |
 
 ## Prior versions
 
