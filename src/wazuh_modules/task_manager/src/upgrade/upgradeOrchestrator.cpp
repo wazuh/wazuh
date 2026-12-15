@@ -528,6 +528,17 @@ namespace task_manager::upgrade
         {
             fileError = m_wpkCache.verifyLocal(fileName, sha1);
         }
+        std::string fileMessage;
+        if (fileError == UpgradeError::WpkFileDoesNotExist)
+        {
+            // The configured directory is relative to the installation; the user needs the absolute one.
+            char resolvedDir[PATH_MAX] {};
+            const std::string dir {::realpath(m_options.upgradeDir.c_str(), resolvedDir) != nullptr
+                                       ? std::string {resolvedDir}
+                                       : m_options.upgradeDir};
+            fileMessage = std::string {errorMessage(fileError)} + " in " + dir +
+                          " or cannot be read: copy it there, readable by the manager, and pass its file name";
+        }
 
         std::vector<Candidate> candidates;
         candidates.reserve(request.agentIds.size());
@@ -606,6 +617,7 @@ namespace task_manager::upgrade
             }
 
             candidate.error = fileError;
+            candidate.message = fileMessage;
             candidate.installer = request.installer.empty() ? defaultInstaller(platform) : request.installer;
             candidates.push_back(std::move(candidate));
         }

@@ -246,7 +246,7 @@ without an `agent`. The per-agent codes:
 | 11 | 1821 | `Upgrading an agent to a version higher than the manager requires the force flag` |
 | 12 | 1822 | `The repository is not reachable: <url>. Check that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)`, naming the `versions` file or the WPK that failed — also when the batch runs out of `upgrade_batch_deadline` |
 | 13 | 1823 | `The version of the WPK does not exist in the repository` |
-| 14 | 1824 | `The WPK file does not exist` — when a repository download produced no file, followed by the WPK URL and the same next step as code 12 |
+| 14 | 1824 | `The WPK file does not exist` — on `/upgrade-custom`, `The WPK file does not exist in <absolute var/upgrade/ path> or cannot be read: copy it there, readable by the manager, and pass its file name`; when a repository download produced no file, `The WPK file does not exist: <url> could not be downloaded or stored in var/upgrade/. Check that the manager can reach the repository and write to var/upgrade/, or upgrade with a WPK file (PUT /agents/upgrade_custom)` |
 | 15 | 1825 | `The WPK sha1 of the file is not valid` |
 | 16 | 1826 | `The manager's HTTPS verification_mode is not 'none'; …` |
 | 17 | 1827 | `Upgrade procedure could not start` — the answer to every agent while `<upgrade_enabled>` is `no`, and to an unexpected error while admitting the request |

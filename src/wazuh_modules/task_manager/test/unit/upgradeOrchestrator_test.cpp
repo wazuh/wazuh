@@ -16,6 +16,8 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <climits>
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <thread>
@@ -646,6 +648,26 @@ TEST_F(OrchestratorTest, ACustomBatchVerifiesTheFileOnceAndDownloadsNothing)
     // side reads empty as "assume 5.x and send the CA" -- the same conservatism this route already
     // applies by running the https gate against v5.0.0 unconditionally.
     EXPECT_EQ(payload.at("wpk_version"), "");
+}
+
+TEST_F(OrchestratorTest, AMissingCustomWpkNamesTheUpgradeDirectory)
+{
+    m_hostOps.agentRows[1] = ubuntuRow();
+
+    UpgradeCustomRequest request;
+    request.requestTime = REQUEST_TIME;
+    request.filePath = "/root/wazuh_agent_v5.0.0_linux_x86_64.wpk";
+    request.agentIds = {1};
+
+    const auto outcomes {m_orchestrator->process(request, permissive(), m_stop)};
+
+    ASSERT_EQ(outcomes.size(), 1U);
+    EXPECT_EQ(outcomes[0].error, UpgradeError::WpkFileDoesNotExist);
+    char resolvedDir[PATH_MAX] {};
+    ASSERT_NE(::realpath(m_dir.path().c_str(), resolvedDir), nullptr);
+    EXPECT_EQ(outcomes[0].message,
+              "The WPK file does not exist in " + std::string {resolvedDir} +
+                  " or cannot be read: copy it there, readable by the manager, and pass its file name");
 }
 
 TEST_F(OrchestratorTest, ACustomWpkIsTreatedAsIfItTargetsFive)
