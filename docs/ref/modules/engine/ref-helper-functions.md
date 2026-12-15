@@ -28966,7 +28966,7 @@ Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - `separator` or `delimiter` is empty, or both are equal.
 - `quote` or `escape` is not a single character.
-- `escape` is equal to `separator`.
+- `separator` starts or ends with the `escape` character, or `delimiter` starts with it.
 - An option is not a literal string, or the number of arguments is not 5.
 - The target field is a schema field that is not an object.
 
@@ -29434,6 +29434,102 @@ normalize:
 
 ### Example 14
 
+Rejected at build time because the separator ends with the escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, ':@', ',', "'", '@')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a:@1,b:@2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a:@1,b:@2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 15
+
+Rejected at build time because the separator starts with the escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '@:', ',', "'", '@')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a@:1,b@:2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a@:1,b@:2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 16
+
+Rejected at build time because the delimiter starts with the escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', '@=', "'", '@')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a=1@=b=2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a=1@=b=2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 17
+
 The JSON Pointer escapes ~0 and ~1 in a key map to ~ and /
 
 #### Asset
@@ -29467,7 +29563,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 15
+### Example 18
 
 Fails when a key has an invalid JSON Pointer escape
 

@@ -54,7 +54,13 @@ INSTANTIATE_TEST_SUITE_P(
                       BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {" || ", " || ", "\"", "\\"}}),
                       BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {"\\", " ", "\"", "\\"}}),
                       BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {"=", " ", "\"", "="}}),
-                      BuildT(SUCCESS, getKVParser, {NAME, TARGET, {}, {"\\=", " ", "\"", "\\"}}),
+                      BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {":@", ",", "\"", "@"}}),
+                      BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {"=", "@=", "\"", "@"}}),
+                      BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {"=", "@", "\"", "@"}}),
+                      BuildT(SUCCESS, getKVParser, {NAME, TARGET, {}, {"=", ";@", "\"", "@"}}),
+                      BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {"\\=", " ", "\"", "\\"}}),
+                      BuildT(FAILURE, getKVParser, {NAME, TARGET, {}, {"@,", ",", "\"", "@"}}),
+                      BuildT(SUCCESS, getKVParser, {NAME, TARGET, {}, {":@:", ",", "\"", "@"}}),
                       BuildT(SUCCESS, getKVParser, {NAME, TARGET, {}, {"=", " ", "'", "\\"}})));
 
 INSTANTIATE_TEST_SUITE_P(
