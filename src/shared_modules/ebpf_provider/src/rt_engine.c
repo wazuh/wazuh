@@ -44,28 +44,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* filter_cfg slots, mirroring the same names in bpf/rt_file.bpf.c. The two
- * must stay in step: the BPF side reads these keys. */
-#define FILTER_CFG_KEY_MODE 0
-#define FILTER_CFG_KEY_SKIP 1
-/* index+1, so an unwritten slot means "not configured" and stays
- * distinguishable from subsystem 0, which is a real controller. Must match
- * bpf/rt_file.bpf.c. */
-#define FILTER_CFG_KEY_V1_SUBSYS 2
-#define RT_V1_SUBSYS_MAX         64
-/* Non-zero when the handle filters on file names. Must match bpf/rt_file.bpf.c. */
-#define FILTER_CFG_KEY_NAMES 3
-
-/* Non-zero when this handle asked for RT_EV_OP_DONE records. */
-#define FILTER_CFG_KEY_COMPLETE 4
-
-/* Non-zero when this handle filters on directory prefixes. */
-#define FILTER_CFG_KEY_DIRS 5
-
-/* How many directories one handle may push. Matches monitored_dirs's
- * max_entries in rt_file.bpf.c. */
-#define RT_DIR_FILTER_MAX (1 << 14)
-
 #define BPF_OBJ_PATH_FALLBACK "rt_file.bpf.o"
 #define LSM_LIST_FILE "/sys/kernel/security/lsm"
 #define KERNEL_BTF_FILE "/sys/kernel/btf/vmlinux"
@@ -807,7 +785,7 @@ static int apply_name_filter(struct rt_engine_handle* h, const struct rt_filter*
         }
     }
 
-    const unsigned int key = FILTER_CFG_KEY_NAMES;
+    const unsigned int key = RT_FILTER_CFG_KEY_NAMES;
     const unsigned int on = 1;
 
     if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &on, 0 /* BPF_ANY */) != 0)
@@ -1057,7 +1035,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
      * which changes which events arrive. */
     if (filter->skip_mask != 0 && h->filter_cfg_fd >= 0)
     {
-        const unsigned int key = FILTER_CFG_KEY_SKIP;
+        const unsigned int key = RT_FILTER_CFG_KEY_SKIP;
         const unsigned int value = filter->skip_mask;
 
         if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)
@@ -1071,7 +1049,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
 
     if (filter->report_completions)
     {
-        const unsigned int key = FILTER_CFG_KEY_COMPLETE;
+        const unsigned int key = RT_FILTER_CFG_KEY_COMPLETE;
         const unsigned int on = 1;
 
         if (h->filter_cfg_fd < 0 ||
@@ -1290,7 +1268,7 @@ int rt_set_cgroup_mode(rt_handle_t handle, int mode)
         return -1;
     }
 
-    const unsigned int key = FILTER_CFG_KEY_MODE;
+    const unsigned int key = RT_FILTER_CFG_KEY_MODE;
     const unsigned int value = (unsigned int)mode;
     if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)
     {
@@ -1528,7 +1506,7 @@ int rt_set_cgroup_v1_subsys(rt_handle_t handle, const char* controller, unsigned
         return -1;
     }
 
-    const unsigned int key = FILTER_CFG_KEY_V1_SUBSYS;
+    const unsigned int key = RT_FILTER_CFG_KEY_V1_SUBSYS;
     const unsigned int value = subsys_index + 1u;
 
     /* Probe the slot before writing it. 'filter_cfg' grew a third entry when
@@ -1616,7 +1594,7 @@ int rt_deny_cgroup(rt_handle_t handle, unsigned long long cgroup_id)
  * "deliver everything", which is why an empty trie alone cannot stand for it. */
 static int set_dir_filter_enabled(struct rt_engine_handle* h, int on)
 {
-    const unsigned int key = FILTER_CFG_KEY_DIRS;
+    const unsigned int key = RT_FILTER_CFG_KEY_DIRS;
     const unsigned int value = on ? 1u : 0u;
 
     if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)

@@ -267,4 +267,86 @@ struct rt_file_event_packed
  * NUL-terminated strings. */
 #define RT_PACKED_MIN_SIZE (RT_PACKED_HEAD_SIZE + 3)
 
+/* ---- filter configuration, shared by the loader and the BPF program ----
+ *
+ * These were written out twice, in src/rt_engine.c and bpf/rt_file.bpf.c, each
+ * copy carrying a comment telling the next reader to keep it in step with the
+ * other. They are part of the same contract as the record above -- the loader
+ * writes these keys, the BPF program reads them -- so they live beside it.
+ *
+ * The filter_cfg map holds scalars rather than one struct value, so
+ * rt_set_cgroup_mode() can rewrite the mode on a live handle without a
+ * read-modify-write of everything else. */
+#define RT_FILTER_CFG_KEY_MODE 0
+
+/* Bit mask of the RT_SKIP_* flags below. */
+#define RT_FILTER_CFG_KEY_SKIP 1
+
+/* Which v1 controller hierarchy to read a container's cgroup id from, stored
+ * as index + 1 so that an unwritten slot -- array maps start zeroed -- means
+ * "not configured" and stays distinguishable from subsystem 0, which is a real
+ * controller (cpuset). Unset is the normal case: on a unified or hybrid host
+ * bpf_get_current_cgroup_id() already reports a usable per-cgroup id. */
+#define RT_FILTER_CFG_KEY_V1_SUBSYS 2
+
+/* Non-zero when this handle filters on file names (name_filter_map). */
+#define RT_FILTER_CFG_KEY_NAMES 3
+
+/* Non-zero when this handle asked for RT_EV_OP_DONE records. Off by default,
+ * so a consumer that never opted in pays neither the inflight map updates nor
+ * the completion records on its ring. */
+#define RT_FILTER_CFG_KEY_COMPLETE 4
+
+/* Non-zero when this handle filters on directory prefixes (monitored_dirs).
+ *
+ * Deliberately separate from "the trie is empty": off means every path is
+ * kept, which is what the container drain and the freshness poller need, while
+ * on with an empty trie means nothing is kept. Conflating the two would
+ * silently blind a consumer that pushed its directory list and got an empty
+ * one. */
+#define RT_FILTER_CFG_KEY_DIRS 5
+
+/* One past the highest key above. The BPF program declares filter_cfg with
+ * this, so the map can no longer be sized independently of the key set. */
+#define RT_FILTER_CFG_SLOTS 6
+
+/* An upper bound for the verifier, not a kernel limit. CGROUP_SUBSYS_COUNT is
+ * build-dependent (15 on the hosts measured); a requested index at or above
+ * this is refused rather than read. */
+#define RT_V1_SUBSYS_MAX 64
+
+/* How many directories one handle may push. The BPF program declares
+ * monitored_dirs with this. */
+#define RT_DIR_FILTER_MAX (1 << 14)
+
+/* Skip the process-context fields: cwd, parent_cwd and parent_comm. They cost
+ * two full dentry walks per event, which on the kprobe path -- the majority
+ * configuration -- is the dominant per-event cost. The fields are still
+ * present in the record and still null-terminated; they simply arrive empty,
+ * so a consumer that sets this must not read them. `ppid` is unaffected: it is
+ * a single field read, not a walk. */
+#define RT_SKIP_PROC_CONTEXT (1u << 0)
+
+/* What the RT_FILTER_CFG_KEY_MODE slot holds. */
+enum rt_cgroup_mode
+{
+    /* Submit every event. What host whodata needs: it is not container-scoped
+     * and must see the whole node. The default. */
+    RT_CGROUP_MODE_ALL = 0,
+
+    /* Submit only events whose cgroup_id has been added with
+     * rt_allow_cgroup(). Everything else is discarded in the kernel, before
+     * its path is resolved or anything is put on the ring.
+     *
+     * IMPORTANT for a container consumer: in this mode an event from a cgroup
+     * you have not added is invisible, not merely unattributed. That removes
+     * "an event arrived for a cgroup I do not know" as a discovery path --
+     * which is the fallback that otherwise covers a container created after
+     * startup, or one missed by a baseline that raced its runtime's first
+     * enumeration. So allowlist mode makes a create-time trigger from
+     * container_instances a hard prerequisite rather than an optimisation.
+     * Start in RT_CGROUP_MODE_ALL if you do not have one. */
+    RT_CGROUP_MODE_ALLOWLIST = 1,
+};
+
 #endif /* RT_EVENT_CONTRACT_H */

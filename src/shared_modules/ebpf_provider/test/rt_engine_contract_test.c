@@ -180,6 +180,32 @@ static void test_packed_wire_layout(void)
           "a packed record is not smaller than the fixed struct, so packing buys nothing");
 }
 
+/* The filter_cfg slot numbers and the two flag values the loader writes and
+ * the BPF program reads. They used to be spelled out in both places; now they
+ * come from rt_event_contract.h, and these assertions are what keeps that
+ * header honest. A changed number is a silently mis-filtered engine: the
+ * loader would write the mode into, say, the names slot, so pin the values
+ * rather than re-deriving them from the header they are checking. */
+static void test_filter_cfg_contract(void)
+{
+    CHECK(RT_FILTER_CFG_KEY_MODE == 0, "mode slot is %d", RT_FILTER_CFG_KEY_MODE);
+    CHECK(RT_FILTER_CFG_KEY_SKIP == 1, "skip slot is %d", RT_FILTER_CFG_KEY_SKIP);
+    CHECK(RT_FILTER_CFG_KEY_V1_SUBSYS == 2, "v1 subsystem slot is %d", RT_FILTER_CFG_KEY_V1_SUBSYS);
+    CHECK(RT_FILTER_CFG_KEY_NAMES == 3, "names slot is %d", RT_FILTER_CFG_KEY_NAMES);
+    CHECK(RT_FILTER_CFG_KEY_COMPLETE == 4, "completions slot is %d", RT_FILTER_CFG_KEY_COMPLETE);
+    CHECK(RT_FILTER_CFG_KEY_DIRS == 5, "directories slot is %d", RT_FILTER_CFG_KEY_DIRS);
+
+    /* The BPF program sizes filter_cfg with this, so a slot added without
+     * raising it would be written by the loader and never read. */
+    CHECK(RT_FILTER_CFG_SLOTS == 6, "filter_cfg holds %d slots", RT_FILTER_CFG_SLOTS);
+
+    CHECK(RT_CGROUP_MODE_ALL == 0, "RT_CGROUP_MODE_ALL is %d", RT_CGROUP_MODE_ALL);
+    CHECK(RT_CGROUP_MODE_ALLOWLIST == 1, "RT_CGROUP_MODE_ALLOWLIST is %d", RT_CGROUP_MODE_ALLOWLIST);
+    CHECK(RT_SKIP_PROC_CONTEXT == 1u, "RT_SKIP_PROC_CONTEXT is %u", RT_SKIP_PROC_CONTEXT);
+    CHECK(RT_V1_SUBSYS_MAX == 64, "RT_V1_SUBSYS_MAX is %d", RT_V1_SUBSYS_MAX);
+    CHECK(RT_DIR_FILTER_MAX == (1 << 14), "RT_DIR_FILTER_MAX is %d", RT_DIR_FILTER_MAX);
+}
+
 static void test_abi_accessors(void)
 {
     CHECK(rt_abi_major() == RT_ABI_MAJOR, "rt_abi_major() = %d, header says %d", rt_abi_major(), RT_ABI_MAJOR);
@@ -763,6 +789,7 @@ int main(void)
     test_event_abi_layout();
     test_socket_event_abi_layout();
     test_packed_wire_layout();
+    test_filter_cfg_contract();
     test_abi_accessors();
     test_rt_open_rejects_useless_filters();
     test_rt_open_validates_name_filter();

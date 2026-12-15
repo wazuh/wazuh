@@ -167,7 +167,7 @@ struct
     __uint(type, BPF_MAP_TYPE_LPM_TRIE);
     __type(key, struct rt_dir_prefix);
     __type(value, __u8);
-    __uint(max_entries, 1 << 14);
+    __uint(max_entries, RT_DIR_FILTER_MAX);
     __uint(map_flags, BPF_F_NO_PREALLOC);
 } monitored_dirs SEC(".maps");
 
@@ -291,57 +291,16 @@ struct
  * change it on a live handle; the allowlist has to be mutable anyway, because
  * containers are created after the engine is opened.
  */
-#define RT_CGROUP_MODE_ALL       0
-#define RT_CGROUP_MODE_ALLOWLIST 1
-
-/* filter_cfg slots. Two scalars in one array rather than a struct value, so
- * rt_set_cgroup_mode() can keep rewriting the mode on a live handle without a
- * read-modify-write of anything else. */
-#define FILTER_CFG_KEY_MODE 0
-#define FILTER_CFG_KEY_SKIP 1
-
-/* Which v1 controller hierarchy to read a container's cgroup id from, stored
- * as index+1 so that an unwritten slot — array maps start zeroed — means "not
- * configured" and is distinguishable from subsystem 0, which is a real
- * controller (cpuset).
- *
- * Unset is the normal case: on a unified or hybrid host
- * bpf_get_current_cgroup_id() already reports a usable per-cgroup id, and this
- * path is never taken. */
-#define FILTER_CFG_KEY_V1_SUBSYS 2
-
-/* Non-zero when this handle filters on file names (name_filter_map). */
-#define FILTER_CFG_KEY_NAMES 3
-
-/* Non-zero when this handle filters on directory prefixes (monitored_dirs).
- *
- * Deliberately separate from "the trie is empty": off means every path is
- * kept, which is what the container drain and the freshness poller need, while
- * on with an empty trie means nothing is kept. Conflating the two would
- * silently blind a consumer that pushed its directory list and got an empty
- * one. */
-#define FILTER_CFG_KEY_DIRS 5
-
-/* Non-zero when this handle asked for completion records. Off by default, so a
- * consumer that never opted in pays neither the inflight map updates nor the
- * RT_EV_OP_DONE records on its ring. Each handle loads its own copy of this
- * object, so the switch really is per-handle. */
-#define FILTER_CFG_KEY_COMPLETE 4
-
-/* An upper bound for the verifier, not a kernel limit. CGROUP_SUBSYS_COUNT is
- * build-dependent (15 on the hosts measured); anything at or above this is
- * refused rather than read. */
-#define RT_V1_SUBSYS_MAX 64
-
-/* Mirrors RT_SKIP_PROC_CONTEXT in rt_engine.h; the two must stay in step. */
-#define RT_SKIP_PROC_CONTEXT (1u << 0)
+/* The slot keys, the modes, RT_V1_SUBSYS_MAX and RT_SKIP_PROC_CONTEXT are
+ * defined once in include/rt_event_contract.h, which both this program and
+ * the loader include. */
 
 struct
 {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, __u32);
     __type(value, __u32);
-    __uint(max_entries, 6);
+    __uint(max_entries, RT_FILTER_CFG_SLOTS);
 } filter_cfg SEC(".maps");
 
 struct
@@ -494,7 +453,7 @@ struct task_struct___cgroups
 
 statfunc __u64 current_container_cgroup_id(void)
 {
-    __u32 key = FILTER_CFG_KEY_V1_SUBSYS;
+    __u32 key = RT_FILTER_CFG_KEY_V1_SUBSYS;
     __u32* configured = bpf_map_lookup_elem(&filter_cfg, &key);
 
     if (!configured || *configured == 0)
@@ -539,7 +498,7 @@ statfunc __u64 current_container_cgroup_id(void)
 /* Returns non-zero when this event should reach the ring buffer. */
 statfunc int event_is_wanted(__u64 cgroup_id)
 {
-    __u32 key = FILTER_CFG_KEY_MODE;
+    __u32 key = RT_FILTER_CFG_KEY_MODE;
     __u32* mode = bpf_map_lookup_elem(&filter_cfg, &key);
 
     /* No config yet (or the lookup failed) means submit: an engine whose
@@ -588,7 +547,7 @@ statfunc bool name_listed(struct dentry* dentry, __u8 flag)
  * name is listed as a parent. */
 statfunc bool name_wanted(struct dentry* dentry)
 {
-    __u32 key = FILTER_CFG_KEY_NAMES;
+    __u32 key = RT_FILTER_CFG_KEY_NAMES;
     __u32* on = bpf_map_lookup_elem(&filter_cfg, &key);
 
     if (!on || !*on)
@@ -602,7 +561,7 @@ statfunc bool name_wanted(struct dentry* dentry)
  * consumer had before the mask existed. */
 statfunc __u32 skip_mask(void)
 {
-    __u32 key = FILTER_CFG_KEY_SKIP;
+    __u32 key = RT_FILTER_CFG_KEY_SKIP;
     __u32* mask = bpf_map_lookup_elem(&filter_cfg, &key);
 
     return mask ? *mask : 0;
@@ -612,7 +571,7 @@ statfunc __u32 skip_mask(void)
  * handle is not filtering on directories at all. */
 statfunc bool dir_wanted(const char* filename)
 {
-    __u32 cfg_key = FILTER_CFG_KEY_DIRS;
+    __u32 cfg_key = RT_FILTER_CFG_KEY_DIRS;
     __u32* on = bpf_map_lookup_elem(&filter_cfg, &cfg_key);
     if (!on || !*on)
     {
@@ -639,7 +598,7 @@ statfunc bool dir_wanted(const char* filename)
 
 statfunc bool completions_wanted(void)
 {
-    __u32 key = FILTER_CFG_KEY_COMPLETE;
+    __u32 key = RT_FILTER_CFG_KEY_COMPLETE;
     __u32* on = bpf_map_lookup_elem(&filter_cfg, &key);
 
     return on && *on;
