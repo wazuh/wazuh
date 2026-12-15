@@ -41,6 +41,7 @@ workflows:
       module_name: "aws"
       shard_name: "tier-0"
       pytest_target: "test_aws/"
+      pytest_extra_args: "-k \"not inspector\""
       pytest_tier_args: "--tier 0"
       setup_aws_credentials: "true"
   - name: "IT Linux: aws (tier-1)"
@@ -53,7 +54,21 @@ workflows:
       module_name: "aws"
       shard_name: "tier-1"
       pytest_target: "test_aws/"
+      pytest_extra_args: "-k \"not inspector\""
       pytest_tier_args: "--tier 1"
+      setup_aws_credentials: "true"
+  - name: "IT Linux: aws_inspector (tier-0-1)"
+    type: "github"
+    repository: "wazuh/wazuh"
+    workflow: "5_testintegration_linux-integration-tests.yml"
+    ref: "{{TAG}}"
+    inputs:
+      base_branch: "{{TAG}}"
+      module_name: "aws_inspector"
+      shard_name: "tier-0-1"
+      pytest_target: "test_aws/"
+      pytest_extra_args: "-k inspector"
+      pytest_tier_args: "--tier 0 --tier 1"
       setup_aws_credentials: "true"
   - name: "IT Linux: enrollment (tier-0-1)"
     type: "github"
@@ -355,6 +370,7 @@ List every new or known issue that appeared while testing this task, with its li
 |  | IT Linux: agentd (tier-0-1) |  |  |  |
 |  | IT Linux: aws (tier-0) |  |  |  |
 |  | IT Linux: aws (tier-1) |  |  |  |
+|  | IT Linux: aws_inspector (tier-0-1) |  |  |  |
 |  | IT Linux: enrollment (tier-0-1) |  |  |  |
 |  | IT Linux: execd (tier-0-1) |  |  |  |
 |  | IT Linux: fim (tier-0) |  |  |  |
