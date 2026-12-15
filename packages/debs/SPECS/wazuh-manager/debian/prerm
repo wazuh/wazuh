@@ -15,11 +15,11 @@ case "$1" in
       # Stop the services before uninstalling the package
       # Check for systemd
       if command -v systemctl > /dev/null 2>&1 && systemctl > /dev/null 2>&1 && systemctl is-active --quiet wazuh-manager > /dev/null 2>&1; then
-          systemctl stop wazuh-manager > /dev/null 2>&1
+          systemctl stop wazuh-manager > /dev/null 2>&1 || true
       # Check for SysV
       elif command -v service > /dev/null 2>&1; then
           case "$(service wazuh-manager status 2>/dev/null)" in
-              *running*) service wazuh-manager stop > /dev/null 2>&1 ;;
+              *running*) service wazuh-manager stop > /dev/null 2>&1 || true ;;
           esac
       fi
       if [ -x ${DIR}/bin/wazuh-manager-control ]; then
@@ -64,7 +64,7 @@ case "$1" in
 
     failed-upgrade)
       if [ -f ${DIR}/bin/wazuh-manager-control ]; then
-	       ${DIR}/bin/wazuh-manager-control stop > /dev/null 2>&1
+	       ${DIR}/bin/wazuh-manager-control stop > /dev/null 2>&1 || true
       fi
     ;;
 
