@@ -220,7 +220,7 @@ def read_yaml_config(config_file: str = CONFIG_FILE_PATH, default_conf: dict = N
 
         schema = security_config_schema if config_file == SECURITY_CONFIG_PATH else api_config_schema
         try:
-            configuration = fill_dict(default_conf, configuration, schema)
+            configuration = fill_dict(copy.deepcopy(default_conf), configuration, schema)
         except APIError as e:
             # Name the file that was read, which `-t -c <file>` may have chosen.
             if e.code != 2000:

@@ -160,6 +160,19 @@ def test_read_wrong_configuration_names_the_file(tmp_path):
     assert 'WAZUH_PATH' not in str(exc_info.value)
 
 
+def test_read_yaml_config_keeps_default_conf(tmp_path):
+    """The file is merged into a copy of `default_conf`, which keeps the defaults."""
+    security_file = tmp_path / 'security.yaml'
+    security_file.write_text('auth_token_exp_timeout: 1300\nrbac_mode: black\n')
+    default_conf = {'auth_token_exp_timeout': 900, 'rbac_mode': 'white'}
+
+    with patch('api.configuration.SECURITY_CONFIG_PATH', str(security_file)):
+        config = configuration.read_yaml_config(config_file=str(security_file), default_conf=default_conf)
+
+    assert config == {'auth_token_exp_timeout': 1300, 'rbac_mode': 'black'}
+    assert default_conf == {'auth_token_exp_timeout': 900, 'rbac_mode': 'white'}
+
+
 @pytest.mark.parametrize('config, expected_msg', [
     ({}, False),
     ({'cache': {}}, False),

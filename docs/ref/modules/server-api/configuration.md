@@ -272,7 +272,8 @@ them: they are accepted for compatibility and have no effect.
 
 Stored in `api/configuration/security/security.yaml`, and read and changed through
 `GET`, `PUT` and `DELETE /security/config` (`security:read_config`, `security:update_config`).
-`DELETE` restores the defaults. Changing or resetting it revokes every issued token.
+`PUT` changes only the fields in the request body; the others keep their value. `DELETE` restores
+the defaults. Changing or resetting it revokes every issued token.
 
 ### auth_token_exp_timeout
 

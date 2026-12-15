@@ -269,3 +269,29 @@ def test_update_security_conf_file_mode(tmp_path, existing_mode):
 
     assert conf_path.stat().st_mode & 0o777 == 0o640
     assert yaml.safe_load(conf_path.read_text()) == {'rbac_mode': 'white'}
+
+
+@pytest.mark.parametrize('existing, new_config, expected', [
+    # A field left out of the request keeps the value in the file.
+    ({'auth_token_exp_timeout': 1200, 'rbac_mode': 'black'}, {'auth_token_exp_timeout': 1300},
+     {'auth_token_exp_timeout': 1300, 'rbac_mode': 'black'}),
+    ({'auth_token_exp_timeout': 1200, 'rbac_mode': 'black'}, {'rbac_mode': 'white'},
+     {'auth_token_exp_timeout': 1200, 'rbac_mode': 'white'}),
+    # Without a file only the sent fields are written.
+    (None, {'rbac_mode': 'black'}, {'rbac_mode': 'black'}),
+    # Every field sent (DELETE sends the defaults) replaces the whole content.
+    ({'auth_token_exp_timeout': 1300, 'rbac_mode': 'black'}, {'auth_token_exp_timeout': 900, 'rbac_mode': 'white'},
+     {'auth_token_exp_timeout': 900, 'rbac_mode': 'white'}),
+])
+def test_update_security_conf_partial(tmp_path, existing, new_config, expected):
+    """Only the fields in `new_config` change in the security configuration file."""
+    from wazuh.core import security as core_security
+
+    conf_path = tmp_path / 'security.yaml'
+    if existing is not None:
+        conf_path.write_text(yaml.dump(existing))
+
+    with patch('wazuh.core.security.SECURITY_CONFIG_PATH', str(conf_path)):
+        core_security.update_security_conf(new_config)
+
+    assert yaml.safe_load(conf_path.read_text()) == expected

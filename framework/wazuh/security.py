@@ -1575,9 +1575,10 @@ def get_security_config() -> WazuhResult:
 def update_security_config(updated_config: dict = None) -> str:
     """Update or restore current security configuration.
 
-    Overwrite the content of security.yaml with "updated_config". The in-memory "security_conf"
-    object of this process is not updated: every consumer that needs the current values reads the
-    file (`get_security_conf`, `wazuh.rbac.orm.token_exp_timeout_ms`).
+    Write the fields of "updated_config" in security.yaml; the fields it leaves out keep their value
+    in the file. The in-memory "security_conf" object of this process is not updated: every consumer
+    that needs the current values reads the file (`get_security_conf`,
+    `wazuh.rbac.orm.token_exp_timeout_ms`).
 
     Parameters
     ----------

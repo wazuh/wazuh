@@ -2,7 +2,6 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-import copy
 import json
 import logging
 import os
@@ -228,9 +227,7 @@ def token_exp_timeout_ms() -> int:
     int
         Current `auth_token_exp_timeout`, in milliseconds.
     """
-    # `read_yaml_config` merges the file into `default_conf` in place, so it gets a copy.
-    configuration = read_yaml_config(config_file=SECURITY_CONFIG_PATH,
-                                     default_conf=copy.deepcopy(default_security_configuration))
+    configuration = read_yaml_config(config_file=SECURITY_CONFIG_PATH, default_conf=default_security_configuration)
     return configuration['auth_token_exp_timeout'] * 1000
 
 
