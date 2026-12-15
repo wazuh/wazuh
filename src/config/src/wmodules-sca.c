@@ -339,11 +339,16 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
                     int policy_found = 0;
 
                     if(children[j]->attributes && children[j]->values) {
-
-                        if(strcmp(*children[j]->attributes,XML_ENABLED) == 0){
-                            if(strcmp(*children[j]->values,"no") == 0){
-                                enabled = 0;
+                        const char *enabled_attr = w_get_attr_val_by_name(children[j], XML_ENABLED);
+                        if (enabled_attr) {
+                            int r = eval_bool(enabled_attr);
+                            if (r == OS_INVALID) {
+                                merror("Invalid content for attribute '%s' at module '%s'.",
+                                       XML_ENABLED, WM_SCA_CONTEXT.name);
+                                OS_ClearNode(children);
+                                return OS_INVALID;
                             }
+                            enabled = r;
                         }
                     }
 
