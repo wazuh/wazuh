@@ -571,8 +571,10 @@ def _local_node_id():
 
     if _node_id is None:
         try:
-            from wazuh.core.cluster.cluster import get_node
-            _node_id = get_node().get('node')
+            # The name the node runs with: it does not change with a configuration file that stopped being valid,
+            # and it is what lets a caller entitled to repair that file be recognized.
+            from wazuh.core.cluster.cluster import get_known_node
+            _node_id = get_known_node().get('node')
         except Exception as exception:  # pragma: no cover - defensive
             # Not cached: the next read may well succeed, and until it does the values stay masked
             # rather than turning a configuration read into an error.

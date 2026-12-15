@@ -42,7 +42,8 @@ class ClusterUnreachable(Exception):
 async def _system_nodes(local_fallback: bool = False) -> list:
     """Get the names of the cluster nodes, the master first.
 
-    A failure is logged and answered as the error it is, with its code and text, never as a bare 500.
+    A failure is logged and answered as the error it is, with its code and text, never as a bare 500. With
+    `local_fallback` an unreachable cluster daemon is the caller's to answer or to log (`_answer_unreachable`).
 
     Parameters
     ----------
@@ -58,10 +59,21 @@ async def _system_nodes(local_fallback: bool = False) -> list:
     try:
         return raise_if_exc(await get_system_nodes())
     except WazuhException as e:
-        logger.error(f'The cluster nodes could not be listed: {e.message}')
         if local_fallback and e.code == CLUSTER_UNREACHABLE_CODE:
             raise ClusterUnreachable(e)
-        raise_if_exc(e)
+        _answer_unreachable(e)
+
+
+def _answer_unreachable(error: WazuhException):
+    """Log why the cluster nodes could not be listed and answer that error.
+
+    Parameters
+    ----------
+    error : WazuhException
+        The failure of the node listing.
+    """
+    logger.error(f'The cluster nodes could not be listed: {error.message}')
+    raise_if_exc(error)
 
 
 async def get_cluster_node(pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
@@ -288,7 +300,7 @@ async def get_status_node(node_id: str, pretty: bool = False, wait_for_complete:
     except ClusterUnreachable as unreachable:
         # The status of this node does not need the cluster daemon, and is what tells that it is the one down.
         if node_id != get_node()['node']:
-            raise_if_exc(unreachable.error)
+            _answer_unreachable(unreachable.error)
         dapi = DistributedAPI(f=manager.get_status,
                               request_type='local_master',
                               is_async=False,
@@ -645,7 +657,8 @@ async def _restart_or_reload_this_node(f: callable, nodes_list, error: WazuhExce
     """Restart or reload this node alone, when its cluster daemon does not answer.
 
     Restarting the node is what brings the cluster daemon back, so the operation must not depend on it. The workers
-    cannot be reached meanwhile: the ones asked for by name are reported as failed, with the reason.
+    cannot be reached meanwhile: the ones asked for by name are reported as failed, with the reason, and a request
+    for every node says in its message that only this one was reached.
 
     Parameters
     ----------
@@ -666,7 +679,7 @@ async def _restart_or_reload_this_node(f: callable, nodes_list, error: WazuhExce
     this_node = get_node()['node']
     requested = [] if nodes_list == '*' else [nodes_list] if isinstance(nodes_list, str) else list(nodes_list)
     if requested and this_node not in requested:
-        raise_if_exc(error)
+        _answer_unreachable(error)
 
     dapi = DistributedAPI(f=f,
                           request_type='local_master',
@@ -678,6 +691,11 @@ async def _restart_or_reload_this_node(f: callable, nodes_list, error: WazuhExce
     for node in dict.fromkeys(requested):
         if node != this_node:
             result.add_failed_item(id_=node, error=error)
+    if not requested and isinstance(result, AffectedItemsWazuhResult):
+        # Every node was asked for and the others cannot even be listed: the answer must not read as if they
+        # had been reached.
+        result.all_msg = (f'{f.__name__.capitalize()} request sent to this node only: its cluster daemon is not '
+                          f'running, so the other nodes could not be reached')
 
     return json_response(result, pretty=pretty, status_code=202)
 

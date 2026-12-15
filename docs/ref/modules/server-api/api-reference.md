@@ -699,16 +699,25 @@ accepts. See [the control module](../control/README.md#manager-restart-and-reloa
 `wazuh-manager-clusterd` is what the master reaches the other nodes through. While it is down on the
 master, `GET /cluster/status` reports `"running": "no"`, `GET /cluster/{node_id}/status` still answers for
 the master itself, and `PUT /cluster/restart` and `PUT /cluster/reload` restart or reload the master alone
-(which starts the daemon again); a worker named in `nodes_list` is a failed item with error `3009`. Every
+(which starts the daemon again); a worker named in `nodes_list` is a failed item with error `3009`, as is
+any other name, since the nodes cannot be listed. Asked for every node (`nodes_list` omitted), the answer
+names only the master and its message says that the other nodes could not be reached. Every
 other `/cluster/*` request answers `500` with error `3009` (*Error executing distributed API request*) and
-the reason the local socket gave, and the same line is in `api.log`.
+the reason the local socket gave, and the same line is in `api.log`. This holds for a daemon that is not
+running: one that runs but does not answer makes every `/cluster/*` request but `GET /cluster/status` answer
+`500` with error `3020` after the request timeout, the master's status, restart and reload included, and is
+recovered from a shell.
 
 A node whose `wazuh-manager.conf` stopped being valid while it runs keeps answering.
 `GET /cluster/configuration/validation` reports it as a failed item with error `1130` and the validator's
 text, and `PUT /cluster/{node_id}/configuration` can replace the file: there is then no valid configuration to
 compare the new one with, so the upload is accepted only from a caller holding `cluster:read_secrets` over
 the node (`1132` otherwise), with both `upload_configuration` protections allowed (`1127`, `1129` otherwise),
-and a masked cluster key is refused by the schema (`1130`).
+and a masked cluster key is refused by the schema (`1130`): send the key itself. The protections are read from
+the `api.yaml` of the node that owns the file, as for any upload. A file that does not exist is `1101`, and one
+the service account cannot read is refused with `1019`: both are fixed from a shell. So is a master whose file
+is invalid while its `wazuh-manager-clusterd` is down, since the upload needs that daemon and a restart is
+refused by the configuration check.
 
 These codes are the framework's catalog (`framework/wazuh/core/exception.py`). The API process has a
 separate, startup-only catalog (`api/api/api_exception.py`) whose codes overlap numerically: `2000`

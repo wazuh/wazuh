@@ -424,8 +424,20 @@ def test_can_read_secrets_masks_when_the_node_cannot_be_resolved(db_setup):
     db_setup._node_id = None
     db_setup.rbac.set({'rbac_mode': 'black'})
 
-    with patch('wazuh.core.cluster.cluster.get_node', side_effect=WazuhError(3006)):
+    with patch('wazuh.core.cluster.cluster.get_node', side_effect=WazuhError(3006)), \
+            patch('wazuh.core.cluster.cluster._known_node', None):
         assert db_setup.can_read_secrets() is False
+
+
+def test_local_node_id_survives_a_configuration_that_stopped_being_valid(db_setup):
+    """The node keeps the name it started with: an invalid file does not hide who may repair it."""
+    db_setup._node_id = None
+
+    with patch('wazuh.core.cluster.cluster.get_node', side_effect=WazuhError(3006)), \
+            patch('wazuh.core.cluster.cluster._known_node', {'node': 'worker1', 'cluster': 'wazuh', 'type': 'worker'}):
+        assert db_setup._local_node_id() == 'worker1'
+
+    db_setup._node_id = None
 
 
 def test_local_node_id_is_read_once_from_the_cluster_configuration(db_setup):

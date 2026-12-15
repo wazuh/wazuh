@@ -808,6 +808,9 @@ async def test_put_restart_reload_without_clusterd(mock_dapi, endpoint, operatio
     assert [item['id'] for item in body['data']['failed_items']] == ([failed] if failed else [])
     if failed:
         assert body['data']['failed_items'][0]['error']['code'] == 3009
+    else:
+        assert body['message'] == (f'{operation.capitalize()} request sent to this node only: its cluster daemon '
+                                   f'is not running, so the other nodes could not be reached')
 
 
 @pytest.mark.asyncio
@@ -839,7 +842,10 @@ async def test_get_status_node_without_clusterd(mock_dapi, mock_request):
             patch('api.controllers.cluster_controller.get_node', return_value={'node': 'master-node'}), \
             patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
                   new=AsyncMock(return_value=AffectedItemsWazuhResult(affected_items=[{'ready': False}]))):
-        response = await get_status_node(node_id='master-node')
+        with patch('api.controllers.cluster_controller.logger') as mock_logger:
+            response = await get_status_node(node_id='master-node')
+        # Served by this node: the unreachable cluster daemon is not an error of this request.
+        mock_logger.error.assert_not_called()
         mock_dapi.assert_called_once_with(f=manager.get_status,
                                           request_type='local_master',
                                           is_async=False,
