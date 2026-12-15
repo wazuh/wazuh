@@ -1574,13 +1574,15 @@ components:
       in: header
       required: false
       description: |
-        Sent by agents of 5.0.1 or later: 8 random bytes drawn when the agent process starts, as 11
-        canonical base64url characters, the same in every request of that process. remoted uses it to
-        report an agent key used by more than one running agent. It is not a credential: a missing or
-        malformed value is treated as absent and never rejects the request.
+        Sent by agents of 5.0.1 or later: 8 random bytes drawn when the agent process starts, as the
+        11 characters of their canonical unpadded base64url encoding (the last character carries four
+        bits, so it is one of `AEIMQUYcgkosw048`), the same in every request of that process. remoted
+        uses it to report an agent key used by more than one running agent. It is not a credential: a
+        request whose value is missing, does not match the pattern or is all zero bits is served as a
+        request without the header.
       schema:
         type: string
-        pattern: "^[A-Za-z0-9_-]{11}$"
+        pattern: "^[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]$"
       example: "q83vEjRWeJA"
 
     ContentEncoding:

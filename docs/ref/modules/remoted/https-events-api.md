@@ -247,52 +247,81 @@ report as one agent, and their events and inventory are stored under one agent i
 agent-instance: <11 base64url characters>
 ```
 
-The value is 8 CSPRNG bytes drawn when the agent process starts. It is kept in memory only, so a
-cloned endpoint never starts with the value of its source, and it changes at every restart. It
-identifies the running agent, not the endpoint, and it is not a credential: the manager reads it only
-after the token verifies, a missing or malformed one never rejects a request, and it is not part of
-the token (a 5.0.0 manager rejects a token with a member it does not know, and ignores a header). A
-load balancer or reverse proxy must forward it unchanged, like `protocol-version`.
+The value is 8 CSPRNG bytes drawn when the agent process starts, in canonical unpadded base64url. It
+is kept in memory only and is not written to disk, so an endpoint cloned from a disk image or restored
+from a backup starts with a value of its own, and the value changes at every restart of the agent. It
+identifies the running agent process, not the endpoint, and it is not a credential: the manager reads
+it only after the token verifies, a request with a missing or malformed value is served as a request
+without the header, and the value is not part of the token (a 5.0.0 manager rejects a token with a
+member it does not know, and ignores a header). A load balancer or reverse proxy must forward it
+unchanged on every request, like `protocol-version`.
 
 **Detection.** For every verified request the auth middleware records the value in the agent's entry
 of the in-memory `client.keys` table, which keeps the last eight values seen for that agent (96 bytes
-per agent). An agent that restarts brings a value never seen before, and the previous one does not
-come back. Two running agents alternate, so a value that is not the latest one keeps returning. On the
+per agent). An agent that restarts brings a value not seen before, and its previous value stops
+arriving. Two running agents alternate, so a value that is not the latest one keeps returning. On the
 fifth return inside 300 seconds remoted logs:
 
 ```text
 WARNING: Agent key in use by more than one running agent: agent '001' (latest request from '<address>'). Its requests alternate between agent instances, so more than one endpoint holds this agent's client.keys entry (a cloned or restored endpoint), and their data is stored under one agent. On each duplicate, remove client.keys and enroll it again with a name of its own.
 ```
 
-The line is written at most once every 300 seconds per agent id, each agent id on its own, and
-consecutive lines of one agent id are triggered by different endpoints when possible, so the address
-changes from one line to the next. The requests are still served: both endpoints hold the same
-credential and nothing tells the manager which one was enrolled.
+An agent id is named at most once every 300 seconds, and consecutive lines of one agent id are
+triggered by different endpoints when possible, so the address changes from one line to the next. The
+requests are still served: both endpoints hold the same credential and nothing tells the manager which
+one was enrolled.
+
+At most 50 agent ids are named per 300 seconds on a node. The agent ids detected past that are counted
+and not named: one line says the limit was reached, and the first line of a later period gives the
+count:
+
+```text
+WARNING: Agent key in use by more than one running agent: 50 agent ids listed in the last 300 s. Further ones are counted and not listed until the next period. A proxy that forwards the agent-instance header on some requests only causes this for every agent behind it.
+WARNING: Agent key in use by more than one running agent: 120 more agent id(s) were detected and not listed in the previous period.
+```
 
 **Fixing it.** On each duplicate: stop the agent, delete `client.keys`, give the endpoint a name of
 its own and enroll it again. A clone keeps the hostname of its source, and often an `<agent_name>` in
-its configuration; `authd` refuses the name of an agent that is active or has been disconnected for
-less than `force.disconnected_time` (1 h by default) with `Duplicate name`, so the enrollment fails
-until the name is different.
+its configuration, so without that change it asks for the name the original holds. What `authd` does
+with that request depends on its [`<force>`](../authd/enrollment-lifecycle.md#a-collision-and-what-key_hash-changes)
+settings. With the defaults it refuses it with `Duplicate name` while the original is active or has
+been disconnected for less than `force.disconnected_time` (1 h). Once the guards allow it, for example
+with the original stopped for longer than that or with `disconnected_time` disabled, the enrollment
+replaces the original's registration instead of adding an agent.
 
-**Limits.**
+**Limits.** The warning is a best-effort diagnostic. A duplicate is not reported when:
 
-- **5.0.0 agents do not send the header.** Their requests are tracked as one "no instance" value, so
-  two 5.0.0 agents that share a key are not told apart. An agent id used by an agent that sends the
-  header and by one that does not (a clone taken before the upgrade, or a tool that signs with the
-  agent's key) alternates between a value and "no instance" and is reported. Upgrading an agent from
-  5.0.0 is a single change and is not.
-- The table is per `remoted` process. In a cluster each node sees only the requests it receives, so a
-  node reports a shared key only when it receives requests of more than one of the clones. Clones that
-  each talk to a different node, directly or because the load balancer keeps sending each one to the
-  same node, are not detected. Behind a load balancer the address in the line is the balancer's.
-- Nine or more clones that take turns in a fixed order never repeat inside the eight values kept. Real
-  agents do not keep an order (each one mixes keepalives, events and inventory on its own timing), so
-  larger groups are reported as well, only later.
-- A request of a stopped agent that arrives after the first one of its successor counts as two
-  returns. Two such restarts inside 300 seconds stay below the limit; three would be reported.
-- The state of an agent is dropped when its key changes in `client.keys` and when `remoted` restarts.
-- It is a detection aid for an operator mistake, not a defense against a stolen key.
+- **Both agents are 5.0.0.** They do not send the header, their requests are tracked as one "no
+  instance" value and nothing tells them apart. The same holds for a 5.0.1 agent that could not draw
+  random bytes at start (it sends no header) and behind a proxy that removes the header from every
+  request.
+- **The clone carries the memory of a running agent**: a virtual machine cloned or restored from a
+  snapshot that includes memory, or a checkpointed container. Both processes then send the same value
+  until one of them restarts.
+- **Each clone talks to a different node.** The table is per `remoted` process and is not shared in a
+  cluster, so a node reports a shared key only when it receives requests of more than one of the
+  clones. Clones that each talk to a different node, directly or because the load balancer keeps
+  sending each one to the same node, are not detected.
+- **Their requests interleave fewer than five times in 300 seconds**, for example when the clones do
+  not run at the same time, or with a `notify_time` far above the default 10 s on agents that send
+  nothing else.
+- **Nine or more clones take turns in a fixed order**, because no value repeats inside the eight kept.
+  Agents send keepalives, events and inventory on separate timings, so a fixed order is not expected
+  to last, but nothing enforces that.
+- **`remoted` has just restarted.** The table starts empty, so detection starts over.
+
+And it can be reported without a duplicate when:
+
+- **An agent id is used with and without the header**: an agent that sends it and a tool that signs
+  with the same key, or a proxy that forwards the header on some requests only. The requests alternate
+  between a value and "no instance". Upgrading an agent from 5.0.0 changes the value once and is not
+  reported.
+- **An agent restarts three times inside 300 seconds and a request of each stopped process arrives
+  after the first one of its successor.** Each such late request counts as two returns; two restarts
+  like that stay below the limit.
+
+Behind a load balancer the address in the line is the balancer's. An agent that shares its key with a
+5.0.0 agent is reported like any other pair, with the 5.0.0 one as the "no instance" side.
 
 ### Registered address (`ip` column)
 

@@ -80,6 +80,10 @@ Authorization: Bearer <header>.<claims>.<signature>
 protocol-version: 1
 ```
 
+Agents of 5.0.1 or later also send `agent-instance`, a random value per agent process that is not a
+credential: the manager uses it to report an agent key used by more than one running agent (see
+[One key on more than one endpoint](../../ref/modules/remoted/https-events-api.md#one-key-on-more-than-one-endpoint)).
+
 The key is never transmitted. A token is accepted while `now - iat <= 60 s + 30 s` of tolerated
 skew and is never accepted more than 30 s before it was issued, so **the manager and its agents need
 roughly synchronized clocks** — a skewed agent clock is a new failure mode with no 4.x equivalent. It

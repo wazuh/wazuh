@@ -69,8 +69,8 @@ Two consequences drive every rule on this page:
    credential error.
 2. **Headers are invisible to the token.** A proxy may add `X-Forwarded-For` freely — remoted never
    reads it (see [4.8](#48-the-manager-sees-the-balancers-address)) — and, on the flip side, a header
-   the manager relies on is not protected by it. Forward `agent-instance` unchanged: remoted uses it
-   to report an agent key used by more than one running agent
+   the manager relies on is not protected by it. Forward `agent-instance` unchanged on every
+   request: remoted uses it to report an agent key used by more than one running agent
    (see [One key on more than one endpoint](../https-events-api.md#one-key-on-more-than-one-endpoint)),
    and a proxy that drops it on some requests only makes one agent look like two.
 
