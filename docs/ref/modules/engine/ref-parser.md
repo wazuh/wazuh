@@ -2303,8 +2303,8 @@ nested delimiters or escape sequences.
   one is taken, which matters for separators and delimiters of more than one character. Keys are not unescaped:
   they are stored as written, without their outer quotes.
 - Customizable delimiters and separator tokens. Exactly four arguments are required: the separator and the delimiter
-  must be non-empty and different, the quote and the escape must be single characters; otherwise the asset fails to
-  build.
+  must be non-empty and different, the quote and the escape must be single characters, and the escape must not be
+  equal to the separator; otherwise the asset fails to build.
 - Values are stored as strings with the outer quotes removed; a key with an empty value is stored as `null`.
 - Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
   For every key, with or without a value, each `.` in the key creates one nested level in the output (`a.b=` maps to
