@@ -414,7 +414,7 @@ for name in ${DEPS_FOR_LEG}; do
     rm -rf "${EXTERNAL_DIR:?}/${name}"
 done
 
-# cpython and libbpf-bootstrap are built by their own jobs and nothing in
+# cpython, libbpf-bootstrap and gcc-runtime are built by their own jobs and nothing in
 # build-external reads them. The other prerequisites of `make deps`
 # (http-request, indexer templates, ..., downloaded from GitHub) are not
 # dependencies: let make fetch them exactly as `make deps` does. A dependency
@@ -427,7 +427,7 @@ done
 pool_goals=""
 for name in ${DEPS_FOR_LEG}; do
     case "${name}" in
-        cpython|libbpf-bootstrap) ;;
+        cpython|libbpf-bootstrap|gcc-runtime) ;;
         *)
             if ! on_leg "${name}"; then
                 err "${name} is in EXTERNAL_RES for this leg but dependencies.json does not declare it for ${LEG_PLATFORM}"
@@ -477,8 +477,8 @@ log "stripping case-collision files that shadow C++ standard headers"
 rm -f "${SRC_DIR}/external/sqlite/VERSION" "${SRC_DIR}/external/sqlite/version" 2>/dev/null || true
 # deps-entry sqlite: end
 
-# Snapshots of what this leg built; cpython and libbpf-bootstrap come from their own jobs.
-built_here() { on_leg "$1" && in_build "$1" && [ "$1" != "cpython" ] && [ "$1" != "libbpf-bootstrap" ]; }
+# Snapshots of what this leg built; cpython, libbpf-bootstrap and gcc-runtime come from their own jobs.
+built_here() { on_leg "$1" && in_build "$1" && [ "$1" != "cpython" ] && [ "$1" != "libbpf-bootstrap" ] && [ "$1" != "gcc-runtime" ]; }
 
 # deps-recipe: begin
 # Pre-build source snapshots.

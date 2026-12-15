@@ -472,6 +472,29 @@
       "homepage": "https://github.com/fmtlib/fmt"
     },
     {
+      "name": "gcc-runtime",
+      "version": "14.3.0",
+      "revision": "releases/gcc-14.3.0",
+      "source": "upstream",
+      "url": "https://ftp.gnu.org/gnu/gcc/gcc-{version}/gcc-{version}.tar.xz",
+      "upstream_sha256": "e0dc77297625631ac8e50fa92fffefe899a4eb702592da5c32ef04e2293aca3a",
+      "format": "tar.xz",
+      "strip": 1,
+      "patches": [],
+      "targets": [
+        "manager"
+      ],
+      "platforms": [
+        "linux"
+      ],
+      "cpe": "cpe:2.3:a:gnu:gcc:*:*:*:*:*:*:*:*",
+      "purl": "pkg:generic/gcc@14.3.0",
+      "license": "GPL-3.0-or-later WITH GCC-exception-3.1",
+      "author": "Free Software Foundation, Inc.",
+      "homepage": "https://gcc.gnu.org/",
+      "notes": "libstdc++.so.6 and libgcc_s.so.1 of the compiler in the manager builder images, copied by packages/externals/runtime/build_gcc_runtime.sh (GCC_VERSION 14.3.0); nothing is compiled. Its pool ref carries only the linux/<arch>/ tarballs, no sources/."
+    },
+    {
       "name": "googletest",
       "version": "1.11.0",
       "revision": "release-1.11.0",

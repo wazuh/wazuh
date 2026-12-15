@@ -636,6 +636,10 @@
       "reason": "CPython built from source when the precompiled bundle is not available (src/Makefile); its license comes from the cPython component"
     },
     {
+      "dir": "gcc-runtime",
+      "reason": "the libstdc++ and libgcc_s libraries as make deps delivers them to the manager build; their license comes from those two components"
+    },
+    {
       "dir": "geo_db",
       "reason": "data files, not software"
     },

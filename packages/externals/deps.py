@@ -75,12 +75,16 @@ SOURCE_RECIPE = ("packages/externals/build_external.sh#deps-recipe", "packages/e
 BUILD_RECIPE = ("src/external/CMakeLists.txt", "src/CMakeLists.txt#deps-recipe", "src/Makefile#deps-recipe",
                 "src/cmake/WazuhExternalFlags.cmake#deps-recipe")
 # Entries built by their own scripts. cpython also compiles libwazuhext, so it keeps the build and platform
-# recipes; libbpf-bootstrap is built on a GitHub runner by build_ebpf.sh alone.
+# recipes; libbpf-bootstrap is built on a GitHub runner by build_ebpf.sh alone, and gcc-runtime is copied out of
+# the manager builder images by build_gcc_runtime.sh.
 OWN_RECIPE = {
     "cpython": ("framework/cpython/compile.sh", "framework/cpython/custom/**", "framework/requirements.txt",
                 "framework/.python-version", "src/Makefile#cpython-recipe"),
     "libbpf-bootstrap": ("packages/externals/ebpf/build_ebpf.sh", "src/syscheckd/src/ebpf/src/modern.bpf.c"),
+    "gcc-runtime": ("packages/externals/runtime/build_gcc_runtime.sh",),
 }
+# Of those, the ones the Wazuh build does not compile: no block in src/external/CMakeLists.txt and no sources/.
+NO_BUILD_BLOCK = {"libbpf-bootstrap", "gcc-runtime"}
 # builder-images.json is listed for the path filters; only its darwin values go into a key (_platform_recipe()).
 KEY_INPUT_FILES = ("packages/externals/dependencies.json", "packages/externals/builder-images.json",
                    "packages/externals/patches/**", "packages/externals/overlay/**")
@@ -118,6 +122,7 @@ MINGW_CC = "i686-w64-mingw32-gcc"
 PINS = {
     "libbpf-bootstrap": ("revision", "packages/externals/ebpf/build_ebpf.sh", re.compile(r'^LIBBPF_TAG="([^"]+)"', re.M)),
     "cpython": ("version", "framework/.python-version", re.compile(r"^(\S+)\s*$")),
+    "gcc-runtime": ("version", "packages/externals/runtime/build_gcc_runtime.sh", re.compile(r'^GCC_VERSION="([^"]+)"', re.M)),
 }
 
 
@@ -422,7 +427,7 @@ def _check_external_blocks(entries, repo_root):
         return found
 
     for name, entry in sorted(entries.items()):
-        if not entry.get("built", True) or name in (PYTHON_ENTRY, "libbpf-bootstrap") or name not in blocks:
+        if not entry.get("built", True) or name == PYTHON_ENTRY or name in NO_BUILD_BLOCK or name not in blocks:
             continue
         code = re.sub(r"#[^\n]*", "", blocks[name])
         used = set(re.findall(r"\$\{EXTERNAL_DIR\}/([A-Za-z0-9_.+-]+)", code))
@@ -754,7 +759,7 @@ def keys(doc, repo=REPO):
             inputs["source"] = source
             if name in source_own:
                 inputs["source_entry"] = source_own[name]
-        if built and name != "libbpf-bootstrap":
+        if built and name not in NO_BUILD_BLOCK:
             block = WAZUHEXT_BLOCK if name == PYTHON_ENTRY else name
             if block not in blocks:
                 raise ValueError(f"{name}: no `# deps-entry {block}: begin/end` block in {EXTERNAL_CMAKE}")

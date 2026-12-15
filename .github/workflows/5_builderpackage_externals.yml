@@ -11,10 +11,12 @@ name: 5.X - Package - Build external dependencies
 #   build        the build legs, building only those entries (DEPS_BUILD); make deps
 #                takes the others from the pool
 #   build-ebpf   libbpf-bootstrap, when its ref is new
+#   gcc-runtime  the libstdc++ and libgcc_s of the compiler in the manager builder images,
+#                when its ref is new (runtime/build_gcc_runtime.sh)
 #   consolidate  one pool tree with a manifest.json per new ref (consolidate.sh)
 #   cpython      the embedded Python of each Linux architecture, linked against the
 #                pool tree of this run (framework/cpython/compile.sh)
-#   pool         consolidate + cpython: the pool-new artifact
+#   pool         consolidate + cpython + gcc-runtime: the pool-new artifact
 #   smoke        smoke-build: agent and manager on Linux amd64/arm64, the windows agent and
 #                the macOS agent against pool-new + the pool; smoke-sources: agent and
 #                manager with every dependency built from its sources, in Debug
@@ -77,6 +79,7 @@ jobs:
       legs: ${{ steps.plan.outputs.legs }}
       ebpf: ${{ steps.plan.outputs.ebpf }}
       cpython: ${{ steps.plan.outputs.cpython }}
+      runtime: ${{ steps.plan.outputs.runtime }}
     steps:
       - uses: actions/checkout@v4
 
@@ -89,15 +92,16 @@ jobs:
           set -euo pipefail
           missing="$(python3 packages/externals/deps.py plan)"
           echo "refs to build: ${missing:-none}"
-          # cpython and libbpf-bootstrap have their own jobs; the legs build the rest.
+          # cpython, libbpf-bootstrap and gcc-runtime have their own jobs; the legs build the rest.
           rest=" ${missing} "
-          for name in cpython libbpf-bootstrap; do rest="${rest// ${name} / }"; done
+          for name in cpython libbpf-bootstrap gcc-runtime; do rest="${rest// ${name} / }"; done
           has() { [[ " ${missing} " == *" $1 "* ]] && echo true || echo false; }
           {
             echo "missing=${missing}"
             echo "legs=$([ -n "${rest// /}" ] && echo true || echo false)"
             echo "ebpf=$(has libbpf-bootstrap)"
             echo "cpython=$(has cpython)"
+            echo "runtime=$(has gcc-runtime)"
           } >> "${GITHUB_OUTPUT}"
 
   build-externals:
@@ -218,6 +222,66 @@ jobs:
         with:
           name: libbpf-bootstrap
           path: output
+          # Fail here, not in the job that downloads it, if nothing was produced.
+          if_no_files_found: error
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+  gcc-runtime:
+    # The C++ runtime of the compiler that builds the manager refs, copied out of the
+    # manager builder image of each architecture; nothing is compiled.
+    needs: check
+    if: needs.check.outputs.runtime == 'true'
+    permissions:
+      contents: read
+      packages: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { architecture: amd64, runner: wz-linux-amd64, pool_arch: amd64 }
+          - { architecture: arm64, runner: wz-linux-arm64, pool_arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    name: Pack gcc-runtime (${{ matrix.architecture }})
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull the builder image
+        env:
+          GHCR_TOKEN: ${{ secrets.CI_WAZUH_AGENT_PACKAGES_CLASSIC }}
+        run: bash packages/externals/pull_builder_image.sh "pkg_rpm_manager_builder_${{ matrix.architecture }}" linux manager "${{ matrix.architecture }}"
+
+      - name: Pack gcc-runtime
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/gcc-runtime"
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/wazuh_host:ro" \
+            -v "${RUNNER_TEMP}/gcc-runtime:/work" -w /work \
+            --entrypoint bash "pkg_rpm_manager_builder_${{ matrix.architecture }}:${BUILDER_TAG}" \
+            /wazuh_host/packages/externals/runtime/build_gcc_runtime.sh "${{ matrix.pool_arch }}"
+
+      - name: Lay out the gcc-runtime ref
+        run: |
+          set -euo pipefail
+          ref="$(sed -n 's/^DEP_REF_gcc-runtime := //p' src/deps.lock.mk)"
+          built="${RUNNER_TEMP}/gcc-runtime/output/${{ matrix.pool_arch }}"
+          out="${RUNNER_TEMP}/gcc-runtime-out"
+          mkdir -p "${out}/pool/${ref}/linux/${{ matrix.pool_arch }}" "${out}/toolchain"
+          cp "${built}/gcc-runtime.tar.gz" "${out}/pool/${ref}/linux/${{ matrix.pool_arch }}/"
+          cp "${built}/toolchain.txt" "${out}/toolchain/gcc-runtime-${{ matrix.architecture }}.txt"
+          echo "image: ${BUILDER_IMAGE}" >> "${out}/toolchain/gcc-runtime-${{ matrix.architecture }}.txt"
+          tar -czf "gcc-runtime-${{ matrix.architecture }}.tar.gz" --owner=0 --group=0 --no-same-owner -C "${out}" pool toolchain
+          ls -lh "gcc-runtime-${{ matrix.architecture }}.tar.gz"
+
+      - name: Upload the gcc-runtime ref
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: gcc-runtime-${{ matrix.architecture }}
+          path: gcc-runtime-${{ matrix.architecture }}.tar.gz
           # Fail here, not in the job that downloads it, if nothing was produced.
           if_no_files_found: error
           bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
@@ -375,7 +439,7 @@ jobs:
 
   pool:
     # Every ref this run built, with its manifest.json: what smoke tests and publish uploads.
-    needs: [check, build-externals, build-ebpf, consolidate, cpython]
+    needs: [check, build-externals, build-ebpf, gcc-runtime, consolidate, cpython]
     if: >-
       ${{ !cancelled() && needs.check.result == 'success' && needs.check.outputs.missing != '' &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
@@ -420,11 +484,31 @@ jobs:
           aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
           aws_region: ${{ secrets.CI_AWS_REGION }}
 
-      - name: Merge and write the cpython manifest
+      - name: Download the amd64 gcc-runtime ref
+        if: needs.gcc-runtime.result == 'success'
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: gcc-runtime-amd64
+          path: downloaded
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Download the arm64 gcc-runtime ref
+        if: needs.gcc-runtime.result == 'success'
+        uses: ./.github/actions/download_s3_artifact
+        with:
+          name: gcc-runtime-arm64
+          path: downloaded
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+
+      - name: Merge and write the cpython and gcc-runtime manifests
         id: merge
         run: |
           set -euo pipefail
-          mkdir -p pool-new/pool pool-new/toolchain cpython-toolchain
+          mkdir -p pool-new/pool pool-new/toolchain cpython-toolchain gcc-runtime-toolchain
           find downloaded -name 'externals-all.tar.gz' -exec tar -xzf {} -C pool-new \;
           while IFS= read -r tarball; do
             tar -xzf "${tarball}" -C pool-new
@@ -433,6 +517,15 @@ jobs:
           if [ "${{ needs.cpython.result }}" = "success" ]; then
             python3 packages/externals/deps.py manifest --pool pool-new/pool --only cpython \
               --platforms linux/amd64,linux/aarch64 --toolchain cpython-toolchain \
+              --wazuh-commit "${{ github.event.pull_request.head.sha || github.sha }}" --workflow-run "${{ github.run_id }}"
+          fi
+          while IFS= read -r tarball; do
+            tar -xzf "${tarball}" -C pool-new
+            tar -xzf "${tarball}" -C gcc-runtime-toolchain --strip-components=1 toolchain
+          done < <(find downloaded -name 'gcc-runtime-*.tar.gz' | sort)
+          if [ "${{ needs.gcc-runtime.result }}" = "success" ]; then
+            python3 packages/externals/deps.py manifest --pool pool-new/pool --only gcc-runtime \
+              --platforms linux/amd64,linux/aarch64 --toolchain gcc-runtime-toolchain \
               --wazuh-commit "${{ github.event.pull_request.head.sha || github.sha }}" --workflow-run "${{ github.run_id }}"
           fi
           echo "pool refs:"
@@ -618,7 +711,7 @@ jobs:
     # Debug and without sanitizers, so a source that no longer builds blocks
     # publish. The dependencies are built before the product (see
     # smoke_build.sh). cpython comes built from sources/ by design, and
-    # libbpf-bootstrap has no sources/ and is skipped.
+    # libbpf-bootstrap and gcc-runtime have no sources/ and are skipped.
     needs: [check, pool]
     if: ${{ !cancelled() && needs.pool.result == 'success' }}
     permissions:
@@ -715,7 +808,7 @@ jobs:
     # PR, this file included, at the SHA being published. Publishing is
     # idempotent per ref (publish_pool.sh), so runs queue instead of cancelling.
     needs: [check, pool, smoke-build, smoke-sources]
-    # !cancelled(): build-ebpf and cpython are skipped when their refs exist, and a skipped job anywhere
+    # !cancelled(): build-ebpf, gcc-runtime and cpython are skipped when their refs exist, and a skipped job anywhere
     # upstream skips this one under the implicit success(); always() would also survive a cancel and hold
     # the queue while it waits for approval. A cancel during the upload leaves a ref without manifest.json:
     # rerun this run's publish, which uploads the same bytes.
