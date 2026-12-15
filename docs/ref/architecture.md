@@ -342,7 +342,9 @@ error `1017` (*Some Wazuh daemons are not ready yet*) until the daemon is back. 
 `wazuh-manager-modulesd`, `-remoted`, `-analysisd` and `-db`. The restart endpoints work with
 `wazuh-manager-modulesd` down too: when its control socket is gone, the API asks systemd for the action itself when
 it runs in `wazuh-manager.service` or the helper has no setuid bit, or runs `wazuh-manager-service-control` otherwise ([Control](modules/control/README.md#manager-restart-and-reload)); only `wazuh-manager-apid` has to be
-running.
+running. With `wazuh-manager-clusterd` down on the master the API reaches no other node: the master's own
+status, restart and reload still answer, as does `GET /cluster/status`, and every other `/cluster/*` request
+answers `500` with error `3009` ([Server API](modules/server-api/api-reference.md#error-handling)).
 
 ### Data Flow
 
