@@ -728,7 +728,9 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
             if (protocol == REMOTED_NET_PROTOCOL_UDP) {
                 retval = sendto(logr.udp_sock, msg, msg_size, 0, (struct sockaddr *)&message->addr, logr.peer_size) == msg_size ? 0 : -1;
             } else {
-                retval = OS_SendSecureTCP(message->sock, msg_size, msg);
+                // Queued for the event loop, which sends it without blocking, like the other messages to the
+                // peer. The reply is best effort: if the queue is full it is dropped and the connection is kept.
+                retval = nb_queue_nowait(&netbuffer_send, message->sock, msg, (size_t)msg_size);
             }
 
             if (retval < 0) {

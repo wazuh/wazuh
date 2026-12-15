@@ -258,6 +258,20 @@ int nb_send(netbuffer_t * buffer, int socket) {
     return sent_bytes;
 }
 
+/* Push a framed message into an open slot's send queue and, if the queue was empty, start watching the
+ * socket for writability. Caller must hold the mutex. Returns 0 on success, -1 if the queue is full. */
+static int nb_push(netbuffer_t * buffer, int socket, const char * data, size_t length) {
+    if (bqueue_push(buffer->buffers[socket].bqueue, (const void *) data, length, BQUEUE_NOFLAG)) {
+        return -1;
+    }
+
+    if (bqueue_used(buffer->buffers[socket].bqueue) == length) {
+        wnotify_modify(notify, socket, (WO_READ | WO_WRITE));
+    }
+
+    return 0;
+}
+
 int nb_queue(netbuffer_t * buffer, int socket, char * crypt_msg, ssize_t msg_size, char * agent_id) {
     int retval = -1;
     int header_size = sizeof(uint32_t);
@@ -272,11 +286,7 @@ int nb_queue(netbuffer_t * buffer, int socket, char * crypt_msg, ssize_t msg_siz
 
     if (buffer->buffers[socket].bqueue) {
 
-        if (!bqueue_push(buffer->buffers[socket].bqueue, (const void *) data, (size_t)(msg_size + header_size), BQUEUE_NOFLAG)) {
-
-            if (bqueue_used(buffer->buffers[socket].bqueue) == (size_t)(msg_size + header_size)) {
-                wnotify_modify(notify, socket, (WO_READ | WO_WRITE));
-            }
+        if (!nb_push(buffer, socket, data, (size_t)(msg_size + header_size))) {
             retval = 0;
         } else {
             mdebug1("Not enough buffer space. Retrying... [buffer_size=%lu, used=%lu, msg_size=%lu]",
@@ -288,11 +298,7 @@ int nb_queue(netbuffer_t * buffer, int socket, char * crypt_msg, ssize_t msg_siz
 
             if (buffer->buffers[socket].bqueue) {
 
-                if (!bqueue_push(buffer->buffers[socket].bqueue, (const void *) data, (size_t)(msg_size + header_size), BQUEUE_NOFLAG)) {
-
-                    if (bqueue_used(buffer->buffers[socket].bqueue) == (size_t)(msg_size + header_size)) {
-                        wnotify_modify(notify, socket, (WO_READ | WO_WRITE));
-                    }
+                if (!nb_push(buffer, socket, data, (size_t)(msg_size + header_size))) {
                     retval = 0;
                 }
             }
@@ -305,6 +311,28 @@ int nb_queue(netbuffer_t * buffer, int socket, char * crypt_msg, ssize_t msg_siz
         rem_inc_send_discarded(agent_id);
         mwarn("Package dropped. Could not append data into buffer.");
     }
+
+    return retval;
+}
+
+int nb_queue_nowait(netbuffer_t * buffer, int socket, const char * msg, size_t msg_size) {
+    int retval = NB_NOT_OPEN;
+    const size_t header_size = sizeof(uint32_t);
+    char data[msg_size + header_size];
+    const uint32_t bytes = wnet_order(msg_size);
+
+    memcpy(data, &bytes, header_size);
+    memcpy(data + header_size, msg, msg_size);
+
+    w_mutex_lock(&mutex);
+
+    sockbuffer_t * sockbuf = nb_slot(buffer, socket);
+
+    if (sockbuf && sockbuf->bqueue) {
+        retval = nb_push(buffer, socket, data, msg_size + header_size);
+    }
+
+    w_mutex_unlock(&mutex);
 
     return retval;
 }
