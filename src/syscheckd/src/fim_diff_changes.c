@@ -559,6 +559,27 @@ cleanup:
 }
 
 
+void fim_file_diff_baseline(const char *filename, const directory_t *configuration) {
+    diff_data *diff = initialize_file_diff_data(filename, configuration);
+    if (!diff) {
+        return;
+    }
+
+    w_mutex_lock(&fim_diff_path_locks[diff->lock_slot]);
+
+    if (IsFile(diff->compress_file) != 0 && fim_diff_check_limits(diff) == 0 &&
+        fim_diff_create_compress_file(diff) == 0) {
+        mkdir_ex(diff->compress_folder);
+        save_compress_file(diff);
+    }
+
+    w_mutex_unlock(&fim_diff_path_locks[diff->lock_slot]);
+
+    fim_diff_remove_tmp_folder(diff->tmp_folder);
+
+    free_diff_data(diff);
+}
+
 diff_data *initialize_file_diff_data(const char *filename, const directory_t *configuration){
     diff_data *diff;
     char buffer[PATH_MAX];

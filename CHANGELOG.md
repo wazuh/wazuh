@@ -83,6 +83,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#40975](https://github.com/wazuh/wazuh/issues/40975) | Fixed FIM `report_changes` events missing the content diff for the first change after an agent restart. |
 | [#41420](https://github.com/wazuh/wazuh/issues/41420) | Fixed a restart sent by the manager leaving the agent stopped when its configuration is broken: the agent now tests the configuration first and keeps running if the test fails. |
 | [#42412](https://github.com/wazuh/wazuh/pull/42412) | Fixed the agent logging nothing and reporting `connected` in `wazuh-agentd.state` while the manager refuses its connections with HTTP 403, as `verification_mode` `full` does for a client certificate that does not list the agent's address. The agent now logs a warning with the manager's reason at the first refusal and hourly while it lasts, pauses event production and reports `disconnected` after `agent.https_producer_pause_threshold` refused cycles, and logs when the manager accepts it again. Events are kept and retried. |
 | [#42028](https://github.com/wazuh/wazuh/issues/42028) | Fixed the macOS launchd job staying up with every agent daemon stopped after a start, reload or restart that left a daemon down. It now exits, `/Library/Ossec/Wazuh-launcher.log` names the daemon, and `wazuh-control start` brings the job back. |
