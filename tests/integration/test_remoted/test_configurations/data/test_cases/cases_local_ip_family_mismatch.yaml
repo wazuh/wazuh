@@ -1,0 +1,22 @@
+- name: IPv6 local_ip on an IPv4 legacy listener
+  description: An IPv6 <local_ip> without <ipv6>yes</ipv6> is refused by the configuration check before remoted starts
+  configuration_parameters:
+    IPV6: 'no'
+    LOCAL_IP: '::1'
+  metadata:
+    IPV6: 'no'
+    LOCAL_IP: '::1'
+    # The detail is part of the assertion on purpose: a manager that accepts the combination starts
+    # (listening on every interface) and never logs this line.
+    invalid: ".*ERROR: \\(1244\\): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs .*"
+
+
+- name: IPv4 local_ip on an IPv6 legacy listener
+  description: An IPv4 <local_ip> with <ipv6>yes</ipv6> is refused by the configuration check before remoted starts
+  configuration_parameters:
+    IPV6: 'yes'
+    LOCAL_IP: '127.0.0.1'
+  metadata:
+    IPV6: 'yes'
+    LOCAL_IP: '127.0.0.1'
+    invalid: ".*ERROR: \\(1244\\): Invalid configuration at '/remote/legacy/local_ip': an IPv4 address cannot be used with .*"
