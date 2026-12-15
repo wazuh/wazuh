@@ -137,7 +137,8 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
                 for (int j = 0; node[i]->attributes[j]; j++) {
                     if (strcmp(node[i]->attributes[j], xml_localfile_max_size_attr) == 0) {
                         long long value = w_validate_bytes(node[i]->values[j]);
-                        if (value == -1 || value > DIFF_MAX_SIZE) {
+                        // 0 would drop any backlog, and a value that does not fit in a long would wrap to negative
+                        if (value <= 0 || value > DIFF_MAX_SIZE || (long) value != value) {
                             mwarn(LOGCOLLECTOR_INV_VALUE_DEFAULT, node[i]->values[j], \
                                   xml_localfile_max_size_attr, xml_localfile_future);
 
