@@ -19,4 +19,4 @@
   metadata:
     IPV6: 'yes'
     LOCAL_IP: '127.0.0.1'
-    invalid: ".*ERROR: \\(1244\\): Invalid configuration at '/remote/legacy/local_ip': an IPv4 address cannot be used with .*"
+    invalid: ".*ERROR: \\(1244\\): Invalid configuration at '/remote/legacy/local_ip': an IPv4 local_ip requires .*"
