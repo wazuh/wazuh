@@ -1,9 +1,9 @@
-#!/sbin/runscript
+#!/sbin/openrc-run
 # Gentoo init script
 # Copyright (C) 2015, Wazuh Inc.
 # by gentuxx <gentuxx@gmail.com>
 
-opts="${opts} status configtest"
+extra_commands="configtest"
 
 WAZUH_HOME=WAZUH_HOME_TMP
 WAZUH_CONTROL="$WAZUH_HOME/bin/wazuh-control"
@@ -43,18 +43,6 @@ stop() {
     ebegin "Stopping Wazuh"
     ${WAZUH_CONTROL} stop > /dev/null 2>&1
     eend $?
-}
-
-restart() {
-    if ! service_started "${myservice}" ; then
-        eerror "Wazuh is not running! Please start it before trying to reload it."
-    else
-        checkconfig || return 1
-        ebegin "Reloading Wazuh"
-        svc_stop ${WAZUH_CONTROL}
-        svc_start ${WAZUH_CONTROL}
-        eend $?
-    fi
 }
 
 status() {
