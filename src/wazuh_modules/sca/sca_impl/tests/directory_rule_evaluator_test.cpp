@@ -494,6 +494,42 @@ TEST_F(DirRuleEvaluatorTest, InvalidRegexPatternHasReasonString)
     EXPECT_THAT(evaluator.GetUnresolvedReason(), ::testing::HasSubstr("Invalid pattern"));
 }
 
+TEST_F(DirRuleEvaluatorTest, RegexMatchBelowADirectoryWithoutFilesIsFound)
+{
+    m_ctx.pattern = std::string("r:\\.conf$ -> r:blacklist");
+    m_ctx.rule = "dir/";
+
+    EXPECT_CALL(*m_rawFsMock, exists(std::filesystem::path("dir/"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*m_rawFsMock, is_directory(std::filesystem::path("dir/"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*m_rawFsMock, list_directory(std::filesystem::path("dir/")))
+    .WillOnce(::testing::Return(std::vector<std::filesystem::path> {"sub"}));
+    EXPECT_CALL(*m_rawFsMock, is_directory(std::filesystem::path("sub"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*m_rawFsMock, list_directory(std::filesystem::path("sub")))
+    .WillOnce(::testing::Return(std::vector<std::filesystem::path> {"a.conf"}));
+    EXPECT_CALL(*m_rawFsMock, is_directory(std::filesystem::path("a.conf"))).WillOnce(::testing::Return(false));
+    EXPECT_CALL(*m_rawIoMock, getRegularFileContent(std::filesystem::path("a.conf"), false, ::testing::_))
+    .WillOnce(ReturnContent(std::string("blacklist foo\n")));
+
+    auto evaluator = CreateEvaluator();
+    EXPECT_EQ(evaluator.Evaluate(), RuleResult::Found);
+}
+
+TEST_F(DirRuleEvaluatorTest, RegexOverADirectoryWithOnlySymlinksIsNotFound)
+{
+    m_ctx.pattern = std::string("r:\\.conf$ -> r:blacklist");
+    m_ctx.rule = "dir/";
+
+    EXPECT_CALL(*m_rawFsMock, exists(std::filesystem::path("dir/"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*m_rawFsMock, is_directory(std::filesystem::path("dir/"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*m_rawFsMock, list_directory(std::filesystem::path("dir/")))
+    .WillOnce(::testing::Return(std::vector<std::filesystem::path> {"l1.conf"}));
+    EXPECT_CALL(*m_rawFsMock, is_symlink(std::filesystem::path("l1.conf"))).WillOnce(::testing::Return(true));
+
+    auto evaluator = CreateEvaluator();
+    EXPECT_EQ(evaluator.Evaluate(), RuleResult::NotFound);
+    EXPECT_TRUE(evaluator.GetUnresolvedReason().empty());
+}
+
 
 TEST_F(DirRuleEvaluatorTest, RegexFilenameWithArrowAndSimpleContentFound)
 {
