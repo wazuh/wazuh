@@ -416,7 +416,7 @@ curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3
 | GET | `/cluster/{node_id}/status` | Node status |
 | GET | `/cluster/{node_id}/info` | Node info |
 | GET | `/cluster/{node_id}/configuration` | Node config. Sensitive values are masked unless the caller holds `cluster:read_secrets` over that node |
-| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise) |
+| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise). A node whose current file is not valid is repaired the same way ([Error Handling](#error-handling)) |
 | GET | `/cluster/{node_id}/configuration/{component}/{configuration}` | Active config, from the daemon that holds it. The valid pairs are `auth/auth`, `request/global`, `request/remote`, `request/internal` (remoted's `remoted.*` internal options), `wazuh-manager-db/wdb`, `wazuh-manager-db/internal` (`wazuh_db.*` internal options) and `wmodules/wmodules`; any other pair is an error. `auth/auth` carries the enrollment password, masked unless the caller holds `cluster:read_secrets` over that node; serving it in clear is logged as `secret_read` in that node's `cluster.log` |
 | GET | `/cluster/{node_id}/daemons/stats` | Daemon stats |
 | GET | `/cluster/{node_id}/daemons/remoted/tls` | TLS certificate validity of remoted's listener and its CA bundle (dates, `x509-sha256` identities, which CA signs the leaf). `available: false` with a `reason` when remoted on that node cannot answer |
@@ -695,6 +695,20 @@ worker): `The manager restart run by
 wazuh-manager-service-control failed (exit code 1): …`. While modulesd runs, the request goes through its
 control socket instead, which answers as soon as the request file is written (with systemd) or the helper
 accepts. See [the control module](../control/README.md#manager-restart-and-reload).
+
+`wazuh-manager-clusterd` is what the master reaches the other nodes through. While it is down on the
+master, `GET /cluster/status` reports `"running": "no"`, `GET /cluster/{node_id}/status` still answers for
+the master itself, and `PUT /cluster/restart` and `PUT /cluster/reload` restart or reload the master alone
+(which starts the daemon again); a worker named in `nodes_list` is a failed item with error `3009`. Every
+other `/cluster/*` request answers `500` with error `3009` (*Error executing distributed API request*) and
+the reason the local socket gave, and the same line is in `api.log`.
+
+A node whose `wazuh-manager.conf` stopped being valid while it runs keeps answering.
+`GET /cluster/configuration/validation` reports it as a failed item with error `1130` and the validator's
+text, and `PUT /cluster/{node_id}/configuration` can replace the file: there is then no valid configuration to
+compare the new one with, so the upload is accepted only from a caller holding `cluster:read_secrets` over
+the node (`1132` otherwise), with both `upload_configuration` protections allowed (`1127`, `1129` otherwise),
+and a masked cluster key is refused by the schema (`1130`).
 
 These codes are the framework's catalog (`framework/wazuh/core/exception.py`). The API process has a
 separate, startup-only catalog (`api/api/api_exception.py`) whose codes overlap numerically: `2000`

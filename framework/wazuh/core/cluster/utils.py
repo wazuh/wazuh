@@ -158,11 +158,19 @@ def get_manager_status(cache=False) -> typing.Dict:
                  'wazuh-manager-remoted', 'wazuh-manager-clusterd',
                  'wazuh-manager-modulesd', 'wazuh-manager-db']
 
+    data, pidfile_regex, run_dir = {}, re.compile(r'.+\-(\d+)\.pid$'), os.path.join(common.WAZUH_PATH, "var", "run")
+
     # The API daemon is only started on the master node (src/init/wazuh-server.sh).
-    if read_config()['node_type'] == 'master':
+    try:
+        has_api = read_config()['node_type'] == 'master'
+    except WazuhError:
+        # The status of the daemons does not depend on a configuration file that can be read: a node whose file
+        # was broken while it runs must still report it. The role is then told by what the API daemon left behind.
+        has_api = any(glob(os.path.join(run_dir, f'wazuh-manager-apid{suffix}'))
+                      for suffix in ('-*.pid', '.failed', '.start'))
+    if has_api:
         processes.append('wazuh-manager-apid')
 
-    data, pidfile_regex, run_dir = {}, re.compile(r'.+\-(\d+)\.pid$'), os.path.join(common.WAZUH_PATH, "var", "run")
     restarting = restart_in_progress()
     for process in processes:
         pidfile = glob(os.path.join(run_dir, f"{process}-*.pid"))
