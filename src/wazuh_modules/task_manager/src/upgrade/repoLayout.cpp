@@ -85,7 +85,8 @@ namespace task_manager::upgrade
             {
                 return std::nullopt;
             }
-            repository = std::string {WPK_REPO_URL_PREFIX} + std::to_string(*major) + WPK_REPO_URL_SUFFIX;
+            repository = std::string {*major >= 5 ? WPK_REPO_URL_PRODUCTION_PREFIX : WPK_REPO_URL_PREFIX} +
+                         std::to_string(*major) + WPK_REPO_URL_SUFFIX;
         }
 
         std::string url;
