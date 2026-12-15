@@ -62,7 +62,10 @@ for config in amd64:x86:x86_64-linux-gnu.2.17 aarch64:arm64:aarch64-linux-gnu.2.
     mkdir -p "${PKG}/libbpf" "${TMP}/${arch}/stubs"
 
     if [ -n "${bpf_arch}" ]; then
-        clang-20 -g -O2 -target bpf -D__TARGET_ARCH_${bpf_arch} ${PREFIX_MAP} \
+        # -mcpu=v2: clang 20 defaults to v3, which lowers __sync_fetch_and_add() to the
+        # BPF_ATOMIC fetch instruction. That one needs a 5.12 verifier, while every other
+        # instruction in this object loads from 4.18/5.8.
+        clang-20 -g -O2 -target bpf -mcpu=v2 -D__TARGET_ARCH_${bpf_arch} ${PREFIX_MAP} \
             -I"${TMP}/vmlinux.h/include/${bpf_arch}" -I"${TMP}/libbpf-headers" \
             -I"${TMP}/libbpf/include" -I"${TMP}/libbpf/include/uapi" -I"${EBPF_DIR}/include" \
             -c "${EBPF_DIR}/bpf/rt_file.bpf.c" -o "${PKG}/rt_file.bpf.o"

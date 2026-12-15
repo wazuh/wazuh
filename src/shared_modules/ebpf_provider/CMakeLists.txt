@@ -172,7 +172,10 @@ elseif(RT_BPF_ARCH AND CLANG_EXECUTABLE AND RT_LIBBPF_HEADER_DIR AND RT_BPFTOOL_
   add_custom_command(
     OUTPUT ${RT_BPF_OBJ}
     COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_BINARY_DIR}/lib
-    COMMAND ${CLANG_EXECUTABLE} -O2 -g -target bpf -D__TARGET_ARCH_${RT_BPF_ARCH}
+    # -mcpu=v2: clang 20 defaults to v3, whose BPF_ATOMIC fetch lowering of
+    # __sync_fetch_and_add() needs a 5.12 verifier. Everything else here loads
+    # from 4.18/5.8, and this object has to as well.
+    COMMAND ${CLANG_EXECUTABLE} -O2 -g -target bpf -mcpu=v2 -D__TARGET_ARCH_${RT_BPF_ARCH}
             -I${CMAKE_CURRENT_SOURCE_DIR}/include
             -I${RT_VMLINUX_INCLUDE_DIR}
             -c ${CMAKE_CURRENT_SOURCE_DIR}/bpf/rt_file.bpf.c

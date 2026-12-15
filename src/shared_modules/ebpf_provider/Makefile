@@ -29,8 +29,10 @@ all: rt_engine_harness
 vmlinux.h:
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
 
+# -mcpu=v2 keeps the object loadable on 4.18/5.8: clang 20 defaults to v3, whose
+# BPF_ATOMIC fetch lowering of __sync_fetch_and_add() needs a 5.12 verifier.
 rt_file.bpf.o: bpf/rt_file.bpf.c vmlinux.h include/rt_event_contract.h tools/check_bpf_symbols.sh
-	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) $(INCLUDES) -Ibpf -c bpf/rt_file.bpf.c -o $@
+	$(CLANG) -O2 -g -target bpf -mcpu=v2 -D__TARGET_ARCH_$(ARCH) $(INCLUDES) -Ibpf -c bpf/rt_file.bpf.c -o $@
 	./tools/check_bpf_symbols.sh $@
 
 rt_engine.o: src/rt_engine.c include/rt_engine.h include/rt_event_contract.h
