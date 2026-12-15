@@ -426,16 +426,19 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
          * bound to every interface. 0.0.0.0 on an IPv6 listener asks for exactly that. */
         if (logr->lip != NULL) {
             const bool lip_is_ipv6 = strchr(logr->lip, ':') != NULL;
+            /* The message names the address as it was written, not the expanded form kept in lip */
+            const cJSON *written = cJSON_GetObjectItem(legacy, "local_ip");
+            const char *lip_written = cJSON_IsString(written) && written->valuestring != NULL ? written->valuestring : logr->lip;
 
             if (logr->ipv6 && !lip_is_ipv6) {
                 if (strcmp(logr->lip, REMOTED_LEGACY_LOCAL_IP_DEFAULT) == 0) {
                     os_free(logr->lip);
                 } else {
-                    merror(REMOTED_LOCAL_IP_FAMILY, logr->lip, "IPv4", "yes");
+                    merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv4", "yes");
                     return (OS_INVALID);
                 }
             } else if (!logr->ipv6 && lip_is_ipv6) {
-                merror(REMOTED_LOCAL_IP_FAMILY, logr->lip, "IPv6", "no");
+                merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv6", "no");
                 return (OS_INVALID);
             }
         }
