@@ -375,7 +375,7 @@ typedef enum w_lc_unread_reason_t
     W_LC_UNREAD_ROTATED,             ///< The path holds another file now
     W_LC_UNREAD_TRUNCATED,           ///< The file shrank
     W_LC_UNREAD_REMOVED,             ///< The file is gone or can no longer be opened
-    W_LC_UNREAD_NEXT_DATE,           ///< The location carries a date and the day changed
+    W_LC_UNREAD_NEXT_DATE,           ///< The location carries a date and its name changed
     W_LC_UNREAD_READ_ERROR           ///< A read error sent the reader to the end of the file
 } w_lc_unread_reason_t;
 

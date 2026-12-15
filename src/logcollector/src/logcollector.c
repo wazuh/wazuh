@@ -167,7 +167,6 @@ OSHash * msg_queues_table;
 OSHash * files_status;
 ///< Use for log messages
 char *files_status_name = "file_status";
-static int _cday = 0;
 int N_INPUT_THREADS = N_MIN_INPUT_THREADS;
 int OUTPUT_QUEUE_SIZE = OUTPUT_MIN_QUEUE_SIZE;
 socket_forwarder default_agent = { .name = "agent" };
@@ -704,7 +703,7 @@ void LogCollectorStart()
                     continue;
                 }
 
-                /* Files with date -- check for day change */
+                /* Files with date -- check for name change */
                 if (current->ffile) {
                     if (update_fname(i, j)) {
                         if (current->fp) {
@@ -1116,11 +1115,6 @@ int update_fname(int i, int j)
 
     localtime_r(&__ctime, &tm_result);
 
-    /* Handle file */
-    if (tm_result.tm_mday == _cday) {
-        return (0);
-    }
-
     lfile[OS_FLSIZE] = '\0';
     ret = strftime(lfile, OS_FLSIZE, lf->ffile, &tm_result);
     if (ret == 0) {
@@ -1134,14 +1128,11 @@ int update_fname(int i, int j)
         os_strdup(lfile, lf->file);
         minfo(VAR_LOG_MON, lf->file);
 
-        /* Setting cday to zero because other files may need
-         * to be changed.
-         */
-        _cday = 0;
+        /* The failed attempts belong to the previous name */
+        lf->ign = 0;
         return (1);
     }
 
-    _cday = tm_result.tm_mday;
     return (0);
 }
 
@@ -1391,9 +1382,6 @@ void set_read(logreader *current, int i, int j) {
     w_logcollector_state_add_file(current->file);
     /* Initialize the files */
     if (current->ffile) {
-
-        /* Day must be zero for all files to be initialized */
-        _cday = 0;
         if (update_fname(i, j)) {
             handle_file(i, j, 1, 1);
         } else {
