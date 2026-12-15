@@ -335,11 +335,23 @@ Parser getKVParser(const Params& params)
         throw std::runtime_error("KV parser: separator and delimiter must be different");
     }
 
-    // A separator equal to the escape character is ambiguous: before a quote, a delimiter or another separator it
-    // would be read as an escape, so a quoted or empty value would be taken as part of its key
-    if (sep == std::string_view {&esc, 1})
+    // A separator that ends with the escape character is ambiguous: its last character would be read as escaping
+    // the first character of the value, so a quoted or empty value would be taken as part of its key
+    if (sep.back() == esc)
     {
-        throw std::runtime_error("KV parser: separator and escape must be different");
+        throw std::runtime_error("KV parser: separator must not end with the escape character");
+    }
+
+    // A separator or a delimiter that starts with the escape character is ambiguous: when what follows is
+    // something the escape character escapes, it would be read as an escape and never be found
+    if (sep.front() == esc)
+    {
+        throw std::runtime_error("KV parser: separator must not start with the escape character");
+    }
+
+    if (delim.front() == esc)
+    {
+        throw std::runtime_error("KV parser: delimiter must not start with the escape character");
     }
 
     const auto targetField = params.targetField;
