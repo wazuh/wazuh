@@ -51,6 +51,8 @@ The package manager will automatically:
 - Resolve credentials with `bin/wazuh-manager-resolve-credentials --upgrade`, which fills in a missing password or keystore entry, imports the indexer's CA (and a configured client pair) when they changed, and validates the manager's CA and server pairs without ever minting or issuing one (see [The resolver and its modes](getting-started/credentials.md#the-resolver-and-its-modes))
 - Restart the service, only if it was running before the upgrade
 
+If the manager does not start again, the DEB upgrade still completes and prints `WARNING: the manager did not start after the upgrade; see /var/wazuh-manager/logs/wazuh-manager.log (and, under systemd, journalctl -u wazuh-manager) for the reason.`, followed by the credential next steps when a credential is unresolved (see [When the manager does not start](getting-started/credentials.md#when-the-manager-does-not-start)). The manager stays stopped until the cause is fixed.
+
 The package also deletes `/etc/systemd/system/wazuh-manager.service`, a copy of its unit that an earlier
 `install.sh` overlay on a Debian host may have written, so the unit it ships in `/usr/lib/systemd/system`
 is the one systemd loads. An `install.sh` run over a package rewrites that `/usr/lib` unit in place

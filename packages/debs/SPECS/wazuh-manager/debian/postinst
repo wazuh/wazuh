@@ -352,12 +352,19 @@ case "$1" in
             systemctl daemon-reload > /dev/null 2>&1
         fi
         if [ -f ${WAZUH_TMP_DIR}/wazuh.restart ] ; then
+            # A manager that does not start must not fail the package: under set -e it would stay
+            # half-configured, keep the wazuh.restart marker and fail every later apt run. A refused
+            # start logs its reason (credentials, configuration) in wazuh-manager.log.
+            RESTART_FAILED=""
             if command -v systemctl > /dev/null 2>&1 && systemctl > /dev/null 2>&1; then
-                systemctl restart wazuh-manager.service > /dev/null 2>&1
+                systemctl restart wazuh-manager.service > /dev/null 2>&1 || RESTART_FAILED="yes"
             elif command -v service > /dev/null 2>&1 ; then
-                service wazuh-manager restart > /dev/null 2>&1
+                service wazuh-manager restart > /dev/null 2>&1 || RESTART_FAILED="yes"
             else
-                ${DIR}/bin/wazuh-manager-control restart > /dev/null 2>&1
+                ${DIR}/bin/wazuh-manager-control restart > /dev/null 2>&1 || RESTART_FAILED="yes"
+            fi
+            if [ -n "${RESTART_FAILED}" ]; then
+                echo "WARNING: the manager did not start after the upgrade; see ${DIR}/logs/wazuh-manager.log (and, under systemd, journalctl -u wazuh-manager) for the reason." >&2
             fi
         fi
     fi
