@@ -575,7 +575,20 @@ static void test_Read_Remote_JSON_local_ip_ipv6_on_ipv4_listener_is_refused(void
 
     expect_valid_ip("::1");
     expect_string(__wrap__merror, formatted_msg,
-                  "Invalid 'remote.legacy.local_ip' option: '0000:0000:0000:0000:0000:0000:0000:0001' is an IPv6 address and 'remote.legacy.ipv6' is 'no'.");
+                  "Invalid 'remote.legacy.local_ip' option: '::1' is an IPv6 address and 'remote.legacy.ipv6' is 'no'.");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), OS_INVALID);
+
+    cJSON_Delete(remote);
+}
+
+static void test_Read_Remote_JSON_local_ip_ipv6_without_leading_colons_on_ipv4_listener_is_refused(void **state) {
+    test_state *ts = *state;
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":true,\"ipv6\":false,\"local_ip\":\"2001:db8::1\"}}");
+
+    expect_valid_ip("2001:db8::1");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Invalid 'remote.legacy.local_ip' option: '2001:db8::1' is an IPv6 address and 'remote.legacy.ipv6' is 'no'.");
 
     assert_int_equal(Read_Remote_JSON(remote, ts->logr), OS_INVALID);
 
@@ -933,6 +946,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_protocol_list_and_ipv6_without_local_ip, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv4_on_ipv6_listener_is_refused, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv6_on_ipv4_listener_is_refused, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv6_without_leading_colons_on_ipv4_listener_is_refused, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv4_wildcard_on_ipv6_listener, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv6_on_ipv6_listener, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_family_not_checked_when_disabled, setup, teardown),
