@@ -49,7 +49,7 @@ Load shape comes from independent knobs, and confusing them is the classic bench
   cancelled run admits no one else.
 - **`requests_per_second`** bounds the aggregate request rate through one shared leaky bucket
   (`golang.org/x/time/rate`, burst 1) — the *throughput target*. It charges `/stateful` sessions,
-  deletes, `/scan/vd`, `/cacerts` and measured `/enroll` requests. One session = one token no matter
+  deletes, `/scan/vd`, `/cacerts`, `/crl` and measured `/enroll` requests. One session = one token no matter
   how many documents it carries (a 500-document VD full sync is still one request); 503-retry
   attempts take a token each, so retries are paced traffic, never a bypass of the target.
 - **An engine lane's `events_per_second`** bounds *that lane's* EVENT rate independently (one

@@ -24,7 +24,7 @@ checks at the end of `Run()` in `internal/runner/runner.go`; setup errors return
 | No enrollment token when the run needs one, or a token that does not parse or carries no credential | Setup error | Refuse to start, saying how to get one | **Yes**, before any traffic (exit `2`) |
 | Enrollment refused (`POST /enroll` answered other than `200`, a `200` without the agent record, or authd's `ERROR` on 1515) | Setup error | Report the manager's own answer — with the remedy the status calls for — and abort before sending load | **Yes**, immediately (exit `2`) |
 | The readiness probe still answered `401` when its budget ran out, or answered anything else but `200` | Setup error | Abort, telling the operator to raise `--enroll-settle` (for the `401`) | **Yes** (exit `2`) |
-| `401` on a `/stateful`, `/control`, `/scan/vd` or `/cacerts` request | Sender bug (signing/clock) or keys not loaded | Record it (a `notify` is not counted, see the next rows), abort with the manager's answer (the signing input and timestamp are not printed) | **Yes** (exit `1`) |
+| `401` on a `/stateful`, `/control`, `/scan/vd`, `/cacerts` or `/crl` request | Sender bug (signing/clock) or keys not loaded | Record it (a `notify` is not counted, see the next rows), abort with the manager's answer (the signing input and timestamp are not printed) | **Yes** (exit `1`) |
 | `401` on a measured `enroll_https` step | Result | Count `enroll_https_401` (an unknown, expired or revoked token is a contract outcome there) | No |
 | Any non-`200` from `/control` `startup` or `notify` (`400` subtypes, `409 invalid_version`, a wazuh-db `503`), a non-JSON `200`, or a transport error on `startup` | Sender bug or setup error | Abort with the status and body; a `startup` is counted in `control_startup_err`, a `notify` is not counted | **Yes** (exit `1`) |
 | Transport error on a `notify` | Result | Count `control_notify_err`, keep the loop running | No |
@@ -40,8 +40,8 @@ checks at the end of `Run()` in `internal/runner/runner.go`; setup errors return
 | `400` from `/stateless` | Sender bug (no scenario sends a bad batch on purpose) | Count `stateless_400`, abort | **Yes** (exit `1`) |
 | `202` / `413` / `503` / any other status from `/stateless` | Result | Count in the `stateless_*` buckets, never retry | No |
 | `400` from `/scan/vd`, or a `200` whose body is not JSON | Sender bug | Count (`scan_other` / `scan_200`), then abort | **Yes** (exit `1`) |
-| A `/cacerts` or measured `/enroll` status outside the contract, or a `200` without the PEM / without the agent record | Sender bug, or not talking to remoted's route | Count (`_other` / `_200`), then abort | **Yes** (exit `1`) |
-| `409`/`503`/other from `/scan/vd`; `404`/`503`/`429` from `/cacerts`; `403`/`409`/`429` from `/enroll` | Result | Count in the step's own bucket | No |
+| A `/cacerts`, `/crl` or measured `/enroll` status outside the contract, or a `200` without the PEM / without the agent record | Sender bug, or not talking to remoted's route | Count (`_other` / `_200`), then abort | **Yes** (exit `1`) |
+| `409`/`503`/other from `/scan/vd`; `404`/`503`/`429` from `/cacerts`; `404`/`429` from `/crl`; `403`/`409`/`429` from `/enroll` | Result | Count in the step's own bucket | No |
 | A `dump` that exists but cannot be decoded | Setup error found mid-run | Abort when a step first loads it (nothing is sent for that step) | **Yes** (exit `1`) |
 | An `engine` sample file that cannot be read (or is empty) | — | The step sends nothing and nothing is reported; check `events_sent` | No |
 | Connection closed with no response, or a timeout | Transport error | Count in `transport_errors`, never as an HTTP bucket and never retried (the connection's context is not logged) | **Yes** in `uds` mode, on any occurrence (exit `1`). In `agent` mode, no — assert it in `expected` |
@@ -70,7 +70,7 @@ file is written. A summary that cannot be written is a warning, not a different 
 
 | Timeout | Default | Rule |
 |---|---|---|
-| Per-request (`--timeout`) | 120 s | One value for every request — sessions, `/stateless`, `/control`, `/scan/vd`, `/cacerts`, `/enroll`, deletes, and the 1515 bootstrap's dial and connection deadline. It should exceed the server's response time so that a slow flush reads as slow, not as a hang: the inventory sync server's own backstop is 300 s (`wazuh_modules.inventory_sync_server_response_timeout`), so a `uds` run whose sessions can legitimately take that long needs a larger `--timeout`. The value is not recorded in `meta` |
+| Per-request (`--timeout`) | 120 s | One value for every request — sessions, `/stateless`, `/control`, `/scan/vd`, `/cacerts`, `/crl`, `/enroll`, deletes, and the 1515 bootstrap's dial and connection deadline. It should exceed the server's response time so that a slow flush reads as slow, not as a hang: the inventory sync server's own backstop is 300 s (`wazuh_modules.inventory_sync_server_response_timeout`), so a `uds` run whose sessions can legitimately take that long needs a larger `--timeout`. The value is not recorded in `meta` |
 | `--feed-timeout` | 300 s | Total budget for feed-not-ready retries of one session, from its first attempt |
 | First-notify wait | 30 s | How long a VD session or `scan_vd` step waits for its agent's first `notify` to report an offset ([05](05-flatbuffers-messages.md#start)) |
 | Drain | 60 s | `--drain-timeout` when set (> 0), else `pacing.drain_timeout` in the scenario, else the default; see below |

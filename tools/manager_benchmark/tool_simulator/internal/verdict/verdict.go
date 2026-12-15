@@ -94,6 +94,18 @@ var cacertsCounters = map[string]func(metrics.Counters) uint64{
 	"other": func(c metrics.Counters) uint64 { return c.CacertsOther },
 }
 
+// crlCounters are the GET /crl outcomes. "s200" asserts how many requests were
+// handed a CRL; s404 pins the manager having no list to serve, and s429 the
+// route's rate limit (docu/17-crl.md). There is no s503: the route has none, so
+// a 503 lands in "other" and invalidates the run.
+var crlCounters = map[string]func(metrics.Counters) uint64{
+	"sent":  func(c metrics.Counters) uint64 { return c.CrlSent },
+	"s200":  func(c metrics.Counters) uint64 { return c.Crl200 },
+	"s404":  func(c metrics.Counters) uint64 { return c.Crl404 },
+	"s429":  func(c metrics.Counters) uint64 { return c.Crl429 },
+	"other": func(c metrics.Counters) uint64 { return c.CrlOther },
+}
+
 // enrollHTTPSCounters are the POST /enroll (enrollment token) outcomes. "s200"
 // asserts how many fresh agents the token enrolled -- the property a fleet's
 // first contact relies on; s401/s403/s409 pin the manager's refusal contract and
@@ -134,6 +146,7 @@ func Validate(exp *scenario.Expected) error {
 		{"deletes", deleteCounters, exp.Deletes},
 		{"scan", scanCounters, exp.Scan},
 		{"cacerts", cacertsCounters, exp.Cacerts},
+		{"crl", crlCounters, exp.Crl},
 		{"enroll_https", enrollHTTPSCounters, exp.EnrollHTTPS},
 	}
 	for _, g := range groups {
@@ -170,7 +183,7 @@ func Count(exp *scenario.Expected) int {
 		return 0
 	}
 	n := len(exp.TransportErrors) + len(exp.RetriesExhausted)
-	for _, group := range []map[string]scenario.Assertion{exp.Sessions, exp.Stateless, exp.Control, exp.Deletes, exp.Scan, exp.Cacerts, exp.EnrollHTTPS} {
+	for _, group := range []map[string]scenario.Assertion{exp.Sessions, exp.Stateless, exp.Control, exp.Deletes, exp.Scan, exp.Cacerts, exp.Crl, exp.EnrollHTTPS} {
 		for _, a := range group {
 			n += len(a)
 		}
@@ -223,6 +236,7 @@ func Evaluate(exp *scenario.Expected, c metrics.Counters) *Result {
 		{"deletes", deleteCounters, exp.Deletes},
 		{"scan", scanCounters, exp.Scan},
 		{"cacerts", cacertsCounters, exp.Cacerts},
+		{"crl", crlCounters, exp.Crl},
 		{"enroll_https", enrollHTTPSCounters, exp.EnrollHTTPS},
 	}
 	for _, g := range groups {
