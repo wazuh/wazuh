@@ -41,6 +41,11 @@ namespace remoted::auth
     /// Minimum time between two reports of the same agent id.
     inline constexpr std::int64_t kInstanceReportIntervalSec = 300;
 
+    /// Agent ids named in the log per kInstanceReportIntervalSec, over all agent ids. Past it the
+    /// reports are counted: a proxy that drops the header on some requests makes every agent behind
+    /// it look like two.
+    inline constexpr std::uint32_t kInstanceReportLinesPerInterval = 50;
+
     /**
      * @brief The value of an `agent-instance` header as a number, read big-endian.
      *
@@ -133,6 +138,48 @@ namespace remoted::auth
         entry.lastReportSec = nowSec;
         entry.lastReportedInstance = instance;
         return true;
+    }
+
+    /// The lines written in the current interval, over all agent ids.
+    struct InstanceReportBudget
+    {
+        std::int64_t intervalStartSec {0};
+        std::uint32_t listed {0};
+        std::uint64_t unlisted {0};
+    };
+
+    /// What to write for one report.
+    struct InstanceReportSlot
+    {
+        bool listed {false};                ///< Write the line that names the agent id.
+        bool limitReached {false};          ///< First report over the limit in this interval.
+        std::uint64_t unlistedPrevious {0}; ///< Reports the previous interval counted without a line.
+    };
+
+    /**
+     * @brief Decides whether a report gets its own line.
+     *
+     * The first kInstanceReportLinesPerInterval reports of an interval do. The following ones are
+     * counted, and the count is handed to the first report of a later interval.
+     */
+    inline InstanceReportSlot takeReportSlot(InstanceReportBudget& budget, std::int64_t nowSec) noexcept
+    {
+        InstanceReportSlot slot;
+        if (nowSec < budget.intervalStartSec || nowSec - budget.intervalStartSec >= kInstanceReportIntervalSec)
+        {
+            slot.unlistedPrevious = budget.unlisted;
+            budget = {nowSec, 0, 0};
+        }
+        if (budget.listed < kInstanceReportLinesPerInterval)
+        {
+            ++budget.listed;
+            slot.listed = true;
+        }
+        else
+        {
+            slot.limitReached = budget.unlisted++ == 0;
+        }
+        return slot;
     }
 
 } // namespace remoted::auth

@@ -564,7 +564,8 @@ namespace remoted::auth
                             entry.instances = previous->second.instances;
                         }
                     }
-                    m_keys = std::move(loaded);
+                    // The previous table stays in `loaded` and is destroyed after the lock is released.
+                    m_keys.swap(loaded);
                 }
                 m_hasBaseline = true;
                 m_lastHash = *preHash;

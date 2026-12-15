@@ -71,7 +71,7 @@ namespace remoted::auth
                                                             std::string_view authorizationHeader,
                                                             std::string_view peerIp,
                                                             std::int64_t currentUnixTimeSeconds,
-                                                            std::string_view agentInstanceHeader = {}) const;
+                                                            std::string_view agentInstanceHeader) const;
 
         /// @return The auth-protocol configuration this middleware was constructed with.
         const AuthConfig& config() const

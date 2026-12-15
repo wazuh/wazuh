@@ -527,6 +527,37 @@ namespace
         }
     }
 
+    // Over all agent ids: the first reports of an interval get a line, the rest are counted and the
+    // count reaches the first report of a later interval.
+    TEST(AgentInstances, LinesOverAllAgentIdsAreBoundedPerInterval)
+    {
+        using remoted::auth::InstanceReportBudget;
+        using remoted::auth::kInstanceReportLinesPerInterval;
+        using remoted::auth::takeReportSlot;
+
+        InstanceReportBudget budget;
+        for (std::uint32_t i = 0; i < kInstanceReportLinesPerInterval; ++i)
+        {
+            const auto slot = takeReportSlot(budget, 1000);
+            EXPECT_TRUE(slot.listed && !slot.limitReached && slot.unlistedPrevious == 0) << i;
+        }
+        auto slot = takeReportSlot(budget, 1001);
+        EXPECT_TRUE(!slot.listed && slot.limitReached);
+        for (int i = 0; i < 6; ++i)
+        {
+            slot = takeReportSlot(budget, 1000 + kInstanceReportIntervalSec - 1);
+            EXPECT_TRUE(!slot.listed && !slot.limitReached);
+        }
+
+        slot = takeReportSlot(budget, 1000 + kInstanceReportIntervalSec);
+        EXPECT_TRUE(slot.listed);
+        EXPECT_EQ(slot.unlistedPrevious, 7u);
+        EXPECT_EQ(takeReportSlot(budget, 1001 + kInstanceReportIntervalSec).unlistedPrevious, 0u);
+
+        // A clock that steps back starts a new interval.
+        EXPECT_TRUE(takeReportSlot(budget, 500).listed);
+    }
+
     // One line per agent id and interval, and consecutive lines come from different instances.
     TEST(AgentInstances, ReportsArePacedAndAlternateBetweenInstances)
     {

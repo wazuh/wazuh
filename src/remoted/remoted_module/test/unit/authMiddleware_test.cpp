@@ -124,7 +124,7 @@ namespace
                                                    std::int64_t now = kNow,
                                                    std::string_view peerIp = kPeerIp)
         {
-            return middleware.authenticate(protocolVersion, authorization, peerIp, now);
+            return middleware.authenticate(protocolVersion, authorization, peerIp, now, {});
         }
     };
 
@@ -157,7 +157,7 @@ namespace
         // request arrives from.
         std::variant<VerifiedAgent, AuthError> runFrom(std::string_view peerIp)
         {
-            return middleware.authenticate("1", bearer("001"), peerIp, kNow);
+            return middleware.authenticate("1", bearer("001"), peerIp, kNow, {});
         }
     };
 
@@ -204,7 +204,8 @@ namespace
         const auto keystore = std::make_shared<RecordingKeystore>();
         const AuthMiddleware middleware {AuthConfig {}, keystore};
 
-        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(middleware.authenticate("1", bearer("001"), kPeerIp, kNow)));
+        EXPECT_TRUE(
+            std::holds_alternative<VerifiedAgent>(middleware.authenticate("1", bearer("001"), kPeerIp, kNow, {})));
         EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(
             middleware.authenticate("1", bearer("001"), kPeerIp, kNow, "not base64url!")));
         ASSERT_EQ(keystore->recorded.size(), 2u);
@@ -274,8 +275,8 @@ namespace
     {
         FixedAddressFixture f {"10.0.0.0/24"};
         const auto token = bearer("001");
-        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(f.middleware.authenticate("1", token, "10.0.0.1", kNow)));
-        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(f.middleware.authenticate("1", token, "10.0.0.2", kNow)));
+        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(f.middleware.authenticate("1", token, "10.0.0.1", kNow, {})));
+        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(f.middleware.authenticate("1", token, "10.0.0.2", kNow, {})));
     }
 
     // A disallowed peer is answered before any HMAC runs: even a token with a broken signature gets
@@ -283,7 +284,7 @@ namespace
     TEST(MiddlewareAddress, AddressIsCheckedBeforeTheSignature)
     {
         FixedAddressFixture f {"10.0.0.5"};
-        const auto result = f.middleware.authenticate("1", bearer("001", kOtherKeyHex), "10.0.0.6", kNow);
+        const auto result = f.middleware.authenticate("1", bearer("001", kOtherKeyHex), "10.0.0.6", kNow, {});
         EXPECT_EQ(errorOf(result), AuthError::AddressNotAllowed);
     }
 
@@ -447,7 +448,7 @@ namespace
             auto keyStore = std::make_shared<Keystore>(path);
             AuthMiddleware middleware {AuthConfig {}, keyStore};
             // The token itself is fine (signed with a proper 32-byte key); the entry is what's broken.
-            const auto result = middleware.authenticate("1", bearer("001", kOtherKeyHex), kPeerIp, kNow);
+            const auto result = middleware.authenticate("1", bearer("001", kOtherKeyHex), kPeerIp, kNow, {});
             EXPECT_EQ(errorOf(result), AuthError::MissingKey) << keyHex;
             std::remove(path.c_str());
         }
@@ -492,9 +493,9 @@ namespace
         tight.timePolicy = jwt1::TimePolicy {10, 0};
         AuthMiddleware middleware {tight, f.keyStore};
         const auto token = bearer("001");
-        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(middleware.authenticate("1", token, kPeerIp, kNow + 10)));
-        EXPECT_EQ(errorOf(middleware.authenticate("1", token, kPeerIp, kNow + 11)), AuthError::StaleToken);
-        EXPECT_EQ(errorOf(middleware.authenticate("1", token, kPeerIp, kNow - 1)), AuthError::StaleToken);
+        EXPECT_TRUE(std::holds_alternative<VerifiedAgent>(middleware.authenticate("1", token, kPeerIp, kNow + 10, {})));
+        EXPECT_EQ(errorOf(middleware.authenticate("1", token, kPeerIp, kNow + 11, {})), AuthError::StaleToken);
+        EXPECT_EQ(errorOf(middleware.authenticate("1", token, kPeerIp, kNow - 1, {})), AuthError::StaleToken);
     }
 
     TEST(Middleware, KidSubIssDisagreementIsAnIdentityMismatch)

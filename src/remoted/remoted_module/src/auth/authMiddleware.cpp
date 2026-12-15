@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 namespace remoted::auth
@@ -48,6 +49,15 @@ namespace remoted::auth
         {
             static remoted::common::LogThrottle instance;
             return instance;
+        }
+
+        // One budget for the process: the limit is on what reaches the log.
+        InstanceReportSlot takeInstanceReportSlot(std::int64_t nowSec)
+        {
+            static std::mutex mutex;
+            static InstanceReportBudget budget;
+            std::lock_guard<std::mutex> lock(mutex);
+            return takeReportSlot(budget, nowSec);
         }
 
         // The only credential scheme the request path accepts, followed by one space. Matched
@@ -282,17 +292,39 @@ namespace remoted::auth
         // Step 5: the agent instance, only now that the request is known to come from a holder of
         // the key. The request is served either way: both endpoints hold a valid credential, and
         // nothing here can tell which of them is the one that was enrolled. The keystore paces the
-        // reports per agent id, so one duplicated agent never hides another.
+        // reports per agent id, so one duplicated agent does not hide another; the budget bounds the
+        // lines over all agent ids.
         if (m_keystore->recordInstance(kid->numeric(), parseAgentInstance(agentInstanceHeader), currentUnixTimeSeconds))
         {
-            LOGFN_WARN(logFn(),
-                       "Agent key in use by more than one running agent: agent '%s' (latest request from '%.*s'). Its "
-                       "requests alternate between agent instances, so more than one endpoint holds this agent's "
-                       "client.keys entry (a cloned or restored endpoint), and their data is stored under one agent. "
-                       "On each duplicate, remove client.keys and enroll it again with a name of its own.",
-                       kid->text().c_str(),
-                       static_cast<int>(peerIp.size()),
-                       peerIp.data());
+            const auto slot = takeInstanceReportSlot(currentUnixTimeSeconds);
+            if (slot.unlistedPrevious > 0)
+            {
+                LOGFN_WARN(logFn(),
+                           "Agent key in use by more than one running agent: %llu more agent id(s) were detected "
+                           "and not listed in the previous period.",
+                           static_cast<unsigned long long>(slot.unlistedPrevious));
+            }
+            if (slot.listed)
+            {
+                LOGFN_WARN(
+                    logFn(),
+                    "Agent key in use by more than one running agent: agent '%s' (latest request from '%.*s'). Its "
+                    "requests alternate between agent instances, so more than one endpoint holds this agent's "
+                    "client.keys entry (a cloned or restored endpoint), and their data is stored under one agent. "
+                    "On each duplicate, remove client.keys and enroll it again with a name of its own.",
+                    kid->text().c_str(),
+                    static_cast<int>(peerIp.size()),
+                    peerIp.data());
+            }
+            else if (slot.limitReached)
+            {
+                LOGFN_WARN(logFn(),
+                           "Agent key in use by more than one running agent: %u agent ids listed in the last %d s. "
+                           "Further ones are counted and not listed until the next period. A proxy that forwards "
+                           "the agent-instance header on some requests only causes this for every agent behind it.",
+                           kInstanceReportLinesPerInterval,
+                           static_cast<int>(kInstanceReportIntervalSec));
+            }
         }
 
         // The identity every consumer downstream sees is the VERIFIED one: the token's `sub`, which
