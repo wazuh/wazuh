@@ -17,6 +17,7 @@
 
 #include "auth.h"
 #include "shared.h"
+#include "time_op.h"
 #include "../wrappers/common.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 #include "../wrappers/wazuh/config/mconf-config_wrappers.h"
@@ -2016,13 +2017,24 @@ static struct keynode *find_node(struct keynode *queue, const char *id) {
     return found;
 }
 
+static void test_reenroll_wdb_error_returns_9001(void **state) {
+    (void)state;
+    EXPECT_LOG_DEBUG2();
+    // NULL means the wazuh-db query failed; it must remain retryable, not invalidate the bearer.
+    expect_value(__wrap_wdb_get_agent_info, id, 5);
+    will_return(__wrap_wdb_get_agent_info, NULL);
+    cJSON *response = reenroll("005", "db-error-agent");
+    assert_int_equal(response_error(response), 9001);
+    cJSON_Delete(response);
+}
+
 static void test_reenroll_unknown_agent_9026(void **state) {
     (void)state;
     EXPECT_LOG_DEBUG1();
     EXPECT_LOG_DEBUG2();
-    // No row at all: nothing to verify against, and the bearer is never looked at.
+    // A successful query with an empty result means no such agent; the bearer is never looked at.
     expect_value(__wrap_wdb_get_agent_info, id, 999);
-    will_return(__wrap_wdb_get_agent_info, NULL);
+    will_return(__wrap_wdb_get_agent_info, cJSON_CreateArray());
     cJSON *response = reenroll("999", "ghost-agent");
     assert_int_equal(response_error(response), 9026);
     cJSON_Delete(response);
@@ -2930,6 +2942,52 @@ static void test_reenroll_twice_with_the_same_bearer_rotates_once(void **state) 
     cJSON_Delete(second);
 }
 
+/* Make the database lookup consume the request's remaining budget. The request arrives
+ * before its deadline, but the deadline expires while authd is waiting for wazuh-db. It must
+ * discard the rotation after the lookup returns rather than issue credentials the agent cannot
+ * receive. */
+static int64_t reenroll_slow_lookup_deadline_ms;
+static bool reenroll_lookup_started_before_deadline;
+
+static void delay_reenroll_wdb_lookup_past_deadline(int id) {
+    (void)id;
+    reenroll_lookup_started_before_deadline = w_get_epoch_ms() < reenroll_slow_lookup_deadline_ms;
+    w_time_delay(2500);
+}
+
+static void test_reenroll_deadline_expiring_during_wdb_lookup_does_not_rotate(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG2();
+    char id[16];
+    char old_key[128];
+    add_agent("slow-db-agent", id, sizeof(id), old_key, sizeof(old_key));
+
+    expect_value(__wrap_wdb_get_agent_info, id, atoi(id));
+    will_return(__wrap_wdb_get_agent_info, agent_row(atoi(id), REENROLL_SECRET));
+    expect_verify(id, REENROLL_SECRET, W_REENROLL_OK);
+
+    reenroll_slow_lookup_deadline_ms = w_get_epoch_ms() + 2000;
+    reenroll_lookup_started_before_deadline = false;
+    wdb_get_agent_info_hook = delay_reenroll_wdb_lookup_past_deadline;
+    cJSON *response = reenroll_with_deadline(id, "slow-db-agent", reenroll_slow_lookup_deadline_ms);
+    wdb_get_agent_info_hook = NULL;
+
+    /* Prove the lookup began while the request was still live and consumed the rest of its budget. */
+    assert_true(reenroll_lookup_started_before_deadline);
+    assert_int_equal(response_error(response), 9032);
+
+    int index = OS_IsAllowedID(&keys, id);
+    assert_true(index >= 0);
+    assert_string_equal(keys.keyentries[index]->raw_key, old_key);
+    struct keynode *node = find_node(queue_insert, id);
+    assert_non_null(node);
+    assert_string_equal(node->raw_key, old_key);
+    assert_null(find_node(node->next, id));
+
+    cJSON_Delete(response);
+}
+
 /* A deadline already in the past when the master gets to apply the request: refused under the
  * keystore lock, and nothing is rotated. The clock is the real one -- the deadline is simply an
  * instant that has gone by. */
@@ -3389,6 +3447,7 @@ int main(void) {
         cmocka_unit_test(test_local_add_with_an_empty_group_list_goes_to_default),
         cmocka_unit_test(test_local_add_refuses_a_negated_ip),
         cmocka_unit_test(test_add_on_worker_refuses_a_negated_ip),
+        cmocka_unit_test(test_reenroll_wdb_error_returns_9001),
         cmocka_unit_test(test_reenroll_unknown_agent_9026),
         cmocka_unit_test(test_reenroll_without_secret_9026),
         cmocka_unit_test(test_reenroll_invalid_bearer_9027),
@@ -3412,6 +3471,7 @@ int main(void) {
         cmocka_unit_test(test_local_add_changing_ip_holder_is_refused_after_the_retries),
         cmocka_unit_test(test_local_add_with_a_chosen_id_discards_the_rows_other_requests_read),
         cmocka_unit_test(test_reenroll_twice_with_the_same_bearer_rotates_once),
+        cmocka_unit_test(test_reenroll_deadline_expiring_during_wdb_lookup_does_not_rotate),
         cmocka_unit_test(test_reenroll_past_deadline_does_not_rotate),
         cmocka_unit_test(test_reenroll_past_deadline_reports_the_discard),
         cmocka_unit_test(test_add_past_deadline_reports_the_discard),
