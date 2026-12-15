@@ -44,6 +44,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42522](https://github.com/wazuh/wazuh/issues/42522) | Fixed SCA stopping for good when none of its policy files loads at a scan. |
 
 ## Prior versions
 
