@@ -53,6 +53,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
+| [#42511](https://github.com/wazuh/wazuh/issues/42511) | Fixed FIM skipping new files for a whole scan cycle when the file database was full at `file_limit` and the same scan freed room by removing stale entries, such as deleted files or a directory dropped from the configuration. |
 
 ## Prior versions
 
