@@ -3753,7 +3753,7 @@ void test_w_set_to_last_line_read_not_delayed_replaced_silent(void ** state) {
 
 void test_w_set_to_last_line_read_same_file_rotate(void ** state) {
     int mode = OS_BINARY;
-    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 4};
     os_file_status_t data = {.hash = "1234", .offset = 1};
 
     expect_any(__wrap_OSHash_Get_ex, self);
@@ -3773,6 +3773,9 @@ void test_w_set_to_last_line_read_same_file_rotate(void ** state) {
     expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
     will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
     will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    expect_string(__wrap__mwarn, formatted_msg, "File 'test' grew 9 byte(s) since it was last read, more than the "
+                                                "only-future-events max-size (4 byte(s)). They will not be collected.");
 
     expect_any(__wrap_w_fseek, x);
     expect_value(__wrap_w_fseek, pos, 0);
@@ -3790,7 +3793,7 @@ void test_w_set_to_last_line_read_same_file_rotate(void ** state) {
 
 void test_w_set_to_last_line_read_update_hash_node_error(void ** state) {
     int mode = OS_BINARY;
-    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 0};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = 4};
     os_file_status_t data = {.hash = "1234", .offset = 1};
 
 
@@ -3811,6 +3814,9 @@ void test_w_set_to_last_line_read_update_hash_node_error(void ** state) {
     expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, 1);
     will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
     will_return(__wrap_OS_SHA1_File_Nbytes, 1);
+
+    expect_string(__wrap__mwarn, formatted_msg, "File 'test' grew 9 byte(s) since it was last read, more than the "
+                                                "only-future-events max-size (4 byte(s)). They will not be collected.");
 
     //w_set_pos
 
