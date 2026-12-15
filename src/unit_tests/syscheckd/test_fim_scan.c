@@ -26,6 +26,7 @@
 #include "../wrappers/wazuh/shared/fs_op_wrappers.h"
 #include "../wrappers/wazuh/shared/syscheck_op_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/fim_db_wrappers.h"
+#include "../wrappers/wazuh/syscheckd/create_db_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/run_check_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/run_realtime_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/fim_diff_changes_wrappers.h"
@@ -1846,6 +1847,30 @@ static void test_fim_checker_recycle_bin_prefix_folder(void **state) {
 }
 #endif
 
+// Makes the next deleted-rows stage report a row below a monitored directory (without report_changes) as refused
+static void expect_refused_row(char *path, size_t size) {
+    OSListNode *node_it;
+    directory_t *dir_it;
+    // cmocka keeps the pointer of an expected string, so it must outlive this call
+    static char msg[OS_SIZE_512];
+
+    OSList_foreach(node_it, syscheck.directories) {
+        dir_it = node_it->data;
+        if ((dir_it->options & CHECK_SEECHANGES) == 0) {
+#ifndef TEST_WINAGENT
+            snprintf(path, size, "%s/refused_file", dir_it->path);
+#else
+            snprintf(path, size, "%s\\refused_file", dir_it->path);
+#endif
+            mock_deleted_rows_max_rows_path = path;
+            snprintf(msg, sizeof(msg), "Couldn't insert '%s' entry into DB. The DB is full, please check your configuration.", path);
+            expect_string(__wrap__mdebug1, formatted_msg, msg);
+            return;
+        }
+    }
+    fail_msg("No monitored directory without report_changes");
+}
+
 #ifndef TEST_WINAGENT
 static void test_fim_checker_over_max_recursion_level(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
@@ -2210,11 +2235,13 @@ static void test_fim_checker_root_file_within_recursion_level(void **state) {
     fim_checker(path, &evt_data, NULL, NULL, NULL);
 }
 
+
 static void test_fim_scan_db_full_double_scan(void **state) {
     struct stat directory_buf = { .st_mode = S_IFDIR };
     directory_t *dir_it;
     OSListNode *node_it;
     TXN_HANDLE mock_handle = NULL;
+    char refused_path[PATH_MAX];
 
     expect_function_call_any(__wrap_pthread_rwlock_wrlock);
     expect_function_call_any(__wrap_pthread_rwlock_unlock);
@@ -2260,8 +2287,8 @@ static void test_fim_scan_db_full_double_scan(void **state) {
         will_return(__wrap_closedir, 0);
     }
 
-    // Full while the first pass walked, room freed once its stale entries were removed
-    expect_wrapper_fim_db_get_count_file_entry(50000);
+    // The first pass refused a file, and removing its stale entries freed room
+    expect_refused_row(refused_path, sizeof(refused_path));
     expect_function_call_any(__wrap_fim_db_transaction_deleted_rows);
     expect_wrapper_fim_db_get_count_file_entry(49990);
 
@@ -2291,8 +2318,6 @@ static void test_fim_scan_db_full_double_scan(void **state) {
         will_return(__wrap_readdir, NULL);
         will_return(__wrap_closedir, 0);
     }
-    // Second pass count, before its own stale entries are removed
-    expect_wrapper_fim_db_get_count_file_entry(50000);
     expect_wrapper_fim_db_get_count_file_entry(50000);
 
     // fim_check_db_state
@@ -2363,8 +2388,10 @@ static void test_fim_scan_db_full_not_double_scan(void **state) {
         will_return(__wrap_closedir, 0);
     }
 
-    expect_wrapper_fim_db_get_count_file_entry(25000);
+    // Nothing was refused, so no second pass and no post-deletion count
     expect_function_call_any(__wrap_fim_db_transaction_deleted_rows);
+
+    // fim_check_db_state
     expect_wrapper_fim_db_get_count_file_entry(25000);
 
     expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_ENDED);
@@ -2379,6 +2406,7 @@ static void test_fim_scan_db_full_no_room_freed_not_double_scan(void **state) {
     directory_t *dir_it;
     OSListNode *node_it;
     TXN_HANDLE mock_handle = NULL;
+    char refused_path[PATH_MAX];
 
     expect_function_call_any(__wrap_pthread_rwlock_wrlock);
     expect_function_call_any(__wrap_pthread_rwlock_unlock);
@@ -2424,8 +2452,8 @@ static void test_fim_scan_db_full_no_room_freed_not_double_scan(void **state) {
         will_return(__wrap_closedir, 0);
     }
 
-    // Full while walking and still full after the stale entries were removed: a second pass could add nothing
-    expect_wrapper_fim_db_get_count_file_entry(50000);
+    // A file was refused but no room was freed: a second pass could add nothing
+    expect_refused_row(refused_path, sizeof(refused_path));
     expect_function_call_any(__wrap_fim_db_transaction_deleted_rows);
     expect_wrapper_fim_db_get_count_file_entry(50000);
 
@@ -2499,9 +2527,6 @@ static void test_fim_scan_realtime_enabled(void **state) {
         will_return(__wrap_readdir, NULL);
         will_return(__wrap_closedir, 0);
     }
-
-    // fim_scan
-    expect_wrapper_fim_db_get_count_file_entry(25000);
 
     expect_function_call_any(__wrap_fim_db_transaction_deleted_rows);
 
@@ -2795,12 +2820,13 @@ static int setup_fim_file_scan_limit_test(void **state) {
 
 static int teardown_fim_file_scan_limit_test(void **state) {
     is_fim_shutdown = false;
+    mock_deleted_rows_max_rows_path = NULL;
     syscheck.file_limit_enabled = true;
     syscheck.file_entry_limit = 50000;
     return teardown_fim_file_scan_symlink_test(state);
 }
 
-static void ignore_fim_file_scan_locks() {
+static void ignore_fim_file_scan_locks(void) {
     ignore_function_calls(__wrap_pthread_rwlock_wrlock);
     ignore_function_calls(__wrap_pthread_rwlock_unlock);
     ignore_function_calls(__wrap_pthread_rwlock_rdlock);
@@ -2832,30 +2858,22 @@ static void expect_fim_file_scan_pass(TXN_HANDLE *mock_handle) {
     expect_string(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates");
 }
 
-static void test_fim_file_scan_returns_limit_reached(void **state) {
+static void test_fim_file_scan_returns_files_refused(void **state) {
     TXN_HANDLE mock_handle = NULL;
 
+    // The refused row only reaches the callback when deleted_rows drains the queue
+    mock_deleted_rows_max_rows_path = "/test/symdir/new.txt";
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Couldn't insert '/test/symdir/new.txt' entry into DB. The DB is full, please check your configuration.");
     expect_fim_file_scan_pass(&mock_handle);
-    expect_wrapper_fim_db_get_count_file_entry(10);
 
     assert_true(fim_file_scan());
 }
 
-static void test_fim_file_scan_below_limit_returns_false(void **state) {
+static void test_fim_file_scan_nothing_refused_returns_false(void **state) {
     TXN_HANDLE mock_handle = NULL;
 
-    expect_fim_file_scan_pass(&mock_handle);
-    expect_wrapper_fim_db_get_count_file_entry(9);
-
-    assert_false(fim_file_scan());
-}
-
-static void test_fim_file_scan_limit_disabled_returns_false(void **state) {
-    TXN_HANDLE mock_handle = NULL;
-
-    syscheck.file_limit_enabled = false;
-
-    // No count is mocked: an unexpected count would fail the test
+    // No count is mocked: the scan must not need one
     expect_fim_file_scan_pass(&mock_handle);
 
     assert_false(fim_file_scan());
@@ -3356,7 +3374,7 @@ static void expect_win_empty_dir(const char *dir, wchar_t *wpat, size_t wpat_len
 }
 
 static void test_fim_scan_db_full_double_scan(void **state) {
-    char test_file_path[OS_SIZE_256];
+    char refused_path[PATH_MAX];
     wchar_t w_pat[6][OS_SIZE_1024];
     struct stat directory_stat = { .st_mode = S_IFDIR };
     TXN_HANDLE mock_handle;
@@ -3393,31 +3411,43 @@ static void test_fim_scan_db_full_double_scan(void **state) {
             fail();
         }
         str_lowercase(expanded_dirs[i]);
-
-        expect_string(__wrap_utf8_stat64, pathname, expanded_dirs[i]);
-        will_return(__wrap_utf8_stat64, &directory_stat);
-        will_return(__wrap_utf8_stat64, 0);
-
-        expect_string(__wrap_HasFilesystem, path, expanded_dirs[i]);
-        will_return(__wrap_HasFilesystem, 0);
-
-        expect_win_empty_dir(expanded_dirs[i], w_pat[i], OS_SIZE_1024);
     }
-    expect_string_count(__wrap_realtime_adddir, dir, "c:\\windows\\system32\\windowspowershell\\v1.0",1);
+
+    // Both passes walk every directory
+    for (int pass = 0; pass < 2; pass++) {
+        for(i = 0; i < 6; i++) {
+            expect_string(__wrap_utf8_stat64, pathname, expanded_dirs[i]);
+            will_return(__wrap_utf8_stat64, &directory_stat);
+            will_return(__wrap_utf8_stat64, 0);
+
+            expect_string(__wrap_HasFilesystem, path, expanded_dirs[i]);
+            will_return(__wrap_HasFilesystem, 0);
+
+            expect_win_empty_dir(expanded_dirs[i], w_pat[i], OS_SIZE_1024);
+        }
+    }
+    will_return(__wrap_fim_db_transaction_start, &mock_handle);
+    expect_string_count(__wrap_realtime_adddir, dir, "c:\\windows\\system32\\windowspowershell\\v1.0", 2);
     will_return_maybe(__wrap_realtime_adddir, 0);
 
+    // The first pass refused a file, and removing its stale entries freed room
+    expect_refused_row(refused_path, sizeof(refused_path));
     will_return(__wrap_fim_db_get_count_file_entry, 1);
+
+    // Each pass drains its deleted rows and then applies its pending sync updates
+    for (int pass = 0; pass < 2; pass++) {
+        expect_function_call(__wrap_fim_db_transaction_deleted_rows);
+        expect_function_call(__wrap_process_pending_sync_updates);
+    }
+
+    // fim_check_db_state
     will_return(__wrap_fim_db_get_count_file_entry, 1);
     will_return(__wrap_fim_db_get_count_registry_data, 1);
     will_return(__wrap_fim_db_get_count_registry_key, 1);
 
-    snprintf(test_file_path, 160, "%s\\test_file", expanded_dirs[0]);
-
-    expect_function_call(__wrap_fim_db_transaction_deleted_rows);
     expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_ENDED);
 
-    expect_function_call_any(__wrap_process_pending_sync_updates);
-    expect_string(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates");
+    expect_string_count(__wrap__mdebug1, formatted_msg, "Processed 0 pending sync flag updates", 2);
     fim_scan();
 }
 
@@ -3472,7 +3502,7 @@ static void test_fim_scan_db_full_not_double_scan(void **state) {
     expect_string_count(__wrap_realtime_adddir, dir, "c:\\windows\\system32\\windowspowershell\\v1.0",1);
     will_return_maybe(__wrap_realtime_adddir, 0);
 
-    will_return(__wrap_fim_db_get_count_file_entry, 1);
+    // Nothing was refused: only fim_check_db_state counts
     will_return(__wrap_fim_db_get_count_file_entry, 1);
     will_return(__wrap_fim_db_get_count_registry_data, 1);
     will_return(__wrap_fim_db_get_count_registry_key, 1);
@@ -5531,6 +5561,8 @@ static void test_transaction_callback_full_db(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, debug_msg);
 
     transaction_callback(MAX_ROWS, result, txn_context);
+
+    assert_true(txn_context->max_rows_hit);
 }
 
 /* fim_calculate_dbsync_difference */
@@ -6112,13 +6144,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_file_scan_holds_mutex_through_pending_sync_updates,
                                         setup_fim_file_scan_symlink_test,
                                         teardown_fim_file_scan_symlink_test),
-        cmocka_unit_test_setup_teardown(test_fim_file_scan_returns_limit_reached,
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_returns_files_refused,
                                         setup_fim_file_scan_limit_test,
                                         teardown_fim_file_scan_limit_test),
-        cmocka_unit_test_setup_teardown(test_fim_file_scan_below_limit_returns_false,
-                                        setup_fim_file_scan_limit_test,
-                                        teardown_fim_file_scan_limit_test),
-        cmocka_unit_test_setup_teardown(test_fim_file_scan_limit_disabled_returns_false,
+        cmocka_unit_test_setup_teardown(test_fim_file_scan_nothing_refused_returns_false,
                                         setup_fim_file_scan_limit_test,
                                         teardown_fim_file_scan_limit_test),
         cmocka_unit_test_setup_teardown(test_fim_file_scan_txn_start_fails_returns_false,

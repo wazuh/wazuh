@@ -70,10 +70,10 @@ time_t fim_scan() {
 #endif
 
     // First file scan
-    bool file_limit_reached = fim_file_scan();
+    bool files_refused = fim_file_scan();
 
     // Files refused while the DB was full may fit now that stale entries are gone
-    if (file_limit_reached && !fim_shutdown_process_on()
+    if (files_refused && !fim_shutdown_process_on()
         && fim_db_get_count_file_entry() < syscheck.file_entry_limit) {
         fim_file_scan();
     }

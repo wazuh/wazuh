@@ -34,6 +34,8 @@ typedef struct callback_ctx
     OSList* pending_sync_updates;  // List of pending_sync_item_t items for sync flag updates
 
     const char* path;  // Path the callback was started for (event path, or the link a search runs below)
+
+    bool max_rows_hit;  // A row was refused because the file table was full (set from DBSync dispatch threads)
 } callback_ctx;
 
 /**
@@ -206,7 +208,7 @@ void fim_handle_delete_by_path(const char* path,
 /**
  * @brief Main scheduled algorithm for file scan
  *
- * @return true if the file table was at its entry limit before stale entries were removed.
+ * @return true if a file was refused during the walk because the file table was full.
  */
 bool fim_file_scan();
 
