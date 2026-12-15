@@ -2,12 +2,14 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import errno
 import logging
 import json
 import os
 import re
+import subprocess
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 
@@ -316,7 +318,8 @@ exec 3>&-
 def service_control(tmp_path):
     """Install a stand-in service-control helper under a temporary installation directory.
 
-    Returns a function that writes the helper's body and gives its path.
+    Returns a function that writes the helper's body and gives its path. The helper is set-user-ID, as without
+    systemd, so it is run instead of leaving a request.
     """
     (tmp_path / 'bin').mkdir()
     (tmp_path / 'var' / 'run').mkdir(parents=True)
@@ -324,12 +327,13 @@ def service_control(tmp_path):
 
     def write(body):
         helper.write_text(body)
-        helper.chmod(0o755)
+        helper.chmod(0o4755)
         return helper
 
     with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)), \
             patch('wazuh.core.common.CONTROL_SOCKET', str(tmp_path / 'queue' / 'sockets' / 'control.sock')), \
             patch('wazuh.core.cluster.utils.api_operation_lockfile', str(tmp_path / 'var' / 'run' / '.lock')), \
+            patch('wazuh.core.cluster.utils._no_new_privs', return_value=False), \
             patch('wazuh.core.cluster.utils.threading.Thread',
                   side_effect=lambda target, args, daemon: MagicMock(start=lambda: target(*args))):
         yield write
@@ -457,6 +461,118 @@ def test_manager_restart_helper_check_outlasts_the_wait(service_control, caplog)
         assert WazuhResult({'message': 'Restart request sent'}) == utils.manager_restart()
 
     assert 'failed (exit code 1): check failed' in caplog.text
+
+
+@pytest.mark.parametrize('status, expected', [
+    ('Name:\tpython3\nNoNewPrivs:\t1\nSeccomp:\t2\n', True),
+    ('Name:\tpython3\nNoNewPrivs:\t0\n', False),
+    (None, False),
+])
+def test_no_new_privs(status, expected):
+    """NoNewPrivileges is read from the NoNewPrivs line of /proc/self/status."""
+    opener = mock_open(read_data=status) if status is not None else MagicMock(side_effect=OSError)
+    with patch('wazuh.core.cluster.utils.open', opener):
+        assert utils._no_new_privs() is expected
+
+    opener.assert_called_once_with('/proc/self/status')
+
+
+@pytest.mark.parametrize('run, expected', [
+    (MagicMock(return_value=MagicMock(stdout=b'active\n')), True),
+    (MagicMock(return_value=MagicMock(stdout=b'inactive\n')), False),
+    (MagicMock(return_value=MagicMock(stdout=b'failed\n')), False),
+    (MagicMock(side_effect=OSError), False),
+    (MagicMock(side_effect=subprocess.TimeoutExpired('systemctl', 5)), False),
+])
+def test_request_watched(run, expected):
+    """A request is watched only when systemctl reports its path unit active."""
+    with patch('wazuh.core.cluster.utils.subprocess.run', run):
+        assert utils._request_watched('restart') is expected
+
+    assert run.call_args.args[0] == ['/usr/bin/systemctl', 'is-active', 'wazuh-manager-service-control-restart.path']
+
+
+@pytest.fixture
+def request_dir(service_control, tmp_path):
+    """Create the service-control request directory under the stand-in installation directory."""
+    path = tmp_path / 'var' / 'service-control'
+    path.mkdir(mode=0o700)
+    return path
+
+
+@pytest.mark.parametrize('function, action, message', [
+    (utils.manager_restart, 'restart', 'Restart request sent'),
+    (utils.manager_reload, 'reload', 'Reload request sent'),
+])
+@pytest.mark.parametrize('no_new_privs, helper_mode', [(True, 0o4755), (False, 0o750)])
+def test_manager_restart_reload_systemd_request(service_control, request_dir, caplog, function, action, message,
+                                                no_new_privs, helper_mode):
+    """When the helper cannot gain root (NoNewPrivileges, or no set-user-ID bit), the fallback leaves an empty
+    request file for the path unit and runs no helper."""
+    service_control(HELPER_ACCEPT.format(after='exit 0')).chmod(helper_mode)
+    request = request_dir / action
+
+    with patch('wazuh.core.cluster.utils._no_new_privs', return_value=no_new_privs), \
+            patch('wazuh.core.cluster.utils._request_watched', return_value=True) as watched, \
+            patch('wazuh.core.cluster.utils.os.posix_spawn') as spawn, \
+            caplog.at_level(logging.INFO, logger='wazuh'):
+        assert WazuhResult({'message': message}) == function()
+
+    watched.assert_called_once_with(action)
+    spawn.assert_not_called()
+    assert request.read_bytes() == b''
+    assert f'Manager {action} requested from systemd ({request})' in caplog.text
+
+
+def test_manager_restart_systemd_request_not_watched(request_dir):
+    """A request whose path unit is not active (the manager started without systemd) is a 1903 internal error."""
+    with patch('wazuh.core.cluster.utils._no_new_privs', return_value=True), \
+            patch('wazuh.core.cluster.utils._request_watched', return_value=False), \
+            patch('wazuh.core.cluster.utils.os.posix_spawn') as spawn, \
+            pytest.raises(WazuhInternalError, match='.* 1903 .*') as exc:
+        utils.manager_restart()
+
+    spawn.assert_not_called()
+    assert not (request_dir / 'restart').exists()
+    assert 'wazuh-manager-service-control-restart.path is not active' in exc.value.message
+
+
+def test_manager_restart_reload_systemd_request_fails(request_dir, tmp_path):
+    """A request that cannot be written is a 1903 internal error; a symbolic link in its place is not followed."""
+    target = tmp_path / 'target'
+    request = request_dir / 'restart'
+    request.symlink_to(target)
+
+    with patch('wazuh.core.cluster.utils._no_new_privs', return_value=True), \
+            patch('wazuh.core.cluster.utils._request_watched', return_value=True), \
+            patch('wazuh.core.cluster.utils.os.posix_spawn') as spawn, \
+            pytest.raises(WazuhInternalError, match='.* 1903 .*') as exc:
+        utils.manager_restart()
+
+    spawn.assert_not_called()
+    assert not target.exists()
+    assert str(request) in exc.value.message
+
+
+@pytest.mark.parametrize('reader', [False, True])
+def test_manager_restart_reload_systemd_request_fifo(request_dir, reader):
+    """A FIFO in place of the request never blocks: without a reader the open fails, with one it is not regular."""
+    request = request_dir / 'reload'
+    os.mkfifo(request)
+    reader_fd = os.open(request, os.O_RDONLY | os.O_NONBLOCK) if reader else None
+
+    try:
+        with patch('wazuh.core.cluster.utils._no_new_privs', return_value=True), \
+                patch('wazuh.core.cluster.utils._request_watched', return_value=True), \
+                patch('wazuh.core.cluster.utils.os.posix_spawn') as spawn, \
+                pytest.raises(WazuhInternalError, match='.* 1903 .*') as exc:
+            utils.manager_reload()
+    finally:
+        if reader_fd is not None:
+            os.close(reader_fd)
+
+    spawn.assert_not_called()
+    assert f"{request}: {'not a regular file' if reader else os.strerror(errno.ENXIO)}" in exc.value.message
 
 
 def test_get_cluster_items():
