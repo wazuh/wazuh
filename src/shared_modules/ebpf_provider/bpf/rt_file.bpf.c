@@ -74,6 +74,18 @@ statfunc __u64 rt_limit_buf(__u64 x)
     return x & (PERCPU_BUF_SIZE - 1);
 }
 
+/* The offset of the next path inside the packed record's paths[]. Two of its
+ * three RT_PATH_MAX slots are filled before the last append, so the mask is a
+ * no-op on every value that reaches it. It is there because verifiers before
+ * 5.9 track no 32-bit bounds: the caller's range check is lost when clang
+ * narrows the offset, and indexing paths[] with it is then rejected as "math
+ * between map_value pointer and register with unbounded min value". */
+statfunc __u64 rt_limit_paths(__u64 x)
+{
+    barrier_var(x);
+    return x & (2 * RT_PATH_MAX - 1);
+}
+
 /* Minimal CO-RE shadow of struct task_struct, used only to read loginuid.
  * Some vmlinux.h snapshots are generated from kernels built without
  * CONFIG_AUDIT, in which case the real task_struct has no loginuid field
@@ -1002,18 +1014,19 @@ statfunc __u32 get_mnt_ns_inum(struct task_struct* task)
  * leaves a full RT_PATH_MAX for this one. */
 statfunc __u32 append_task_cwd(struct rt_file_event_packed* evt, __u32 off, struct task_struct* task)
 {
-    if (off > 2 * RT_PATH_MAX)
+    if (off >= 2 * RT_PATH_MAX)
     {
         return off;
     }
 
-    long len = task ? get_task_cwd(&evt->paths[off], RT_PATH_MAX, task) : -1;
+    const __u64 at = rt_limit_paths(off);
+    long len = task ? get_task_cwd(&evt->paths[at], RT_PATH_MAX, task) : -1;
     if (len <= 0)
     {
-        evt->paths[off] = '\0';
+        evt->paths[at] = '\0';
         len = 1;
     }
-    return off + (__u32)len;
+    return (__u32)at + (__u32)len;
 }
 
 /* Called only for events cgroup_wanted() let through, with the id it read. */
@@ -1130,6 +1143,13 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
     off = append_task_cwd(evt, off, want_proc_context ? parent_task : NULL);
 
     __u64 size = RT_PACKED_HEAD_SIZE + off;
+
+    /* off is 32 bits wide, so clang keeps the sum in a subregister and widens
+     * it again at the call. Verifiers before 5.9 track no 32-bit bounds, so the
+     * range the check below establishes is lost on the way and the helper's
+     * size argument arrives unbounded ("R3 unbounded memory access"). The
+     * barrier pins the value in a 64-bit register, where the bound survives. */
+    barrier_var(size);
     if (size > sizeof(*evt) || bpf_ringbuf_output(&rb, evt, size, 0))
     {
         /* The ring was full. take_drop_counter() above already folded the
