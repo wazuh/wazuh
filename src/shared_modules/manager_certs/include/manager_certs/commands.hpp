@@ -643,6 +643,28 @@ namespace manager_certs
     int runRevoke(const RevokeRequest& request, std::ostream& out, std::ostream& err);
 
     /**
+     * @brief `import-crl <file>`: merge CRLs signed elsewhere -- another node, or a PKI off this
+     *        host -- into crl.pem, by the same rules `--from-master` merges the master's.
+     *
+     * Runs on any node; the effective-UID guard is the caller's (main.cpp). Every `X509 CRL` block of
+     * @p input is judged before anything is opened or locked, and one refused CRL refuses the whole
+     * file (1). Then, under prepareWrite()'s lock (its failures: 2), the CRLs no CA of the bundle
+     * signed are ignored (1 when none is left) and mergeCrls() decides, with its exit code. The CRLs
+     * of an issuer must be cumulative. Diagnostics go to @p err prefixed
+     * "wazuh-manager-certs: import-crl: ", result lines to @p out.
+     *
+     * @param crl          `ca/` and the seam of its one try-lock, as for `--from-master`.
+     * @param input        The file's bytes, already read by main.cpp (at most 1 MiB).
+     * @param inputDisplay The file's path, for messages.
+     */
+    int runImportCrl(WriteRequest request,
+                     const FromMasterCrlRequest& crl,
+                     const std::string& input,
+                     const std::string& inputDisplay,
+                     std::ostream& out,
+                     std::ostream& err);
+
+    /**
      * @brief The CRL section of `inspect`, printed after runInspect(); it never changes the exit code.
      *
      * Reads @p crlPath itself (O_RDONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC, regular, at most

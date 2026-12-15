@@ -1905,3 +1905,27 @@ TEST(Revoke, NeverWritesKeyMaterial)
     EXPECT_FALSE(crl.empty());
     EXPECT_FALSE(contains(crl, "PRIVATE KEY"));
 }
+
+// ============================================================ after an import-crl ===
+
+TEST(Revoke, KeepsTheSerialsOfAnImportedCrl)
+{
+    SKIP_UNLESS_ROOT();
+    RevokeFixture fx;
+    TestClock clock = clockAtNow();
+
+    // crl.pem holds a CRL of this node's CA that `import-crl` took from elsewhere: {0A}, number 5.
+    std::vector<ca_bundle::X509CrlPtr> imported;
+    imported.push_back(pki::makeCrlOf(fx.ca.get(), fx.caKey.get(), {"10"}, "5"));
+    fx.writeCrls(imported);
+    const auto leaf = fx.leaf("4096");
+
+    const auto run = revoke(fx.request(clock, pki::pemOfCertificate(leaf.get())));
+
+    expectRevokedAt(fx, run, leaf.get(), clock, 5, "after import");
+    const auto file = fx.readCrls();
+    const X509_CRL* crl = crlOf(file, fx.ca.get());
+    ASSERT_NE(crl, nullptr);
+    EXPECT_TRUE(lists(crl, "0A")) << "the imported serial was lost";
+    EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(leaf.get())));
+}

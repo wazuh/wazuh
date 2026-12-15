@@ -763,5 +763,201 @@ else
     fi
 fi
 
+# ------------------------------------------------------------------------------ import-crl -----
+# What only the compiled binary shows about `import-crl`: its usage line and arity, that a CRL made
+# by `openssl ca` with an AKI and a CRL number imports (and the factory v1 one does not) into a tree
+# whose ca/ holds no key, the bounded input read, that a worker imports (no worker guard) and that
+# it refuses to run without root.
+
+rc=$(run "$CLI" --help)
+if [ "$rc" = 0 ] && grep -q -F 'import-crl <file>' "$TMP/out"; then
+    pass cli_help_lists_import_crl
+else
+    fail cli_help_lists_import_crl "exit $rc; out='$(cat "$TMP/out")'"
+fi
+
+import_arity_failures=""
+rc=$(run "$CLI" -f "$CONFIG_VALID" import-crl)
+if [ "$rc" != 1 ] || ! grep -q -F "'import-crl' takes exactly one argument: the file to import" "$TMP/err"; then
+    import_arity_failures="$import_arity_failures none(exit=$rc)"
+fi
+rc=$(run "$CLI" -f "$CONFIG_VALID" import-crl "$PKI/ca-cert.pem" "$PKI/leaf-cert.pem")
+if [ "$rc" != 1 ] || ! grep -q -F "'import-crl' takes exactly one argument: the file to import" "$TMP/err"; then
+    import_arity_failures="$import_arity_failures two(exit=$rc)"
+fi
+if [ -z "$import_arity_failures" ]; then
+    pass cli_import_crl_takes_exactly_one_argument
+else
+    fail cli_import_crl_takes_exactly_one_argument "failed:$import_arity_failures; err='$(cat "$TMP/err")'"
+fi
+
+if [ "$(id -u)" != 0 ]; then
+    skip cli_import_crl_cases "import-crl must run as root (euid 0); nothing here can exercise it"
+else
+    # A PKI off this host: an `openssl ca` database outside the tree; the tree's ca/ is root's 0700
+    # and empty, so nothing on this node could sign a CRL.
+    IC="$TMP/import"
+    IC_PKI="$IC/pki"
+    IC_ETC="$IC/etc"
+    IC_CA="$IC_ETC/ca"
+    IC_CERTS="$IC_ETC/certs"
+    IC_BUNDLE="$IC_CERTS/ca-bundle.pem"
+    IC_CRL="$IC_CERTS/crl.pem"
+    IC_CONF="$IC_ETC/wazuh-manager.conf"
+    IC_WORKER_CONF="$IC_ETC/worker.conf"
+    require mkdir -p "$IC_PKI/newcerts" "$IC_CA" "$IC_CERTS"
+    require chmod 0700 "$IC_CA"
+    require touch "$IC_PKI/index.txt"
+    printf '1000\n' > "$IC_PKI/crlnumber"
+    require openssl ecparam -name prime256v1 -genkey -noout -out "$IC_PKI/ca-key.pem"
+    require openssl req -new -x509 -key "$IC_PKI/ca-key.pem" -days 400 -sha256 \
+        -subj "/CN=manager-certs-cli-import-ca" \
+        -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+        -addext "subjectKeyIdentifier=hash" \
+        -out "$IC_PKI/ca.pem"
+    # $1 = config path, $2 = "yes" to configure a crlnumber file (the factory openssl.cnf has none).
+    write_ca_config() {
+        {
+            printf '[ ca ]\ndefault_ca = ext_ca\n\n[ ext_ca ]\n'
+            printf 'database = %s\nnew_certs_dir = %s\n' "$IC_PKI/index.txt" "$IC_PKI/newcerts"
+            printf 'certificate = %s\nprivate_key = %s\n' "$IC_PKI/ca.pem" "$IC_PKI/ca-key.pem"
+            if [ "$2" = yes ]; then
+                printf 'crlnumber = %s\n' "$IC_PKI/crlnumber"
+            fi
+            printf 'default_md = sha256\ndefault_days = 90\ndefault_crl_days = 30\npolicy = policy_any\n\n'
+            printf '[ policy_any ]\ncommonName = supplied\n\n'
+            printf '[ crl_ext ]\nauthorityKeyIdentifier = keyid:always\n'
+        } > "$1"
+    }
+    write_ca_config "$IC_PKI/ca.cnf" yes
+    write_ca_config "$IC_PKI/ca-factory.cnf" no
+    printf 'basicConstraints=CA:FALSE\nauthorityKeyIdentifier=keyid:always\n' > "$IC_PKI/leaf.ext"
+    for ic_leaf in leaf leaf2; do
+        require openssl ecparam -name prime256v1 -genkey -noout -out "$IC_PKI/$ic_leaf-key.pem"
+        require openssl req -new -key "$IC_PKI/$ic_leaf-key.pem" -subj "/CN=manager-certs-cli-import-$ic_leaf" \
+            -out "$IC_PKI/$ic_leaf.csr"
+        require openssl x509 -req -in "$IC_PKI/$ic_leaf.csr" -CA "$IC_PKI/ca.pem" -CAkey "$IC_PKI/ca-key.pem" \
+            -CAserial "$IC_PKI/ca.srl" -CAcreateserial -days 90 -sha256 -extfile "$IC_PKI/leaf.ext" \
+            -out "$IC_PKI/$ic_leaf.pem"
+    done
+    require openssl ca -config "$IC_PKI/ca.cnf" -revoke "$IC_PKI/leaf.pem"
+    require openssl ca -config "$IC_PKI/ca.cnf" -gencrl -crlexts crl_ext -out "$IC_PKI/good.crl"
+    require openssl ca -config "$IC_PKI/ca-factory.cnf" -gencrl -out "$IC_PKI/factory.crl"
+    if ! openssl crl -in "$IC_PKI/factory.crl" -noout -text 2> /dev/null | grep -q "Version 1 (0x0)"; then
+        echo "fixture setup failed: openssl ca -gencrl did not produce a version 1 CRL" >&2
+        exit 2
+    fi
+    IC_SERIAL=$(openssl x509 -in "$IC_PKI/leaf.pem" -noout -serial | sed 's/^serial=//')
+    IC_SERIAL2=$(openssl x509 -in "$IC_PKI/leaf2.pem" -noout -serial | sed 's/^serial=//')
+    require cp "$IC_PKI/ca.pem" "$IC_BUNDLE"
+    require chown 0:12345 "$IC_CERTS" "$IC_BUNDLE"
+    require chmod 0750 "$IC_CERTS"
+    require chmod 0640 "$IC_BUNDLE"
+    write_config "$IC_CONF" "$IC_PKI/leaf.pem" "$IC_BUNDLE"
+    cat > "$IC_WORKER_CONF" << CONF
+<wazuh_config>
+  <remote>
+    <https>
+      <certificate>$IC_PKI/leaf.pem</certificate>
+      <key>$IC_PKI/leaf-key.pem</key>
+      <ca_certificate>$IC_BUNDLE</ca_certificate>
+    </https>
+  </remote>
+  <cluster>
+    <node_type>worker</node_type>
+    <key>0123456789abcdef0123456789abcdef</key>
+  </cluster>
+  <indexer>
+    <hosts>
+      <host>https://127.0.0.1:9200</host>
+    </hosts>
+  </indexer>
+</wazuh_config>
+CONF
+
+    # --- the CRL `openssl ca -gencrl -crlexts` writes: imported, listed, verified by openssl --------
+    rc=$(run "$CLI" -f "$IC_CONF" import-crl "$IC_PKI/good.crl")
+    ic_out=$(cat "$TMP/out")
+    ic_err=$(cat "$TMP/err")
+    rc_inspect=$(run "$CLI" -f "$IC_CONF" inspect)
+    ic_verify=1
+    openssl crl -in "$IC_CRL" -CAfile "$IC_PKI/ca.pem" -verify -noout > "$TMP/crl-verify.log" 2>&1 \
+        && grep -q "verify OK" "$TMP/crl-verify.log" && ic_verify=0
+    ic_keys=$(find "$IC_CA" -type f | wc -l)
+    if [ "$rc" = 0 ] && printf '%s\n' "$ic_out" | grep -q -F "imported 1 CRL(s) from $IC_PKI/good.crl" \
+        && [ "$rc_inspect" = 0 ] && grep -qxF "crl revoked serial: $IC_SERIAL" "$TMP/out" \
+        && [ "$ic_verify" = 0 ] && [ "$ic_keys" = 0 ]; then
+        pass cli_import_crl_imports_an_openssl_crl
+    else
+        fail cli_import_crl_imports_an_openssl_crl \
+            "exit $rc; out='$ic_out' err='$ic_err' inspect=$rc_inspect serial=$IC_SERIAL verify=$ic_verify ($(cat "$TMP/crl-verify.log")) files_in_ca=$ic_keys"
+    fi
+
+    # --- the factory CRL (version 1: no AKI, no CRL number): refused, crl.pem byte for byte ---------
+    cp "$IC_CRL" "$IC/crl-before.pem" 2> /dev/null
+    rc=$(run "$CLI" -f "$IC_CONF" import-crl "$IC_PKI/factory.crl")
+    if [ "$rc" = 1 ] && grep -q -F "has no authority key identifier (a version 1 CRL has none)" "$TMP/err" \
+        && cmp -s "$IC/crl-before.pem" "$IC_CRL"; then
+        pass cli_import_crl_refuses_a_factory_openssl_crl
+    else
+        fail cli_import_crl_refuses_a_factory_openssl_crl "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+    fi
+
+    # --- an input that cannot be read: exit 2, nothing written ------------------------------------
+    head -c 1048577 /dev/zero | tr '\0' 'A' > "$IC/too-large.pem"
+    import_input_failures=""
+    for ic_input in "$IC/does-not-exist.pem" "$IC/too-large.pem"; do
+        rc=$(run "$CLI" -f "$IC_CONF" import-crl "$ic_input")
+        if [ "$rc" != 2 ] || ! grep -q -F "input file" "$TMP/err" || ! cmp -s "$IC/crl-before.pem" "$IC_CRL"; then
+            import_input_failures="$import_input_failures $(basename "$ic_input")(exit=$rc err='$(cat "$TMP/err")')"
+        fi
+    done
+    if [ -z "$import_input_failures" ]; then
+        pass cli_import_crl_unreadable_input_exits_two
+    else
+        fail cli_import_crl_unreadable_input_exits_two "failed:$import_input_failures"
+    fi
+
+    # --- a worker imports too: the bundle writers' worker guard does not apply ---------------------
+    require openssl ca -config "$IC_PKI/ca.cnf" -revoke "$IC_PKI/leaf2.pem"
+    require openssl ca -config "$IC_PKI/ca.cnf" -gencrl -crlexts crl_ext -out "$IC_PKI/good2.crl"
+    rc=$(run "$CLI" -f "$IC_WORKER_CONF" import-crl "$IC_PKI/good2.crl")
+    ic_listed=no
+    openssl crl -in "$IC_CRL" -noout -text 2> /dev/null | grep -q -F "Serial Number: $IC_SERIAL2" && ic_listed=yes
+    if [ "$rc" = 0 ] && grep -q -F "imported 1 CRL(s) from $IC_PKI/good2.crl" "$TMP/out" && [ "$ic_listed" = yes ]; then
+        pass cli_import_crl_on_a_worker_imports
+    else
+        fail cli_import_crl_on_a_worker_imports \
+            "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' listed=$ic_listed"
+    fi
+
+    # --- not root: exit 2 before anything is created ----------------------------------------------
+    if ! command -v setpriv > /dev/null 2>&1; then
+        fail cli_import_crl_as_non_root_refuses "setpriv(1) is not available"
+    else
+        NI=$(mktemp -d /tmp/manager_certs_cli_import_nonroot.XXXXXX) || exit 2
+        trap 'rm -rf "$TMP" "${NR:-}" "$NI"' EXIT INT TERM
+        require chmod 0755 "$NI"
+        require mkdir -p "$NI/ca" "$NI/certs"
+        require chmod 0700 "$NI/ca"
+        require cp "$IC_BUNDLE" "$NI/certs/ca-bundle.pem"
+        require cp "$IC_PKI/leaf.pem" "$NI/leaf.pem"
+        require cp "$IC_PKI/good.crl" "$NI/good.crl"
+        require chmod 0755 "$NI/certs"
+        require chmod 0644 "$NI/certs/ca-bundle.pem" "$NI/leaf.pem" "$NI/good.crl"
+        write_config "$NI/wazuh-manager.conf" "$NI/leaf.pem" "$NI/certs/ca-bundle.pem"
+        require chmod 0644 "$NI/wazuh-manager.conf"
+        rc=$(run setpriv --reuid 65534 --regid 65534 --clear-groups "$CLI" -f "$NI/wazuh-manager.conf" import-crl "$NI/good.crl")
+        if [ "$rc" = 2 ] && grep -q -F "import-crl: must run as root (euid 0)" "$TMP/err" \
+            && [ ! -e "$NI/certs/crl.pem" ] && [ ! -e "$NI/certs/ca-bundle.pem.lock" ]; then
+            pass cli_import_crl_as_non_root_refuses
+        else
+            fail cli_import_crl_as_non_root_refuses \
+                "exit $rc; err='$(cat "$TMP/err")' crl_exists=$([ -e "$NI/certs/crl.pem" ] && echo YES || echo no) lock_exists=$([ -e "$NI/certs/ca-bundle.pem.lock" ] && echo YES || echo no)"
+        fi
+        rm -rf "$NI"
+    fi
+fi
+
 echo "manager_certs_cli_test: $((TOTAL - FAILS))/$TOTAL passed"
 [ "$FAILS" = 0 ]

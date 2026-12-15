@@ -33,6 +33,7 @@ add_library(manager_certs_core STATIC
   src/commands/revoke.cpp
   src/commands/crlFile.cpp
   src/commands/fromMasterCrl.cpp
+  src/commands/importCrl.cpp
   src/commands/fromMaster.cpp)
 
 target_include_directories(manager_certs_core

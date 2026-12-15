@@ -41,13 +41,17 @@
 #include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/objects.h>
+#include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -1635,4 +1639,1369 @@ TEST(FromMasterCrl, RaceAtPublishIsRetryable)
     EXPECT_TRUE(contains(run.err, kPrefix)) << run.err;
     EXPECT_EQ(readFile(fx.crlPath), planted);
     EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+}
+
+// ============================================================================ import-crl ===
+//
+// runImportCrl() over the same layout: the file's bytes are handed in (main.cpp reads them), the
+// CRL variants a PKI off this host can produce are built here, and the oracle is the contract of
+// `import-crl` (situation -> exit -> exact text). Every refusal also proves crl.pem is untouched
+// and no temporary is left beside it; a refusal of the file's profile proves nothing was locked.
+
+namespace
+{
+    constexpr const char* kImportPrefix = "wazuh-manager-certs: import-crl: ";
+    constexpr const char* kImportWarningPrefix = "wazuh-manager-certs: import-crl: warning: ";
+    constexpr const char* kImportHostileTail =
+        "; refusing to overwrite existing revocations; restore it from a backup, "
+        "or move it aside, import or revoke again what it held and repeat "
+        "import-crl";
+    constexpr const char* kCumulativeTail =
+        "; import a CRL that also lists the serials only this node has (CRLs must be cumulative)";
+    constexpr const char* kUnknownOid = "1.3.6.1.4.1.32473.77.1";
+
+    /// The path `import-crl` was given, as it appears in every message.
+    std::string inputDisplayOf(const CrlFixture& fx)
+    {
+        return (fx.dir.path() / "incoming-crl.pem").string();
+    }
+
+    std::string lockPathOf(const CrlFixture& fx)
+    {
+        return fx.bundlePath.string() + ".lock";
+    }
+
+    struct ImportOptions
+    {
+        LockIo bundleLockIo {};
+        LockIo crlLockIo {};
+        IoPort io {};
+    };
+
+    PullRun
+    importCrl(const CrlFixture& fx, TestClock& clock, const std::string& input, const ImportOptions& options = {})
+    {
+        WriteRequest request;
+        request.command = "import-crl";
+        request.bundlePath = fx.bundlePath;
+        request.writtenBy = "manager_certs_utest";
+        request.time = sourceFor(clock);
+        request.io = options.io;
+        request.lockIo = options.bundleLockIo;
+
+        FromMasterCrlRequest crl;
+        crl.caDirectory = fx.caDirectory;
+        crl.lockIo = options.crlLockIo;
+
+        std::ostringstream out;
+        std::ostringstream err;
+        PullRun run;
+        run.exitCode = manager_certs::runImportCrl(std::move(request), crl, input, inputDisplayOf(fx), out, err);
+        run.out = out.str();
+        run.err = err.str();
+        return run;
+    }
+
+    std::string importedFileLine(const CrlFixture& fx, int taken, const std::string& digest)
+    {
+        return "imported " + std::to_string(taken) + " CRL(s) from " + inputDisplayOf(fx) + "; CRL digest " + digest;
+    }
+
+    std::string pemOfCrl(const X509_CRL* crl)
+    {
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio {BIO_new(BIO_s_mem()), &BIO_free};
+        if (!bio || PEM_write_bio_X509_CRL(bio.get(), const_cast<X509_CRL*>(crl)) != 1)
+        {
+            throw std::runtime_error("cannot write a test CRL as PEM");
+        }
+        char* data = nullptr;
+        const long size = BIO_get_mem_data(bio.get(), &data);
+        return std::string(data, static_cast<std::size_t>(size));
+    }
+
+    /// What `openssl crl -text` prints for @p crl (without the PEM block).
+    std::string textOfCrl(const X509_CRL* crl)
+    {
+        std::unique_ptr<BIO, decltype(&BIO_free)> bio {BIO_new(BIO_s_mem()), &BIO_free};
+        if (!bio || X509_CRL_print(bio.get(), const_cast<X509_CRL*>(crl)) != 1)
+        {
+            throw std::runtime_error("cannot print a test CRL");
+        }
+        char* data = nullptr;
+        const long size = BIO_get_mem_data(bio.get(), &data);
+        return std::string(data, static_cast<std::size_t>(size));
+    }
+
+    /// The name the contract prints for an extension: OBJ_obj2txt(..., 0).
+    std::string extensionNameOf(const ASN1_OBJECT* object)
+    {
+        char buffer[128] {};
+        if (OBJ_obj2txt(buffer, sizeof(buffer), object, 0) <= 0)
+        {
+            throw std::runtime_error("cannot name a test extension");
+        }
+        return buffer;
+    }
+
+    std::string extensionNameOf(int nid)
+    {
+        return extensionNameOf(OBJ_nid2obj(nid));
+    }
+
+    std::string unknownExtensionName()
+    {
+        std::unique_ptr<ASN1_OBJECT, decltype(&ASN1_OBJECT_free)> object {OBJ_txt2obj(kUnknownOid, 1),
+                                                                          &ASN1_OBJECT_free};
+        if (!object)
+        {
+            throw std::runtime_error("cannot build the unknown test OID");
+        }
+        return extensionNameOf(object.get());
+    }
+
+    /// "CRL #<n> of <file> (issuer <DN>)": the head of every profile refusal.
+    std::string profileHead(const CrlFixture& fx, int index, const X509* issuer)
+    {
+        return std::string {kImportPrefix} + "CRL #" + std::to_string(index) + " of " + inputDisplayOf(fx) +
+               " (issuer " + onelineOf(X509_get_subject_name(issuer)) + ")";
+    }
+
+    std::string extensionRefusal(const CrlFixture& fx, int index, const X509* issuer, const std::string& name)
+    {
+        return profileHead(fx, index, issuer) + " carries the extension " + name +
+               "; critical extensions and delta, partitioned and indirect CRLs are not supported";
+    }
+
+    // ------------------------------------------------------------------ CRL variants ---
+
+    enum class Aki
+    {
+        keyId,
+        none,
+        withoutKeyId
+    };
+
+    /// Every knob of a CRL a PKI off this host might issue; testRevokePki.hpp's makeCrl() only
+    /// builds the well-formed v2 shape.
+    struct CrlShape
+    {
+        const X509* issuer {nullptr}; ///< Its subject is the CRL's issuer, its keyIdOf() the AKI.
+        EVP_PKEY* signer {nullptr};
+        long version {1}; ///< 0: v1 (no extensions at all), 1: v2.
+        Aki aki {Aki::keyId};
+        std::vector<std::string> serials;
+        std::optional<std::string> number {"5"};
+        std::time_t lastUpdate {0};
+        std::optional<std::time_t> nextUpdate;
+        std::function<void(X509_CRL*)> extend {}; ///< Runs after the entries, before signing.
+    };
+
+    CrlShape shapeOf(const X509* issuer, EVP_PKEY* signer, std::vector<std::string> serials, std::time_t now)
+    {
+        CrlShape shape;
+        shape.issuer = issuer;
+        shape.signer = signer;
+        shape.serials = std::move(serials);
+        shape.lastUpdate = now - 3600;
+        shape.nextUpdate = now + pki::kDay;
+        return shape;
+    }
+
+    ca_bundle::X509CrlPtr buildCrl(const CrlShape& shape)
+    {
+        ca_bundle::X509CrlPtr crl {X509_CRL_new()};
+        if (!crl || X509_CRL_set_version(crl.get(), shape.version) != 1 ||
+            X509_CRL_set_issuer_name(crl.get(), X509_get_subject_name(shape.issuer)) != 1)
+        {
+            throw std::runtime_error("cannot start a test CRL");
+        }
+        std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> lastUpdate {ASN1_TIME_set(nullptr, shape.lastUpdate),
+                                                                          &ASN1_TIME_free};
+        if (!lastUpdate || X509_CRL_set1_lastUpdate(crl.get(), lastUpdate.get()) != 1)
+        {
+            throw std::runtime_error("cannot set a test CRL's thisUpdate");
+        }
+        if (shape.nextUpdate.has_value())
+        {
+            std::unique_ptr<ASN1_TIME, decltype(&ASN1_TIME_free)> nextUpdate {ASN1_TIME_set(nullptr, *shape.nextUpdate),
+                                                                              &ASN1_TIME_free};
+            if (!nextUpdate || X509_CRL_set1_nextUpdate(crl.get(), nextUpdate.get()) != 1)
+            {
+                throw std::runtime_error("cannot set a test CRL's nextUpdate");
+            }
+        }
+        for (const auto& serial : shape.serials)
+        {
+            const auto integer = pki::asn1IntegerOfDecimal(serial);
+            X509_REVOKED* revoked = X509_REVOKED_new();
+            if (revoked == nullptr || X509_REVOKED_set_serialNumber(revoked, integer.get()) != 1 ||
+                X509_REVOKED_set_revocationDate(revoked, lastUpdate.get()) != 1 ||
+                X509_CRL_add0_revoked(crl.get(), revoked) != 1)
+            {
+                X509_REVOKED_free(revoked);
+                throw std::runtime_error("cannot add a revoked serial to a test CRL");
+            }
+        }
+        if (shape.version >= 1)
+        {
+            if (shape.aki != Aki::none)
+            {
+                std::unique_ptr<AUTHORITY_KEYID, decltype(&AUTHORITY_KEYID_free)> aki {AUTHORITY_KEYID_new(),
+                                                                                       &AUTHORITY_KEYID_free};
+                if (!aki)
+                {
+                    throw std::runtime_error("cannot allocate a test AKI");
+                }
+                if (shape.aki == Aki::keyId)
+                {
+                    const std::string keyId = ca_bundle::keyIdOf(shape.issuer);
+                    if (keyId.empty() || (aki->keyid = ASN1_OCTET_STRING_new()) == nullptr ||
+                        ASN1_OCTET_STRING_set(aki->keyid,
+                                              reinterpret_cast<const unsigned char*>(keyId.data()),
+                                              static_cast<int>(keyId.size())) != 1)
+                    {
+                        throw std::runtime_error("cannot set a test AKI key id");
+                    }
+                }
+                else
+                {
+                    // Issuer name and serial only: an AKI that names the CA without a key id.
+                    aki->serial = pki::asn1IntegerOfDecimal("1").release();
+                    aki->issuer = GENERAL_NAMES_new();
+                    GENERAL_NAME* name = GENERAL_NAME_new();
+                    X509_NAME* directory = X509_NAME_dup(X509_get_subject_name(shape.issuer));
+                    if (aki->issuer == nullptr || name == nullptr || directory == nullptr)
+                    {
+                        GENERAL_NAME_free(name);
+                        X509_NAME_free(directory);
+                        throw std::runtime_error("cannot build a test AKI without key id");
+                    }
+                    GENERAL_NAME_set0_value(name, GEN_DIRNAME, directory);
+                    if (sk_GENERAL_NAME_push(aki->issuer, name) <= 0)
+                    {
+                        GENERAL_NAME_free(name);
+                        throw std::runtime_error("cannot build a test AKI without key id");
+                    }
+                }
+                if (X509_CRL_add1_ext_i2d(crl.get(), NID_authority_key_identifier, aki.get(), 0, X509V3_ADD_DEFAULT) !=
+                    1)
+                {
+                    throw std::runtime_error("cannot add a test AKI");
+                }
+            }
+            if (shape.number.has_value())
+            {
+                const auto number = pki::asn1IntegerOfDecimal(*shape.number);
+                if (X509_CRL_add1_ext_i2d(crl.get(), NID_crl_number, number.get(), 0, X509V3_ADD_DEFAULT) != 1)
+                {
+                    throw std::runtime_error("cannot add a test CRL number");
+                }
+            }
+        }
+        if (shape.extend)
+        {
+            shape.extend(crl.get());
+        }
+        if (X509_CRL_sign(crl.get(), shape.signer, pki::digestFor(shape.signer)) <= 0)
+        {
+            throw std::runtime_error("cannot sign a test CRL");
+        }
+        return crl;
+    }
+
+    using ExtensionPtr = std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)>;
+
+    /// An extension from its configuration string (as in openssl.cnf), e.g. "critical,onlyuser:TRUE".
+    ExtensionPtr configuredExtension(int nid, const char* value)
+    {
+        X509V3_CTX ctx;
+        X509V3_set_ctx_nodb(&ctx);
+        X509V3_set_ctx(&ctx, nullptr, nullptr, nullptr, nullptr, 0);
+        ExtensionPtr extension {X509V3_EXT_conf_nid(nullptr, &ctx, nid, const_cast<char*>(value)),
+                                &X509_EXTENSION_free};
+        if (!extension)
+        {
+            throw std::runtime_error(std::string {"cannot build a test extension: "} + value);
+        }
+        return extension;
+    }
+
+    /// An extension of an OID nobody knows, holding an ASN.1 NULL.
+    ExtensionPtr unknownExtension(bool critical)
+    {
+        std::unique_ptr<ASN1_OBJECT, decltype(&ASN1_OBJECT_free)> object {OBJ_txt2obj(kUnknownOid, 1),
+                                                                          &ASN1_OBJECT_free};
+        std::unique_ptr<ASN1_OCTET_STRING, decltype(&ASN1_OCTET_STRING_free)> value {ASN1_OCTET_STRING_new(),
+                                                                                     &ASN1_OCTET_STRING_free};
+        static const unsigned char kNull[] = {0x05, 0x00};
+        if (!object || !value || ASN1_OCTET_STRING_set(value.get(), kNull, sizeof(kNull)) != 1)
+        {
+            throw std::runtime_error("cannot build the unknown test extension");
+        }
+        ExtensionPtr extension {X509_EXTENSION_create_by_OBJ(nullptr, object.get(), critical ? 1 : 0, value.get()),
+                                &X509_EXTENSION_free};
+        if (!extension)
+        {
+            throw std::runtime_error("cannot build the unknown test extension");
+        }
+        return extension;
+    }
+
+    /// A certificateIssuer holding one dNSName.
+    ExtensionPtr certificateIssuerExtension(bool critical)
+    {
+        std::unique_ptr<GENERAL_NAMES, decltype(&GENERAL_NAMES_free)> names {GENERAL_NAMES_new(), &GENERAL_NAMES_free};
+        GENERAL_NAME* name = GENERAL_NAME_new();
+        ASN1_IA5STRING* dns = ASN1_IA5STRING_new();
+        if (!names || name == nullptr || dns == nullptr || ASN1_STRING_set(dns, "issuer.example", -1) != 1)
+        {
+            GENERAL_NAME_free(name);
+            ASN1_IA5STRING_free(dns);
+            throw std::runtime_error("cannot build a test certificateIssuer");
+        }
+        GENERAL_NAME_set0_value(name, GEN_DNS, dns);
+        if (sk_GENERAL_NAME_push(names.get(), name) <= 0)
+        {
+            GENERAL_NAME_free(name);
+            throw std::runtime_error("cannot build a test certificateIssuer");
+        }
+        ExtensionPtr extension {X509V3_EXT_i2d(NID_certificate_issuer, critical ? 1 : 0, names.get()),
+                                &X509_EXTENSION_free};
+        if (!extension)
+        {
+            throw std::runtime_error("cannot build a test certificateIssuer");
+        }
+        return extension;
+    }
+
+    /// A deltaCRLIndicator naming base CRL number 4.
+    ExtensionPtr deltaExtension(bool critical)
+    {
+        const auto base = pki::asn1IntegerOfDecimal("4");
+        ExtensionPtr extension {X509V3_EXT_i2d(NID_delta_crl, critical ? 1 : 0, base.get()), &X509_EXTENSION_free};
+        if (!extension)
+        {
+            throw std::runtime_error("cannot build a test deltaCRLIndicator");
+        }
+        return extension;
+    }
+
+    ExtensionPtr reasonCodeExtension()
+    {
+        std::unique_ptr<ASN1_ENUMERATED, decltype(&ASN1_ENUMERATED_free)> reason {ASN1_ENUMERATED_new(),
+                                                                                  &ASN1_ENUMERATED_free};
+        if (!reason || ASN1_ENUMERATED_set(reason.get(), 1) != 1) // keyCompromise
+        {
+            throw std::runtime_error("cannot build a test reasonCode");
+        }
+        ExtensionPtr extension {X509V3_EXT_i2d(NID_crl_reason, 0, reason.get()), &X509_EXTENSION_free};
+        if (!extension)
+        {
+            throw std::runtime_error("cannot build a test reasonCode");
+        }
+        return extension;
+    }
+
+    void addToCrl(X509_CRL* crl, const ExtensionPtr& extension)
+    {
+        if (X509_CRL_add_ext(crl, extension.get(), -1) != 1)
+        {
+            throw std::runtime_error("cannot add an extension to a test CRL");
+        }
+    }
+
+    void addToFirstEntry(X509_CRL* crl, const ExtensionPtr& extension)
+    {
+        STACK_OF(X509_REVOKED)* entries = X509_CRL_get_REVOKED(crl);
+        if (sk_X509_REVOKED_num(entries) < 1 ||
+            X509_REVOKED_add_ext(sk_X509_REVOKED_value(entries, 0), extension.get(), -1) != 1)
+        {
+            throw std::runtime_error("cannot add an extension to a test CRL entry");
+        }
+    }
+
+    /// An intermediate CA under @p root: basicConstraints CA:TRUE, keyCertSign + cRLSign, SKI, AKI.
+    ca_bundle::X509Ptr makeIntermediate(const char* commonName, EVP_PKEY* key, const X509* root, EVP_PKEY* rootKey)
+    {
+        auto certificate = pki::detail::newCertificate(commonName, "2", -pki::kDay, 365L * pki::kDay, key, root);
+        X509V3_CTX ctx;
+        X509V3_set_ctx_nodb(&ctx);
+        X509V3_set_ctx(&ctx, const_cast<X509*>(root), certificate.get(), nullptr, nullptr, 0);
+        pki::detail::addExtension(certificate.get(), &ctx, NID_basic_constraints, "critical,CA:TRUE");
+        pki::detail::addExtension(certificate.get(), &ctx, NID_key_usage, "critical,keyCertSign,cRLSign");
+        pki::detail::addExtension(certificate.get(), &ctx, NID_subject_key_identifier, "hash");
+        pki::detail::addExtension(certificate.get(), &ctx, NID_authority_key_identifier, "keyid:always");
+        pki::detail::sign(certificate.get(), rootKey);
+        return certificate;
+    }
+
+    // ---------------------------------------------------------------------- locks ---
+
+    /// Every flock() of both seams with the path its descriptor names, in call order.
+    struct PathLockRecorder
+    {
+        std::vector<std::pair<std::string, int>> calls;
+        std::function<int(const std::string& path, int fd, int operation)> answer {};
+    };
+
+    LockIo pathRecordingLockIo(PathLockRecorder& recorder)
+    {
+        LockIo io;
+        io.flock = [&recorder](int fd, int operation)
+        {
+            std::error_code ec;
+            const auto path = std::filesystem::read_symlink("/proc/self/fd/" + std::to_string(fd), ec).string();
+            recorder.calls.emplace_back(path, operation);
+            if (recorder.answer)
+            {
+                return recorder.answer(path, fd, operation);
+            }
+            return ::flock(fd, operation);
+        };
+        return io;
+    }
+
+    ImportOptions recordedBy(PathLockRecorder& recorder)
+    {
+        ImportOptions options;
+        options.bundleLockIo = pathRecordingLockIo(recorder);
+        options.crlLockIo = pathRecordingLockIo(recorder);
+        return options;
+    }
+
+    /// A refusal of the file itself: exit 1, the text, nothing locked, no lock file, crl.pem as it was.
+    void expectRefusedBeforeLocking(const CrlFixture& fx,
+                                    const PullRun& run,
+                                    const PathLockRecorder& locks,
+                                    const FileState& before,
+                                    const std::string& text,
+                                    const std::string& label)
+    {
+        EXPECT_EQ(run.exitCode, 1) << label << ": " << run.err;
+        EXPECT_TRUE(contains(run.err, text)) << label << ": expected '" << text << "' in: " << run.err;
+        EXPECT_TRUE(locks.calls.empty()) << label << ": " << locks.calls.size() << " flock call(s)";
+        EXPECT_FALSE(std::filesystem::exists(lockPathOf(fx))) << label << ": <bundle>.lock was created";
+        EXPECT_TRUE(stateOf(fx.crlPath) == before) << label;
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u) << label;
+        EXPECT_FALSE(contains(run.out, "imported")) << label << ": " << run.out;
+    }
+
+    std::vector<std::string> serials(std::size_t count, std::size_t base)
+    {
+        std::vector<std::string> values;
+        for (std::size_t index = 0; index < count; ++index)
+        {
+            values.push_back(std::to_string(base + index));
+        }
+        return values;
+    }
+
+    bool listsSerial(const X509_CRL* crl, const std::string& serialHex)
+    {
+        for (const auto& serial : ca_bundle::revokedSerialsOf(crl))
+        {
+            if (serial == serialHex)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+} // namespace
+
+// ============================================================ import-crl: the file itself ===
+
+TEST(ImportCrl, NoCrlInTheFileRefuses)
+{
+    SKIP_UNLESS_ROOT();
+
+    const auto keyOfB = pki::makeKey();
+    const auto caB = pki::makeCa("import-crl-der-ca", keyOfB.get());
+    const auto someCrl = pki::makeCrlOf(caB.get(), keyOfB.get(), {"17"}, "5");
+    struct Row
+    {
+        std::string label;
+        std::string input;
+    };
+    const std::vector<Row> rows {{"empty", ""},
+                                 {"text only", "this is not a CRL\nnor anything else\n"},
+                                 {"certificate", pki::pemOfCertificate(caB.get())},
+                                 {"raw DER", derOf(someCrl.get())}};
+    for (const auto& row : rows)
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const FileState before = stateOf(fx.crlPath);
+        PathLockRecorder locks;
+
+        const auto run = importCrl(fx, clock, row.input, recordedBy(locks));
+
+        expectRefusedBeforeLocking(fx,
+                                   run,
+                                   locks,
+                                   before,
+                                   std::string {kImportPrefix} + inputDisplayOf(fx) +
+                                       " holds no PEM CRL (an 'X509 CRL' block); convert a DER one with 'openssl "
+                                       "crl -inform DER'",
+                                   row.label);
+    }
+}
+
+TEST(ImportCrl, UndecodableBlockRefuses)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto good = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"});
+    const std::string input =
+        pemOfCrl(good.get()) + "-----BEGIN X509 CRL-----\nnot base64 at all !!\n-----END X509 CRL-----\n";
+    const FileState before = stateOf(fx.crlPath);
+    PathLockRecorder locks;
+
+    const auto run = importCrl(fx, clock, input, recordedBy(locks));
+
+    expectRefusedBeforeLocking(fx,
+                               run,
+                               locks,
+                               before,
+                               std::string {kImportPrefix} + inputDisplayOf(fx) +
+                                   ": a PEM block cannot be decoded; nothing imported",
+                               "broken second block");
+    EXPECT_FALSE(std::filesystem::exists(fx.crlPath)) << "the good CRL before the broken block was imported";
+}
+
+TEST(ImportCrl, ProfileRefusals)
+{
+    SKIP_UNLESS_ROOT();
+
+    const std::string noAki = " has no authority key identifier (a version 1 CRL has none); issue it with "
+                              "authorityKeyIdentifier and crlNumber";
+    const std::string noNumber = " has no usable CRL number (absent, negative or larger than 63 bits)";
+    const std::string negativeSerial = " lists a negative serial number";
+    const std::string largestNumber = " has the largest CRL number there is; revoke could never write a later one";
+
+    struct Row
+    {
+        std::string label;
+        std::function<void(CrlShape&)> shape;
+        bool second; ///< After a good CRL of another CA: the refusal names CRL #2.
+        std::string tail;
+    };
+    const std::vector<Row> rows {
+        {"v1 without extensions", [](CrlShape& s) { s.version = 0; }, false, noAki},
+        {"v2 without AKI", [](CrlShape& s) { s.aki = Aki::none; }, false, noAki},
+        {"AKI without keyid", [](CrlShape& s) { s.aki = Aki::withoutKeyId; }, false, noAki},
+        {"no crlNumber", [](CrlShape& s) { s.number.reset(); }, false, noNumber},
+        {"negative crlNumber", [](CrlShape& s) { s.number = "-5"; }, false, noNumber},
+        {"crlNumber 2^63", [](CrlShape& s) { s.number = "9223372036854775808"; }, false, noNumber},
+        {"crlNumber INT64_MAX", [](CrlShape& s) { s.number = "9223372036854775807"; }, false, largestNumber},
+        {"serial -01 alone", [](CrlShape& s) { s.serials = {"10", "-1", "255"}; }, false, negativeSerial},
+        {"serial -01 second", [](CrlShape& s) { s.serials = {"10", "-1", "255"}; }, true, negativeSerial},
+    };
+    for (const auto& row : rows)
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        row.shape(shape);
+        const auto bad = buildCrl(shape);
+        std::string input = pemOfCrl(bad.get());
+        if (row.second)
+        {
+            const OtherCa b {"import-crl-ca-b"};
+            input = pemOfCrl(CrlFixture::crlBy(b.ca.get(), b.key.get(), {"300"}).get()) + input;
+        }
+        const FileState before = stateOf(fx.crlPath);
+        PathLockRecorder locks;
+
+        const auto run = importCrl(fx, clock, input, recordedBy(locks));
+
+        expectRefusedBeforeLocking(
+            fx, run, locks, before, profileHead(fx, row.second ? 2 : 1, fx.ca.get()) + row.tail, row.label);
+    }
+}
+
+TEST(ImportCrl, CriticalExtensionsRefuse)
+{
+    SKIP_UNLESS_ROOT();
+
+    struct Row
+    {
+        std::string label;
+        std::function<void(X509_CRL*)> extend;
+        std::string name;
+    };
+    const std::string idp = extensionNameOf(NID_issuing_distribution_point);
+    const std::string delta = extensionNameOf(NID_delta_crl);
+    const std::string certificateIssuer = extensionNameOf(NID_certificate_issuer);
+    const std::string unknown = unknownExtensionName();
+    const std::vector<Row> rows {
+        {"critical issuingDistributionPoint",
+         [](X509_CRL* crl)
+         { addToCrl(crl, configuredExtension(NID_issuing_distribution_point, "critical,onlyuser:TRUE")); },
+         idp},
+        {"critical deltaCRLIndicator", [](X509_CRL* crl) { addToCrl(crl, deltaExtension(true)); }, delta},
+        {"entry with critical certificateIssuer",
+         [](X509_CRL* crl) { addToFirstEntry(crl, certificateIssuerExtension(true)); },
+         certificateIssuer},
+        {"issuingDistributionPoint not marked critical",
+         [](X509_CRL* crl) { addToCrl(crl, configuredExtension(NID_issuing_distribution_point, "onlyuser:TRUE")); },
+         idp},
+        {"deltaCRLIndicator not marked critical", [](X509_CRL* crl) { addToCrl(crl, deltaExtension(false)); }, delta},
+        {"entry with certificateIssuer not marked critical",
+         [](X509_CRL* crl) { addToFirstEntry(crl, certificateIssuerExtension(false)); },
+         certificateIssuer},
+        {"unknown critical extension in the CRL",
+         [](X509_CRL* crl) { addToCrl(crl, unknownExtension(true)); },
+         unknown},
+        {"unknown critical extension in an entry",
+         [](X509_CRL* crl) { addToFirstEntry(crl, unknownExtension(true)); },
+         unknown},
+    };
+    for (const auto& row : rows)
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        shape.extend = row.extend;
+        const auto bad = buildCrl(shape);
+        const FileState before = stateOf(fx.crlPath);
+        PathLockRecorder locks;
+
+        const auto run = importCrl(fx, clock, pemOfCrl(bad.get()), recordedBy(locks));
+
+        expectRefusedBeforeLocking(fx, run, locks, before, extensionRefusal(fx, 1, fx.ca.get(), row.name), row.label);
+    }
+
+    // Control: an unknown extension that is not critical, and an entry with a reasonCode, import.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        shape.extend = [](X509_CRL* crl)
+        {
+            addToCrl(crl, unknownExtension(false));
+            addToFirstEntry(crl, reasonCodeExtension());
+        };
+        const auto good = buildCrl(shape);
+
+        const auto run = importCrl(fx, clock, pemOfCrl(good.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        EXPECT_EQ(run.err, "");
+        EXPECT_EQ(readFile(fx.crlPath), fileOf({good.get()}));
+        EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({good.get()}))) << run.out;
+    }
+}
+
+TEST(ImportCrl, TwoCrlsOfOneIssuerRefuse)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto first = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"}, "5");
+    const auto second = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17", "18"}, "6");
+    const FileState before = stateOf(fx.crlPath);
+    PathLockRecorder locks;
+
+    const auto run = importCrl(fx, clock, pemOfCrl(first.get()) + pemOfCrl(second.get()), recordedBy(locks));
+
+    expectRefusedBeforeLocking(fx,
+                               run,
+                               locks,
+                               before,
+                               std::string {kImportPrefix} + inputDisplayOf(fx) + " holds two CRLs of " +
+                                   issuerTag(fx.ca.get()) + "; import one per issuer",
+                               "two CRLs of A");
+}
+
+TEST(ImportCrl, AcceptsTextAroundAndForeignBlocks)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto crl = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"4096", "255"});
+
+    // `openssl crl -text` output: the dump, then the block; a certificate block in between.
+    const std::string input = textOfCrl(crl.get()) + pki::pemOfCertificate(fx.ca.get()) + "some words in between\n" +
+                              pemOfCrl(crl.get()) + "and after\n";
+
+    const auto run = importCrl(fx, clock, input);
+
+    EXPECT_EQ(run.exitCode, 0) << run.err;
+    EXPECT_EQ(run.err, "");
+    EXPECT_EQ(readFile(fx.crlPath), ca_bundle::serializeCrls(setOf({crl.get()})));
+    EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({crl.get()}))) << run.out;
+}
+
+// ================================================================= import-crl: locks ===
+
+TEST(ImportCrl, LocksTheBundleThenTriesCaOnce)
+{
+    SKIP_UNLESS_ROOT();
+
+    enum class Shape
+    {
+        free,
+        caBusy,
+        caAbsent,
+        bundleAbsent,
+        bundleMalformed
+    };
+    for (const Shape shape : {Shape::free, Shape::caBusy, Shape::caAbsent, Shape::bundleAbsent, Shape::bundleMalformed})
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        clock.onSleep = [](TestClock& c)
+        {
+            ++c.wall;
+            ++c.monotonic;
+        };
+        const auto crl = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"4096"});
+        const std::string label = std::to_string(static_cast<int>(shape));
+        const std::string caPath = fx.caDirectory.string();
+        const std::string lockPath = lockPathOf(fx);
+
+        PathLockRecorder locks;
+        switch (shape)
+        {
+            case Shape::free: break;
+            case Shape::caBusy:
+                locks.answer = [caPath](const std::string& path, int fd, int operation)
+                {
+                    if (path == caPath)
+                    {
+                        errno = EWOULDBLOCK;
+                        return -1;
+                    }
+                    return ::flock(fd, operation);
+                };
+                break;
+            case Shape::caAbsent: std::filesystem::remove(fx.caDirectory); break;
+            case Shape::bundleAbsent: std::filesystem::remove(fx.bundlePath); break;
+            case Shape::bundleMalformed:
+                writeFileAs(fx.bundlePath,
+                            "-----BEGIN CERTIFICATE-----\nnot base64 at all !!\n-----END CERTIFICATE-----\n",
+                            0,
+                            kBundleGroup,
+                            0640);
+                break;
+        }
+
+        const auto run = importCrl(fx, clock, pemOfCrl(crl.get()), recordedBy(locks));
+
+        EXPECT_EQ(clock.sleeps, 0) << label << ": nothing waits for ca/";
+        std::vector<int> caOperations;
+        std::size_t firstCa = locks.calls.size();
+        for (std::size_t index = 0; index < locks.calls.size(); ++index)
+        {
+            if (locks.calls[index].first == caPath)
+            {
+                caOperations.push_back(locks.calls[index].second);
+                firstCa = std::min(firstCa, index);
+            }
+        }
+
+        switch (shape)
+        {
+            case Shape::free:
+            case Shape::caBusy:
+                ASSERT_FALSE(locks.calls.empty()) << label;
+                EXPECT_EQ(locks.calls.front().first, lockPath) << label;
+                EXPECT_EQ(locks.calls.front().second, LOCK_EX) << label;
+                ASSERT_EQ(caOperations.size(), 1u) << label;
+                EXPECT_EQ(caOperations.front(), LOCK_SH | LOCK_NB) << label;
+                EXPECT_GT(firstCa, 0u) << label << ": ca/ before the bundle lock";
+                if (shape == Shape::free)
+                {
+                    EXPECT_EQ(run.exitCode, 0) << label << ": " << run.err;
+                    EXPECT_EQ(readFile(fx.crlPath), fileOf({crl.get()})) << label;
+                }
+                else
+                {
+                    EXPECT_EQ(run.exitCode, 2) << label << ": " << run.err;
+                    EXPECT_TRUE(contains(run.err, std::string {kImportPrefix} + caPath + " is busy; retry"))
+                        << label << ": " << run.err;
+                }
+                break;
+            case Shape::caAbsent:
+                EXPECT_EQ(run.exitCode, 0) << label << ": " << run.err;
+                EXPECT_TRUE(caOperations.empty()) << label;
+                EXPECT_EQ(readFile(fx.crlPath), fileOf({crl.get()})) << label;
+                EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({crl.get()}))) << label;
+                break;
+            case Shape::bundleAbsent:
+                EXPECT_EQ(run.exitCode, 2) << label << ": " << run.err;
+                EXPECT_TRUE(contains(run.err,
+                                     std::string {kImportPrefix} + "bundle not found at " + fx.bundlePath.string() +
+                                         "; provision it and run 'wazuh-manager-certs stamp'"))
+                    << label << ": " << run.err;
+                EXPECT_TRUE(caOperations.empty()) << label;
+                break;
+            case Shape::bundleMalformed:
+                EXPECT_EQ(run.exitCode, 2) << label << ": " << run.err;
+                EXPECT_TRUE(contains(run.err, kImportPrefix)) << label << ": " << run.err;
+                EXPECT_TRUE(contains(run.err, "is malformed; refusing to write")) << label << ": " << run.err;
+                EXPECT_TRUE(caOperations.empty()) << label;
+                break;
+        }
+        if (run.exitCode != 0)
+        {
+            EXPECT_FALSE(std::filesystem::exists(fx.crlPath)) << label;
+            EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u) << label;
+            EXPECT_FALSE(contains(run.out, "imported")) << label;
+        }
+    }
+}
+
+// ============================================================== import-crl: crl.pem ===
+
+TEST(ImportCrl, HostileLocalFileRefuses)
+{
+    SKIP_UNLESS_ROOT();
+
+    for (const bool symlink : {true, false})
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const auto localOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"});
+        const auto fileOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17", "18"}, "9");
+        const std::filesystem::path target = fx.dir.path() / "kept-crl.pem";
+        if (symlink)
+        {
+            writeFileAs(target, fileOf({localOfA.get()}), 0, kBundleGroup, 0640);
+            std::filesystem::create_symlink(target, fx.crlPath);
+        }
+        else
+        {
+            writeFileAs(fx.crlPath, "# edited by hand\n" + fileOf({localOfA.get()}), 0, kBundleGroup, 0640);
+        }
+        const FileState before = stateOf(fx.crlPath);
+        const FileState targetBefore = stateOf(target);
+        const std::string label = symlink ? "symlink" : "not canonical";
+
+        const auto run = importCrl(fx, clock, pemOfCrl(fileOfA.get()));
+
+        EXPECT_EQ(run.exitCode, 2) << label << ": " << run.err;
+        EXPECT_TRUE(contains(run.err, std::string {kImportPrefix} + fx.crlPath.string() + " cannot be used ("))
+            << label << ": " << run.err;
+        EXPECT_TRUE(contains(run.err, kImportHostileTail)) << label << ": " << run.err;
+        EXPECT_TRUE(stateOf(fx.crlPath) == before) << label;
+        EXPECT_TRUE(stateOf(target) == targetBefore) << label;
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u) << label;
+        EXPECT_FALSE(contains(run.out, "imported")) << label;
+    }
+}
+
+TEST(ImportCrl, CreatesWhenThereIsNoLocalFile)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto crl = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"4096", "4097"});
+
+    const auto run = importCrl(fx, clock, pemOfCrl(crl.get()));
+
+    EXPECT_EQ(run.exitCode, 0) << run.err;
+    EXPECT_EQ(run.err, "");
+    EXPECT_EQ(readFile(fx.crlPath), fileOf({crl.get()}));
+    const auto owned = ownershipOf(fx.crlPath);
+    EXPECT_EQ(owned.owner, 0u);
+    EXPECT_EQ(owned.group, kBundleGroup);
+    EXPECT_EQ(owned.mode, static_cast<mode_t>(0640));
+    const auto written = fx.readCrls();
+    ASSERT_TRUE(written.wellFormed);
+    EXPECT_EQ(run.out, importedFileLine(fx, 1, ca_bundle::crlContentSha256(written.crls)) + "\n");
+    EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+}
+
+TEST(ImportCrl, SupersetReplaces)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10"}, "50");
+    const auto incoming = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, "60");
+    fx.writeCrls({local.get()});
+
+    const auto run = importCrl(fx, clock, pemOfCrl(incoming.get()));
+
+    EXPECT_EQ(run.exitCode, 0) << run.err;
+    EXPECT_EQ(run.err, "");
+    const auto file = fx.readCrls();
+    ASSERT_TRUE(file.wellFormed);
+    ASSERT_EQ(file.crls.size(), 1u);
+    EXPECT_EQ(derOf(file.crls.front().get()), derOf(incoming.get()));
+    EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({incoming.get()}))) << run.out;
+}
+
+TEST(ImportCrl, SubsetOrEqualIsANoOp)
+{
+    SKIP_UNLESS_ROOT();
+
+    enum class Incoming
+    {
+        subset,
+        identical,
+        sameSerialsOlder
+    };
+    for (const Incoming incoming : {Incoming::subset, Incoming::identical, Incoming::sameSerialsOlder})
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape localShape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        localShape.number = "50";
+        const auto local = buildCrl(localShape);
+        fx.writeCrls({local.get()});
+        const FileState before = stateOf(fx.crlPath);
+        const std::string label = std::to_string(static_cast<int>(incoming));
+
+        std::string input;
+        switch (incoming)
+        {
+            case Incoming::subset:
+                input = pemOfCrl(CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10"}, "60").get());
+                break;
+            case Incoming::identical: input = pemOfCrl(local.get()); break;
+            case Incoming::sameSerialsOlder:
+            {
+                CrlShape older = localShape;
+                older.number = "40";
+                older.lastUpdate = clock.wall;
+                older.nextUpdate = clock.wall + 7 * pki::kDay;
+                input = pemOfCrl(buildCrl(older).get());
+                break;
+            }
+        }
+
+        const auto run = importCrl(fx, clock, input);
+
+        EXPECT_EQ(run.exitCode, 0) << label << ": " << run.err;
+        EXPECT_EQ(run.err, "") << label;
+        EXPECT_EQ(lastLineOf(run.out), kUpToDateLine) << label << ": " << run.out;
+        EXPECT_TRUE(stateOf(fx.crlPath) == before) << label << ": same inode and bytes";
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u) << label;
+    }
+}
+
+TEST(ImportCrl, SameSerialsInALaterIssueReplace)
+{
+    SKIP_UNLESS_ROOT();
+
+    // The same serials as the stored CRL: a higher number, or the same number with a later
+    // thisUpdate, replaces it; the same number and thisUpdate in other bytes does not.
+    enum class Incoming
+    {
+        higherNumber,
+        sameNumberLaterThisUpdate,
+        sameNumberSameThisUpdate
+    };
+    for (const Incoming incoming :
+         {Incoming::higherNumber, Incoming::sameNumberLaterThisUpdate, Incoming::sameNumberSameThisUpdate})
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape localShape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        localShape.number = "50";
+        const auto local = buildCrl(localShape);
+        fx.writeCrls({local.get()});
+        const FileState before = stateOf(fx.crlPath);
+        const std::string label = std::to_string(static_cast<int>(incoming));
+
+        CrlShape shape = localShape;
+        shape.nextUpdate = clock.wall + 7 * pki::kDay;
+        switch (incoming)
+        {
+            case Incoming::higherNumber: shape.number = "60"; break;
+            case Incoming::sameNumberLaterThisUpdate: shape.lastUpdate = localShape.lastUpdate + 60; break;
+            case Incoming::sameNumberSameThisUpdate: break;
+        }
+        const auto reissued = buildCrl(shape);
+        ASSERT_NE(pemOfCrl(reissued.get()), pemOfCrl(local.get())) << label;
+
+        const auto run = importCrl(fx, clock, pemOfCrl(reissued.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << label << ": " << run.err;
+        if (incoming == Incoming::sameNumberSameThisUpdate)
+        {
+            EXPECT_EQ(lastLineOf(run.out), kUpToDateLine) << label << ": " << run.out;
+            EXPECT_TRUE(stateOf(fx.crlPath) == before) << label;
+        }
+        else
+        {
+            EXPECT_EQ(readFile(fx.crlPath), fileOf({reissued.get()})) << label;
+            EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({reissued.get()})))
+                << label << ": " << run.out;
+        }
+    }
+}
+
+TEST(ImportCrl, MissingSerialsRefuse)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "11"}, "50");
+    const auto incoming = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, "60");
+    fx.writeCrls({local.get()});
+    const FileState before = stateOf(fx.crlPath);
+
+    const auto run = importCrl(fx, clock, pemOfCrl(incoming.get()));
+
+    EXPECT_EQ(run.exitCode, 1) << run.err;
+    EXPECT_TRUE(contains(run.err,
+                         std::string {kImportPrefix} + "the CRLs of " + issuerTag(fx.ca.get()) +
+                             " diverge: only this node revokes 0B; only the file revokes FF" + kCumulativeTail))
+        << run.err;
+    EXPECT_TRUE(stateOf(fx.crlPath) == before);
+    EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+    EXPECT_FALSE(contains(run.out, "imported")) << run.out;
+}
+
+TEST(ImportCrl, OtherIssuersAreKeptByteForByte)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const OtherCa b {"import-crl-ca-b"};
+    fx.writeBundle({fx.ca.get(), b.ca.get()});
+    const auto localOfB = CrlFixture::crlBy(b.ca.get(), b.key.get(), {"300"});
+    const auto incomingOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"});
+    fx.writeCrls({localOfB.get()});
+    const std::string localDer = derOf(localOfB.get());
+
+    const auto run = importCrl(fx, clock, pemOfCrl(incomingOfA.get()));
+
+    EXPECT_EQ(run.exitCode, 0) << run.err;
+    EXPECT_EQ(run.err, "");
+    const auto file = fx.readCrls();
+    ASSERT_TRUE(file.wellFormed);
+    EXPECT_EQ(file.crls.size(), 2u);
+    const X509_CRL* ofB = crlOf(file, b.ca.get());
+    ASSERT_NE(ofB, nullptr);
+    EXPECT_EQ(derOf(ofB), localDer);
+    const X509_CRL* ofA = crlOf(file, fx.ca.get());
+    ASSERT_NE(ofA, nullptr);
+    EXPECT_EQ(derOf(ofA), derOf(incomingOfA.get()));
+    EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({localOfB.get(), incomingOfA.get()}))) << run.out;
+}
+
+// ============================================================ import-crl: who signs it ===
+
+TEST(ImportCrl, ForeignCrlsAreIgnoredOrRefused)
+{
+    SKIP_UNLESS_ROOT();
+    const std::string noneLive = "no CRL of ";
+
+    // (a) Only a CRL of a CA outside the bundle.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const OtherCa foreign {"import-crl-ca-foreign"};
+        const auto crlOfForeign = CrlFixture::crlBy(foreign.ca.get(), foreign.key.get(), {"77"});
+
+        const auto run = importCrl(fx, clock, pemOfCrl(crlOfForeign.get()));
+
+        EXPECT_EQ(run.exitCode, 1) << run.err;
+        EXPECT_TRUE(contains(run.err,
+                             std::string {kImportPrefix} + noneLive + inputDisplayOf(fx) +
+                                 " is signed by a CA in the local CA bundle: " + issuerTag(foreign.ca.get())))
+            << run.err;
+        EXPECT_FALSE(std::filesystem::exists(fx.crlPath));
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+    }
+
+    // (b) A's DN and key id, signed with another key.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const auto forger = pki::makeKey();
+        const auto forged = CrlFixture::crlBy(fx.ca.get(), forger.get(), {"17", "18"}, "9");
+
+        const auto run = importCrl(fx, clock, pemOfCrl(forged.get()));
+
+        EXPECT_EQ(run.exitCode, 1) << run.err;
+        EXPECT_TRUE(contains(run.err,
+                             std::string {kImportPrefix} + noneLive + inputDisplayOf(fx) +
+                                 " is signed by a CA in the local CA bundle: " + issuerTag(fx.ca.get())))
+            << run.err;
+        EXPECT_FALSE(std::filesystem::exists(fx.crlPath));
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+    }
+
+    // (d) A CA of the bundle whose keyUsage leaves out cRLSign: it may not issue CRLs, so its CRL is
+    // as good as foreign (a validator would fail every leaf of that CA on it).
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const auto noCrlSignKey = pki::makeKey();
+        pki::CaShape shape;
+        shape.crlSign = false;
+        const auto noCrlSign = pki::makeCa("import-crl-ca-no-crlsign", noCrlSignKey.get(), shape);
+        fx.writeBundle({fx.ca.get(), noCrlSign.get()});
+        const auto crl = CrlFixture::crlBy(noCrlSign.get(), noCrlSignKey.get(), {"77"});
+
+        const auto run = importCrl(fx, clock, pemOfCrl(crl.get()));
+
+        EXPECT_EQ(run.exitCode, 1) << run.err;
+        EXPECT_TRUE(contains(run.err,
+                             std::string {kImportPrefix} + noneLive + inputDisplayOf(fx) +
+                                 " is signed by a CA in the local CA bundle: " + issuerTag(noCrlSign.get())))
+            << run.err;
+        EXPECT_FALSE(std::filesystem::exists(fx.crlPath));
+    }
+
+    // (c) A live CRL and a foreign one: the foreign one is ignored with a warning.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const OtherCa foreign {"import-crl-ca-foreign"};
+        const auto crlOfForeign = CrlFixture::crlBy(foreign.ca.get(), foreign.key.get(), {"77"});
+        const auto crlOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"});
+
+        const auto run = importCrl(fx, clock, pemOfCrl(crlOfA.get()) + pemOfCrl(crlOfForeign.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        EXPECT_TRUE(contains(run.err,
+                             std::string {kImportWarningPrefix} + "ignored the file's CRL of " +
+                                 issuerTag(foreign.ca.get()) + ": it is not signed by a CA in the local CA bundle"))
+            << run.err;
+        EXPECT_EQ(readFile(fx.crlPath), fileOf({crlOfA.get()}));
+        EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({crlOfA.get()}))) << run.out;
+    }
+}
+
+TEST(ImportCrl, IntermediateInTheBundleIsAnIssuer)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const auto intermediateKey = pki::makeKey();
+    const auto intermediate =
+        makeIntermediate("import-crl-intermediate", intermediateKey.get(), fx.ca.get(), fx.caKey.get());
+    fx.writeBundle({fx.ca.get(), intermediate.get()});
+    const auto crl = CrlFixture::crlBy(intermediate.get(), intermediateKey.get(), {"4096"});
+
+    const auto run = importCrl(fx, clock, pemOfCrl(crl.get()));
+
+    EXPECT_EQ(run.exitCode, 0) << run.err;
+    EXPECT_EQ(run.err, "");
+    EXPECT_EQ(readFile(fx.crlPath), fileOf({crl.get()}));
+    EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({crl.get()}))) << run.out;
+}
+
+TEST(ImportCrl, PrunesDeadIssuersWhenWriting)
+{
+    SKIP_UNLESS_ROOT();
+
+    const auto droppedWarning = [](const X509* ca)
+    {
+        return std::string {kImportWarningPrefix} + "dropped the CRL of " + issuerTag(ca) +
+               ": its CA is no longer in the CA bundle";
+    };
+
+    // A write: the dead issuer's CRL goes, with its warning.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const OtherCa dead {"import-crl-ca-dead"};
+        const auto localOfDead = CrlFixture::crlBy(dead.ca.get(), dead.key.get(), {"5"});
+        const auto incomingOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"});
+        fx.writeCrls({localOfDead.get()});
+
+        const auto run = importCrl(fx, clock, pemOfCrl(incomingOfA.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        EXPECT_EQ(readFile(fx.crlPath), fileOf({incomingOfA.get()}));
+        EXPECT_TRUE(contains(run.err, droppedWarning(dead.ca.get()))) << run.err;
+        EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({incomingOfA.get()}))) << run.out;
+    }
+
+    // No write (the file diverges): no pruning and no warning.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const OtherCa dead {"import-crl-ca-dead"};
+        const auto localOfDead = CrlFixture::crlBy(dead.ca.get(), dead.key.get(), {"5"});
+        const auto localOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "11"}, "50");
+        const auto incomingOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, "60");
+        fx.writeCrls({localOfA.get(), localOfDead.get()});
+        const FileState before = stateOf(fx.crlPath);
+
+        const auto run = importCrl(fx, clock, pemOfCrl(incomingOfA.get()));
+
+        EXPECT_EQ(run.exitCode, 1) << run.err;
+        EXPECT_FALSE(contains(run.err, "dropped the CRL of")) << run.err;
+        EXPECT_TRUE(stateOf(fx.crlPath) == before);
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+    }
+}
+
+TEST(ImportCrl, ExceedingTheCapRefuses)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const OtherCa b {"import-crl-ca-b"};
+    fx.writeBundle({fx.ca.get(), b.ca.get()});
+
+    // A live local CRL of B and an incoming CRL of A, each under the cap, together over it.
+    const auto localOfB = CrlFixture::crlBy(b.ca.get(), b.key.get(), serials(1200, 1000000));
+    const auto incomingOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), serials(1200, 2000000));
+    ASSERT_LT(fileOf({localOfB.get()}).size(), ca_bundle::kMaxCrlBytes);
+    ASSERT_LT(fileOf({incomingOfA.get()}).size(), ca_bundle::kMaxCrlBytes);
+    ASSERT_GT(fileOf({localOfB.get(), incomingOfA.get()}).size(), ca_bundle::kMaxCrlBytes);
+    fx.writeCrls({localOfB.get()});
+    const FileState before = stateOf(fx.crlPath);
+
+    const auto run = importCrl(fx, clock, pemOfCrl(incomingOfA.get()));
+
+    EXPECT_EQ(run.exitCode, 1) << run.err;
+    EXPECT_TRUE(contains(run.err, std::string {kImportPrefix} + "the CRL would exceed 65536 bytes")) << run.err;
+    EXPECT_TRUE(stateOf(fx.crlPath) == before);
+    EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+}
+
+TEST(ImportCrl, StaleNextUpdateWarnsAndImports)
+{
+    SKIP_UNLESS_ROOT();
+
+    const auto staleWarning = [](const X509* ca)
+    {
+        return std::string {kImportWarningPrefix} + "the CRL of " + issuerTag(ca) +
+               " is past its nextUpdate; that does not stop it from being imported or served";
+    };
+
+    enum class Next
+    {
+        oneSecondAgo,
+        tomorrow,
+        absent
+    };
+    for (const Next next : {Next::oneSecondAgo, Next::tomorrow, Next::absent})
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"17"}, clock.wall);
+        shape.lastUpdate = clock.wall - 2 * pki::kDay;
+        switch (next)
+        {
+            case Next::oneSecondAgo: shape.nextUpdate = clock.wall - 1; break;
+            case Next::tomorrow: shape.nextUpdate = clock.wall + pki::kDay; break;
+            case Next::absent: shape.nextUpdate.reset(); break;
+        }
+        const auto crl = buildCrl(shape);
+        const std::string label = std::to_string(static_cast<int>(next));
+
+        const auto run = importCrl(fx, clock, pemOfCrl(crl.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << label << ": " << run.err;
+        EXPECT_EQ(readFile(fx.crlPath), fileOf({crl.get()})) << label;
+        EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({crl.get()}))) << label << ": " << run.out;
+        if (next == Next::oneSecondAgo)
+        {
+            const auto lines = linesOf(run.err);
+            EXPECT_NE(std::find(lines.begin(), lines.end(), staleWarning(fx.ca.get())), lines.end())
+                << label << ": " << run.err;
+        }
+        else
+        {
+            EXPECT_EQ(run.err, "") << label;
+        }
+    }
+
+    // Stale, and the same serials as the stored CRL in a later issue: the warning, and it replaces it.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"}, "50");
+        fx.writeCrls({local.get()});
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"17"}, clock.wall);
+        shape.number = "60";
+        shape.lastUpdate = clock.wall - 2 * pki::kDay;
+        shape.nextUpdate = clock.wall - 1;
+        const auto stale = buildCrl(shape);
+
+        const auto run = importCrl(fx, clock, pemOfCrl(stale.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        const auto lines = linesOf(run.err);
+        EXPECT_NE(std::find(lines.begin(), lines.end(), staleWarning(fx.ca.get())), lines.end()) << run.err;
+        EXPECT_EQ(readFile(fx.crlPath), fileOf({stale.get()}));
+        EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({stale.get()}))) << run.out;
+    }
+}
+
+// ============================================================ import-crl: two hops ===
+
+TEST(ImportCrl, TwoHopsWorkerToMasterToWorker)
+{
+    SKIP_UNLESS_ROOT();
+    const OtherCa w {"import-crl-ca-of-w"};
+    const auto previousOfW = CrlFixture::crlBy(w.ca.get(), w.key.get(), {}, "6");
+    const auto crlOfW = CrlFixture::crlBy(w.ca.get(), w.key.get(), {"4242"}, "7");
+    const std::string serialOfW = "1092";
+
+    // M imports W's CRL, brought from W.
+    CrlFixture master;
+    master.writeBundle({master.ca.get(), w.ca.get()});
+    TestClock clock = clockAtNow();
+    const auto imported = importCrl(master, clock, pemOfCrl(crlOfW.get()));
+    EXPECT_EQ(imported.exitCode, 0) << imported.err;
+    EXPECT_EQ(lastLineOf(imported.out), importedFileLine(master, 1, digestOf({crlOfW.get()}))) << imported.out;
+    {
+        const auto file = master.readCrls();
+        ASSERT_TRUE(file.wellFormed);
+        const X509_CRL* ofW = crlOf(file, w.ca.get());
+        ASSERT_NE(ofW, nullptr);
+        EXPECT_TRUE(listsSerial(ofW, serialOfW));
+    }
+
+    // W's previous CRL (without that serial) on M: a no-op, and the serial stays.
+    const FileState onMaster = stateOf(master.crlPath);
+    const auto again = importCrl(master, clock, pemOfCrl(previousOfW.get()));
+    EXPECT_EQ(again.exitCode, 0) << again.err;
+    EXPECT_EQ(lastLineOf(again.out), kUpToDateLine) << again.out;
+    EXPECT_TRUE(stateOf(master.crlPath) == onMaster);
+
+    // M's crl.pem, served by GET /crl.
+    const std::string served = readFile(master.crlPath);
+    const auto servedFile = master.readCrls();
+    ASSERT_TRUE(servedFile.wellFormed);
+    const std::string servedDigest = ca_bundle::crlContentSha256(servedFile.crls);
+
+    // X carries W's CA: it takes the CRL.
+    {
+        CrlFixture x;
+        x.writeBundle({x.ca.get(), w.ca.get()});
+        RoutedMaster routed;
+        x.bundleIsCurrent(routed);
+        routed.crl = okAnswer(served, servedDigest);
+
+        const auto run = x.pull(routed, clock);
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        EXPECT_EQ(lastLineOf(run.out), x.importedLine(1, servedDigest)) << run.out;
+        const auto file = x.readCrls();
+        ASSERT_TRUE(file.wellFormed);
+        const X509_CRL* ofW = crlOf(file, w.ca.get());
+        ASSERT_NE(ofW, nullptr);
+        EXPECT_TRUE(listsSerial(ofW, serialOfW));
+    }
+
+    // Y does not: the usual warning, exit 0.
+    {
+        CrlFixture y;
+        RoutedMaster routed;
+        y.bundleIsCurrent(routed);
+        routed.crl = okAnswer(served, servedDigest);
+
+        const auto run = y.pull(routed, clock);
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        EXPECT_TRUE(contains(run.err,
+                             std::string {kWarningPrefix} + "ignored the master's CRL of " + issuerTag(w.ca.get()) +
+                                 ": it is not signed by a CA in the local CA bundle"))
+            << run.err;
+    }
 }
