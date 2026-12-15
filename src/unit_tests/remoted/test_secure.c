@@ -2427,6 +2427,63 @@ void test_router_message_forward_legacy_agent_end_message(void **state) {
     router_message_forward(message, data->agent_id, data->agent_ip, data->agent_name);
 }
 
+/* Tests for the #ping reply */
+
+#define PING_SOCK 13
+
+static void run_ping(int sock)
+{
+    char buffer[OS_MAXSTR + 1] = "#ping";
+    message_t message = {.buffer = buffer, .size = 5, .sock = sock, .counter = 1};
+    struct sockaddr_in peer_info;
+    int wdb_sock;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = 0x0100007F;
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    HandleSecureMessage(&message, &wdb_sock);
+}
+
+static void expect_ping_queued(int queue_ret)
+{
+    expect_value(__wrap_nb_queue_nowait, socket, PING_SOCK);
+    expect_string(__wrap_nb_queue_nowait, msg, "#pong");
+    expect_value(__wrap_nb_queue_nowait, msg_size, 5);
+    will_return(__wrap_nb_queue_nowait, queue_ret);
+}
+
+void test_HandleSecureMessage_ping_tcp_queued(void** state)
+{
+    expect_ping_queued(0);
+
+    run_ping(PING_SOCK);
+}
+
+// A reply that cannot be queued is dropped: the connection is neither closed nor waited on.
+void test_HandleSecureMessage_ping_tcp_not_queued(void** state)
+{
+    expect_ping_queued(-1);
+    expect_string(__wrap__mdebug1, formatted_msg, "Ping operation could not be delivered completely (-1)");
+
+    run_ping(PING_SOCK);
+}
+
+void test_HandleSecureMessage_ping_udp(void** state)
+{
+    will_return(__wrap_sendto, 5);
+
+    run_ping(USING_UDP_NO_CLIENT_SOCKET);
+}
+
+void test_HandleSecureMessage_ping_udp_fail(void** state)
+{
+    will_return(__wrap_sendto, -1);
+    expect_string(__wrap__mdebug1, formatted_msg, "Ping operation could not be delivered completely (-1)");
+
+    run_ping(USING_UDP_NO_CLIENT_SOCKET);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -2450,6 +2507,11 @@ int main(void)
         cmocka_unit_test(test_HandleSecureMessage_different_sock),
         cmocka_unit_test(test_HandleSecureMessage_different_sock_2),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock),
+        // Tests the #ping reply
+        cmocka_unit_test(test_HandleSecureMessage_ping_tcp_queued),
+        cmocka_unit_test(test_HandleSecureMessage_ping_tcp_not_queued),
+        cmocka_unit_test(test_HandleSecureMessage_ping_udp),
+        cmocka_unit_test(test_HandleSecureMessage_ping_udp_fail),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_2),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_disabled),
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_disabled_2),
