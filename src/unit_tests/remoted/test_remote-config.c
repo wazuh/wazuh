@@ -556,6 +556,73 @@ static void test_Read_Remote_JSON_protocol_list_and_ipv6_without_local_ip(void *
     cJSON_Delete(remote);
 }
 
+static void test_Read_Remote_JSON_local_ip_ipv4_on_ipv6_listener_is_refused(void **state) {
+    test_state *ts = *state;
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":true,\"ipv6\":true,\"local_ip\":\"127.0.0.1\"}}");
+
+    expect_valid_ip("127.0.0.1");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Invalid 'remote.legacy.local_ip' option: '127.0.0.1' is an IPv4 address and 'remote.legacy.ipv6' is 'yes'.");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), OS_INVALID);
+
+    cJSON_Delete(remote);
+}
+
+static void test_Read_Remote_JSON_local_ip_ipv6_on_ipv4_listener_is_refused(void **state) {
+    test_state *ts = *state;
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":true,\"ipv6\":false,\"local_ip\":\"::1\"}}");
+
+    expect_valid_ip("::1");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Invalid 'remote.legacy.local_ip' option: '0000:0000:0000:0000:0000:0000:0000:0001' is an IPv6 address and 'remote.legacy.ipv6' is 'no'.");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), OS_INVALID);
+
+    cJSON_Delete(remote);
+}
+
+static void test_Read_Remote_JSON_local_ip_ipv4_wildcard_on_ipv6_listener(void **state) {
+    test_state *ts = *state;
+    /* 0.0.0.0 on an IPv6 listener means every interface: the bind gets no address and uses the IPv6 wildcard */
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":true,\"ipv6\":true,\"local_ip\":\"0.0.0.0\"}}");
+
+    expect_valid_ip("0.0.0.0");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), 0);
+    assert_int_equal(ts->logr->ipv6, 1);
+    assert_null(ts->logr->lip);
+
+    cJSON_Delete(remote);
+}
+
+static void test_Read_Remote_JSON_local_ip_ipv6_on_ipv6_listener(void **state) {
+    test_state *ts = *state;
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":true,\"ipv6\":true,\"local_ip\":\"::1\"}}");
+
+    expect_valid_ip("::1");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), 0);
+    assert_int_equal(ts->logr->ipv6, 1);
+    assert_string_equal(ts->logr->lip, "0000:0000:0000:0000:0000:0000:0000:0001");
+
+    cJSON_Delete(remote);
+}
+
+static void test_Read_Remote_JSON_local_ip_family_not_checked_when_disabled(void **state) {
+    test_state *ts = *state;
+    /* Nothing is bound for a disabled listener, so its address is not compared with ipv6 */
+    cJSON *remote = json_or_fail("{\"legacy\":{\"enabled\":false,\"ipv6\":true,\"local_ip\":\"127.0.0.1\"}}");
+
+    expect_valid_ip("127.0.0.1");
+
+    assert_int_equal(Read_Remote_JSON(remote, ts->logr), 0);
+    assert_false(ts->logr->legacy_enabled);
+    assert_null(ts->logr->lip);
+
+    cJSON_Delete(remote);
+}
+
 static void test_Read_Remote_JSON_durations_and_sizes_int_or_string(void **state) {
     test_state *ts = *state;
     cJSON *as_strings = json_or_fail(
@@ -864,6 +931,11 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_ca_certificate_absent_is_null, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_legacy_disabled_clears_listener, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_protocol_list_and_ipv6_without_local_ip, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv4_on_ipv6_listener_is_refused, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv6_on_ipv4_listener_is_refused, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv4_wildcard_on_ipv6_listener, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_ipv6_on_ipv6_listener, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_local_ip_family_not_checked_when_disabled, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_durations_and_sizes_int_or_string, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_ca_infers_certificate_mode, setup, teardown),
         cmocka_unit_test_setup_teardown(test_Read_Remote_JSON_verification_mode_none_does_not_warn_about_upgrades, setup, teardown),
