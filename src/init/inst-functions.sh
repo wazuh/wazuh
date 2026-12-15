@@ -1570,7 +1570,10 @@ InstallLocal()
     ${INSTALL} -m 0750 -o root -g 0 build/engine/wazuh-engine ${INSTALLDIR}/bin/wazuh-manager-analysisd
 
     ### Install Python
-    ${MAKEBIN} wpython INSTALLDIR=${INSTALLDIR} TARGET=${INSTYPE}
+    # A cpython tree built from the pool sources (EXTERNAL_SRC_ONLY=yes) has the builder path in its
+    # RUNSHARED, so its "make install" only finds libwazuhext.so with this tree's own paths. Passed here,
+    # not in src/Makefile, because the cpython recipe there is an input of the cpython pool key.
+    ${MAKEBIN} wpython INSTALLDIR=${INSTALLDIR} TARGET=${INSTYPE} RUNSHARED="LD_LIBRARY_PATH=$(pwd)/external/cpython:$(pwd)/build/lib"
 
     ${MAKEBIN} --quiet -C ../framework install INSTALLDIR=${INSTALLDIR} WAZUH_GROUP=${WAZUH_GROUP}
     # Framework installation may leave this parent directory with default root:root 755.
