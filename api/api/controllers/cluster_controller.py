@@ -741,7 +741,7 @@ async def _restart_or_reload(f: callable, result_kwargs: dict, nodes_list, prett
         rbac_policies = request.context['token_info']['rbac_policies']
         if any(node != master_node and node not in nodes for node in requested) \
                 and not holds_action_on_any_node('cluster:restart', [master_node, *nodes], rbac_policies):
-            raise_if_exc(WazuhPermissionError(4000, extra_message='Resource type: node:id',
+            raise_if_exc(WazuhPermissionError(4000, extra_message='Resource type: node:id, action: cluster:restart',
                                               title='Permission Denied'))
         includes_master = master_node in requested
         # The distributed request only knows the workers: a master left in its node list is reported

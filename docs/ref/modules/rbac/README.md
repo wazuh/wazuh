@@ -203,7 +203,7 @@ agent older than v5.0.0 is refused with error `1761`.
 The group variants, `PUT /agents/group/{group_id}/restart` and `/reload`, first list the group's agents
 and then act on that list, so they need three actions: `group:read` over the group, `agent:read` over
 its agents and `agent:restart` (or `agent:reload`) over them. Without `group:read` they answer `403`
-(`Resource type: group:id`), whatever the other two grant. The list keeps only the agents the caller
+(`Resource type: group:id, action: group:read`), whatever the other two grant. The list keeps only the agents the caller
 can read, so with `group:read` but no `agent:read` the request answers `200` with error `0` and no
 affected items ("Restart command was not sent to any agent", or "Reload …"): nothing was sent, though
 the answer is not an error.

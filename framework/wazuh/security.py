@@ -1455,7 +1455,7 @@ def revoke_current_user_tokens(run_as: bool = False, hash_auth_context: str = No
 
 @expose_resources(actions=['security:revoke'], resources=['*:*:*'],
                   post_proc_kwargs={'default_result_kwargs': {
-                      'none_msg': 'Permission denied in all manager nodes: Resource type: *:*'}})
+                      'none_msg': 'Permission denied in all manager nodes: Resource type: *:*, action: security:revoke'}})
 def wrapper_revoke_tokens() -> WazuhResult:
     """Revoke all tokens.
 
