@@ -217,7 +217,7 @@ Bind remoted to a specific local IP address.
 
   ```
   (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4.
-  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 address cannot be used with <ipv6>yes</ipv6> (0.0.0.0 or no local_ip listens on every interface).
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface.
   ```
 
   Earlier versions accepted such a configuration and listened on **every** interface instead of the
