@@ -733,8 +733,9 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
                 retval = nb_queue_nowait(&netbuffer_send, message->sock, msg, (size_t)msg_size);
             }
 
+            // Ping replies are best effort: an undelivered one is not an error
             if (retval < 0) {
-                mwarn("Ping operation could not be delivered completely (%d)", retval);
+                mdebug1("Ping operation could not be delivered completely (%d)", retval);
             }
 
             rem_inc_recv_ping();
