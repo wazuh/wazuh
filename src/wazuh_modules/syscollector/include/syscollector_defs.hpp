@@ -141,6 +141,10 @@
     FRIEND_TEST(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPass);                           \
     FRIEND_TEST(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun);                             \
     FRIEND_TEST(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone);                                \
+    FRIEND_TEST(SyscollectorImpTest, APassThatThrowsLeavesNoPointerToItsLocals);                                       \
+    FRIEND_TEST(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopThePass);                      \
+    FRIEND_TEST(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDeletesNothing);                \
+    FRIEND_TEST(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows);                               \
     FRIEND_TEST(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersExit);                          \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderExits);                         \
     FRIEND_TEST(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds);                                   \

@@ -376,10 +376,11 @@ class EXPORTED Syscollector final
         // already flipped m_notify to true for everything else.
         // detectDeletions must be false when `values` is known to be an
         // INCOMPLETE view of the scope (a container whose baseline scan was
-        // capped, or whose namespace could not be read): the scoped
-        // transaction would otherwise report every row the partial scan did
-        // not refresh as DELETED, turning a truncated scan into a flood of
-        // false deletions.
+        // capped, or whose namespace could not be read). The rows are then
+        // written without a scoped transaction, because closing one deletes
+        // every row it did not refresh: the rows that were read are inserted
+        // or updated as usual, the others are left alone, and nothing is
+        // reported as DELETED.
         void updateChanges(const std::string& table,
                            const nlohmann::json& values,
                            const std::string& containerId = "",

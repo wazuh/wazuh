@@ -9727,6 +9727,361 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
 #endif
 }
 
+// An incomplete walk reads only some of the rows of a container. The rows it did not read are not gone, and the
+// scoped transaction that would find them gone also deletes them when it closes, reported or not.
+TEST_F(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDeletesNothing)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    // The container's first walk reads every table.
+    bool partial = false;
+    bool rows = true;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        if (rows)
+        {
+            sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","pid":"123","name":"worker"})", ctx);
+            sink("c1", PACKAGES_TABLE,
+                 R"({"container_id":"c1","name":"bash","version_":"1","architecture":"amd64","type":"deb","path":" "})", ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.partial = partial ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    module.runContainerBaselinePass();
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+    const auto count = [&](Operation_t operation, const std::string & index)
+    {
+        return std::count(events.begin(), events.end(), std::make_pair(operation, index));
+    };
+    ASSERT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+    ASSERT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"bash"}));
+
+    // A walk that could not look reads no row, and says so.
+    rows = false;
+    partial = true;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+    EXPECT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"bash"}));
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PROCESSES), 0);
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 0);
+
+    // The same walk, complete: the rows are gone, and reported.
+    partial = false;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty());
+    EXPECT_TRUE(stored(PACKAGES_TABLE, "name").empty());
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PROCESSES), 1);
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 1);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A container that shares the host's network namespace has no network rows of its own to report: their absence is
+// not a deletion, and the tables that do belong to the container are still swept.
+TEST_F(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool hostScoped = false;
+    bool rows = true;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        if (rows)
+        {
+            sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","pid":"123","name":"worker"})", ctx);
+            sink("c1", PORTS_TABLE,
+                 R"({"container_id":"c1","file_inode":1,"network_transport":"tcp","source_ip":"0.0.0.0","source_port":80,"process_name":"web"})",
+                 ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.netns_host_scoped = hostScoped ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    module.runContainerBaselinePass();
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+    const auto count = [&](Operation_t operation, const std::string & index)
+    {
+        return std::count(events.begin(), events.end(), std::make_pair(operation, index));
+    };
+    ASSERT_EQ(stored(PORTS_TABLE, "process_name"), (std::vector<std::string> {"web"}));
+    ASSERT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+
+    rows = false;
+    hostScoped = true;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_EQ(stored(PORTS_TABLE, "process_name"), (std::vector<std::string> {"web"})) << "the node's namespace is not read";
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PORTS), 0);
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty()) << "the processes were read and are gone";
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PROCESSES), 1);
+
+    hostScoped = false;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_TRUE(stored(PORTS_TABLE, "process_name").empty());
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PORTS), 1);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// The pass keeps two pointers to its own locals for the document-limit bookkeeping. An exception out of the walk
+// must not leave them pointing at what is destroyed.
+TEST_F(SyscollectorImpTest, APassThatThrowsLeavesNoPointerToItsLocals)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+    containerScanHook = [](cb_dbsync_row_sink_t, cb_container_status_sink_t, void*) -> int
+    {
+        throw std::runtime_error("the walk failed");
+    };
+
+    ASSERT_EQ(module.m_failedItems, nullptr);
+    ASSERT_EQ(module.m_itemsToUpdateSync, nullptr);
+    EXPECT_THROW(module.runContainerBaselinePass(), std::runtime_error);
+    const bool failedItemsReset = module.m_failedItems == nullptr;
+    const bool itemsToUpdateSyncReset = module.m_itemsToUpdateSync == nullptr;
+    // Whatever the outcome, later tests must not meet a dangling pointer.
+    module.m_failedItems = nullptr;
+    module.m_itemsToUpdateSync = nullptr;
+    EXPECT_TRUE(failedItemsReset);
+    EXPECT_TRUE(itemsToUpdateSyncReset);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A row the database refuses on the path of an incomplete walk is an error of that row's table: it is logged, and
+// the rest of the pass, other tables included, goes on.
+TEST_F(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopThePass)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<modules_log_level_t, std::string>> logs;
+    module.init(info, reportFunction, persistFunction,
+                [&logs](const modules_log_level_t level, const std::string & message)
+    {
+        logs.emplace_back(level, message);
+    },
+    SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+    containerScanHook = [](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        // No primary key: the table cannot store it.
+        sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","name":"nameless"})", ctx);
+        sink("c1", USERS_TABLE, R"({"container_id":"c1","user_name":"root"})", ctx);
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.partial = 1;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+
+    EXPECT_NO_THROW(module.runContainerBaselinePass());
+
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        return values;
+    };
+    EXPECT_EQ(stored(USERS_TABLE, "user_name"), (std::vector<std::string> {"root"})) << "the other table is still written";
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty());
+    EXPECT_TRUE(std::any_of(logs.begin(), logs.end(), [](const auto & log)
+    {
+        return log.first == LOG_ERROR && log.second.find("Could not write the dbsync_processes rows") != std::string::npos;
+    }));
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
 #if defined(__linux__)
 namespace
 {

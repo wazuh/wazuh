@@ -553,22 +553,10 @@ void Syscollector::updateChanges(const std::string& table,
             }
         }
     };
-    DBSyncTxn txn
+    // container_id is part of every table's PK, so each row must carry it
+    // explicitly (the engine reads PK values from the row data).
+    const auto syncInput = [&values, &table, &containerId]()
     {
-        m_spDBSync->handle(),
-        scopedTxnTables(nlohmann::json{table}, containerId),
-        0,
-        QUEUE_SIZE,
-        callback
-    };
-
-    // An empty row set is valid (e.g. a container that no longer has rows in
-    // this table): skipping syncTxnRow leaves every scoped row marked for
-    // delete, so getDeletedRows reports them all as DELETED.
-    if (!values.empty())
-    {
-        // container_id is part of every table's PK, so each row must carry it
-        // explicitly (the engine reads PK values from the row data).
         nlohmann::json stampedValues = values;
 
         for (auto& row : stampedValues)
@@ -583,14 +571,52 @@ void Syscollector::updateChanges(const std::string& table,
         input["table"] = table;
         input["data"] = stampedValues;
         input["options"]["return_old_data"] = true;
+        return input;
+    };
 
-        txn.syncTxnRow(input);
-    }
-
-    if (detectDeletions)
+    if (!detectDeletions)
     {
-        txn.getDeletedRows(callback);
+        // An incomplete view of the scope: write what was read and leave every other row alone. A scoped
+        // transaction cannot do that, since closing it deletes the rows it did not refresh whether or not
+        // they are reported.
+        if (!values.empty())
+        {
+            // The transaction turns an engine error into a result the callback drops; this call throws, and
+            // an error here must not take the rest of the pass with it.
+            try
+            {
+                m_spDBSync->syncRow(syncInput(), callback);
+            }
+            catch (const std::exception& e)
+            {
+                // Logged as an error once a day per table, like a failed scan task: a database that keeps failing
+                // would otherwise repeat this for every container on every pass.
+                const std::string message {"Could not write the " + table + " rows of a container: " + e.what()};
+                m_logFunction(m_scanErrors.failed("updateChanges," + table, message), message);
+            }
+        }
+
+        return;
     }
+
+    DBSyncTxn txn
+    {
+        m_spDBSync->handle(),
+        scopedTxnTables(nlohmann::json{table}, containerId),
+        0,
+        QUEUE_SIZE,
+        callback
+    };
+
+    // An empty row set is valid (e.g. a container that no longer has rows in
+    // this table): skipping syncTxnRow leaves every scoped row marked for
+    // delete, so getDeletedRows reports them all as DELETED.
+    if (!values.empty())
+    {
+        txn.syncTxnRow(syncInput());
+    }
+
+    txn.getDeletedRows(callback);
 }
 
 Syscollector::Syscollector()
@@ -3700,6 +3726,17 @@ bool Syscollector::runContainerBaselinePass(bool delta_only, const ContainerTabl
 
     std::vector<std::pair<std::string, nlohmann::json>> failedItems;
     m_failedItems = &failedItems;
+
+    // Both point at locals of this function: an exception must not leave them dangling.
+    struct PointersReset
+    {
+        Syscollector& self;
+        ~PointersReset()
+        {
+            self.m_failedItems = nullptr;
+            self.m_itemsToUpdateSync = nullptr;
+        }
+    } pointersReset {*this};
 
     if (!refresh.empty())
     {
