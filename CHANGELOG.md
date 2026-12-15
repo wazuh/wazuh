@@ -103,6 +103,7 @@
 | [#42376](https://github.com/wazuh/wazuh/issues/42376) | Fixed the Windows inventory reading past the data of an Internet Explorer extension name or a service DLL path whose size it did not expect. |
 | [#42469](https://github.com/wazuh/wazuh/issues/42469) | Fixed FIM reporting 2147483647 as the size of files of 2 GiB or more in the previous size of modified events, in deleted events, and in file inventory documents rebuilt from the FIM database. |
 | [#42614](https://github.com/wazuh/wazuh/issues/42614) | Fixed the macOS agent package upgrade test in CI skipping every step and always reporting success. |
+| [#42511](https://github.com/wazuh/wazuh/issues/42511) | Fixed FIM skipping new files for a whole scan cycle when the file database was full at `file_limit` and the same scan freed room by removing stale entries, such as deleted files or a directory dropped from the configuration. |
 
 ## Prior versions
 

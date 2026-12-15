@@ -2235,7 +2235,6 @@ static void test_fim_checker_root_file_within_recursion_level(void **state) {
     fim_checker(path, &evt_data, NULL, NULL, NULL);
 }
 
-
 static void test_fim_scan_db_full_double_scan(void **state) {
     struct stat directory_buf = { .st_mode = S_IFDIR };
     directory_t *dir_it;
