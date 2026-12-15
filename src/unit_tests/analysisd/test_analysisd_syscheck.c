@@ -4199,6 +4199,136 @@ static void test_DecodeSyscheck_discarded_event_frees_copied_fields(void **state
 
 /* Repeated JSON keys: the previous field value is released before being overwritten */
 
+static void test_fim_fetch_attributes_state_duplicate_perm_string(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    cJSON_AddStringToObject(attr, "perm", "last_perm");
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_PERM].value, "last_perm");
+}
+
+static void test_fim_fetch_attributes_state_perm_string_then_object(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    // Append an (empty) perm object after the existing perm string; the object write wins.
+    cJSON_AddItemToObject(attr, "perm", cJSON_CreateObject());
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_null(input->lf->fields[FIM_PERM].value);
+}
+
+static void test_fim_fetch_attributes_state_duplicate_size(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    cJSON_AddNumberToObject(attr, "size", 1111);
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_SIZE].value, "1111");
+}
+
+static void test_fim_fetch_attributes_state_inode_number_then_string(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    // The existing inode is a number; a later string inode overwrites it.
+    cJSON_AddStringToObject(attr, "inode", "inode_as_string");
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_INODE].value, "inode_as_string");
+}
+
+static void test_fim_fetch_attributes_duplicate_value_type(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *new_attrs = cJSON_GetObjectItem(data, "attributes");
+    cJSON *old_attrs = cJSON_GetObjectItem(data, "old_attributes");
+    // value_type is written to the same field for both states; the old state wins.
+    cJSON_AddStringToObject(new_attrs, "value_type", "new_value_type");
+    cJSON_AddStringToObject(old_attrs, "value_type", "old_value_type");
+
+    ret = fim_fetch_attributes(new_attrs, old_attrs, input->lf);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_REGISTRY_VALUE_TYPE].value, "old_value_type");
+}
+
+static void test_fim_generate_alert_duplicate_audit_fields(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+    syscheck_event_t event_type = FIM_ADDED;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attributes = cJSON_GetObjectItem(data, "attributes");
+    cJSON *old_attributes = cJSON_GetObjectItem(data, "old_attributes");
+    cJSON *audit = cJSON_GetObjectItem(data, "audit");
+
+    cJSON_AddStringToObject(audit, "user_id", "last_user_id");
+    cJSON_AddNumberToObject(audit, "ppid", 99999);
+
+    os_strdup(SYSCHECK_EVENT_STRINGS[FIM_ADDED], input->lf->fields[FIM_EVENT_TYPE].value);
+    os_strdup("/a/file", input->lf->fields[FIM_FILE].value);
+    os_strdup("fim_mode", input->lf->fields[FIM_MODE].value);
+    os_strdup("file", input->lf->fields[FIM_ENTRY_TYPE].value);
+
+    ret = fim_generate_alert(input->lf, event_type, attributes, old_attributes, audit);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_USER_ID].value, "last_user_id");
+    assert_string_equal(input->lf->fields[FIM_PPID].value, "99999");
+}
+
+static void test_fim_process_alert_duplicate_path_mode(void **state) {
+    fim_data_t *input = *state;
+    _sdb sdb = {.socket = 10};
+    const char *result = "This is a mock query result, it wont go anywhere";
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON_AddStringToObject(data, "path", "/a/last_path");
+    cJSON_AddStringToObject(data, "mode", "last_mode");
+
+    if(input->lf->agent_id = strdup("007"), input->lf->agent_id == NULL)
+        fail();
+
+    /* Inside fim_send_db_save (duplicate keys change the serialized event, so accept any query) */
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_any(__wrap_wdbc_query_ex, query);
+    expect_any(__wrap_wdbc_query_ex, len);
+    will_return(__wrap_wdbc_query_ex, result);
+    will_return(__wrap_wdbc_query_ex, 0);
+
+    expect_string(__wrap_wdbc_parse_result, result, result);
+    will_return(__wrap_wdbc_parse_result, WDBC_OK);
+
+    ret = fim_process_alert(&sdb, input->lf, data);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_FILE].value, "/a/last_path");
+    assert_string_equal(input->lf->fields[FIM_MODE].value, "last_mode");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         /* fim_send_db_query */
@@ -4324,6 +4454,13 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_DecodeSyscheck_discarded_event_frees_copied_fields, setup_fim_data, teardown_fim_data),
 
         /* repeated JSON keys release the previous field value */
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_duplicate_perm_string, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_perm_string_then_object, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_duplicate_size, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_inode_number_then_string, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_duplicate_value_type, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_generate_alert_duplicate_audit_fields, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_process_alert_duplicate_path_mode, setup_fim_data, teardown_fim_data),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
