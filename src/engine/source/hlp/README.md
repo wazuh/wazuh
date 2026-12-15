@@ -222,7 +222,7 @@ throws at build time. Builders declared in `hlp.hpp` live in namespace `hlp::par
 | `getXMLParser` | XML document | Required | none, or `[module]`: `default` or `windows` |
 | `getDSVParser` | Delimiter-separated | Required | `[delimiter, quote, escape, header1, header2, ...]` (at least 5; the three characters single) |
 | `getCSVParser` | Comma-separated | Required | `[header1, header2, ...]` (at least 2; delimiter `,`, quote and escape `"`) |
-| `getKVParser` | Key-value map | — | exactly `[separator, delimiter, quote, escape]` (separator ≠ delimiter, both non-empty; quote and escape single characters; escape ≠ separator) |
+| `getKVParser` | Key-value map | — | exactly `[separator, delimiter, quote, escape]` (separator ≠ delimiter, both non-empty; quote and escape single characters; the separator does not start or end with the escape and the delimiter does not start with it) |
 | `getQuotedParser` | Quoted string | — | 0–2: `[quote, escape]`, single characters, defaults `"` and `\` |
 | `getBetweenParser` | Between delimiters | — | exactly `[start, end]`, not both empty |
 | `getAlphanumericParser` | Alphanumeric chars | — | 0 or 1: `[additional_chars]` also accepted |
