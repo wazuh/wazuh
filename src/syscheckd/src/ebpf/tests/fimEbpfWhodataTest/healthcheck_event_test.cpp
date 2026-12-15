@@ -86,7 +86,7 @@ class HealthcheckEventTest : public ::testing::Test
 
 TEST_F(HealthcheckEventTest, RequiresExactPathAndType)
 {
-    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_ATTR};
+    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_ATTR, 0};
     rt_file_event event {};
     strcpy(event.filename, "/tmp/ebpf_hc");
     event.event_type = RT_EV_FILE_OPEN;
@@ -106,7 +106,7 @@ TEST_F(HealthcheckEventTest, RequiresExactPathAndType)
 
 TEST_F(HealthcheckEventTest, CopiesRealEventDuringHealthcheck)
 {
-    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_OPEN};
+    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_OPEN, 0};
     rt_file_event event {};
     strcpy(event.filename, "/monitored/file");
     strcpy(event.comm, "writer");

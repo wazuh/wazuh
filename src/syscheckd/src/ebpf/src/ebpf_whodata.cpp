@@ -550,7 +550,7 @@ static bool run_healthcheck_action(
     // Drain already queued probe events before triggering the next action. Create
     // and content modification both use OPEN, so type matching alone cannot
     // distinguish an old create record from the new write-intent open.
-    healthcheck_context pending {file_path, 0};
+    healthcheck_context pending {file_path, 0, 0};
 
     if (rt_engine_api.poll(handle, healthcheck_event, &pending, 0) < 0)
     {
@@ -560,7 +560,7 @@ static bool run_healthcheck_action(
         return false;
     }
 
-    healthcheck_context expected {file_path, event_type};
+    healthcheck_context expected {file_path, event_type, 0};
     event_received = false;
 
     if (!operation(file_path, detail, sizeof(detail)) ||
