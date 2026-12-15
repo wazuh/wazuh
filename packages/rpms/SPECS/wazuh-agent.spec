@@ -783,5 +783,5 @@ rm -fr %{buildroot}
 %endif
 
 %changelog
-* Thu Dec 10 2026 support <info@wazuh.com> - 4.14.12
+* Mon Dec 21 2026 support <info@wazuh.com> - 4.14.12
 - More info: https://documentation.wazuh.com/current/release-notes/release-4-14-12.html
