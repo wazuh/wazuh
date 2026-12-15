@@ -244,7 +244,9 @@ relaunches the daemons outside the unit (see
 status queries and the restart and reload endpoints, and every other call with error `1017`. `wm_control`
 lives in `wazuh-manager-modulesd`; with modulesd down the API writes the request file or runs
 `wazuh-manager-service-control` itself (see [Manager restart and reload](#manager-restart-and-reload)), so `PUT /cluster/restart` still works as long
-as `wazuh-manager-apid` runs. From a shell, `wazuh-manager-control start` relaunches only the dead daemon,
+as `wazuh-manager-apid` runs. With `wazuh-manager-clusterd` down on the master, `PUT /cluster/restart` and
+`PUT /cluster/reload` act on the master alone, which brings the daemon back; a worker asked for by name is
+a failed item with error `3009`. From a shell, `wazuh-manager-control start` relaunches only the dead daemon,
 outside the unit.
 
 ## Agent restart and reload

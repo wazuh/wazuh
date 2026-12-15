@@ -23,7 +23,7 @@ from wazuh_testing.modules.aws.patterns import (NO_LOG_PROCESSED, NO_BUCKET_LOG_
 # Local module imports
 from . import event_monitor
 from .configurator import configurator
-from .utils import ERROR_MESSAGE, TIMEOUT, local_internal_options
+from .utils import FETCHING_LOGS_FINISHED, ERROR_MESSAGE, TIMEOUT, local_internal_options
 
 pytestmark = [pytest.mark.agent, pytest.mark.linux]
 
@@ -267,6 +267,14 @@ def test_service_without_only_logs_after(
     )
 
     assert log_monitor.callback_result is not None, ERROR_MESSAGE['incorrect_parameters']
+
+    # The wodle stores the row when it ends, after the module logged the command
+    log_monitor.start(
+        timeout=TIMEOUT[60],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+
+    assert log_monitor.callback_result is not None, ERROR_MESSAGE['fetching_not_finished']
 
     assert path_exist(path=AWS_SERVICES_DB_PATH)
 

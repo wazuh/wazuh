@@ -2500,7 +2500,7 @@ async def test_send_data_to_wdb(WazuhDBConnection_mock):
         def __init__(self):
             self.exceptions = 0
 
-        def send(self, data, raw):
+        def send(self, data, raw, error_log_level=None):
             """Auxiliary method."""
             if self.exceptions == 0:
                 raise TimeoutError
@@ -2551,7 +2551,7 @@ class _ScriptedWazuhDBConnection:
         self.script = list(script)
         self.sent = []
 
-    def send(self, data, raw):
+    def send(self, data, raw, error_log_level=None):
         self.sent.append(data)
         outcome = self.script.pop(0) if self.script else None
         if outcome is not None:

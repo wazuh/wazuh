@@ -103,3 +103,35 @@ def check_secret_sections(new_document: dict, current_document: dict, can_read_s
     for pointer in SECRET_SECTIONS + SECRET_DESTINATION_SECTIONS:
         if _resolve_pointer(new_document, pointer) != _resolve_pointer(current_document, pointer):
             raise WazuhError(1132, extra_message=pointer)
+
+
+def check_upload_without_current(can_read_secrets: bool, upload_configuration: dict = None):
+    """Raise unless the caller may change every protected and secret option.
+
+    Used when the configuration on disk cannot be loaded, so the new one has nothing to be compared with: any
+    protected or secret option may be changing.
+
+    Parameters
+    ----------
+    can_read_secrets : bool
+        Whether the caller holds `cluster:read_secrets` over the node being served.
+    upload_configuration : dict
+        `upload_configuration` block of the API configuration. Default: the running api_conf.
+
+    Raises
+    ------
+    WazuhError(1127), WazuhError(1129)
+        A protected section is not allowed to change by `upload_configuration`.
+    WazuhError(1132)
+        The caller does not hold `cluster:read_secrets`.
+    """
+    if upload_configuration is None:
+        upload_configuration = api_configuration.api_conf['upload_configuration']
+
+    reason = 'the current configuration is not valid, so it cannot be told whether {} changes'
+    for pointer, knob, code in PROTECTED_SECTIONS:
+        if not _knob(upload_configuration, knob):
+            raise WazuhError(code, extra_message=reason.format(pointer))
+
+    if not can_read_secrets:
+        raise WazuhError(1132, extra_message=reason.format(', '.join(SECRET_SECTIONS + SECRET_DESTINATION_SECTIONS)))

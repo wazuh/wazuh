@@ -38,20 +38,6 @@ def _get_release_architecture(system: str, architecture: str) -> str | None:
         case _:
             return None
 
-def _get_release_repository(wazuh_major: str) -> tuple[str, str]:
-    """Returns where the released packages of a major live and the revision
-    suffix of their names.
-    Args:
-        wazuh_major: (str): major version of the package.
-    Returns:
-        (base_url, revision): (tuple[str, str]): repository URL and revision
-            suffix. 5.x packages are published under production/ with no
-            revision; earlier majors keep the "-1" revision.
-    """
-    if int(wazuh_major) >= 5:
-        return f"https://packages.wazuh.com/production/{wazuh_major}.x", ""
-    return f"https://packages.wazuh.com/{wazuh_major}.x", "-1"
-
 def get_release_package_url(component: str, os: str, system: str,
                             wazuh_version: str, architecture: str) -> str | None:
     """Returns the previous stable version for the given arguments.
@@ -68,8 +54,7 @@ def get_release_package_url(component: str, os: str, system: str,
     Returns:
         url: (str): Released package url.
     """
-    wazuh_major = wazuh_version.split(".")[0]
-    base_url, revision = _get_release_repository(wazuh_major)
+    wazuh_major=wazuh_version[0]
 
     match component:
         case "manager":
@@ -78,11 +63,13 @@ def get_release_package_url(component: str, os: str, system: str,
             release_architecture = _get_release_architecture(system,
                                                              architecture)
             url = (
-                f"{base_url}/{system_url}"
-                f"/wazuh-{component}-/{wazuh_version}{revision}{architecture_separator}"
+                f"https://packages.wazuh.com/{wazuh_major}.x/{system_url}"
+                f"/wazuh-{component}-/{wazuh_version}-1{architecture_separator}"
                 f"{release_architecture}.{system}"
             )
         case "agent":
+            # 5.x packages are published under production/ and their names carry no -1 revision.
+            repository = f"https://packages.wazuh.com/production/{wazuh_major}.x"
             match os:
                 case "linux":
                     architecture = architecture or "amd64"
@@ -92,20 +79,20 @@ def get_release_package_url(component: str, os: str, system: str,
                     release_architecture = _get_release_architecture(system,
                                                              architecture)
                     url = (
-                        f"{base_url}/{system_url}"
-                        f"/wazuh-{component}{version_separator}{wazuh_version}{revision}"
+                        f"{repository}/{system_url}"
+                        f"/wazuh-{component}{version_separator}{wazuh_version}"
                         f"{architecture_separator}{release_architecture}.{system}"
                     )
                 case "windows":
                     url = (
-                        f"{base_url}/windows/"
-                        f"wazuh-{component}-{wazuh_version}{revision}.msi"
+                        f"{repository}/windows/"
+                        f"wazuh-{component}-{wazuh_version}.msi"
                     )
                 case "macos":
                     architecture = "arm64" if architecture == "arm64" else "intel64"
                     url = (
-                        f"{base_url}/macos/"
-                        f"wazuh-{component}-{wazuh_version}{revision}.{architecture}.pkg"
+                        f"{repository}/macos/"
+                        f"wazuh-{component}-{wazuh_version}.{architecture}.pkg"
                     )
         case _:
             return None

@@ -215,10 +215,13 @@ def test_DistributedAPI_distribute_function_exception():
         with pytest.raises(WazuhError, match='.* 4001 .*'):
             dapi.get_error_info(Exception("testing"))
 
+    # A node that cannot read its own configuration still reports the error it was asked about, under the name it
+    # read when it started.
     with patch("wazuh.core.cluster.dapi.dapi.get_node_wrapper", return_value=NodeWrapper()):
         dapi = DistributedAPI(f=agent.get_agents_summary_status, logger=logger_)
-        with pytest.raises(Exception, match='.*test_get_error_info.*'):
-            dapi.get_error_info(Exception("testing"))
+        get_error_result = dapi.get_error_info(WazuhError(3006))
+        assert list(get_error_result) == [dapi.node_info['node']]
+        assert get_error_result[dapi.node_info['node']]['error'] == WazuhError(3006).message
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.execute_local_request',
@@ -524,6 +527,29 @@ def test_DistributedAPI_forward_request_errors(mock_client_execute, mock_get_sol
     # Test forward_request when it raises a JSONDecodeError
     dapi_kwargs = {'f': agent.get_agents, 'logger': logger, 'request_type': 'distributed_master'}
     raise_if_exc_routine(dapi_kwargs=dapi_kwargs, expected_error=3036)
+
+
+def test_DistributedAPI_forward_request_one_unreadable_answer_among_several():
+    """When several nodes are asked, an answer that is not JSON fails its own node and keeps the others' answers."""
+    good = AffectedItemsWazuhResult(affected_items=[{'name': 'worker1', 'status': 'OK'}])
+
+    async def execute(command, data):
+        return 'not json' if data.startswith(b'worker2 ') else json.dumps(good, cls=WazuhJSONEncoder)
+
+    nodes_info = AffectedItemsWazuhResult(affected_items=[{'name': 'worker1'}, {'name': 'worker2'}])
+    with patch('wazuh.core.cluster.dapi.dapi.node_info', {'type': 'master', 'node': 'master-node'}), \
+            patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.get_solver_node',
+                  new=AsyncMock(return_value={'worker1': [], 'worker2': []})), \
+            patch('wazuh.core.cluster.dapi.dapi.get_nodes_info', new=AsyncMock(return_value=nodes_info)), \
+            patch('wazuh.core.cluster.local_client.LocalClient.execute', side_effect=execute):
+        dapi = DistributedAPI(f=manager.validation, logger=logger, request_type='distributed_master',
+                              f_kwargs={'node_list': ['worker1', 'worker2']}, nodes=['master-node', 'worker1', 'worker2'])
+        result = loop.run_until_complete(dapi.distribute_function())
+
+    assert isinstance(result, AffectedItemsWazuhResult)
+    assert result.affected_items == [{'name': 'worker1', 'status': 'OK'}]
+    (error, ids), = result.failed_items.items()
+    assert error.code == 3036 and ids == {'worker2'}
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.execute_local_request',
@@ -1126,6 +1152,41 @@ async def test_APIRequestQueue_process(loop_mock, import_module_mock):
                         apirequest.logger = logging.getLogger("apirequest")
                         with pytest.raises(Exception):
                             await apirequest.process(await apirequest.request_queue.get())
+
+
+@pytest.mark.parametrize('raised, code', [(WazuhError(3006, extra_message='bogus_option'), 3006),
+                                         (ValueError('boom'), 1000)])
+@patch("asyncio.get_running_loop")
+async def test_APIRequestQueue_process_answers_an_error_as_json(loop_mock, raised, code):
+    """A request that fails on this node is answered with an error the requester can load, which keeps its code."""
+    sent = []
+
+    class NodeMock:
+        async def send_request(self, command, data):
+            sent.append((command, data))
+
+    class ServerMock:
+        def __init__(self):
+            self.clients = {'wazuh': NodeMock()}
+            self.configuration = {'node_type': 'master'}
+
+    class FailingDistributedAPI:
+        async def distribute_function(self):
+            raise raised
+
+    request = 'wazuh*request_queue*test ' + json.dumps({'f': manager.validation}, cls=WazuhJSONEncoder)
+    with patch("wazuh.core.cluster.dapi.dapi.DistributedAPI", return_value=FailingDistributedAPI()):
+        apirequest = APIRequestQueue(server=ServerMock())
+        apirequest.logger = MagicMock()
+        await apirequest.process(request)
+
+    (command, data), = sent
+    assert command == b'dapi_err'
+    client, answer = data.decode().split(' ', 1)
+    assert client == 'request_queue*test'
+    error = json.loads(answer, object_hook=as_wazuh_object)
+    assert isinstance(error, WazuhException)
+    assert error.code == code
 
 
 @patch("wazuh.core.cluster.dapi.dapi.contextlib.suppress", side_effect=Exception())
