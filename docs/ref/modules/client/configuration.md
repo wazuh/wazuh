@@ -691,6 +691,31 @@ agent.https_download_attempts=2
 agent.https_producer_pause_threshold=2
 ```
 
+### Manager Tasks
+
+The manager marks a task (active response, restart, reload, upgrade) as delivered when a `/control`
+response carries it, and does not send it again. The agent therefore keeps each task until it can
+run it: until its daemons have started, while a reload or restart is in progress, and, except for
+active responses, while an upgrade is running.
+
+A changed shared configuration is applied after the tasks that arrived with it or before it, because
+applying it reloads the daemons those tasks are handed to. When the agent starts with tasks waiting
+and the manager reports a different configuration, it starts with the configuration it already has,
+runs the tasks, and then applies the new configuration. With `<auto_restart>` disabled, that new
+configuration is written to disk and takes effect at the next restart, as for any configuration
+change on a running agent. An agent with no validated configuration on disk, such as a new
+installation, applies the configuration first.
+
+```ini
+# Longest a task waits for the agent to be ready to run it before it is
+# dropped and counted as failed, and longest a changed shared configuration
+# waits for those tasks (or for a restart or reload task still being
+# dispatched) before it is applied anyway; tasks still waiting then are
+# dropped as failed. An upgrade in progress holds the configuration until it
+# finishes. In seconds (default: 300, range 60-3600).
+agent.https_config_defer_max=300
+```
+
 ### Enrollment Retry
 
 Not part of the HTTPS request path, but it bounds how long the agent can be held up before it

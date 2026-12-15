@@ -471,7 +471,19 @@ int agent_info_task_check_and_record(const char* task_id)
         return -1;
     }
 
-    return g_agent_info_impl->checkAndRecordTask(task_id) ? 1 : 0;
+    switch (g_agent_info_impl->checkAndRecordTask(task_id))
+    {
+        case TaskRecordResult::Recorded:
+            return 1;
+
+        case TaskRecordResult::Duplicate:
+            return 0;
+
+        case TaskRecordResult::Unavailable:
+            break;
+    }
+
+    return -1;
 }
 
 int agent_info_vd_offset_observe(uint64_t offset, int* out_changed, int* out_pending, uint64_t* out_pending_offset)

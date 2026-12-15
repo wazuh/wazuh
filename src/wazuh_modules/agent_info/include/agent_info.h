@@ -169,7 +169,8 @@ EXPORTED void agent_info_task_registry_init(uint32_t max_entries, uint32_t ttl_s
  * discarded.
  *
  * @return 1 if `task_id` is new (now recorded); 0 if it is a duplicate;
- *         -1 on error (including: agent_info.db not yet available, null/empty id).
+ *         -1 on error (including: agent_info.db not yet available or already released, a
+ *         failed check/insert, null/empty id). An error is never reported as a duplicate.
  */
 EXPORTED int agent_info_task_check_and_record(const char* task_id);
 
