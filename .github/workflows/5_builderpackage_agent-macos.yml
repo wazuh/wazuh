@@ -335,6 +335,7 @@ jobs:
         with:
           old_package_url: ${{ steps.upgrade-package-url.outputs.testing_package_url }}
           expected_upgrade_version: ${{ env.VERSION }}
+          package_path: packages/macos/output/${{ env.PACKAGE_NAME }}
 
   upload-macos-intel64-to-s3:
     permissions:
@@ -596,6 +597,7 @@ jobs:
         with:
           old_package_url: ${{ steps.upgrade-package-url.outputs.testing_package_url }}
           expected_upgrade_version: ${{ env.VERSION }}
+          package_path: packages/macos/output/${{ env.PACKAGE_NAME }}
 
   upload-macos-arm64-to-s3:
     permissions:

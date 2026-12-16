@@ -8,37 +8,19 @@ inputs:
   expected_upgrade_version:
     description: 'Expected package version after upgrading'
     required: true
-  architecture:
-    type: choice
-    description: Package architecture [intel64, arm64].
-    options:
-      - intel64
-      - arm64
+  package_path:
+    description: 'Path of the package to upgrade to'
     required: true
 
 runs:
   using: 'composite'
   steps:
-    - name: Copy upgrade test script to remote arm64 host
+    - name: Run test upgrade Wazuh agent package
       shell: bash
-      if: inputs.architecture == 'arm64'
+      env:
+        INPUT_OLD_PACKAGE_URL: ${{ inputs.old_package_url }}
+        INPUT_EXPECTED_UPGRADE_VERSION: ${{ inputs.expected_upgrade_version }}
+        INPUT_PACKAGE_PATH: ${{ inputs.package_path }}
       run: |
-        ${{ env.SCP_COMMAND_ARM64 }} ${{ github.action_path }}/smoke_upgrade_test.sh ${{ env.ansible_user_arm64 }}@${{ env.ansible_host_arm64 }}:/tmp/smoke_upgrade_test.sh
-
-    - name: Execute upgrade test script on remote arm64 host
-      shell: bash
-      if: inputs.architecture == 'arm64'
-      run: |
-        ${{ env.SSH_COMMAND_ARM64 }} 'cd ~ && sudo bash /tmp/smoke_upgrade_test.sh ${{ inputs.old_package_url }} ${{ inputs.expected_upgrade_version }} "wazuh/packages/macos/output/*agent*pkg"'
-
-    - name: Copy upgrade test script to remote intel64 host
-      shell: bash
-      if: inputs.architecture == 'intel64'
-      run: |
-        ${{ env.SCP_COMMAND_INTEL64 }} ${{ github.action_path }}/smoke_upgrade_test.sh ${{ env.ansible_user_intel64 }}@${{ env.ansible_host_intel64 }}:/tmp/smoke_upgrade_test.sh
-
-    - name: Execute upgrade test script on remote intel64 host
-      shell: bash
-      if: inputs.architecture == 'intel64'
-      run: |
-        ${{ env.SSH_COMMAND_INTEL64 }} 'sudo bash /tmp/smoke_upgrade_test.sh ${{ inputs.old_package_url }} ${{ inputs.expected_upgrade_version }} "/tmp/${{ env.PACKAGE_NAME }}"'
+        sudo bash "${{ github.action_path }}/smoke_upgrade_test.sh" \
+          "${INPUT_OLD_PACKAGE_URL}" "${INPUT_EXPECTED_UPGRADE_VERSION}" "${INPUT_PACKAGE_PATH}"
