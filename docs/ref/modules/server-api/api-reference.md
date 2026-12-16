@@ -564,8 +564,9 @@ own and one is enough, as with every other operator: `q=references.url=null` ret
 one reference that has no URL, and `q=references.url!=null` those with at least one that has it, so an object
 with both kinds of reference is returned by both. A MITRE field that holds the text `null` is not matched by it.
 On the other collections filtered in memory `null` is plain text. The collections filtered in SQL, such as
-agents, read the lowercase `null` as "no value" (`q=version=null` returns the agents with no version) and any
-other case as text.
+agents, read the lowercase `null` as "no value" for any field, a date included (`q=version=null` returns the
+agents with no version, `q=lastKeepAlive!=null` those that reported at least once) and any other case as text;
+there `null` takes only `=` and `!=`, and `<`, `>` or `~` answer `400` with error `1409`.
 
 With any other literal or operator, a clause on a nested field that no item has matches nothing
 (`q=references.nosuch!=x` returns no objects).

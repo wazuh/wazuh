@@ -766,6 +766,8 @@ class ActiveResponseBuilder:
         self.dispatched = 0
         self.held = 0
         self.discards: Counter = Counter()
+        #: Document id of the first response held because its event is not visible yet, if any.
+        self._event_hold: Optional[str] = None
         #: Whether dispatch() had anything to handle (set by it).
         self.worked = False
         self._bookmark_file = (
@@ -893,6 +895,7 @@ class ActiveResponseBuilder:
                     # their discard is reported again with them. Bounded by the grace window, and
                     # the alternative is the per-document state this cursor exists to avoid.
                     self._bookmark_file.page_end_sort = resolved_through
+                    self._event_hold = ar.doc_id
                 self.logger.debug(
                     f"Expected event `{event_id}` (`{index_id}`) is not visible yet. "
                     f"Holding active response `{ar.doc_id}` and the rest of the page."
@@ -1148,6 +1151,12 @@ class ActiveResponseBuilder:
         # those responses are dispatched once more: the duplicate create_task calls are absorbed
         # by the deterministic task id, which is what makes one write per page safe (and saves one
         # fsync per response).
+        if self._event_hold is not None and not self.cancelled.is_set():
+            # Said once per cycle, like the other two holds: the per-response lines are at debug level.
+            self.logger.warning(
+                f"The event of active response `{self._event_hold}` is not visible yet. Holding the cursor "
+                "short of it so it and the rest of the page are read again on the next cycle."
+            )
         if self.cancelled.is_set():
             self.logger.debug("Dispatch interrupted. Leaving the cursor as it is.")
         elif hold_reason is not None:

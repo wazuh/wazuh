@@ -13,6 +13,11 @@ parser).
 | `wazuh-manager-internal-options.conf` | `/etc/wazuh-manager` | 640 `root:wazuh-manager` | Internal tuning parameters (`key=value`); ships with comments only, the defaults are compiled in, and an existing file is kept |
 | `api.yaml` | `/var/wazuh-manager/api/configuration/` | 660 `root:wazuh-manager` | REST API configuration (see [Server API configuration](../../modules/server-api/configuration.md)). Also installed (660) on a worker, which runs no API but still checks it at every start (`wazuh-manager-apid -t`, error 20), and whose `wazuh-manager-clusterd` reads it when it starts and applies it to the requests the master forwards — for example the `upload_configuration` limits of a `PUT /cluster/{node_id}/configuration` aimed at that node |
 
+A configuration uploaded through the Server API (`PUT /cluster/{node_id}/configuration`) replaces
+`wazuh-manager.conf` in one step, so no reader sees part of it. The API runs as `wazuh-manager` and cannot give
+the new file to `root`: after an upload it is `wazuh-manager:wazuh-manager`, mode unchanged. Every reader goes by
+the group, so nothing else changes.
+
 `wazuh-manager.conf` is **generated, not shipped**: the installer and the packages write it once
 (`src/init/gen_wazuh.sh conf manager <dist> <version>` prints the same document) from the templates in
 `etc/templates/config/generic/` and the `<remote>` block `WriteRemote()` writes, validate it with
