@@ -1785,7 +1785,7 @@ static void assert_batch_size_is_raised_to_the_minimum(const char *size) {
              "<manager><endpoint>10.0.0.1:1517</endpoint></manager>"
              "<batch><size>%s</size></batch>", size);
     snprintf(message, sizeof(message),
-             "Value '%s' of element 'size' is below the minimum of 1KB. Using 1KB.", size);
+             "Value '%s' of element 'size' is below the minimum of 1024 bytes. Using 1024 bytes.", size);
 
     expect_string(__wrap__mwarn, formatted_msg, message);
 
@@ -1998,6 +1998,21 @@ static void test_read_agent_batch_takes_the_limits_from_the_file(void **state) {
 
     assert_int_equal(batch.size, 3 * 1024 * 1024);
     assert_int_equal(batch.interval, 45);
+
+    remove(BATCH_TEST_CONF);
+}
+
+static void test_read_agent_batch_raises_a_small_size_without_warning(void **state) {
+    agent_batch batch = {0};
+
+    /* No mwarn expected: only agentd logs a raised size. */
+    write_conf("<ossec_config><agent>"
+               "<batch><size>512</size></batch>"
+               "</agent></ossec_config>");
+
+    w_read_agent_batch(BATCH_TEST_CONF, NULL, &batch);
+
+    assert_int_equal(batch.size, 1024);
 
     remove(BATCH_TEST_CONF);
 }
@@ -2348,6 +2363,7 @@ int main(void) {
         cmocka_unit_test(test_fresh_install_template_shape),
         cmocka_unit_test(test_agent_invalid_tag_is_rejected),
         cmocka_unit_test(test_read_agent_batch_takes_the_limits_from_the_file),
+        cmocka_unit_test(test_read_agent_batch_raises_a_small_size_without_warning),
         cmocka_unit_test(test_read_agent_batch_leaves_the_caller_defaults_when_absent),
         cmocka_unit_test(test_read_agent_batch_applies_the_local_file_with_no_shared_one),
         cmocka_unit_test(test_read_agent_batch_applies_nothing_when_the_block_is_rejected),
