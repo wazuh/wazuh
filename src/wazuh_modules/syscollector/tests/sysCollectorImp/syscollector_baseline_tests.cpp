@@ -60,6 +60,11 @@ namespace
         R"({"service_id":"wazuh-agent","service_name":"Wazuh Agent","service_description":"Monitors system activity","service_state":"running","service_sub_state":"subState","service_start_type":"auto","service_type":"type","process_pid":1234,"service_exit_code":0,"service_win32_exit_code":0,"process_executable":"/usr/bin/wazuh-agent","service_address":"/lib/systemd/system/wazuh-agent.service","user_name":"root","service_enabled":"enabled","service_following":"following","service_object_path":"objectPath","service_target_ephemeral_id":0,"service_target_type":"jobType","service_target_address":"jobPath","file_path":"sourcePath"})"
     };
 
+    constexpr auto BROWSER_EXTENSIONS_JSON
+    {
+        R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"1710489821000","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
+    };
+
     /// @brief One user, or two when @p withNewUser: the second is the real change a scan reports.
     nlohmann::json usersData(bool withNewUser)
     {
@@ -394,6 +399,50 @@ TEST_F(SyscollectorBaselineTest, CleanupClearsTheBaselineOfTheTablesItEmpties)
     EXPECT_FALSE(Syscollector::instance().hasDataInTable(SERVICES_TABLE));
     EXPECT_EQ(baseline(SERVICES_TABLE), 0);
     EXPECT_EQ(baseline(USERS_TABLE), usersBaseline);
+}
+
+// A collector switched off while its table is empty has no rows to clean up, but still loses its
+// baseline: what its next scan finds once switched back on is not reported.
+TEST_F(SyscollectorBaselineTest, EmptyDisabledCollectorLosesItsBaseline)
+{
+    scanOnce({.users = true, .browserExtensions = true}, false);
+    ASSERT_FALSE(Syscollector::instance().hasDataInTable(BROWSER_EXTENSIONS_TABLE));
+    ASSERT_GT(baseline(BROWSER_EXTENSIONS_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    scanOnce({.users = true, .browserExtensions = false}, false);
+    Syscollector::instance().deleteDisableCollectorsData();
+    EXPECT_EQ(baseline(BROWSER_EXTENSIONS_TABLE), 0);
+    Syscollector::instance().destroy();
+    clearCaptures();
+
+    const auto spInfo {makeSysInfo(false)};
+    ON_CALL(*spInfo, browserExtensions()).WillByDefault(Return(nlohmann::json::parse(BROWSER_EXTENSIONS_JSON)));
+    initModule({.users = true, .browserExtensions = true}, spInfo);
+    Syscollector::instance().scan();
+
+    EXPECT_TRUE(reportsOf(BROWSER_EXTENSIONS_TABLE).empty());
+    EXPECT_EQ(persistedTo(SYSCOLLECTOR_SYNC_INDEX_BROWSER_EXTENSIONS), 1);
+    EXPECT_GT(baseline(BROWSER_EXTENSIONS_TABLE), 0);
+}
+
+// Same, with first-scan events requested: the items found are reported.
+TEST_F(SyscollectorBaselineTest, EmptyDisabledCollectorReportsWhenFirstScanEventsAreRequested)
+{
+    scanOnce({.users = true, .browserExtensions = true}, false, true);
+    Syscollector::instance().destroy();
+
+    scanOnce({.users = true, .browserExtensions = false}, false, true);
+    Syscollector::instance().deleteDisableCollectorsData();
+    Syscollector::instance().destroy();
+    clearCaptures();
+
+    const auto spInfo {makeSysInfo(false)};
+    ON_CALL(*spInfo, browserExtensions()).WillByDefault(Return(nlohmann::json::parse(BROWSER_EXTENSIONS_JSON)));
+    initModule({.users = true, .browserExtensions = true}, spInfo, true);
+    Syscollector::instance().scan();
+
+    EXPECT_EQ(reportsOf(BROWSER_EXTENSIONS_TABLE)["created"], 1);
 }
 
 // A stop skips the tasks still to run. Their tables were not scanned, so they get no baseline.
