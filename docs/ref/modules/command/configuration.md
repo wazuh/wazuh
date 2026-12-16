@@ -53,7 +53,7 @@ Command line to execute.
 Time between command executions.
 
 - **Default value:** `2s`
-- **Allowed values:** A positive number, optionally with a suffix: `s` (seconds, the default), `m` (minutes), `h` (hours), `d` (days), `w` (weeks), `M` (months)
+- **Allowed values:** A positive decimal number (a leading `0` does not make it octal), optionally with a suffix: `s` (seconds, the default), `m` (minutes), `h` (hours), `d` (days), `w` (weeks), `M` (months)
 - **Minimum:** `1s`
 - **Note:** With `time`, `wday` or `day`, the interval must be a multiple of a day, a week or a month respectively;
   any other value is replaced with `1d`, `1w` or `1M` and a warning. An interval in months with none of the three
@@ -80,7 +80,7 @@ Execute command without forwarding output to the manager.
 Maximum execution time (0 = no timeout).
 
 - **Default value:** `0` (no timeout)
-- **Allowed values:** Non-negative integer (seconds)
+- **Allowed values:** Non-negative decimal integer (seconds); a leading `0` does not make it octal
 - **Note:** A command that exceeds it is stopped (on Linux and macOS: `SIGTERM` to its process group, then `SIGKILL`
   after `wazuh_modules.kill_timeout` seconds), `Timeout overtaken.` is logged and the event reports exit code `-1`
 

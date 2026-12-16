@@ -124,7 +124,7 @@ int wm_command_read(xml_node **nodes, wmodule *module, int agent_cfg)
             }
         } else if (!strcmp(nodes[i]->element, XML_TIMEOUT)) {
             char *endptr;
-            command->timeout = strtol(nodes[i]->content, &endptr, 0);
+            command->timeout = strtol(nodes[i]->content, &endptr, 10);
 
             if (*endptr || command->timeout < 0) {
                 merror("Invalid content for tag '%s' at module '%s'.", XML_TIMEOUT, WM_COMMAND_CONTEXT.name);

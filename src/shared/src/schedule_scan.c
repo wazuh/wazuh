@@ -76,7 +76,7 @@ int sched_scan_read(sched_scan_config *scan_config, xml_node **nodes, const char
             }
         } else if (!strcmp(nodes[i]->element, XML_INTERVAL)) { //<interval></interval>
             char *endptr;
-            scan_config->interval = strtoul(nodes[i]->content, &endptr, 0);
+            scan_config->interval = strtoul(nodes[i]->content, &endptr, 10);
 
             if (scan_config->interval <= 0 || scan_config->interval >= UINT_MAX) {
                 merror("Invalid interval value at module '%s'", MODULE_NAME);
