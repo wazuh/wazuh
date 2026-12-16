@@ -938,11 +938,11 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
          * trigger re-enrollment -- a new identity fixes none of them, and #39064 states the rule
          * as "preserves credentials and explicitly prevents re-enrollment".
          *
-         * It does NOT stop the loop, though: only a refusal of the token itself does, and that
-         * never reaches this function. A 401 here can still be fixed without the agent doing
-         * anything -- the manager's own authd.pass corrected to match
-         * this endpoint's, or a re-enrollment secret restored on the master -- and an agent that
-         * stopped would not notice. The retry is bounded by the caller's backoff ramp.
+         * It does NOT stop the loop, though, unless an enrollment token signed the request (below).
+         * A 401 here can still be fixed without the agent doing anything -- the manager's own
+         * authd.pass corrected to match this endpoint's, or a re-enrollment secret restored on the
+         * master -- and an agent that stopped would not notice. The retry is bounded by the
+         * caller's backoff ramp.
          *
          * With a password the mismatch can be on either side, and the file the operator is most
          * likely to have got wrong is this agent's own, so the line names it. */
@@ -958,6 +958,13 @@ STATIC w_enroll_status_t w_enrollment_classify_auth_failure(const char *auth_cla
                 mdebug1("Enrollment still rejected by the manager: the enrollment password in '%s' "
                         "does not match the manager's; retrying.", path);
             }
+            return W_ENROLL_ERR_AUTH_RETRY;
+        }
+
+        /* Neither token caller retries this (token_enroll_classify_refusal()), so no retry is claimed. */
+        if (credential == W_ENROLL_CREDENTIAL_TOKEN) {
+            merror("Enrollment rejected by the manager: the enrollment token's signature was refused%s%s.",
+                   detail_sep, detail);
             return W_ENROLL_ERR_AUTH_RETRY;
         }
 

@@ -1181,6 +1181,19 @@ static void test_invalid_signature_without_a_lost_answer_keeps_the_generic_advic
     assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
+/* A token-signed attempt is not retried by its callers, so the line must not claim it is. */
+static void test_invalid_signature_on_an_enrollment_token_does_not_claim_a_retry(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+
+    set_error_body(&result, 401, "\"invalid_signature\"", "Invalid client authentication");
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: the enrollment token's signature was refused: "
+                  "Invalid client authentication.");
+    assert_int_equal(w_enrollment_process_response(&result, TEST_TOKEN_KID, NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
 static void test_a_request_that_never_left_the_agent_is_not_a_lost_answer(void **state) {
     (void)state;
     hc_enroll_result_t never_sent = {0};
@@ -2326,6 +2339,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_process_response_409_is_duplicate, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_lost_answer_then_invalid_signature_explains_the_rotation, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_invalid_signature_without_a_lost_answer_keeps_the_generic_advice, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_invalid_signature_on_an_enrollment_token_does_not_claim_a_retry, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_a_request_that_never_left_the_agent_is_not_a_lost_answer, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_outcome_unknown_503_then_pending_rotation_is_explained, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_503_that_never_reached_authd_is_not_a_lost_answer, setup_test, teardown_test),
