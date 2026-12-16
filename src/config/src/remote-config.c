@@ -19,6 +19,8 @@
 #define STATIC static
 #endif
 
+#define REMOTED_LOCAL_IP_FAMILY "Invalid 'remote.legacy.local_ip' option: '%s' is an %s address and 'remote.legacy.ipv6' is '%s'."
+
 /**
  * @brief rejects a remote.https string option that would overflow the fixed-size
  *        C-ABI buffer it's later copied into by secure.c's HandleSecure(), instead of
@@ -419,6 +421,26 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
         }
         if (logr->proto == 0) {
             logr->proto = REMOTED_NET_PROTOCOL_DEFAULT;
+        }
+        /* The address must be of the listener's family: one the socket cannot use would leave it
+         * bound to every interface. 0.0.0.0 on an IPv6 listener asks for exactly that. */
+        if (logr->lip != NULL) {
+            const bool lip_is_ipv6 = strchr(logr->lip, ':') != NULL;
+            /* The message names the address as it was written, not the expanded form kept in lip */
+            const cJSON *written = cJSON_GetObjectItem(legacy, "local_ip");
+            const char *lip_written = cJSON_IsString(written) && written->valuestring != NULL ? written->valuestring : logr->lip;
+
+            if (logr->ipv6 && !lip_is_ipv6) {
+                if (strcmp(logr->lip, REMOTED_LEGACY_LOCAL_IP_DEFAULT) == 0) {
+                    os_free(logr->lip);
+                } else {
+                    merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv4", "yes");
+                    return (OS_INVALID);
+                }
+            } else if (!logr->ipv6 && lip_is_ipv6) {
+                merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv6", "no");
+                return (OS_INVALID);
+            }
         }
         if (logr->lip == NULL && !logr->ipv6) {
             os_strdup(REMOTED_LEGACY_LOCAL_IP_DEFAULT, logr->lip);

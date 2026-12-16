@@ -1794,7 +1794,16 @@ class WazuhDBQuery(object):
             self.query += " WHERE " if 'WHERE' not in self.query else ' AND '
 
     def _process_filter(self, field_name, field_filter, q_filter):
-        if field_name in self.date_fields and not isinstance(q_filter['value'], (int, float)):
+        if q_filter['value'] is None and 'rbac' not in field_name:
+            # `null` addresses a field with no value, whatever the field holds (a date too): only equality has
+            # a meaning for it.
+            if q_filter['operator'] not in ('=', '!='):
+                raise WazuhError(1409, "Valid operators for a null value: =, !=. Used operator: {}".format(
+                    next((k for k, v in self.query_operators.items() if v == q_filter['operator']),
+                         q_filter['operator'])))
+            self.query += '{} IS {}null'.format(self.fields[field_name].split(' as ')[0],
+                                                'NOT ' if q_filter['operator'] == '!=' else '')
+        elif field_name in self.date_fields and not isinstance(q_filter['value'], (int, float)):
             # Filter a date, only if it is a string and it can be derived into a date.
             # If it matches the same format as DB (timestamp integer), filter directly by value (next if cond).
             self._filter_date(q_filter, field_name)
@@ -1802,20 +1811,17 @@ class WazuhDBQuery(object):
             self.query += f"{field_name.lstrip('rbac_')} {q_filter['operator']} (:{field_filter})"
             self.request[field_filter] = q_filter['value']
         else:
-            if q_filter['value'] is not None:
-                self.request[field_filter] = q_filter['value'] if field_name != "version" else re.sub(
-                    r'([a-zA-Z])([v])', r'\1 \2', q_filter['value'])
-                self.query += '{} {} :{}'.format(self.fields[field_name].split(' as ')[0], q_filter['operator'],
-                                                 field_filter)
-                if q_filter['operator'] == 'LIKE':
-                    # '~' is a substring match, as on the collections filtered in memory: '%' and '_' are literal
-                    self.request[field_filter] = "%{}%".format(escape_like(self.request[field_filter]))
-                    self.query += " ESCAPE '\\'"
-                if not field_filter.isdigit():
-                    # filtering without being uppercase/lowercase sensitive
-                    self.query += ' COLLATE NOCASE'
-            else:
-                self.query += '{} IS null'.format(self.fields[field_name])
+            self.request[field_filter] = q_filter['value'] if field_name != "version" else re.sub(
+                r'([a-zA-Z])([v])', r'\1 \2', q_filter['value'])
+            self.query += '{} {} :{}'.format(self.fields[field_name].split(' as ')[0], q_filter['operator'],
+                                             field_filter)
+            if q_filter['operator'] == 'LIKE':
+                # '~' is a substring match, as on the collections filtered in memory: '%' and '_' are literal
+                self.request[field_filter] = "%{}%".format(escape_like(self.request[field_filter]))
+                self.query += " ESCAPE '\\'"
+            if not field_filter.isdigit():
+                # filtering without being uppercase/lowercase sensitive
+                self.query += ' COLLATE NOCASE'
 
     def _add_filters_to_query(self):
         self._parse_filters()

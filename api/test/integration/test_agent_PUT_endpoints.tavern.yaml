@@ -1103,8 +1103,8 @@ stages:
         use_http: true
         upgrade_version: 5.0.0
     response:
-      # The repository scheme comes from the node configuration: no <task-manager><wpk_repository>
-      # is set here, so the node uses the https one and refuses use_http with 1829 (past the
+      # The repository scheme comes from the node configuration: the env's <task-manager><wpk_repository>
+      # (ossec_base.conf) names no scheme, so the node uses https and refuses use_http with 1829 (past the
       # version check, since 5.0.0 > agent 007's real v4.14.1).
       status_code: 200
       json:
@@ -1296,6 +1296,8 @@ stages:
         os.version: '18.04.6 LTS'
         q: registerIP=any;id<7;id>5
     response:
+      # The env's <task-manager><wpk_repository> (ossec_base.conf) never resolves, so the versions
+      # lookup fails with 1822 whatever packages.wazuh.com publishes.
       status_code: 200
       json:
         error: 1

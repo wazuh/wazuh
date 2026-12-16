@@ -519,9 +519,10 @@ validate_ca_certificate() {
     # a host west of UTC would compute an epoch shifted later than the real
     # notBefore/notAfter (east of UTC, shifted earlier), silently rejecting a
     # genuinely-valid, freshly-issued CA as "not yet valid".
+    # LC_ALL=C: %b only matches the locale's month names, openssl prints English ones.
     if [[ "$OS" == "Darwin" ]]; then
-        CA_NOT_BEFORE_EPOCH=$(TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_BEFORE}" +%s 2>/dev/null)
-        CA_NOT_AFTER_EPOCH=$(TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_AFTER}" +%s 2>/dev/null)
+        CA_NOT_BEFORE_EPOCH=$(LC_ALL=C TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_BEFORE}" +%s 2>/dev/null)
+        CA_NOT_AFTER_EPOCH=$(LC_ALL=C TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_AFTER}" +%s 2>/dev/null)
     else
         CA_NOT_BEFORE_EPOCH=$(date -d "${CA_NOT_BEFORE}" +%s 2>/dev/null)
         CA_NOT_AFTER_EPOCH=$(date -d "${CA_NOT_AFTER}" +%s 2>/dev/null)

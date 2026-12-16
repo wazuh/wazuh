@@ -17,7 +17,7 @@ namespace cm::sync
 struct SpaceStatus
 {
     std::string name;                                  ///< Space name (e.g., "standard", "custom")
-    bool available {false};                            ///< Has been synced at least once
+    bool available {false};                            ///< An enabled route serves the space
     bool enabled {false};                              ///< Whether the space is enabled in the remote policy
     base::SyncStatus status {base::SyncStatus::READY}; ///< Current state: ready, running, or failed
     std::string hash;                                  ///< Last known content hash

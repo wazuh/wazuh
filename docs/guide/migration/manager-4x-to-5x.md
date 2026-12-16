@@ -784,7 +784,9 @@ A 4.x agent on the legacy channel keeps:
   [unclassified events](../../ref/modules/engine/README.md#unclassified-events) are indexed;
 - keepalives, so version, OS and status stay current in the agent list;
 - centralized configuration (`agent.conf` of its groups);
-- remote upgrade through the manager.
+- remote upgrade through the manager, when the agent is connected over TCP (an agent connected
+  over UDP is not served, see
+  [Remote agent upgrade](remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
 
 It does not get active response, inventory or FIM state synchronization, or vulnerability
 detection: 5.0's `wazuh-states-*` indices stay empty for it until it runs 5.0. Nor does it keep the
@@ -819,8 +821,10 @@ migrated fleet:
     [Trust anchor delivery](remote-agent-upgrade.md#trust-anchor-delivery-to-legacy-agents).
     A 4.x agent does not fetch its task: `wazuh-manager-remoted` hands it over on its next poll of
     the pending tasks, every `remoted.legacy_task_polling_interval` seconds (default `900`), so an
-    upgrade that shows no activity for a quarter of an hour is waiting, not failing. The two lines
-    to look for, in that order:
+    upgrade that shows no activity for a quarter of an hour is waiting, not failing. An agent
+    connected over UDP is the exception: its task is never handed over (see
+    [Confirm the agents connect over TCP](remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
+    The two lines to look for, in that order:
 
     ```console
     wazuh-manager-remoted: INFO: legacy_task_delivery: agent '003': delivered the manager CA as 'root-ca.pem' for task '...'; the agent can verify this manager after the upgrade
@@ -867,9 +871,9 @@ it holds on disk still changes, and it is worth knowing before you upgrade a fle
    package manager's own output:
 
    ```console
-   wazuh-agent: removed the fleet-wide enrollment password at /var/ossec/etc/authd.pass. 5.0 enrols
-   with an enrollment token (WAZUH_ENROLLMENT_TOKEN); an agent enrolled before the upgrade holds no
-   re-enrollment secret and must be re-pointed with a token if the manager stops recognising its key.
+   wazuh-agent: removed the shared enrollment password at /var/ossec/etc/authd.pass. Wazuh 5.0 agents
+   enroll with an enrollment token (WAZUH_ENROLLMENT_TOKEN). An agent enrolled before this upgrade has
+   no re-enrollment secret: if the manager stops recognizing its key, enroll it again with a token.
    ```
 
 4. The agent restarts, reads the manager address out of its legacy `<client>` block, and connects

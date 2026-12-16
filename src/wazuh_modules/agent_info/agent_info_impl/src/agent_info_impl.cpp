@@ -93,6 +93,24 @@ static const std::map<std::string, std::vector<std::string>> MODULE_INDICES_MAP
         }
     }};
 
+// Splits a comma-separated group list, skipping empty entries
+static std::vector<std::string> splitGroupsCsv(const std::string& csv)
+{
+    std::vector<std::string> groups;
+    std::istringstream iss(csv);
+    std::string group;
+
+    while (std::getline(iss, group, ','))
+    {
+        if (!group.empty())
+        {
+            groups.push_back(group);
+        }
+    }
+
+    return groups;
+}
+
 const char* AGENT_METADATA_SQL_STATEMENT = "CREATE TABLE IF NOT EXISTS agent_metadata ("
                                            "agent_id          TEXT NOT NULL PRIMARY KEY,"
                                            "agent_name        TEXT,"
@@ -512,12 +530,8 @@ void AgentInfoImpl::populateAgentMetadata()
     // Re-query agentd for fresh handshake data on every cycle instead of relying on a
     // one-time cached copy (see #37543): a manager-side cluster_name change is picked up
     // by agentd on reconnect, but was never re-read here, so it stayed stale until the
-    // agent process restarted.
-    //
-    // Scoped to cluster_name only. agent_groups is intentionally NOT taken
-    // from this live query (see the groups block below for why) - the callback still
-    // reports it, since agentd's gethandshake returns both fields together, but the
-    // value is discarded here rather than tracked across cycles.
+    // agent process restarted. agent_groups comes from the same query; agentd updates it
+    // whenever a manager Notify reports a changed list, so no reconnect is needed.
     if (m_handshakeQueryFunction)
     {
         char clusterNameBuf[256] = {0};
@@ -529,6 +543,7 @@ void AgentInfoImpl::populateAgentMetadata()
                                      sizeof(agentGroupsBuf)))
         {
             m_lastLiveClusterName = clusterNameBuf;
+            m_lastLiveAgentGroups = agentGroupsBuf;
             m_hasLiveHandshakeSucceededOnce = true;
         }
         else
@@ -548,47 +563,27 @@ void AgentInfoImpl::populateAgentMetadata()
 
     agentMetadata["cluster_name"] = cluster_name;
 
-    // Get agent groups (only for agents)
-    // Priority: 1) Groups from handshake, 2) Groups from merged.mg
-    //
-    // Deliberately out of scope for #37543 (which is about cluster_name
-    // staying live): group reassignments are pushed by remoted via merged.mg without
-    // necessarily forcing a reconnect, whereas agentd's handshake-sourced group list is
-    // only refreshed on (re)connect. Preferring the live handshake groups on every cycle
-    // (as cluster_name now does) would freeze group membership at the last
-    // handshake value and ignore merged.mg-driven changes until the next reconnect - a
-    // regression from the pre-existing behavior below. So groups keep the original
-    // one-shot-at-startup consumption, independent of the live cluster_name
-    // re-query above.
+    // Groups priority: 1) live list from agentd (the manager's own list, last known good
+    // on a failed query), 2) startup handshake cache, only until a live query succeeds,
+    // 3) merged.mg, whose header can't reliably tell a single group name from a multigroup hash.
     std::vector<std::string> groups;
-
-    // First, try to get groups from handshake (received from manager)
     const char* handshake_groups = agent_info_get_agent_groups();
 
-    if (handshake_groups && handshake_groups[0] != '\0')
+    if (m_hasLiveHandshakeSucceededOnce && !m_lastLiveAgentGroups.empty())
     {
-        // Parse CSV groups from handshake
-        std::string groups_str(handshake_groups);
-        std::istringstream iss(groups_str);
-        std::string group;
-
-        while (std::getline(iss, group, ','))
-        {
-            if (!group.empty())
-            {
-                groups.push_back(group);
-            }
-        }
-
+        groups = splitGroupsCsv(m_lastLiveAgentGroups);
+        m_logFunction(LOG_DEBUG, "Using " + std::to_string(groups.size()) + " groups from agentd");
+    }
+    else if (!m_hasLiveHandshakeSucceededOnce && handshake_groups && handshake_groups[0] != '\0')
+    {
+        groups = splitGroupsCsv(handshake_groups);
         m_logFunction(LOG_DEBUG, "Using " + std::to_string(groups.size()) + " groups from manager handshake");
 
-        // Clear handshake groups after consuming them
-        // Subsequent calls will read from merged.mg
+        // One-shot cache: later cycles use the live list or merged.mg
         agent_info_clear_agent_groups();
     }
     else
     {
-        // Fall back to reading from merged.mg
         groups = readAgentGroups();
     }
 

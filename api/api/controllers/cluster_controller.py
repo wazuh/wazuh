@@ -16,7 +16,8 @@ from api.util import remove_nones_to_dict, parse_api_param, raise_if_exc
 from api.validator import check_component_configuration_pair
 from wazuh.core.cluster.control import get_system_nodes
 from wazuh.core.cluster.dapi.dapi import DistributedAPI
-from wazuh.core.exception import WazuhError, WazuhPermissionError
+from wazuh.core.cluster.cluster import get_node
+from wazuh.core.exception import WazuhError, WazuhException, WazuhPermissionError
 from wazuh.core.results import AffectedItemsWazuhResult
 from wazuh.rbac.decorators import holds_action_on_any_node
 
@@ -24,6 +25,55 @@ logger = logging.getLogger('wazuh-api')
 
 # Content types accepted by PUT /cluster/{node_id}/configuration (the body is the XML text either way)
 CONFIGURATION_CONTENT_TYPES = ('application/octet-stream', 'application/xml')
+
+
+# The cluster daemon cannot be reached through its local socket (it is not running).
+CLUSTER_UNREACHABLE_CODE = 3009
+
+
+class ClusterUnreachable(Exception):
+    """The names of the cluster nodes cannot be asked for: the cluster daemon of this node does not answer."""
+
+    def __init__(self, error: WazuhException):
+        super().__init__(error.message)
+        self.error = error
+
+
+async def _system_nodes(local_fallback: bool = False) -> list:
+    """Get the names of the cluster nodes, the master first.
+
+    A failure is logged and answered as the error it is, with its code and text, never as a bare 500. With
+    `local_fallback` an unreachable cluster daemon is the caller's to answer or to log (`_answer_unreachable`).
+
+    Parameters
+    ----------
+    local_fallback : bool
+        Raise `ClusterUnreachable` when the cluster daemon does not answer, for the operations that can still be
+        served by this node alone.
+
+    Returns
+    -------
+    list
+        Name of each cluster node.
+    """
+    try:
+        return raise_if_exc(await get_system_nodes())
+    except WazuhException as e:
+        if local_fallback and e.code == CLUSTER_UNREACHABLE_CODE:
+            raise ClusterUnreachable(e)
+        _answer_unreachable(e)
+
+
+def _answer_unreachable(error: WazuhException):
+    """Log why the cluster nodes could not be listed and answer that error.
+
+    Parameters
+    ----------
+    error : WazuhException
+        The failure of the node listing.
+    """
+    logger.error(f'The cluster nodes could not be listed: {error.message}')
+    raise_if_exc(error)
 
 
 async def get_cluster_node(pretty: bool = False, wait_for_complete: bool = False) -> ConnexionResponse:
@@ -43,7 +93,7 @@ async def get_cluster_node(pretty: bool = False, wait_for_complete: bool = False
     """
     f_kwargs = {}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=cluster.get_node_wrapper,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='local_any',
@@ -105,7 +155,7 @@ async def get_cluster_nodes(pretty: bool = False, wait_for_complete: bool = Fals
                 'q': q,
                 'distinct': distinct}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=cluster.get_nodes_info,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='local_master',
@@ -144,7 +194,7 @@ async def get_healthcheck(pretty: bool = False, wait_for_complete: bool = False,
     """
     f_kwargs = {'filter_node': nodes_list}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=cluster.get_health_nodes,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='local_master',
@@ -206,7 +256,7 @@ async def get_config(pretty: bool = False, wait_for_complete: bool = False) -> C
     """
     f_kwargs = {}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=cluster.read_config_wrapper,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='local_any',
@@ -245,7 +295,22 @@ async def get_status_node(node_id: str, pretty: bool = False, wait_for_complete:
     """
     f_kwargs = {'node_id': node_id}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    try:
+        nodes = await _system_nodes(local_fallback=True)
+    except ClusterUnreachable as unreachable:
+        # The status of this node does not need the cluster daemon, and is what tells that it is the one down.
+        if node_id != get_node()['node']:
+            _answer_unreachable(unreachable.error)
+        dapi = DistributedAPI(f=manager.get_status,
+                              request_type='local_master',
+                              is_async=False,
+                              wait_for_complete=wait_for_complete,
+                              logger=logger,
+                              rbac_permissions=request.context['token_info']['rbac_policies'],
+                              nodes=[node_id]
+                              )
+        return json_response(raise_if_exc(await dapi.distribute_function()), pretty=pretty)
+
     dapi = DistributedAPI(f=manager.get_status,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -281,7 +346,7 @@ async def get_info_node(node_id: str, pretty: bool = False, wait_for_complete: b
     """
     f_kwargs = {'node_id': node_id}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.get_basic_info,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -333,7 +398,7 @@ async def get_configuration_node(node_id: str, pretty: bool = False, wait_for_co
                 'field': field,
                 'raw': raw}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.read_manager_conf,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -373,7 +438,7 @@ async def get_daemon_stats_node(node_id: str, pretty: bool = False, wait_for_com
     f_kwargs = {'node_id': node_id,
                 'daemons_list': daemons_list}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=stats.get_daemons_stats,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -412,7 +477,7 @@ async def get_remoted_tls_node(node_id: str, pretty: bool = False,
     """
     f_kwargs = {'node_id': node_id}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     # Without remoted: it is what this endpoint reports on, and the default basic_services would have
     # check_wazuh_status() answer 1017 for the one state the contract above promises to describe.
     dapi = DistributedAPI(f=manager.get_remoted_tls,
@@ -482,7 +547,7 @@ async def get_log_node(node_id: str, pretty: bool = False, wait_for_complete: bo
                 'select': select,
                 'distinct': distinct}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.ossec_log,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -517,7 +582,7 @@ async def get_log_summary_node(node_id: str, pretty: bool = False,
     """
     f_kwargs = {'node_id': node_id}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.ossec_log_summary,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -552,7 +617,7 @@ async def get_api_config(pretty: bool = False, wait_for_complete: bool = False,
     """
     f_kwargs = {'node_list': nodes_list}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.get_api_config,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -587,6 +652,54 @@ def _use_operation_messages(result: AffectedItemsWazuhResult, result_kwargs: dic
         result.none_msg = result_kwargs['none_msg']
 
 
+async def _restart_or_reload_this_node(f: callable, nodes_list, error: WazuhException,
+                                       pretty: bool) -> ConnexionResponse:
+    """Restart or reload this node alone, when its cluster daemon does not answer.
+
+    Restarting the node is what brings the cluster daemon back, so the operation must not depend on it. The workers
+    cannot be reached meanwhile: the ones asked for by name are reported as failed, with the reason, and a request
+    for every node says in its message that only this one was reached.
+
+    Parameters
+    ----------
+    f : callable
+        Framework function of the operation, `manager.restart` or `manager.reload`.
+    nodes_list : list or str
+        List of node IDs, or '*' for every node.
+    error : WazuhException
+        Why the cluster daemon could not be reached.
+    pretty : bool
+        Show results in human-readable format.
+
+    Returns
+    -------
+    ConnexionResponse
+        API response.
+    """
+    this_node = get_node()['node']
+    requested = [] if nodes_list == '*' else [nodes_list] if isinstance(nodes_list, str) else list(nodes_list)
+    if requested and this_node not in requested:
+        _answer_unreachable(error)
+
+    dapi = DistributedAPI(f=f,
+                          request_type='local_master',
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies'],
+                          nodes=[this_node]
+                          )
+    result = raise_if_exc(await dapi.distribute_function())
+    for node in dict.fromkeys(requested):
+        if node != this_node:
+            result.add_failed_item(id_=node, error=error)
+    if not requested and isinstance(result, AffectedItemsWazuhResult):
+        # Every node was asked for and the others cannot even be listed: the answer must not read as if they
+        # had been reached.
+        result.all_msg = (f'{f.__name__.capitalize()} request sent to this node only: its cluster daemon is not '
+                          f'running, so the other nodes could not be reached')
+
+    return json_response(result, pretty=pretty, status_code=202)
+
+
 async def _restart_or_reload(f: callable, result_kwargs: dict, nodes_list, pretty: bool) -> ConnexionResponse:
     """Send a restart or reload request to all nodes in the cluster or a list of them.
 
@@ -609,7 +722,10 @@ async def _restart_or_reload(f: callable, result_kwargs: dict, nodes_list, prett
     ConnexionResponse
         API response.
     """
-    nodes = raise_if_exc(await get_system_nodes())
+    try:
+        nodes = await _system_nodes(local_fallback=True)
+    except ClusterUnreachable as unreachable:
+        return await _restart_or_reload_this_node(f, nodes_list, unreachable.error, pretty)
     # Remove the master from the list to reach all workers without issuing the command locally yet.
     # The master node is always the first item in the list.
     master_node = nodes.pop(0)
@@ -725,7 +841,7 @@ async def get_conf_validation(pretty: bool = False, wait_for_complete: bool = Fa
     """
     f_kwargs = {'node_list': nodes_list}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.validation,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',
@@ -767,7 +883,7 @@ async def get_node_config(node_id: str, component: str, wait_for_complete: bool 
                 'config': kwargs.get('configuration', None)
                 }
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     raise_if_exc(check_component_configuration_pair(f_kwargs['component'], f_kwargs['config'], True))
 
     dapi = DistributedAPI(f=manager.get_config,
@@ -813,7 +929,7 @@ async def update_configuration(node_id: str, body: bytes, pretty: bool = False,
     f_kwargs = {'node_id': node_id,
                 'new_conf': parsed_body}
 
-    nodes = raise_if_exc(await get_system_nodes())
+    nodes = await _system_nodes()
     dapi = DistributedAPI(f=manager.update_manager_conf,
                           f_kwargs=remove_nones_to_dict(f_kwargs),
                           request_type='distributed_master',

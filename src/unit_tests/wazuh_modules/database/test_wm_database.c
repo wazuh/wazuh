@@ -213,6 +213,39 @@ void test_sync_keys_with_wdb_delete(void **state) {
     sync_keys_with_wdb(&keys);
 }
 
+/* An agent whose client.keys line was left out for its address is still registered: its row stays */
+void test_sync_keys_with_wdb_keeps_a_skipped_agent(void **state) {
+    keystore keys = *((keystore *)*state);
+    keys.keysize = 1;
+
+    char *skipped[] = { "002 agent2 300.1.1.1 1234567890abcdef" };
+    keys.removed_keys = skipped;
+    keys.removed_keys_size = 1;
+
+    rb_tree *tree = NULL;
+    os_calloc(1, sizeof(rb_tree), tree);
+
+    char **ids = NULL;
+    ids = os_AddStrArray("001", ids);
+    ids = os_AddStrArray("002", ids);
+
+    will_return(__wrap_wdb_get_all_agents_rbtree, tree);
+
+    expect_value(__wrap_rbtree_get, tree, tree);
+    expect_string(__wrap_rbtree_get, key, keys.keyentries[0]->id);
+    will_return(__wrap_rbtree_get, 1);
+
+    will_return(__wrap_rbtree_keys, ids);
+
+    expect_string(__wrap_OS_IsAllowedID, id, "001");
+    will_return(__wrap_OS_IsAllowedID, 0);
+    expect_string(__wrap_OS_IsAllowedID, id, "002");
+    will_return(__wrap_OS_IsAllowedID, -1);
+
+    // wdb_remove_agent is not expected: a call fails the test
+    sync_keys_with_wdb(&keys);
+}
+
 void test_sync_keys_with_wdb_insert_delete(void **state) {
     keystore keys = *((keystore *)*state);
     keys.keysize = 1;
@@ -347,6 +380,7 @@ int main()
         cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_insert, setup_keys_to_db, teardown_keys_to_db),
         cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_insert_no_timestamp, setup_keys_to_db, teardown_keys_to_db),
         cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_delete, setup_keys_to_db, teardown_keys_to_db),
+        cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_keeps_a_skipped_agent, setup_keys_to_db, teardown_keys_to_db),
         cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_insert_delete, setup_keys_to_db, teardown_keys_to_db),
         cmocka_unit_test_setup_teardown(test_sync_keys_with_wdb_null, setup_keys_to_db, teardown_keys_to_db),
         // wm_sync_shared_group

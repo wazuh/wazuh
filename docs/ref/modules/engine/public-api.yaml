@@ -226,7 +226,8 @@ paths:
 
         `space` may contain only letters, digits and `_`. Another character is refused with 400 and
         `'origin_space' contains invalid characters: '<space>'. ...`: the `space` value becomes the policy's
-        `origin_space`, and the message names that field.
+        `origin_space`, and the message names that field. A `space` longer than 255 characters is refused with 400
+        and `'origin_space' is too long: <n> characters. At most 255 are allowed.`
 
         ## Validation strategy
 

@@ -1098,7 +1098,8 @@ components:
           format: alphanumeric_symbols
           maxLength: 256
         ttl:
-          description: "Lifetime: seconds, or a number followed by `d`, `h`, `m` or `s`. Default: 30 days.
+          description: "Lifetime: seconds, or a number followed by `d`, `h`, `m` or `s`. Default: 30 days, which
+          `0` also takes.
           At most 315360000 seconds (3650 days): the expiry is stored as an absolute time, and a lifetime
           beyond that cannot be represented"
           type: string
@@ -1578,35 +1579,35 @@ components:
     # Security models
     Role_id:
       type: string
-      format: numbers
+      format: security_id
       description: "Role ID"
     Role_id_DELETE:
       type: string
       description: "Role ID|all"
-      format: numbers_or_all
+      format: security_id_or_all
     Security_rule_id:
       type: string
-      format: numbers
+      format: security_id
       description: "Security rule ID"
     Security_rule_id_DELETE:
       type: string
-      format: numbers_or_all
+      format: security_id_or_all
       description: "Security rule ID|all"
     Policy_id:
       type: string
-      format: numbers
+      format: security_id
       description: "Policy ID"
     Policy_id_DELETE:
       type: string
       description: "Policy ID|all"
-      format: numbers_or_all
+      format: security_id_or_all
     User_id:
       type: string
-      format: numbers
+      format: security_id
       description: "User ID"
     User_id_DELETE:
       type: string
-      format: numbers_or_all
+      format: security_id_or_all
       description: "User ID|all"
     PoliciesRequest:
       type: object
@@ -7583,10 +7584,13 @@ paths:
       summary: "Restart nodes"
       description: "Restart all nodes in the cluster or a list of them. This operation is answered while a core daemon is down (no error 1017), so a node can be
       recovered remotely. Each node hands the action to the manager's control module; when its control
-      socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node runs
-      the service-control helper itself and logs a WARNING. A refusal by the helper, including the
-      configuration and credentials check it runs first, is a failed item with error 1904 and the manager
-      keeps running; a helper that cannot be run is error 1903."
+      socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
+      itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
+      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      cannot be written) is error 1903, and a refusal by the
+      configuration and credentials check the helper runs first is only logged, with the manager kept running.
+      Otherwise the node runs the helper: a refusal, the check included, is a failed item with error
+      1904 and the manager keeps running; a helper that cannot be run is error 1903."
       operationId: api.controllers.cluster_controller.put_restart
       x-rbac-actions:
         - $ref: '#/x-rbac-catalog/actions/cluster:read'
@@ -7636,10 +7640,13 @@ paths:
       description: "Restart Wazuh manager daemons in all nodes in the cluster or a list of them, keeping active
       agent connections. This operation is answered while a core daemon is down (no error 1017), so a node can be
       recovered remotely. Each node hands the action to the manager's control module; when its control
-      socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node runs
-      the service-control helper itself and logs a WARNING. A refusal by the helper, including the
-      configuration and credentials check it runs first, is a failed item with error 1904 and the manager
-      keeps running; a helper that cannot be run is error 1903."
+      socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
+      itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
+      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      cannot be written) is error 1903, and a refusal by the
+      configuration and credentials check the helper runs first is only logged, with the manager kept running.
+      Otherwise the node runs the helper: a refusal, the check included, is a failed item with error
+      1904 and the manager keeps running; a helper that cannot be run is error 1903."
       operationId: api.controllers.cluster_controller.put_reload
       x-rbac-actions:
         - $ref: '#/x-rbac-catalog/actions/cluster:read'

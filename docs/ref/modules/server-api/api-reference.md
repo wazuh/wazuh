@@ -416,7 +416,7 @@ curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3
 | GET | `/cluster/{node_id}/status` | Node status |
 | GET | `/cluster/{node_id}/info` | Node info |
 | GET | `/cluster/{node_id}/configuration` | Node config. Sensitive values are masked unless the caller holds `cluster:read_secrets` over that node |
-| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise) |
+| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise). A node whose current file is not valid is repaired the same way ([Error Handling](#error-handling)) |
 | GET | `/cluster/{node_id}/configuration/{component}/{configuration}` | Active config, from the daemon that holds it. The valid pairs are `auth/auth`, `request/global`, `request/remote`, `request/internal` (remoted's `remoted.*` internal options), `wazuh-manager-db/wdb`, `wazuh-manager-db/internal` (`wazuh_db.*` internal options) and `wmodules/wmodules`; any other pair is an error. `auth/auth` carries the enrollment password, masked unless the caller holds `cluster:read_secrets` over that node; serving it in clear is logged as `secret_read` in that node's `cluster.log` |
 | GET | `/cluster/{node_id}/daemons/stats` | Daemon stats |
 | GET | `/cluster/{node_id}/daemons/remoted/tls` | TLS certificate validity of remoted's listener and its CA bundle (dates, `x509-sha256` identities, which CA signs the leaf). `available: false` with a `reason` when remoted on that node cannot answer |
@@ -564,8 +564,9 @@ own and one is enough, as with every other operator: `q=references.url=null` ret
 one reference that has no URL, and `q=references.url!=null` those with at least one that has it, so an object
 with both kinds of reference is returned by both. A MITRE field that holds the text `null` is not matched by it.
 On the other collections filtered in memory `null` is plain text. The collections filtered in SQL, such as
-agents, read the lowercase `null` as "no value" (`q=version=null` returns the agents with no version) and any
-other case as text.
+agents, read the lowercase `null` as "no value" for any field, a date included (`q=version=null` returns the
+agents with no version, `q=lastKeepAlive!=null` those that reported at least once) and any other case as text;
+there `null` takes only `=` and `!=`, and `<`, `>` or `~` answer `400` with error `1409`.
 
 With any other literal or operator, a clause on a nested field that no item has matches nothing
 (`q=references.nosuch!=x` returns no objects).
@@ -678,18 +679,46 @@ While one of the core daemons (`wazuh-manager-modulesd`, `wazuh-manager-analysis
 (`GET /cluster/status`, `GET /cluster/healthcheck`, `GET /cluster/{node_id}/status`) and
 `PUT /cluster/restart` and `PUT /cluster/reload` keep working, so a node can be inspected and restarted
 remotely. They work without `wazuh-manager-modulesd` too: when its control socket (`control.sock`) does not
-exist or refuses the connection, the node runs `bin/wazuh-manager-service-control restart|reload` itself
-(the helper modulesd would run) and logs a `WARNING` naming the socket error. The node waits up to 5
-seconds for the helper to accept, then up to 4 more for the configuration and credentials check it runs
-before handing the action to systemd. A refusal in either is a failed item `1904` (*The manager
-service-control helper refused the restart request*, or *the reload request*, with its exit code and reason,
-such as `the manager configuration or credentials check failed; the manager was not restarted`, or `… was not
-reloaded` for a reload), and the manager keeps running; a
-helper that cannot be run is `1903`. A failure the node no longer waits for (a longer check, or `systemctl`
-itself) is logged as an `ERROR` in `api.log` (`cluster.log` on a worker): `The manager restart run by
+exist or refuses the connection, the node does what modulesd would and logs a `WARNING` naming the socket
+error. On a systemd installation it has systemd run `bin/wazuh-manager-service-control` as root through a
+request file ([Restart and reload under systemd](../control/README.md#restart-and-reload-under-systemd)) and
+answers without waiting for it; a request it cannot make (the manager not started with `systemctl`, or the file
+cannot be created) is `1903`. A refusal by the configuration and credentials
+check the helper runs first is then not an API error: the manager keeps running and the reason is in
+`wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).
+Otherwise (no systemd) the node runs the helper itself and waits up to 5 seconds for it to accept, then up to 4
+more for that check. A refusal in either is a failed item `1904` (*The manager service-control helper
+refused the restart request*, or *the reload request*, with its exit code and reason, such as `the manager
+configuration or credentials check failed; the manager was not restarted`, or `… was not reloaded` for a
+reload), and the manager keeps running; a helper that cannot be run is `1903`. A failure the node no longer
+waits for (a longer check, or the action itself) is logged as an `ERROR` in `api.log` (`cluster.log` on a
+worker): `The manager restart run by
 wazuh-manager-service-control failed (exit code 1): …`. While modulesd runs, the request goes through its
-control socket instead, which answers as soon as the helper accepts. See
-[the control module](../control/README.md#manager-restart-and-reload).
+control socket instead, which answers as soon as the request file is written (with systemd) or the helper
+accepts. See [the control module](../control/README.md#manager-restart-and-reload).
+
+`wazuh-manager-clusterd` is what the master reaches the other nodes through. While it is down on the
+master, `GET /cluster/status` reports `"running": "no"`, `GET /cluster/{node_id}/status` still answers for
+the master itself, and `PUT /cluster/restart` and `PUT /cluster/reload` restart or reload the master alone
+(which starts the daemon again); a worker named in `nodes_list` is a failed item with error `3009`, as is
+any other name, since the nodes cannot be listed. Asked for every node (`nodes_list` omitted), the answer
+names only the master and its message says that the other nodes could not be reached. Every
+other `/cluster/*` request answers `500` with error `3009` (*Error executing distributed API request*) and
+the reason the local socket gave, and the same line is in `api.log`. This holds for a daemon that is not
+running: one that runs but does not answer makes every `/cluster/*` request but `GET /cluster/status` answer
+`500` with error `3020` after the request timeout, the master's status, restart and reload included, and is
+recovered from a shell.
+
+A node whose `wazuh-manager.conf` stopped being valid while it runs keeps answering.
+`GET /cluster/configuration/validation` reports it as a failed item with error `1130` and the validator's
+text, and `PUT /cluster/{node_id}/configuration` can replace the file: there is then no valid configuration to
+compare the new one with, so the upload is accepted only from a caller holding `cluster:read_secrets` over
+the node (`1132` otherwise), with both `upload_configuration` protections allowed (`1127`, `1129` otherwise),
+and a masked cluster key is refused by the schema (`1130`): send the key itself. The protections are read from
+the `api.yaml` of the node that owns the file, as for any upload. A file that does not exist is `1101`, and one
+the service account cannot read is refused with `1019`: both are fixed from a shell. So is a master whose file
+is invalid while its `wazuh-manager-clusterd` is down, since the upload needs that daemon and a restart is
+refused by the configuration check.
 
 These codes are the framework's catalog (`framework/wazuh/core/exception.py`). The API process has a
 separate, startup-only catalog (`api/api/api_exception.py`) whose codes overlap numerically: `2000`
