@@ -689,6 +689,19 @@ STATIC cJSON *assign_group_to_agent_worker(const char *agent_id, const char *md5
     return data_json;
 }
 
+/* Keep serving the current merged file after a failed build */
+static void c_group_build_failed(OSHash **_f_time, os_md5 *_merged_sum, const char *merged) {
+    os_md5 md5sum;
+
+    // The first build of a group has no sum yet
+    if (!(*_merged_sum)[0] && OS_MD5_File(merged, md5sum, OS_TEXT) == 0) {
+        snprintf((*_merged_sum), sizeof((*_merged_sum)), "%s", md5sum);
+    }
+
+    // Never matches the next scan, so the build is retried at every scan until it succeeds
+    ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+}
+
 /* Generate merged file for groups */
 STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, char *sharedcfg_dir, bool create_merged, bool is_multigroup) {
     os_md5 md5sum;
@@ -791,7 +804,11 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
             if (create_merged) {
                 if (merged_ok = MergeAppendFile(finalfp, DEFAULTAR, -1), merged_ok == 0) {
                     fclose(finalfp);
+                    if (disk_storage) {
+                        unlink(merged_tmp);
+                    }
                     os_free(finalbuf);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
                     return;
                 }
             }
@@ -807,17 +824,31 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
         if (create_merged) {
             if (merged_ok == 0) {
                 fclose(finalfp);
+                if (disk_storage) {
+                    unlink(merged_tmp);
+                }
                 os_free(finalbuf);
+                c_group_build_failed(_f_time, _merged_sum, merged);
                 return;
             }
         }
 
         if (create_merged) {
-            fclose(finalfp);
+            if (fclose(finalfp) != 0) {
+                merror("Unable to write the merged file of group '%s' due to [(%d)-(%s)].", group, errno, strerror(errno));
+                if (disk_storage) {
+                    unlink(merged_tmp);
+                }
+                os_free(finalbuf);
+                c_group_build_failed(_f_time, _merged_sum, merged);
+                return;
+            }
 
             if (disk_storage) {
                 if (OS_MD5_File(merged_tmp, md5sum_tmp, OS_TEXT) != 0) {
                     merror("Accessing file '%s'", merged_tmp);
+                    unlink(merged_tmp);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
                     return;
                 }
             } else {
@@ -828,16 +859,31 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
 
             if ((OS_MD5_File(merged, md5sum, OS_TEXT) != 0) || (strcmp(md5sum_tmp, md5sum) != 0)) {
                 if (disk_storage) {
-                    OS_MoveFile(merged_tmp, merged);
+                    merged_ok = OS_MoveFile(merged_tmp, merged) == 0;
                 } else {
-                    if (finalfp = wfopen(merged, "w"), finalfp == NULL) {
-                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged, errno, strerror(errno));
+                    // A failed write must not truncate the current merged file
+                    if (finalfp = wfopen(merged_tmp, "w"), finalfp == NULL) {
+                        merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                         os_free(finalbuf);
+                        c_group_build_failed(_f_time, _merged_sum, merged);
                         return;
                     }
-                    fwrite(finalbuf, finalsize, 1, finalfp);
-                    fclose(finalfp);
+                    merged_ok = fwrite(finalbuf, finalsize, 1, finalfp) == 1;
+                    if (fclose(finalfp) != 0 || !merged_ok) {
+                        merror("Unable to write file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
+                        unlink(merged_tmp);
+                        os_free(finalbuf);
+                        c_group_build_failed(_f_time, _merged_sum, merged);
+                        return;
+                    }
                     os_free(finalbuf);
+                    merged_ok = OS_MoveFile(merged_tmp, merged) == 0;
+                }
+                if (!merged_ok) {
+                    merror("Unable to replace file: '%s'.", merged);
+                    unlink(merged_tmp);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
+                    return;
                 }
             } else {
                 if (disk_storage) {
