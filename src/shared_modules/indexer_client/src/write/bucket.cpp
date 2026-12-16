@@ -37,11 +37,65 @@ namespace indexer_client::detail::write
         /// Bytes of a caller's index or `_id` shown by the preserving fallback WARN (notePreservingFallback).
         constexpr std::size_t FALLBACK_SHOWN_MAX = 64;
 
-        /// A caller's field for the fallback WARN: control bytes as '?', quoted, cut at FALLBACK_SHOWN_MAX bytes and
-        /// then marked truncated with its full size.
+        /// Bytes of the UTF-8 sequence `text` starts with, or 0 when it does not start with a well-formed one (a stray
+        /// continuation byte, a cut sequence, an overlong form, a surrogate or a value past U+10FFFF).
+        std::size_t utf8SequenceLength(std::string_view text) noexcept
+        {
+            const auto in = [text](std::size_t at, unsigned low, unsigned high)
+            {
+                return at < text.size() && static_cast<unsigned char>(text[at]) >= low &&
+                       static_cast<unsigned char>(text[at]) <= high;
+            };
+            const auto lead = static_cast<unsigned char>(text.front());
+            if (lead < 0x80U)
+            {
+                return 1;
+            }
+            if (lead >= 0xC2U && lead <= 0xDFU)
+            {
+                return in(1, 0x80U, 0xBFU) ? 2 : 0;
+            }
+            if (lead >= 0xE0U && lead <= 0xEFU)
+            {
+                return in(1, lead == 0xE0U ? 0xA0U : 0x80U, lead == 0xEDU ? 0x9FU : 0xBFU) && in(2, 0x80U, 0xBFU) ? 3
+                                                                                                                  : 0;
+            }
+            if (lead >= 0xF0U && lead <= 0xF4U)
+            {
+                return in(1, lead == 0xF0U ? 0x90U : 0x80U, lead == 0xF4U ? 0x8FU : 0xBFU) && in(2, 0x80U, 0xBFU) &&
+                               in(3, 0x80U, 0xBFU)
+                           ? 4
+                           : 0;
+            }
+            return 0;
+        }
+
+        /// A caller's field for the fallback WARN, quoted: whole characters up to FALLBACK_SHOWN_MAX bytes, with '?'
+        /// for each control byte, each `'` and each byte that is not well-formed UTF-8, then marked truncated with its
+        /// full size. What it returns is always valid UTF-8 with no quote inside the quotes.
         std::string shownField(std::string_view text)
         {
-            std::string shown = "'" + logging::printable(text.substr(0, FALLBACK_SHOWN_MAX)) + "'";
+            std::string shown = "'";
+            for (std::size_t at = 0; at < text.size();)
+            {
+                const auto length = utf8SequenceLength(text.substr(at));
+                const auto taken = length == 0 ? 1 : length;
+                if (at + taken > FALLBACK_SHOWN_MAX)
+                {
+                    break;
+                }
+                const auto byte = static_cast<unsigned char>(text[at]);
+                if (length == 0 || byte < 0x20U || byte == 0x7FU || byte == '\'')
+                {
+                    shown += '?';
+                }
+                else
+                {
+                    shown.append(text, at, length);
+                }
+                at += taken;
+            }
+            shown += '\'';
             if (text.size() > FALLBACK_SHOWN_MAX)
             {
                 shown += " (truncated, " + std::to_string(text.size()) + " bytes)";

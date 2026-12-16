@@ -2157,6 +2157,80 @@ TEST_F(FallbackLogTest, PreservingFallbackWarnIdPrintable)
     expectInvariants(stats("idx"));
 }
 
+// The fallback WARN keeps its quoted fields unambiguous and its text valid UTF-8: a `'` inside an `_id` is shown as
+// '?', so the field ends at the one closing quote; a cut that would fall inside a multibyte character moves back to the
+// start of that character; and a byte that is not well-formed UTF-8 is shown as '?', one per byte, while the `_id`
+// written keeps its bytes. Mutants: the `'` logged as given; the cut at 64 bytes whatever it splits; a malformed byte
+// logged as given.
+TEST_F(FallbackLogTest, PreservingFallbackWarnIdQuoteAndCharacterBoundary)
+{
+    constexpr std::size_t BODY = 4000;
+    auto quoted = caseOp(false, BODY);
+    quoted.id = "001', _id 'forged";
+    auto multibyte = caseOp(false, BODY);
+    // Bytes 63 and 64 are one two-byte character: 64 bytes would end in its first half.
+    multibyte.id = std::string(63, 'z') + "\xC3\xA9" + std::string(100, 'z');
+    auto fourBytes = caseOp(false, BODY);
+    // A four-byte character from byte 62: only two of its bytes are inside the first 64.
+    fourBytes.id = std::string(62, 'z') + "\xF0\x9F\x98\x80" + std::string(10, 'z');
+    auto malformed = caseOp(false, BODY);
+    // A byte that never appears in UTF-8, a lead byte with nothing after it that continues it, and a lone continuation.
+    malformed.id = std::string("a\xFF") + "b\xC3" + "c\x80" + "d";
+    auto continuations = caseOp(false, BODY);
+    continuations.id = std::string(65, '\x80');
+    const auto quotedScripted = encodedWire(ic::Op(quoted), retryPolicy(5));
+    const auto multibyteScripted = encodedWire(ic::Op(multibyte), retryPolicy(5));
+    const auto fourBytesScripted = encodedWire(ic::Op(fourBytes), retryPolicy(5));
+    const auto malformedScripted = encodedWire(ic::Op(malformed), retryPolicy(5));
+    const auto continuationsScripted = encodedWire(ic::Op(continuations), retryPolicy(5));
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c",
+                    {bucketSpec("quote", 1u << 20, ic::Overflow::Kind::Reject, quotedScripted - 1, 1),
+                     bucketSpec("multi", 1u << 20, ic::Overflow::Kind::Reject, multibyteScripted - 1, 1),
+                     bucketSpec("four", 1u << 20, ic::Overflow::Kind::Reject, fourBytesScripted - 1, 1),
+                     bucketSpec("bad", 1u << 20, ic::Overflow::Kind::Reject, malformedScripted - 1, 1),
+                     bucketSpec("cont", 1u << 20, ic::Overflow::Kind::Reject, continuationsScripted - 1, 1)});
+    std::size_t dispatched = 0;
+
+    ASSERT_TRUE(c->writer("quote")->submit(std::move(quoted)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(R"("_id":"001', _id 'forged")"), std::string::npos)
+        << "written plain, the `_id` itself unchanged";
+    ASSERT_TRUE(c->writer("multi")->submit(std::move(multibyte)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(std::string(63, 'z') + "\xC3\xA9" + "z"), std::string::npos);
+    ASSERT_TRUE(c->writer("four")->submit(std::move(fourBytes)).accepted);
+    takeOne(*sink, dispatched);
+    ASSERT_TRUE(c->writer("bad")->submit(std::move(malformed)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(std::string("\"_id\":\"a\xFF") + "b\xC3" + "c\x80" + "d\""),
+              std::string::npos)
+        << "written plain, the `_id` itself unchanged";
+    ASSERT_TRUE(c->writer("cont")->submit(std::move(continuations)).accepted);
+    takeOne(*sink, dispatched);
+
+    const auto warns = m_logs.atLeast(WARN, FALLBACK);
+    ASSERT_EQ(warns.size(), 5u) << m_logs.dump();
+    for (const auto& warn : warns)
+    {
+        for (const char byte : warn.text)
+        {
+            EXPECT_LT(static_cast<unsigned char>(byte), 0x80U) << "every case here leaves ASCII only: " << warn.text;
+        }
+    }
+    EXPECT_NE(warns[0].text.find("_id '001?, _id ?forged')."), std::string::npos) << warns[0].text;
+    EXPECT_NE(warns[1].text.find("_id '" + std::string(63, 'z') + "' (truncated, 165 bytes))."), std::string::npos)
+        << warns[1].text;
+    EXPECT_NE(warns[2].text.find("_id '" + std::string(62, 'z') + "' (truncated, 76 bytes))."), std::string::npos)
+        << warns[2].text;
+    EXPECT_NE(warns[3].text.find("_id 'a?b?c?d')."), std::string::npos) << warns[3].text;
+    EXPECT_NE(warns[4].text.find("_id '" + std::string(64, '?') + "' (truncated, 65 bytes))."), std::string::npos)
+        << warns[4].text;
+    expectInvariants(stats("quote"));
+    expectInvariants(stats("multi"));
+    expectInvariants(stats("four"));
+    expectInvariants(stats("bad"));
+    expectInvariants(stats("cont"));
+}
+
 // A full DropNewest bucket (a plain op held by the sink takes most of its quota) and an op that would be a fallback,
 // through submit, a tagged post and an untagged post (an op written plain is never staged, so all three reach
 // admit()): each is accepted and dropped (Dropped(QueueFull) on the ticket, droppedNewest + 1), preservingFallbacks
