@@ -602,6 +602,17 @@ line) and only when the effective [conflict policy](#conflict-policy) is `Retry`
 parity). An `index`, `create` or `delete` line never carries it (OpenSearch answers 400 to the whole request). `<P>` is the preserved
 paths in the given order, each an array of its segments, e.g. `[["case"],["a","b"]]`.
 
+**What a scripted `Index` changes for the caller.** With a plain `index` the body is the document the indexer is asked to
+store. `Index` + `ReplacePreserving` is an `update` with an inline script, so, unlike the plain form:
+
+- the stored `_source` is the script's result as the indexer serializes it, not necessarily the body's bytes. Outside the preserved paths
+  and the objects that contain them, its fields have the values of `params.doc`, in the indexer's own serialization (key order,
+  for instance); a preserved path has what the script leaves there, which is the stored value when there is one;
+- an ingest pipeline of the index (`index.default_pipeline`) runs on the request's `upsert`, the empty object, and never sees the
+  document;
+- the node must allow inline Painless scripts, as its defaults do (`script.allowed_types`, `script.allowed_contexts`); a node
+  that refuses them fails every write sent in this form. A write admitted through the plain fallback below carries no script.
+
 **`ReplacePreserving`.** It is admitted only for `Index` and `IndexVersionedScript`; with `Delete`, `IndexAutoId` or
 `IndexDataStream` the op is `InvalidArgument` (`mode: ...`). The document travels **once**, in `params.doc`; the `upsert` is the
 constant empty object `{}` (`EMPTY_UPSERT`, `src/write/encoding.cpp`), so a missing document is created by running the script on that
@@ -2015,7 +2026,7 @@ began is not kept: its activity since the previous summary is not logged. The en
 (`EngineIndexerRuntime::finishStop()`), so its Client is still registered then. The summary body has its own mutex, so a timer run still in
 progress and the final one may overlap. Limiter changes (window, target, pace) stay at DEBUG.
 
-**What is never logged at INFO or above:** a document body, a `reason`, an id or a URL, except the 16-byte prefix of a PIT id in the PIT WARN and the index and `_id` of the preserving-fallback WARN, each printed sanitized (control bytes replaced) and truncated to 64 bytes, so up to 64 bytes of each identifier remain visible. The summary's only free text from
+**What is never logged at INFO or above:** a document body, a `reason`, an id or a URL, except the 16-byte prefix of a PIT id in the PIT WARN and the index and `_id` of the preserving-fallback WARN, each printed sanitized (control bytes replaced; in the fallback WARN, whose fields are quoted, also `'` and every byte that is not well-formed UTF-8) and cut at 64 bytes at most, never inside a character, so up to 64 bytes of each identifier remain visible. The summary's only free text from
 the indexer is the `itemErrorType` token, with control bytes replaced.
 
 **Deviations accepted:**

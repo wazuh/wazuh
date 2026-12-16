@@ -38,8 +38,9 @@ namespace invsync::indexer
     /// Bytes the library charges per operation besides its payload (`IC/src/write/bucket.hpp` RESULT_RESERVE).
     constexpr std::size_t RESULT_RESERVE_BYTES {2048};
 
-    /// The only path of a stored inventory document an upsert keeps: the user's annotation, written by the indexer
-    /// side, never by the manager. Every upsert (plain or versioned) is a `ReplacePreserving` write of this path.
+    /// The only path of a stored inventory document an upsert keeps: the user's annotation, written on the indexer
+    /// side. The manager never writes inside it and never removes it: an agent's document that carries the path is
+    /// stored as sent. Every upsert (plain or versioned) is a `ReplacePreserving` write of this path.
     constexpr std::string_view PRESERVED_PATH {"wazuh.case"};
 
     /**

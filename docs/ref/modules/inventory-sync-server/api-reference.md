@@ -364,10 +364,17 @@ Re-POSTing any session is idempotent: same `_id`s, same overlay, upserts that re
 whole retry contract — there are no acknowledgments and no session state to resume.
 
 **Where the `wazuh.case` annotation survives.** The manager keeps only what the indexer stored. The stock `wazuh-states-*`
-templates map the documents `dynamic: strict` with no `wazuh.case` field, so the indexer refuses a user update that adds one until
-the index mapping defines it. An annotation is lost with its document (a per-item delete in `SyncData`, a `Cleans`, the
+mappings are `dynamic: strict` and define `wazuh.case` from Wazuh indexer 5.1.0; an earlier indexer refuses a user update that
+adds the field unless its mapping was extended with it. An annotation is lost with its document (a per-item delete in `SyncData`, a `Cleans`, the
 deletion of the agent) and when another writer replaces the document without keeping it, such as a manager without this
 scripted update that writes to the same indexer: upgrade every manager writing to these indices before relying on it.
+
+An upsert without a version used to be a plain `index` and is now a scripted `update`, as the versioned one already was. The
+indexer stores the script's result as it serializes it, not necessarily the bytes sent: outside `wazuh.case` and the `wazuh` object that
+holds it, the fields have the values of the document sent, in the indexer's own serialization, and `wazuh.case` has what the
+script leaves there, which is the stored annotation when there is one. An ingest pipeline set on the index (`index.default_pipeline`) runs
+on the request's empty `upsert` and never sees the document. And every upsert sent as a scripted update, which is every one
+except those the plain fallback writes, needs the indexer to allow inline Painless scripts, as its defaults do.
 
 ### Response contract
 
