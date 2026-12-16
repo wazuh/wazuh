@@ -293,13 +293,17 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
         }
         else if (!strcmp(nodes[i]->element, XML_INTERVAL))
         {
-            if (!nodes[i]->content || !strlen(nodes[i]->content))
+            /* A decimal number and an optional unit. The XML content keeps the whitespace around the value. */
+            const char *const spaces = " \t\n\v\f\r";
+            const char *content = nodes[i]->content ? nodes[i]->content + strspn(nodes[i]->content, spaces) : NULL;
+
+            if (!content || *content < '0' || *content > '9')
             {
                 merror("Invalid interval at module '%s'", WM_SCA_CONTEXT.name);
                 return OS_INVALID;
             }
             char* endptr;
-            unsigned long long interval = strtoull(nodes[i]->content, &endptr, 0);
+            unsigned long long interval = strtoull(content, &endptr, 10);
 
             if (interval == 0 || interval >= UINT_MAX)
             {
@@ -309,12 +313,17 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
 
             switch (*endptr)
             {
-                case 'd': interval *= W_DAY_SECONDS; break;
-                case 'h': interval *= W_HOUR_SECONDS; break;
-                case 'm': interval *= W_MINUTE_SECONDS; break;
-                case 's':
-                case '\0': break;
-                default: merror("Invalid interval at module '%s'", WM_SCA_CONTEXT.name); return OS_INVALID;
+                case 'd': interval *= W_DAY_SECONDS; endptr++; break;
+                case 'h': interval *= W_HOUR_SECONDS; endptr++; break;
+                case 'm': interval *= W_MINUTE_SECONDS; endptr++; break;
+                case 's': endptr++; break;
+                default: break;
+            }
+
+            if (endptr[strspn(endptr, spaces)] != '\0')
+            {
+                merror("Invalid interval at module '%s'", WM_SCA_CONTEXT.name);
+                return OS_INVALID;
             }
 
             if (interval >= UINT_MAX)
