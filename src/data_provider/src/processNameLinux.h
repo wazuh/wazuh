@@ -11,17 +11,29 @@
 #ifndef _PROCESS_NAME_LINUX_H
 #define _PROCESS_NAME_LINUX_H
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 
+// TASK_COMM_LEN is 16 bytes including the terminating NUL.
+constexpr size_t LINUX_COMM_MAX_LENGTH {15};
+
 /// @brief Picks the inventory name of a Linux process.
-/// @param comm Kernel process name (/proc/<pid>/comm), capped at TASK_COMM_LEN.
+/// comm is the name of the executed file, cut by the kernel at 15 bytes. argv0 is set by
+/// whoever started the process and can be anything (an interpreter, a multi-call binary,
+/// a retitled process), so it only stands in for comm when comm was cut and argv0 extends it.
+/// @param comm Kernel process name (/proc/<pid>/comm).
 /// @param argv0 First element of the command line, empty when there is none.
-/// @return The basename of argv0, or comm when argv0 gives no basename.
+/// @return The basename of argv0 when comm is a truncated prefix of it, otherwise comm.
 inline std::string linuxProcessName(const std::string& comm, const std::string& argv0)
 {
-    const std::string baseName {argv0.empty() ? std::string{} : std::filesystem::path(argv0).filename().string()};
-    return baseName.empty() ? comm : baseName;
+    if (comm.size() != LINUX_COMM_MAX_LENGTH)
+    {
+        return comm;
+    }
+
+    const std::string baseName {std::filesystem::path(argv0).filename().string()};
+    return baseName.compare(0, comm.size(), comm) == 0 ? baseName : comm;
 }
 
 #endif //_PROCESS_NAME_LINUX_H

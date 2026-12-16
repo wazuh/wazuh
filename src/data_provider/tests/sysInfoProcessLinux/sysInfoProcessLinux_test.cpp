@@ -31,33 +31,52 @@ TEST_F(SysInfoProcessLinuxTest, ShortNameMatchingArgv)
     EXPECT_EQ("rsyslogd", linuxProcessName("rsyslogd", "/usr/sbin/rsyslogd"));
 }
 
-TEST_F(SysInfoProcessLinuxTest, CoreutilsMultiCall)
+TEST_F(SysInfoProcessLinuxTest, CoreutilsMultiCallUsesComm)
 {
-    EXPECT_EQ("coreutils", linuxProcessName("tail", "/usr/bin/coreutils"));
+    EXPECT_EQ("tail", linuxProcessName("tail", "/usr/bin/coreutils"));
 }
 
-TEST_F(SysInfoProcessLinuxTest, ScriptRunByInterpreter)
+TEST_F(SysInfoProcessLinuxTest, ScriptRunByInterpreterUsesComm)
 {
-    EXPECT_EQ("bash", linuxProcessName("entrypoint.sh", "/bin/bash"));
+    EXPECT_EQ("entrypoint.sh", linuxProcessName("entrypoint.sh", "/bin/bash"));
 }
 
-TEST_F(SysInfoProcessLinuxTest, RetitledWithSlash)
+TEST_F(SysInfoProcessLinuxTest, RetitledWithSlashUsesComm)
 {
-    EXPECT_EQ("0", linuxProcessName("bash", "sshd: root@pts/0"));
+    EXPECT_EQ("bash", linuxProcessName("bash", "sshd: root@pts/0"));
 }
 
-TEST_F(SysInfoProcessLinuxTest, RetitledWithoutSlash)
+TEST_F(SysInfoProcessLinuxTest, RetitledWithoutSlashUsesComm)
 {
-    EXPECT_EQ("qa3ctl", linuxProcessName("bash", "qa3ctl"));
+    EXPECT_EQ("bash", linuxProcessName("bash", "qa3ctl"));
 }
 
-TEST_F(SysInfoProcessLinuxTest, RetitledStartingWithComm)
+TEST_F(SysInfoProcessLinuxTest, RetitledStartingWithCommUsesComm)
 {
-    EXPECT_EQ("nginx -g daemon on; master_process on;",
-              linuxProcessName("nginx", "nginx: master process /usr/sbin/nginx -g daemon on; master_process on;"));
+    EXPECT_EQ("nginx", linuxProcessName("nginx", "nginx: master process /usr/sbin/nginx -g daemon on; master_process on;"));
 }
 
-TEST_F(SysInfoProcessLinuxTest, RetitledPostgres)
+TEST_F(SysInfoProcessLinuxTest, RetitledPostgresUsesComm)
 {
-    EXPECT_EQ("main: checkpointer", linuxProcessName("postgres", "postgres: 14/main: checkpointer"));
+    EXPECT_EQ("postgres", linuxProcessName("postgres", "postgres: 14/main: checkpointer"));
+}
+
+TEST_F(SysInfoProcessLinuxTest, UntruncatedFifteenCharacterName)
+{
+    EXPECT_EQ("abcdefghijklmno", linuxProcessName("abcdefghijklmno", "/usr/bin/abcdefghijklmno"));
+}
+
+TEST_F(SysInfoProcessLinuxTest, TruncatedCommNotExtendedByArgvUsesComm)
+{
+    EXPECT_EQ("my-long-script-", linuxProcessName("my-long-script-", "/usr/bin/python3"));
+}
+
+TEST_F(SysInfoProcessLinuxTest, TruncatedCommWithoutArgvUsesComm)
+{
+    EXPECT_EQ("wazuh-logcollec", linuxProcessName("wazuh-logcollec", ""));
+}
+
+TEST_F(SysInfoProcessLinuxTest, TruncatedCommShorterArgvUsesComm)
+{
+    EXPECT_EQ("wazuh-logcollec", linuxProcessName("wazuh-logcollec", "/var/ossec/bin/wazuh"));
 }
