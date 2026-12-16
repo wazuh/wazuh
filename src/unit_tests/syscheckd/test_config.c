@@ -62,6 +62,38 @@ static int teardown_test_mode(void **state) {
     return 0;
 }
 
+// Local internal options, as validate_op.c reads them in unit tests
+#define TEST_LDEFINES "./local_internal_options.conf"
+
+static int setup_invalid_max_depth(void **state) {
+    FILE *fp;
+
+    test_mode = 0;
+
+    if (rename(TEST_LDEFINES, TEST_LDEFINES ".bak") != 0) {
+        return -1;
+    }
+
+    // cmocka skips the teardown when the setup fails
+    if ((fp = fopen(TEST_LDEFINES, "w")) == NULL) {
+        rename(TEST_LDEFINES ".bak", TEST_LDEFINES);
+        return -1;
+    }
+
+    fputs("syscheck.default_max_depth=500\n", fp);
+    fclose(fp);
+
+    return 0;
+}
+
+static int teardown_invalid_max_depth(void **state) {
+    test_mode = 1;
+
+    remove(TEST_LDEFINES);
+
+    return rename(TEST_LDEFINES ".bak", TEST_LDEFINES);
+}
+
 static int setup_group(void **state) {
     test_mode = 1;
 
@@ -331,6 +363,19 @@ void test_Read_Syscheck_Config_recursion_level_above_limit(void **state)
 
     dir = OSList_GetFirstNode(syscheck.directories)->data;
     assert_int_equal(dir->recursion_level, 100);
+}
+
+// An invalid value stops wazuh-syscheckd, but not a check of a shared configuration
+void test_Test_Syscheck_invalid_default_max_depth(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    assert_int_equal(Test_Syscheck("test_syscheck_recursion_level.conf"), 0);
 }
 
 void test_Read_Syscheck_Config_diff_nodiff_mixed(void **state)
@@ -1048,6 +1093,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid_diff_limit, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_diff_nodiff_mixed, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_recursion_level_above_limit, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Test_Syscheck_invalid_default_max_depth, setup_invalid_max_depth, teardown_invalid_max_depth),
 #ifdef TEST_WINAGENT
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_wildcards, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Test_Syscheck_registry_wildcards, setup_read_config, teardown_test_mode),

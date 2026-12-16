@@ -2393,8 +2393,9 @@ int Test_Syscheck(const char * path){
         return OS_INVALID;
     }
 
-    // Default recursion level, as wazuh-syscheckd reads it
-    test_syscheck.max_depth = getDefine_Int_default("syscheck", "default_max_depth", 1, MAX_DEPTH_ALLOWED, 256);
+    // Default recursion level, as wazuh-syscheckd reads it. It only names the depth in a warning,
+    // so an invalid value must not stop wazuh-agentd or verify-agent-conf
+    test_syscheck.max_depth = getDefine_Int_noexit("syscheck", "default_max_depth", 1, MAX_DEPTH_ALLOWED, 256);
 
     if (ReadConfig(CAGENT_CONFIG | CSYSCHECK, path, &test_syscheck, NULL) < 0) {
 		merror(RCONFIG_ERROR,"Syscheck", path);

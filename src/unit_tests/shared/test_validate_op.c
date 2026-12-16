@@ -1606,6 +1606,53 @@ void test_getDefine_Int_default_empty_min_zero(void **state)
     assert_int_equal(getDefine_Int_default("rootcheck", "sleep", 0, 1000, RK_CONF_UNDEFINED), 0);
 }
 
+/* getDefine_Int_noexit */
+
+void test_getDefine_Int_noexit_absent(void **state)
+{
+    write_defines(OSSEC_DEFINES, "syscheck.rt_delay=5\n");
+
+    assert_int_equal(getDefine_Int_noexit("syscheck", "default_max_depth", 1, 320, 256), 256);
+}
+
+void test_getDefine_Int_noexit_present(void **state)
+{
+    write_defines(OSSEC_DEFINES, "syscheck.default_max_depth=100\n");
+
+    assert_int_equal(getDefine_Int_noexit("syscheck", "default_max_depth", 1, 320, 256), 100);
+}
+
+void test_getDefine_Int_noexit_local(void **state)
+{
+    write_defines(OSSEC_DEFINES, "syscheck.default_max_depth=256\n");
+    write_defines(OSSEC_LDEFINES, "syscheck.default_max_depth=100\n");
+
+    assert_int_equal(getDefine_Int_noexit("syscheck", "default_max_depth", 1, 320, 256), 100);
+}
+
+/* Invalid values return the default instead of exiting */
+void test_getDefine_Int_noexit_out_of_range(void **state)
+{
+    write_defines(OSSEC_DEFINES, "syscheck.default_max_depth=500\n");
+
+    assert_int_equal(getDefine_Int_noexit("syscheck", "default_max_depth", 1, 320, 256), 256);
+}
+
+void test_getDefine_Int_noexit_not_numeric(void **state)
+{
+    write_defines(OSSEC_DEFINES, "syscheck.default_max_depth=abc\n");
+
+    assert_int_equal(getDefine_Int_noexit("syscheck", "default_max_depth", 1, 320, 256), 256);
+}
+
+/* Read as 0, below the minimum */
+void test_getDefine_Int_noexit_empty(void **state)
+{
+    write_defines(OSSEC_DEFINES, "syscheck.default_max_depth=\n");
+
+    assert_int_equal(getDefine_Int_noexit("syscheck", "default_max_depth", 1, 320, 256), 256);
+}
+
 /* getDefine_Int */
 
 void test_getDefine_Int_overflow(void **state)
@@ -1782,6 +1829,13 @@ int main(void) {
         cmocka_unit_test_teardown(test_getDefine_Int_default_overflow, teardown_defines),
         cmocka_unit_test_teardown(test_getDefine_Int_default_empty, teardown_defines),
         cmocka_unit_test_teardown(test_getDefine_Int_default_empty_min_zero, teardown_defines),
+        // Tests getDefine_Int_noexit
+        cmocka_unit_test_teardown(test_getDefine_Int_noexit_absent, teardown_defines),
+        cmocka_unit_test_teardown(test_getDefine_Int_noexit_present, teardown_defines),
+        cmocka_unit_test_teardown(test_getDefine_Int_noexit_local, teardown_defines),
+        cmocka_unit_test_teardown(test_getDefine_Int_noexit_out_of_range, teardown_defines),
+        cmocka_unit_test_teardown(test_getDefine_Int_noexit_not_numeric, teardown_defines),
+        cmocka_unit_test_teardown(test_getDefine_Int_noexit_empty, teardown_defines),
         // Tests getDefine_Int
         cmocka_unit_test_teardown(test_getDefine_Int_overflow, teardown_defines),
         cmocka_unit_test_teardown(test_getDefine_Int_empty, teardown_defines),
