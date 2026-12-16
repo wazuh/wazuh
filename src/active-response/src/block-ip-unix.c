@@ -33,7 +33,10 @@
 #ifdef PLATFORM_LINUX
 firewall_result_t try_firewalld(const char *srcip, int action, int ip_version, const char *argv0);
 firewall_result_t try_iptables(const char *srcip, int action, int ip_version, const char *argv0);
+firewall_result_t try_iptables_untimed(const char *srcip, int action, int ip_version, const char *argv0);
 #endif
+
+static bool has_timeout(const cJSON *input);
 
 #if defined(PLATFORM_FREEBSD) || defined(PLATFORM_OPENBSD)
 firewall_result_t try_pf(const char *srcip, int action, int ip_version, const char *argv0);
@@ -70,6 +73,17 @@ int main(int argc, char **argv) {
         return OS_INVALID;
     }
 
+    /* A timed block is written in one spelling, for its key and its rules alike: two spellings of an IPv6
+     * address would otherwise get two entries in wazuh-execd, the second finding the first one's rule, and
+     * the first timeout would end both; and the reversal, or the block applied again after a reboot, uses
+     * the rule the block added whatever spelling its message had. A block without timeout keeps the address
+     * as received, as before. */
+    const bool timed = has_timeout(input_json);
+    char canonical_ip[NI_MAXHOST];
+    if (timed && canonicalize_ip(srcip, canonical_ip, sizeof(canonical_ip))) {
+        srcip = canonical_ip;
+    }
+
     // Send keys and check for abort (ENABLE command only)
     if (action == ENABLE_COMMAND) {
         char **keys = NULL;
@@ -78,6 +92,7 @@ int main(int argc, char **argv) {
         keys[1] = NULL;
 
         action2 = send_keys_and_check_message(argv, keys);
+        os_free(keys[0]);
         os_free(keys);
 
         if (action2 != CONTINUE_COMMAND) {
@@ -106,7 +121,8 @@ int main(int argc, char **argv) {
     const firewall_method_t methods[] = {
 #ifdef PLATFORM_LINUX
         {"firewalld", try_firewalld, true},
-        {"iptables", try_iptables, true},
+        // A block without timeout is never reverted nor applied again: kept as before, apart from timed ones
+        {"iptables", timed ? try_iptables : try_iptables_untimed, true},
         {"hostsdeny", try_hostsdeny, false},
         {"route", try_route, false},
 #elif defined(PLATFORM_FREEBSD)
@@ -131,6 +147,17 @@ int main(int argc, char **argv) {
 
     cJSON_Delete(input_json);
     return result;
+}
+
+/* wazuh-execd reverts and applies again only stateful responses with a timeout; any other is stateless */
+static bool has_timeout(const cJSON *input) {
+    const cJSON *ar = cJSON_GetObjectItem(cJSON_GetObjectItem(input, "wazuh"), "active_response");
+    const cJSON *type = cJSON_GetObjectItem(ar, "type");
+    const cJSON *timeout = cJSON_GetObjectItem(ar, "stateful_timeout");
+
+    // As wazuh-execd reads it
+    return cJSON_IsString(type) && strcmp(type->valuestring, "stateful") == 0 && cJSON_IsNumber(timeout) &&
+           (int)timeout->valuedouble != 0;
 }
 
 // ============================================================================
@@ -214,7 +241,151 @@ firewall_result_t try_firewalld(const char *srcip, int action, int ip_version, c
 // LINUX: iptables/ip6tables implementation
 // ============================================================================
 
+/* Each block is a rule "-s <address> -j wazuh-active-response" inserted at the top of INPUT and FORWARD, and
+ * the chain wazuh-active-response drops. A rule with that target is block-ip's, so an identical rule of the
+ * administrator ("-s <address> -j DROP") is neither taken for it nor removed, and each block keeps its own place
+ * among the administrator's rules, as when block-ip inserted a DROP. Chains and targets work with every iptables,
+ * with no match extension or kernel module. */
+#define IPTABLES_CHAIN "wazuh-active-response"
+
+/* Exit status of an iptables command (0 success; for -C, 1 the rule is not there), -1 if it could not run.
+ * Tried again while the xtables lock is busy (4). */
+static int iptables_status(const char *iptables, char **cmd) {
+    char buffer[OS_MAXSTR];
+    int status = -1;
+
+    for (int attempt = 1; attempt <= AR_COMMAND_ATTEMPTS; attempt++) {
+        wfd_t *wfd = wpopenv(iptables, cmd, W_BIND_STDOUT | W_BIND_STDERR);
+
+        if (!wfd) {
+            return -1;
+        }
+
+        // Read to the end: a command writing to a closed pipe dies by SIGPIPE
+        while (fgets(buffer, sizeof(buffer), wfd->file_out));
+
+        int wstatus = wpclose(wfd);
+        status = WIFEXITED(wstatus) ? WEXITSTATUS(wstatus) : -1;
+
+        if (status != 4 || attempt == AR_COMMAND_ATTEMPTS) {
+            break;
+        }
+        sleep(attempt);
+    }
+
+    return status;
+}
+
+/* Exit status of an iptables command that kept meeting the xtables lock taken */
+#define IPTABLES_LOCK_BUSY 4
+
+/* Makes block-ip's chain drop: created if missing (fails if it is there already), with its DROP appended if
+ * missing (a flush of the chain removes it). With the chain there, the check can only answer 0 or 1; the
+ * xtables lock kept taken says nothing of the chain, nor of the rules jumping to it, unless the chain was
+ * created just now (no rule could jump to it before): *created tells. */
+static firewall_result_t iptables_chain_ready(char *iptables, const char *argv0, bool *created) {
+    char *new_chain_cmd[] = {iptables, "-N", IPTABLES_CHAIN, NULL};
+    char *check_drop_cmd[] = {iptables, "-C", IPTABLES_CHAIN, "-j", "DROP", NULL};
+    char *append_drop_cmd[] = {iptables, "-A", IPTABLES_CHAIN, "-j", "DROP", NULL};
+
+    *created = iptables_status(iptables, new_chain_cmd) == 0;
+
+    switch (iptables_status(iptables, check_drop_cmd)) {
+    case 0:
+        return FIREWALL_SUCCESS;
+    case 1:
+        return execute_command_with_retry(argv0, iptables, append_drop_cmd) == OS_SUCCESS ?
+               FIREWALL_SUCCESS : FIREWALL_EXECUTION_FAILED;
+    case IPTABLES_LOCK_BUSY:
+        return *created ? FIREWALL_EXECUTION_FAILED : FIREWALL_UNKNOWN_STATE;
+    default:
+        return FIREWALL_EXECUTION_FAILED;
+    }
+}
+
 firewall_result_t try_iptables(const char *srcip, int action, int ip_version, const char *argv0) {
+    char *iptables = NULL;
+    const char *iptables_name = (ip_version == 4) ? "iptables" : "ip6tables";
+    lock_context_t lock_ctx = {
+        .lock_path = LOCK_PATH,
+        .lock_pid_path = LOCK_FILE,
+        .log_prefix = argv0,
+        .acquired = false
+    };
+
+    // Check if iptables binary is available
+    if (check_binary_available(iptables_name, &iptables, argv0) != FIREWALL_SUCCESS) {
+        return FIREWALL_NOT_AVAILABLE;
+    }
+
+    // Acquire lock
+    if (acquire_ar_lock(&lock_ctx) == OS_INVALID) {
+        os_free(iptables);
+        return FIREWALL_EXECUTION_FAILED;
+    }
+
+    firewall_result_t final_result = FIREWALL_SUCCESS;
+    bool unknown = false;
+    bool created = false;
+    const char *chains[] = {"INPUT", "FORWARD"};
+
+    /* A rule jumping to a chain that does not drop would block nothing: none is inserted then. With the
+     * xtables lock kept taken, the block's rules may be in place already (applied again after a reboot with
+     * a saved rule set): the next method is not tried, since its entry would outlive this block's reversal,
+     * which stops at iptables. */
+    firewall_result_t ready = FIREWALL_SUCCESS;
+    if (action == ENABLE_COMMAND) {
+        ready = iptables_chain_ready(iptables, argv0, &created);
+    }
+    if (ready != FIREWALL_SUCCESS) {
+        final_result = ready;
+    } else {
+        for (size_t i = 0; i < sizeof(chains) / sizeof(chains[0]); i++) {
+            char *check_cmd[] = {iptables, "-C", (char *)chains[i], "-s", (char *)srcip, "-j", IPTABLES_CHAIN, NULL};
+            char *insert_cmd[] = {iptables, "-I", (char *)chains[i], "-s", (char *)srcip, "-j", IPTABLES_CHAIN, NULL};
+            char *delete_cmd[] = {iptables, "-D", (char *)chains[i], "-s", (char *)srcip, "-j", IPTABLES_CHAIN, NULL};
+
+            if (action != ENABLE_COMMAND) {
+                // Already gone: fails as before, so the next method of the chain is tried
+                if (execute_command_with_retry(argv0, iptables, delete_cmd) != OS_SUCCESS) {
+                    final_result = FIREWALL_EXECUTION_FAILED;
+                }
+                continue;
+            }
+
+            /* An insert is not idempotent: the rule already there (applied again after a restart, or kept across a
+             * reboot by a saved rule set) would get a second copy that the single delete leaves behind. A check
+             * that answered neither 0 nor 1 (it did not run, or kept meeting the xtables lock) says nothing: no
+             * insert then, and with the lock taken the rule may be there, as above. */
+            int present = iptables_status(iptables, check_cmd);
+
+            if (present == IPTABLES_LOCK_BUSY && !created) {
+                unknown = true;
+            } else if (present == 0) {
+                char log_msg[OS_MAXSTR];
+                snprintf(log_msg, sizeof(log_msg), "Rule for %s already in %s %s, not added again.", srcip,
+                         iptables_name, chains[i]);
+                write_debug_file(argv0, log_msg);
+            } else if (present != 1 || execute_command_with_retry(argv0, iptables, insert_cmd) != OS_SUCCESS) {
+                final_result = FIREWALL_EXECUTION_FAILED;
+            }
+        }
+    }
+
+    if (unknown) {
+        final_result = FIREWALL_UNKNOWN_STATE;
+    }
+
+    // Release lock
+    release_ar_lock(&lock_ctx);
+    os_free(iptables);
+
+    return final_result;
+}
+
+/* A block without timeout: a DROP inserted as always, which no timeout removes. A timed block of the same
+ * address is a rule of its own (see above), so its reversal leaves this one in place. */
+firewall_result_t try_iptables_untimed(const char *srcip, int action, int ip_version, const char *argv0) {
     char *iptables = NULL;
     const char *iptables_name = (ip_version == 4) ? "iptables" : "ip6tables";
     lock_context_t lock_ctx = {

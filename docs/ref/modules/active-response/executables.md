@@ -26,7 +26,9 @@ one handles both commands.
 **Purpose**: Blocks or unblocks `source.ip` on Linux, FreeBSD, OpenBSD and NetBSD. The method chain
 is chosen when the binary is built for its operating system.
 
-**Keys**: the IP address.
+**Keys**: the IP address. For a response with a timeout it is written in its canonical form, in the key
+and in the rules alike (`2001:0db8:0:0:0:0:0:1` and `2001:db8::1` are one key and one rule); a response
+without timeout uses the address as received (hosts.deny always writes the canonical form).
 
 **Methods** (tried in order; a method that is unavailable or fails passes to the next):
 
@@ -40,7 +42,7 @@ is chosen when the binary is built for its operating system.
 | Method | Block (enable) | Unblock (disable) | Preconditions |
 |---|---|---|---|
 | firewalld | `firewall-cmd --add-rich-rule "rule family=ipv4 source address=192.168.1.100 drop"` (`ipv6` for an IPv6 address) | `--remove-rich-rule` with the same rule | `firewall-cmd` found and `systemctl is-active firewalld` answers `active`; retried up to 4 times with a growing pause |
-| iptables | `iptables -I INPUT -s 192.168.1.100 -j DROP` and the same on `FORWARD` (`ip6tables` for IPv6) | `-D` instead of `-I` | `iptables` / `ip6tables` found |
+| iptables | A response with a timeout: `iptables -I INPUT -s 192.168.1.100 -j wazuh-active-response` and the same on `FORWARD` (`ip6tables` for IPv6), unless `iptables -C` finds that rule already there. The `wazuh-active-response` chain is created when missing, with a single `-j DROP` (appended again if the chain was flushed); if it cannot be made to drop, no block is inserted and the method fails. Each block is a rule of its own inserted at the top of `INPUT` and `FORWARD`, so it keeps its place among your rules; its target tells it apart from an identical `-s 192.168.1.100 -j DROP` of yours, which is neither taken for it nor removed. The `wazuh-active-response` chain and the rules that jump to it are reserved for block-ip: do not add rules to the chain or jumps to it. Requires `iptables -C` (upstream 1.4.11 and later; backported to RHEL 6's 1.4.7); without it, every timed block falls through to the next method. If a check keeps finding the xtables lock taken (iptables before 1.8 does not wait for it) and the chain was already there, the block's rules may already be in place: that rule is not inserted (the other chain's still is), the block is reported as failed, and no later method is tried, since its entry would outlive the block's reversal, which stops at iptables. With the chain created just now, no rule could be in place, and the next method is tried as for any other failure. A response without a timeout, never reverted, inserts `iptables -I INPUT -s 192.168.1.100 -j DROP` (and on `FORWARD`) every time, so a timed block of the same address, a rule of its own, removes only itself | `-D` instead of `-I`; the chain stays | `iptables` / `ip6tables` found |
 | ipfw | `ipfw -q table 00001 add 192.168.1.100`; creates rules `00001` denying traffic from and to `table(00001)` when `ipfw show` lacks them | `ipfw -q table 00001 delete 192.168.1.100` | `ipfw` found |
 | pf | `pfctl -t wazuh_fwtable -T add 192.168.1.100`, then `pfctl -k 192.168.1.100` | `pfctl -t wazuh_fwtable -T delete 192.168.1.100` | `pfctl` found, `/dev/pf` present, `pfctl -s info` reports `Status: Enabled` |
 | npf | `npfctl table wazuh_blacklist add 192.168.1.100` | `npfctl table wazuh_blacklist del 192.168.1.100` | `npfctl` found, `npfctl show` reports filtering active and a `wazuh_blacklist` table |
@@ -601,6 +603,10 @@ printf '%s\n' \
 echo '{"wazuh":{"active_response":{"name":"block-ip","executable":"block-ip","type":"stateless"}},"source":{"ip":"192.168.1.100"},"command":"disable"}' | \
   active-response/bin/block-ip
 ```
+
+The messages above are stateless, so `block-ip` adds and removes the plain `DROP` rule. To test the
+rules of a block with a timeout, as `wazuh-execd` reverts it, use `"type":"stateful","stateful_timeout":600`
+in the three lines: a stateless `disable` does not remove a timed block, nor the other way round.
 
 ### Verify Firewall Changes
 

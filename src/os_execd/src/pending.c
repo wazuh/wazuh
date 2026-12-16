@@ -200,6 +200,8 @@ static bool pending_set_aside(const char *reason)
             pending_unlink(side_path);
         }
         mwarn(EXEC_PENDING_LOAD_ERROR, pending_path, reason, invalid_path);
+        // A new database failing for the cause of the last failed rewrite is a new failure: a warning again
+        pending_retry_reason[0] = '\0';
         pending_resync = true;
         pending_resync_after = 0;
         return true;
@@ -214,6 +216,7 @@ static bool pending_set_aside(const char *reason)
     }
 
     mwarn(EXEC_PENDING_LOAD_DROP, pending_path, reason);
+    pending_retry_reason[0] = '\0';
     pending_resync = true;
     pending_resync_after = 0;
     return true;

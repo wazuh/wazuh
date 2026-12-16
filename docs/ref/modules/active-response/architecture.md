@@ -211,10 +211,11 @@ firewall rules outlive a reboot).
   reboot therefore gets `continue`, so the executable applies the response again, instead of
   `abort`; the entry keeps a single reversal, with the new timeout. An executable may therefore be
   told to apply a response that is still in place (a rule set restored at boot, or a container
-  restarted on the host's network): `block-ip` keeps its `iptables` rules in a chain of its own,
-  `wazuh-active-response`, jumped to from the top of `INPUT` and `FORWARD`, checks for its rule
-  there before it inserts one and deletes only from there, so an identical rule an administrator
-  added elsewhere is neither taken for it nor removed; the other methods it uses do not add a
+  restarted on the host's network): each `iptables` block of `block-ip` is a rule
+  `-s <address> -j wazuh-active-response` inserted at the top of `INPUT` and `FORWARD`, and the
+  `wazuh-active-response` chain drops. It checks for that rule before it inserts one and deletes only
+  that one, so an identical rule an administrator added (`-s <address> -j DROP`) is neither taken for
+  it nor removed; the other methods it uses do not add a
   second copy. A custom stateful executable needs the same care.
 - **Unclean exit** (a crash, `kill -9`, power loss, a Windows shutdown or reboot, which terminates
   the agent without its exit process): the database still holds the pending entries, and the next
@@ -573,22 +574,20 @@ and a key is forgotten once its last block ended longer ago than the largest val
 ```
 T=0s    : enable received; block-ip sends check_keys ["192.168.1.100"]
           - execd adds entry block-ip-192.168.1.100 (timeout 600s), answers continue
-          - block-ip creates its chain and checks for its rule there, makes the jump to the
-            chain the first rule of INPUT and FORWARD, then inserts the rule in the chain:
-                           iptables -N wazuh-active-response             (fails if it is there)
-                           iptables -C wazuh-active-response -s 192.168.1.100 -j DROP
-                           iptables -S INPUT                             (is the jump the first rule?)
-                           iptables -I INPUT -j wazuh-active-response    (if missing; the same for FORWARD)
-                           iptables -I wazuh-active-response -s 192.168.1.100 -j DROP
-            A jump below other rules is moved to the top in one iptables-restore --noflush
-            transaction (deleted by its rule and inserted first), never left out meanwhile;
-            if that cannot run, another jump is inserted at the top instead.
+          - block-ip makes sure its chain drops, then, for INPUT and FORWARD, checks for
+            the block and inserts it at the top:
+                           iptables -N wazuh-active-response              (fails if it is there)
+                           iptables -C wazuh-active-response -j DROP      (appended with -A if missing)
+                           iptables -C INPUT -s 192.168.1.100 -j wazuh-active-response
+                           iptables -I INPUT -s 192.168.1.100 -j wazuh-active-response
+                           iptables -C FORWARD -s 192.168.1.100 -j wazuh-active-response
+                           iptables -I FORWARD -s 192.168.1.100 -j wazuh-active-response
 T=300s  : the same response arrives again: execd answers abort and restarts the
           countdown (the entry's time becomes T=300s)
 T=901s  : the entry is older than 600s
           - execd runs block-ip with "command": "disable"
-          - block-ip deletes its rule; the chain and the jumps stay:
-                           iptables -D wazuh-active-response -s 192.168.1.100 -j DROP
+          - block-ip runs, for INPUT and FORWARD (the chain stays):
+                           iptables -D INPUT -s 192.168.1.100 -j wazuh-active-response
           - the entry is removed
 ```
 
