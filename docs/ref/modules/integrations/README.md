@@ -88,11 +88,11 @@ the manager through [centralized configuration](../agent-management/centralized-
 ## Scheduling
 
 The AWS, Azure, GCP, Docker and Microsoft Graph modules share one scheduler. `interval` takes a
-number with an optional unit: `s` (or no unit) for seconds, `m` minutes, `h` hours, `d` days, `w`
-weeks, `M` months. They also accept `day` (day of the month, 1–31), `wday` (day of the week) and
-`time` (`hh:mm`) to run at a fixed moment instead of every interval; `day` and `wday` cannot be
-combined. GitHub and Office 365 have their own `interval` parser (units `s`, `m`, `h`, `d`, `w`; no
-`day`/`wday`/`time`).
+decimal number (no octal or hexadecimal prefix) with an optional unit: `s` (or no unit) for
+seconds, `m` minutes, `h` hours, `d` days, `w` weeks, `M` months. They also accept `day` (day of
+the month, 1–31), `wday` (day of the week) and `time` (`hh:mm`) to run at a fixed moment instead of
+every interval; `day` and `wday` cannot be combined. GitHub and Office 365 have their own
+`interval` parser (units `s`, `m`, `h`, `d`, `w`; no `day`/`wday`/`time`).
 
 ## Logs and debugging
 
