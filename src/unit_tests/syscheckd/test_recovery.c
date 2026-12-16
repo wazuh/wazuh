@@ -311,10 +311,7 @@ static void expect_recovery_start(AgentSyncProtocolHandle* handle, cJSON* items)
     expect_string(__wrap_fim_db_get_every_element, row_filter, "WHERE sync=1");
     will_return(__wrap_fim_db_get_every_element, items);
 
-    expect_value(__wrap_asp_notify_data_clean, handle, handle);
-    expect_any(__wrap_asp_notify_data_clean, indices);
-    expect_value(__wrap_asp_notify_data_clean, indices_count, 1);
-    will_return(__wrap_asp_notify_data_clean, true);
+    expect_data_clean(handle, &data_clean_accepted);
 }
 
 // A container row the resync did not queue must not stay counted as reported: the
