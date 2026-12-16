@@ -1382,6 +1382,11 @@ long long w_validate_bytes(const char *content) {
         end++;
     }
 
+    // The XML reader keeps raw whitespace around values.
+    while (isspace((unsigned char) *end)) {
+        end++;
+    }
+
     if (*end != '\0' || read_value > LLONG_MAX / multiplier) {
         return -1;
     }
