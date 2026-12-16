@@ -41,7 +41,7 @@ info:
     <SecurityDefinitions />
 
   version: '4.10.6'
-  x-revision: '41061'
+  x-revision: '41062'
   title: 'Wazuh API REST'
   license:
     name: 'GPL 2.0'
