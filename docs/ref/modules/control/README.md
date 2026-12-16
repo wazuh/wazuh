@@ -243,7 +243,9 @@ that runs as `wazuh-manager` and whose command line names that daemon (with `_` 
 the rule `wazuh-manager-control` follows before it signals a pid, so a stale pid file whose pid was reused does
 not count. The helper cannot use `/proc/<pid>/exe`: the request unit's capability set has no `CAP_SYS_PTRACE`. An
 ignored request ends with `wazuh-manager-service-control: the manager is not running; <action> request ignored`
-in the oneshot's journal, and the unit succeeds: a stale request never starts a stopped manager. In that unit,
+in the oneshot's journal, and the unit succeeds: a stale request never starts a stopped manager. With the unit
+`inactive` or `failed`, the helper looks again after the check, and a manager stopped by hand meanwhile ends the
+request the same way (`the manager was stopped during the check; <action> request ignored`). In that unit,
 `systemctl is-active` printing `unknown` (systemd before 230, for an unloaded unit) counts as `inactive`.
 
 With the whole manager started by hand (`wazuh-manager-control start`) on a systemd host, its daemons run outside
