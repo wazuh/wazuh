@@ -206,8 +206,11 @@ namespace remoted::auth
         void closeWatchFds() noexcept;
 
         /// Drains every pending inotify event on m_inotifyFd (it's non-blocking) and, if any of
-        /// them invalidated the watch (IN_IGNORED/IN_MOVE_SELF/IN_DELETE_SELF -- typical of an
-        /// atomic rename-replace of the file), re-adds it on the same path.
+        /// them invalidated the watch (IN_MOVE_SELF/IN_DELETE_SELF -- typical of the watched file
+        /// being moved or replaced), re-adds it on the same path. IN_IGNORED events are
+        /// deliberately not treated as invalidation: the kernel queues one for every watch removal,
+        /// the re-arm's own inotify_rm_watch() included, and acting on them creates a
+        /// self-sustaining re-arm loop that spins the watcher thread at 100% CPU (#42625).
         void drainInotifyEvents();
 
         /// Gate run by the watcher before considering a reload: true if the file's content hash
