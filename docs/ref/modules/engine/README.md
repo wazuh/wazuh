@@ -3079,8 +3079,8 @@ analysisd.debug=1
 ```
 
 Save the file and restart the `wazuh-manager` service for the change to take effect.
-`wazuh-manager-control enable debug` does not change the engine's level: `start` launches
-`wazuh-manager-analysisd` without its `-d` option (see
+`wazuh-manager-control enable debug` followed by a restart also sets the debug level, for every daemon:
+`start` then launches `wazuh-manager-analysisd` with its `-d` option (see
 [Command-line options](configuration.md#command-line-options)).
 
 > [!NOTE]
