@@ -110,7 +110,8 @@ namespace manager_config::detail
             {
                 if (const auto byte = static_cast<unsigned char>(t[k]); byte < 0x20 && !isXmlChar(byte))
                 {
-                    return xmlError("the control character " + std::to_string(byte) + " is not allowed" +
+                    return xmlError((byte == 0 ? std::string {"a NUL byte is not allowed; the file must be UTF-8 text"}
+                                               : "the control character " + std::to_string(byte) + " is not allowed") +
                                     atLine(t, static_cast<std::ptrdiff_t>(k)));
                 }
             }
@@ -174,11 +175,23 @@ namespace manager_config::detail
                     }
                     if (startsWith("<!DOCTYPE"))
                     {
+                        // Ends at the first '>' outside the internal subset; a ']' or a '>' inside a quoted
+                        // literal or a comment of the subset is content, not structure.
                         int bracket = 0;
                         std::size_t j = i;
                         for (; j < n; ++j)
                         {
-                            if (t[j] == '[')
+                            if (t[j] == '"' || t[j] == '\'')
+                            {
+                                const auto close = t.find(t[j], j + 1);
+                                j = (close == std::string_view::npos) ? n : close;
+                            }
+                            else if (t.compare(j, 4, "<!--") == 0)
+                            {
+                                const auto close = t.find("-->", j + 4);
+                                j = (close == std::string_view::npos) ? n : close + 2;
+                            }
+                            else if (t[j] == '[')
                             {
                                 ++bracket;
                             }

@@ -675,8 +675,13 @@ TEST(Xml, RejectsTextOutsideTheRootAndCharactersOutsideTheXmlSet)
         << "a reference in an attribute value is judged too";
     EXPECT_NE(parseKo(named(std::string {"a\x01"} + "b")).message.find("invalid XML: the control character 1"),
               std::string::npos);
-    // A raw NUL ends the text for the XML parser itself, which then misses the closing tags.
+    // A raw NUL ends the text for the XML parser itself, which then misses the closing tags; where the parser
+    // does not trip on it (after the root, or every other byte of a UTF-16 file) the message names the encoding.
     EXPECT_EQ(parseKo(named(std::string("a\0b", 3))).message.rfind("invalid XML: ", 0), 0u);
+    EXPECT_NE(parseKo(named("a") + std::string("\n\0", 2))
+                  .message.find("a NUL byte is not allowed; the file must be "
+                                "UTF-8 text (line 2)"),
+              std::string::npos);
 }
 
 TEST(Xml, AcceptsWhatSurroundsTheRootLegally)
@@ -689,6 +694,15 @@ TEST(Xml, AcceptsWhatSurroundsTheRootLegally)
     const auto doc = parseOk("\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- before -->\n<wazuh_config>" + body +
                              "</wazuh_config>\n<!-- after > -->\n\t \r\n");
     EXPECT_STREQ(json(doc.sectionJson("cluster"))["name"].GetString(), "a\tb\nc\rd e");
+    // A DOCTYPE whose internal subset holds a ']' or a '>' in a literal or in a comment ends where it really ends.
+    for (const char* doctype : {"<!DOCTYPE wazuh_config [ <!ENTITY a \"]>\"> ]>",
+                                "<!DOCTYPE wazuh_config [ <!ENTITY a ']>'> ]>",
+                                "<!DOCTYPE wazuh_config [ <!-- ] > --> ]>",
+                                "<!DOCTYPE wazuh_config [ <!ENTITY a \"b\"> <!-- c --> ]>",
+                                "<!DOCTYPE wazuh_config>"})
+    {
+        parseOk(std::string {doctype} + "\n<wazuh_config>" + body + "</wazuh_config>");
+    }
 }
 
 TEST(Xml, EveryDocumentLevelRejectionIsMarkedAsInvalidXml)
