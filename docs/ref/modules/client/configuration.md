@@ -502,7 +502,7 @@ for one `/stateful` session.
 </agent>
 ```
 
-- **`size`** — Default `1MB`. Byte count from `1KB` (1024 bytes) up to `1GB`, with an optional `K`, `M` or `G` suffix (case-insensitive) optionally followed by `i`, then `B` (`KiB`, `MiB` and `GiB` mean the same powers of 1024). Surrounding whitespace is ignored. Anything else after the number, such as `1.5MB`, `1 MB` or `512 KB`, is rejected with `(1235): Invalid value for element 'size'`, as is a value outside the range.
+- **`size`** — Default `1MB`. Byte count with an optional `K`, `M` or `G` suffix (case-insensitive), optionally followed by `i`, then `B` (`KiB`, `MiB` and `GiB` mean the same powers of 1024). The maximum is `1GB`. The minimum is `1KB` (1024 bytes): a smaller positive value is raised to `1KB` with a warning. Surrounding whitespace is ignored. Anything else after the number, such as `1.5MB`, `1 MB`, `512 KB` or `1MBytes`, is rejected with `(1235): Invalid value for element 'size'`, as is zero or a value above `1GB`.
 - **`interval`** — Default `10s`. Positive duration, up to one day.
 - **Centralized configuration:** `<batch>` is the only `<agent>` option a group's `agent.conf` can set. A limit
   it names overrides the local one; a limit it leaves out keeps the local value (see
