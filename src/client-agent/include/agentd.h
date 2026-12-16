@@ -209,6 +209,13 @@ void startup_gate_note_reload_dispatched(void);
 void startup_gate_note_reload_not_dispatched(void);
 void startup_gate_note_reload_completed(void);
 
+// Whether a reload or restart this process dispatched has not reported its
+// completion yet, for at most STARTUP_GATE_RELOAD_MAX_WAIT seconds. A new
+// shared configuration waits for it: its own reload would overlap this one,
+// and this one's completion would then release the /control tasks while the
+// second is still restarting the daemons.
+bool startup_gate_reload_in_progress(void);
+
 // Whether /control tasks can be handed to the daemons now: the gate is open
 // and has been for REPORT_STARTUP_SETTLE_SECONDS, and no reload is in progress
 // or finished less than REPORT_STARTUP_SETTLE_SECONDS ago. A dispatched reload

@@ -286,7 +286,9 @@ changed module limits.
   `Agent must restart to apply the new shared configuration; auto_restart is disabled.`
 - **Note:** Not consulted for the configuration the modules are waiting for at startup: a freshly enrolled agent
   reloads once to apply its group configuration whatever this option says (see
-  [After enrollment](README.md#after-enrollment))
+  [After enrollment](README.md#after-enrollment)). The exception is an agent that starts with manager tasks
+  waiting: it starts with the configuration it already has to run them, and this option then applies to the new
+  one as on a running agent (see [Manager Tasks](#manager-tasks))
 
 ### crypto_method
 
@@ -709,10 +711,12 @@ installation, applies the configuration first.
 ```ini
 # Longest a task waits for the agent to be ready to run it before it is
 # dropped and counted as failed, and longest a changed shared configuration
-# waits for those tasks (or for a restart or reload task still being
-# dispatched) before it is applied anyway; tasks still waiting then are
-# dropped as failed. An upgrade in progress holds the configuration until it
-# finishes. In seconds (default: 300, range 60-3600).
+# waits for those tasks (or for a restart or reload still in progress)
+# before it is applied anyway. On Windows, where applying it restarts the
+# agent, tasks still waiting then are dropped as failed; on Linux and macOS
+# they keep waiting, each up to its own limit. An upgrade in progress holds
+# the configuration until it finishes, and the wait for the tasks counts from
+# then. In seconds (default: 300, range 60-3600).
 agent.https_config_defer_max=300
 ```
 
