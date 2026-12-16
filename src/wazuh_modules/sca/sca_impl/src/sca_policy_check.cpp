@@ -785,6 +785,28 @@ RuleResult ProcessRuleEvaluator::Evaluate()
     return m_ctx.isNegated ? (result == RuleResult::Found ? RuleResult::NotFound : RuleResult::Found) : result;
 }
 
+UnresolvableRuleEvaluator::UnresolvableRuleEvaluator(PolicyEvaluationContext ctx, std::string reason)
+    : m_ctx(std::move(ctx))
+    , m_reason(std::move(reason))
+{
+}
+
+RuleResult UnresolvableRuleEvaluator::Evaluate()
+{
+    LoggingHelper::getInstance().log(LOG_DEBUG, m_reason);
+    return RuleResult::Invalid;
+}
+
+const PolicyEvaluationContext& UnresolvableRuleEvaluator::GetContext() const
+{
+    return m_ctx;
+}
+
+std::string UnresolvableRuleEvaluator::GetUnresolvedReason() const
+{
+    return m_reason;
+}
+
 std::unique_ptr<IRuleEvaluator>
 RuleEvaluatorFactory::CreateEvaluator(const std::string& input,
                                       const int commandsTimeout,
@@ -816,7 +838,8 @@ RuleEvaluatorFactory::CreateEvaluator(const std::string& input,
 #endif
     auto isNegated = false;
 
-    if (ruleInput.size() >= 4 && ruleInput.compare(0, 4, "not ") == 0)
+    // Policies written for 4.x negate a rule with either spelling
+    if (ruleInput.size() >= 4 && (ruleInput.compare(0, 4, "not ") == 0 || ruleInput.compare(0, 4, "NOT ") == 0))
     {
         isNegated = true;
         ruleInput = Utils::trim(ruleInput.substr(4), " \t");
@@ -829,14 +852,27 @@ RuleEvaluatorFactory::CreateEvaluator(const std::string& input,
         ruleInput = Utils::trim(ruleInput.substr(0, ruleInput.find("->")), " \t");
     }
 
+    const auto unresolvable = [&](const std::string & reason)
+    {
+        return std::make_unique<UnresolvableRuleEvaluator>(
+                   PolicyEvaluationContext {ruleInput, pattern, isNegated, commandsTimeout, commandsEnabled, regexEngine, input},
+                   reason);
+    };
+
     const auto ruleTypeAndValue = sca::ParseRuleType(ruleInput);
 
     if (!ruleTypeAndValue.has_value())
     {
-        return nullptr;
+        return unresolvable("Rule '" + input + "' has a missing or unknown type");
     }
 
     auto [ruleType, cleanedRule] = ruleTypeAndValue.value();
+
+    // The evaluators refuse an empty target; that would skip the whole check instead of this rule only
+    if (cleanedRule.empty())
+    {
+        return unresolvable("Rule '" + input + "' has no target");
+    }
 
     PolicyEvaluationContext ctx {std::move(cleanedRule), pattern, isNegated, commandsTimeout, commandsEnabled, regexEngine, input};
 
@@ -848,6 +884,10 @@ RuleEvaluatorFactory::CreateEvaluator(const std::string& input,
 
         case sca::WM_SCA_TYPE_REGISTRY:
             return std::make_unique<RegistryRuleEvaluator>(std::move(ctx));
+#else
+
+        case sca::WM_SCA_TYPE_REGISTRY:
+            return unresolvable("Registry rule '" + input + "' can only be evaluated on Windows");
 #endif
 
         case sca::WM_SCA_TYPE_PROCESS:
@@ -859,7 +899,9 @@ RuleEvaluatorFactory::CreateEvaluator(const std::string& input,
         case sca::WM_SCA_TYPE_COMMAND:
             return std::make_unique<CommandRuleEvaluator>(std::move(ctx), std::move(fileSystemWrapper));
 
+        // LCOV_EXCL_START - UNREACHABLE: ParseRuleType only returns the types above
         default:
-            return nullptr;
+            return unresolvable("Rule '" + input + "' has a missing or unknown type");
+            // LCOV_EXCL_STOP
     }
 }
