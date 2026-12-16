@@ -101,10 +101,10 @@ engine stops without reporting a cause (it is killed, or it exits outside its er
 `wazuh-engine: the engine failed to start and reported no reason; see the engine log`. The cause is also written to
 `wazuh-manager.log`, as before. With `-f` there is no fork, so none of this applies.
 
-`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` (with `-d` while debug is enabled with
-`wazuh-manager-control enable debug`) as one of its start checks, then launches the daemon **without any option**.
-The debug level of the running engine is therefore set only by `analysisd.debug`, not by
-`wazuh-manager-control enable debug`.
+`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` as one of its start checks, then launches the
+daemon; while debug is enabled with `wazuh-manager-control enable debug`, both get `-d`. The running engine then
+logs at debug level whatever `analysisd.debug` says, `2` included: the one `-d` takes priority, so trace
+needs the switch disabled and `analysisd.debug=2`. Without the switch, `analysisd.debug` alone sets the level.
 
 The launch blocks until the engine reports that it is ready or has failed, as described above. `start` takes a
 single deadline 120 seconds ahead of the launch, and the three waits that follow share it, so how the time is

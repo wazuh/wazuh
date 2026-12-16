@@ -586,6 +586,8 @@ touch "${WORK}/start_dies/dies-wazuh-manager-clusterd"
 check "start fails when a daemon exits after it was seen running" "1" "$(control start_dies start)"
 check "the daemon that left is named" "1" \
     "$(grep -c 'wazuh-manager-clusterd did not start correctly' "${WORK}/start_dies/out")"
+check "the stop that follows lists the daemon that left once" "1" \
+    "$(grep -c 'wazuh-manager-clusterd not running' "${WORK}/start_dies/out")"
 check "the daemon that left is marked" "start" "$(cat "${WORK}/start_dies/var/run/wazuh-manager-clusterd.failed")"
 check "the daemons that start brought up are stopped too" "" "$(running start_dies)"
 

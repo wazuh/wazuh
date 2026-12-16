@@ -273,7 +273,7 @@ log_formats()
     fi
 }
 
-# log_render <plain|json> <level> <text>: prints each non-empty line of <text> as a log line of the daemons'
+# log_render <plain|json> <level> <text> <date>: prints each non-empty line of <text> as a log line of the daemons'
 # own shape -- plain: date, tag, level; json: the object the C logger writes (timestamp, tag, level in lower
 # case, description). The credential resolver's own prefixes are folded into it: "resolve-credentials:
 # WARNING: x" becomes a WARNING and other "resolve-credentials: x" progress an INFO; every other line takes
@@ -289,10 +289,10 @@ log_render()
         esac
         if [ "$1" = "json" ]; then
             printf '{"timestamp":"%s","tag":"wazuh-manager-control","level":"%s","description":"%s"}\n' \
-                "$(date '+%Y/%m/%d %H:%M:%S')" "$(printf '%s' "${_line_level}" | tr 'A-Z' 'a-z')" \
+                "$4" "$(printf '%s' "${_line_level}" | tr 'A-Z' 'a-z')" \
                 "$(json_string "${_log_line}")"
         else
-            printf '%s\n' "$(date '+%Y/%m/%d %H:%M:%S') wazuh-manager-control: ${_line_level}: ${_log_line}"
+            printf '%s\n' "$4 wazuh-manager-control: ${_line_level}: ${_log_line}"
         fi
     done
 }
@@ -304,11 +304,13 @@ log_lines()
 {
     [ -n "$2" ] || return 0
     log_formats
+    # One date for the call, so both formats carry the same one.
+    _log_date=$(date '+%Y/%m/%d %H:%M:%S')
     case "${LOG_FORMATS}" in
-        *plain*) log_render plain "$1" "$2" | service_write ${DIR}/logs/wazuh-manager.log append ;;
+        *plain*) log_render plain "$1" "$2" "${_log_date}" | service_write ${DIR}/logs/wazuh-manager.log append ;;
     esac
     case "${LOG_FORMATS}" in
-        *json*) log_render json "$1" "$2" | service_write ${DIR}/logs/wazuh-manager.json append ;;
+        *json*) log_render json "$1" "$2" "${_log_date}" | service_write ${DIR}/logs/wazuh-manager.json append ;;
     esac
 }
 
@@ -956,7 +958,10 @@ start_failed()
     # what this run started, the failed daemon included (it may have left a process behind);
     # daemons that were already running (remoted across a reload) stay. With -j its report is
     # dropped: the document above is the only one. stop_service() reuses $i, so it runs last.
-    DAEMONS="${STARTED} ${i}"
+    case " ${STARTED} " in
+        *" ${i} "*) DAEMONS="${STARTED}" ;;
+        *) DAEMONS="${STARTED} ${i}" ;;
+    esac
     MAX_KILL_TRIES=10
     if [ $USE_JSON = true ]; then
         stop_service > /dev/null 2>&1
@@ -1228,8 +1233,8 @@ stop_service()
                 echo "Killing ${i}...";
             fi
             # The pids pstatus() just found (daemon_pids() vouches for them: digits, one per line), not a
-            # second lookup: clusterd removes its pid file on SIGTERM, which it may already have got, as
-            # start_failed() lists the failed daemon twice. One that exits meanwhile is no error.
+            # second lookup: clusterd removes its pid file on SIGTERM, which it may already have got.
+            # One that exits meanwhile is no error.
             kill ${_ps_pids} 2>/dev/null
         else
             if [ $USE_JSON != true ]
