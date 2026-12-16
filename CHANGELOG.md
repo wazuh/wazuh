@@ -90,6 +90,7 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed `GET /manager/configuration` returning only the last `allowed-ips` and `denied-ips` entry of each `remote` block. These options are now returned as lists with every entry, also when there is only one. ([#11643](https://github.com/wazuh/wazuh/issues/11643))
+- Fixed an issue in the API authentication cache. ([#42626](https://github.com/wazuh/wazuh/pull/42626))
 
 ### Other
 
