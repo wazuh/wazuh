@@ -4510,9 +4510,8 @@ void Syscollector::noteContainerFileEvent(const std::string& containerId, const 
     {
         std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
 
-        if (m_freshnessEnabled)
+        if (m_freshnessEnabled && m_lockHolders.fileChanged(containerId, fileClasses, LockHolders::Clock::now()))
         {
-            m_lockHolders.fileChanged(containerId, fileClasses, LockHolders::Clock::now());
             m_freshnessWake = true;
             m_freshnessCv.notify_all();
         }
@@ -4563,9 +4562,8 @@ void Syscollector::noteContainerListenerChange(const std::string& containerId)
 {
     std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
 
-    if (m_freshnessEnabled)
+    if (m_freshnessEnabled && m_lockHolders.fileChanged(containerId, CB_CLASS_PORTS, LockHolders::Clock::now()))
     {
-        m_lockHolders.fileChanged(containerId, CB_CLASS_PORTS, LockHolders::Clock::now());
         m_freshnessWake = true;
         m_freshnessCv.notify_all();
     }

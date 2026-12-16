@@ -476,10 +476,29 @@ TEST(ContainerFreshnessAccountWaitTest, ChangesToDifferentFilesInOneWaitAreOneRe
 
     holders.fileChanged("a", ACCOUNTS, T0);
     holders.fileChanged("a", OS, at(1));
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)), dueFor({"a"}, ACCOUNTS | OS));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(3)), dueFor({"a"}, ACCOUNTS | OS));
 
-    holders.fileChanged("a", OS, at(3));
-    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)), dueFor({"a"}, OS)) << "only what changed since";
+    holders.fileChanged("a", OS, at(4));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(6)), dueFor({"a"}, OS)) << "only what changed since";
+}
+
+TEST(ContainerFreshnessAccountWaitTest, ATableJoiningAWaitGetsTheWholeWaitOnce)
+{
+    constexpr unsigned PORTS = 1u << 1;
+    constexpr unsigned ACCOUNTS = 1u << 2;
+    LockHolders holders;
+    Processes processes;
+
+    // A listener starts the wait; an in-place write of /etc/passwd begins just
+    // before it ends and must not be read half done.
+    EXPECT_TRUE(holders.fileChanged("a", PORTS, T0));
+    EXPECT_TRUE(holders.fileChanged("a", ACCOUNTS, at(1.9)));
+    EXPECT_EQ(holders.nextDeadline(), at(3.9));
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)).empty()) << "the write's wait has not ended";
+
+    EXPECT_FALSE(holders.fileChanged("a", PORTS | ACCOUNTS, at(3))) << "nothing to wake for";
+    EXPECT_EQ(holders.nextDeadline(), at(3.9)) << "tables already waiting do not restart it";
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(3.9)), dueFor({"a"}, PORTS | ACCOUNTS));
 }
 
 TEST(ContainerFreshnessAccountWaitTest, TheNextDeadlineIsTheEarliestWait)
