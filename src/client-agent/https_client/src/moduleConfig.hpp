@@ -116,6 +116,16 @@ struct ModuleConfig
         /// configuration waits for pending or running tasks (see hc_config_t).
         uint32_t configDeferMaxS {300};
 
+        /// Whether applying a new shared configuration restarts this process (Windows: the
+        /// whole service restarts) rather than only the agent's other daemons. Tasks still
+        /// queued when that apply can no longer wait would be lost with the process, so they
+        /// are reported as failed first. Platform-defined, not configurable.
+#ifdef WIN32
+        bool configApplyRestartsProcess {true};
+#else
+        bool configApplyRestartsProcess {false};
+#endif
+
         std::string spoolDir;
 
         // #37843 periodic reporters. Struct defaults only; fromC() always overrides

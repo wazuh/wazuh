@@ -202,6 +202,43 @@ namespace
     /// queueing far more than an agent could ever run.
     constexpr std::size_t kMaxPendingTasks {512};
 
+    /// Longest task_id accepted. The manager's are UUIDs, 36 characters.
+    constexpr std::size_t kMaxTaskIdLength {128};
+
+    /// Whether @p id can be checked against the durable registry. The id goes verbatim into
+    /// that query's JSON: a quote, a backslash or a control character would malform it, and
+    /// the registry would then answer with an error on every attempt, for as long as the
+    /// task stays queued.
+    bool isValidTaskId(const std::string& id)
+    {
+        return !id.empty() && id.size() <= kMaxTaskIdLength &&
+               std::all_of(id.begin(), id.end(), [](char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '-' || c == '_' || c == '.';
+        });
+    }
+
+    /// A bounded, printable excerpt of a value the manager sent, for log lines only.
+    std::string logExcerpt(const std::string& value)
+    {
+        constexpr std::size_t kMaxLength {64};
+        std::string excerpt;
+
+        for (std::size_t i = 0; i < value.size() && i < kMaxLength; ++i)
+        {
+            const char c = value[i];
+            excerpt.push_back(c >= 0x20 && c < 0x7f ? c : '?');
+        }
+
+        if (value.size() > kMaxLength)
+        {
+            excerpt += "...";
+        }
+
+        return excerpt;
+    }
+
     /// After a WPK is handed over, how long this module keeps treating the upgrade as its own
     /// business: the hand-off reaches the consumer through the dispatcher, and only from then
     /// on can the consumer report the upgrade itself (config_apply_blocker, task_readiness).
@@ -276,6 +313,13 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
 ControlStream::~ControlStream()
 {
     joinUpgradeWork();
+
+    // The manager already marked these delivered and does not send them again.
+    if (!m_pendingTasks.empty())
+    {
+        LOGFN_WARN(m_logFn, "%zu /control task(s) not dispatched: the agent stopped before it "
+                   "was ready to run them.", m_pendingTasks.size());
+    }
 }
 
 bool ControlStream::step(Waiter& waiter)
@@ -283,6 +327,7 @@ bool ControlStream::step(Waiter& waiter)
     // Tasks queued by an earlier Notify run as soon as the consumer is ready for them, on
     // whatever this step sends: a settings refresh is a Startup, not a Notify.
     m_controlTaskDispatchedThisStep = false;
+    m_registryUnansweredThisStep = false;
     drainPendingTasks(waiter);
 
     const OutcomeClass outcome = runStep(waiter);
@@ -967,6 +1012,16 @@ void ControlStream::enqueueTasks(std::vector<NotifyTask> tasks)
 
     for (auto& task : tasks)
     {
+        if (!isValidTaskId(task.id))
+        {
+            const std::string id = logExcerpt(task.id);
+            const std::string type = logExcerpt(task.type);
+            LOGFN_WARN(m_logFn, "Dropping /control task '%s' (%s): its task_id is not a valid "
+                       "identifier.", id.c_str(), type.c_str());
+            m_sink.onTaskFailed(id, type, "invalid task_id");
+            continue;
+        }
+
         const bool queued = std::any_of(m_pendingTasks.begin(), m_pendingTasks.end(),
                                         [&task](const PendingTask & pending)
         {
@@ -981,9 +1036,10 @@ void ControlStream::enqueueTasks(std::vector<NotifyTask> tasks)
 
         if (m_pendingTasks.size() >= kMaxPendingTasks)
         {
+            const std::string type = logExcerpt(task.type);
             LOGFN_WARN(m_logFn, "Dropping /control task %s (%s): %zu tasks are already waiting "
-                       "to be dispatched.", task.id.c_str(), task.type.c_str(), m_pendingTasks.size());
-            m_sink.onTaskFailed(task.id, task.type, "too many tasks waiting to be dispatched");
+                       "to be dispatched.", task.id.c_str(), type.c_str(), m_pendingTasks.size());
+            m_sink.onTaskFailed(task.id, type, "too many tasks waiting to be dispatched");
             continue;
         }
 
@@ -1003,7 +1059,6 @@ void ControlStream::drainPendingTasks(Waiter& waiter)
     const bool upgradeFetching = upgradeFetchBusy();
     std::deque<PendingTask> kept;
     std::vector<NotifyTask> batch;
-    bool registryAnswering = true;
     std::size_t expired = 0;
 
     for (auto& pending : m_pendingTasks)
@@ -1021,9 +1076,10 @@ void ControlStream::drainPendingTasks(Waiter& waiter)
         // to finish; every other task type would interrupt one.
         const bool waitsForUpgrade = upgradeFetching && pending.task.type != "active_response";
 
-        // Once the registry has not answered, it is not asked again this step: each attempt
-        // costs a bounded wait, and the control thread must not pay it once per task.
-        if (!registryAnswering || waitsForUpgrade || !m_readiness.mayDispatch(pending.task.type))
+        // Once the registry has not answered, it is not asked again this step -- not even by
+        // the drain that follows this step's Notify: each attempt costs a bounded wait, and
+        // the control thread must not pay it more than once per step.
+        if (m_registryUnansweredThisStep || waitsForUpgrade || !m_readiness.mayDispatch(pending.task.type))
         {
             kept.push_back(std::move(pending));
             continue;
@@ -1047,7 +1103,7 @@ void ControlStream::drainPendingTasks(Waiter& waiter)
             case TaskRecordOutcome::Unavailable:
                 LOGFN_DEBUG1(m_logFn, "The task registry did not answer; /control task %s stays "
                              "pending.", pending.task.id.c_str());
-                registryAnswering = false;
+                m_registryUnansweredThisStep = true;
                 kept.push_back(std::move(pending));
                 break;
         }
@@ -1126,7 +1182,11 @@ bool ControlStream::deferConfigApply(const std::string& managerHash)
 
     if (blocker == ConfigApplyBlocker::Upgrade)
     {
-        return true; // Restarting mid-upgrade could leave the agent half upgraded.
+        // Restarting mid-upgrade could leave the agent half upgraded, so an upgrade holds the
+        // configuration for as long as it lasts, and the wait for the tasks only starts once
+        // it is over: what the tasks are allowed counts from there.
+        m_configDeferredSince = now;
+        return true;
     }
 
     if (now - *m_configDeferredSince < std::chrono::seconds {m_config.configDeferMaxS})
@@ -1136,10 +1196,22 @@ bool ControlStream::deferConfigApply(const std::string& managerHash)
 
     if (!m_pendingTasks.empty())
     {
-        LOGFN_WARN(m_logFn, "Applying the new shared configuration (hash=%s) after waiting %u "
-                   "seconds; %zu pending /control task(s) are not dispatched.", managerHash.c_str(),
-                   m_config.configDeferMaxS, m_pendingTasks.size());
-        failPendingTasks("the shared configuration could not wait any longer for it");
+        if (m_config.configApplyRestartsProcess)
+        {
+            // The apply restarts this very process, and the queue with it: say what it loses.
+            LOGFN_WARN(m_logFn, "Applying the new shared configuration (hash=%s) after waiting %u "
+                       "seconds; %zu pending /control task(s) are not dispatched.", managerHash.c_str(),
+                       m_config.configDeferMaxS, m_pendingTasks.size());
+            failPendingTasks("the shared configuration could not wait any longer for it");
+        }
+        else
+        {
+            // The apply reloads the other daemons and this process keeps the queue: the tasks
+            // wait for that reload like for any other, each up to its own limit.
+            LOGFN_INFO(m_logFn, "Applying the new shared configuration (hash=%s) after waiting %u "
+                       "seconds; the %zu pending /control task(s) wait for its reload.",
+                       managerHash.c_str(), m_config.configDeferMaxS, m_pendingTasks.size());
+        }
     }
 
     m_configDeferredSince.reset();

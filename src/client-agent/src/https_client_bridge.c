@@ -519,7 +519,7 @@ static void bridge_task_work_end(bool upgrade, bool handed_off)
         }
 
         if (handed_off) {
-            g_bridge_upgrade_handed_off_at = time(NULL);
+            g_bridge_upgrade_handed_off_at = w_get_monotonic_time();
         }
     } else if (g_bridge_control_tasks_running > 0) {
         g_bridge_control_tasks_running--;
@@ -531,7 +531,11 @@ static void bridge_task_work_end(bool upgrade, bool handed_off)
 /* Whether an upgrade installer (pkg_installer.sh, do_upgrade.ps1) holds its
  * lock file. On Linux/macOS the file holds the installer's PID, and a PID that
  * no longer exists means the installer died without removing it. The
- * installer runs as root, so EPERM from kill() still means it is alive. */
+ * installer runs as root, so EPERM from kill() still means it is alive.
+ * do_upgrade.ps1 writes no PID; a lock file older than the last boot was left
+ * by an installer the reboot ended. The age is taken from the wall clock,
+ * since that is what stamped the file: one in the future (the clock was set
+ * back since) cannot be aged at all and is not trusted either. */
 static bool bridge_upgrade_lock_held(void)
 {
     struct stat lock_stat;
@@ -540,7 +544,10 @@ static bool bridge_upgrade_lock_held(void)
         return false;
     }
 
-    if (time(NULL) - lock_stat.st_mtime >= BRIDGE_UPGRADE_LOCK_MAX_AGE) {
+    const time_t now = time(NULL);
+    const time_t age = now - lock_stat.st_mtime;
+
+    if (age < 0 || age >= BRIDGE_UPGRADE_LOCK_MAX_AGE) {
         return false;
     }
 
@@ -564,7 +571,8 @@ static bool bridge_upgrade_lock_held(void)
 
     return kill((pid_t)pid, 0) == 0 || errno == EPERM;
 #else
-    return true;
+    /* The machine has been up for w_get_monotonic_time() seconds. */
+    return lock_stat.st_mtime >= now - w_get_monotonic_time();
 #endif
 }
 
@@ -583,7 +591,7 @@ static bool bridge_upgrade_in_progress(void)
         return true;
     }
 
-    if (handed_off_at != 0 && time(NULL) - handed_off_at < BRIDGE_UPGRADE_HANDOFF_GRACE) {
+    if (handed_off_at != 0 && w_get_monotonic_time() - handed_off_at < BRIDGE_UPGRADE_HANDOFF_GRACE) {
         return true;
     }
 
@@ -602,9 +610,15 @@ static int bridge_task_readiness(const char *task_type, void *user_data)
 
     if (task_type && strcmp(task_type, "active_response") == 0) {
 #ifndef WIN32
-        /* agentd reopens the execd queue on its own loop after start and
-         * after every reload; an active response sent before that fails. */
-        return agt->execdq >= 0 ? 1 : 0;
+        /* agentd connects to the execd queue on its own loop after start and
+         * after every reload, and until its first attempt the descriptor is
+         * still the 0 it was initialized to: an active response sent then
+         * would go nowhere. Once agentd has tried, the answer is final for
+         * this task -- -1 means execd has no queue (active response disabled
+         * there, or execd not running) and the dispatch reports it at once
+         * rather than holding the task, and any configuration behind it,
+         * for https_config_defer_max. */
+        return agt->execdq != 0 ? 1 : 0;
 #else
         return 1;
 #endif
@@ -635,7 +649,14 @@ static int bridge_config_apply_blocker(void *user_data)
     const bool running = g_bridge_control_tasks_running > 0;
     w_mutex_unlock(&g_bridge_task_work_lock);
 
-    return running ? HC_CONFIG_APPLY_BLOCKED_BY_TASKS : HC_CONFIG_APPLY_FREE;
+    /* The worker of an agent_reload ends as soon as the reload is sent, while
+     * the daemons are still restarting; so does the one a previous
+     * configuration started. */
+    if (running || startup_gate_reload_in_progress()) {
+        return HC_CONFIG_APPLY_BLOCKED_BY_TASKS;
+    }
+
+    return HC_CONFIG_APPLY_FREE;
 }
 
 /* hc_release_gate_for_tasks_fn: see startup_gate_release_for_tasks(). */
@@ -758,7 +779,10 @@ static agent_status_t bridge_map_agent_status(int hc_state)
  * Neither a duplicate nor a registry error is dispatched. A duplicate is
  * dropped and counted as one; on an error the module keeps the task and asks
  * again later, so it is not counted at all here -- it is counted as failed
- * only if the module finally gives up on it (bridge_on_task_failed()). */
+ * only if the module finally gives up on it (bridge_on_task_failed()).
+ * One error is not what it seems: an answer that arrives after the receive
+ * timeout may still have recorded the id, and asking again then finds it
+ * already seen, so the task is dropped and counted as a duplicate. */
 static int bridge_check_and_record_task(const char *task_id, void *user_data)
 {
     (void)user_data;
@@ -872,10 +896,22 @@ static void bridge_dispatch_active_response(const char *task_id, const char *pay
     }
 #endif
 
-    if (agt->execdq >= 0) {
+#ifndef WIN32
+    /* 0 is the descriptor agentd starts with, before it ever connects
+     * (agentd.c tests the same way). */
+    const bool queue_available = agt->execdq > 0;
+#else
+    const bool queue_available = agt->execdq >= 0;
+#endif
+
+    if (!queue_available) {
+        mwarn("https_client: active_response task %s dropped: the active response queue is not "
+              "available (active response disabled, or wazuh-execd not running).", task_id);
+    } else {
 #ifndef WIN32
         if (OS_SendUnix(agt->execdq, msg_str, 0) < 0) {
-            mdebug1("https_client: active_response task %s: error communicating with execd.", task_id);
+            mwarn("https_client: active_response task %s dropped: error communicating with wazuh-execd.",
+                  task_id);
         } else {
             sent = true;
         }
@@ -883,8 +919,6 @@ static void bridge_dispatch_active_response(const char *task_id, const char *pay
         queue_push_ex(winexec_queue, strdup(msg_str));
         sent = true;
 #endif
-    } else {
-        mdebug1("https_client: active_response task %s dropped: execd queue not available.", task_id);
     }
 
     os_free(msg_str);

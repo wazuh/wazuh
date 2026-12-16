@@ -45,17 +45,23 @@ int __wrap_OS_SHA256_File(const char *fname, os_sha256 output, int mode) {
     return (int)mock();
 }
 
-/* A settable clock rather than a queued mock: every gate transition reads it,
- * so a mock would need an answer queued for each one. Only the readiness tests
- * below move it. */
+/* Settable clocks rather than queued mocks: every gate transition reads one,
+ * so a mock would need an answer queued for each. The gate times everything
+ * on the monotonic clock (g_now); the wall clock (g_wall) only moves in the
+ * test that steps it back, to show nothing reads it. */
 static time_t g_now = 100000;
+static time_t g_wall = 1800000000;
+
+time_t __wrap_w_get_monotonic_time(void) {
+    return g_now;
+}
 
 time_t __wrap_time(time_t *t) {
     if (t) {
-        *t = g_now;
+        *t = g_wall;
     }
 
-    return g_now;
+    return g_wall;
 }
 
 static void expect_local_sha256(const char *hash, int retval) {
@@ -408,6 +414,44 @@ static void test_tasks_ready_after_a_reload_that_did_not_go_through(void **state
     assert_true(startup_gate_tasks_ready());
 }
 
+/* A reload this process dispatched is in progress until it reports back, for
+ * at most STARTUP_GATE_RELOAD_MAX_WAIT; one whose dispatch failed is not. */
+static void test_reload_in_progress_until_it_completes_or_gives_up(void **state) {
+    (void)state;
+    assert_false(startup_gate_reload_in_progress());
+
+    startup_gate_note_reload_dispatched();
+    assert_true(startup_gate_reload_in_progress());
+    startup_gate_note_reload_completed();
+    assert_false(startup_gate_reload_in_progress());
+
+    startup_gate_note_reload_dispatched();
+    startup_gate_note_reload_not_dispatched();
+    assert_false(startup_gate_reload_in_progress());
+
+    startup_gate_note_reload_dispatched();
+    g_now += STARTUP_GATE_RELOAD_MAX_WAIT - 1;
+    assert_true(startup_gate_reload_in_progress());
+    g_now += 1;
+    assert_false(startup_gate_reload_in_progress());
+}
+
+/* The wall clock set back (NTP, an operator) right after the gate opened, or a
+ * reload completed, does not hold the tasks for the size of the step. */
+static void test_tasks_ready_ignores_a_wall_clock_set_back(void **state) {
+    (void)state;
+    const time_t wall = g_wall;
+
+    startup_gate_note_reload_dispatched();
+    startup_gate_note_reload_completed();
+    g_wall -= 86400;
+    g_now += REPORT_STARTUP_SETTLE_SECONDS;
+    const bool ready = startup_gate_tasks_ready();
+    g_wall = wall;
+
+    assert_true(ready);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_initialize_remote_conf_disabled_releases_gate,
@@ -455,6 +499,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_tasks_ready_waits_for_a_dispatched_reload_to_complete,
                                         setup_remote_conf_disabled, teardown_gate),
         cmocka_unit_test_setup_teardown(test_tasks_ready_after_a_reload_that_did_not_go_through,
+                                        setup_remote_conf_disabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_reload_in_progress_until_it_completes_or_gives_up,
+                                        setup_remote_conf_disabled, teardown_gate),
+        cmocka_unit_test_setup_teardown(test_tasks_ready_ignores_a_wall_clock_set_back,
                                         setup_remote_conf_disabled, teardown_gate),
     };
 

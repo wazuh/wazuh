@@ -1623,6 +1623,221 @@ TEST_F(ControlStreamTest, OnlyActiveResponsesRunRightAfterAWpkHandOff)
     m_stream.step(m_waiter);
 }
 
+TEST_F(ControlStreamTest, RegistryIsAskedOnceAcrossBothDrainsOfAStep)
+{
+    // A step drains the queue twice: before its own request and after the Notify it
+    // receives. A registry that did not answer the first is not asked again by the second.
+    const std::string first = R"({"tasks":[{"task_id":"t1","task_type":"active_response","payload":{}}]})";
+    const std::string second = R"({"tasks":[{"task_id":"t2","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, first)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, second)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_taskStore.setUnavailable(true);
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: t1 asked after it.
+    m_stream.step(m_waiter); // t1 asked before the Notify; t2 queued after it, not asked.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1", "t1"));
+
+    m_taskStore.setUnavailable(false);
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+    EXPECT_CALL(m_sink, onTask("t2", "active_response", "{}"));
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, ATaskIdTheRegistryCannotBeAskedAboutFailsAtOnce)
+{
+    // The id goes verbatim into the registry's query: one that would malform it would get
+    // an error on every attempt, and hold every task queued behind it until it expired.
+    const std::string longId(129, 'a');
+    const std::string body = R"({"tasks":[)"
+                             R"({"task_id":"bad\"id","task_type":"active_response","payload":{}},)"
+                             R"({"task_id":")" + longId + R"(","task_type":"active_response","payload":{}},)"
+                             R"({"task_id":"t1","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)));
+    EXPECT_CALL(m_sink, onTaskFailed("bad\"id", "active_response", "invalid task_id"));
+    EXPECT_CALL(m_sink, onTaskFailed(std::string(64, 'a') + "...", "active_response", "invalid task_id"));
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify.
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1"));
+}
+
+TEST_F(ControlStreamTest, PendingTasksAreCappedAndAnIdAlreadyQueuedDoesNotCount)
+{
+    std::string tasks;
+
+    for (int i = 0; i < 512; ++i)
+    {
+        tasks += R"({"task_id":"t)" + std::to_string(i) + R"(","task_type":"active_response","payload":{}},)";
+    }
+
+    tasks += R"({"task_id":"t0","task_type":"active_response","payload":{}},)";
+    tasks += R"({"task_id":"t512","task_type":"active_response","payload":{}})";
+    const std::string body = R"({"tasks":[)" + tasks + "]}";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTaskFailed(_, _, _)).Times(0);
+    EXPECT_CALL(m_sink, onTaskFailed("t512", "active_response", "too many tasks waiting to be dispatched"));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: 512 queued, t0 again ignored, t512 refused.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_readiness.ready = true;
+    EXPECT_CALL(m_sink, onTask(_, "active_response", "{}")).Times(512);
+    m_stream.step(m_waiter);
+    EXPECT_EQ(512U, m_taskStore.calls().size());
+}
+
+namespace
+{
+    /// A Notify carrying @p taskId (an agent_reload) and the configuration @p configHash.
+    std::string notifyWith(const std::string& taskId, const std::string& configHash)
+    {
+        const std::string agent = R"("agent":{"groups":["default"],"config_token":"default","config_hash":")" +
+                                  configHash + R"("})";
+
+        if (taskId.empty())
+        {
+            return "{" + agent + "}";
+        }
+
+        return R"({"tasks":[{"task_id":")" + taskId + R"(","task_type":"agent_reload","payload":{}}],)" + agent +
+               "}";
+    }
+} // namespace
+
+TEST_F(ControlStreamTest, ConfigDeferMaxKeepsTheYoungerTasksWhereTheApplyOnlyReloadsTheDaemons)
+{
+    // Linux and macOS: applying the configuration reloads the other daemons and this process
+    // keeps its queue. A task received after the configuration started waiting has not had
+    // its own time yet: it waits for that reload and runs after it.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    m_config.configApplyRestartsProcess = false;
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t1", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t2", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued, download deferred.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 100});
+    m_stream.step(m_waiter); // Notify: t2 queued.
+
+    m_clock.advance(std::chrono::seconds {100});
+    EXPECT_CALL(m_sink, onTaskFailed("t1", "agent_reload", _)); // Its own time is up.
+    EXPECT_CALL(m_sink, onTaskFailed("t2", _, _)).Times(0);
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    m_stream.step(m_waiter);
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_readiness.ready = true;
+    EXPECT_CALL(m_sink, onTask("t2", "agent_reload", "{}"));
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, ConfigDeferMaxGivesUpOnTheTasksWhereTheApplyRestartsTheProcess)
+{
+    // Windows: applying the configuration restarts the whole service, and the queue would
+    // go with it unreported.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    m_config.configApplyRestartsProcess = true;
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t1", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t2", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued, download deferred.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 100});
+    m_stream.step(m_waiter); // Notify: t2 queued.
+
+    m_clock.advance(std::chrono::seconds {100});
+    {
+        ::testing::InSequence order;
+        EXPECT_CALL(m_sink, onTaskFailed("t1", "agent_reload", _));
+        EXPECT_CALL(m_sink, onTaskFailed("t2", "agent_reload",
+                                         "the shared configuration could not wait any longer for it"));
+        EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    }
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, TheTimeAnUpgradeTakesDoesNotCountAgainstTheTasks)
+{
+    // The configuration waits for an upgrade without a limit, and only then for the tasks,
+    // up to configDeferMax from the moment the upgrade is over.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.blocker = ConfigApplyBlocker::Upgrade;
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onConfigDownloaded(_, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: deferred for the upgrade.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS * 3});
+    m_stream.step(m_waiter); // Still upgrading.
+
+    m_readiness.blocker = ConfigApplyBlocker::Tasks; // Upgrade over; a restart's work runs.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 1});
+    m_stream.step(m_waiter); // Not yet configDeferMax since the upgrade ended.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_clock.advance(std::chrono::seconds {1});
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    m_stream.step(m_waiter);
+}
+
 TEST_F(ControlStreamTest, MalformedNotifyBodyIsIgnored)
 {
     EXPECT_CALL(m_performer, perform(_))
@@ -2647,4 +2862,59 @@ TEST_F(ControlStreamTest, NoPendingRescanMeansNoScanVdRequest)
     m_stream.step(m_waiter); // Notify: offset observed, but not pending.
 
     EXPECT_FALSE(m_vdOffsetStore.pending());
+}
+
+/* What becomes of a /control task is told in the module's own log. */
+class ControlStreamTaskLogTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+};
+
+TEST_F(ControlStreamTaskLogTest, TasksStillQueuedWhenTheStreamStopsAreLogged)
+{
+    // The manager already marked them delivered and does not send them again.
+    const std::string body = R"({"tasks":[{"task_id":"t1","task_type":"agent_restart","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)));
+    m_readiness.ready = false;
+
+    {
+        ControlStream stream {m_config,          m_performer,     m_signer,        m_clock,
+                              m_random,          m_sink,          m_spoolFactory,  m_configHash,
+                              m_caPublication,   m_cluster,       m_authGate,      m_compressionGate,
+                              m_taskStore,       m_vdOffsetStore, [this] { return m_hostJson; },
+                              &m_readiness};
+        stream.step(m_waiter); // Startup.
+        stream.step(m_waiter); // Notify: t1 queued.
+        EXPECT_TRUE(loggedAt(WARNING_LEVEL, "the agent stopped").empty());
+    }
+
+    const auto lines = loggedAt(WARNING_LEVEL, "the agent stopped");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("1 /control task(s) not dispatched: the agent stopped before it was ready to run them.", lines[0]);
+}
+
+TEST_F(ControlStreamTaskLogTest, AnInvalidTaskIdIsLoggedPrintableAndBounded)
+{
+    const std::string body = R"({"tasks":[{"task_id":"a\nb","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify.
+
+    const auto lines = loggedAt(WARNING_LEVEL, "not a valid identifier");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("Dropping /control task 'a?b' (active_response): its task_id is not a valid identifier.", lines[0]);
 }

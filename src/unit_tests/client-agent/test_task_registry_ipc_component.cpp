@@ -324,12 +324,13 @@ TEST_F(TaskRegistryIpcComponentTest, DuplicateSurvivesARealRestartOfTheRegistry)
     }
 }
 
-// A registry that cannot check anything (its database already released) is
-// neither a new task nor a duplicate: the client gets ERROR, so the task is
-// kept and asked about again instead of being dropped as already seen.
+// A registry that cannot check anything (the module is up but its database
+// already released) is neither a new task nor a duplicate: the client gets
+// ERROR, so the task is kept and asked about again instead of being dropped as
+// already seen.
 TEST_F(TaskRegistryIpcComponentTest, RegistryWithoutItsDatabaseAnswersErrorNotDuplicate)
 {
-    agent_info_cleanup();
+    agent_info_release_resources();
 
     int serverSock = OS_BindUnixDomain(WM_LOCAL_SOCK, SOCK_STREAM, OS_MAXSTR);
     ASSERT_GE(serverSock, 0);
