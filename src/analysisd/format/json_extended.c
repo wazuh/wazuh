@@ -488,9 +488,11 @@ void W_JSON_ParseAgentIP(cJSON* root, const Eventinfo* lf)
         if (lf->location[0] == '(') {
             string = strdup(lf->location);
 
-            if ((ip = strchr(string, ')'))) {
+            if ((ip = strchr(string, ')')) && ip[1] == ' ') {
                 if ((end = strchr(ip += 2, '-')))
                     *end = '\0';
+            } else {
+                ip = NULL;
             }
         }
     }
