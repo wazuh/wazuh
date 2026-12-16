@@ -12,10 +12,12 @@
 
 #include "rocksDBWrapper_test.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -1006,12 +1008,14 @@ TEST(RocksDBWrapperJitterTest, RetryDelayIsJitteredWithinHalfToFullStep)
 namespace
 {
     /**
-     * @brief Opens a closed database read-only and returns the compression names of its SST files, per column.
+     * @brief Opens a closed database read-only and visits its SST files.
      *
      * @param path Database path.
-     * @return std::map<std::string, std::set<std::string>> Column name to the compression names of its files.
+     * @param visit Called with the column name, the file path and the table properties of each SST file.
      */
-    std::map<std::string, std::set<std::string>> tableCompressions(const std::filesystem::path& path)
+    void forEachTable(
+        const std::filesystem::path& path,
+        const std::function<void(const std::string&, const std::string&, const rocksdb::TableProperties&)>& visit)
     {
         const rocksdb::Options options;
         std::vector<std::string> names;
@@ -1035,17 +1039,45 @@ namespace
         }
         const std::unique_ptr<rocksdb::DB> db {rawDb};
 
-        std::map<std::string, std::set<std::string>> result;
         for (auto* handle : handles)
         {
             rocksdb::TablePropertiesCollection properties;
             db->GetPropertiesOfAllTables(handle, &properties);
             for (const auto& [file, table] : properties)
             {
-                result[handle->GetName()].insert(table->compression_name);
+                visit(handle->GetName(), file, *table);
             }
             db->DestroyColumnFamilyHandle(handle);
         }
+    }
+
+    /**
+     * @brief Returns the compression names of the SST files of a closed database, per column.
+     *
+     * @param path Database path.
+     * @return std::map<std::string, std::set<std::string>> Column name to the compression names of its files.
+     */
+    std::map<std::string, std::set<std::string>> tableCompressions(const std::filesystem::path& path)
+    {
+        std::map<std::string, std::set<std::string>> result;
+        forEachTable(path,
+                     [&result](const std::string& column, const std::string&, const rocksdb::TableProperties& table)
+                     { result[column].insert(table.compression_name); });
+        return result;
+    }
+
+    /**
+     * @brief Returns the SST files of a closed database, per column.
+     *
+     * @param path Database path.
+     * @return std::map<std::string, std::set<std::string>> Column name to the paths of its files.
+     */
+    std::map<std::string, std::set<std::string>> tableFiles(const std::filesystem::path& path)
+    {
+        std::map<std::string, std::set<std::string>> result;
+        forEachTable(path,
+                     [&result](const std::string& column, const std::string& file, const rocksdb::TableProperties&)
+                     { result[column].insert(file); });
         return result;
     }
 
@@ -1312,4 +1344,219 @@ TEST_F(RocksDBWrapperTest, DeleteAllOnOldDatabase)
     }
 
     EXPECT_EQ(tableCompressions(path).at(COLUMN_A), ZSTD);
+}
+
+namespace
+{
+    constexpr auto COLUMN_B {"b"};
+
+    /**
+     * @brief Checks that every key written by createOldDatabase() can still be read.
+     */
+    void expectOldKeysReadable(const std::filesystem::path& path)
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        std::string value;
+        for (int i = 0; i < 10; ++i)
+        {
+            const auto key {"old" + std::to_string(i)};
+            ASSERT_TRUE(db->get(key, value));
+            EXPECT_EQ(value, "value_" + key);
+            ASSERT_TRUE(db->get(key, value, COLUMN_A));
+            EXPECT_EQ(value, "value_" + key);
+        }
+    }
+
+    /**
+     * @brief Creates an uncompressed database whose default column holds three files on level 1 ("a", "m" and "z"
+     * keys) and, on level 0, one file that overlaps only the middle one.
+     */
+    void createOldDatabaseWithLevels(const std::filesystem::path& path)
+    {
+        rocksdb::Options options;
+        options.create_if_missing = true;
+        options.num_levels = Utils::ROCKSDB_NUM_LEVELS;
+        rocksdb::DB* rawDb {nullptr};
+        ASSERT_TRUE(rocksdb::DB::Open(options, path.string(), &rawDb).ok());
+        const std::unique_ptr<rocksdb::DB> db {rawDb};
+
+        // With the default options a level 0 file that overlaps nothing below is moved down as it is, and the files
+        // already on level 1 are left alone.
+        for (const std::string prefix : {"a", "m", "z"})
+        {
+            ASSERT_TRUE(db->Put(rocksdb::WriteOptions(), prefix + "1", "value_" + prefix + "1").ok());
+            ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
+            ASSERT_TRUE(db->CompactRange(rocksdb::CompactRangeOptions(), nullptr, nullptr).ok());
+        }
+        ASSERT_TRUE(db->Put(rocksdb::WriteOptions(), "m1", "overwritten").ok());
+        ASSERT_TRUE(db->Flush(rocksdb::FlushOptions()).ok());
+
+        rocksdb::ColumnFamilyMetaData metadata;
+        db->GetColumnFamilyMetaData(&metadata);
+        ASSERT_EQ(metadata.levels.at(0).files.size(), 1u);
+        ASSERT_EQ(metadata.levels.at(1).files.size(), 3u);
+    }
+} // namespace
+
+TEST_F(RocksDBWrapperTest, RecompressSkipsColumnsAlreadyCompressed)
+{
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabase(path);
+
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        db->createColumn(COLUMN_B);
+        db->put("new", "value_new", COLUMN_B);
+        db->flush();
+    }
+    const auto filesBefore {tableFiles(path)};
+    ASSERT_EQ(tableCompressions(path).at(COLUMN_B), ZSTD);
+
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        EXPECT_TRUE(db->recompress());
+    }
+
+    const auto filesAfter {tableFiles(path)};
+    EXPECT_EQ(filesAfter.at(COLUMN_B), filesBefore.at(COLUMN_B));
+    EXPECT_NE(filesAfter.at(COLUMN_A), filesBefore.at(COLUMN_A));
+    EXPECT_EQ(allCompressions(path), ZSTD);
+}
+
+/**
+ * @brief An old file that sorts after the data level 0 brings down is rewritten too.
+ */
+TEST_F(RocksDBWrapperTest, RecompressRewritesOldFilesBehindNewOnes)
+{
+    const auto path {OUTPUT_FOLDER / "levels"};
+    createOldDatabaseWithLevels(path);
+    ASSERT_EQ(allCompressions(path), NO_COMPRESSION);
+
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        EXPECT_TRUE(db->recompress());
+        EXPECT_EQ(db->sizeWithOtherCompression(), 0u);
+
+        std::string value;
+        ASSERT_TRUE(db->get("a1", value));
+        EXPECT_EQ(value, "value_a1");
+        ASSERT_TRUE(db->get("m1", value));
+        EXPECT_EQ(value, "overwritten");
+        ASSERT_TRUE(db->get("z1", value));
+        EXPECT_EQ(value, "value_z1");
+    }
+
+    EXPECT_EQ(allCompressions(path), ZSTD);
+}
+
+TEST_F(RocksDBWrapperTest, RecompressCanceledThenResumed)
+{
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabase(path);
+    ASSERT_EQ(allCompressions(path), NO_COMPRESSION);
+
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        std::atomic<bool> canceled {true};
+        auto completed {true};
+        EXPECT_NO_THROW(completed = db->recompress(&canceled));
+        EXPECT_FALSE(completed);
+    }
+
+    EXPECT_EQ(allCompressions(path), NO_COMPRESSION);
+    expectOldKeysReadable(path);
+
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        EXPECT_GT(db->sizeWithOtherCompression(), 0u);
+        EXPECT_TRUE(db->recompress());
+        EXPECT_EQ(db->sizeWithOtherCompression(), 0u);
+    }
+
+    EXPECT_EQ(tableCompressions(path).size(), 2u);
+    EXPECT_EQ(allCompressions(path), ZSTD);
+    expectOldKeysReadable(path);
+}
+
+namespace
+{
+    /**
+     * @brief Overwrites the start of the SST files of a column of a closed database, where their first data block
+     * is. The footer and the index stay valid, so the database opens and the damage shows when the block is read.
+     */
+    void corruptDataBlocks(const std::filesystem::path& path, const std::string& column)
+    {
+        const auto files {tableFiles(path)};
+        for (const auto& name : files.at(column))
+        {
+            std::fstream file {name, std::ios::in | std::ios::out | std::ios::binary};
+            file.seekp(16);
+            file << "corrupted data block";
+        }
+    }
+} // namespace
+
+/**
+ * @brief A recompress() that fails in one column rewrites the others, reports the error and leaves the database
+ * taking writes. A compaction that fails afterwards still makes RocksDB refuse writes.
+ */
+TEST_F(RocksDBWrapperTest, FailedRecompressLeavesTheDatabaseWritable)
+{
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabase(path);
+    corruptDataBlocks(path, rocksdb::kDefaultColumnFamilyName);
+
+    {
+        // The damage is in data blocks only: the database opens without a repair.
+        const auto db {openDatabase(path, Utils::RocksDBCompression::ZSTD)};
+        try
+        {
+            db->recompress();
+            ADD_FAILURE() << "recompress() did not throw";
+        }
+        catch (const std::runtime_error& e)
+        {
+            // The error of the compaction, not one of the checks that come before it.
+            EXPECT_NE(std::string {e.what()}.find("Failed to compact column"), std::string::npos) << e.what();
+        }
+
+        EXPECT_NO_THROW(db->put("after", "value", COLUMN_A));
+        EXPECT_NO_THROW(db->flush());
+        std::string value;
+        ASSERT_TRUE(db->get("after", value, COLUMN_A));
+        EXPECT_EQ(value, "value");
+
+        db->compactDatabase();
+        EXPECT_THROW(db->put("later", "value"), std::runtime_error);
+    }
+
+    // The column that could not be rewritten stays as it was; the one after it was rewritten.
+    const auto compressions {tableCompressions(path)};
+    EXPECT_EQ(compressions.at(rocksdb::kDefaultColumnFamilyName), NO_COMPRESSION);
+    EXPECT_EQ(compressions.at(COLUMN_A), ZSTD);
+}
+
+/**
+ * @brief An empty database has nothing to rewrite, and a handle opened without compression, as with a library
+ * lacking zstd, leaves an uncompressed database as it is.
+ */
+TEST_F(RocksDBWrapperTest, RecompressDoesNothingWithoutCompression)
+{
+    {
+        const auto db {openDatabase(OUTPUT_FOLDER / "empty", Utils::RocksDBCompression::ZSTD)};
+        EXPECT_EQ(db->sizeWithOtherCompression(), 0u);
+        EXPECT_TRUE(db->recompress());
+    }
+
+    const auto path {OUTPUT_FOLDER / "old"};
+    createOldDatabase(path);
+    const auto filesBefore {tableFiles(path)};
+
+    {
+        const auto db {openDatabase(path, Utils::RocksDBCompression::NONE)};
+        EXPECT_EQ(db->sizeWithOtherCompression(), 0u);
+        EXPECT_TRUE(db->recompress());
+    }
+
+    EXPECT_EQ(tableFiles(path), filesBefore);
 }
