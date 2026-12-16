@@ -1854,6 +1854,25 @@ static void test_batch_size_beyond_the_cap_is_rejected(void **state) {
     cleanup(&xml, nodes, &cfg);
 }
 
+static void test_batch_size_at_the_cap_is_accepted(void **state) {
+    OS_XML xml = {0};
+    xml_node **nodes;
+    agent cfg;
+
+    const char *xml_str =
+        "<manager><endpoint>10.0.0.1:1517</endpoint></manager>"
+        "<batch><size>1GB</size></batch>";
+
+    assert_int_equal(parse_agent(xml_str, &xml, &nodes, &cfg), 0);
+    assert_int_equal(cfg.batch.size, 1024LL * 1024 * 1024);
+
+    cleanup(&xml, nodes, &cfg);
+}
+
+static void test_batch_size_one_byte_beyond_the_cap_is_rejected(void **state) {
+    assert_batch_size_is_rejected("1073741825");
+}
+
 static void test_batch_interval_beyond_a_day_is_rejected(void **state) {
     OS_XML xml = {0};
     xml_node **nodes;
@@ -2346,6 +2365,8 @@ int main(void) {
         cmocka_unit_test(test_batch_size_mebibytes_are_accepted),
         cmocka_unit_test(test_batch_size_at_the_minimum_is_accepted),
         cmocka_unit_test(test_batch_size_beyond_the_cap_is_rejected),
+        cmocka_unit_test(test_batch_size_at_the_cap_is_accepted),
+        cmocka_unit_test(test_batch_size_one_byte_beyond_the_cap_is_rejected),
         cmocka_unit_test(test_batch_interval_beyond_a_day_is_rejected),
         cmocka_unit_test(test_batch_invalid_tag_is_rejected),
         cmocka_unit_test(test_reports_are_off_when_absent),
