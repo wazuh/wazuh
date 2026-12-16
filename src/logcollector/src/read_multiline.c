@@ -44,8 +44,11 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
     int64_t group_length = 0;
     bool group_truncated = false;
     bool group_has_text = false;
+    w_lc_slot_t slot;
 
     *rc = 0;
+
+    w_lc_slot_init(&slot, lf);
 
     /* Obtain context to calculate hash */
     EVP_MD_CTX *context = EVP_MD_CTX_new();
@@ -63,7 +66,8 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
     }
 
     /* Past the line limit, only the open group is read to its end, so a group is never split across reads */
-    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines || linesgot > 0) && offset >= 0 && fgets(str, OS_MAX_LOG_SIZE, lf->fp); offset += rbytes) {
+    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines || linesgot > 0) && offset >= 0 &&
+         (drop_it || w_lc_slot_take(&slot)) && fgets(str, OS_MAX_LOG_SIZE, lf->fp); offset += rbytes) {
         rbytes = w_ftell(lf->fp) - offset;
         lines++;
         linesgot++;
@@ -182,7 +186,7 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
         if (group_has_text && drop_it == 0 && !check_ignore_and_restrict(lf->regex_ignore, lf->regex_restrict, buffer)) {
             /* Send message to queue */
             mdebug2("Reading message: '%.*s'%s", sample_log_length, buffer, strlen(buffer) > (size_t)sample_log_length ? "..." : "");
-            w_msg_hash_queues_push(buffer, lf->file, strlen(buffer) + 1, lf->log_target, LOCALFILE_MQ);
+            w_msg_hash_queues_push_slot(buffer, lf->file, strlen(buffer) + 1, lf->log_target, LOCALFILE_MQ, &slot);
         }
 
         /* Reported only once the group is complete, as it may be read again while it is not */
@@ -216,6 +220,8 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
         }
     }
     EVP_MD_CTX_free(group_context);
+
+    w_lc_slot_release(&slot);
 
     if (is_valid_context_file) {
         w_update_file_status(lf->file, current_position, context);

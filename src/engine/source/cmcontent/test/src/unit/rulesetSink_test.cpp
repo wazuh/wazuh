@@ -404,6 +404,16 @@ TEST_F(RulesetSpaceSinkTest, TheDeploymentIsReadFromTheRouter)
     EXPECT_EQ(deployment.hash, "deployed-hash");
 }
 
+// A route whose policy did not build exists but is not enabled: it routes nothing, which is what the
+// status reports as not ready.
+TEST_F(RulesetSpaceSinkTest, ADisabledRouteDoesNotMakeTheSpaceAvailable)
+{
+    serve("cmsync_standard_abcd", "deployed-hash", ::router::env::State::DISABLED);
+    const auto deployment = sink->deployment();
+    EXPECT_FALSE(deployment.available);
+    EXPECT_EQ(deployment.hash, "deployed-hash");
+}
+
 TEST_F(RulesetSpaceSinkTest, OrphansAreTheSpacesNamespacesNoRouteServes)
 {
     serve("cmsync_standard_live");

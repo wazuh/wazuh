@@ -92,7 +92,7 @@ wazuh-manager-analysisd [-f] [-t] [-d [-d]] [-h] [-V]
 | Option | Effect |
 |--------|--------|
 | `-f` | Run in the foreground instead of daemonizing. |
-| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), and exits `0`, or prints `Error loading configuration: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
+| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), then checks the local [output files](ref-output.md) under `analysisd.output_path` (read as the `wazuh-manager` user with the reader a start uses: `default/` present, every file of every folder valid YAML with an `output/<name>/<version>` `name` and a boolean `enabled`, and no folder without an output file; they are not built), and exits `0`, or prints `Error loading configuration: <reason>` or `Error loading the outputs: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
 | `-d` | Debug logging for this run: once for debug, twice or more for trace. It takes priority over `analysisd.debug` (`analysisd.logging_level` in standalone mode). |
 | `-h` | Print the usage to stdout and exit `0`. An unknown option prints the error and the usage to stderr and exits `1`. |
 | `-V` | Print the version (`Wazuh v<version> - Wazuh Inc.`) to stderr, as the other manager daemons do, and exit `0`. |
@@ -105,10 +105,10 @@ engine stops without reporting a cause (it is killed, or it exits outside its er
 `wazuh-engine: the engine failed to start and reported no reason; see the engine log`. The cause is also written to
 `wazuh-manager.log`, as before. With `-f` there is no fork, so none of this applies.
 
-`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` (with `-d` while debug is enabled with
-`wazuh-manager-control enable debug`) as one of its start checks, then launches the daemon **without any option**.
-The debug level of the running engine is therefore set only by `analysisd.debug`, not by
-`wazuh-manager-control enable debug`.
+`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` as one of its start checks, then launches the
+daemon; while debug is enabled with `wazuh-manager-control enable debug`, both get `-d`. The running engine then
+logs at debug level whatever `analysisd.debug` says, `2` included: the one `-d` takes priority, so trace
+needs the switch disabled and `analysisd.debug=2`. Without the switch, `analysisd.debug` alone sets the level.
 
 The launch blocks until the engine reports that it is ready or has failed, as described above. `start` takes a
 single deadline 120 seconds ahead of the launch, and the three waits that follow share it, so how the time is
@@ -421,6 +421,7 @@ credentials from the keystore (see [Configuration sources](#configuration-source
 | `analysisd.content_pit_keep_alive` | `WAZUH_CONTENT_PIT_KEEP_ALIVE` | Lease duration requested for the Point-in-Time snapshot each content download reads from. Shared by ruleset and IoC synchronization. Validated when the content topics are registered at start-up: `<n><unit>` with an integer `n` and unit `nanos`, `micros`, `ms`, `s`, `m`, `h` or `d` in lower case, for a lease of at least 1 ms; surrounding spaces are ignored. `5m`, `300s` and ` 5m ` are accepted; `5M`, `1.5m` and `5` are rejected and the engine fails to start with an error naming the value (the formats were checked against OpenSearch). | `5m` | both |
 | `analysisd.content_consumer_cache_seconds` | `WAZUH_CONTENT_CONSUMER_CACHE_SECONDS` | How long a CTI consumer readiness answer may be reused across content topics watching the same consumer. Keeps the IoC types from probing once each. | `5` | both |
 | `analysisd.content_consumer_retry_interval` | `WAZUH_CONTENT_CONSUMER_RETRY_INTERVAL` | Seconds before retrying a content cycle that was deferred because its CTI consumer was not ready. Shorter than a full sync interval on purpose: a consumer that is briefly busy should not cost a whole cycle. `0` is treated as `1`. | `60` | both |
+| `analysisd.ioc_kvdb_block_cache_bytes` | `WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES` | Capacity in bytes of the one RocksDB block cache shared by all IoC stores; it bounds the data blocks they keep in memory, loads included (a load reads without filling the cache). `0` disables block caching: lookups then read through the operating system page cache. Allowed range: `0` to `4294967296`, else the engine fails to start. | `67108864` | both |
 
 ### Geo
 
@@ -521,6 +522,7 @@ analysisd.cm_sync_interval=120
 
 # Database updates
 analysisd.ioc_sync_interval=360
+analysisd.ioc_kvdb_block_cache_bytes=67108864
 analysisd.geo_sync_interval=86400
 ```
 

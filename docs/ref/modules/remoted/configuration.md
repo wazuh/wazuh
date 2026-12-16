@@ -152,6 +152,9 @@ Communication protocol(s) to accept from agents.
 
 - **Default value:** `tcp`
 - **Allowed values:** `tcp`, `udp`, or both (`tcp,udp`)
+- **Note:** The remote upgrade of a 4.x agent is delivered only over TCP. An agent connected over UDP
+  keeps its events, keepalives and centralized configuration, but never receives a `remote_upgrade`
+  task. See [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)
 
 ### legacy.queue_size
 
@@ -432,6 +435,13 @@ Client-certificate verification strictness.
     IP entry in that certificate's Subject Alternative Name. A connection whose certificate is
     valid but lists a different address is answered `403` on every route, including the
     unauthenticated health probe, and a throttled warning naming the address is logged.
+    The agent logs a warning with the manager's reason at the first refused `/control` cycle
+    (then at most once an hour while it lasts), and after `agent.https_producer_pause_threshold`
+    refused `/control` cycles it pauses event production (`Manager refuses this agent's
+    connections (HTTP 403). Pausing module event production.`) and its
+    `wazuh-agentd.state` file reports `disconnected`. Events are kept and retried; the first
+    accepted `/control` cycle lifts the pause (`Manager accepts this agent again. Resuming
+    module event production.`).
 - **What these modes authenticate:** whoever **opens the connection**. On a direct
   agent-to-manager connection that is the agent. Behind a TLS-terminating reverse proxy or
   load balancer it is the **proxy**, because the agent's TLS session ends there and a new one
@@ -747,8 +757,8 @@ Agent metadata cache expiration time in seconds.
 ### remoted.legacy_task_polling_interval
 
 Interval in seconds between polls of the Task Manager's pending tasks on behalf of connected
-agents older than v5.0.0. Every cycle, `remoted` checks each connected agent's self-reported
-version and, for agents confirmed below v5.0.0, asks the Task Manager for pending tasks and
+agents older than v5.0.0. Every cycle, `remoted` checks the self-reported version of each agent
+connected over TCP and, for agents confirmed below v5.0.0, asks the Task Manager for pending tasks and
 delivers any `remote_upgrade` (WPK) one over the agent's existing session — see
 [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md) for the full delivery flow.
 
@@ -767,6 +777,8 @@ delivers any `remote_upgrade` (WPK) one over the agent's existing session — se
   step by step and is still not through after that time is stopped (`the transfer of '<file>' took
   over 1800 seconds, deferring it`, `WARNING`) and retried in a later cycle like a delivery the
   agent did not answer, so one slow agent does not hold the others' upgrades back.
+- **Note:** Agents connected over UDP are not polled: their `remote_upgrade` tasks stay `pending`
+  until they expire. See [`legacy.protocol`](#legacyprotocol)
 
 ### remoted.keyupdate_interval
 
@@ -1310,6 +1322,18 @@ Maximum simultaneous HTTPS connections.
   never completes the handshake keeps it for at most
   [`remoted.http_read_timeout`](#remotedhttp_read_timeout), and one address can hold at most
   [`remoted.max_handshakes_per_source`](#remotedmax_handshakes_per_source) slots that way.
+- **Note:** Connections on which no request has carried a valid agent token yet (in the handshake,
+  idle, or only used for `GET /`, `GET /cacerts` or `POST /enroll`) may hold half of this value. When
+  they hold more, or every slot is taken, the oldest of them that has been open for over a second is
+  disconnected to make room, so idle connections cannot keep agents out. A connection an agent has
+  authenticated on is never disconnected this way, and neither is one younger than a second: many
+  agents connecting at once wait, as before. An enrollment is such a connection: one that takes
+  longer than a second while the listener is at this limit can be disconnected before its answer,
+  and the registration may still complete on the manager, in which case the agent's retry is
+  refused as a duplicate name until the entry is removed or `auth.force.after_registration_time`
+  (`1h` by default) has passed. See `remoted.server.connections.unauthenticated` and
+  `remoted.server.connections.evicted_unauthenticated.total` in
+  [`GET /metrics`](metrics.md#public-transport-backpressure--remotedserverbudget).
 - **Note:** Bounds the read-phase memory peak (~`max_parallel_connections` × `max_body_size`). Also
   the only bound on concurrent streamed responses (`POST /download`): chunked output rearms
   `remoted.http_write_timeout` per chunk and there is no per-stream limiter, so a fast reader holds
@@ -1323,7 +1347,10 @@ Maximum simultaneous HTTPS connections.
 #### remoted.max_handshakes_per_source
 
 Maximum connections from one address that may be in the TLS handshake at once. One more from that
-address is disconnected as soon as it is accepted.
+address is disconnected as soon as it is accepted, unless the oldest handshake of that address has
+been in progress for over a second: then that one is disconnected and the new connection goes on.
+An address that keeps opening more connections than this is therefore refused most of the time, its
+well-behaved clients included (they get in by retrying); other addresses are not affected.
 
 - **Default value:** `32`
 - **Allowed values:** Integer from `0` to `65536` (`0` disables the cap)
@@ -1339,6 +1366,22 @@ address is disconnected as soon as it is accepted.
   same instant, for example after a manager restart, and
   [`remoted.server.handshake.rejected_per_source.total`](metrics.md#public-transport-backpressure--remotedserverbudget)
   moves while no attack is under way.
+- **Note:** The cap separates addresses from each other; it does not separate the clients that share
+  one. While an address keeps more connections than this in the handshake, by not completing them
+  and opening new ones as the old ones are disconnected, every other client behind that address is
+  refused too, for as long as that lasts. When the listener only ever sees the address of a balancer
+  or NAT gateway, that address is the whole fleet, and the cap then lowers the number of unfinished
+  connections needed to keep agents out from the listener's own limit
+  ([`remoted.max_parallel_connections`](#remotedmax_parallel_connections)) to this value, without
+  protecting anyone. For such a listener:
+  - Set `remoted.max_handshakes_per_source=0`. The handshake deadline and the unauthenticated half
+    of `remoted.max_parallel_connections` (see above) still bound connections that never complete a
+    handshake, for all addresses together.
+  - Limit connections per client where the client address is still known: on the balancer or the
+    firewall in front of it.
+  - Or keep the default and make the manager see the client addresses (a balancer in transparent or
+    direct-server-return mode, or routing without source NAT). The listener does not read the PROXY
+    protocol, so a balancer cannot pass the address that way.
 
 #### remoted.max_deferred_requests
 

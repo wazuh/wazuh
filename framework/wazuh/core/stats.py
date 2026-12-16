@@ -34,7 +34,8 @@ class _Histogram(NamedTuple):
 # That leaves out `remoted.admin.server.*`, which describes the very socket used to fetch the
 # dump, and also (not projected yet) `remoted.enroll.token.*`, `remoted.enroll.reenroll.*`,
 # `remoted.enroll.token_store.*`, `remoted.enroll.unverified.rate_limit.*`,
-# `remoted.server.connections.handshaking`, `remoted.server.handshake.*`,
+# `remoted.server.connections.handshaking`, `remoted.server.connections.unauthenticated`,
+# `remoted.server.connections.evicted_unauthenticated.total`, `remoted.server.handshake.*`,
 # `remoted.download.denied`, `remoted.download.wpk_denied`, `remoted.download.compressed` and
 # `remoted.download.uncompressed`. A metric missing from the dump omits its field rather than
 # reporting a zero, so a rename on the C++ side surfaces as an absent field instead of a

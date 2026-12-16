@@ -141,7 +141,16 @@ TEST_F(FimDBFixture, updateItemSuccess)
     nlohmann::json itemJson;
     ResultCallbackData callback;
     EXPECT_CALL(*mockDBSync, syncRow(itemJson, testing::_));
-    fimDBMock.updateItem(itemJson, callback);
+    EXPECT_TRUE(fimDBMock.updateItem(itemJson, callback));
+}
+
+TEST_F(FimDBFixture, updateItemWhileStopping)
+{
+    nlohmann::json itemJson;
+    ResultCallbackData callback;
+    EXPECT_CALL(*mockDBSync, syncRow(testing::_, testing::_)).Times(0);
+    fimDBMock.teardown();
+    EXPECT_FALSE(fimDBMock.updateItem(itemJson, callback));
 }
 
 TEST_F(FimDBFixture, executeQuerySuccess)

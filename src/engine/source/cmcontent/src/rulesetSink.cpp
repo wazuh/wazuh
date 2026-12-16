@@ -114,8 +114,11 @@ RulesetDeployment RulesetSpaceSink::deployment() const noexcept
         const auto entry = router->getEntry(m_routeName);
         if (!base::isError(entry))
         {
-            deployment.available = true;
-            deployment.hash = base::getResponse(entry).hash();
+            // A route whose policy did not build exists with no environment and stays disabled: it
+            // routes nothing, so it does not make the space available.
+            const auto& served = base::getResponse(entry);
+            deployment.available = served.status() == ::router::env::State::ENABLED;
+            deployment.hash = served.hash();
         }
     }
     catch (...)

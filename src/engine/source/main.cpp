@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <csignal>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <iostream>
@@ -13,6 +14,7 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -222,6 +224,37 @@ std::optional<std::string> checkIndexerClientOptions(const conf::Conf& confManag
     return std::nullopt;
 }
 
+/// Turn on jemalloc's background purge threads, so the memory the engine frees while idle goes back to the system.
+/// Called once the process is daemonized: a thread does not survive fork(), so background_thread set before the
+/// double fork (MALLOC_CONF, malloc_conf) leaves the daemon with the option on and no thread running. mallctl is
+/// looked up at run time rather than through jemalloc's header, and only the engine does this: the other manager
+/// daemons keep their allocator settings.
+void enableJemallocBackgroundThread()
+{
+#ifdef WAZUH_ENGINE_JEMALLOC_TUNING
+    using MallctlFn = int (*)(const char*, void*, std::size_t*, void*, std::size_t);
+    const auto mallctl = reinterpret_cast<MallctlFn>(dlsym(RTLD_DEFAULT, "mallctl"));
+    if (mallctl == nullptr)
+    {
+        const char* reason = dlerror();
+        LOG_WARNING("jemalloc: background_thread not enabled, mallctl not found: {}",
+                    reason != nullptr ? reason : "unknown reason");
+        return;
+    }
+
+    bool enable = true;
+    const int rc = mallctl("background_thread", nullptr, nullptr, &enable, sizeof(enable));
+    if (rc != 0)
+    {
+        LOG_WARNING("jemalloc: background_thread not enabled: {}", std::strerror(rc));
+        return;
+    }
+    LOG_INFO("jemalloc: background_thread enabled");
+#else
+    LOG_INFO("jemalloc tuning not applicable in this build");
+#endif
+}
+
 Options parseOptions(int argc, char* argv[])
 {
     Options opts;
@@ -337,6 +370,21 @@ int main(int argc, char* argv[])
                     agentcache::validateCleanInterval(
                         confManager.get<std::size_t>(conf::key::AGENT_METADATA_CACHE_CLEAN_INTERVAL));
                 }
+
+                // Local output files: one the engine cannot load leaves its space without a route, and the
+                // events of that space are then discarded, so it is refused here as well. They are read as the
+                // start reads them, as the service user: -t ends here, so the privileges are dropped for good
+                if (!base::process::isStandaloneModeEnable() && geteuid() == 0)
+                {
+                    base::process::dropToGroup(base::process::lookupGid(base::process::WAZUH_GROUP));
+                    base::process::dropToUser(base::process::lookupUid(base::process::WAZUH_USER));
+                }
+                if (const auto error =
+                        cm::store::checkOutputFiles(confManager.get<std::string>(conf::key::OUTPUTS_PATH)))
+                {
+                    fprintf(stderr, "Error loading the outputs: %s\n", error->c_str());
+                    return EXIT_FAILURE;
+                }
             }
             catch (const std::exception& e)
             {
@@ -419,6 +467,9 @@ int main(int argc, char* argv[])
             _exit(EXIT_FAILURE);
         }
     }
+
+    // After goDaemon(): jemalloc's background threads would not survive its fork()
+    enableJemallocBackgroundThread();
 
     // Load the configuration (types and ranges are checked here, as `-t` does)
     auto confManager = conf::Conf(std::make_shared<conf::FileLoader>(internalOptionsPath()));
@@ -579,7 +630,8 @@ int main(int argc, char* argv[])
         // KVDB IOC
         {
             auto kvdbPath = std::filesystem::path(confManager.get<std::string>(conf::key::KVDB_IOC_PATH));
-            IOCkvdb = std::make_shared<ioc::kvdb::KVDBManager>(kvdbPath, store);
+            IOCkvdb = std::make_shared<ioc::kvdb::KVDBManager>(
+                kvdbPath, store, confManager.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES));
             LOG_INFO("IOC initialized");
             // Initialize required DBs for iocs
             ioc::kvdb::details::initializeDBs(IOCkvdb);

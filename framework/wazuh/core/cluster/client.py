@@ -235,6 +235,7 @@ class AbstractClient(common.Handler):
         if not self.on_con_lost.done():
             self.on_con_lost.set_result(True)
         self._cancel_all_tasks()
+        self.discard_incoming_transfers()
 
         if self.server is not None and self.server.client is self:
             self.server.client = None

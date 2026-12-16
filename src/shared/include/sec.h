@@ -181,6 +181,18 @@ int OS_IsAllowedID(keystore *keys, const char *id) __attribute((nonnull(1)));
 /* Check if the name is valid */
 int OS_IsAllowedName(const keystore *keys, const char *name) __attribute((nonnull));
 
+/* Check whether an entry of the keys file was left out of the key store because its address is not
+ * valid. Such an agent still owns its id and its name: neither may go to another agent, and its
+ * state must stay, until the line is fixed or removed. Each of id and name is compared when not NULL;
+ * returns 1 when a left-out entry carries either. */
+int OS_IsSkippedKey(const keystore *keys, const char *id, const char *name) __attribute((nonnull(1)));
+
+/* Delete the entry of the keys file that was left out of the key store for its address, by id: its line
+ * is dropped, or kept as a removed entry when removed entries are kept and purge is 0. The agent's name
+ * and address, as written in the line, are copied out for the caller that reports or queues the
+ * deletion. Returns 0, or -1 when no left-out entry has that id. */
+int OS_DeleteSkippedKey(keystore *keys, const char *id, int purge, char *name, size_t name_size, char *ip, size_t ip_size) __attribute((nonnull));
+
 /* Check if the id is valid and dynamic */
 int OS_IsAllowedDynamicID(keystore *keys, const char *id, const char *srcip) __attribute((nonnull(1)));
 

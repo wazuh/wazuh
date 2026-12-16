@@ -89,7 +89,8 @@ namespace invsync::sync
     {
         int status {400};
         std::string reason;
-        /// Figures for the manager's own log line; never sent to the agent. May be empty.
+        /// Figures for the manager's own log line; never sent to the agent. May be empty. On a 403 it
+        /// is the cluster name the session claims, or empty when the agent id is what differs.
         std::string detail;
     };
 

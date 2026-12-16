@@ -9,7 +9,8 @@ from copy import deepcopy
 import pytest
 
 from wazuh.core.exception import WazuhError
-from wazuh.core.manager_conf_policy import check_protected_sections, check_secret_sections
+from wazuh.core.manager_conf_policy import (check_protected_sections, check_secret_sections,
+                                            check_upload_without_current)
 
 CURRENT = {
     'indexer': {'hosts': ['https://127.0.0.1:9200'], 'ssl': {'certificate_authorities': [], 'certificate': '', 'key': ''}},
@@ -126,3 +127,18 @@ def test_indexer_knob_does_not_lift_the_rbac_check():
 def test_cluster_membership_is_not_a_secret(pointer, value):
     """Without the key a peer cannot join, so the topology stays writable with cluster:update_config alone."""
     check_secret_sections(_changed(pointer, value), CURRENT, can_read_secrets=False)
+
+
+def test_upload_without_current_is_allowed_to_a_caller_who_could_change_everything():
+    check_upload_without_current(can_read_secrets=True, upload_configuration=ALLOW_ALL)
+
+
+@pytest.mark.parametrize('can_read_secrets, upload_configuration, code', [
+    (False, ALLOW_ALL, 1132),
+    (True, DENY_ALL, 1127),
+    (True, {'agents': {'allow_higher_versions': {'allow': False}}, 'indexer': {'allow': True}}, 1129),
+])
+def test_upload_without_current_is_refused_when_a_protection_applies(can_read_secrets, upload_configuration, code):
+    """With no valid configuration to compare with, any protected or secret option may be changing."""
+    with pytest.raises(WazuhError, match=f'.* {code} .*'):
+        check_upload_without_current(can_read_secrets=can_read_secrets, upload_configuration=upload_configuration)

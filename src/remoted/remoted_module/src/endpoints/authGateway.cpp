@@ -184,6 +184,12 @@ namespace remoted::endpoints
                         return;
                     }
 
+                    // The bearer is valid: the connection it came on is an agent's from now on.
+                    if (request->onAuthenticated)
+                    {
+                        request->onAuthenticated();
+                    }
+
                     // The authenticated-body cap, enforced before the body is decoded or handed on.
                     if (request->body.size() > middleware->config().maxBodySize)
                     {

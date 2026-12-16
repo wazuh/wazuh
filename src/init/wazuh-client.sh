@@ -58,6 +58,14 @@ SELF_CGROUP="/proc/$$/cgroup"
 # TimeoutStartSec (180, which also bounds ExecReload), after which systemd itself leaves those states.
 SYSTEMD_SETTLE_TIMEOUT="365"
 
+# The launchd job that runs the agent on macOS and its definition (src/init/darwin-init.sh).
+LAUNCHD_JOB="system/com.wazuh.agent"
+LAUNCHD_PLIST="/Library/LaunchDaemons/com.wazuh.agent.plist"
+
+# Seconds to wait for the launcher launchctl kickstart starts to bring the agent up: its lock wait and
+# start budget (MAX_ITERATION each), with room to spare.
+LAUNCHD_START_TIMEOUT="120"
+
 # Whether pid $1 runs daemon $2. The pid file of an agent that did not stop cleanly (a crash, a power
 # loss) can name a pid that another process took since, for instance after a reboot: it must be
 # neither stopped nor taken for that daemon. Matches the program's name, not its path, so a daemon
@@ -484,6 +492,53 @@ systemd_redirect()
     exec systemctl "$1" "${SYSTEMD_UNIT}"
 }
 
+# Whether launchd has this installation's job loaded with its launcher not running. Wazuh-launcher
+# exits when a start fails and launchd keeps the job loaded; daemons started from here then would
+# have no launcher to run the reload and restart requests wazuh-modulesd leaves for it.
+launchd_job_idle()
+{
+    [ "`uname -s`" = "Darwin" ] || return 1
+    grep -q "<string>${DIR}/Wazuh-launcher</string>" "${LAUNCHD_PLIST}" 2>/dev/null || return 1
+    launchctl print "${LAUNCHD_JOB}" 2>/dev/null | grep -q "^[[:space:]]*state = not running"
+}
+
+# Whether every daemon has a pid file naming a live process.
+all_daemons_running()
+{
+    for _ad_daemon in ${DAEMONS}; do
+        pstatus ${_ad_daemon} quiet
+        [ $? = 1 ] || return 1
+    done
+}
+
+# Waits for the launcher launchctl kickstart started: true once every daemon runs, false when the job
+# stops running again (its start failed) or after LAUNCHD_START_TIMEOUT seconds.
+wait_for_launcher_start()
+{
+    _wl_deadline=`expr \`date +%s\` + ${LAUNCHD_START_TIMEOUT}`
+    while [ "`date +%s`" -lt "${_wl_deadline}" ]; do
+        sleep 1
+        all_daemons_running && return 0
+        launchd_job_idle && return 1
+    done
+    return 1
+}
+
+# Hands start, restart and reload to launchd while its job is loaded and idle (see launchd_job_idle),
+# and returns otherwise: the launcher it starts brings the agent up and serves its requests. The
+# daemons this script may have started go first, as the launcher's own first step would stop them.
+launchd_redirect()
+{
+    launchd_job_idle || return
+    testconfig
+    lock; stop_service; unlock
+    echo "com.wazuh.agent is loaded but not running: running 'launchctl kickstart ${LAUNCHD_JOB}'."
+    launchctl kickstart "${LAUNCHD_JOB}" || exit 1
+    wait_for_launcher_start || { echo "The agent did not start; see ${DIR}/Wazuh-launcher.log."; exit 1; }
+    echo "Completed."
+    exit 0
+}
+
 # Add daemons to agentd cgroup if systemd is used in legacy systems
 add_to_cgroup()
 {
@@ -768,6 +823,7 @@ arg=$2
 
 case "$1" in
 start)
+    launchd_redirect
     testconfig
     check_folders
     lock
@@ -783,10 +839,12 @@ stop)
     ;;
 restart)
     systemd_redirect restart
+    launchd_redirect
     restart_service
     ;;
 reload)
     systemd_redirect reload
+    launchd_redirect
     RELOADING=1
     DAEMONS=$(echo $DAEMONS | sed 's/wazuh-agentd//')
     if is_systemd; then

@@ -136,20 +136,25 @@ stages:
         agents_list: "003,004,005"
         group_id: group1
     response:
+      verify_response_with:
+        function: tavern_utils:healthcheck_agent_restart
+        extra_kwargs:
+          agents_list: ["003", "004"]
+          restarted: False
       status_code: 200
       json:
-        error: 1
+        error: 2
         data:
-          affected_items: []
+          affected_items:
+            - "003"
+            - "004"
           failed_items:
             - error:
                 code: 1751
               id:
-                - "003"
-                - "004"
                 - "005"
-          total_affected_items: 0
-          total_failed_items: 3
+          total_affected_items: 2
+          total_failed_items: 1
 
     # PUT /agents/group?group_id=group2
   - name: Assign all agents to group2
@@ -771,7 +776,7 @@ test_name: PUT /agents/{agent_id}/group/{group_id}
 
 stages:
 
-  # PUT /agents/001/group/group1 (agent 001 already belongs to group1)
+  # PUT /agents/001/group/group1
   - name: Assign agent 001 to group1
     request:
       verify: False
@@ -780,18 +785,18 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
     response:
+      verify_response_with:
+        function: tavern_utils:healthcheck_agent_restart
+        extra_kwargs:
+          agents_list: ["001"]
+          restarted: False
       status_code: 200
       json:
-        error: 1
+        error: 0
         data:
-          affected_items: []
-          failed_items:
-            - error:
-                code: 1751
-              id:
-                - "001"
-          total_affected_items: 0
-          total_failed_items: 1
+          affected_items:
+            - "001"
+          total_affected_items: 1
 
     # PUT /agents/wrong_id/group/group1
   - name: Try to assign an agent to a non existing group

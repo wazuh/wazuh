@@ -104,7 +104,9 @@ TEST(FullSessionValidatorTest, AnotherAgentsIdIs403)
     const auto body = invsync::test::buildSyncDataSession(SessionSpec {}, {invsync::test::ValueSpec {}});
 
     // agent "001" claimed, authenticated as "002" -> spoofing.
-    EXPECT_EQ(403, failureOf(validateFullSession(body, "002", CLUSTER)).status);
+    const auto failure = failureOf(validateFullSession(body, "002", CLUSTER));
+    EXPECT_EQ(403, failure.status);
+    EXPECT_TRUE(failure.detail.empty());
     EXPECT_TRUE(std::holds_alternative<ValidatedSession>(validateFullSession(body, "001", CLUSTER)));
 }
 
@@ -177,7 +179,10 @@ TEST(FullSessionValidatorTest, ANonCanonicalAuthenticatedHeaderIs400)
 TEST(FullSessionValidatorTest, ClusterMismatchIs403AndMissingClusterIs400)
 {
     const auto body = invsync::test::buildSyncDataSession(SessionSpec {}, {invsync::test::ValueSpec {}});
-    EXPECT_EQ(403, failureOf(validateFullSession(body, "001", "another-cluster")).status);
+    const auto failure = failureOf(validateFullSession(body, "001", "another-cluster"));
+    EXPECT_EQ(403, failure.status);
+    EXPECT_EQ("identity mismatch", failure.reason);
+    EXPECT_EQ(CLUSTER, failure.detail);
 
     SessionSpec spec;
     spec.clusterName.clear();

@@ -12,6 +12,7 @@ target_link_libraries(conf
     base
     PRIVATE
     urlrequest
+    iockvdb::ikvdb
 )
 
 # Tests
@@ -25,7 +26,7 @@ add_executable(conf_utest
     ${UNIT_SRC_DIR}/conf_test.cpp
     ${UNIT_SRC_DIR}/unitconf_test.cpp
 )
-target_link_libraries(conf_utest GTest::gtest_main GTest::gmock conf)
+target_link_libraries(conf_utest GTest::gtest_main GTest::gmock conf iockvdb::ikvdb)
 gtest_discover_tests(conf_utest)
 
 add_executable(conf_ctest

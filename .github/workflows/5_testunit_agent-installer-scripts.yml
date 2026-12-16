@@ -33,6 +33,9 @@ on:
       - "src/init/wazuh-server.sh"
       - "src/init/tests/test_wazuh_control.sh"
       - "src/init/tests/start_lock_races.sh"
+      # The macOS Wazuh-launcher darwin-init.sh writes, run against a stub wazuh-control.
+      - "src/init/darwin-init.sh"
+      - "src/init/tests/test_darwin_launcher.sh"
   workflow_dispatch:
 
 concurrency:
@@ -86,3 +89,7 @@ jobs:
       - name: Daemons left running when one does not start (wazuh-client.sh)
         if: ${{ !cancelled() }}
         run: bash src/init/tests/test_wazuh_control.sh
+
+      - name: macOS launcher exit on a failed start and log rotation (darwin-init.sh)
+        if: ${{ !cancelled() }}
+        run: bash src/init/tests/test_darwin_launcher.sh

@@ -571,8 +571,10 @@ def _local_node_id():
 
     if _node_id is None:
         try:
-            from wazuh.core.cluster.cluster import get_node
-            _node_id = get_node().get('node')
+            # The name the node runs with: it does not change with a configuration file that stopped being valid,
+            # and it is what lets a caller entitled to repair that file be recognized.
+            from wazuh.core.cluster.cluster import get_known_node
+            _node_id = get_known_node().get('node')
         except Exception as exception:  # pragma: no cover - defensive
             # Not cached: the next read may well succeed, and until it does the values stay masked
             # rather than turning a configuration read into an error.
@@ -769,6 +771,43 @@ def can_read_secrets() -> bool:
     required = {'cluster:read_secrets': [f'node:id:{node}']}
 
     return node in _match_permissions(required, permissions.get('rbac_mode', 'black'))['node:id']
+
+
+def holds_action_on_any_node(action: str, nodes: list, permissions: dict) -> bool:
+    """Check whether `permissions` grant `action` over at least one of the cluster's `nodes`.
+
+    For a caller outside the decorator -- a controller that must answer a request naming a node the
+    cluster does not have, which no node would ever get to judge. It is resolved with the matcher
+    the decorator uses, so resource grants, denies and the RBAC mode count as they do everywhere else.
+
+    Parameters
+    ----------
+    action : str
+        Action to look for, such as 'cluster:restart'.
+    nodes : list
+        Names of the cluster's nodes.
+    permissions : dict
+        The caller's preprocessed RBAC policies, as carried by its token.
+
+    Returns
+    -------
+    bool
+        True when the caller holds the action over one node or more, False otherwise or if the
+        permissions are malformed.
+    """
+    if not isinstance(permissions, dict) or not isinstance(permissions.get(action, {}), dict):
+        return False
+
+    rbac_token = rbac.set(permissions)
+    nodes_token = cluster_nodes.set(list(nodes))
+    try:
+        required = {action: ['node:id:*']}
+        # A grant naming a node the cluster does not have is matched as well: only real nodes count.
+        allowed = _match_permissions(required, permissions.get('rbac_mode', 'black'))['node:id']
+        return not allowed.isdisjoint(nodes)
+    finally:
+        cluster_nodes.reset(nodes_token)
+        rbac.reset(rbac_token)
 
 
 def _sensitive_paths_in(payload, dotted_path: str) -> bool:

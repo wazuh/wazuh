@@ -310,6 +310,15 @@ def test_ac_connection_lost(cancel_tasks_mock):
 
 @patch('wazuh.core.cluster.client.handshake_closed_count', 0)
 @patch('wazuh.core.cluster.client.AbstractClient._cancel_all_tasks')
+def test_ac_connection_lost_discards_incoming_transfers(cancel_tasks_mock):
+    """A connection that is lost leaves nothing of the files and strings the master was sending."""
+    abstract_client.on_con_lost = FutureMock()
+    with patch.object(abstract_client, "discard_incoming_transfers") as discard:
+        abstract_client.connection_lost(exc=None)
+    discard.assert_called_once_with()
+
+
+@patch("wazuh.core.cluster.client.AbstractClient._cancel_all_tasks")
 def test_ac_connection_lost_handshake_warning(cancel_tasks_mock):
     """Check that repeated connections the master closes before the handshake log a throttled warning.
 

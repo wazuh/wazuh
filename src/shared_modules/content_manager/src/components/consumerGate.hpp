@@ -284,8 +284,21 @@ private:
     {
         if (entry.result.status == Status::Ready)
         {
+            // An escalated line told the operator the content was not being downloaded: this one
+            // closes it at the same log level.
+            const bool escalated = entry.consecutiveNotReady >= WARN_AFTER_ATTEMPTS;
             entry.consecutiveNotReady = 0;
-            logDebug2(WM_CONTENTUPDATER, "Consumer '%s' in '%s' is ready.", id.c_str(), index.c_str());
+            if (escalated)
+            {
+                logInfo(WM_CONTENTUPDATER,
+                        "Consumer '%s' in '%s' is ready again; content download resumes.",
+                        id.c_str(),
+                        index.c_str());
+            }
+            else
+            {
+                logDebug2(WM_CONTENTUPDATER, "Consumer '%s' in '%s' is ready.", id.c_str(), index.c_str());
+            }
             return;
         }
 

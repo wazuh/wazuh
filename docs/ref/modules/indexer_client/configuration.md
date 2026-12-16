@@ -41,6 +41,7 @@ List of Indexer node URLs, one per `<host>` child element.
 
 - **Default value:** None (required)
 - **Allowed values:** URLs starting with `http://` or `https://` that name a host (a host name, an IPv4 address, or an IPv6 address in brackets), then an optional `:port` and path (e.g. `https://10.0.0.1:9200`, `https://[fd00::1]:9200`); at least one, no duplicates. `https://` alone is refused
+- **Note:** The path of a URL is the base of every request to that host (`https://proxy:9200/indexer` sends `/indexer/_bulk`), for the client and the Python framework alike. Write it without a trailing slash: a bulk request appends to the URL as written, so `https://proxy:9200/indexer/` sends `/indexer//_bulk`. Each host uses TLS according to its own scheme, so the list can mix `http://` and `https://` hosts; `ssl` applies to the `https://` ones. A URL without a port uses its scheme's port (443 for `https://`, 80 for `http://`), not 9200.
 - **Note:** The runtime probes every host and load-balances requests round-robin across the ones that are available, skipping the ones that are down (see [Node health](README.md#node-health)). An unreachable host does not stop the manager from starting.
 
 ### ssl

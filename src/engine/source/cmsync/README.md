@@ -165,7 +165,7 @@ namespace cm::sync
 struct SpaceStatus
 {
     std::string name;                 // "standard", "custom"
-    bool available {false};           // a route serves the space
+    bool available {false};           // an enabled route serves the space
     bool enabled {false};             // remote policy enabled (see "Per space, per run")
     base::SyncStatus status {base::SyncStatus::READY};
     std::string hash;                 // hash of the deployed ruleset

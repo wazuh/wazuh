@@ -641,9 +641,12 @@ namespace manager_certs
                 // The credential resolver creates the bundle only at install time (it copies the CA as
                 // root-ca.pem when absent, src/init/credentials/wazuh-manager-resolve-credentials.py)
                 // and never again, so reinstalling is not the fix: the honest instruction is to
-                // provision it and stamp it (C36h).
-                return fail("bundle not found at " + request.bundlePath.string() +
-                            "; provision it and run 'wazuh-manager-certs stamp'");
+                // provision it and stamp it (C36h). A command with its own way out (a worker cannot
+                // stamp) names it in the request.
+                return fail("bundle not found at " + request.bundlePath.string() + "; " +
+                            (request.missingBundleHint.empty()
+                                 ? std::string {"provision it and run 'wazuh-manager-certs stamp'"}
+                                 : request.missingBundleHint));
             }
             if (cause == ELOOP)
             {
