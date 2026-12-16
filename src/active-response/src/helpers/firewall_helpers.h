@@ -19,9 +19,7 @@ typedef enum {
     FIREWALL_SUCCESS = 0,           // Operation completed successfully
     FIREWALL_NOT_AVAILABLE,         // Binary/tool not found on system
     FIREWALL_EXECUTION_FAILED,      // Command execution failed
-    FIREWALL_INVALID_STATE,         // Service/firewall in invalid state
-    FIREWALL_UNKNOWN_STATE          // Could not tell whether the method already holds the address: the
-                                    // chain stops there, since another method's entry would outlive it
+    FIREWALL_INVALID_STATE          // Service/firewall in invalid state
 } firewall_result_t;
 
 /**

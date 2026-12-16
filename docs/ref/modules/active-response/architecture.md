@@ -140,7 +140,16 @@ from an in-process queue and the agent's main thread runs the timeout check ever
    for other keys; the entry stays in the list, marked as being reverted, so that a response for the
    same key that arrives meanwhile (on Windows, where responses and timeouts run in separate
    threads) is applied once the reversal ends, rather than being undone by it.
-3. **Cleanup**: the entry leaves the list and its row is deleted from the database.
+3. **Cleanup**: once the executable exits with 0, the entry leaves the list and its row is deleted from
+   the database. If it reports failure (a non-zero exit, or it could not be run), execd logs
+   `Could not revert active response '<key>' (attempt <n> of 4): it will be tried again.` and keeps the
+   entry, to run its `disable` again 1, 5 and 15 minutes after each failure. The count is kept in its
+   row, so a restart goes on with it. After the fourth failure the entry is dropped with
+   `Could not revert active response '<key>' after 4 attempts: giving up, it may still be applied (<message>).`,
+   which names what to undo by hand. A matching event while it waits gets `continue`, as after a reboot,
+   since the response may be partly undone: the executable applies it again, and the entry restarts its
+   countdown and its count.
+   An executable should therefore exit with 0 when what it reverts is already gone, as `block-ip` does.
 
 ### Stop, restart and unclean exit
 
@@ -170,7 +179,9 @@ firewall rules outlive a reboot).
   the stop.`). A response still being applied after that is reverted anyway, and its row stays, so
   that the next start reverts it again at its timeout in case the executable applied it after the
   stop; the row of one whose reversal was still running stays too, and the next start reverts it
-  again (a reversal that ends while the stop waits deletes its row as usual). A response received
+  again (a reversal that ends while the stop waits deletes its row as usual). A reversal that fails
+  at the stop counts as an attempt and keeps its row, so the next start tries it again, as in the
+  [disable flow](#disable-flow). A response received
   once the stop started gets `abort`. A stop that comes before execd loaded the database (while it
   starts, or with active response disabled) neither reverts nor rewrites anything: the database stays
   as it is for the next start.
@@ -216,13 +227,16 @@ firewall rules outlive a reboot).
   `wazuh-active-response` chain drops. It checks for that rule before it inserts one and deletes only
   that one, so an identical rule an administrator added (`-s <address> -j DROP`) is neither taken for
   it nor removed; the other methods it uses do not add a
-  second copy. A custom stateful executable needs the same care.
+  second copy. It records which methods applied each block with a timeout, and its reversal removes
+  only those (see [block-ip](executables.md#1-block-ip-unixlinux)). A custom stateful executable needs
+  the same care.
 - **Unclean exit** (a crash, `kill -9`, power loss, a Windows shutdown or reboot, which terminates
   the agent without its exit process): the database still holds the pending entries, and the next
   start resumes or reverts them as above. A transaction the exit cut short is rolled back.
 - **Start with active response disabled**: execd reverts every entry of the database, logs
   `Reverting <n> pending responses from the previous run, since active response is disabled.` and
-  deletes each row as it reverts it, then the rows it skipped as invalid. This runs in a
+  deletes each row as it reverts it (one whose reversal fails keeps its row, counted as an attempt, for
+  the next start), then the rows it skipped as invalid. This runs in a
   thread of its own, so that the agent's start does not wait for it. A stop meanwhile waits for the
   executable running, as above, and leaves the rows not reverted yet for the next start.
 
@@ -586,9 +600,11 @@ T=300s  : the same response arrives again: execd answers abort and restarts the
           countdown (the entry's time becomes T=300s)
 T=901s  : the entry is older than 600s
           - execd runs block-ip with "command": "disable"
-          - block-ip runs, for INPUT and FORWARD (the chain stays):
+          - block-ip reads its record of the address (active-response/block-ip/
+            192.168.1.100: "iptables 1") and runs, for INPUT and FORWARD (the chain stays):
+                           iptables -C INPUT -s 192.168.1.100 -j wazuh-active-response
                            iptables -D INPUT -s 192.168.1.100 -j wazuh-active-response
-          - the entry is removed
+            then removes the record; it exits with 0, and the entry is removed
 ```
 
 ## Writing an executable in C
@@ -690,6 +706,8 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
 | WARNING | `The pending active responses database '<file>' is unusable: <error>. The reversals it held are lost; the file could not be set aside or removed (<error>), so no pending response is recorded until the agent restarts.` | as for the set-aside messages above, but the file could be neither renamed nor removed; logged once |
 | ERROR | `Cannot handle a stop without the shutdown thread, which reverts or records the pending responses.` | execd (Linux, macOS) could not create the shutdown thread's pipe and does not start |
 | ERROR | `Could not read the pending active responses database '<file>': <error>.` | a read error at start; the database is kept for the next start |
+| WARNING | `Could not revert active response '<key>' (attempt <n> of 4): it will be tried again.` | the `disable` of a pending response reported failure; it runs again 1, 5 and 15 minutes after each failure, or at the next start if it failed at a stop |
+| WARNING | `Could not revert active response '<key>' after 4 attempts: giving up, it may still be applied (<message>).` | the fourth `disable` failed too; the entry is dropped, and the response may need to be undone by hand |
 | WARNING | `Ignoring an invalid entry in the pending active responses database '<file>'.` | an entry is malformed or names an executable outside `active-response/bin` |
 | WARNING | `Pending active response '<key>' cannot be reverted: '<path>' not found.` | the executable of a pending entry no longer exists |
 | DEBUG | `Stateful AR '<name>' has timeout value of 0. AR will be treated as stateless.` | stateful with no usable `stateful_timeout` |

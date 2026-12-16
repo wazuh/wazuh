@@ -61,7 +61,10 @@ static bool pending_save_fails;
 
 int __wrap_ExecdPendingSave(const OSList *list) {
     pending_save_calls++;
-    pending_saved_size = list ? (int)list->currently_size : 0;
+    pending_saved_size = 0;
+    for (OSListNode *node = list ? list->first_node : NULL; node; node = node->next) {
+        pending_saved_size += node->data != NULL;
+    }
     return pending_save_fails ? -1 : pending_saved_size;
 }
 
@@ -122,6 +125,18 @@ static void expect_disable_run(wfd_t *wfd) {
     will_return(__wrap_fprintf, 0);
     will_return(__wrap_wpclose, 0);
 }
+
+/* Expect one stored disable command to run and report failure (exit code 1) */
+static void expect_disable_fails(wfd_t *wfd) {
+    will_return(__wrap_wpopenv, wfd);
+    expect_value(__wrap_fprintf, __stream, wfd->file_in);
+    expect_string(__wrap_fprintf, formatted_msg, "{\"command\":\"disable\"}\n");
+    will_return(__wrap_fprintf, 0);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Active response command '" AR_BINDIR "/block-ip' reported failure (exit code 1).");
+    will_return(__wrap_wpclose, 1 << 8);
+}
+
 void RepeatedOffendersPurge(time_t curr_time);
 int RepeatedOffendersCheck(const char *rkey, int timeout_value, time_t curr_time);
 
@@ -924,7 +939,9 @@ static void test_ExecdStart_timeout_repeated(void **state) {
     assert_int_equal(pending_touch_calls, 1);
     assert_int_equal(pending_add_calls, 0);
 }
-static void test_ExecdStart_timeout_other_boot_reapplied(void **state) {
+/* An entry that may no longer be applied (other_boot: resumed from before a reboot; otherwise its reversal
+ * failed and waits to be tried again) gets continue for a matching event */
+static void run_timeout_reapplied(void **state, bool other_boot) {
     wfd_t * wfd = *state;
     int queue = 1;
     int now = 123456789;
@@ -1081,10 +1098,17 @@ static void test_ExecdStart_timeout_other_boot_reapplied(void **state) {
 
     will_return(__wrap_wpclose, 0);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Command received for a response applied before a reboot, applying it again.");
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  other_boot ? "Command received for a response applied before a reboot, applying it again."
+                             : "Command received for a response whose reversal failed, applying it again.");
 
-    // Resumed from a file written before a reboot, which may have undone the response
-    ((timeout_data *)timeout_list->first_node->data)->other_boot = true;
+    if (other_boot) {
+        // Resumed from a file written before a reboot, which may have undone the response
+        ((timeout_data *)timeout_list->first_node->data)->other_boot = true;
+    } else {
+        // Its reversal failed part way: the response may be partly removed
+        ((timeout_data *)timeout_list->first_node->data)->failed_reversals = 2;
+    }
 
     ExecdStart(queue);
 
@@ -1092,11 +1116,21 @@ static void test_ExecdStart_timeout_other_boot_reapplied(void **state) {
     timeout_data *entry = (timeout_data *)timeout_list->first_node->data;
     assert_int_equal(timeout_list->currently_size, 1);
     assert_false(entry->other_boot);
+    assert_int_equal(entry->failed_reversals, 0);
     assert_int_equal(entry->time_of_addition, now);
     // Its new boot is recorded durably, as a new entry would be
     assert_int_equal(pending_add_calls, 1);
     assert_int_equal(pending_touch_calls, 0);
 }
+
+static void test_ExecdStart_timeout_other_boot_reapplied(void **state) {
+    run_timeout_reapplied(state, true);
+}
+
+static void test_ExecdStart_timeout_failed_reversal_reapplied(void **state) {
+    run_timeout_reapplied(state, false);
+}
+
 static void test_ExecdStart_wpopenv_err(void **state) {
     wfd_t * wfd = *state;
     int queue = 1;
@@ -1900,6 +1934,170 @@ static void test_ExecdTimeoutRun_expired_records_delete(void **state) {
     assert_int_equal(childcount, 1);
 }
 
+static int check_disable_then_stop(const LargestIntegralType value, const LargestIntegralType data);
+
+static void test_ExecdTimeoutRun_failed_disable_retried(void **state) {
+    wfd_t *wfd = *state;
+    int childcount = 0;
+
+    OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.9", 1000, 10));
+
+    will_return(__wrap_time, 1012);
+    expect_any(__wrap__mdebug1, formatted_msg);
+    expect_disable_fails(wfd);
+    will_return(__wrap_time, 1015);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Could not revert active response 'block-ip-10.0.0.9' (attempt 1 of 4): it will be tried again.");
+
+    ExecdTimeoutRun(&childcount);
+
+    // Kept, in the list and in its row, to time out again a minute after the failure
+    assert_int_equal(timeout_list->currently_size, 1);
+    timeout_data *entry = (timeout_data *)timeout_list->first_node->data;
+    assert_false(entry->reverting);
+    assert_int_equal(entry->failed_reversals, 1);
+    assert_int_equal(entry->time_of_addition, 1015);
+    assert_int_equal(entry->time_to_block, 60);
+    assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_delete_calls, 0);
+    assert_int_equal(execd_running, 0);
+    assert_int_equal(childcount, 1);
+}
+
+static void test_ExecdTimeoutRun_failed_disable_delays_grow(void **state) {
+    wfd_t *wfd = *state;
+    int childcount = 0;
+    timeout_data *entry = new_timeout_entry("block-ip-10.0.0.9", 1000, 60);
+
+    entry->failed_reversals = 2;
+    OSList_AddData(timeout_list, entry);
+
+    will_return(__wrap_time, 1100);
+    expect_any(__wrap__mdebug1, formatted_msg);
+    expect_disable_fails(wfd);
+    will_return(__wrap_time, 1100);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Could not revert active response 'block-ip-10.0.0.9' (attempt 3 of 4): it will be tried again.");
+
+    ExecdTimeoutRun(&childcount);
+
+    assert_int_equal(entry->failed_reversals, 3);
+    assert_int_equal(entry->time_to_block, 900);
+}
+
+static void test_ExecdTimeoutRun_failed_disable_given_up(void **state) {
+    wfd_t *wfd = *state;
+    int childcount = 0;
+    timeout_data *entry = new_timeout_entry("block-ip-10.0.0.9", 1000, 900);
+
+    entry->failed_reversals = 3;
+    OSList_AddData(timeout_list, entry);
+
+    will_return(__wrap_time, 1901);
+    expect_any(__wrap__mdebug1, formatted_msg);
+    expect_disable_fails(wfd);
+    will_return(__wrap_time, 1901);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Could not revert active response 'block-ip-10.0.0.9' after 4 attempts: giving up, it may still be "
+                  "applied ({\"command\":\"disable\"}).");
+
+    ExecdTimeoutRun(&childcount);
+
+    assert_int_equal(timeout_list->currently_size, 0);
+    assert_int_equal(pending_add_calls, 0);
+    assert_int_equal(pending_delete_calls, 1);
+}
+
+static void test_ExecdTimeoutRun_failed_disable_while_stopping_keeps_row(void **state) {
+    wfd_t *wfd = *state;
+    int childcount = 0;
+
+    OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.9", 1000, 10));
+
+    will_return(__wrap_time, 1012);
+    expect_any(__wrap__mdebug1, formatted_msg);
+    will_return(__wrap_wpopenv, wfd);
+    expect_value(__wrap_fprintf, __stream, wfd->file_in);
+    expect_check(__wrap_fprintf, formatted_msg, check_disable_then_stop, 0);
+    will_return(__wrap_fprintf, 0);
+    expect_any(__wrap__mwarn, formatted_msg);
+    will_return(__wrap_wpclose, 1 << 8);
+    will_return(__wrap_time, 1015);
+    expect_any(__wrap__mwarn, formatted_msg);
+
+    ExecdTimeoutRun(&childcount);
+
+    // Left to the next start, through its row; out of the list, which the stop no longer reads
+    assert_int_equal(timeout_list->currently_size, 0);
+    assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_delete_calls, 0);
+    assert_int_equal(execd_running, 0);
+}
+
+static void test_ExecdShutdown_failed_reversal_keeps_row(void **state) {
+    wfd_t *wfd = *state;
+
+    OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.9", 1000, 600));
+    OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.8", 1000, 600));
+
+    expect_string(__wrap__minfo, formatted_msg, "(1314): Shutdown received. Deleting responses.");
+    expect_any_count(__wrap__mdebug2, formatted_msg, 2);
+    expect_disable_fails(wfd);
+    will_return(__wrap_time, 1100);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Could not revert active response 'block-ip-10.0.0.9' (attempt 1 of 4): it will be tried again.");
+    expect_disable_run(wfd);
+
+    ExecdShutdown();
+
+    // The failed one stays for the next start, the other one goes
+    assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_delete_calls, 1);
+}
+
+static void test_ExecdPendingRevertAll_failed_reversal_keeps_row(void **state) {
+    wfd_t *wfd = *state;
+
+    pending_to_load[0] = new_timeout_entry("block-ip-10.0.0.9", 1000, 600);
+
+    will_return(__wrap_time, 1100);
+    expect_value(__wrap_ExecdPendingLoad, now, 1100);
+    expect_any(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__mdebug2, formatted_msg);
+    expect_disable_fails(wfd);
+    will_return(__wrap_time, 1100);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Could not revert active response 'block-ip-10.0.0.9' (attempt 1 of 4): it will be tried again.");
+
+    ExecdPendingRevertAll();
+
+    assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_delete_calls, 0);
+    // The final rewrite keeps it, and drops only the rows the load skipped
+    assert_int_equal(pending_save_calls, 1);
+    assert_int_equal(pending_saved_size, 1);
+}
+
+static void test_ExecdPendingRevertAll_failed_reversal_given_up(void **state) {
+    wfd_t *wfd = *state;
+
+    pending_to_load[0] = new_timeout_entry("block-ip-10.0.0.9", 1000, 600);
+    pending_to_load[0]->failed_reversals = 3;
+
+    will_return(__wrap_time, 1100);
+    expect_value(__wrap_ExecdPendingLoad, now, 1100);
+    expect_any(__wrap__minfo, formatted_msg);
+    expect_any(__wrap__mdebug2, formatted_msg);
+    expect_disable_fails(wfd);
+    will_return(__wrap_time, 1100);
+    expect_any(__wrap__mwarn, formatted_msg);
+
+    ExecdPendingRevertAll();
+
+    assert_int_equal(pending_add_calls, 0);
+    assert_int_equal(pending_delete_calls, 1);
+}
+
 static void test_ExecdTimeoutRun_nothing_expired_no_save(void **state) {
     int childcount = 0;
 
@@ -2489,6 +2687,7 @@ static void test_ExecdPendingRevertAll(void **state) {
     // Each row deleted as it is reverted, then the rows the load skipped
     assert_int_equal(pending_delete_calls, 2);
     assert_int_equal(pending_save_calls, 1);
+    assert_int_equal(pending_saved_size, 0);
 }
 
 static void test_ExecdPendingRevertAll_load_failed_keeps_rows(void **state) {
@@ -2554,6 +2753,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_ExecdStart_timeout_not_repeated, test_setup_file_timeout, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdStart_timeout_repeated, test_setup_file_timeout, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdStart_timeout_other_boot_reapplied, test_setup_file_timeout, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdStart_timeout_failed_reversal_reapplied, test_setup_file_timeout, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdStart_wpopenv_err, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdStart_fgets_err, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdStart_get_command_err, test_setup_file, test_teardown_file),
@@ -2568,6 +2768,13 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_ar_manager_cache_replaces_oldest, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ar_manager_ipv4_mapped, setup_allowlist, teardown_allowlist),
         cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_expired_records_delete, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_retried, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_delays_grow, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_given_up, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_while_stopping_keeps_row, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdShutdown_failed_reversal_keeps_row, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdPendingRevertAll_failed_reversal_keeps_row, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdPendingRevertAll_failed_reversal_given_up, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_nothing_expired_no_save, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdShutdown_reverts_and_records, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdShutdown_keeps_when_revert_on_stop_disabled, test_setup_file, test_teardown_file),

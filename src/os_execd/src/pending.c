@@ -85,7 +85,8 @@ STATIC bool pending_boot_read = false;
     "parameters TEXT NOT NULL, "                                                                           \
     "added INTEGER NOT NULL, "                                                                             \
     "timeout INTEGER NOT NULL, "                                                                           \
-    "boot TEXT NOT NULL DEFAULT '');"
+    "boot TEXT NOT NULL DEFAULT '', "                                                                      \
+    "failed INTEGER NOT NULL DEFAULT 0);"
 
 static const char *pending_boot_id(void)
 {
@@ -410,7 +411,7 @@ static int pending_insert(sqlite3 *db, const timeout_data *entry)
 
     rc = sqlite3_prepare_v2(db,
                             "INSERT OR REPLACE INTO " EXECD_PENDING_TABLE
-                            " (rkey, command, parameters, added, timeout, boot) VALUES (?, ?, ?, ?, ?, ?);",
+                            " (rkey, command, parameters, added, timeout, boot, failed) VALUES (?, ?, ?, ?, ?, ?, ?);",
                             -1, &stmt, NULL);
     if (rc == SQLITE_OK) {
         sqlite3_bind_text(stmt, 1, entry->rkey, -1, SQLITE_STATIC);
@@ -420,6 +421,7 @@ static int pending_insert(sqlite3 *db, const timeout_data *entry)
         sqlite3_bind_int(stmt, 5, entry->time_to_block);
         // A row from another boot keeps no boot until it is applied again
         sqlite3_bind_text(stmt, 6, entry->other_boot ? "" : pending_boot_id(), -1, SQLITE_STATIC);
+        sqlite3_bind_int(stmt, 7, entry->failed_reversals);
         rc = sqlite3_step(stmt) == SQLITE_DONE ? SQLITE_OK : sqlite3_errcode(db);
         sqlite3_finalize(stmt);
     }
@@ -606,14 +608,16 @@ static timeout_data *pending_row(sqlite3_stmt *stmt, time_t now)
     timeout_data *entry;
 
     if (!rkey || !command || !parameters || !boot || sqlite3_column_type(stmt, 3) != SQLITE_INTEGER ||
-        sqlite3_column_type(stmt, 4) != SQLITE_INTEGER || !pending_command_valid(command)) {
+        sqlite3_column_type(stmt, 4) != SQLITE_INTEGER || sqlite3_column_type(stmt, 6) != SQLITE_INTEGER ||
+        !pending_command_valid(command)) {
         return NULL;
     }
 
     sqlite3_int64 added = sqlite3_column_int64(stmt, 3);
     sqlite3_int64 timeout = sqlite3_column_int64(stmt, 4);
+    sqlite3_int64 failed = sqlite3_column_int64(stmt, 6);
 
-    if (added < 0 || timeout < 1 || timeout > INT_MAX) {
+    if (added < 0 || timeout < 1 || timeout > INT_MAX || failed < 0 || failed >= EXECD_REVERT_ATTEMPTS) {
         return NULL;
     }
 
@@ -623,6 +627,7 @@ static timeout_data *pending_row(sqlite3_stmt *stmt, time_t now)
     os_strdup(parameters, entry->parameters);
     os_strdup(rkey, entry->rkey);
     entry->time_to_block = (int)timeout;
+    entry->failed_reversals = (int)failed;
 
     // An addition time later than now, after the clock was set back, is taken as now: the response then
     // stays applied for its whole timeout from now, never longer
@@ -669,7 +674,9 @@ int ExecdPendingLoad(OSList *list, time_t now)
         return set_aside || pending_load_incomplete ? -1 : 0;
     }
 
-    rc = sqlite3_prepare_v2(db, "SELECT rkey, command, parameters, added, timeout, boot FROM " EXECD_PENDING_TABLE ";",
+    rc = sqlite3_prepare_v2(db,
+                            "SELECT rkey, command, parameters, added, timeout, boot, failed FROM " EXECD_PENDING_TABLE
+                            ";",
                             -1, &stmt, NULL);
     if (rc != SQLITE_OK) {
         pending_load_incomplete = true;

@@ -263,18 +263,46 @@ STATIC int RepeatedOffendersCheck(const char *rkey, int timeout_value, time_t cu
     return timeout_value;
 }
 
-/* Run the stored disable command of a timeout entry */
-static void ExecdRunDisable(const timeout_data *entry)
+/* Run the stored disable command of a timeout entry. Returns whether the executable reported success. */
+static bool ExecdRunDisable(const timeout_data *entry)
 {
     wfd_t *wfd = wpopenv(entry->command[0], entry->command, W_BIND_STDIN);
-    if (wfd) {
-        /* Send alert to AR script */
-        fprintf(wfd->file_in, "%s\n", entry->parameters);
-        fflush(wfd->file_in);
-        LogArExitStatus(entry->command[0], wpclose(wfd));
-    } else {
+    if (!wfd) {
         merror(EXEC_CMD_FAIL, strerror(errno), errno);
+        return false;
     }
+
+    /* Send alert to AR script */
+    fprintf(wfd->file_in, "%s\n", entry->parameters);
+    fflush(wfd->file_in);
+
+    int wstatus = wpclose(wfd);
+    LogArExitStatus(entry->command[0], wstatus);
+#ifndef WIN32
+    return wstatus != -1 && WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0;
+#else
+    return wstatus == 0;
+#endif
+}
+
+/* After a reversal that failed: whether it is tried again. If so, the entry times out again after a delay that
+ * grows with each failure, recorded with it, so a restart goes on with the same count; otherwise it is given up.
+ * Under the list's lock. */
+static bool ExecdRevertRetry(timeout_data *entry, time_t now)
+{
+    static const int delays[] = EXECD_REVERT_RETRY_DELAYS;
+
+    entry->failed_reversals++;
+
+    if (entry->failed_reversals >= EXECD_REVERT_ATTEMPTS) {
+        mwarn(EXEC_REVERT_GIVE_UP, entry->rkey, entry->failed_reversals, entry->parameters);
+        return false;
+    }
+
+    mwarn(EXEC_REVERT_RETRY, entry->rkey, entry->failed_reversals, EXECD_REVERT_ATTEMPTS);
+    entry->time_of_addition = now;
+    entry->time_to_block = delays[entry->failed_reversals - 1];
+    return true;
 }
 
 /* Stop: revert the pending responses, or keep them. On Unix it runs in the shutdown thread, not in the
@@ -347,7 +375,7 @@ void ExecdShutdown(void)
                 execd_stop_progress();
             }
 #endif
-            ExecdRunDisable(list_entry);
+            bool reverted = ExecdRunDisable(list_entry);
 
             /* Delete current node - already sets the pointer to next */
             OSList_DeleteCurrentlyNode(timeout_list);
@@ -355,9 +383,14 @@ void ExecdShutdown(void)
 
             /* Recorded one by one, so a stop cut short (SIGKILL after the stop timeout) leaves only the
              * ones not reverted yet. One whose executable is still applying it may be applied after this
-             * reversal: its row stays, for the next start to revert it again at its timeout. */
+             * reversal: its row stays, for the next start to revert it again at its timeout. One whose
+             * reversal failed stays too, for the next start to try it again. */
             if (!list_entry->applying) {
-                ExecdPendingDelete(list_entry->rkey);
+                if (!reverted && ExecdRevertRetry(list_entry, time(NULL))) {
+                    ExecdPendingAdd(list_entry);
+                } else {
+                    ExecdPendingDelete(list_entry->rkey);
+                }
             }
 
             /* Clear the memory */
@@ -446,20 +479,32 @@ void ExecdTimeoutRun(int *childcount)
             expired->time_to_block
         );
 
-        ExecdRunDisable(expired);
+        bool reverted = ExecdRunDisable(expired);
 
         w_mutex_lock(&timeout_list_mutex);
-        for (OSListNode *node = timeout_list->first_node; node; node = node->next) {
-            if (node->data == expired) {
-                OSList_DeleteThisNode(timeout_list, node);
-                break;
+        bool retry = !reverted && ExecdRevertRetry(expired, time(NULL));
+
+        // Tried again from the list, unless the process is stopping: then from its row, at the next start
+        bool keep = retry && !execd_stopping;
+        if (keep) {
+            expired->reverting = false;
+        } else {
+            for (OSListNode *node = timeout_list->first_node; node; node = node->next) {
+                if (node->data == expired) {
+                    OSList_DeleteThisNode(timeout_list, node);
+                    break;
+                }
             }
         }
         /* Also while a stop waits for this executable: reverted, its row goes before the stop closes the
          * database. Once closed (on Windows a new agent may already use it) the row stays, and the next start
          * reverts the response again. */
         if (!execd_db_closed) {
-            ExecdPendingDelete(expired->rkey);
+            if (retry) {
+                ExecdPendingAdd(expired);
+            } else {
+                ExecdPendingDelete(expired->rkey);
+            }
         }
         if (!execd_stopping) {
             ExecdPendingSync(timeout_list);
@@ -467,7 +512,9 @@ void ExecdTimeoutRun(int *childcount)
         ExecdRunningEnd();
         w_mutex_unlock(&timeout_list_mutex);
 
-        FreeTimeoutEntry(expired);
+        if (!keep) {
+            FreeTimeoutEntry(expired);
+        }
 
 #ifndef WIN32
         (*childcount)++;
@@ -814,10 +861,12 @@ void ExecdRun(char *exec_msg, int *childcount)
 
                 list_entry = (timeout_data *)timeout_node->data;
                 if (strcmp(list_entry->rkey, rkey) == 0) {
-                    if (list_entry->other_boot) {
-                        /* Resumed from before a reboot, which may have undone it (a firewall rule): run it
-                         * again, keeping this entry for its reversal */
-                        mdebug1("Command received for a response applied before a reboot, applying it again.");
+                    if (list_entry->other_boot || list_entry->failed_reversals > 0) {
+                        /* Resumed from before a reboot, which may have undone it (a firewall rule), or whose
+                         * reversal failed part way: run it again, keeping this entry for its reversal */
+                        mdebug1(list_entry->other_boot
+                                    ? "Command received for a response applied before a reboot, applying it again."
+                                    : "Command received for a response whose reversal failed, applying it again.");
                         list_entry->other_boot = false;
                         reapplied = 1;
                         applied_entry = list_entry;
@@ -831,6 +880,7 @@ void ExecdRun(char *exec_msg, int *childcount)
                      * for the disk: it may come with every event of an attack. */
                     list_entry->time_of_addition = curr_time;
                     list_entry->time_to_block = timeout_value;
+                    list_entry->failed_reversals = 0;
                     if (reapplied) {
                         ExecdPendingAdd(list_entry);
                     } else {
@@ -1046,34 +1096,48 @@ void ExecdPendingRevertAll(void)
         w_mutex_unlock(&timeout_list_mutex);
 
         // After a stop its row stays, for the next start
+        bool keep = false;
         if (!stopping) {
             mdebug2("Delete pending AR: '%s' '%s'", entry->command[0], entry->parameters);
-            ExecdRunDisable(entry);
+            bool reverted = ExecdRunDisable(entry);
 
             /* One by one, as on a stop: a start cut short, or a load that failed part way, leaves only the
-             * ones not reverted */
+             * ones not reverted. One whose reversal failed stays, for the next start to try it again. */
             w_mutex_lock(&timeout_list_mutex);
             if (!execd_db_closed) {
-                ExecdPendingDelete(entry->rkey);
+                if (!reverted && ExecdRevertRetry(entry, time(NULL))) {
+                    ExecdPendingAdd(entry);
+                    keep = true;
+                } else {
+                    ExecdPendingDelete(entry->rkey);
+                }
             }
             ExecdRunningEnd();
             w_mutex_unlock(&timeout_list_mutex);
         }
 
-        FreeTimeoutEntry(entry);
-        node->data = NULL;
+        if (!keep) {
+            FreeTimeoutEntry(entry);
+            node->data = NULL;
+        }
     }
 
-    OSList_Destroy(list);
-
-    /* What is left are the rows the load skipped (invalid, or their executable is gone): they would warn
-     * at every start. Not after a load that failed, whose unread rows stay for the next start, nor after a
-     * stop. */
+    /* The database is rewritten with the entries whose reversal failed, for the next start: this drops the
+     * rows the load skipped (invalid, or their executable is gone), which would warn at every start. Not after
+     * a load that failed, whose unread rows stay for the next start, nor after a stop. */
     w_mutex_lock(&timeout_list_mutex);
     if (loaded >= 0 && !execd_stopping) {
-        ExecdPendingSave(NULL);
+        ExecdPendingSave(list);
     }
     w_mutex_unlock(&timeout_list_mutex);
+
+    for (OSListNode *node = list->first_node; node; node = node->next) {
+        if (node->data) {
+            FreeTimeoutEntry((timeout_data *)node->data);
+            node->data = NULL;
+        }
+    }
+    OSList_Destroy(list);
 }
 
 #ifdef WIN32

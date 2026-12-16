@@ -109,7 +109,7 @@ static void create_db(void) {
     FreeTimeoutEntry(entry);
 }
 
-#define INSERT "INSERT INTO " EXECD_PENDING_TABLE " VALUES "
+#define INSERT "INSERT INTO " EXECD_PENDING_TABLE " (rkey, command, parameters, added, timeout, boot) VALUES "
 #define ROW(key, added, timeout, boot) INSERT "('" key "', '" TEST_AR "', '{}', " #added ", " #timeout ", '" boot "');"
 
 /* Setup / teardown: an installation folder with one active response executable */
@@ -166,6 +166,7 @@ static void test_save_load_roundtrip(void **state) {
 
     OSList_AddData(saved, new_entry(TEST_AR, "test-ar-10.0.0.1", 1000, 600));
     OSList_AddData(saved, new_entry(TEST_AR, "test-ar-10.0.0.2", 1100, 60));
+    ((timeout_data *)saved->last_node->data)->failed_reversals = 2;
     assert_int_equal(ExecdPendingSave(saved), 2);
     free_list(saved);
 
@@ -183,6 +184,9 @@ static void test_save_load_roundtrip(void **state) {
     assert_int_equal(first->time_of_addition, 1000);
     assert_int_equal(first->time_to_block, 600);
     assert_false(first->other_boot);
+    assert_int_equal(first->failed_reversals, 0);
+    // A reversal that failed keeps its count across a restart
+    assert_int_equal(((timeout_data *)list->last_node->data)->failed_reversals, 2);
 }
 
 static void test_add_delete(void **state) {
@@ -621,6 +625,9 @@ static void test_load_skips_invalid_rows(void **state) {
             INSERT "('real', '" TEST_AR "', '{}', 1000, 1.5, 'boot-a');"
             INSERT "('blob', '" TEST_AR "', x'7b7d', 1000, 60, 'boot-a');"
             INSERT "('boot', '" TEST_AR "', '{}', 1000, 60, x'61');"
+            "INSERT INTO " EXECD_PENDING_TABLE " VALUES ('neg-failed', '" TEST_AR "', '{}', 1000, 60, 'boot-a', -1);"
+            "INSERT INTO " EXECD_PENDING_TABLE " VALUES ('all-failed', '" TEST_AR "', '{}', 1000, 60, 'boot-a', 4);"
+            "INSERT INTO " EXECD_PENDING_TABLE " VALUES ('text-failed', '" TEST_AR "', '{}', 1000, 60, 'boot-a', 'x');"
             // Executables outside the active response folder
             INSERT "('abs', '/bin/sh', '{}', 1000, 60, 'boot-a');"
             INSERT "('up', '" AR_BINDIR "/../../bin/sh', '{}', 1000, 60, 'boot-a');"
@@ -630,7 +637,7 @@ static void test_load_skips_invalid_rows(void **state) {
             ROW("last", 1000, 60, "boot-a"));
 
     expect_string_count(__wrap__mwarn, formatted_msg, "Ignoring an invalid entry in the pending active responses "
-                        "database '" DB "'.", 10);
+                        "database '" DB "'.", 13);
     expect_string(__wrap__mwarn, formatted_msg, "Pending active response 'gone-1' cannot be reverted: '"
                   AR_BINDIR "/gone' not found.");
     expect_string(__wrap__mdebug1, formatted_msg, "Loaded pending active response 'ok' (60s left).");

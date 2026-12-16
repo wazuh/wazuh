@@ -8,6 +8,7 @@
  */
 
 #define _GNU_SOURCE
+#include <ftw.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <cmocka.h>
@@ -118,10 +119,24 @@ static void expect_iptables(const char *name) {
     will_return(__wrap_acquire_ar_lock, 0);
 }
 
+/* Each test runs in an installation folder of its own, where block-ip keeps the record of its timed blocks */
+static char old_cwd[PATH_MAX];
+static char tmp_dir[64];
+
 static int setup(__attribute__((unused)) void **state) {
     run_count = 0;
     wfd_count = 0;
+    assert_non_null(getcwd(old_cwd, sizeof(old_cwd)));
+    strcpy(tmp_dir, "/tmp/test_block_ip_unix_XXXXXX");
+    assert_non_null(mkdtemp(tmp_dir));
+    assert_int_equal(chdir(tmp_dir), 0);
+    assert_int_equal(mkdir("active-response", 0750), 0);
     return 0;
+}
+
+static int remove_entry(const char *path, __attribute__((unused)) const struct stat *st,
+                        __attribute__((unused)) int flag, __attribute__((unused)) struct FTW *ftw) {
+    return remove(path);
 }
 
 static int teardown(__attribute__((unused)) void **state) {
@@ -129,7 +144,47 @@ static int teardown(__attribute__((unused)) void **state) {
         fclose(wfds[i]->file_out);
         free(wfds[i]);
     }
+    assert_int_equal(chdir(old_cwd), 0);
+    nftw(tmp_dir, remove_entry, 8, FTW_DEPTH | FTW_PHYS);
     return 0;
+}
+
+#define RECORD "active-response/block-ip/10.0.0.1"
+
+static void write_record(const char *content) {
+    mkdir("active-response/block-ip", 0750);
+    FILE *fp = fopen(RECORD, "w");
+    assert_non_null(fp);
+    fputs(content, fp);
+    fclose(fp);
+}
+
+/* The record of 10.0.0.1, or "" if there is none */
+static const char *read_record(void) {
+    static char content[256];
+    FILE *fp = fopen(RECORD, "r");
+    size_t n = 0;
+
+    if (fp) {
+        n = fread(content, 1, sizeof(content) - 1, fp);
+        fclose(fp);
+    }
+    content[n] = '\0';
+    return content;
+}
+
+static void expect_binary(const char *name) {
+    char path[64];
+    snprintf(path, sizeof(path), "/usr/sbin/%s", name);
+    expect_string(__wrap_get_binary_path, command, name);
+    will_return(__wrap_get_binary_path, strdup(path));
+    will_return(__wrap_get_binary_path, 0);
+}
+
+static void expect_no_hosts_deny(void) {
+    expect_string(__wrap_access, __name, "/etc/hosts.deny");
+    expect_value(__wrap_access, __type, F_OK);
+    will_return(__wrap_access, -1);
 }
 
 #define NEW_CHAIN "/usr/sbin/iptables -N wazuh-active-response"
@@ -237,8 +292,7 @@ static void test_enable_drop_failure_inserts_nothing(void **state) {
 
 static void test_enable_drop_check_lock_busy_inserts_nothing(void **state) {
     expect_iptables("iptables");
-    // Whether the chain drops is unknown while the xtables lock stays busy: no block is inserted, and the
-    // next method is not tried (the block's rules may be in place)
+    // Whether the chain drops is unknown while the xtables lock stays busy: no block is inserted
     expect_run_output(1, CHAIN_EXISTS);
     expect_run(4);
     expect_value(__wrap_sleep, seconds, 1);
@@ -250,56 +304,12 @@ static void test_enable_drop_check_lock_busy_inserts_nothing(void **state) {
     expect_value(__wrap_sleep, seconds, 4);
     expect_run(4);
 
-    assert_int_equal(try_iptables("10.0.0.1", ENABLE_COMMAND, 4, "block-ip"), FIREWALL_UNKNOWN_STATE);
+    assert_int_equal(try_iptables("10.0.0.1", ENABLE_COMMAND, 4, "block-ip"), FIREWALL_EXECUTION_FAILED);
 
     assert_int_equal(run_count, 6);
     for (int i = 1; i < run_count; i++) {
         assert_string_equal(runs[i], DROP("-C"));
     }
-}
-
-static void test_enable_new_chain_lock_busy_falls_through(void **state) {
-    expect_iptables("iptables");
-    // The chain was created just now: no rule could jump to it, so the busy lock hides no block of this address
-    // and the next method may block it
-    expect_run(0);
-    expect_run(1);
-    expect_run(0);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 1);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 2);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 3);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 4);
-    expect_run(4);
-    expect_run(1);
-    expect_run(0);
-
-    assert_int_equal(try_iptables("10.0.0.1", ENABLE_COMMAND, 4, "block-ip"), FIREWALL_EXECUTION_FAILED);
-
-    assert_int_equal(run_count, 10);
-    assert_string_equal(runs[8], BLOCK("-C", "FORWARD"));
-    assert_string_equal(runs[9], BLOCK("-I", "FORWARD"));
-}
-
-static void test_enable_new_chain_drop_check_busy_falls_through(void **state) {
-    expect_iptables("iptables");
-    expect_run(0);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 1);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 2);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 3);
-    expect_run(4);
-    expect_value(__wrap_sleep, seconds, 4);
-    expect_run(4);
-
-    assert_int_equal(try_iptables("10.0.0.1", ENABLE_COMMAND, 4, "block-ip"), FIREWALL_EXECUTION_FAILED);
-
-    assert_int_equal(run_count, 6);
 }
 
 static void test_enable_check_not_run_inserts_nothing(void **state) {
@@ -320,8 +330,8 @@ static void test_enable_check_not_run_inserts_nothing(void **state) {
 
 static void test_enable_check_lock_busy_inserts_nothing(void **state) {
     expect_iptables("iptables");
-    // The INPUT check keeps meeting the xtables lock; FORWARD has the rule. The rule may be in INPUT too
-    // (applied again with a saved rule set): the next method is not tried, its entry would outlive the block
+    // The INPUT check keeps meeting the xtables lock; FORWARD has the rule. Nothing is inserted that could
+    // duplicate a rule there; the method fails, and its reversal removes whatever of it is there
     expect_run_output(1, CHAIN_EXISTS);
     expect_run(0);
     expect_run(4);
@@ -335,7 +345,7 @@ static void test_enable_check_lock_busy_inserts_nothing(void **state) {
     expect_run(4);
     expect_run(0);
 
-    assert_int_equal(try_iptables("10.0.0.1", ENABLE_COMMAND, 4, "block-ip"), FIREWALL_UNKNOWN_STATE);
+    assert_int_equal(try_iptables("10.0.0.1", ENABLE_COMMAND, 4, "block-ip"), FIREWALL_EXECUTION_FAILED);
 
     assert_int_equal(run_count, 8);
     assert_string_equal(runs[6], BLOCK("-C", "INPUT"));
@@ -479,7 +489,7 @@ static char *main_argv[] = {"block-ip", NULL};
 
 /* main() gets a message of wazuh-execd (an enable sends key as the address's key), and firewalld is not
  * installed. A timeout below zero is sent as a string. */
-static void expect_main_action(int action, const char *srcip, const char *type, int timeout, const char *key) {
+static void expect_message(int action, const char *srcip, const char *type, int timeout, const char *key) {
     cJSON *input = cJSON_CreateObject();
 
     if (type) {
@@ -499,9 +509,17 @@ static void expect_main_action(int action, const char *srcip, const char *type, 
         expect_string(__wrap_send_keys_and_check_message, keys[0], key);
         will_return(__wrap_send_keys_and_check_message, CONTINUE_COMMAND);
     }
-    expect_string(__wrap_get_binary_path, command, "firewall-cmd");
-    will_return(__wrap_get_binary_path, NULL);
-    will_return(__wrap_get_binary_path, -1);
+}
+
+static void expect_main_action(int action, const char *srcip, const char *type, int timeout, const char *key) {
+    expect_message(action, srcip, type, timeout, key);
+    // A timed block looks for firewalld's rule before adding it, to know whether it was there already
+    bool timed = type && strcmp(type, "stateful") == 0 && timeout > 0;
+    for (int i = 0; i < (timed && action == ENABLE_COMMAND ? 2 : 1); i++) {
+        expect_string(__wrap_get_binary_path, command, "firewall-cmd");
+        will_return(__wrap_get_binary_path, NULL);
+        will_return(__wrap_get_binary_path, -1);
+    }
 }
 
 static void expect_main(const char *srcip, const char *type, int timeout, const char *key) {
@@ -520,6 +538,7 @@ static void test_main_stateless_block_as_before(void **state) {
     assert_int_equal(run_count, 2);
     assert_string_equal(runs[0], "/usr/sbin/iptables -I INPUT -s 10.0.0.1 -j DROP");
     assert_string_equal(runs[1], "/usr/sbin/iptables -I FORWARD -s 10.0.0.1 -j DROP");
+    assert_string_equal(read_record(), "");
 }
 
 static void test_main_stateful_without_timeout_as_before(void **state) {
@@ -552,6 +571,14 @@ static void test_main_timed_block_canonical_address(void **state) {
     assert_int_equal(run_count, 6);
     assert_string_equal(runs[3], "/usr/sbin/ip6tables -I INPUT -s 2001:db8::1 -j wazuh-active-response");
     assert_string_equal(runs[5], "/usr/sbin/ip6tables -I FORWARD -s 2001:db8::1 -j wazuh-active-response");
+
+    // Recorded under the canonical address: iptables applied it, and owns its rules
+    FILE *fp = fopen("active-response/block-ip/2001:db8::1", "r");
+    assert_non_null(fp);
+    char line[64] = "";
+    assert_non_null(fgets(line, sizeof(line), fp));
+    fclose(fp);
+    assert_string_equal(line, "iptables 1\n");
 }
 
 static void test_main_untimed_block_keeps_spelling(void **state) {
@@ -593,7 +620,8 @@ static void test_main_timeout_not_a_number_as_before(void **state) {
 }
 
 static void test_main_timed_unblock_same_rule(void **state) {
-    // The reversal wazuh-execd stored, in another spelling: the rule the block added is the one removed
+    // The reversal wazuh-execd stored, in another spelling, of a block with no record (an earlier version):
+    // the methods are tried as before, and the rule the block added is the one removed
     expect_main_action(DISABLE_COMMAND, "2001:0db8:0:0:0:0:0:1", "stateful", 600, NULL);
     expect_iptables("ip6tables");
     expect_run(0);
@@ -606,10 +634,9 @@ static void test_main_timed_unblock_same_rule(void **state) {
     assert_string_equal(runs[1], "/usr/sbin/ip6tables -D FORWARD -s 2001:db8::1 -j wazuh-active-response");
 }
 
-static void test_main_lock_busy_tries_no_other_method(void **state) {
-    // Applied again after a reboot with a saved rule set, while the xtables lock stays taken: the rules may be
-    // in place, and the reversal stops at iptables. hosts.deny and route are not tried: an access() or a run
-    // of theirs has no expectation queued and fails the test.
+static void test_main_lock_busy_falls_back_and_records(void **state) {
+    // The xtables lock stays taken: iptables may hold the block on INPUT, and route blocks it too. Both are
+    // recorded, for the reversal to remove what is there of each.
     expect_main("10.0.0.1", "stateful", 600, "10.0.0.1");
     expect_iptables("iptables");
     expect_run_output(1, CHAIN_EXISTS);
@@ -624,10 +651,169 @@ static void test_main_lock_busy_tries_no_other_method(void **state) {
     expect_value(__wrap_sleep, seconds, 4);
     expect_run(4);
     expect_run(0);
+    expect_no_hosts_deny();
+    expect_no_hosts_deny();
+    expect_binary("route");
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 9);
+    assert_string_equal(runs[8], "/usr/sbin/route add 10.0.0.1 reject");
+    assert_string_equal(read_record(), "iptables 1\nroute 1\n");
+}
+
+static void test_main_timed_block_applied_again_keeps_record(void **state) {
+    // Applied again after a reboot: a method recorded before keeps whether the block owns its rule
+    write_record("hostsdeny 0\n");
+    expect_main("10.0.0.1", "stateful", 600, "10.0.0.1");
+    expect_iptables("iptables");
+    expect_run_output(1, CHAIN_EXISTS);
+    expect_run(0);
+    expect_run(1);
+    expect_run(0);
+    expect_run(1);
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_string_equal(read_record(), "hostsdeny 0\niptables 1\n");
+}
+
+static void test_main_timed_block_own_rule_stays_owned(void **state) {
+    // Applied again while firewalld still has the rule the block added: it is still the block's, for the
+    // reversal to remove it
+    write_record("firewalld 1\n");
+    expect_message(ENABLE_COMMAND, "10.0.0.1", "stateful", 600, "10.0.0.1");
+    expect_binary("firewall-cmd");
+    expect_run(0);
+    expect_binary("firewall-cmd");
+    expect_binary("systemctl");
+    expect_run_output(0, "active\n");
+    will_return(__wrap_acquire_ar_lock, 0);
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_string_equal(runs[0],
+                        "/usr/sbin/firewall-cmd --query-rich-rule rule family=ipv4 source address=10.0.0.1 drop");
+    assert_string_equal(runs[2], "/usr/sbin/firewall-cmd --add-rich-rule rule family=ipv4 source address=10.0.0.1 drop");
+    assert_string_equal(read_record(), "firewalld 1\n");
+}
+
+static void test_main_timed_block_firewalld_rule_there_not_owned(void **state) {
+    // firewalld had the rule before the block (a block without timeout of the address): recorded as not the
+    // block's, so its reversal leaves it
+    expect_message(ENABLE_COMMAND, "10.0.0.1", "stateful", 600, "10.0.0.1");
+    expect_binary("firewall-cmd");
+    expect_run(0);
+    expect_binary("firewall-cmd");
+    expect_binary("systemctl");
+    expect_run_output(0, "active\n");
+    will_return(__wrap_acquire_ar_lock, 0);
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_string_equal(read_record(), "firewalld 0\n");
+}
+
+static void test_main_timed_unblock_removes_recorded(void **state) {
+    // Only the recorded methods are run: no firewalld lookup, no hosts.deny
+    write_record("iptables 1\nroute 1\n");
+    expect_message(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+    expect_iptables("iptables");
+    expect_run(0);
+    expect_run(0);
+    expect_run(1);
+    expect_binary("route");
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 4);
+    assert_string_equal(runs[0], BLOCK("-C", "INPUT"));
+    assert_string_equal(runs[1], BLOCK("-D", "INPUT"));
+    assert_string_equal(runs[2], BLOCK("-C", "FORWARD"));
+    assert_string_equal(runs[3], "/usr/sbin/route del 10.0.0.1 reject");
+    assert_string_equal(read_record(), "");
+}
+
+static void test_main_timed_unblock_rule_gone_tries_no_other_method(void **state) {
+    // Its rules are gone (a reboot without a saved rule set): done, and hosts.deny and route are not touched,
+    // an identical entry there is not the block's. An access() or a run of theirs has no expectation queued.
+    write_record("iptables 1\n");
+    expect_message(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+    expect_iptables("iptables");
+    expect_run(1);
+    expect_run(2);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 2);
+    assert_string_equal(read_record(), "");
+}
+
+static void test_main_timed_unblock_lock_busy_keeps_record(void **state) {
+    // Whether the rule is there is unknown: the reversal fails, for wazuh-execd to try it again
+    write_record("iptables 1\nroute 1\n");
+    expect_message(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+    expect_iptables("iptables");
+    expect_run(4);
+    expect_value(__wrap_sleep, seconds, 1);
+    expect_run(4);
+    expect_value(__wrap_sleep, seconds, 2);
+    expect_run(4);
+    expect_value(__wrap_sleep, seconds, 3);
+    expect_run(4);
+    expect_value(__wrap_sleep, seconds, 4);
+    expect_run(4);
+    expect_run(1);
+    expect_binary("route");
+    expect_run(0);
 
     assert_int_equal(block_ip_unix_main(1, main_argv), OS_INVALID);
 
-    assert_int_equal(run_count, 8);
+    // Only what is left
+    assert_string_equal(read_record(), "iptables 1\n");
+}
+
+static void test_main_timed_unblock_delete_fails_keeps_record(void **state) {
+    write_record("iptables 1\n");
+    expect_message(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+    expect_iptables("iptables");
+    expect_run(0);
+    expect_run(1);
+    expect_run(1);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_INVALID);
+
+    assert_string_equal(read_record(), "iptables 1\n");
+}
+
+static void test_main_timed_unblock_leaves_rule_there_before(void **state) {
+    // hosts.deny had the line before the block (an administrator's, or a block without timeout): left in place
+    write_record("hostsdeny 0\n");
+    expect_message(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 0);
+    assert_string_equal(read_record(), "");
+}
+
+static void test_main_timed_unblock_empty_record_as_before(void **state) {
+    // A record with nothing readable says nothing: the methods are tried in order
+    write_record("garbage\n");
+    expect_main_action(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+    expect_iptables("iptables");
+    expect_run(0);
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 2);
+    assert_string_equal(runs[0], BLOCK("-D", "INPUT"));
 }
 
 static void test_try_iptables_untimed_unblock(void **state) {
@@ -652,8 +838,6 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_enable_restores_flushed_drop, setup, teardown),
         cmocka_unit_test_setup_teardown(test_enable_drop_failure_inserts_nothing, setup, teardown),
         cmocka_unit_test_setup_teardown(test_enable_drop_check_lock_busy_inserts_nothing, setup, teardown),
-        cmocka_unit_test_setup_teardown(test_enable_new_chain_lock_busy_falls_through, setup, teardown),
-        cmocka_unit_test_setup_teardown(test_enable_new_chain_drop_check_busy_falls_through, setup, teardown),
         cmocka_unit_test_setup_teardown(test_enable_check_not_run_inserts_nothing, setup, teardown),
         cmocka_unit_test_setup_teardown(test_enable_check_lock_busy_inserts_nothing, setup, teardown),
         cmocka_unit_test_setup_teardown(test_enable_insert_fails, setup, teardown),
@@ -673,7 +857,16 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_main_timeout_not_a_number_as_before, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_timed_unblock_same_rule, setup, teardown),
         cmocka_unit_test_setup_teardown(test_try_iptables_untimed_unblock, setup, teardown),
-        cmocka_unit_test_setup_teardown(test_main_lock_busy_tries_no_other_method, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_lock_busy_falls_back_and_records, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_block_applied_again_keeps_record, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_block_own_rule_stays_owned, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_block_firewalld_rule_there_not_owned, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_removes_recorded, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_rule_gone_tries_no_other_method, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_lock_busy_keeps_record, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_delete_fails_keeps_record, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_leaves_rule_there_before, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_empty_record_as_before, setup, teardown),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

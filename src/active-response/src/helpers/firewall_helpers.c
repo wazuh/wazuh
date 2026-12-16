@@ -198,8 +198,6 @@ const char* firewall_result_to_string(firewall_result_t result) {
             return "EXECUTION_FAILED";
         case FIREWALL_INVALID_STATE:
             return "INVALID_STATE";
-        case FIREWALL_UNKNOWN_STATE:
-            return "UNKNOWN_STATE";
         default:
             return "UNKNOWN";
     }
@@ -259,14 +257,6 @@ int execute_firewall_chain(
                 log_firewall_action(argv0, LOG_LEVEL_WARNING, methods[i].name, "invalid_state",
                                   "Service or firewall in invalid state - trying next");
                 break;
-
-            case FIREWALL_UNKNOWN_STATE:
-                /* The method may already hold the address (a block applied again): the reversal stops at it,
-                 * so an entry of the next method would never be removed */
-                log_firewall_action(argv0, LOG_LEVEL_WARNING, methods[i].name, "unknown_state",
-                                  "Could not tell whether the method already holds the address - not trying next");
-                write_debug_file(argv0, "Ended");
-                return OS_INVALID;
         }
     }
 

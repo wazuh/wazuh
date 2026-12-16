@@ -133,6 +133,7 @@ typedef struct _timeout_data {
     bool other_boot;    /* Resumed from a file written before the last reboot, which may have undone it */
     bool applying;      /* Its executable got `continue` and has not exited yet */
     bool reverting;     /* Timed out: its executable is reverting it, and the entry leaves the list once it exits */
+    int failed_reversals; /* Reversals whose executable reported failure; tried again until EXECD_REVERT_ATTEMPTS */
 } timeout_data;
 
 /* Repeated offender entry */
@@ -154,6 +155,12 @@ void FreeTimeoutList();
 #define EXEC_PENDING_SAVE_ERROR "Could not save the pending active responses to '%s': %s. They will not be reverted if the agent stops uncleanly."
 #define EXEC_SHUTDOWN_KEEP      "Shutdown received. Keeping %d pending responses applied until their timeout (revert_on_stop is disabled)."
 #define EXEC_PENDING_RESUMED    "Resuming %d pending responses from the previous run."
+/* A reversal that fails is tried again after these delays (seconds), then given up */
+#define EXECD_REVERT_ATTEMPTS 4
+#define EXECD_REVERT_RETRY_DELAYS {60, 300, 900}
+#define EXEC_REVERT_RETRY "Could not revert active response '%s' (attempt %d of %d): it will be tried again."
+#define EXEC_REVERT_GIVE_UP                                                                                    \
+    "Could not revert active response '%s' after %d attempts: giving up, it may still be applied (%s)."
 #define EXEC_PENDING_REVERT_ALL "Reverting %d pending responses from the previous run, since active response is disabled."
 #define EXEC_PENDING_LOAD_ERROR "The pending active responses database '%s' is unusable: %s. The reversals it held are lost; the file is kept as '%s'."
 #define EXEC_PENDING_LOAD_DROP  "The pending active responses database '%s' is unusable: %s. The reversals it held are lost; the file could not be set aside, so it was removed."
