@@ -353,8 +353,8 @@ int wm_task_manager_read_json(const cJSON *section, wmodule *module) {
         { XML_MAX_TASKS_PER_POLL, &data->max_tasks_per_poll },
     };
 
-    /* The schema gives these a minimum but no maximum, and cJSON saturates valueint at INT_MAX, so
-     * the range is checked on valuedouble: a value the module cannot hold is refused (the module
+    /* The schema bounds these to 0..INT_MAX; a document that did not go through it is still judged
+     * here. cJSON saturates valueint at INT_MAX, so the range is checked on valuedouble: a value the module cannot hold is refused (the module
      * keeps its default) rather than silently clamped, and the 1 makes `-t` fail on it. */
     for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
         const cJSON *item = cJSON_GetObjectItem(section, settings[i].key);

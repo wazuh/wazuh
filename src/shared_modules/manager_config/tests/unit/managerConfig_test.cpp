@@ -648,6 +648,49 @@ TEST(Xml, RejectsRawAmpersandSecondRootLegacyCommentAndWrongRoot)
     EXPECT_NE(parseKo("").message.find("invalid XML"), std::string::npos) << "an empty file has no root";
 }
 
+TEST(Xml, RejectsTextOutsideTheRootAndCharactersOutsideTheXmlSet)
+{
+    const std::string conf = "<wazuh_config><cluster><name>n</name></cluster></wazuh_config>";
+    for (const auto& document : {"stray\n" + conf, conf + "\nstray", conf + "<![CDATA[stray]]>"})
+    {
+        const auto error = parseKo(document);
+        EXPECT_NE(error.message.find("invalid XML: text outside the <wazuh_config> root element"), std::string::npos)
+            << document << ": " << error.what();
+    }
+    EXPECT_NE(parseKo("\n\n" + conf + "\nstray").message.find("line 4"), std::string::npos);
+
+    const auto named = [](const std::string& value)
+    {
+        return "<wazuh_config><cluster><name>" + value + "</name></cluster></wazuh_config>";
+    };
+    for (const char* reference : {"&#0;", "&#x0;", "&#1;", "&#x1F;", "&#11;", "&#xD800;", "&#xFFFE;", "&#x110000;"})
+    {
+        const auto error = parseKo(named(std::string {"a"} + reference + "b"));
+        EXPECT_NE(error.message.find("invalid XML: the character reference '" + std::string {reference} + "'"),
+                  std::string::npos)
+            << reference << ": " << error.what();
+    }
+    EXPECT_NE(parseKo("<wazuh_config><cluster name=\"a&#0;b\"/></wazuh_config>").message.find("character reference"),
+              std::string::npos)
+        << "a reference in an attribute value is judged too";
+    EXPECT_NE(parseKo(named(std::string {"a\x01"} + "b")).message.find("invalid XML: the control character 1"),
+              std::string::npos);
+    // A raw NUL ends the text for the XML parser itself, which then misses the closing tags.
+    EXPECT_EQ(parseKo(named(std::string("a\0b", 3))).message.rfind("invalid XML: ", 0), 0u);
+}
+
+TEST(Xml, AcceptsWhatSurroundsTheRootLegally)
+{
+    // A byte order mark, the declaration, comments and white space around the root; a '>' inside an
+    // attribute value of a tag; tab, line feed and carriage return as references.
+    const std::string body =
+        "<cluster><name>a&#9;b&#10;c&#13;d&#x20;e</name><key>0123456789abcdef0123456789abcdef</key>"
+        "</cluster><indexer><hosts><host>https://127.0.0.1:9200</host></hosts></indexer>";
+    const auto doc = parseOk("\xEF\xBB\xBF<?xml version=\"1.0\"?>\n<!-- before -->\n<wazuh_config>" + body +
+                             "</wazuh_config>\n<!-- after > -->\n\t \r\n");
+    EXPECT_STREQ(json(doc.sectionJson("cluster"))["name"].GetString(), "a\tb\nc\rd e");
+}
+
 TEST(Xml, EveryDocumentLevelRejectionIsMarkedAsInvalidXml)
 {
     // A document-level rejection has no JSON pointer, so the "invalid XML" prefix is the only thing that
@@ -707,6 +750,16 @@ TEST(Semantics, CertificateWithoutKeyAndPortCollisionsAndDotSegments)
 {
     EXPECT_EQ(parseKo(wrap("<remote><https><certificate>a.pem</certificate><key></key></https></remote>")).pointer,
               "/remote/https/key");
+    // An empty half is refused by the schema, alone or beside an empty partner: it would replace the
+    // default path with "" and leave the listener without a pair.
+    for (const char* section : {"<remote><https><key></key></https></remote>",
+                                "<remote><https><certificate></certificate></https></remote>",
+                                "<remote><https><certificate></certificate><key></key></https></remote>",
+                                "<auth><ssl_manager_key></ssl_manager_key></auth>",
+                                "<auth><ssl_manager_cert></ssl_manager_cert></auth>"})
+    {
+        EXPECT_NE(parseKo(wrap(section)).message.find("'minLength'"), std::string::npos) << section;
+    }
     EXPECT_EQ(
         parseKo(wrap("<remote><legacy><port>1515</port></legacy></remote><auth><port>1515</port></auth>")).pointer,
         "/auth/port");

@@ -379,7 +379,8 @@ Path to the TLS private key (PEM) matching `certificate`.
   service user.
 - **Note:** `certificate` and `key` must be set together or not at all: setting only one is
   rejected (`certificate and key must be set together`), so a custom certificate cannot silently
-  pair with the default key.
+  pair with the default key. An empty element (`<key></key>`) is refused as well, alone or beside
+  an empty partner (`does not satisfy 'minLength'`): leave the element out to keep the default.
 
 ### https.ca
 
