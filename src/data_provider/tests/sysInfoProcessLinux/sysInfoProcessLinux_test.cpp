@@ -80,3 +80,23 @@ TEST_F(SysInfoProcessLinuxTest, TruncatedCommShorterArgvUsesComm)
 {
     EXPECT_EQ("wazuh-logcollec", linuxProcessName("wazuh-logcollec", "/var/ossec/bin/wazuh"));
 }
+
+TEST_F(SysInfoProcessLinuxTest, ReexecThroughProcSelfExeUsesArgv)
+{
+    EXPECT_EQ("dockerd", linuxProcessName("exe", "/usr/bin/dockerd"));
+}
+
+TEST_F(SysInfoProcessLinuxTest, ExecOfFdUsesArgv)
+{
+    EXPECT_EQ("sleep", linuxProcessName("3", "/usr/bin/sleep"));
+}
+
+TEST_F(SysInfoProcessLinuxTest, ExecOfFdWithoutArgvUsesComm)
+{
+    EXPECT_EQ("3", linuxProcessName("3", ""));
+}
+
+TEST_F(SysInfoProcessLinuxTest, CommStartingWithDigitsUsesComm)
+{
+    EXPECT_EQ("7z", linuxProcessName("7z", "/usr/bin/bash"));
+}
