@@ -185,7 +185,8 @@ connects its socket to a single peer. With `<ports all="yes">` in the
 the agent sets, every socket is reported except TCP sockets in `TIME_WAIT`,
 which remain for 60 seconds after a connection closes. Sockets with the same
 address, port and inode, such as connections a listener has not accepted yet,
-are reported once.
+are reported once, as the first of them in the kernel's socket table, so the
+one reported can change between scans.
 
 A container is inventoried on the `interval` below, and as soon as the Container
 Instances module reports it added, changed or removed.
@@ -276,12 +277,17 @@ DNS forwarder that sends each query from a random port it binds has its
 container's ports re-read about every 2 seconds while it forwards queries. A
 container on the host network shares the host's sockets and has no ports of its
 own, so its refresh reads nothing. A socket that a process outside the
-container opens in the container's network namespace is read at the `interval`.
+container opens in the container's network namespace, or a listener that one
+closes (such as `ss -K` on the host), is read at the `interval`, and so is a
+bound UDP socket that connects to a single peer or disconnects from it.
 
 Changes made before a container is watched, as it starts or while the agent
 starts, are read by its first scan: the start-up scan, or the first `interval`
 when `scan_on_start` is off. A transaction still running then is completed by
-the next `interval` pass.
+the next `interval` pass. A service that an init system inside the container
+starts in a cgroup of its own, such as a systemd unit, is watched once the
+Container Instances module reports that cgroup; what it changes before then is
+read at the `interval`.
 
 Images without a package manager, which list their packages under
 `/var/lib/dpkg/status.d`, are inventoried but not watched: nothing inside such a

@@ -85,8 +85,9 @@ void SetReportAllContainerSockets(bool all);
 /// @brief Keep the first row of each key syscollector stores port rows under
 /// (inode, transport, source address and port). A socket without a file, such
 /// as a connection a listener has not accepted yet or is still closing, has
-/// inode 0 and the listener's address, so several share one key and would
-/// otherwise be reported as modified on every walk. Exposed for unit testing.
+/// inode 0, so the connections to one local address and port share one key and
+/// would otherwise be reported as modified on every walk. The first row of a
+/// key, in /proc/net order, is the one kept. Exposed for unit testing.
 void DropDuplicateKeys(std::vector<PortBaselineRow>& rows);
 
 /// @brief The lower bound of an ip_local_port_range value ("32768\t60999"), or
