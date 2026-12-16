@@ -196,8 +196,8 @@ Run this command from the manager:
 - `-a`/`--agents 001` specifies the agent to upgrade.
 - `-r`/`--repository example.com/repo/` names the WPK repository, as host and path; `https://` is
   prepended unless the value already names a scheme (`http://` with `--http`). If omitted,
-  `task-manager.wpk_repository` is used, or else `packages.wazuh.com/<major>.x/wpk/` for the target
-  version. The manager accepts only that same repository here: to use your own, set
-  `task-manager.wpk_repository` in the manager's configuration, an upgrade naming another one is
-  refused.
+  `task-manager.wpk_repository` is used, or else `packages.wazuh.com/production/<major>.x/wpk/`
+  for the target version (`packages.wazuh.com/4.x/wpk/` for 4.x). The manager accepts only that
+  same repository here: to use your own, set `task-manager.wpk_repository` in the manager's
+  configuration, an upgrade naming another one is refused.
 - The target version defaults to the manager's own version; choose another with `-v`.
