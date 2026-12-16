@@ -67,7 +67,9 @@ non-empty object of operators: `AND`, `OR` and `NOT` hold one rule or a non-empt
 When the operand of `AND`, `OR` or `NOT` is an object of several functions, each function is a clause of
 its own: `{"NOT": {"MATCH": a, "FIND": b}}` is evaluated as `{"NOT": [{"MATCH": a}, {"FIND": b}]}` and
 excludes only a context that matches both `a` and `b`, and `{"AND": {"MATCH": a, "FIND": b}}` needs both.
-An empty operator, which a rule carried over from an earlier database can still hold, never matches.
+An object of several functions that is the rule itself or an element of a list is one clause, which
+matches if any of its functions matches. An empty operator, which a rule carried over from an earlier
+database can still hold, never matches.
 
 Linking a role a user already has, or a policy a role already has, fails with `4017` or `4011` whether
 or not `position` is given: a link is never moved by linking it again. To reorder, unlink it and link it
