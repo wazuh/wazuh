@@ -698,10 +698,31 @@ TEST(Xml, AcceptsWhatSurroundsTheRootLegally)
     for (const char* doctype : {"<!DOCTYPE wazuh_config [ <!ENTITY a \"]>\"> ]>",
                                 "<!DOCTYPE wazuh_config [ <!ENTITY a ']>'> ]>",
                                 "<!DOCTYPE wazuh_config [ <!-- ] > --> ]>",
+                                "<!DOCTYPE wazuh_config [ <!-- it's --> <?pi ]> \" ?> ]>",
                                 "<!DOCTYPE wazuh_config [ <!ENTITY a \"b\"> <!-- c --> ]>",
                                 "<!DOCTYPE wazuh_config>"})
     {
         parseOk(std::string {doctype} + "\n<wazuh_config>" + body + "</wazuh_config>");
+    }
+}
+
+TEST(Xml, ADoctypeDoesNotHideWhatFollowsIt)
+{
+    // A quote in a processing instruction or in a comment of the internal subset opens no literal: the
+    // rest of the file is still judged.
+    for (const char* doctype : {"<!DOCTYPE wazuh_config [ <?pi it's ?> ]>",
+                                "<!DOCTYPE wazuh_config [ <!-- it's --> ]>",
+                                "<!DOCTYPE wazuh_config [ <!ENTITY a \"]>\"> ]>"})
+    {
+        const std::string head = std::string {doctype} + "\n<wazuh_config><cluster><name>";
+        EXPECT_NE(parseKo(head + "la&#0;b</name></cluster></wazuh_config>").message.find("character reference"),
+                  std::string::npos)
+            << doctype;
+        EXPECT_NE(parseKo(head + "a</name></cluster></wazuh_config>\nstray").message.find("text outside"),
+                  std::string::npos)
+            << doctype;
+        EXPECT_NE(parseKo(head + "a & b</name></cluster></wazuh_config>").message.find("raw '&'"), std::string::npos)
+            << doctype;
     }
 }
 

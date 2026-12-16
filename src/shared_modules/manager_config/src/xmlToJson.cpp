@@ -176,20 +176,23 @@ namespace manager_config::detail
                     if (startsWith("<!DOCTYPE"))
                     {
                         // Ends at the first '>' outside the internal subset; a ']' or a '>' inside a quoted
-                        // literal or a comment of the subset is content, not structure.
+                        // literal, a comment or a processing instruction of the subset is content, not
+                        // structure, and so is a quote inside the last two. A construct left open is not
+                        // skipped: the scan goes on, so the rest of the file is still judged.
                         int bracket = 0;
                         std::size_t j = i;
                         for (; j < n; ++j)
                         {
-                            if (t[j] == '"' || t[j] == '\'')
+                            const bool comment = t.compare(j, 4, "<!--") == 0;
+                            if (comment || t.compare(j, 2, "<?") == 0)
+                            {
+                                const auto close = t.find(comment ? "-->" : "?>", j + (comment ? 4 : 2));
+                                j = (close == std::string_view::npos) ? j : close + (comment ? 2 : 1);
+                            }
+                            else if (t[j] == '"' || t[j] == '\'')
                             {
                                 const auto close = t.find(t[j], j + 1);
-                                j = (close == std::string_view::npos) ? n : close;
-                            }
-                            else if (t.compare(j, 4, "<!--") == 0)
-                            {
-                                const auto close = t.find("-->", j + 4);
-                                j = (close == std::string_view::npos) ? n : close + 2;
+                                j = (close == std::string_view::npos) ? j : close;
                             }
                             else if (t[j] == '[')
                             {
