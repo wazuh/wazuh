@@ -17,6 +17,43 @@
 
 namespace
 {
+    /// Builds the evaluator of one rule of a check or of the policy requirements, and the rule's text as it is
+    /// stored. A rule that cannot be evaluated is kept, as a rule that is never resolved: leaving it out would
+    /// evaluate its condition over the other rules only, and could pass a check that was never fully evaluated.
+    std::unique_ptr<IRuleEvaluator> BuildRuleEvaluator(const nlohmann::json& rule,
+                                                       std::string& ruleText,
+                                                       const int commandsTimeout,
+                                                       const bool commandsEnabled,
+                                                       const std::string& owner,
+                                                       const std::filesystem::path& filename)
+    {
+        std::unique_ptr<IRuleEvaluator> evaluator;
+
+        if (rule.is_string())
+        {
+            ruleText = rule.get<std::string>();
+            evaluator = RuleEvaluatorFactory::CreateEvaluator(ruleText, commandsTimeout, commandsEnabled);
+        }
+        else
+        {
+            ruleText = rule.dump();
+            PolicyEvaluationContext ctx;
+            ctx.rule = ruleText;
+            ctx.source = ruleText;
+            evaluator = std::make_unique<UnresolvableRuleEvaluator>(std::move(ctx), "Rule " + ruleText + " is not a string");
+        }
+
+        if (dynamic_cast<const UnresolvableRuleEvaluator*>(evaluator.get()) != nullptr)
+        {
+            LoggingHelper::getInstance().log(LOG_ERROR,
+                                             "Failed to parse rule of " + owner + " in policy file '" + filename.string() +
+                                             "': " + evaluator->GetUnresolvedReason() +
+                                             ". It is kept, and reported as not evaluable.");
+        }
+
+        return evaluator;
+    }
+
     void ValidateConditionString(const std::string& value)
     {
         if (!(value == "any" || value == "none" || value == "all"))
@@ -199,22 +236,10 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
             {
                 for (const auto& rule : requirementsNode["rules"])
                 {
-                    if (rule.is_string())
-                    {
-                        const auto ruleString = rule.get<std::string>();
-                        auto ruleEvaluator =
-                            RuleEvaluatorFactory::CreateEvaluator(ruleString, m_commandsTimeout, m_commandsEnabled);
-
-                        if (ruleEvaluator)
-                        {
-                            requirements.rules.push_back(std::move(ruleEvaluator));
-                            requirementsOutput["rules"].push_back(ruleString);
-                        }
-                        else
-                        {
-                            LoggingHelper::getInstance().log(LOG_ERROR, "Failed to parse rule: " + ruleString);
-                        }
-                    }
+                    std::string ruleText;
+                    requirements.rules.push_back(BuildRuleEvaluator(
+                                                     rule, ruleText, m_commandsTimeout, m_commandsEnabled, "the requirements", m_filename));
+                    requirementsOutput["rules"].push_back(ruleText);
                 }
             }
 
@@ -305,42 +330,32 @@ std::unique_ptr<ISCAPolicy> PolicyParser::ParsePolicy(nlohmann::json& policiesAn
                     throw std::invalid_argument("Missing or invalid condition");
                 }
 
-                // Create a copy of the check node for output with valid rules only
-                nlohmann::json checkWithValidRules = checkNode;
-                checkWithValidRules["rules"] = nlohmann::json::array();
+                // Copy of the check node for output; its rules are rebuilt as stored, every rule included
+                nlohmann::json checkOutput = checkNode;
+                checkOutput["rules"] = nlohmann::json::array();
 
                 // Ensure the output JSON always has a string ID
-                checkWithValidRules["id"] = checkId;
+                checkOutput["id"] = checkId;
 
                 if (checkNode.contains("rules") && checkNode["rules"].is_array())
                 {
                     for (const auto& rule : checkNode["rules"])
                     {
-                        if (rule.is_string())
-                        {
-                            const std::string ruleStr = rule.get<std::string>();
-
-                            if (auto ruleEvaluator = RuleEvaluatorFactory::CreateEvaluator(ruleStr, m_commandsTimeout, m_commandsEnabled))
-                            {
-                                check.rules.push_back(std::move(ruleEvaluator));
-                                checkWithValidRules["rules"].push_back(ruleStr);
-                            }
-                            else
-                            {
-                                LoggingHelper::getInstance().log(LOG_ERROR, "Failed to parse rule: " + ruleStr);
-                            }
-                        }
+                        std::string ruleText;
+                        check.rules.push_back(BuildRuleEvaluator(
+                                                  rule, ruleText, m_commandsTimeout, m_commandsEnabled, "check '" + checkId + "'", m_filename));
+                        checkOutput["rules"].push_back(ruleText);
                     }
                 }
 
                 LoggingHelper::getInstance().log(LOG_DEBUG, "Check " + checkId + " parsed.");
 
-                ValidateComplianceKeys(checkWithValidRules, checkId);
+                ValidateComplianceKeys(checkOutput, checkId);
 
                 checks.push_back(std::move(check));
                 loadedCheckIds.emplace(checkId, policyId);
-                checkWithValidRules["policy_id"] = policyId;
-                policiesAndChecks["checks"].push_back(checkWithValidRules);
+                checkOutput["policy_id"] = policyId;
+                policiesAndChecks["checks"].push_back(checkOutput);
             }
             catch (const std::exception& e)
             {

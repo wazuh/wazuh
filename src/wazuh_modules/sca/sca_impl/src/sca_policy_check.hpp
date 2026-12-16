@@ -221,6 +221,33 @@ class RegistryRuleEvaluator : public RuleEvaluator
         bool m_lastKeyExists = false;
 };
 
+/// @brief Stands for a rule no evaluator can be built for: a malformed rule, or a rule of a type
+///        that cannot be evaluated on this platform, such as a registry rule outside Windows.
+/// @details It is always Invalid, with the reason it cannot be built, so the check that holds it is
+///          not applicable unless its other rules settle the result on their own. Leaving the rule out
+///          instead would evaluate the check over its other rules only, which can pass a check whose
+///          condition was never fully evaluated.
+class UnresolvableRuleEvaluator : public IRuleEvaluator
+{
+    public:
+        /// @brief Constructor
+        /// @param ctx Evaluation context; its source is the rule as written in the policy
+        /// @param reason Why no evaluator can be built for the rule
+        UnresolvableRuleEvaluator(PolicyEvaluationContext ctx, std::string reason);
+
+        /// @copydoc IRuleEvaluator::Evaluate
+        /// @details Always Invalid, also for a negated rule: what cannot be evaluated cannot be negated.
+        RuleResult Evaluate() override;
+
+        const PolicyEvaluationContext& GetContext() const override;
+
+        std::string GetUnresolvedReason() const override;
+
+    private:
+        PolicyEvaluationContext m_ctx = {};
+        std::string m_reason;
+};
+
 namespace sca::win
 {
     /// @brief Expands Win32 environment variables (e.g. "%PROGRAMFILES%\\foo")
@@ -232,6 +259,9 @@ namespace sca::win
 class RuleEvaluatorFactory
 {
     public:
+        /// @brief Builds the evaluator of a rule.
+        /// @return The rule's evaluator, or an UnresolvableRuleEvaluator if the rule is malformed or its
+        ///         type cannot be evaluated on this platform. Never null.
         static std::unique_ptr<IRuleEvaluator>
         CreateEvaluator(const std::string& input,
                         const int commandsTimeout,
