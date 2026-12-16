@@ -310,6 +310,29 @@ void test_Read_Syscheck_Config_invalid_diff_limit(void **state)
     assert_string_equal(syscheck.nodiff[0], "/etc/secret.conf");
 }
 
+void test_Read_Syscheck_Config_recursion_level_above_limit(void **state)
+{
+    (void) state;
+    directory_t *dir;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_string(__wrap__mwarn, formatted_msg, "Recursion level '400' exceeding limit. Setting 100.");
+
+    // syscheck.default_max_depth, read before the configuration
+    syscheck.max_depth = 100;
+
+    assert_int_equal(Read_Syscheck_Config("test_syscheck_recursion_level.conf"), 0);
+
+    dir = OSList_GetFirstNode(syscheck.directories)->data;
+    assert_int_equal(dir->recursion_level, 100);
+}
+
 void test_Read_Syscheck_Config_diff_nodiff_mixed(void **state)
 {
     (void) state;
@@ -1024,6 +1047,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_unparsed, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_invalid_diff_limit, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_diff_nodiff_mixed, setup_read_config, restart_syscheck),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_recursion_level_above_limit, setup_read_config, restart_syscheck),
 #ifdef TEST_WINAGENT
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_wildcards, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Test_Syscheck_registry_wildcards, setup_read_config, teardown_test_mode),
