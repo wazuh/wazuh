@@ -22,9 +22,9 @@
  * until the limiter says so" structural.
  *
  * The 429 body comes from the caller, not from here: /enroll answers in the nested
- * `{"error":{"code","message"}}` envelope and /cacerts in the flat `{"error":"..."}` one, and the
- * gate has no business choosing between them. It owns only `Retry-After`, which is not an envelope
- * question but the limiter's own refill time.
+ * `{"error":{"code","message"}}` envelope, /cacerts and /crl in the flat `{"error":"..."}` one, and
+ * the gate has no business choosing between them. It owns only `Retry-After`, which is not an
+ * envelope question but the limiter's own refill time.
  *
  * Accounting: a refused request is counted in the endpoint's own `remoted.<endpoint>.rate_limited`
  * counter (the WHY) and in `remoted.http.<endpoint>.responses.429` (the WHAT) -- so a 429 is visible
@@ -90,6 +90,7 @@ namespace remoted::endpoints::ratelimit
     remoted::http::EndpointRateLimiter::Settings buildEnrollSettings(const remoted_module_config_t& config);
 
     /// GET /cacerts' limiter settings, same resolution.
+    /// GET /crl's own limiter is built from these same settings.
     remoted::http::EndpointRateLimiter::Settings buildCacertsSettings(const remoted_module_config_t& config);
 
     /**
@@ -150,7 +151,8 @@ namespace remoted::endpoints::ratelimit
      * @param rejected    The endpoint's `remoted.<endpoint>.rate_limited` counter. May be null.
      * @param httpMetrics The endpoint's `remoted.http.<endpoint>.responses.*` family, so a 429
      *                    lands in the same place every other status of this route does. May be null.
-     * @param route       Route name for the throttled log line ("POST /enroll", "GET /cacerts").
+     * @param route       Route name for the throttled log line ("POST /enroll", "GET /cacerts",
+     *                    "GET /crl").
      */
     remoted::http::RouteHandler wrap(remoted::http::RouteHandler inner,
                                      std::shared_ptr<remoted::http::EndpointRateLimiter> limiter,

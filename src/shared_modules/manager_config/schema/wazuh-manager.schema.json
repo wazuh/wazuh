@@ -344,7 +344,7 @@
               "minimum": 0,
               "maximum": 100000,
               "default": 50,
-              "description": "Sustained GET /cacerts requests per second this manager serves, counted for the endpoint as a whole and not per agent. 0 disables the limit. Requests over it get 429. Short bursts are absorbed: the endpoint may serve twice this value back to back before the rate paces it."
+              "description": "Sustained requests per second this manager serves on GET /cacerts and, separately, on GET /crl, counted for each endpoint as a whole and not per agent: the two endpoints have independent budgets of this size. 0 disables the limit on both. Requests over it get 429. Short bursts are absorbed: each endpoint may serve twice this value back to back before the rate paces it."
             }
           }
         },

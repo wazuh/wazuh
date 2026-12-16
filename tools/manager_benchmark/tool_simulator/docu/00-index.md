@@ -27,6 +27,7 @@ contract the sender keeps; a requirement the sender does not meet is not kept he
 | [14-scan-vd.md](14-scan-vd.md) | `POST /scan/vd`: the feed-update re-scan request, and how it differs from a VDFirst session's scan |
 | [15-cacerts.md](15-cacerts.md) | `GET /cacerts`: the CA-distribution request an agent uses to bootstrap trust in the manager |
 | [16-enroll-https.md](16-enroll-https.md) | `POST /enroll` with an enrollment token: the fleet's bootstrap and the measured step, and how the token reaches the sender |
+| [17-crl.md](17-crl.md) | `GET /crl`: the revocation-list request an agent uses to learn which TLS leaf certificates the manager has revoked |
 
 Operator-facing documentation of the system under test lives in
 [`docs/ref/modules/inventory-sync-server/`](../../../../docs/ref/modules/inventory-sync-server/README.md)

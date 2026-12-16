@@ -8,6 +8,7 @@
  * Foundation.
  */
 
+#include "fromMasterCrl.hpp"
 #include "manager_certs/commands.hpp"
 #include "masterTransport.hpp"
 
@@ -33,6 +34,9 @@ namespace manager_certs
 
         /// The route a manager serves its published bundle on, under the configured prefix.
         constexpr const char* kCacertsPath = "/cacerts";
+
+        /// The route a manager serves its CRL set on, under the same prefix.
+        constexpr const char* kCrlPath = "/crl";
 
         /// What an operator can do instead when the master cannot be reached: the two knobs that
         /// override the configuration, and the copy-by-hand path that does not need the network
@@ -144,7 +148,9 @@ namespace manager_certs
         }
 
         /// `https://<authority>:<port><prefix>/cacerts`, built from components (C39g, §7).
-        std::optional<std::string> buildUrl(const FromMasterRequest& fetch, std::string& message)
+        /// @p path replaces `/cacerts` for the CRL half's `/crl`.
+        std::optional<std::string>
+        buildUrl(const FromMasterRequest& fetch, std::string& message, const char* path = kCacertsPath)
         {
             const std::optional<std::string> authority = authorityOf(fetch.host, message);
             if (!authority)
@@ -156,7 +162,7 @@ namespace manager_certs
             {
                 return std::nullopt;
             }
-            return "https://" + *authority + ":" + *port + normalizePrefix(fetch.globalPrefix) + kCacertsPath;
+            return "https://" + *authority + ":" + *port + normalizePrefix(fetch.globalPrefix) + path;
         }
 
         /// @p text as a whole decimal integer, or nothing. Deliberately strict: no sign but '-', no
@@ -240,6 +246,8 @@ namespace manager_certs
         {
             return refuse(2, message);
         }
+        // Same components, so it cannot fail where the one above did not.
+        const std::string crlUrl = buildUrl(fetch, message, kCrlPath).value_or(std::string {});
 
         // Guard 5: the download itself. Everything that decides what it trusts lives in the
         // transport (§1-6); what arrives here is either a complete 200 or a failure.
@@ -329,7 +337,7 @@ namespace manager_certs
             if (!local.empty() && local == served)
             {
                 out << "already at generation " << previous << "; nothing to do\n";
-                return 0;
+                return fetch.crl ? importMasterCrls(context, *fetch.crl, transport, crlUrl, out, err) : 0;
             }
 
             // Said once, WITH the success below and not before it: a guard further down may still
@@ -392,7 +400,8 @@ namespace manager_certs
         }
         out << "installed " << certificates << " certificate(s) from " << *url << "; published generation "
             << outcome.publication << '\n';
-        return 0;
+        // The CRL half runs from here and from the no-op above, both with the bundle lock still held.
+        return fetch.crl ? importMasterCrls(context, *fetch.crl, transport, crlUrl, out, err) : 0;
     }
 
 } // namespace manager_certs

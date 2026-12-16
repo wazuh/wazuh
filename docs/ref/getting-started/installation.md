@@ -53,7 +53,7 @@ The manager uses two directories, with no link between them:
 
 The configuration directory is fixed: a source installation with a custom installation directory
 (`USER_DIR`) moves `/var/wazuh-manager` only. A relative path written in `wazuh-manager.conf` still
-resolves against the installation directory. No daemon writes `certs/`; only root does (the credential resolver, and `wazuh-manager-certs` for the CA bundle). What
+resolves against the installation directory. No daemon writes `certs/`; only root does (the credential resolver, and `wazuh-manager-certs` for the CA bundle and `crl.pem`). What
 `dpkg --purge` and `rpm -e` remove from each directory is described in [Uninstall](../uninstall.md).
 
 The systemd unit is `/usr/lib/systemd/system/wazuh-manager.service` from a package. `install.sh` writes it
@@ -172,6 +172,9 @@ The manager uses two server pairs of its own, issued by one CA, and the indexer'
 When your PKI issued the server pairs from an intermediate CA, `apid.pem` carries the leaf followed by the
 intermediates, the intermediate that issued the remoted leaf is added to `certs/root-ca.pem` (agents receive that
 file alone), and `ca/root-ca.pem` stays the root; see [Server pairs](credentials.md#server-pairs).
+
+To revoke a leaf that your own PKI issued, have that CA sign a CRL (with an authority key identifier and a CRL number) and import it with
+`wazuh-manager-certs import-crl <file>`; see [Importing a CRL signed elsewhere](../modules/remoted/ca-rotation.md#importing-a-crl-signed-elsewhere).
 
 The CA that issued the two server pairs goes in `/etc/wazuh-manager/ca/root-ca.pem` (`root:root 0644` in a
 `root:root 0700` directory). Its key, `root-ca.key`, is only needed where the manager should issue pairs itself;

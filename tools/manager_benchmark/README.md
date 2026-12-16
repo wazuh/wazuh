@@ -129,7 +129,7 @@ python3 ../devContainer/scripts/bench_samples.py results_<label> --src remoted -
 
 (Inside the devcontainer, `$WAZUH_DEV_SCRIPTS` points at the same directory.) It writes the full projection, so the export has every metric rather than the aliased subset. The format and that projection are defined by `tools/devContainer/scripts/bench_samples.py`.
 
-The same `samples/metrics.ndjson` file carries the remoted C++ module's statistics under `src: "remoted-module"`, collected from `GET /metrics` over its admin socket (`queue/sockets/remote-admin-http.sock`): every `remoted.*` family the module registers (`control`, `scanvd`, `auth`, `enroll`, `cacerts`, `download`, `forwarder`, `server`, `admin`, `http`), the admin server's own transport gauges among them; the catalog is [remoted's metrics page](../../docs/ref/modules/remoted/metrics.md). The `remoted.scanvd.*` family is what a saturation run is read on: `queue_full` and `indexer_unavailable` against `accepted` and `vd_error` say how many re-scans VD queued versus refused. The charts render it as `remoted_module_scanvd_funnel_<label>.png` (requests / accepted / queue_full / indexer_unavailable / vd_error / version_mismatch), and it counts the same admissions as the sender's `scan_200`/`scan_503`. Remoted's **C** statistics from the legacy framed `getstats` socket are recorded in the same file under `src: "remoted"`, and analysisd's under `src: "analysisd"`; the sources are disjoint. Both inventory sync and the admin server also report their route-class connection counts and in-flight byte budget, so a shed session can be attributed to the budget or to a class cap rather than guessed at.
+The same `samples/metrics.ndjson` file carries the remoted C++ module's statistics under `src: "remoted-module"`, collected from `GET /metrics` over its admin socket (`queue/sockets/remote-admin-http.sock`): every `remoted.*` family the module registers (`control`, `scanvd`, `auth`, `enroll`, `cacerts`, `crl`, `download`, `forwarder`, `server`, `admin`, `http`), the admin server's own transport gauges among them; the catalog is [remoted's metrics page](../../docs/ref/modules/remoted/metrics.md). The `remoted.scanvd.*` family is what a saturation run is read on: `queue_full` and `indexer_unavailable` against `accepted` and `vd_error` say how many re-scans VD queued versus refused. The charts render it as `remoted_module_scanvd_funnel_<label>.png` (requests / accepted / queue_full / indexer_unavailable / vd_error / version_mismatch), and it counts the same admissions as the sender's `scan_200`/`scan_503`. Remoted's **C** statistics from the legacy framed `getstats` socket are recorded in the same file under `src: "remoted"`, and analysisd's under `src: "analysisd"`; the sources are disjoint. Both inventory sync and the admin server also report their route-class connection counts and in-flight byte budget, so a shed session can be attributed to the budget or to a class cap rather than guessed at.
 
 **One poller, one format.** The monitor samples the manager's processes *and* polls each daemon's statistics, so it also owns the inventory-sync scrape, and every scrape lands in the same `samples/metrics.ndjson`. `scrape_metrics.sh` is a standalone wrapper around the same collector (`bench_collect.py`) and writes the same format; `run_benchmark.sh` starts it only when the monitor cannot run (it needs `psutil`), so a missing Python package costs the process samples but never the server's own numbers.
 
@@ -242,7 +242,8 @@ nothing, and the third removes a rate ceiling deliberately:
    manager: the `cacerts` scenario's 200 unpaced requests would spend the burst and see roughly half
    refused. `--keep-rate-limits` leaves the shipped values in place, which is how you benchmark the
    limiter itself; the sender counts a `429` as an ordinary outcome either way (`cacerts_429`,
-   `enroll_https_429`, assertable as `s429`).
+   `enroll_https_429`, assertable as `s429`). The same `cacerts_rate_limit` value governs `GET /crl`, with a
+   bucket of its own (`crl_429`).
 
 `<use_password>` and `/etc/wazuh-manager/authd.pass` are left exactly as installed: the
 enrollment-token bootstrap works whatever they say.
@@ -545,6 +546,9 @@ The same scenarios over two transports, so the difference isolates the relay:
   the `POST /stateful` sessions. A `cacerts` step adds the unauthenticated `GET /cacerts` (the CA that
   signs the listener certificate) — the trust bootstrap a real agent does first, and the floor of the
   listener's fixed per-request cost since nothing sits downstream of it (`scenarios/cacerts.json`).
+  A `crl` step adds the unauthenticated `GET /crl` (the revocation lists of the manager's TLS leaf
+  certificates); its scenario needs a CRL the manager can serve (`wazuh-manager-certs revoke <certificate>`
+  first) and fails with exit `3` otherwise (`scenarios/crl.json`).
   An `enroll_https` step MEASURES that same first-contact path under load
   (`scenarios/enroll_https.json`): each repetition enrolls a fresh `bench-…-tk-N` agent, on top of
   the one enrollment per agent the bootstrap already did, and its cost is reported in its own

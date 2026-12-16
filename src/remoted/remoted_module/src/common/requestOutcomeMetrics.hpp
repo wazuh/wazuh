@@ -72,9 +72,9 @@ namespace remoted::metrics
         std::shared_ptr<wazuh::metrics::ICounter> c403;
         std::shared_ptr<wazuh::metrics::ICounter> c409;
         std::shared_ptr<wazuh::metrics::ICounter> c413;
-        std::shared_ptr<wazuh::metrics::ICounter> c429; ///< Rate-limit refusals (the two unauthenticated
-                                                        ///< routes only; structurally zero everywhere
-                                                        ///< else).
+        std::shared_ptr<wazuh::metrics::ICounter> c429; ///< Rate-limit refusals (the unauthenticated
+                                                        ///< routes only: /enroll, /cacerts and /crl;
+                                                        ///< structurally zero everywhere else).
         std::shared_ptr<wazuh::metrics::ICounter> c500; ///< Includes "the PostProcessor threw" fallback.
         std::shared_ptr<wazuh::metrics::ICounter> c503; ///< Downstream failures and limiter sheds -- NOT budget sheds.
         std::shared_ptr<wazuh::metrics::ICounter> other;
@@ -148,7 +148,7 @@ namespace remoted::metrics
 
     /// Resolves the remoted.http.<endpoint>.* family. @p withLatency additionally resolves the
     /// latency histogram (see EndpointHttpMetrics). @p method labels the descriptions only (every
-    /// agent-facing route is a POST except GET /cacerts).
+    /// agent-facing route is a POST except GET /cacerts and GET /crl).
     inline EndpointHttpMetrics makeEndpointHttpMetrics(wazuh::metrics::IManager& manager,
                                                        const char* endpoint,
                                                        bool withLatency,

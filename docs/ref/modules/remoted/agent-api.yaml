@@ -16,8 +16,8 @@ info:
     `wazuh-certs-tool`); nothing reissues them at start, and the manager fails closed while they are
     missing or unreadable.
 
-    All requests MUST use HTTP/1.1 over TLS 1.3, and every route except `GET /` and `GET /cacerts`
-    MUST carry the `protocol-version` header. Every route except `GET /`, `GET /cacerts` and
+    All requests MUST use HTTP/1.1 over TLS 1.3, and every route except `GET /`, `GET /cacerts` and
+    `GET /crl` MUST carry the `protocol-version` header. Every route except `GET /`, `GET /cacerts`, `GET /crl` and
     `POST /enroll` is authenticated with a `wazuh-agent+jwt` bearer token: an HS256 JWT the agent signs with the
     32-byte key its 64-hex `client.keys` secret decodes to; the key is never transmitted. The token
     binds the agent's identity (`kid`/`sub`/`iss`) and its freshness (`iat`/`nbf`/`exp`, 60 s, fresh
@@ -32,15 +32,17 @@ info:
     `wazuh-enroll+jwt` bearer keyed by the enrollment password (or no credential at all, depending
     on the manager's configuration). `GET /cacerts` is the other: it hands out the CA that signs
     the listener's own certificate, so an agent can bootstrap trust in the manager before it holds
-    any credential at all -- by construction it cannot require one.
+    any credential at all -- by construction it cannot require one. `GET /crl` is the third: it
+    publishes the certificate revocation lists of the CA, which anyone checking a certificate needs
+    without holding a credential.
 
-    `429 Too Many Requests` is returned only by `POST /enroll` and `GET /cacerts`, the two routes
+    `429 Too Many Requests` is returned only by `POST /enroll`, `GET /cacerts` and `GET /crl`, the three routes
     with no credential to rate-limit by identity, each behind its own rate limit and carrying
     `Retry-After`; no other route returns it. `426 Upgrade Required` is never returned by any route.
     Capacity is shed with `503`. An agent that receives a `429` from any other route, or a `426`
     from any route, has been answered by an intermediary, not by remoted.
 
-    With `<remote><https><verification_mode>full`, any route (including `GET /` and `GET /cacerts`)
+    With `<remote><https><verification_mode>full`, any route (including `GET /`, `GET /cacerts` and `GET /crl`)
     answers `403` `{"error":"Client certificate does not match the peer address","code":403}` when
     the client certificate does not carry the connecting peer's address. A path that matches no
     route -- or a known path with the wrong method: no route answers `405` -- answers `404`
@@ -73,7 +75,7 @@ tags:
   - name: Health
     description: Liveness probe
   - name: Trust
-    description: CA distribution (bootstrapping trust in the manager)
+    description: CA distribution and revocation list (bootstrapping trust in the manager)
   - name: Events
     description: Event ingestion
   - name: State
@@ -225,6 +227,92 @@ paths:
               examples:
                 caMismatch:
                   value: { error: "ca_mismatch" }
+        "429":
+          description: |
+            The endpoint was asked faster than `<remote><https><cacerts_rate_limit>` allows. The
+            bucket belongs to the route, so this ceiling is shared by every caller: it is not a
+            statement about this particular client. Carries `Retry-After` in whole seconds; retry
+            with backoff.
+          headers:
+            Retry-After:
+              description: Whole seconds to wait before retrying.
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, enum: [rate_limited] }
+              examples:
+                rateLimited:
+                  value: { error: "rate_limited" }
+
+  /crl:
+    get:
+      tags: [Trust]
+      operationId: getCertificateRevocationLists
+      summary: The certificate revocation lists of the CA (unauthenticated)
+      description: |
+        Returns the certificate revocation lists (CRLs) of the file `crl.pem` that
+        `wazuh-manager-certs` writes next to the CA bundle (`<remote><https><ca_certificate>`) with
+        `revoke`, `import-crl` or `--from-master`,
+        re-serialised by the manager as canonical PEM. Only the CRLs signed by a certificate of the
+        current CA bundle that may sign CRLs (no `keyUsage`, or one with `cRLSign`) are served. No authentication and no `protocol-version` header; a body or an
+        `Authorization` header, if sent, is ignored. Exempt from the server's in-flight byte budget like
+        `GET /`. It is NOT exempt from the route's own rate limit: it has a bucket of its own, of the
+        size of `<remote><https><cacerts_rate_limit>`, independent of the one of `GET /cacerts`, and that
+        limit is a ceiling for the whole fleet, not an allowance per agent.
+
+        The file is read on every request. When it is unreadable, larger than 65536 bytes or not a
+        canonical CRL file, or the CA bundle is unreadable or malformed, the last good set keeps being
+        served. A file that is absent or empty answers `404` at once.
+
+        Every `200` carries `Wazuh-CRL-Digest`, the fingerprint of the set in the body.
+        `crl_generation` is the lowercase hexadecimal SHA-256 of the DER encodings of the CRLs being served, concatenated with no separator after sorting them byte by byte as unsigned values (when one encoding is a prefix of another, the shorter one goes first). That order is the order of the hash, not the order of the PEM blocks in the body. It is a fingerprint, not a counter: two values carry no order, a different value only means a different set. It equals the `Wazuh-CRL-Digest` header of `GET /crl`, and anyone can recompute it from the body.
+        Agents do not enforce the CRL yet: the manager publishes it, and revoking a leaf does not by itself stop an agent from trusting it.
+
+        What a client must not assume about the CRLs served:
+        - That `nextUpdate` is in the future: a CRL past it keeps being served until a later issue
+          replaces it. Enforcing the CRL means honouring its serials even after `nextUpdate`.
+        - That `crlNumber` only grows: an imported CRL that revokes more serials replaces the stored one
+          whatever its number. Never discard a CRL that verifies because of its number or dates.
+        - That every node serves the same set: each node announces the digest of its own `crl.pem`, so
+          behind a load balancer the digest can alternate between values. Keep the union of the serials
+          of every CRL that verifies, per issuer.
+        There is no `503` on this route.
+      responses:
+        "200":
+          description: The CRLs being served, as a PEM file.
+          headers:
+            Wazuh-CRL-Digest:
+              description: |
+                The fingerprint of the served set, 64 lowercase hexadecimal digits: the value of
+                `crl_generation` in `/control`'s `notify` response. Present on every `200`, never on a
+                `404`.
+              schema: { type: string, pattern: "^[0-9a-f]{64}$" }
+          content:
+            application/x-pem-file:
+              schema:
+                type: string
+                example: |
+                  -----BEGIN X509 CRL-----
+                  MIIB...
+                  -----END X509 CRL-----
+        "404":
+          description: |
+            No CRL to serve: `crl.pem` is absent or empty, or none of its CRLs is signed by a certificate of
+            the CA bundle. Carries no `Wazuh-CRL-Digest`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error]
+                properties:
+                  error: { type: string, enum: [not_found] }
+              examples:
+                notFound:
+                  value: { error: "not_found" }
         "429":
           description: |
             The endpoint was asked faster than `<remote><https><cacerts_rate_limit>` allows. The
@@ -462,6 +550,12 @@ paths:
         alphabetical order, so on the wire `ca_generation` lands between `agent` and `settings_hash`;
         nothing in this contract depends on that order, and neither should a client.
 
+        `crl_generation` is the fingerprint of the CRLs `GET /crl` is serving right now, and it
+        carries one of three states: a string of 64 hexadecimal digits; `null` when there is nothing to
+        serve; and an absent key only when the answer comes from a remoted that predates it. It lands
+        between `ca_generation` and `settings_hash`. The notify can be up to 1 second behind the header
+        of a `GET /crl` answered at the same moment. Its exact definition is in the description of `GET /crl`.
+
         Note the parse asymmetry between the two: `startup` reads `version` at the top level, while
         `notify` reads it at `agent.version`.
       requestBody:
@@ -496,10 +590,10 @@ paths:
         "200":
           description: |
             Message accepted. The body depends on `type`: `startup` returns the agent's limits,
-            cluster name and groups; `notify` returns change-detection hashes, `ca_generation`, the
+            cluster name and groups; `notify` returns change-detection hashes, `ca_generation`, `crl_generation`, the
             VD feed offset and any pending tasks; `shutdown` returns an empty object. On a `notify`
             every field except `vd_feed_offset` is always present (`vd_feed_offset` is omitted while
-            the VD module is disabled on this node): `tasks` is `[]` when there is no work, `config_hash` is
+            the VD module is disabled on this node; `crl_generation` is absent only from a remoted that predates it): `tasks` is `[]` when there is no work, `config_hash` is
             the literal `"0"` when the selector resolves to no `merged.mg` (or it cannot be hashed),
             and `config_token` is never empty (`default` for an empty selector).
           content:
@@ -523,6 +617,7 @@ paths:
                   value:
                     agent: { config_hash: "e3b0c442...", config_token: web-servers, groups: [web-servers] }
                     ca_generation: 1758000000
+                    crl_generation: "50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c"
                     settings_hash: "d7a8fbb3..."
                     tasks: []
                     vd_feed_offset: 12345678
@@ -530,6 +625,7 @@ paths:
                   value:
                     agent: { config_hash: "e3b0c442...", config_token: web-servers, groups: [web-servers] }
                     ca_generation: 1758000000
+                    crl_generation: null
                     settings_hash: "d7a8fbb3..."
                     tasks:
                       - task_id: a3f5e2d1-4c6b-8a9e-1f2d-3c4b5a6e7d8f

@@ -5,13 +5,17 @@ bundle the HTTPS listener serves (`/etc/wazuh-manager/certs/root-ca.pem` by defa
 `remote.https.ca_certificate` points; remoted reads it, and the installer's credential ladder
 creates the initial, unstamped copy — see [No writing command creates the bundle](#guards)). It
 ships two read-only commands — `inspect` (describe every certificate in the bundle plus its
-publication and vouched status) and `check` (validate the bundle without writing anything) — and
+publication and vouched status, and the CRLs of `crl.pem` when there is one) and `check` (validate
+the bundle without writing anything, warning about a `crl.pem` remoted would not serve) — and
 four writing ones: `add <file>` (append certificates), `remove <identity>` (drop every copy of one),
 `prune-expired` (drop what has expired) and `stamp` (publish the current contents unchanged). All
 four go through the same transaction and publish a new generation. It also ships `--from-master`,
 the worker's side of the same file: it downloads the bundle its master publishes at
 `GET /cacerts` over HTTPS — verified against this node's own bundle and nothing else — and installs
-it under the generation the master announced.
+it under the generation the master announced, and then imports the CRLs the master serves at
+`GET /crl` into this node's `crl.pem`. Last, `revoke <certificate>` adds the serial of a leaf this
+node's CA issued to that CA's CRL and publishes the set as `crl.pem`, next to the bundle, for remoted
+to serve; it does not touch the bundle or its generation.
 
 Not a daemon and not `wazuh-manager-conf` (that tool validates/dumps the whole manager
 configuration; this one only reads two of its keys to find the bundle and the leaf). It links
@@ -34,6 +38,10 @@ duplicated here.
 | RF-15 | `stamp`: publishes the current contents as they are (after the structural guards) — the first step for a hand-provisioned bundle, and the remedy for remoted's "not vouched" WARN | kept — see D-12 |
 | RF-16 | Only the master publishes: `add`/`remove`/`prune-expired`/`stamp` refuse on a node whose `cluster.node_type` is `worker` | kept |
 | RF-17 | `--from-master`: a **worker** downloads its master's published bundle over HTTPS, verifies it against its own leaf, and writes it locally under the generation the master's `Wazuh-CA-Generation` header announced (never this node's clock); an equal generation over the same certificates is a no-op, an equal one over different certificates repairs the file under that same generation, behind is refused. "Equal" and "behind" are judged against the publication the local block claims; a local bundle with no block counts as 0, so any non-zero generation is installed | kept — see D-13…D-16 |
+| RF-18 | `revoke <certificate>`: on any node that holds the CA key (master or worker), as root, adds the leaf's serial to the CRL of the CA that issued it, signs it with that CA's key and publishes the CRL set as `crl.pem` next to the bundle (`root:<bundle's group> 0640`); refuses a leaf another CA issued, a CA certificate, a negative serial, a CA that cannot sign CRLs or has expired, and a result over 65536 bytes; refuses to overwrite a `crl.pem` it cannot use; an already revoked serial is a no-op (exit 0); never touches the bundle or its generation | new — see [`revoke`](#revoke) |
+| RF-19 | `--from-master`, CRL half: after a successful bundle half, imports the CRLs the master serves at `GET /crl` into `crl.pem`, merged by serial sets per issuer; a master that serves none (`404`) changes nothing; each side revoking serials the other lacks is a conflict that stops with exit 1 | new — see [the CRL half](#--from-master-the-crl-half) |
+| RF-20 | `inspect` prints, and `check` validates, the `crl.pem` next to the bundle when there is one; with none, their output is what it was; an unusable file adds a warning and never changes the exit code | new — see [`inspect` example](#inspect-example) |
+| RF-21 | `import-crl <file>`: on any node (master or worker), as root, imports the CRLs of a PEM file signed by a CA of the bundle, wherever that CA's key is, into `crl.pem` with the merge of `--from-master` (per issuer, by serial sets; a CRL that lacks serials this node revokes and brings new ones is a conflict, exit 1); refuses whole, before locking anything, a file without a PEM CRL, a CRL without an authority key id or a usable CRL number, with a negative serial, a critical extension or an `issuingDistributionPoint`/`deltaCRLIndicator`/`certificateIssuer`, two CRLs of one issuer, or none signed by a CA of the bundle; warns on a CRL past its `nextUpdate` | new — see [`import-crl`](#import-crl) |
 
 ### Non-functional
 
@@ -79,11 +87,17 @@ src/shared_modules/manager_certs/
 │       ├── check.cpp
 │       ├── writeLock.{hpp,cpp}       # BundleWriteLock: the exclusive lock (private header)
 │       ├── atomicWrite.{hpp,cpp}     # atomicWrite() + prepareWrite()/finishWrite() + G0/G7
+│       ├── crlLocks.hpp              # boundedLockIo() + lockDirectoryShared() (private header)
+│       ├── crlLocks.cpp              # the bounded flock loop and the shared lock on ca/
+│       ├── revoke.cpp                # `revoke`: sign and publish crl.pem with the local CA key
 │       ├── add.cpp                   # `add`: GI/G1/G2/G3 and the candidate it hands to finishWrite()
 │       ├── remove.cpp                # `remove`: every occurrence of one identity
 │       ├── pruneExpired.cpp          # `prune-expired`: the expired ones, or nothing at all (C35)
 │       ├── stamp.cpp                 # `stamp`: the same certificates, a new publication
 │       ├── masterTransport.{hpp,cpp} # the hardened HTTPS GET, over libcurl (private header)
+│       ├── crlFile.{hpp,cpp}         # the safe read of crl.pem; `inspect`/`check`'s CRL sections
+│       ├── fromMasterCrl.{hpp,cpp}   # the CRL merge (C3-C7) shared by `--from-master` and `import-crl`
+│       ├── importCrl.cpp             # `import-crl`: judge the file, lock, then the shared merge
 │       └── fromMaster.cpp            # `--from-master`: the worker's twelve guards, in order
 └── tests/
     ├── CMakeLists.txt
@@ -92,6 +106,9 @@ src/shared_modules/manager_certs/
     │   ├── managerCerts_test.cpp     # inspect/check
     │   ├── managerCertsWrite_test.cpp # lock, atomic write, add
     │   ├── managerCertsWriteRemoveStampPrune_test.cpp # remove, prune-expired, stamp
+    │   ├── managerCertsRevoke_test.cpp # `revoke`: every exit, text and flow of its contract
+    │   ├── managerCertsFromMasterCrl_test.cpp # `--from-master`'s CRL half
+    │   ├── managerCertsCrlReport_test.cpp # `inspect`/`check` over crl.pem
     │   └── managerCertsFromMaster_test.cpp # `--from-master`'s guards and the transport's options
     ├── testPki.hpp                   # in-memory throwaway PKI (bounded copy, see Tests)
     ├── testHttpsMaster.hpp           # the component test's SSLServer (the other side of the wire)
@@ -104,13 +121,15 @@ src/shared_modules/manager_certs/
 
 | Command | Reads | Writes | Exit codes |
 |---|---|---|---|
-| `inspect` | bundle, leaf | — | 0, 2 environment (configuration, bundle or leaf unreadable) |
-| `check` | bundle, leaf | — | 0 valid, 1 rejected (guard named on stderr), 2 environment |
+| `inspect` | bundle, leaf, `crl.pem` if present | — | 0, 2 environment (configuration, bundle or leaf unreadable); `crl.pem` never changes it |
+| `check` | bundle, leaf, `crl.pem` if present | — | 0 valid, 1 rejected (guard named on stderr), 2 environment; `crl.pem` only adds warnings |
 | `add <file>` | bundle, leaf, `<file>` | bundle, `<bundle>.lock` | 0 published (new generation on stdout), 1 refused (guard named on stderr), 2 environment |
 | `remove <identity>` | bundle, leaf | bundle, `<bundle>.lock` | 0 published, 1 refused or the identity is not in the bundle, 2 environment |
 | `prune-expired` | bundle, leaf | bundle, `<bundle>.lock` (nothing at all when nothing expired) | 0 published **or** nothing to prune, 1 refused, 2 environment |
 | `stamp` | bundle, leaf | bundle, `<bundle>.lock` | 0 published, 1 refused, 2 environment |
-| `--from-master [--master <host>] [--port <port>]` | bundle (as its trust material), leaf, the master's `GET /cacerts` | bundle, `<bundle>.lock` | 0 installed, repaired (same generation, different certificates), **or** already at that generation, 1 refused (not vouched, behind, or a guard), 2 environment (not a worker, no usable master address or port, unreachable, TLS, not a complete 200, unreadable header, unparsable body) |
+| `--from-master [--master <host>] [--port <port>]` | bundle (as its trust material), leaf, the master's `GET /cacerts` and `GET /crl`, `crl.pem` | bundle, `<bundle>.lock`, `crl.pem` (shared try-lock on `<config dir>/ca`) | bundle half: 0 installed, repaired (same generation, different certificates), **or** already at that generation, 1 refused (not vouched, behind, or a guard), 2 environment (not a worker, no usable master address or port, unreachable, TLS, not a complete 200, unreadable header, unparsable body); after a 0 there, the exit is the CRL half's — see [the CRL half](#--from-master-the-crl-half) |
+| `revoke <certificate>` | `<certificate>`, bundle, `<config dir>/ca/root-ca.{pem,key}`, `crl.pem` | `crl.pem`, `<bundle>.lock` | 0 revoked **or** already revoked (warnings possible), 1 refused (wrong leaf, key or CA, CRL over the cap), 2 environment (not root, unreadable material, a lock busy past 30 s, an unusable `crl.pem`, a write that failed or raced) |
+| `import-crl <file>` | `<file>` (≤ 1 MiB), bundle, `crl.pem` | `crl.pem`, `<bundle>.lock` (shared try-lock on `<config dir>/ca`) | 0 imported **or** nothing to import, 1 refused (profile, no CRL signed by the bundle, not cumulative, over the cap), 2 environment (not root, unreadable input or bundle, a lock busy, an unusable `crl.pem`, a write that failed or raced) |
 | `--version` / `-V` | nothing | — | 0 |
 | `--help` / `-h` | nothing | — | 0 |
 
@@ -156,6 +175,34 @@ vouched: yes
 A plain PEM with no publication block prints `publication: 0 (unpublished)` and `vouched: no`
 instead of the last two lines above.
 
+With a `crl.pem` next to the bundle (`ca_bundle::crlPathFor()`), one section per CRL follows, in the
+file's order, and then the digest of the whole set (`ca_bundle::crlContentSha256()`, the value
+remoted announces as `crl_generation` and serves in `Wazuh-CRL-Digest`); an empty file prints only the digest line. Every line
+starts with `crl `, so none collides with the certificate lines above:
+
+```
+$ wazuh-manager-certs inspect
+...
+vouched: yes
+
+crl issuer: CN = Wazuh Root CA
+crl keyid: 6c1f0e...
+crl number: 1797011877
+crl thisUpdate: 2026-12-14T10:00:00Z
+crl nextUpdate: 2027-01-13T10:00:00Z
+crl revoked serial: 55B388E6000D88BF3F377304152C773FF2193B85
+
+crl digest: 76bfd3ba0b6922089eeaebc08fef43e2dc6c6ca4272617c02590aeebec62297d
+```
+
+Without `crl.pem` the output is byte for byte what it was before CRLs existed. A `crl.pem` that is a
+symlink, not a regular file, not root's, unreadable (it is `root:<group> 0640`, so a user outside
+the group cannot read it), over 64 KiB or not canonical prints nothing on stdout and one warning on
+stderr — `wazuh-manager-certs: inspect: warning: <path> cannot be read as a CRL file (<reason>)` —
+and the exit code does not change. The file is opened `O_NOFOLLOW` and read exactly as
+`--from-master` reads it before merging (`src/commands/crlFile.cpp`), so `inspect` never presents as
+fine a file the writers would refuse.
+
 ### `check` example
 
 Silent on success:
@@ -191,6 +238,20 @@ $ wazuh-manager-certs check; echo $?
 wazuh-manager-certs: check: x509-sha256:3f9c1e...: expired (notAfter 2026-09-17T00:00:00Z)
 1
 ```
+
+`crl.pem` only ever adds warnings, after the verdict and whatever it was; the exit code stays the
+bundle's. A CRL whose issuer (subject name **and** key identifier) is no certificate of the bundle,
+or whose issuer is there but whose signature does not verify, is one remoted will not serve:
+
+```
+$ wazuh-manager-certs check; echo $?
+wazuh-manager-certs: check: warning: the issuer of the CRL of CN = Old Root CA (keyid 9a0b...) is not in the CA bundle; remoted will not serve it
+0
+```
+
+The other texts are `… the signature of the CRL of <issuer> (keyid <keyid>) does not verify; remoted
+will not serve it` and, for an unusable file, `… <path> cannot be read as a CRL file (<reason>)`.
+No `crl.pem`, or an empty one, adds nothing.
 
 ### `add` example
 
@@ -285,14 +346,181 @@ wazuh-manager-certs: --from-master: the master's bundle is not vouched for (gene
 1
 ```
 
+### `--from-master`: the CRL half
+
+After the bundle half ends with exit 0 — installed, repaired or already at that generation — and
+after its line of output, which does not change, `--from-master` imports the CRLs the master
+serves on `GET <prefix>/crl` into this node's `crl.pem` (`importMasterCrls()`,
+`src/commands/fromMasterCrl.cpp`; the normative contract, steps C1–C7, is `runFromMaster()`'s
+doc-comment). The command's exit code is then the CRL half's. Its messages start with
+`wazuh-manager-certs: --from-master: CRL half: ` (warnings with `… CRL half: warning: `).
+
+- **Still under the bundle lock.** The bundle is re-read through it (C1): its bytes are the only
+  trust anchor of the second download, its CAs decide which CRLs are alive, its group becomes
+  `crl.pem`'s. So `<bundle>.lock` is held across **two** downloads, up to twice the 10 s timeout,
+  while a `revoke` waits at most 30 s for it.
+- **The master's own CA must still be in the new bundle.** The second connection is verified against
+  the bundle the first one just installed; a master whose HTTPS certificate is not signed by a CA of
+  that bundle fails TLS here (exit 2) with the new bundle already written.
+- **The response is judged whole before anything is touched**: `ca/` is not locked and `crl.pem` is
+  not opened until a valid 200 arrived. Then `<config dir>/ca` is try-locked shared — one
+  `LOCK_SH|LOCK_NB`, no wait: only the credentials resolver takes it exclusively, and waiting for it with
+  the bundle lock held would stall every other bundle writer — and an absent `ca/` is fine (a worker
+  without the CA key).
+- **Merged by serial sets, per issuer** (subject name + key identifier): a master CRL whose serials
+  this node already has keeps the local CRL byte for byte, unless it revokes exactly the same serials
+  in a later issue (a higher CRL number, or the same number with a later thisUpdate), which replaces
+  it; a local one that is a proper subset is replaced; an issuer only one side has is kept or taken. A local CRL
+  whose CA is no longer in the bundle is dropped (said only when something is written); a master CRL
+  not signed by a CA of the local bundle is ignored with a warning. If nothing changes, nothing is
+  written (inode and mtime intact); an empty result is never written and `crl.pem` is never removed.
+- **A failure in this half leaves the bundle the first half published published.** Nothing writes
+  `crl.pem` on any failure, and no `crl.pem.tmp.*` is left behind.
+
+| Situation | Exit | Text (after the prefix) |
+|---|---|---|
+| The bundle cannot be re-read | 2 | `cannot read the CA bundle (<reason>)` |
+| The master answers 404 (it serves no CRL, or predates the route) | 0 | stdout `the master serves no CRL; crl.pem left as it is` |
+| The request cannot be prepared, a network/TLS failure, a body over 64 KiB or cut short | 2 | `cannot prepare the request to <url>: …` / `cannot fetch <url>: …` |
+| HTTP 429 | 2 | `the master at <url> is rate limiting (HTTP 429); retry` |
+| HTTP 5xx (a proxy's 502/503 included) | 2 | `the master at <url> answered HTTP <n>, not 200` |
+| Any other status but 200 (a 302, a 403…) | **1** | `the master at <url> answered HTTP <n>, not 200` |
+| 200 without the `Wazuh-CRL-Digest` header | **1** | `the master at <url> sent no Wazuh-CRL-Digest header` |
+| 200 with a body that is not a canonical CRL file, or that does not hash to the header | 1 | `the CRL served by <url> is not a canonical CRL file` / `… does not match its Wazuh-CRL-Digest header` |
+| `ca/` busy or unsafe (not root's 0700, a symlink) | 2 | the lock's own message (`<dir> is busy; retry`, …) |
+| The local `crl.pem` is a symlink, not regular, not root's, unreadable, over 64 KiB or not canonical | 2 | `<path> cannot be used (<reason>); refusing to overwrite existing revocations; restore it from a backup, or move it aside, revoke again from the kept leaf PEMs and repeat --from-master` |
+| Each side revokes serials the other lacks | 1 | one line per issuer: `the CRLs of <issuer> (keyid <keyid>) diverge: only this node revokes <serials>; only the master revokes <serials>; revoke on the master the serials only this node has, then run --from-master again` |
+| The merged file would exceed 64 KiB | 1 | `the CRL would exceed 65536 bytes` |
+| The new file cannot be built (empty serialisation or digest) | 2 | `cannot build the new CRL file (<reason>)` |
+| The publish raced or failed | 2 | `writeCrlFile()`'s message (`<path> changed while writing; retry`, …) |
+| Written, but not durably (directory fsync failed) or a temporary was left | 0 | warning with `writeCrlFile()`'s message |
+| Nothing to change | 0 | stdout `CRLs already up to date; nothing written` |
+| Every local CRL belongs to a CA no longer in the bundle, and nothing is taken | 0 | the line above, plus the warning `every CRL in <path> belongs to a CA that is no longer in the CA bundle; <path> left as it is` |
+| Written | 0 | stdout `imported <n> CRL(s) from <url>; CRL digest <digest>` |
+
+The two halves classify the same answers differently: a 302, or the header missing, is exit **2** in the
+bundle half and **1** in the CRL half. There 429, a 5xx and the transport's own failures are the retryable (2)
+ones.
+
+```
+$ wazuh-manager-certs --from-master; echo $?
+already at generation 1789840456; nothing to do
+imported 1 CRL(s) from https://10.0.0.1:1517/wazuh-manager/crl; CRL digest 76bfd3ba0b6922089eeaebc08fef43e2dc6c6ca4272617c02590aeebec62297d
+0
+$ wazuh-manager-certs --from-master; echo $?
+already at generation 1789840456; nothing to do
+CRLs already up to date; nothing written
+0
+```
+
+A serial revoked on this worker and not on the master is the one thing the merge cannot settle on its
+own — taking the master's CRL would silently un-revoke it:
+
+```
+$ wazuh-manager-certs --from-master; echo $?
+already at generation 1789840456; nothing to do
+wazuh-manager-certs: --from-master: CRL half: the CRLs of CN = Wazuh Root CA (keyid 6c1f0e...) diverge: only this node revokes 02; only the master revokes 03; revoke on the master the serials only this node has, then run --from-master again
+1
+```
+
+### `revoke`
+
+`revoke <certificate>` adds a leaf's serial to the CRL of the CA that issued it, signs that CRL
+with the CA key **on this node**, and publishes the CRL set as `crl.pem` in the bundle's directory
+(`ca_bundle::crlPathFor()`), `root:<bundle's group> 0640`, which remoted serves on `GET /crl`.
+It does not touch the bundle or its generation and never goes through `prepareWrite()`/
+`finishWrite()` (`src/commands/revoke.cpp`, `runRevoke()`; the normative contract is its
+doc-comment in `include/manager_certs/commands.hpp`). It runs on any node that holds the CA key,
+master **or** worker: `main.cpp` applies G0 (root) and not G7.
+
+Steps, in this order (every message is prefixed `wazuh-manager-certs: revoke: `):
+
+| # | Step | Refusal → exit, message |
+|---|---|---|
+| 1 | G0 in `main.cpp`; the argument is read with the 1 MiB `readBounded()` before any lock | not root → 2; unreadable → 2 `input file …` |
+| 2 | `lstat` of the bundle (its contents are not read yet) | absent, symlink, not regular → 2 `<bundle> is not usable (<reason>)` |
+| 3 | The leaf is the input's first `CERTIFICATE`; what follows may only be CA certificates (the resolver's `remoted.pem` is leaf + CA) | none → 1 `<input> holds no certificate`; a non-CA or undecodable block after it → 1 `<input>: only CA certificates may follow the leaf` |
+| 4 | Shared `flock` on `<config dir>/ca` (opened `O_DIRECTORY\|O_NOFOLLOW`, must be root's `0700`) | 2, `lockDirectoryShared()`'s own message (`does not exist`, followed by `; revoke on the node that issued the leaf, or import the CA's CRL with import-crl`; `is not root's 0700 directory`, `is busy; retry`, `cannot lock`) |
+| 5 | `root-ca.pem` (exactly one certificate) and `root-ca.key` (root, no group/other bits, ≤ 64 KiB, never encrypted), both by `openat` on the locked directory; key matches the CA; the CA has not expired | unusable certificate → 2 `the CA certificate is not usable on this node (…)` / `<path> must hold exactly one certificate`; unusable key (absent on an anchor-only node included) → 2 `the CA key is not usable on this node (…); revoke on the node that issued the leaf, or import the CA's CRL with import-crl`; encrypted → 2 `encrypted CA keys are not supported: <path>`; mismatch → 1 `<path> does not match <CN>`; expired → 1 `the CA <CN> expired on <date>` |
+| 6 | The leaf is not a CA, names the CA as issuer, carries its AKI key id (when it has an AKI) and its signature, has a non-negative serial; the CA's `keyUsage` allows `cRLSign` | 1: `is a CA certificate; revoke takes a leaf`, `was not issued by this node's CA (<CN>)`, `has a negative serial number`, `the CA's keyUsage does not allow signing CRLs` |
+| 7 | Exclusive `<bundle>.lock` (`BundleWriteLock`) | busy → 2 `<bundle>.lock is busy; retry`; otherwise 2 with the lock's message |
+| 8 | `crl.pem`, if present: root's regular file, ≤ `kMaxCrlBytes`, canonical (`parseCrlFile()`), and this CA's CRL in it signed by this CA | 2 `<path> cannot be used (<reason>); refusing to overwrite existing revocations; restore it from a backup, or move it aside and revoke again from the kept leaf PEMs` |
+| 9 | Serial already listed | 0, stdout `serial <hex> is already revoked by <CN>; nothing written` — nothing written, nothing pruned |
+| 10 | New CRL v2: the CA's previous entries with their own dates + (serial, now); CRL number `max(previous + 1, now)`; `thisUpdate` now; `nextUpdate` the CA's `notAfter`; AKI key id `keyIdOf(CA)`; SHA-256 for RSA/EC, no digest for Ed25519/Ed448. The key and its buffer are freed and wiped right after signing | previous CRL number `INT64_MAX` → 2 `the CRL number of <CN> cannot grow` |
+| 11 | Pruning: the bundle is opened for the first time, under the bundle lock; another issuer's CRL that verifies against no bundle certificate is dropped, the others are kept byte for byte, and the CRL being written is never dropped. The bundle's group becomes `crl.pem`'s | bundle unopenable now → 2 `<bundle> is not usable (…)` |
+| 11b | The new CRL verifies against the CA; the serialised set fits | 2 `cannot build the new CRL (<reason>)`; over 64 KiB → 1 `the CRL would exceed 65536 bytes` |
+| 12 | `writeCrlFile()`: CREATE (`linkat`, never over a file that appeared) or REPLACE exactly the file read in step 8 (`renameat`) | 2 with its message, e.g. `<path> changed while writing; retry` |
+| 13 | stdout `revoked serial <hex> of <CN>; CRL number <N>; CRL digest <crlContentSha256 of the CRLs written>` | — |
+
+Warnings (stderr, `… revoke: warning: …`, exit still 0): `cannot read the CA bundle (<reason>); no
+CRL was pruned` when the bundle is too large, not well formed or empty (together with the next
+one); `the CA <CN> is not in the CA bundle; remoted will not serve this CRL`; one `dropped the CRL of
+<issuer> (keyid <hex>): its CA is no longer in the CA bundle` per pruned CRL; `writeCrlFile()`'s
+message when the file was published but its durability is unknown or a temporary was left behind;
+and, on a worker (success and already-revoked alike), `with a shared CA, revoke on the master;
+--from-master refuses to drop this serial`.
+
+Locks and deadline: `ca/` shared first, then `<bundle>.lock`, never the other way round; each wait is
+bounded to `kCrlLockTimeoutSeconds` (30 s, `src/commands/crlLocks.hpp`) by one
+`boundedLockIo()` over both, below the 60 s the credential resolver waits for `ca/` exclusively.
+`RevokeRequest` carries the clock, the inner `flock`, the timeout and the `IoPort` as seams; every
+empty clock field falls back to `systemTimeSource()`. The OpenSSL error queue is cleared after
+every OpenSSL failure, and nothing `revoke` reads itself ever prompts for a passphrase: the input,
+`root-ca.pem` and the key are read with a callback that refuses, so an encrypted block is refused
+instead (the bundle is parsed by `ca_bundle::parseBundle()`, like every other command).
+
+```
+$ wazuh-manager-certs revoke /tmp/leaf.pem; echo $?
+revoked serial 55B388E6000D88BF3F377304152C773FF2193B85 of Wazuh Root CA; CRL number 1797011877; CRL digest 76bfd3ba0b6922089eeaebc08fef43e2dc6c6ca4272617c02590aeebec62297d
+0
+$ wazuh-manager-certs revoke /tmp/leaf.pem; echo $?
+serial 55B388E6000D88BF3F377304152C773FF2193B85 is already revoked by Wazuh Root CA; nothing written
+0
+```
+
+### `import-crl`
+
+`import-crl <file>` merges the CRLs of a PEM file into `crl.pem`: the CRLs were signed where the CA key is
+(another node, or a PKI off this host), so nothing is signed here. It runs on any node, master **or** worker
+(`main.cpp` applies G0 and not G7, like `revoke`), and does not touch the bundle or its generation. The
+operator side (when to use it, how to issue the CRL, the worker-to-master procedure) is
+[Importing a CRL signed elsewhere](../../../docs/ref/modules/remoted/ca-rotation.md#importing-a-crl-signed-elsewhere).
+`runImportCrl()` (`src/commands/importCrl.cpp`) does, in this order (every message is prefixed
+`wazuh-manager-certs: import-crl: `):
+
+| # | Step | Refusal → exit, message |
+|---|---|---|
+| 1 | The input is read with the 1 MiB `readBounded()` and parsed with `ca_bundle::readPemCrls()`; every CRL is judged **before** anything is opened or locked, so a refused file does not even create `<bundle>.lock` | not root → 2; unreadable → 2 `input file …`; an undecodable or encrypted block → 1 `<file>: a PEM block cannot be decoded; nothing imported`; no `X509 CRL` block → 1 `<file> holds no PEM CRL (an 'X509 CRL' block); convert a DER one with 'openssl crl -inform DER'` |
+| 1b | Per CRL, in file order, the first that fails refuses the file | no AKI key id (a version 1 CRL has none) → 1 `CRL #<n> of <file> (issuer <DN>) has no authority key identifier (a version 1 CRL has none); issue it with authorityKeyIdentifier and crlNumber`; no usable CRL number → 1 `… has no usable CRL number (absent, negative or larger than 63 bits)`; CRL number `INT64_MAX` → 1 `… has the largest CRL number there is; revoke could never write a later one`; a negative serial → 1 `… lists a negative serial number`; a critical extension, or `issuingDistributionPoint`/`deltaCRLIndicator` in the CRL or `certificateIssuer` in an entry, critical or not → 1 `… carries the extension <name>; critical extensions and delta, partitioned and indirect CRLs are not supported`; two CRLs of one issuer → 1 `<file> holds two CRLs of <DN> (keyid <hex>); import one per issuer` |
+| 2 | `prepareWrite()`: the exclusive `<bundle>.lock`, blocking like `add` | the bundle's own messages, 2 |
+| 3 | C1: the bundle read again under the lock: its CAs decide which CRLs are alive, its group becomes `crl.pem`'s | 2 `cannot read the CA bundle (<reason>)` |
+| 4 | `isLive()` over every CRL (same issuer, a CA of the bundle that may sign CRLs, and a signature that verifies with it) | none alive → 1 `no CRL of <file> is signed by a CA in the local CA bundle: <DN> (keyid <hex>)[, …]`; each live one past its `nextUpdate` → warning `the CRL of <DN> (keyid <hex>) is past its nextUpdate; that does not stop it from being imported or served` |
+| 5 | C3-C7: `mergeCrls()`, the merge `--from-master` runs, with the wording of a file (`CrlMergeWording`): one try of the shared lock on `ca/`, the local `crl.pem` read safely, the dead issuers pruned, the serial-set rule per issuer | busy `ca/` → 2; unusable `crl.pem` → 2 `… cannot be used (<reason>); refusing to overwrite existing revocations; restore it from a backup, or move it aside, import or revoke again what it held and repeat import-crl`; a CRL not alive beside live ones → warning `ignored the file's CRL of <DN> (keyid <hex>): it is not signed by a CA in the local CA bundle`; a conflict → 1 `the CRLs of <DN> (keyid <hex>) diverge: only this node revokes <serials>; only the file revokes <serials>; import a CRL that also lists the serials only this node has (CRLs must be cumulative)`; over 64 KiB → 1 `the CRL would exceed 65536 bytes`; write failures → 2; nothing to change → 0, stdout `CRLs already up to date; nothing written`; written → 0, stdout `imported <n> CRL(s) from <file>; CRL digest <hex>`, with a `dropped the CRL of <issuer> (keyid <hex>): its CA is no longer in the CA bundle` warning per pruned CRL |
+
+Locks: `<bundle>.lock` exclusive first, then **one** `LOCK_SH|LOCK_NB` attempt on `ca/` (absent: it goes on without
+the lock; busy: exit 2, never waits: only the resolver holds it exclusively, and the bundle lock is held meanwhile). A
+CRL whose serials are all already in `crl.pem` replaces the stored one only when it lists exactly the same serials in
+a later issue (a higher CRL number, or the same number and a later thisUpdate), which is how a reissue refreshes
+`nextUpdate`. A refusal writes nothing and leaves no `crl.pem.tmp.*`.
+
+```
+$ openssl ca -config ca.cnf -gencrl -crlexts crl_ext -out ca.crl.pem
+$ wazuh-manager-certs import-crl ca.crl.pem; echo $?
+imported 1 CRL(s) from ca.crl.pem; CRL digest 76bfd3ba0b6922089eeaebc08fef43e2dc6c6ca4272617c02590aeebec62297d
+0
+$ wazuh-manager-certs import-crl ca.crl.pem; echo $?
+CRLs already up to date; nothing written
+0
+```
+
 ### Guards
 
 In the order they are evaluated, and which commands they apply to:
 
 | # | Guard | Refuses when | Commands | Exit |
 |---|---|---|---|---|
-| G0 | Not root | `geteuid() != 0` | all four + `--from-master` | 2 |
-| G7 | Cluster worker | `cluster.node_type` is `worker` (run `--from-master` there instead) | all four | 2 |
+| G0 | Not root | `geteuid() != 0` | all four + `--from-master`, `revoke`, `import-crl` | 2 |
+| G7 | Cluster worker | `cluster.node_type` is `worker` (run `--from-master` there instead) | all four (**never** `revoke` or `import-crl`) | 2 |
 | G7' | Not a cluster worker | `cluster.node_type` is anything but `worker` — the mirror of G7 | `--from-master` | 2 |
 | GP | Existing bundle malformed | `parseBundle()` of the file on disk is not well formed | all four + `--from-master` | 2 |
 | GI | Input malformed or empty | same, for `<file>`, or it carries no certificates | `add` | 2 |
@@ -331,7 +559,8 @@ the same certificates** ⇒ 0, equal with different ones ⇒ the pull carries on
 under that generation (D-16), behind ours ⇒ 1 (ours is what the local block claims, 0 with no
 block, so a worker whose local block is gone installs any non-zero generation) → a body that did not parse ⇒ 2 → a publication block
 in the body that disagrees with the header ⇒ 1 → `finishWrite()` with the master's generation, which still runs G4, G6, G5 and
-GH against this node's own leaf.
+GH against this node's own leaf. The CRL half that follows a successful pull has its own sequence, in
+[its section](#--from-master-the-crl-half).
 
 Nothing relaxes the verification of the master: there is no flag for it, the trust material is this
 node's own bundle (as an in-memory blob, so libcurl never opens a file outside the 1 MiB cap), the
@@ -373,6 +602,10 @@ the per-guard codes are in [Guards](#guards) above.
 | `tests/unit/managerCertsWrite_test.cpp` (suites `BundleWriteLock`/`AtomicWrite`/`ManagerCertsAdd`) | The lock blocks a second writer, refuses a symlinked or non-root lock file, and notices one replaced while it waited; `atomicWrite()` preserves owner and mode, aborts when the destination changed since it was read, survives ten runs with every `pid.0..9` temporary name already taken, never lets a concurrent reader see a partial file, and — one case per row of the failure matrix — leaves the destination byte for byte intact when any syscall before the rename fails (a failed `fsync` of the directory afterwards is success with a warning); `add` waits for the next second and publishes strictly increasing generations, refuses a clock behind the publication or moved backwards during the wait, refuses duplicates (in the bundle and within the input), non-CAs, expired and unreadable dates, the 7th certificate, an oversized result and one that would leave the leaf unsigned, re-checks dates and the chain **after** the wait, and — the happy path — writes a bundle whose `vouch()` returns exactly the new publication with owner and mode preserved. Two cases bound the transaction in TIME as well: a FIFO at the configured bundle path is refused, and one swapped in for the destination between the read and the rename aborts the publication — each call runs on a thread with a 10 s budget, because the bug they pin (an open without `O_NONBLOCK`) does not fail, it hangs, and it hangs holding the exclusive lock |
 | `tests/unit/managerCertsWriteRemoveStampPrune_test.cpp` (suites `ManagerCertsRemove`/`ManagerCertsPruneExpired`/`ManagerCertsStamp`) | `remove` drops **every** copy of a duplicated identity (`{A,A,B}` → `{B}`), refuses an identity the bundle does not carry without republishing, refuses removing the only CA that chains to the leaf (CA-28) and refuses a removal that would still leave 7 certificates; `prune-expired` keeps the signing CA while dropping the expired one, refuses a prune whose result is still oversized or empty, and — with nothing expired — writes **nothing** (same SHA-256 **and** mtime, same generation, no wait) while warning when the bundle is unstamped or its hash is stale (C35/C36i); `stamp` publishes a plain PEM and the file it writes parses back with the same certificates and a `vouch()` that returns exactly the new publication (C29/CA-29); all three refuse on a worker (CA-30) |
 | `tests/unit/managerCertsFromMaster_test.cpp` (suites `ManagerCertsFromMaster`/`ManagerCertsMasterTransport`) | Through the `MasterTransport` seam: a higher generation is installed and `vouch()` over the result returns exactly the master's number, the chain is validated against the LOCAL leaf (a CA fabricated in the response proves nothing), `0` and a generation behind ours are exit 1, an equal one over the same certificates is a no-op while an equal one over different certificates repairs the bundle in place under that same generation (D-16), a missing or non-numeric header is exit **2** (C38b), a body that does not parse is 2, and a body whose publication block disagrees with the header is 1; the four cases that prove skipping G8 skipped nothing else — a candidate with no CA for this leaf, 0 certificates, 7 certificates and an oversized serialisation, all under an explicit publication — are exit 1 with the local bundle unchanged; plus the URL built from components (the default prefix without `//`, IPv6 bracketed) and every unusable address refused without connecting. Through the `CurlPort` seam: every option that decides what the connection trusts, with its value (blob = the local bundle, `CAPATH` cleared, `VERIFYPEER` 1, `VERIFYHOST` 2, `PROXY` empty, no redirects, 10 s), that a refused `setopt` ends the run **before** `curl_easy_perform()`, that only a 200 counts, that the cap drops a crossing chunk whole, and that only the last response's generation header survives |
+| `tests/unit/managerCertsRevoke_test.cpp` (suite `Revoke`, builders in `tests/unit/testRevokePki.hpp`) | `revoke`'s contract case by case: first, second and post-delete revocations with the CRL number monotonic even when the clock goes back, the resolver's leaf + CA format, Ed25519 signing without a digest, every refusal of the contract with `crl.pem` left untouched and no temporary, an encrypted key that never prompts, the bundle read only under the bundle lock, both locks bounded and taken `ca/` first, the publish race, the 64 KiB cap, idempotence, `root:<group> 0640`, pruning of dead issuers only, two concurrent revocations keeping both serials, the worker warning, and no key material ever written |
+| `tests/unit/managerCertsFromMasterCrl_test.cpp` (suite `FromMasterCrl`) | `--from-master`'s CRL half through the `MasterTransport` and `LockIo` seams: it runs only with the sub-request and from both exit-0 ends of the bundle half, with the re-read bundle as its trust anchor; a 404 is exit 0 without touching `ca/` or `crl.pem`; every other answer is judged before anything is touched, with its exit; `ca/` is try-locked once, without waiting, only after a valid 200, and held while writing; the merge by serial sets (subset, superset, divergence) whatever the CRL numbers say; issuers by name **and** key; pruning only when writing; a hostile local `crl.pem`, the 64 KiB cap and the publish race all refused with the file intact |
+| `tests/unit/managerCertsFromMasterCrl_test.cpp` (suite `ImportCrl`, at the end of the file) | `import-crl` through the `LockIo` seam: a file without a PEM CRL, with an undecodable block, outside the profile (v1, no AKI, no or negative CRL number, negative serial, critical or refused extensions) or with two CRLs of one issuer is refused whole, before any lock; text and foreign blocks around the CRLs are skipped; the order `<bundle>.lock`, then one try of `ca/`; a hostile local `crl.pem`; a superset replaces, a subset, an equal one or one with the same serials and a newer `nextUpdate` changes nothing, missing serials plus new ones is a conflict; other issuers kept byte for byte; foreign CRLs ignored or refused; an intermediate as issuer; dead issuers pruned only when writing; the 65536-byte cap; a stale `nextUpdate` warns and imports; the worker to master to worker route |
+| `tests/unit/managerCertsCrlReport_test.cpp` (suite `CrlReport`) | `runInspectCrl()`/`runCheckCrl()`: nothing at all without `crl.pem`; `inspect`'s exact section per CRL and the digest line; `check`'s two warnings (issuer not in the bundle, signature that does not verify); an unusable file is a warning in both |
 | `tests/component/manager_certs_from_master_test.sh` (ctest `manager_certs_from_master`) | The compiled binary against a real `SSLServer` (`tests/testHttpsMaster.hpp`), over a real handshake — the part no seam can fake (C39h): a master signed by a CA this node does not carry, one with the wrong identity, one trusted **only** through `SSL_CERT_FILE`/`SSL_CERT_DIR`, and an empty local bundle are all exit 2 with the bundle untouched, while an inherited `https_proxy` pointing nowhere is ignored and the pull still succeeds; a 1 MiB body exactly at the cap is installed, 1 MiB + 1 is refused (in one response and across two chunks alike), a body that stops halfway is refused, 302/500/206 with a perfectly valid payload are refused; the configured prefix produces `/wazuh-manager/cacerts` (no `//`), `--master ::1` produces `https://[::1]:<port>/…`, an unreachable port names `--port` and the `scp` fallback, and running it on a master refuses without leaving a lock file |
 | `tests/cli/manager_certs_cli_test.sh` (ctest `manager_certs_cli`) | `--version`/`--help` work with `$WAZUH_MANAGER_HOME` unset and no configuration anywhere (RF-10); `-f` to a missing file, a config whose bundle is missing, and a config whose leaf is missing each exit 2 — the three environment paths `runInspect()`/`runCheck()` never see, because they are pure functions over an already-parsed bundle. For `add` (root only, skipped otherwise): a worker refuses without leaving a lock file behind, a refused `add` leaves the bundle's bytes and mtime untouched with no temporary left, and **two real processes adding at once keep both certificates** — the one thing no in-process test can show. For the other three (root only): `stamp` turns a plain PEM into a bundle the binary's own `check` then accepts, `add` + `remove` round-trip a certificate by the identity `inspect` printed with strictly growing generations, a `remove` of an absent identity and a `prune-expired` with nothing expired both leave the bytes and the mtime alone (the second one still warning about an unpublished bundle), and all three refuse on a worker without leaving a lock file |
 
@@ -460,3 +693,8 @@ would be a second output contract to keep in sync with the table for no one.
 - [CA Rotation Runbook](../../../docs/ref/modules/remoted/ca-rotation.md) — the operator-facing
   procedure this tool is built for: the fixed step order across `add`/`--from-master`/`remove`, why
   it cannot be reordered, and how to read `ca_generation`.
+- [Revoking a leaf certificate](../../../docs/ref/modules/remoted/ca-rotation.md#revoking-a-leaf-certificate) —
+  the operator runbook of `revoke` and of the CRL half of `--from-master`: the order, what it does not
+  cover, and never deleting `crl.pem`.
+- [Importing a CRL signed elsewhere](../../../docs/ref/modules/remoted/ca-rotation.md#importing-a-crl-signed-elsewhere) —
+  the operator runbook of `import-crl`: what it accepts, CRLs must be cumulative, and the worker-to-master procedure.

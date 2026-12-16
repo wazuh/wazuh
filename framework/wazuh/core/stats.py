@@ -42,7 +42,7 @@ class _Histogram(NamedTuple):
 # ---------------------------------------------------------------------------------------------
 
 # Endpoints whose `remoted.http.<endpoint>.responses.*` family the module registers.
-_HTTP_ENDPOINTS = ('stateless', 'stateful', 'stats', 'config', 'enroll', 'cacerts')
+_HTTP_ENDPOINTS = ('stateless', 'stateful', 'stats', 'config', 'enroll', 'cacerts', 'crl')
 
 # The closed status set of that family; some cells are structurally zero for a given endpoint
 # but are kept so every endpoint reports the same vocabulary.
@@ -168,6 +168,17 @@ _REMOTED_METRIC_GROUPS = {
             'limit': 'remoted.cacerts.rate_limit.limit',
             'burst': 'remoted.cacerts.rate_limit.burst',
             'available': 'remoted.cacerts.rate_limit.available',
+        },
+    },
+    'crl': {
+        'served': 'remoted.crl.served',
+        'not_found': 'remoted.crl.not_found',
+        'rate_limited': 'remoted.crl.rate_limited',
+        'invalid_dropped': 'remoted.crl.invalid_dropped',
+        'rate_limit': {
+            'limit': 'remoted.crl.rate_limit.limit',
+            'burst': 'remoted.crl.rate_limit.burst',
+            'available': 'remoted.crl.rate_limit.available',
         },
     },
     'vd_scan': {

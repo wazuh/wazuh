@@ -66,7 +66,7 @@ pressure.
 | Block | Meaning |
 |---|---|
 | `name`, `description` | Free text; `name` is echoed by `--validate` and recorded as `meta.scenario_name` |
-| `mode` | `uds` or `agent` (required: anything else is refused). **MAY** be omitted from the file only when `--mode` supplies it per run, which is how the relay overhead is measured on one file. `engine` lanes run in both modes: agent mode posts to remoted's `POST /stateless`, uds mode straight to the engine's `POST /events/enriched` (see [13](13-engine-event-streams.md)). `scan_vd`, `cacerts` and `enroll_https` steps are `agent`-mode only, `delete_agent` `uds`-mode only |
+| `mode` | `uds` or `agent` (required: anything else is refused). **MAY** be omitted from the file only when `--mode` supplies it per run, which is how the relay overhead is measured on one file. `engine` lanes run in both modes: agent mode posts to remoted's `POST /stateless`, uds mode straight to the engine's `POST /events/enriched` (see [13](13-engine-event-streams.md)). `scan_vd`, `cacerts`, `crl` and `enroll_https` steps are `agent`-mode only, `delete_agent` `uds`-mode only |
 | `defaults` | Inherited by every lane step unless overridden (below) |
 | `lanes` | A named map of **lane definitions**. A lane is an ordered list of steps one agent walks (see below). Lanes are the reusable unit — many fleets reference the same lane |
 | `fleets` | One or more fleets (none is refused), below |
@@ -134,6 +134,7 @@ independent.
 | `engine` | An H/E event batch: `POST /stateless` (agent mode) or the engine's `POST /events/enriched` (uds mode) | Optional `header` block shapes the H line; `batching: "agent"` (with `batch_size_bytes`, `batch_interval`, `retry_max_attempts`) groups and retries events as the agent does, and `start_jitter` staggers the fleet; see [13](13-engine-event-streams.md) |
 | `scan_vd` | A feed-update re-scan request to `POST /scan/vd` | `agent` mode only; takes ONLY `feed_offset` and the timing fields — no payload; see [14](14-scan-vd.md) |
 | `cacerts` | A body-less `GET /cacerts` (the CA that signs the listener certificate) | `agent` mode only; takes ONLY the timing fields (`repeat_count`, `repeat_delay`, `initial_delay`); see [15](15-cacerts.md) |
+| `crl` | A body-less `GET /crl` (the revocation lists of the manager's TLS leaf certificates) | `agent` mode only; takes ONLY the timing fields (`repeat_count`, `repeat_delay`, `initial_delay`); see [17](17-crl.md) |
 | `enroll_https` | A `POST /enroll` of a FRESH agent name with the `wazuh-enroll+jwt` bearer of an enrollment token | `agent` mode only; takes ONLY the timing fields; the token comes from `--enroll-token-file` / `WAZUH_ENROLLMENT_TOKEN`, never from the scenario; see [16](16-enroll-https.md) |
 | `raw` | A deliberately invalid `/stateful` body, never compressed | `raw` picks the body: `garbage` or absent → `this is not a flatbuffer at all`; `empty` → an empty body; `oversized` → a single byte (it does not trip a size limit; use a large `documents` spec for the `413`); `not_full_session` or any other value → `not a full session message`. None of them is a FlatBuffer, so every one exercises the verifier's rejection, not a valid non-`FullSession` message |
 
@@ -184,7 +185,7 @@ that does not parse is refused at load.
 | `drain_timeout` | The bounded shutdown window (see [10](10-error-handling-and-shutdown.md)); `60s` when unset. The sender's `--drain-timeout` flag, when set (> 0), overrides it |
 
 **What `requests_per_second` counts**: `/stateful` sessions, `POST /_internal/agents/delete`,
-`POST /scan/vd`, `GET /cacerts` and measured `POST /enroll` requests, one token each (not
+`POST /scan/vd`, `GET /cacerts`, `GET /crl` and measured `POST /enroll` requests, one token each (not
 `/control`, not `/stateless`, not the bootstrap enrollment). A session's document count does NOT weigh against it — a VD full sync of 500 documents is one
 FlatBuffer, one request, one token. Session *volume* is shaped with `documents.count`/`size_bytes`
 and observed in the summary's `documents_per_second`; the rate knob shapes how often the server sees
@@ -217,6 +218,7 @@ budget spent).
     "stateless": { "s202": { "gte": 1 } },
     "scan":      { "sent": { "eq": 100 }, "other": { "eq": 0 } },
     "cacerts":   { "sent": { "eq": 200 }, "s200": { "eq": 200 }, "other": { "eq": 0 } },
+    "crl":       { "sent": { "eq": 200 }, "s200": { "eq": 200 }, "other": { "eq": 0 } },
     "enroll_https": { "sent": { "eq": 100 }, "s200": { "eq": 100 }, "s401": { "eq": 0 }, "other": { "eq": 0 } },
     "control":   { "startup_err": { "eq": 0 } },
     "deletes":   { "err": { "eq": 0 } },
@@ -229,7 +231,7 @@ budget spent).
 Assertions run against the run's **final total counters** (the summary's `totals` section, same
 names; `s5xx` is the derived `s500 + s503`). The group keys and their counters are the tables in
 `internal/verdict/verdict.go`: `sessions` (every `totals.sessions` key except `bytes_sent`, plus
-`s5xx`), `stateless`, `control`, `scan`, `cacerts`, `enroll_https`, `deletes` (each with exactly
+`s5xx`), `stateless`, `control`, `scan`, `cacerts`, `crl`, `enroll_https`, `deletes` (each with exactly
 the keys of its `totals` block), and the two top-level counters `transport_errors` and
 `retries_exhausted`. Operators are `eq`, `gte` and `lte`; several on one counter form a
 conjunction, and an empty assertion (`{}`) is refused. **Counters only, by design**: statuses and counts are properties of the
@@ -282,7 +284,7 @@ already invalid — judging counters produced by an unauthenticated fleet would 
   The one opt-in exception is the `expected` block above — counter-only contract assertions, exit
   `3` on failure. What the sender always fails on is a broken run (a `401`, a non-`200` answer to a
   `/control` `startup` or `notify`, a `400` from `/stateless`, an answer outside the contract of
-  `/scan/vd`, `/cacerts` or a measured `/enroll`, a dump that cannot be decoded, any transport error
+  `/scan/vd`, `/cacerts`, `/crl` or a measured `/enroll`, a dump that cannot be decoded, any transport error
   in `uds` mode), because those mean the measurement itself is invalid — see
   [10](10-error-handling-and-shutdown.md).
 - The scenario file used **MUST** be copied into the run's artifacts verbatim (`run_benchmark.sh` does), together with

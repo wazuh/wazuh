@@ -668,3 +668,170 @@ TEST(RemotedModuleValidateTls, RefusesAMissingKeyNamingIt)
     EXPECT_EQ(remoted_module_validate_tls(&cfg, error, sizeof(error)), -1);
     EXPECT_NE(std::string {error}.find("/nonexistent/remoted-key.pem"), std::string::npos) << error;
 }
+
+// -----------------------------------------------------------------------------
+// GET /crl through the real module: the facade registers the route, the source's warnings reach
+// the module's log, and the route has its own bucket sized like /cacerts'. Every case configures
+// ca_certificate_path in a throwaway directory, so crl.pem is that directory's and nothing under
+// /etc/wazuh-manager is ever read or written.
+// -----------------------------------------------------------------------------
+
+#include "ca_bundle/ca_bundle.hpp"
+#include "testCrls.hpp"
+
+namespace
+{
+    /// A CA that signs the listener's leaf, written with the leaf and its key into a throwaway
+    /// directory, plus the module configuration that points at them.
+    struct CrlModulePki
+    {
+        remoted::test::crls::TempDir dir {"rmt-utest-crl"};
+        remoted::test::crls::TestCa ca {remoted::test::crls::makeTestCa("rmt-utest-crl-ca", "\x31-key-ca")};
+        std::string bundlePath {dir.file("root-ca.pem")};
+        std::string crlPath {dir.file("crl.pem")};
+        std::string certificatePath {dir.file("leaf.pem")};
+        std::string keyPath {dir.file("leaf-key.pem")};
+
+        CrlModulePki()
+        {
+            const auto leafKey = remoted::test::makeTestKey();
+            const auto leaf = remoted::test::makeCertificate(
+                "rmt-utest-crl-leaf", -60, 3600, leafKey.get(), ca.key.get(), ca.certificate.get(), "IP:127.0.0.1");
+            remoted::test::writePemFile(certificatePath, {leaf.get()});
+            if (!remoted::test::writePemKey(keyPath, leafKey.get()))
+            {
+                throw std::runtime_error("Failed to write the test listener key");
+            }
+            remoted::test::crls::replaceFile(bundlePath, remoted::test::crls::bundleOf({ca.certificate.get()}));
+        }
+
+        remoted_module_config_t config() const
+        {
+            auto cfg = makeConfig();
+            std::snprintf(cfg.certificate_path, sizeof(cfg.certificate_path), "%s", certificatePath.c_str());
+            std::snprintf(cfg.private_key_path, sizeof(cfg.private_key_path), "%s", keyPath.c_str());
+            std::snprintf(cfg.ca_certificate_path, sizeof(cfg.ca_certificate_path), "%s", bundlePath.c_str());
+            return cfg;
+        }
+    };
+
+    int crlStatusOf(const std::string& raw)
+    {
+        const auto space = raw.find(' ');
+        return space == std::string::npos ? -1 : std::atoi(raw.c_str() + space + 1);
+    }
+} // namespace
+
+TEST_F(RemotedModuleTest, CrlRouteIsRegisteredByTheFacade)
+{
+    CrlModulePki pki;
+    const auto cfg = pki.config();
+    remoted_module_start(testLogCallback, &cfg);
+    const auto port = static_cast<std::uint16_t>(cfg.port);
+
+    const auto cacertsBefore = remoted::test::sendGetRequest(port, "/cacerts");
+    ASSERT_EQ(crlStatusOf(cacertsBefore), 200) << cacertsBefore;
+
+    const auto missing = remoted::test::sendGetRequest(port, "/crl");
+    EXPECT_EQ(crlStatusOf(missing), 404) << missing;
+    EXPECT_EQ(remoted::test::splitResponse(missing).first.find("Wazuh-CRL-Digest"), std::string::npos) << missing;
+
+    // The file appears: the registered route serves it on the next request, no restart.
+    const auto crl = remoted::test::crls::makeCrlOf(pki.ca);
+    remoted::test::crls::writeCrlFile(pki.crlPath, remoted::test::crls::setOf({&crl}));
+    const auto present = remoted::test::sendGetRequest(port, "/crl");
+    ASSERT_EQ(crlStatusOf(present), 200) << present;
+    const auto [head, body] = remoted::test::splitResponse(present);
+    EXPECT_EQ(body, remoted::test::crls::canonicalOf(remoted::test::crls::setOf({&crl})));
+    EXPECT_NE(head.find("Wazuh-CRL-Digest: " + remoted::test::crls::recomputedDigestOfPem(body)), std::string::npos)
+        << head;
+
+    const auto cacertsAfter = remoted::test::sendGetRequest(port, "/cacerts");
+    ASSERT_EQ(crlStatusOf(cacertsAfter), 200) << cacertsAfter;
+    EXPECT_EQ(remoted::test::splitResponse(cacertsAfter).second, remoted::test::splitResponse(cacertsBefore).second);
+
+    remoted_module_stop();
+}
+
+TEST_F(RemotedModuleTest, CrlWarnsAboutADroppedCrl)
+{
+    CrlModulePki pki;
+    const auto foreign = remoted::test::crls::makeTestCa("rmt-utest-crl-foreign", "\x32-key-foreign");
+    const auto crl = remoted::test::crls::makeCrlOf(foreign);
+    remoted::test::crls::writeCrlFile(pki.crlPath, remoted::test::crls::setOf({&crl}));
+
+    const auto cfg = pki.config();
+    remoted_module_start(testLogCallback, &cfg);
+    const auto port = static_cast<std::uint16_t>(cfg.port);
+
+    const auto response = remoted::test::sendGetRequest(port, "/crl");
+    EXPECT_EQ(crlStatusOf(response), 404) << response;
+    EXPECT_TRUE(LogRecorder::waitForMessageContaining("1 CRL(s) of crl.pem are not being served"))
+        << "the module did not warn about the CRL no bundle certificate signed";
+
+    remoted_module_stop();
+}
+
+TEST_F(RemotedModuleTest, CrlWarnsAboutANonCanonicalFile)
+{
+    CrlModulePki pki;
+    const auto crl = remoted::test::crls::makeCrlOf(pki.ca);
+    remoted::test::crls::replaceFile(pki.crlPath,
+                                     remoted::test::crls::nonCanonicalOf(remoted::test::crls::setOf({&crl})));
+
+    const auto cfg = pki.config();
+    remoted_module_start(testLogCallback, &cfg);
+    const auto port = static_cast<std::uint16_t>(cfg.port);
+
+    const auto response = remoted::test::sendGetRequest(port, "/crl");
+    EXPECT_EQ(crlStatusOf(response), 404) << response;
+    EXPECT_TRUE(LogRecorder::waitForMessageContaining("no CRL is served: crl.pem is not a canonical CRL file"))
+        << "the module did not warn about a crl.pem it cannot read as canonical";
+
+    remoted_module_stop();
+}
+
+TEST_F(RemotedModuleTest, CrlHasItsOwnBucketSizedByCacertsRateLimit)
+{
+    CrlModulePki pki;
+    const auto crl = remoted::test::crls::makeCrlOf(pki.ca);
+    remoted::test::crls::writeCrlFile(pki.crlPath, remoted::test::crls::setOf({&crl}));
+
+    auto cfg = pki.config();
+    cfg.rate_limit_set = 1;
+    cfg.enroll_rate_limit = REMOTED_MODULE_RATE_LIMIT_UNSET;
+    cfg.cacerts_rate_limit = 1;
+    remoted_module_start(testLogCallback, &cfg);
+    const auto port = static_cast<std::uint16_t>(cfg.port);
+
+    // Spend /cacerts' whole bucket.
+    bool cacertsExhausted = false;
+    for (int request = 0; request < 50 && !cacertsExhausted; ++request)
+    {
+        cacertsExhausted = crlStatusOf(remoted::test::sendGetRequest(port, "/cacerts")) == 429;
+    }
+    ASSERT_TRUE(cacertsExhausted) << "GET /cacerts never answered 429 at 1 request/s";
+
+    // /crl does not share it...
+    const auto first = remoted::test::sendGetRequest(port, "/crl");
+    EXPECT_NE(crlStatusOf(first), 429) << first;
+    EXPECT_EQ(crlStatusOf(first), 200) << first;
+
+    // ...and has one of its own, of the same size.
+    std::string refused;
+    for (int request = 0; request < 50; ++request)
+    {
+        const auto response = remoted::test::sendGetRequest(port, "/crl");
+        if (crlStatusOf(response) == 429)
+        {
+            refused = response;
+            break;
+        }
+    }
+    ASSERT_EQ(crlStatusOf(refused), 429) << "GET /crl never answered 429 at 1 request/s";
+    const auto [head, body] = remoted::test::splitResponse(refused);
+    EXPECT_NE(head.find("Retry-After: "), std::string::npos) << head;
+    EXPECT_EQ(body, R"({"error":"rate_limited"})");
+
+    remoted_module_stop();
+}

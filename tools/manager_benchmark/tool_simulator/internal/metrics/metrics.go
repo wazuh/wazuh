@@ -38,6 +38,15 @@ type Counters struct {
 	// counter of its own precisely so it is not conflated with that.
 	CacertsSent, Cacerts200, Cacerts404, Cacerts503, Cacerts429, CacertsOther uint64
 
+	// Crl* are the GET /crl (revocation list distribution) counters. Crl200 is
+	// a CRL PEM handed out; Crl404 the manager having no list to serve; Crl429
+	// the route's own rate limit refusing it before the list was read
+	// (docu/17-crl.md). CrlOther collects what invalidates the run (a 200
+	// without a CRL block, an unexpected status -- 503 included, the route has
+	// none) -- 429 has a counter of its own precisely so it is not conflated
+	// with that.
+	CrlSent, Crl200, Crl404, Crl429, CrlOther uint64
+
 	// EnrollHTTPS* are the POST /enroll (enrollment-token self-enrollment)
 	// counters (docu/16-enroll-https.md). EnrollHTTPS200 is an agent created;
 	// EnrollHTTPS401 the manager refusing the bearer (unknown, expired or revoked
@@ -76,6 +85,7 @@ func newBucket() *bucket {
 		"shutdown":     NewHistogram(),
 		"scan":         NewHistogram(),
 		"cacerts":      NewHistogram(),
+		"crl":          NewHistogram(),
 		"enroll_https": NewHistogram(),
 	}}
 }
@@ -260,6 +270,31 @@ func (r *Registry) RecordCacerts(fleet, lane string, status int, latencyUS uint6
 		r.add(fleet, lane, func(c *Counters) *uint64 { return &c.Cacerts429 }, 1)
 	default:
 		r.add(fleet, lane, func(c *Counters) *uint64 { return &c.CacertsOther }, 1)
+	}
+}
+
+// RecordCrl classifies a GET /crl outcome and records its latency.
+//
+// 200 (a CRL served), 404 (no list to serve) and 429 (the route's rate limit)
+// are the contract outcomes; anything else lands in CrlOther, which the caller
+// pairs with invalidating the run (a status the contract does not name -- 503
+// included -- or a 200 that did not carry a CRL).
+func (r *Registry) RecordCrl(fleet, lane string, status int, latencyUS uint64) {
+	r.add(fleet, lane, func(c *Counters) *uint64 { return &c.CrlSent }, 1)
+	// A 429 is refused before the handler runs, so its latency is the limiter's and not the
+	// route's: it stays out of the percentiles, as for RecordCacerts.
+	if status != 429 {
+		r.observe(fleet, lane, "crl", latencyUS)
+	}
+	switch status {
+	case 200:
+		r.add(fleet, lane, func(c *Counters) *uint64 { return &c.Crl200 }, 1)
+	case 404:
+		r.add(fleet, lane, func(c *Counters) *uint64 { return &c.Crl404 }, 1)
+	case 429:
+		r.add(fleet, lane, func(c *Counters) *uint64 { return &c.Crl429 }, 1)
+	default:
+		r.add(fleet, lane, func(c *Counters) *uint64 { return &c.CrlOther }, 1)
 	}
 }
 

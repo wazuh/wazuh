@@ -300,6 +300,48 @@
       "value": 3005
     },
     {
+      "name": "remoted.crl.invalid_dropped",
+      "type": "counter",
+      "enabled": true,
+      "value": 9204
+    },
+    {
+      "name": "remoted.crl.not_found",
+      "type": "counter",
+      "enabled": true,
+      "value": 9202
+    },
+    {
+      "name": "remoted.crl.rate_limit.available",
+      "type": "pull",
+      "enabled": true,
+      "value": 9205.0
+    },
+    {
+      "name": "remoted.crl.rate_limit.burst",
+      "type": "pull",
+      "enabled": true,
+      "value": 9206.0
+    },
+    {
+      "name": "remoted.crl.rate_limit.limit",
+      "type": "pull",
+      "enabled": true,
+      "value": 9207.0
+    },
+    {
+      "name": "remoted.crl.rate_limited",
+      "type": "counter",
+      "enabled": true,
+      "value": 9203
+    },
+    {
+      "name": "remoted.crl.served",
+      "type": "counter",
+      "enabled": true,
+      "value": 9201
+    },
+    {
       "name": "remoted.download.bytes.total",
       "type": "counter",
       "enabled": true,
@@ -592,6 +634,60 @@
       "type": "counter",
       "enabled": true,
       "value": 1408
+    },
+    {
+      "name": "remoted.http.crl.responses.2xx",
+      "type": "counter",
+      "enabled": true,
+      "value": 1701
+    },
+    {
+      "name": "remoted.http.crl.responses.400",
+      "type": "counter",
+      "enabled": true,
+      "value": 1702
+    },
+    {
+      "name": "remoted.http.crl.responses.403",
+      "type": "counter",
+      "enabled": true,
+      "value": 1703
+    },
+    {
+      "name": "remoted.http.crl.responses.409",
+      "type": "counter",
+      "enabled": true,
+      "value": 1704
+    },
+    {
+      "name": "remoted.http.crl.responses.413",
+      "type": "counter",
+      "enabled": true,
+      "value": 1705
+    },
+    {
+      "name": "remoted.http.crl.responses.429",
+      "type": "counter",
+      "enabled": true,
+      "value": 1709
+    },
+    {
+      "name": "remoted.http.crl.responses.500",
+      "type": "counter",
+      "enabled": true,
+      "value": 1706
+    },
+    {
+      "name": "remoted.http.crl.responses.503",
+      "type": "counter",
+      "enabled": true,
+      "value": 1707
+    },
+    {
+      "name": "remoted.http.crl.responses.other",
+      "type": "counter",
+      "enabled": true,
+      "value": 1708
     },
     {
       "name": "remoted.http.enroll.latency",

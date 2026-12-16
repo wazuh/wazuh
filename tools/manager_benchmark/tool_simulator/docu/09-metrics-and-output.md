@@ -21,6 +21,7 @@ sessions_sent,sessions_ok,sessions_noop,sessions_409,sessions_400,sessions_401,s
 stateless_sent,stateless_202,stateless_400,stateless_413,stateless_503,stateless_other,events_sent,
 scan_sent,scan_200,scan_409,scan_503,scan_other,
 cacerts_sent,cacerts_200,cacerts_404,cacerts_503,cacerts_429,cacerts_other,
+crl_sent,crl_200,crl_404,crl_429,crl_other,
 enroll_https_sent,enroll_https_200,enroll_https_401,enroll_https_403,enroll_https_409,enroll_https_429,enroll_https_other,
 retries_feed,retries_503,retries_exhausted,transport_errors,
 bytes_sent,documents_sent,
@@ -29,6 +30,7 @@ deletes_ok,deletes_err,
 session_latency_ms_p50,session_latency_ms_p99,notify_latency_ms_p50,notify_latency_ms_p99,stateless_latency_ms_p50,stateless_latency_ms_p99,
 scan_latency_ms_p50,scan_latency_ms_p99,
 cacerts_latency_ms_p50,cacerts_latency_ms_p99,
+crl_latency_ms_p50,crl_latency_ms_p99,
 enroll_https_latency_ms_p50,enroll_https_latency_ms_p99
 ```
 
@@ -72,6 +74,14 @@ enroll_https_latency_ms_p50,enroll_https_latency_ms_p99
   certificate block is counted in `cacerts_200` and invalidates the run. `cacerts_latency_ms_*` is the cost of the
   cheapest route on the listener — TLS plus a file read, no downstream — and **excludes** the `429`s,
   which never reached the handler. A `cacerts` step never retries.
+- `crl_*` are the `GET /crl` counters ([17](17-crl.md)): the revocation-list requests a `crl` step
+  sends. `crl_200` counts CRL sets handed out; `crl_404` (the manager serves no CRL, because
+  nothing has been revoked yet) and `crl_429` (the route's own rate limit,
+  `remote.https.cacerts_rate_limit`, with a bucket of its own) are the manager's contract outcomes;
+  `crl_other` holds any other status, `503` included (the route has none), which invalidates the
+  run. A `200` without the `application/x-pem-file` media type or without an `X509 CRL` block is
+  counted in `crl_200` and invalidates the run. `crl_latency_ms_*` **excludes** the `429`s, which
+  never reached the handler. A `crl` step never retries.
 - `meta.bootstrap` is how the fleet obtained its identities: `"enroll-token"` (`POST /enroll` with
   an enrollment token, the default) or `"1515"` (authd's legacy listener) in agent mode, and `""` in
   uds mode, which enrolls nothing. The bootstrap's own requests appear in NO counter: they are setup,
@@ -145,6 +155,7 @@ Abbreviated (`"..."` stands for keys left out):
                    "events_sent": 1500000, "retries": 0, "retries_exhausted": 0, "events_dropped": 0 },
     "scan": { "sent": 100, "s200": 100, "s409": 0, "s503": 0, "other": 0 },
     "cacerts": { "sent": 100, "s200": 100, "s404": 0, "s503": 0, "s429": 0, "other": 0 },
+    "crl": { "sent": 100, "s200": 100, "s404": 0, "s429": 0, "other": 0 },
     "enroll_https": { "sent": 100, "s200": 100, "s401": 0, "s403": 0, "s409": 0, "s429": 0, "other": 0 },
     "control": { "startup_ok": 100, "startup_err": 0, "notify_ok": 1500, "notify_err": 0,
                  "shutdown_ok": 100, "shutdown_err": 0 },
@@ -162,6 +173,7 @@ Abbreviated (`"..."` stands for keys left out):
     "shutdown":  { "count": 100,    "p50": 1.5, "p90": 2.4, "p95": 3.0,  "p99": 4.5,  "max": 7.0,   "avg": 1.7 },
     "scan":      { "count": 100,    "p50": 1.0, "p90": 1.8, "p95": 2.2,  "p99": 3.0,  "max": 5.0,   "avg": 1.1 },
     "cacerts":   { "count": 100,    "p50": 0.8, "p90": 1.2, "p95": 1.5,  "p99": 2.0,  "max": 4.0,   "avg": 0.9 },
+    "crl":       { "count": 100,    "p50": 0.8, "p90": 1.2, "p95": 1.5,  "p99": 2.0,  "max": 4.0,   "avg": 0.9 },
     "enroll_https": { "count": 100, "p50": 6.0, "p90": 9.0, "p95": 11.0, "p99": 15.0, "max": 30.0,  "avg": 6.5 }
   },
   "by_fleet": {
@@ -191,7 +203,7 @@ Abbreviated (`"..."` stands for keys left out):
   running.
 - `latency_ms` carries one histogram per request kind, never one merged number: a notify, a
   1000-document session and an engine batch belong to different distributions. The kinds are
-  `session`, `stateless`, `notify`, `startup`, `shutdown`, `scan`, `cacerts` and `enroll_https`,
+  `session`, `stateless`, `notify`, `startup`, `shutdown`, `scan`, `cacerts`, `crl` and `enroll_https`,
   each `{count, p50, p90, p95, p99, max, avg}` in milliseconds, and a kind with no
   sample is left out of that bucket. `throughput.sessions_per_second` counts `/stateful` attempts,
   and every `throughput` rate divides by `meta.duration_sec`.
@@ -244,7 +256,7 @@ distinction is the point):
 - `run: VALID (exit 0)`, `run: VALID, but the scenario's expected block failed (exit 3)` or
   `run: INVALID (measurement not trustworthy) (exit N)`.
 
-There is no `/cacerts` or `/enroll` line; those counters are in the artifacts only.
+There is no `/cacerts`, `/crl` or `/enroll` line; those counters are in the artifacts only.
 
 ## What is not measured here
 

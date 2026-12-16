@@ -115,8 +115,11 @@ src/http_server/
 │                            #   judged against the clock on every call (GET /cacerts, GET /tls, notify)
 ├── caPublicationRecord.hpp/.cpp # the private record of the bundle's last publication (var/run/remoted-ca-bundle/)
 ├── caRecordEvents.hpp/.cpp  # CaRecordEvent derivation + the bounded CaRecordEventMailbox
+├── crlSource.hpp/.cpp       # `crl.pem` next to the CA bundle as ONE bounded read: the CRLs a certificate of
+│                            #   the current bundle signed + their digest (GET /crl, notify `crl_generation`)
+├── crlGenerationProvider.hpp # the notify's `crl_generation` provider over a weak IHttpServer
 ├── fileRead.hpp/.cpp        # bounded, injectable POSIX read + failure cause
-├── endpointRateLimiter.hpp/.cpp # token bucket per endpoint (GET /cacerts, POST /enroll)
+├── endpointRateLimiter.hpp/.cpp # token bucket per endpoint (GET /cacerts, GET /crl, POST /enroll)
 ├── headerUtils.hpp          # case-insensitive header lookup + acceptsZstd() (Accept-Encoding offer, RFC 9110 q)
 ├── compressingResponder.hpp/.cpp # IHttpResponder decorator: zstd-compresses a streamed response
 │                            #   (reservation, headers, plain fallback)
@@ -405,7 +408,8 @@ src/http_server/
        `ciphers`, `groups` (TLS key exchange groups; empty leaves OpenSSL's, or what `OPENSSL_CONF` sets,
        loaded before the privilege drop by `remoted_module_init_tls_library()`), `verification_mode`,
        `dual_stack`, and the two rate limits `enroll_rate_limit` /
-       `cacerts_rate_limit` with their `rate_limit_set` flag (see `rateLimitGate` below).
+       `cacerts_rate_limit` with their `rate_limit_set` flag (see `rateLimitGate` below;
+       `cacerts_rate_limit` sizes two buckets, one for `GET /cacerts` and one of its own for `GET /crl`).
        `certificate_path`/`private_key_path` are file paths (not PEM content) opened by the
        module itself, after `remoted` has already dropped root privileges (`Privsep_SetUser()`)
        -- so both files (and `ca_path`, when configured) must be readable by the unprivileged
@@ -484,17 +488,20 @@ src/endpoints/
 ├── taskManagerWpkAuthorizer.hpp/.cpp # IWpkAuthorizer asking the task manager (POST /v1/tasks/wpk-authorization)
 ├── cacertsEndpoint.hpp/.cpp  # GET /cacerts: the CA the listener cert chains to, certificates only (no auth)
 ├── cacertsMetrics.hpp        # remoted.cacerts.* + remoted.server.tls.* name catalog
-├── rateLimitGate.hpp/.cpp    # per-endpoint rate limit of the two unauthenticated routes
+├── crlEndpoint.hpp/.cpp      # GET /crl: the validated CRL set + Wazuh-CRL-Digest (no auth)
+├── crlMetrics.hpp            # remoted.crl.* name catalog
+├── rateLimitGate.hpp/.cpp    # per-endpoint rate limit of the three unauthenticated routes
 └── agentRequestLimiter.hpp   # per-agent open-request cap + the AdmittedResponder that releases it
 ```
 
 - **`rateLimitGate.hpp/.cpp` (ns `remoted::endpoints::ratelimit`):** `Gate` charges an
   `EndpointRateLimiter` (`http_server/endpointRateLimiter.hpp`) and, when the bucket is empty, sends
   `429` + `Retry-After` in the route's own envelope, counting it in both metric families. `wrap()`
-  puts a `Gate` in front of a whole `RouteHandler`. These are **the two routes no credential can
-  gate**: an enrolling agent has no `client.keys` entry and a trust-bootstrapping one has no anchor,
-  so neither can sit behind the bearer-token gateway that bounds every other route. `GET /cacerts`
-  is wrapped at registration. `POST /enroll` is not: its handler charges a `Gate` itself, only once
+  puts a `Gate` in front of a whole `RouteHandler`. These are **the three routes no credential can
+  gate**: an enrolling agent has no `client.keys` entry, a trust-bootstrapping one has no anchor and
+  the revocation list is published to whoever checks a certificate,
+  so none of them can sit behind the bearer-token gateway that bounds every other route. `GET /cacerts`
+  and `GET /crl` are wrapped at registration, each with its own limiter of the same settings. `POST /enroll` is not: its handler charges a `Gate` itself, only once
   the request passed its credential check, from one of two buckets of the same rate — verified password or enrollment token with uses
   left, or not (a re-enrollment bearer, which only the master can verify, Open mode, and a token the
   store shows as spent: only authd can refuse it, and a found single-use token must not drain the
@@ -518,8 +525,8 @@ src/endpoints/
   on the status code — "it answered 429" would also be true of a gate that did the work first.
 
   The 429 **body** comes from the route (`cacerts::rateLimitedResponse()`,
-  `enrollment::rateLimitedResponse()`), because the two use different error envelopes and the gate
-  has no business choosing; the gate owns only `Retry-After`, which is the limiter's refill time.
+  `crl::rateLimitedResponse()`, `enrollment::rateLimitedResponse()`), because they do not share one
+  error envelope and the gate has no business choosing; the gate owns only `Retry-After`, which is the limiter's refill time.
   A disabled limiter (rate `0`) makes `wrap()` hand back the original handler, so "no limit" costs
   nothing per request — not even the wrapper's indirection.
 
@@ -535,7 +542,7 @@ src/endpoints/
   publishes `available` as a pull metric, and a scrape must never cost an agent its enrollment.
 
 - **`GET /cacerts` (`cacertsEndpoint.hpp/.cpp`, ns `remoted::endpoints::cacerts`):** with the health probe
-  and `POST /enroll`, one of the three routes registered as a *raw* `addRoute()` — no `AuthGateway` (the caller holds
+  and `POST /enroll`, one of the routes (with `GET /crl`, four) registered as a *raw* `addRoute()` — no `AuthGateway` (the caller holds
   no credential yet: this is how it gets the CA to trust the manager with), `countAgainstBudget=false`
   (a trust bootstrap is never shed under memory pressure), `Buffered`, under the global prefix like
   every route. `makeHandler(std::function<CaCertificateSnapshot()> snapshotOf, CacertsMetrics,
@@ -635,6 +642,46 @@ src/endpoints/
   in that same call instead of waiting for the next drain. Every event is still said exactly once,
   by whichever consumer notices it first, and a guard that fails between two ticks is reported by
   the very next request instead of a day later.
+
+- **`GET /crl` (`crlEndpoint.hpp/.cpp`, ns `remoted::endpoints::crl`):** the same route class as `GET /cacerts` — a raw
+  `addRoute()` with no `AuthGateway`, `countAgainstBudget=false`, wrapped by `ratelimit::wrap()` with a
+  limiter of its own (`m_crlRateLimiter`, built from the same settings as the `/cacerts` one, so the two
+  routes have independent buckets of one size and neither can starve the other; `0` disables both),
+  under the global prefix. `makeHandler(std::function<CrlSnapshot()> snapshotOf, CrlMetrics,
+  const EndpointHttpMetrics*)` never touches the filesystem: it calls `snapshotOf()`, the lambda the
+  facade passes that locks a `weak_ptr` to the server and calls `crlSnapshot()`, which reads through
+  `CrlSource` (`http_server/crlSource.{hpp,cpp}`); after `stop()` the snapshot is empty and answers `404`.
+  A snapshot with a digest ⇒ `200 Content-Type: application/x-pem-file`, the PEM of the validated CRLs
+  (re-serialised by this process) and `Wazuh-CRL-Digest: <digest>` (64 lowercase hexadecimal digits); no
+  digest ⇒ `404 {"error":"not_found"}` without the header. There is no `401`, `413` or `503` on this route;
+  the `429` is the limiter's, before the handler (`crl::rateLimitedResponse()`), and takes no snapshot.
+  Body and headers are ignored. The WHAT is counted through a `MeteredResponder` on
+  `remoted.http.crl.responses.*` (method label `GET`; no `latency`; the `404` lands in `other`), the WHY on
+  `remoted.crl.*`.
+
+  `CrlSource` reads `crl.pem` (`ca_bundle::crlPathFor(<remote.https.ca_certificate>)`, so next to the
+  bundle) with `ca_bundle::kMaxCrlBytes` (64 KiB, 65536 bytes) and, when the file holds at least one CRL, the bundle
+  too (at most 1 MiB), under one mutex. `snapshot()` always rereads, so every `GET /crl` costs one
+  read of `crl.pem` and, with CRLs in it, one of the bundle; `descriptor()` rereads at most once per
+  `kDescriptorRefresh` (1 s), so the notify can be up to 1 s behind the header. The served set is the CRLs
+  `ca_bundle::crlSignedBy()` holds for some certificate of the current bundle; the digest is
+  `ca_bundle::crlContentSha256()` of exactly that set, and never the digest of the empty set: no valid CRL
+  means no digest, hence `null` in the notify and `404`. The set is re-evaluated only when the pair (hash of
+  `crl.pem`, hash of the bundle) changes. Failure behaviour: `crl.pem` absent (ENOENT) or 0 bytes ⇒ empty **at
+  once** (the next `GET /crl` answers `404`, the notify says `null` within a second; the CRLs are forgotten;
+  no warning); `crl.pem` unreadable, over the cap or not a canonical CRL file, or the bundle unreadable or
+  malformed ⇒ the **last good set** keeps being served and announced, even against a bundle whose CA is no
+  longer in the current one, and the source warns at most once every 90 s per cause, with the prefix `CRL: keeping the
+  last good CRL set: ` (or `CRL: no CRL is served: ` when there is none); CRLs not signed by any certificate of the
+  bundle are dropped, and the warning `CRL: <n> CRL(s) of crl.pem are not being served: not signed by any
+  certificate of the CA bundle` says so. The warnings are the source's, never the handler's.
+
+  The dropped count is `remoted.crl.invalid_dropped`: it is added at each evaluation but handed to the
+  handler only with a snapshot, so it only moves with a `GET /crl` (the warning does not wait for one). The
+  `CrlSource` is rebuilt at each `start()`. A CRL made outside the tool (for instance by
+  `openssl ca -gencrl`) is served once `wazuh-manager-certs import-crl` has brought it into `crl.pem`. Limits: agents do not enforce the CRL yet: the manager publishes it, and revoking a leaf does not by itself stop an agent from trusting it.
+  The operator side is in [`ca-rotation.md`](../../../docs/ref/modules/remoted/ca-rotation.md#revoking-a-leaf-certificate)
+  and the wire contract in [`https-events-api.md`](../../../docs/ref/modules/remoted/https-events-api.md#crl-endpoint-get-crl).
 
 - **Endpoint handler (async):**
   `using AuthenticatedHandler = std::function<void(std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder>)>;`
@@ -858,7 +905,12 @@ What the handler does for each, by code path:
    (`IHttpServer::caDescriptor()` → `CaCertificateSource::descriptor()`, revalidated at most once a
    second by `kDescriptorRefresh`); the member is absent only when the provider is unset (a handler
    built without one, as in the unit tests), which is not the confirmed-empty `null`. The facade
-   always installs it.
+   always installs it. `crl_generation` comes from `Config::crlGenerationProvider`
+   (`makeCrlGenerationProvider()` over `IHttpServer::crlDescriptor()` → `CrlSource::descriptor()`, also
+   revalidated at most once a second): the 64-hex digest of the CRL set `GET /crl` serves, or `null` when
+   nothing is served (no CRL, listener not started or stopped, server gone); the member is absent only when
+   that provider is unset, which in production means a remoted that predates the function. It lands between
+   `ca_generation` and `settings_hash`.
 3. **`shutdown`** (`handleShutdown()`): updates the registry and sets the connection status to
    `disconnected` in global.db; the response is `{}`.
 
@@ -2702,17 +2754,18 @@ linked into the settings' own documentation — is the official docs page:
 | `remoted.scanvd.*` (7 counters) | VD scan admission split | `scanVdHandler` (see the /scan/vd section) |
 | `remoted.auth.reject.{unknown_agent, invalid_signature, bad_token, identity_mismatch, clock_skew, unusable_key, address_not_allowed, enrollment_key_unavailable, payload_mismatch, body_too_large, bad_encoding, malformed, token_unknown, token_expired, token_revoked, agent_busy}` | WHY authentication failed, finer than the class the wire names (see [401 classes](#401-classes)); the three `token_*` cells are `/enroll`'s enrollment-token states; `agent_busy` is the per-agent request cap's `503`, an authenticated agent over its share | `errorResponseFor()` — the single funnel, shared with `/enroll`; installed process-wide via `installAuthRejectMetrics()`. `metrics_test.cpp` DISCOVERS the live `AuthError` values through `toString()` instead of listing them, so a value appended upstream without its own cell fails the test — a hand-written list missed `address_not_allowed` and then `enrollment_key_unavailable` |
 | `remoted.auth.keystore.{agents, entries_skipped, reloads.total, reload_failures.total}` (pulls) | did the client.keys hot-reload pick up re-enrolls; is the file unreadable/unstable; how many lines the load could not use | atomics maintained by `Keystore::reload()`. `agents`/`entries_skipped` are LEVELS of the adopted load (a failed load leaves both untouched); neither counts comments, blanks or removed entries |
-| `remoted.http.<stateless\|stateful\|stats\|config\|enroll\|cacerts>.responses.{2xx,400,403,409,413,429,500,503,other}` | WHAT each endpoint answered agents (some cells structurally zero per endpoint — kept so the vocabulary is uniform; `/cacerts`'s 404 lands in `other`) | the single place each response is sent: the forwarder's delivery task, the limiter-shed 503 in `forward()`, or the handler's own pre-forward 400. `/enroll` and `/cacerts` are not forwarded, so they count through a `MeteredResponder` wrapper instead (`common/requestOutcomeMetrics.hpp`; the description carries the route's method, `GET` for `/cacerts`) — one wrap covers `/enroll`'s five inline answers AND the one authd's callback delivers on another thread |
+| `remoted.http.<stateless\|stateful\|stats\|config\|enroll\|cacerts\|crl>.responses.{2xx,400,403,409,413,429,500,503,other}` | WHAT each endpoint answered agents (some cells structurally zero per endpoint — kept so the vocabulary is uniform; `/cacerts`'s and `/crl`'s 404 land in `other`) | the single place each response is sent: the forwarder's delivery task, the limiter-shed 503 in `forward()`, or the handler's own pre-forward 400. `/enroll`, `/cacerts` and `/crl` are not forwarded, so they count through a `MeteredResponder` wrapper instead (`common/requestOutcomeMetrics.hpp`; the description carries the route's method, `GET` for `/cacerts` and `/crl`) — one wrap covers `/enroll`'s five inline answers AND the one authd's callback delivers on another thread |
 | `remoted.http.<stateless\|stateful\|enroll>.latency` (histograms, µs) | end-to-end time; sizes `remoted.http_worker_threads` / `remoted.downstream_stateful_response_timeout` / the `authd_*` timeouts | stamped once in the auth gateway (`AuthenticatedRequest::receivedAt`), observed on the forwarder's post-processing pool. `/enroll` has no gateway, so `MeteredResponder` times it from handler entry. `/stats`/`/config` deliberately have none (same downstream as `/stateful`, no new answer) |
 | `remoted.forwarder.error.{connect, connect_timeout, write_timeout, response_timeout, transport, protocol, response_too_large}` + `downstream_5xx` + `route_mismatch` | WHY the 503s: which timeout knob, transport vs protocol, a downstream 5xx, or a route contract mismatch. Aggregate across services — the per-endpoint 503 cells already say which path | the forwarder's classification branches, next to the throttles that log the same cause |
 | `remoted.download.{rejected, denied, not_found, open_error, started, bytes.total, unavailable, no_row, compressed, uncompressed, wpk_denied, wpk_auth_unavailable}`, `remoted.download.lookups` (pull) | group/WPK drift (404 retry storms), offered transfer volume and how many offered `config` downloads were compressed or fell back to plain, plus `denied` — the 403 authorization signal (a `resource_id` that is not the requesting agent's own selector, a `Deny` verdict or an empty selector) — and `wpk_denied`, the 404 for a WPK the agent has no open upgrade task for. It is the ONLY operator-facing signal for a denial, since the event itself is logged at debug; distinct from `rejected` (malformed request), from `not_found` (an *entitled* request whose file is not on disk) and from the three 503s, `unavailable` (the fallback lookup failed), `no_row` (the local wazuh-db has no row for the agent yet) and `wpk_auth_unavailable` (the task manager could not authorize a WPK) | `downloadEndpoint` admission + stream start (the per-chunk pump is deliberately uninstrumented) |
 | `remoted.cacerts.{served, not_found, ca_mismatch, rate_limited}` | WHY `GET /cacerts` answered what it did: CA handed out, no CA file to hand out, refused because the served leaf does not chain to any CA of the bundle (`ca_mismatch`: a signature alone is not enough), or refused by the route's rate limit before the CA was even read | `cacertsEndpoint` (`endpoints/cacertsMetrics.hpp`), one counter per branch; `rate_limited` is bumped by the gate (`endpoints/rateLimitGate.cpp`), which runs before the handler |
+| `remoted.crl.{served, not_found, rate_limited, invalid_dropped}` | WHY `GET /crl` answered what it did: validated CRL set served, no CRL to serve, refused by the route's rate limit before any file was read, and `invalid_dropped`, the CRLs of `crl.pem` no certificate of the CA bundle signed (added per evaluation, delivered only with a snapshot, so only a `GET /crl` makes it move) | `crlEndpoint` (`endpoints/crlMetrics.hpp`) |
 | `remoted.server.tls.{cert_expiry_days, ca_matches_leaf}` (pulls; `cert_expiry_days` is the catalog's one **Double**, via `registerPullMetricDouble()` — negative once expired) | is the listener certificate about to expire; does it CHAIN to `remote.https.ca_certificate` (0 when it does not — including a CA that signs it but is expired, not a CA, or under another subject — or when the last successful read yielded no certificate; a read that fails after a good one keeps that bundle's verdict) | `IHttpServer::certificateStatus()`: `cert_expiry_days` from the transport's `TlsCertificateMonitor` snapshot (evaluated at start and every 24 h); `ca_matches_leaf` re-read from the same `CaCertificateSource` `/cacerts` answers from, on every scrape; registered by `registerPublicTransportDiagnostics()` on the same weak target as the budget pulls, so both read 0 while the listener is down |
 | `remoted.server.budget.{available.bytes, inflight.bytes, inflight.requests, rejected.total}` (pulls) | is `remoted.max_inflight_bytes` sized right; how much did the byte budget shed | `IHttpServer::diagnostics()` over the transport's `InFlightBudget` |
 | `remoted.server.connections.{open, max}` (pulls) | how close the listener runs to `remoted.max_parallel_connections` — the only view of it, since reaching the cap postpones the accept instead of refusing | registered next to the budget pulls in `registerPublicTransportDiagnostics()`; `open` reads the transport's `HandshakeLedger` (counted from the start of the TLS handshake to the close) |
 | `remoted.server.connections.handshaking`, `remoted.server.handshake.{timeouts, rejected_per_source}.total` (pulls) | are slots being held by peers that never complete a TLS handshake — invisible to every request-level metric; what the deadline (`remoted.http_read_timeout`) and the per-source cap (`remoted.max_handshakes_per_source`) closed | `IHttpServer::diagnostics()` over the `HandshakeLedger`; names in `http_server/handshakeMetrics.hpp` |
 | `remoted.enroll.{accepted, rejected_auth, rejected_validation, disabled, authd_error, authd_unavailable, rate_limited}` | WHY each `/enroll` request ended that way (the status/latency view is the `enroll` families above). `rate_limited` is the odd one: the request passed its credential check (and, for a verified credential, its body and version checks) and was refused before the authd round trip, so it has no outcome among the others | `enrollment/metrics.hpp`, counted in `enrollmentEndpoint.cpp`; `rate_limited` by the gate (`endpoints/rateLimitGate.cpp`), which the handler charges |
-| `remoted.<enroll\|enroll.unverified\|cacerts>.rate_limit.{limit, burst, available}` (pulls) | is the BUCKET's ceiling sized right: `available` pinned at 0 while `rate_limited` climbs is a rate below what the fleet needs, not necessarily an attack. Three buckets, two routes — `enroll` (verified credentials) and `enroll.unverified` (re-enrollment bearers, Open mode, spent tokens) govern `POST /enroll`, both sized from `enroll_rate_limit`; `cacerts` governs `GET /cacerts` | `EndpointRateLimiter::diagnostics()` through `registerRateLimitDiagnostics()`; reads the bucket WITHOUT charging it, so scraping never costs an agent its enrollment |
+| `remoted.<enroll\|enroll.unverified\|cacerts\|crl>.rate_limit.{limit, burst, available}` (pulls) | is the BUCKET's ceiling sized right: `available` pinned at 0 while `rate_limited` climbs is a rate below what the fleet needs, not necessarily an attack. Four buckets, three routes — `enroll` (verified credentials) and `enroll.unverified` (re-enrollment bearers, Open mode, spent tokens) govern `POST /enroll`, both sized from `enroll_rate_limit`; `cacerts` governs `GET /cacerts` and `crl` governs `GET /crl`, each sized from `cacerts_rate_limit` | `EndpointRateLimiter::diagnostics()` through `registerRateLimitDiagnostics()`; reads the bucket WITHOUT charging it, so scraping never costs an agent its enrollment |
 | `remoted.enroll.token.{accepted, rejected_unknown, rejected_expired, rejected_revoked, rejected_exhausted}` | the enrollment-token subset of the above, by what happened to the TOKEN: unknown/expired/revoked decided by remoted's replica (and by authd's 9022/9023 when the replica lagged), exhausted by authd alone (9024) | `countTokenRejection()` (remoted's own verdict) + `countTokenOutcome()` (authd's) in `enrollmentEndpoint.cpp` |
 | `remoted.enroll.reenroll.{accepted, rejected_unknown, rejected_signature, rejected_stale, rejected_in_progress}` | the re-enrollment subset (`kid` = agent id): authd's verdict on the master — 9026 / 9027 / 9028 / 9030 — since remoted forwards that bearer unverified; each rejection also lands in the `remoted.auth.reject.*` cell of the `AuthError` it maps to | `countReenrollOutcome()` in `enrollmentEndpoint.cpp` |
 | `remoted.enroll.token_store.{tokens, reloads.total, reload_failures.total}` (pulls) | does this node recognise the tokens the operator minted (an empty replica on a worker = the sync has not landed); is `/etc/wazuh-manager/enrollment_tokens.json` being picked up, or is a corrupt/hand-edited store making the previous replica serve | `TokenKeySource::diagnostics()` through `registerTokenKeySourceDiagnostics()`; 0 while enrollment is disabled |
@@ -2727,7 +2780,7 @@ an *admitted* compressed request whose decode does not fit the budget is answere
 counted only in `remoted.auth.reject.body_too_large` — never as a budget shed. A deferred-limiter shed
 is the endpoint's answer, so it counts BOTH as that endpoint's `responses.503` and in
 `remoted.forwarder.deferred.rejected.total`; a rate-limit refusal sits with that second group, not
-the first — the route's work never ran (on `/cacerts` the gate sits in front of the handler; on
+the first — the route's work never ran (on `/cacerts` and `/crl` the gate sits in front of the handler; on
 `/enroll` the handler charges it before decoding or before calling authd), yet it counts BOTH as `responses.429` and in
 `remoted.<endpoint>.rate_limited`, and in none of that endpoint's outcome cells (nothing was
 decoded, verified or forwarded for it to have an outcome about). Auth-gateway rejections happen before any handler
@@ -2933,7 +2986,7 @@ already evaluated when `start()` returns, re-evaluated on a 1 s `certificateStat
 (against a control listener with it disabled), and that `stopAccepting()` joins the monitor), `cacertsEndpoint_test.cpp` (the `GET /cacerts` decision table
 against a faked snapshot: the snapshot's PEM served as `application/x-pem-file`, missing/garbage file
 404, `caMatchesLeaf == false` 503, `nullopt` serves, body/`Authorization` ignored, both metric
-families counted, null metrics count nothing), `cacertsE2E_test.cpp` (a REAL TLS server with a leaf
+families counted, null metrics count nothing), `crlSource_test.cpp` (the reread table of `CrlSource`: absent or empty file empty at once, last good set kept on an unreadable, oversized or malformed `crl.pem` or bundle, the evaluation key, the dropped count reaching one snapshot, the 1 s descriptor window and the throttled warnings), `crlEndpoint_test.cpp` (the `GET /crl` decision table against a faked snapshot: `200` with `Wazuh-CRL-Digest`, `404` without it, `429`, the dropped counter added once per evaluation, null metrics and a gone server are safe), `crlE2E_test.cpp` (a REAL listener serving `GET /crl` and announcing the same digest through the notify provider, which answers nullopt once the listener or the server is gone), `cacertsE2E_test.cpp` (a REAL TLS server with a leaf
 signed by a throwaway CA — `testTlsServer.hpp`'s `generateCaSignedCertificate()`: the PEM `/cacerts`
 serves lets a client with `verify_peer` and **only that PEM** complete the handshake against the same
 listener, while a foreign CA does not; prefixed vs bare target; a foreign CA configured as

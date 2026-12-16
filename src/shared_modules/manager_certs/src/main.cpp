@@ -67,6 +67,9 @@ namespace
                    "                      nothing expired it writes nothing.\n"
                    "  stamp               Publish the CA bundle's certificates unchanged, under a new\n"
                    "                      generation.\n"
+                   "  revoke <certificate>  Revoke a leaf issued by this node's CA: add its serial to crl.pem\n"
+                   "  import-crl <file>   Import the CRLs of <file> (PEM), signed by a CA of the CA bundle, "
+                   "into crl.pem.\n"
                    "\n"
                    "  --from-master [--master <host>] [--port <port>]\n"
                    "                      Worker nodes only: download the CA bundle the master publishes at\n"
@@ -91,14 +94,26 @@ namespace
                    "master node, and each takes an exclusive lock on <bundle>.lock while it reads, validates\n"
                    "and replaces the bundle. None of them creates the bundle.\n"
                    "\n"
+                   "'revoke' writes crl.pem next to the CA bundle: run it as root on the node that holds the\n"
+                   "CA key, master or worker; it takes a shared lock on <config dir>/ca and the exclusive\n"
+                   "<bundle>.lock, each for at most 30 s.\n"
+                   "\n"
+                   "'import-crl' writes crl.pem too, from CRLs signed where the CA key is (another node, or a\n"
+                   "PKI off this host): run it as root on any node; it takes the exclusive <bundle>.lock and\n"
+                   "tries the shared lock on <config dir>/ca once. Each CRL needs an authority key identifier\n"
+                   "and a CRL number, and must list every serial this node already revokes for its issuer.\n"
+                   "\n"
                    "'--from-master' writes too, and mirrors that rule: root, on a WORKER node, under the same\n"
                    "lock -- taken before it connects, so the CA that verifies the master is the one the write\n"
                    "publishes over. The master's certificate is verified against this node's own bundle and\n"
                    "nothing else; no option relaxes that.\n"
                    "\n"
-                   "Exit status: 0 success; 1 the bundle or the certificate was rejected, or a usage error;\n"
-                   "2 environment error (configuration, bundle, leaf or input could not be read, or this is\n"
-                   "not a root process).\n",
+                   "'--from-master' then imports the CRLs the master serves at GET /crl into crl.pem;\n"
+                   "a master that serves none changes nothing.\n"
+                   "\n"
+                   "Exit status: 0 success; 1 the bundle, the certificate or a CRL was rejected, or a usage error;\n"
+                   "2 environment error (configuration, bundle, leaf, input, crl.pem or the CA key could not be\n"
+                   "read, a lock is busy, or this is not a root process).\n",
                    out);
     }
 
@@ -394,7 +409,8 @@ namespace
                              const std::string& masterOption,
                              const std::string& portOption,
                              const std::filesystem::path& bundlePath,
-                             const std::filesystem::path& leafPath)
+                             const std::filesystem::path& leafPath,
+                             const std::filesystem::path& caDirectory)
     {
         const BoundedRead leafRead = readBounded(leafPath);
         if (!leafRead.contents)
@@ -428,6 +444,10 @@ namespace
         fetch.host = masterOption.empty() ? stringAt(json, "/cluster/nodes/0") : masterOption;
         fetch.port = port;
         fetch.globalPrefix = stringAt(json, "/remote/https/global_prefix");
+        // Always requested: a master that serves no CRL answers 404, and that changes nothing here.
+        manager_certs::FromMasterCrlRequest crl;
+        crl.caDirectory = caDirectory;
+        fetch.crl = std::move(crl);
 
         return manager_certs::runFromMaster(std::move(request), std::move(fetch), std::cout, std::cerr);
     }
@@ -507,7 +527,7 @@ namespace
         const bool writes = command == "add" || command == "remove" || command == "prune-expired" || command == "stamp";
         if (!fromMaster)
         {
-            if (command != "inspect" && command != "check" && !writes)
+            if (command != "inspect" && command != "check" && command != "revoke" && command != "import-crl" && !writes)
             {
                 return usageError("'" + command + "' is not a wazuh-manager-certs command");
             }
@@ -519,6 +539,20 @@ namespace
                 {
                     return usageError("'" + command + "' takes exactly one argument: " +
                                       (command == "add" ? "the file to add" : "the identity to remove"));
+                }
+            }
+            else if (command == "revoke")
+            {
+                if (positional.size() != 2)
+                {
+                    return usageError("'revoke' takes exactly one argument: the certificate to revoke");
+                }
+            }
+            else if (command == "import-crl")
+            {
+                if (positional.size() != 2)
+                {
+                    return usageError("'import-crl' takes exactly one argument: the file to import");
                 }
             }
             else if (positional.size() != 1)
@@ -580,6 +614,20 @@ namespace
             }
         }
 
+        // `revoke` and `import-crl` get G0 only: they write crl.pem, which needs root, but they run
+        // on any node -- master or worker -- so G7 must not apply. An empty node type is what keeps
+        // writeEnvironmentFailure()'s worker check from ever firing here.
+        if (command == "revoke" || command == "import-crl")
+        {
+            int guardExit = 0;
+            const std::string failure = manager_certs::writeEnvironmentFailure(command, ::geteuid(), "", guardExit);
+            if (!failure.empty())
+            {
+                std::fprintf(stderr, "wazuh-manager-certs: %s\n", failure.c_str());
+                return guardExit;
+            }
+        }
+
         const std::string bundlePathString = stringAt(json, "/remote/https/ca_certificate");
         const std::string leafPathString = stringAt(json, "/remote/https/certificate");
         if (bundlePathString.empty())
@@ -593,9 +641,48 @@ namespace
         const std::filesystem::path bundlePath = resolvePath(bundlePathString, homePath);
         const std::filesystem::path leafPath = resolvePath(leafPathString, homePath);
 
+        // ca/ sits next to the configuration file, the same <CONF>/ca the credential resolver
+        // manages; a bare relative -f has no parent, which means the current directory. `revoke`,
+        // `import-crl` and `--from-master` all lock it.
+        std::filesystem::path configDirectory = filePath.parent_path();
+        if (configDirectory.empty())
+        {
+            configDirectory = ".";
+        }
+
+        if (command == "revoke" || command == "import-crl")
+        {
+            // The input is read here, bounded and before any lock, like `add`'s: main.cpp stays the
+            // piece that opens the files the operator names.
+            const std::filesystem::path inputPath {positional[1]};
+            const BoundedRead inputRead = readBounded(inputPath);
+            if (!inputRead.contents)
+            {
+                return environmentError(describeReadFailure("input file", inputPath, inputRead));
+            }
+
+            if (command == "import-crl")
+            {
+                manager_certs::WriteRequest request;
+                request.bundlePath = bundlePath;
+                manager_certs::FromMasterCrlRequest crl;
+                crl.caDirectory = configDirectory / "ca";
+                return manager_certs::runImportCrl(
+                    std::move(request), crl, *inputRead.contents, inputPath.string(), std::cout, std::cerr);
+            }
+
+            manager_certs::RevokeRequest request;
+            request.caDirectory = configDirectory / "ca";
+            request.bundlePath = bundlePath;
+            request.input = *inputRead.contents;
+            request.inputDisplay = inputPath.string();
+            request.nodeType = stringAt(json, "/cluster/node_type");
+            return manager_certs::runRevoke(request, std::cout, std::cerr);
+        }
+
         if (fromMaster)
         {
-            return runFromMasterCommand(json, master, port, bundlePath, leafPath);
+            return runFromMasterCommand(json, master, port, bundlePath, leafPath, configDirectory / "ca");
         }
 
         if (writes)
@@ -626,7 +713,10 @@ namespace
 
         if (command == "inspect")
         {
-            return manager_certs::runInspect(bundle, leaf.get(), std::cout);
+            const int inspected = manager_certs::runInspect(bundle, leaf.get(), std::cout);
+            // The CRL section never changes the exit code, and prints nothing without crl.pem.
+            manager_certs::runInspectCrl(ca_bundle::crlPathFor(bundlePath), std::cout, std::cerr);
+            return inspected;
         }
         // command == "check"
         const auto serializedBytes = ca_bundle::serializeCertificates(bundle.certificates).size();
@@ -639,7 +729,10 @@ namespace
             // Same call remoted's buildLocked() makes for GET /cacerts (caCertificateSource.cpp:140).
             return environmentError("internal error: failed to re-serialise the CA bundle's certificates");
         }
-        return manager_certs::runCheck(bundle, leaf.get(), serializedBytes, std::cerr);
+        const int checked = manager_certs::runCheck(bundle, leaf.get(), serializedBytes, std::cerr);
+        // Warnings only, after the verdict and on all three of its paths; the exit stays runCheck()'s.
+        manager_certs::runCheckCrl(ca_bundle::crlPathFor(bundlePath), bundle, std::cerr);
+        return checked;
     }
 } // namespace
 

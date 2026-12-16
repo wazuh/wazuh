@@ -510,10 +510,11 @@ Maximum accepted HTTP request body size, enforced by the transport.
 
 ### Rate limits of the unauthenticated routes
 
-Two of the HTTPS routes cannot be put behind the bearer-token gateway, because their callers do not
+Three of the HTTPS routes cannot be put behind the bearer-token gateway, because their callers do not
 yet have the credential it verifies: `POST /enroll` (an enrolling agent has no `client.keys` entry
-yet) and `GET /cacerts` (a caller fetching the trust anchor does not have one yet by definition).
-For those two, these two options cap how fast the manager serves the route at all.
+yet), `GET /cacerts` (a caller fetching the trust anchor does not have one yet by definition) and
+`GET /crl` (the revocation list is published to whoever checks a certificate).
+For those three, these two options cap how fast the manager serves the route at all.
 
 **Neither is written into the shipped `wazuh-manager.conf`** — the defaults below apply without any
 `<https>` block, and an operator only adds a line to change one.
@@ -581,8 +582,9 @@ a whole.
 
 ### https.cacerts_rate_limit
 
-Sustained `GET /cacerts` requests per second the manager serves, counted for the endpoint as a
-whole.
+Sustained requests per second the manager serves on `GET /cacerts` and, separately, on `GET /crl`,
+counted for each endpoint as a whole. Each route has a bucket of its own of this size, so neither can starve
+the other; `0` disables both.
 
 - **Default value:** `50`
 - **Allowed values:** Integer from `0` to `100000`. `0` disables the limit.

@@ -1620,6 +1620,9 @@ namespace remoted::http
         /// noticed: after stopAccepting() neither the daily tick nor a GET /cacerts will ever drain
         /// it again, and an event nobody says is an event lost (issue #39319, C26, objection 2).
         std::shared_ptr<CaRecordEventMailbox> m_caMailbox;
+        /// The `crl.pem` next to the CA bundle: what GET /crl serves and the notify announces as
+        /// `crl_generation`. Created in start(), a fresh cache per start; it needs no leaf.
+        std::shared_ptr<CrlSource> m_crlSource;
         /// Start-time evaluation recorded before listening; re-evaluated on its own thread every
         /// HttpServerConfig::certificateStatusInterval while accepting (D45: thread + cv, since
         /// RESTinio's run_async() keeps its io_context private). Stopped in stopAccepting().
@@ -1962,6 +1965,33 @@ namespace remoted::http
         return source ? source->descriptor() : CaCertificateSource::CaDescriptor {};
     }
 
+    CrlSnapshot RestinioHttpServer::crlSnapshot() const
+    {
+        // Same shape as caCertificateSnapshot(): the shared_ptr is taken under m_mutex and the
+        // source, which has its own lock, is asked outside it. No listener condition either.
+        std::shared_ptr<CrlSource> source;
+        {
+            std::lock_guard<std::mutex> lock {m_impl->m_mutex};
+            source = m_impl->m_crlSource;
+        }
+        return source ? source->snapshot() : CrlSnapshot {};
+    }
+
+    CrlSource::CrlDescriptor RestinioHttpServer::crlDescriptor() const
+    {
+        // Same shape and the same listener condition as caDescriptor(): a manager that serves
+        // nothing announces no CRL digest. The read is the source's to bound (once a second).
+        std::shared_ptr<CrlSource> source;
+        {
+            std::lock_guard<std::mutex> lock {m_impl->m_mutex};
+            if (m_impl->m_server)
+            {
+                source = m_impl->m_crlSource;
+            }
+        }
+        return source ? source->descriptor() : CrlSource::CrlDescriptor {};
+    }
+
     int RestinioHttpServer::caLeafSignerPem(char* buffer, std::size_t capacity) const
     {
         // Same shape, and the same listener condition as caDescriptor() for the same reason: with
@@ -2059,6 +2089,7 @@ namespace remoted::http
         m_impl->m_leaf = std::move(tls.leaf);
         m_impl->m_caSource = std::move(tls.caSource);
         m_impl->m_caMailbox = std::move(tls.mailbox);
+        m_impl->m_crlSource = std::make_shared<CrlSource>(config.caCertificatePath);
         m_impl->m_certMonitor.record(tls.initialStatus);
         m_impl->m_listener.reset();
         if (auto described = remoted::http::describeCertificate(m_impl->m_leaf.get()))

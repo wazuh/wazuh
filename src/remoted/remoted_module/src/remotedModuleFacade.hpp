@@ -51,6 +51,8 @@
 #include "endpoints/cacertsEndpoint.hpp"
 #include "endpoints/configEndpoint.hpp"
 #include "endpoints/controlEndpoint.hpp"
+#include "endpoints/crlEndpoint.hpp"
+#include "endpoints/crlMetrics.hpp"
 #include "endpoints/downloadEndpoint.hpp"
 #include "endpoints/endpoint.hpp"
 #include "endpoints/rateLimitGate.hpp"
@@ -65,6 +67,7 @@
 #include "enrollment/enrollmentEndpoint.hpp"
 #include "enrollment/metrics.hpp"
 #include "http_server/IHttpServer.hpp"
+#include "http_server/crlGenerationProvider.hpp"
 #include "http_server/handshakeMetrics.hpp"
 #include "http_server/httpServerConfig.hpp"
 #include "http_server/httpServerFactory.hpp"
@@ -396,6 +399,7 @@ public:
                 m_enrollRateLimiter.reset();
                 m_enrollUnverifiedRateLimiter.reset();
                 m_cacertsRateLimiter.reset();
+                m_crlRateLimiter.reset();
             }
 
             // Phase 4: NOW it's safe to fully tear down the transport (releases the I/O
@@ -626,6 +630,9 @@ private:
             std::lock_guard<std::mutex> lock {m_rateLimitDiagMutex};
             m_cacertsRateLimiter = std::make_shared<remoted::http::EndpointRateLimiter>(
                 remoted::endpoints::ratelimit::buildCacertsSettings(m_config));
+            // GET /crl: the same configured rate, its OWN bucket, so neither route can starve the other.
+            m_crlRateLimiter = std::make_shared<remoted::http::EndpointRateLimiter>(
+                remoted::endpoints::ratelimit::buildCacertsSettings(m_config));
         }
 
         // Whatever the read a /cacerts request does notices about the bundle's PUBLICATION: said
@@ -675,6 +682,33 @@ private:
                                                 m_cacertsMetrics.rateLimited,
                                                 &m_cacertsHttpMetrics,
                                                 "GET /cacerts"),
+            /*countAgainstBudget=*/false);
+
+        // /crl: the CRLs of the `crl.pem` next to the CA bundle that some certificate of the
+        // current bundle signed, re-serialised by the transport, with their digest in
+        // Wazuh-CRL-Digest. Same route class as /cacerts -- no auth, no body, budget-exempt, bounded
+        // by its own rate limit -- and the same weak server pointer: after stop() the snapshot is
+        // empty, which answers 404. The handler only counts; the warnings are the source's.
+        m_httpServer->addRoute(
+            remoted::http::Method::Get,
+            "/crl",
+            remoted::endpoints::ratelimit::wrap(
+                remoted::endpoints::crl::makeHandler(
+                    [weak = std::weak_ptr<remoted::http::IHttpServer>(m_httpServer)]() -> remoted::http::CrlSnapshot
+                    {
+                        if (const auto server = weak.lock())
+                        {
+                            return server->crlSnapshot();
+                        }
+                        return {};
+                    },
+                    m_crlMetrics,
+                    &m_crlHttpMetrics),
+                m_crlRateLimiter,
+                &remoted::endpoints::crl::rateLimitedResponse,
+                m_crlMetrics.rateLimited,
+                &m_crlHttpMetrics,
+                "GET /crl"),
             /*countAgainstBudget=*/false);
 
         // /stateless: the gateway runs the full bearer-token validation and only calls this handler once
@@ -853,6 +887,10 @@ private:
 
             return descriptor.generation;
         };
+
+        // The digest of the CRL set GET /crl serves, announced as `crl_generation`. Weak server
+        // pointer for the same reasons as above; the source rereads at most once a second.
+        controlConfig.crlGenerationProvider = remoted::http::makeCrlGenerationProvider(m_httpServer);
 
         // VD's socket gets its own client: the forwarder's is tuned for the engine and inventory sync
         // (10 MiB answers, configurable deadlines), while VD's answers are a few bytes and its deadlines
@@ -1149,7 +1187,7 @@ private:
     }
 
     /**
-     * @brief Publishes the three endpoint rate limiters (enroll, enroll.unverified, cacerts) as
+     * @brief Publishes the four endpoint rate limiters (enroll, enroll.unverified, cacerts, crl) as
      * remoted.<endpoint>.rate_limit.* pulls.
      *
      * The REFUSALS are not here: those are the plain remoted.enroll.rate_limited /
@@ -1211,6 +1249,7 @@ private:
                     "enroll.unverified",
                     "POST /enroll (unverified: re-enrollment, no credential or spent token)");
         registerFor(&RemotedModuleFacade::m_cacertsRateLimiter, "cacerts", "GET /cacerts");
+        registerFor(&RemotedModuleFacade::m_crlRateLimiter, "crl", "GET /crl");
     }
 
     void registerKeystoreDiagnostics(const std::shared_ptr<remoted::auth::Keystore>& keystore)
@@ -2087,7 +2126,7 @@ private:
     std::weak_ptr<remoted::enrollment::AuthdClient> m_authdDiagTarget;
     bool m_authdPullsRegistered {false};
 
-    /// The two endpoint rate limiters (POST /enroll, GET /cacerts). Rebuilt on every start and
+    /// The endpoint rate limiters (POST /enroll, GET /cacerts, GET /crl). Rebuilt on every start and
     /// dropped in stop()'s phase 3, like m_deferredLimiter: the routes that use them hold their own
     /// shared_ptr copies until the transport goes away in phase 4, so dropping these only quiesces
     /// the rate_limit.* pulls -- it never pulls the limiter out from under a request in flight.
@@ -2097,6 +2136,8 @@ private:
     /// Second /enroll bucket, same rate: re-enrollments and credential-less enrollments (RateGates).
     std::shared_ptr<remoted::http::EndpointRateLimiter> m_enrollUnverifiedRateLimiter;
     std::shared_ptr<remoted::http::EndpointRateLimiter> m_cacertsRateLimiter;
+    /// GET /crl's own bucket: the same configured rate as /cacerts, never shared with it.
+    std::shared_ptr<remoted::http::EndpointRateLimiter> m_crlRateLimiter;
     bool m_rateLimitPullsRegistered {false};
 
     std::mutex m_keystoreDiagMutex;
@@ -2185,6 +2226,9 @@ private:
     remoted::endpoints::cacerts::CacertsMetrics m_cacertsMetrics {
         remoted::endpoints::cacerts::makeCacertsMetrics(*m_metricsManager)};
 
+    // GET /crl outcomes (remoted.crl.*, the WHY): copied into the handler at route registration.
+    remoted::endpoints::crl::CrlMetrics m_crlMetrics {remoted::endpoints::crl::makeCrlMetrics(*m_metricsManager)};
+
     // Per-endpoint HTTP outcome sets (remoted.http.<endpoint>.*). Value members for the same
     // reason as m_controlMetrics: the endpoints' handlers and forwarded targets hold RAW
     // POINTERS to these (see DownstreamTarget::httpMetrics), so their addresses must stay
@@ -2214,6 +2258,9 @@ private:
     // latency: a file read has no tuning knob to size.
     remoted::metrics::EndpointHttpMetrics m_cacertsHttpMetrics {
         remoted::metrics::makeEndpointHttpMetrics(*m_metricsManager, "cacerts", /*withLatency=*/false, "GET")};
+    // GET /crl (the WHAT: remoted.http.crl.responses.*): same shape and reasons as /cacerts above.
+    remoted::metrics::EndpointHttpMetrics m_crlHttpMetrics {
+        remoted::metrics::makeEndpointHttpMetrics(*m_metricsManager, "crl", /*withLatency=*/false, "GET")};
 };
 
 #endif // _REMOTED_MODULE_FACADE_HPP
