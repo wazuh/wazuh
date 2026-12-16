@@ -282,7 +282,7 @@ namespace remoted::test::wire
     /// How the transport must have ended when the sub-row was done.
     enum class End
     {
-        Open,            ///< Still open (None).
+        Open,            ///< No end seen up to the final snapshot (None): what had arrived by then, not a wait.
         AfterResponse,   ///< The profile's closeAfterResponse.
         WithoutResponse, ///< The profile's closeWithoutResponse.
         InputInTransit,  ///< {Truncated, Reset}: only for a sub-row that declares input left in transit.

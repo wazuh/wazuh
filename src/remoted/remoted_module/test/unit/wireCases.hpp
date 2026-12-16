@@ -347,8 +347,12 @@ namespace remoted::test::wire
             return options;
         }
 
-        inline void finish(Observation& observation, const WireTlsClient& client, SteadyClock::time_point started)
+        /// Takes the observation's final snapshot of the client. The client only advances inside its own
+        /// operations, so what the kernel already holds for the connection (bytes after the last
+        /// response, a close that has already arrived) is read in first; nothing is waited for.
+        inline void finish(Observation& observation, WireTlsClient& client, SteadyClock::time_point started)
         {
+            client.pollUnread();
             observation.endCause = client.endCause();
             observation.read = client.readSide();
             observation.write = client.writeSide();

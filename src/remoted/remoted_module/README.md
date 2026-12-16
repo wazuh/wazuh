@@ -3359,8 +3359,9 @@ other case, the negation of the matrix's filter); both carry the label `remoted_
 
 ### Wire characterization matrix
 
-The agent listener, built exactly as `RemotedModuleFacade` builds it, is driven over real TLS
-connections by a wire client that reports how each connection ended. Every sub-row (T1-T18 transport,
+The agent listener, wired by a copy of what `RemotedModuleFacade` builds (see `agentWireFacade_test.cpp`
+below for what holds the copy to the facade), is driven over real TLS connections by a wire client that
+reports how each connection ended. Every sub-row (T1-T18 transport,
 G1-G11 bearer gateway, E1-E9 `POST /enroll`, C1-C4 `GET /cacerts`, O1-O4 outcomes under load and
 downstream failures) is one request script plus a **frozen row**: the status line, header fields in
 order and spelling, framing, body, persistence and end of the transport the server produces today. The
@@ -3375,7 +3376,7 @@ suites are parametrized by backend profile (`Backend/<Suite>.<Case>/<Profile>`).
 | `facadeWireFixture.hpp` | The real facade started through `remoted_module_start` in a temporary working directory of its own (it refuses to start if authd's socket already exists there), optionally with a scripted authd bound at `queue/sockets/auth.sock`; plus the hand-written list of facade routes |
 | `agentListenerHarness.hpp` | The agent listener on any `IHttpServer` a profile's factory returns: `wire()` copies the facade's `startHttpServer()` route by route, with the deviations marked in comments; scripted fake services behind it, test-only `/test/...` routes (holds, a throwing handler, a worker blocker, a budget holder) and read-only synchronisation signals |
 | `agentListenerHarness_test.cpp` | The harness and its fakes: the scripted authd, the scripted service's header fields and each synchronisation signal changing in the state it names. Not what the listener answers |
-| `wireCases.hpp` | The single table of sub-rows (ID, bytes or generator, harness options, precondition, milestones), the reference `Restinio` profile, `backendProfiles()`, the reader that runs a sub-row and `runAndAssertCase()`. No expected outcome lives here; this file holds the T and G sub-rows |
+| `wireCases.hpp` | The single table of sub-rows (ID, bytes or generator, harness options, precondition, milestones), the reference `Restinio` profile, `backendProfiles()`, the reader that runs a sub-row and `runAndAssertCase()`. No response literal lives here (the profile's transport ends and the comparison against a frozen row do); this file holds the T and G sub-rows |
 | `wireCasesEnroll.hpp` | The E and C sub-rows with their scripts and generators: enrollment credentials, zstd frames above the enrollment cap, `/cacerts` CA bundles; what authd received goes in the observation's `forwarded` |
 | `wireCasesOutcomes.hpp` | The O sub-rows: the in-flight budget against every admission failure, downstream failures as the agent sees them, a client that leaves while its request waits on a service or for a worker; plus the `/enroll` sub-row in open mode the facade checks need |
 | `wireFrozenRows.hpp` | Hands out the frozen rows by sub-row ID (T, G, E or C) and under a profile (its exception, otherwise the common row), so a check that runs a sub-row elsewhere is held to the same literal |
@@ -3386,7 +3387,7 @@ suites are parametrized by backend profile (`Backend/<Suite>.<Case>/<Profile>`).
 | `agentWireEnroll_test.cpp` | E1-E9: `POST /enroll` answers plus what the fake authd received (nothing, or one `add` with the row's exact fields and a deadline, bounded by the script's wall-clock marks for the deadline rows) |
 | `agentWireCacerts_test.cpp` | C1-C4: `GET /cacerts` answers; a PEM body is compared with this run's fixture bytes, its `Content-Length` with their number and `Wazuh-CA-Generation` with the row's literal |
 | `agentWireOutcomes_test.cpp` | O1-O4: the in-flight budget's refusal, downstream failures, a client leaving mid-request, and whether the slot and deferred counters return to zero within their deadline |
-| `agentWireFacade_test.cpp` | The harness against the real facade: both register the same routes (a missing route is the transport's 404 signature), and the sub-rows the facade can answer without fake services are held to the same frozen rows |
+| `agentWireFacade_test.cpp` | The harness against the real facade: both register the same routes (a missing route is the transport's 404 signature), and the sub-rows the facade can answer without fake services are held to the same frozen rows. For the routes behind the bearer gateway the cross-check ends at the gateway's `401` (the facade reads the host's `client.keys`): the handler, downstream socket, response mode and decoder of those routes match the facade because the harness copies them, not because a test compares them |
 | `agentSlotRelease_test.cpp` | The order the wire cannot show: `AdmittedResponder` hands the reply to the inner responder first and releases the agent's slot only after that call returns |
 | `fakeUdsServer.hpp` | Gained `setReplyOrSilence()` (a responder that may leave a request unanswered while the connection keeps reading) and `setOnReplyClosed()` (a hook run right after a reply was written and the connection closed by `setCloseAfterReply(true)`) |
 

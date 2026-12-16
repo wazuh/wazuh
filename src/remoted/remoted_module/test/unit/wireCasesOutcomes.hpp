@@ -881,7 +881,8 @@ namespace remoted::test::wire
                         else if (client.closeClean())
                         {
                             // Marked only once close_notify was written: a clean close is the client's
-                            // claim, and the claim needs that evidence.
+                            // claim, and the claim needs that evidence. The row's end is this action of
+                            // the client; what it shows of the server is the silence before it.
                             held.mark("client.closed");
                         }
                         else

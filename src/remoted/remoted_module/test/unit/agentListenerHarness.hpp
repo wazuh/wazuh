@@ -21,6 +21,12 @@
 // comments: the facade reads fixed host paths and ports a test cannot use, and installs
 // process-wide or log-only pieces a test must not.
 //
+// What holds the copy to the facade: agentWireFacade_test.cpp checks that both register the same
+// routes and answer the same frozen rows where the facade can answer without the fake services. For
+// the routes behind the bearer gateway that cross-check ends at the gateway's 401 (the facade reads
+// the host's client.keys): which handler, downstream socket, response mode and decoder hang from each
+// of those routes is the same here and in the facade by construction of this copy, not by a test.
+//
 // Declared deviation: the harness starts from a zeroed remoted_module_config_t, not from the defaults
 // secure.c fills in production (enrollment disabled, every rate, timeout and pool size at 0, i.e. the
 // module's own fallback). A sub-row that depends on one of those defaults sets it explicitly.
