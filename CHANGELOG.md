@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - Fixed Windows Syscollector sometimes reporting package names and versions with random characters at the end, or made only of random characters, when their registry values have an odd or empty length or are not text, and Microsoft Store app install times built from random data when their registry value is shorter than 8 bytes. ([#42366](https://github.com/wazuh/wazuh/pull/42366))
 - Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Fixed Linux process inventory names taken from argv[0], which named scripts, coreutils tools and retitled processes after their interpreter, `coreutils` or part of their title. ([#42693](https://github.com/wazuh/wazuh/pull/42693))
 
 ### Manager
 
