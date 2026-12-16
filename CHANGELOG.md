@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed the FIM warning for a `recursion_level` above 320 naming 320 as the depth set, while the agent applies `syscheck.default_max_depth` (256 by default). The warning now names the depth applied, also when `wazuh-agentd` or `verify-agent-conf` check a shared configuration. ([#42623](https://github.com/wazuh/wazuh/pull/42623))
+- Fixed Windows Syscollector sometimes reporting package names and versions with random characters at the end, or made only of random characters, when their registry values have an odd or empty length or are not text, and Microsoft Store app install times built from random data when their registry value is shorter than 8 bytes. ([#42366](https://github.com/wazuh/wazuh/pull/42366))
+
 ### Manager
 
 #### Fixed
