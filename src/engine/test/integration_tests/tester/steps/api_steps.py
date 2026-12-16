@@ -290,7 +290,7 @@ def step_impl(context, policy_name: str):
     delete_policy(policy_name)
 
 
-def _logtest_full_policy() -> dict:
+def _logtest_full_policy(extra_map: Optional[list] = None) -> dict:
     return {
         "policy": {
             "metadata": {"title": "test"},
@@ -310,7 +310,7 @@ def _logtest_full_policy() -> dict:
                     "id": LOGTEST_DECODER_UUID,
                     "name": "decoder/root/0",
                     "enabled": True,
-                    "normalize": [{"map": [{"@timestamp": "now()"}]}],
+                    "normalize": [{"map": [{"@timestamp": "now()"}] + (extra_map or [])}],
                 }
             ],
             "integrations": [
@@ -329,11 +329,11 @@ def _logtest_full_policy() -> dict:
     }
 
 
-def _promote_logtest_policy(client: APIClient) -> Optional[str]:
+def _promote_logtest_policy(client: APIClient, extra_map: Optional[list] = None) -> Optional[str]:
     body = {
         "load_in_tester": True,
         "space": LOGTEST_SPACE,
-        "full_policy": _logtest_full_policy(),
+        "full_policy": _logtest_full_policy(extra_map),
     }
     error, response = client.jsend(body, api_crud.policyValidate_Request(), api_engine.GenericStatus_Response())
     if error is not None:
@@ -350,6 +350,12 @@ def step_impl(context):
     assert err is None, f"{err}"
 
 
+@when('I validate a full policy that maps "{field}" to the integer {value:d} with load_in_tester enabled')
+def step_impl(context, field: str, value: int):
+    err = _promote_logtest_policy(api_client, [{field: value}])
+    assert err is None, f"{err}"
+
+
 @when("I validate a full policy with load_in_tester enabled {count:d} times concurrently")
 def step_impl(context, count: int):
     # One client per request so the requests really overlap inside the engine.
@@ -357,6 +363,19 @@ def step_impl(context, count: int):
         errors = list(pool.map(lambda _: _promote_logtest_policy(APIClient(SOCKET_PATH)), range(count)))
     failures = [e for e in errors if e is not None]
     assert not failures, f"{len(failures)}/{count} concurrent promotes failed: {failures}"
+
+
+@when('I send the event "{message}" to logtest')
+def step_impl(context, message: str):
+    body = {
+        "queue": 1,
+        "location": "any->SomeModule",
+        "event": message,
+        "trace_level": "NONE",
+        "space": LOGTEST_SPACE,
+    }
+    error, context.result, context.raw_output = send_recv_json(body, api_tester.PublicRunPost_Request(), api_tester.RunPost_Response())
+    assert error is None, f"{error}"
 
 
 @when("I request logtest cleanup")
@@ -524,6 +543,15 @@ def step_impl(context, session_name: str):
     error, context.result, _ = send_recv(
         request, api_engine.GenericStatus_Response()
     )
+
+
+@then('the output field "{path}" should be the integer {value:d}')
+def step_impl(context, path: str, value: int):
+    field = context.raw_output
+    for key in path.split('.'):
+        assert isinstance(field, dict) and key in field, f"'{path}' is not in the output: {context.raw_output}"
+        field = field[key]
+    assert type(field) is int and field == value, f"'{path}' is {field!r}, expected the integer {value}"
 
 
 @then('I should receive an error response')

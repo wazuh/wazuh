@@ -112,3 +112,10 @@ Feature: Tester API Management
     Given I have no tester sessions
     When I request logtest cleanup
     Then the "test" session should not exist
+
+  Scenario: Logtest returns an integer above 2^53 with its exact value
+    Given I have no tester sessions
+    When I validate a full policy that maps "event.sequence" to the integer 9007199254740993 with load_in_tester enabled
+    And I send the event "any text" to logtest
+    Then the output field "event.sequence" should be the integer 9007199254740993
+    And I request logtest cleanup
