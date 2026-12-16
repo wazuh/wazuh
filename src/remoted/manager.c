@@ -689,6 +689,19 @@ STATIC cJSON *assign_group_to_agent_worker(const char *agent_id, const char *md5
     return data_json;
 }
 
+/* Keep serving the current merged file after a failed build */
+static void c_group_build_failed(OSHash **_f_time, os_md5 *_merged_sum, const char *merged) {
+    os_md5 md5sum;
+
+    // The first build of a group has no sum yet
+    if (!(*_merged_sum)[0] && OS_MD5_File(merged, md5sum, OS_TEXT) == 0) {
+        snprintf((*_merged_sum), sizeof((*_merged_sum)), "%s", md5sum);
+    }
+
+    // Never matches the next scan, so the build is retried at every scan until it succeeds
+    ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+}
+
 /* Generate merged file for groups */
 STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, char *sharedcfg_dir, bool create_merged, bool is_multigroup) {
     os_md5 md5sum;
@@ -795,8 +808,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                         unlink(merged_tmp);
                     }
                     os_free(finalbuf);
-                    // Never matches the next scan, so the group is built again at the next reload
-                    ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
                     return;
                 }
             }
@@ -816,7 +828,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                     unlink(merged_tmp);
                 }
                 os_free(finalbuf);
-                ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+                c_group_build_failed(_f_time, _merged_sum, merged);
                 return;
             }
         }
@@ -828,13 +840,15 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                     unlink(merged_tmp);
                 }
                 os_free(finalbuf);
-                ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+                c_group_build_failed(_f_time, _merged_sum, merged);
                 return;
             }
 
             if (disk_storage) {
                 if (OS_MD5_File(merged_tmp, md5sum_tmp, OS_TEXT) != 0) {
                     merror("Accessing file '%s'", merged_tmp);
+                    unlink(merged_tmp);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
                     return;
                 }
             } else {
@@ -851,7 +865,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                     if (finalfp = wfopen(merged_tmp, "w"), finalfp == NULL) {
                         merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                         os_free(finalbuf);
-                        ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+                        c_group_build_failed(_f_time, _merged_sum, merged);
                         return;
                     }
                     merged_ok = fwrite(finalbuf, finalsize, 1, finalfp) == 1;
@@ -859,7 +873,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                         merror("Unable to write file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                         unlink(merged_tmp);
                         os_free(finalbuf);
-                        ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+                        c_group_build_failed(_f_time, _merged_sum, merged);
                         return;
                     }
                     os_free(finalbuf);
@@ -868,7 +882,7 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                 if (!merged_ok) {
                     merror("Unable to replace file: '%s'.", merged);
                     unlink(merged_tmp);
-                    ftime_add(_f_time, SHAREDCFG_FILENAME, 0);
+                    c_group_build_failed(_f_time, _merged_sum, merged);
                     return;
                 }
             } else {
@@ -1033,9 +1047,7 @@ STATIC void process_groups() {
                     OSHash_Clean(group->f_time, free_file_time);
                     c_group(entry->d_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
                 }
-                // A failed build keeps the previous merged file, so the multigroups of the group have nothing to rebuild
-                file_time *merged = merge_shared ? OSHash_Get_ex(group->f_time, SHAREDCFG_FILENAME) : NULL;
-                group->has_changed = !merge_shared || (merged && merged->m_time != 0);
+                group->has_changed = true;
                 mdebug2("Group '%s' has changed.", group->name);
             } else {
                 // Group didn't change

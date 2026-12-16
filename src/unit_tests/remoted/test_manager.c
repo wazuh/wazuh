@@ -1187,10 +1187,25 @@ void test_c_group_fail_disk(void **state)
 
     expect_string(__wrap__merror, formatted_msg, "Accessing file 'etc/shared/test_default/merged.mg.tmp'");
 
+    expect_string(__wrap_unlink, file, "etc/shared/test_default/merged.mg.tmp");
+    will_return(__wrap_unlink, 0);
+
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
+    OSHash_Add_ex_check_data = 0;
+    expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
+    expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
+    will_return(__wrap_OSHash_Add_ex, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
+
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 
     assert_string_equal(group->name, "test_default");
-    assert_string_equal(group->merged_sum, "");
+    assert_string_equal(group->merged_sum, "md5_old");
     assert_non_null(group->f_time);
 }
 
@@ -1522,6 +1537,11 @@ void test_c_group_invalid_share_file(void **state)
 
     expect_string(__wrap__merror, formatted_msg, "Unable to open file: 'etc/shared/test_default/merged.mg.tmp' due to [(0)-(No such file or directory)].");
 
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, -1);
+
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
@@ -1530,6 +1550,8 @@ void test_c_group_invalid_share_file(void **state)
     expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "");
 
     os_free(r_group->name)
     os_free(r_group->files->name);
@@ -1622,6 +1644,11 @@ void test_c_group_append_file_error(void **state)
     expect_value(__wrap_fclose, _File, (FILE *)1);
     will_return(__wrap_fclose, 0);
 
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
@@ -1630,6 +1657,8 @@ void test_c_group_append_file_error(void **state)
     expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
 
     os_free(r_group->name)
     os_free(r_group->files->name);
@@ -1725,6 +1754,11 @@ void test_c_group_append_file_error_disk(void **state)
     expect_string(__wrap_unlink, file, "etc/shared/test_default/merged.mg.tmp");
     will_return(__wrap_unlink, 0);
 
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
@@ -1733,6 +1767,8 @@ void test_c_group_append_file_error_disk(void **state)
     expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
 
     os_free(r_group->name)
     os_free(r_group->files->name);
@@ -1788,6 +1824,11 @@ void test_c_group_append_ar_error(void **state)
     expect_value(__wrap_fclose, _File, (FILE *)1);
     will_return(__wrap_fclose, 0);
 
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
@@ -1796,6 +1837,8 @@ void test_c_group_append_ar_error(void **state)
     expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
 
     os_free(r_group->name)
     os_free(r_group->files->name);
@@ -1854,6 +1897,11 @@ void test_c_group_append_ar_error_disk(void **state)
     expect_string(__wrap_unlink, file, "etc/shared/test_default/merged.mg.tmp");
     will_return(__wrap_unlink, 0);
 
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_old");
+    will_return(__wrap_OS_MD5_File, 0);
+
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
@@ -1862,6 +1910,8 @@ void test_c_group_append_ar_error_disk(void **state)
     expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    assert_string_equal(group->merged_sum, "md5_old");
 
     os_free(r_group->name)
     os_free(r_group->files->name);
@@ -3366,6 +3416,11 @@ void test_process_groups_find_group_null(void **state)
 
     expect_string(__wrap__merror, formatted_msg, "Unable to open file: 'etc/shared/test/merged.mg.tmp' due to [(0)-(No such file or directory)].");
 
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test");
+    will_return(__wrap_OS_MD5_File, -1);
+
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, "merged.mg");
@@ -3517,11 +3572,6 @@ static void process_groups_find_group_changed(void **state, bool built)
     expect_string(__wrap__merror, formatted_msg, "Couldn't add file 'merged.mg' to group hash table.");
     // End c_group function
 
-    file_time merged = { .m_time = built ? 123456790 : 0 };
-    expect_value(__wrap_OSHash_Get_ex, self, (OSHash *)11);
-    expect_string(__wrap_OSHash_Get_ex, key, "merged.mg");
-    will_return(__wrap_OSHash_Get_ex, &merged);
-
     expect_string(__wrap__mdebug2, formatted_msg, "Group 'test_default' has changed.");
 
     will_return(__wrap_OSHash_Clean, NULL);
@@ -3531,7 +3581,8 @@ static void process_groups_find_group_changed(void **state, bool built)
 
     process_groups();
 
-    assert_int_equal(group->has_changed, built);
+    // Multigroups copy the source files of the group, so they are rebuilt even if the group build failed
+    assert_true(group->has_changed);
 
     os_free(entry);
 }
