@@ -713,17 +713,19 @@ Answering at admission fixed that and left the obligation in memory: the durabil
 in-memory pipeline, and a `200` recorded nothing anyone could act on later. A dispatcher lane waits
 now, which is what it is built to do, and the record is a row in `tasks.db`.
 
-**One window where a document can outlive the deletion.** It is known, it is recorded by a skipped
-test in `qa/test_delete_agent.py`, and repeating the deletion clears it (it is idempotent). It does
-not make the deletion report failure — that is what makes it worth knowing:
+**One window where a document can outlive the deletion.** It is known and accepted, it is recorded by
+a skipped test in `qa/test_delete_agent.py`, and repeating the deletion clears it (it is idempotent).
+It does not make the deletion report failure, which is what makes it worth knowing:
 
 - **The index refresh interval, and only for `wazuh-states-*`.** A `_delete_by_query` runs a SEARCH,
   so it only sees refreshed segments. Whatever the agent's last session wrote inside that interval is
   invisible to the query, and with the agent gone nothing ever overwrites it. Refreshing each index
   first closed this, and was implemented — but `_refresh` needs `indices:admin/refresh`, which is
   outside the `crud`/`write` action groups, so the manager's least-privilege indexer role denies it and
-  EVERY deletion failed with `403`. The refresh was removed until the privilege is granted; restoring
-  it is a follow-up. `authd.purge_delay` (default 120 s) is what makes it a non-event in practice.
+  EVERY deletion failed with `403`. The refresh was removed and is not coming back: `authd.purge_delay`
+  (default 120 s) delays the purge until those writes are long refreshed, so the window only opens for
+  a write that reaches the indexer just before the purge runs, a `purge_delay` lowered by hand, or a
+  direct call to the route.
 
 **The window that used to sit next to it**, and how it was closed: a `POST /config` or `POST /stats`
 report still in the async connector's queue when the deletion ran landed AFTER the delete-by-query and
