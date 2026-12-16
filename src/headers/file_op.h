@@ -366,6 +366,19 @@ int cldir_ex(const char *name);
 
 
 /**
+ * @brief Delete the contents of a directory without following symlinks.
+ *
+ * The directory is opened with O_NOFOLLOW and its entries are removed relative to that descriptor, never
+ * following a symlink. On Windows this is cldir_ex().
+ *
+ * @param path Path of the directory.
+ * @return 0 on success, -1 on error (sets errno: ENOENT if missing, ELOOP or ENOTDIR if a symlink or not a
+ *         directory, ENAMETOOLONG if nested deeper than the supported limit).
+ */
+int w_cldir_nofollow(const char * path);
+
+
+/**
  * @brief Delete directory content while preserving specified paths
  *
  * Recursively removes all files and subdirectories within the specified directory,
