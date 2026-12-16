@@ -3,7 +3,9 @@
 #include "image_source_files.hpp"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <string>
@@ -30,12 +32,42 @@ void AppendSizeAndMtime(std::string& out, const struct stat& st)
     out += std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec));
 }
 
-// stat(), not lstat(): the scanners read through links.
-void AppendStat(std::string& out, const std::string& path)
+// A descriptor closed when it goes out of scope.
+class OwnedFd
+{
+    public:
+        explicit OwnedFd(int fd = -1) : m_fd(fd) {}
+        ~OwnedFd()
+        {
+            if (m_fd >= 0)
+            {
+                ::close(m_fd);
+            }
+        }
+        OwnedFd(const OwnedFd&) = delete;
+        OwnedFd& operator=(const OwnedFd&) = delete;
+
+        [[nodiscard]] int get() const noexcept { return m_fd; }
+        [[nodiscard]] explicit operator bool() const noexcept { return m_fd >= 0; }
+
+    private:
+        int m_fd;
+};
+
+// Resolved inside the container's root, as the readers do: an absolute symlink
+// there names the container's file, not the host's. Following links, like the
+// readers; nothing is opened for reading.
+OwnedFd OpenSource(int rootFd, const std::string& path)
+{
+    return OwnedFd(OpenInRoot(rootFd, path, O_PATH));
+}
+
+void AppendStat(std::string& out, int rootFd, const std::string& path)
 {
     struct stat st {};
+    const auto fd = OpenSource(rootFd, path);
 
-    if (::stat(path.c_str(), &st) != 0)
+    if (!fd || ::fstat(fd.get(), &st) != 0)
     {
         out += "-;"; // absent, and distinct from any present state
         return;
@@ -49,14 +81,27 @@ void AppendStat(std::string& out, const std::string& path)
 
 // The directory itself, then every entry in name order, so a rewritten file
 // is a change even when the directory is not.
-void AppendDirectory(std::string& out, const std::string& path)
+void AppendDirectory(std::string& out, int rootFd, const std::string& path)
 {
-    AppendStat(out, path);
+    AppendStat(out, rootFd, path);
 
-    DIR* dir = ::opendir(path.c_str());
+    const auto pathFd = OpenSource(rootFd, path);
+    struct stat st {};
+
+    if (!pathFd || ::fstat(pathFd.get(), &st) != 0 || !S_ISDIR(st.st_mode))
+    {
+        return;
+    }
+
+    const int listFd = ::openat(pathFd.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR* dir = listFd >= 0 ? ::fdopendir(listFd) : nullptr;
 
     if (dir == nullptr)
     {
+        if (listFd >= 0)
+        {
+            ::close(listFd);
+        }
         return;
     }
 
@@ -84,7 +129,7 @@ void AppendDirectory(std::string& out, const std::string& path)
     {
         out += name;
         out += '=';
-        AppendStat(out, path + "/" + name);
+        AppendStat(out, rootFd, path + "/" + name);
     }
 }
 
@@ -92,11 +137,12 @@ void AppendDirectory(std::string& out, const std::string& path)
 // copy it up, separately in each container. So missing and empty read the
 // same, and a non-empty one contributes no inode: replicas of one image must
 // keep agreeing on their fingerprint.
-void AppendWal(std::string& out, const std::string& path)
+void AppendWal(std::string& out, int rootFd, const std::string& path)
 {
     struct stat st {};
+    const auto fd = OpenSource(rootFd, path);
 
-    if (::stat(path.c_str(), &st) != 0 || st.st_size == 0)
+    if (!fd || ::fstat(fd.get(), &st) != 0 || st.st_size == 0)
     {
         out += "-;";
         return;
@@ -116,6 +162,9 @@ std::string FingerprintImageSourcesAt(const std::string& rootfs, unsigned source
     std::string fingerprint;
     fingerprint.reserve(count * 48);
 
+    // A root that cannot be opened (the container is gone) reads as every source absent.
+    const OwnedFd rootFd(::open(rootfs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+
     for (std::size_t i = 0; i < count; ++i)
     {
         if ((files[i].classes & sourceClasses) == 0)
@@ -126,16 +175,16 @@ std::string FingerprintImageSourcesAt(const std::string& rootfs, unsigned source
         switch (files[i].kind)
         {
             case ImageSourceKind::Directory:
-                AppendDirectory(fingerprint, rootfs + files[i].path);
+                AppendDirectory(fingerprint, rootFd.get(), files[i].path);
                 break;
 
             case ImageSourceKind::Wal:
-                AppendWal(fingerprint, rootfs + files[i].path);
+                AppendWal(fingerprint, rootFd.get(), files[i].path);
                 break;
 
             case ImageSourceKind::File:
             default:
-                AppendStat(fingerprint, rootfs + files[i].path);
+                AppendStat(fingerprint, rootFd.get(), files[i].path);
                 break;
         }
     }
@@ -194,6 +243,43 @@ std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::store(const s
     return stored;
 }
 
+void ImageContentCache::beginPass()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    ++m_pass;
+    m_passMemo.clear();
+}
+
+std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::findInPass(const std::string& key,
+                                                                              const std::string& fingerprint) const
+{
+    if (key.empty())
+    {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    const auto it = m_passMemo.find(key);
+    return (it != m_passMemo.end() && it->second->fingerprint == fingerprint) ? it->second : nullptr;
+}
+
+void ImageContentCache::rememberInPass(const std::string& key, std::shared_ptr<const Entry> entry)
+{
+    if (key.empty() || !entry)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+
+    if (m_passMemo.size() >= MAX_ENTRIES)
+    {
+        m_passMemo.clear();
+    }
+    m_passMemo[key] = std::move(entry);
+}
+
 bool ImageContentCache::noteTimedOutRead(const std::string& key)
 {
     if (key.empty())
@@ -209,7 +295,17 @@ bool ImageContentCache::noteTimedOutRead(const std::string& key)
         m_timedOut.clear();
     }
 
-    if (++m_timedOut[key] < MAX_TIMED_OUT_READS)
+    auto& run = m_timedOut[key];
+
+    // The replicas of one image share a key and hang the same way in the same pass: that is one timeout.
+    if (run.count > 0 && run.lastPass == m_pass)
+    {
+        return false;
+    }
+
+    run.lastPass = m_pass;
+
+    if (++run.count < MAX_TIMED_OUT_READS)
     {
         return false;
     }
@@ -277,7 +373,8 @@ ImageContentCache& SharedImageContentCache()
 
 std::shared_ptr<const ImageContentCache::Entry>
 FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, ImagePart part,
-                    const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan)
+                    const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan,
+                    const std::string& container_id)
 {
     unsigned sourceClasses = IMAGE_SOURCE_OS;
     char tag = 'o';
@@ -293,13 +390,21 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
         tag = 'p';
     }
 
-    // Empty stays empty: such a container is never cached.
+    // An empty digest is never cached, apart from the timeouts of a container: those are counted, and cached,
+    // under the container's id.
     const std::string key = image_digest.empty() ? std::string {} : image_digest + '#' + tag;
+    const bool digestless = key.empty();
+    const std::string cacheKey = digestless && !container_id.empty() ? "cid:" + container_id + '#' + tag : key;
     const auto fingerprint = FingerprintImageSourcesAt(rootfs, sourceClasses);
 
-    if (auto cached = cache.find(key, fingerprint))
+    if (auto cached = cache.find(cacheKey, fingerprint))
     {
         return cached;
+    }
+
+    if (auto sameTimeout = cache.findInPass(cacheKey, fingerprint))
+    {
+        return sameTimeout;
     }
 
     ImageContentCache::Entry fresh;
@@ -308,27 +413,37 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
 
     // A failure of the machine says nothing about the image: retained, it would serve the gap until a file changes.
     // One that is the image's own (a damaged or oversize database) would fail the same way on every scan of
-    // every replica, so it is kept, still marked incomplete. A timeout is the machine's until it repeats.
-    bool retain = true;
+    // every replica, so it is kept, still marked incomplete. A timeout is the machine's until it repeats; it is
+    // counted even when another failure rides along, but that one is never kept.
+    bool retain = !digestless;
+    const bool timedOut = !fresh.complete && fresh.timed_out;
 
     if (fresh.complete)
     {
-        cache.forgetTimedOutReads(key);
+        cache.forgetTimedOutReads(cacheKey);
+    }
+    else if (timedOut)
+    {
+        retain = cache.noteTimedOutRead(cacheKey) && !fresh.retry;
     }
     else if (fresh.retry)
     {
         retain = false;
     }
-    else if (fresh.timed_out)
-    {
-        retain = cache.noteTimedOutRead(key);
-    }
     else
     {
-        cache.forgetTimedOutReads(key);
+        cache.forgetTimedOutReads(cacheKey);
     }
 
-    return cache.store(retain ? key : std::string {}, std::move(fresh));
+    const auto stored = cache.store(retain ? cacheKey : std::string {}, std::move(fresh));
+
+    // The replicas of this image that follow in the pass would hang on the same read.
+    if (timedOut && !retain)
+    {
+        cache.rememberInPass(cacheKey, stored);
+    }
+
+    return stored;
 }
 
 } // namespace wazuh::container_baseline

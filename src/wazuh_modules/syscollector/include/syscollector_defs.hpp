@@ -142,6 +142,9 @@
     FRIEND_TEST(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun);                             \
     FRIEND_TEST(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone);                                \
     FRIEND_TEST(SyscollectorImpTest, APassThatThrowsLeavesNoPointerToItsLocals);                                       \
+    FRIEND_TEST(SyscollectorImpTest, AScanThatThrowsLeavesNoPointerToItsLocals);                                       \
+    FRIEND_TEST(SyscollectorImpTest, APackageListThatWasIncompleteIsSeededQuietlyWhileOtherTablesAlert);               \
+    FRIEND_TEST(SyscollectorImpTest, AContainerWhosePackagesNeverReadInFullStillAlertsOnItsOtherTables);               \
     FRIEND_TEST(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopThePass);                      \
     FRIEND_TEST(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDeletesNothing);                \
     FRIEND_TEST(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows);                               \

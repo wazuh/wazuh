@@ -22,10 +22,9 @@ namespace wazuh::container_baseline {
 ///
 /// Packages, users, groups and the OS record are read from files that belong to
 /// the image's layers, not to the running instance. A Deployment with 20
-/// replicas of one image therefore had the same package database parsed 20
-/// times per scan — and for RPM that also means copying the whole rpmdb to a
-/// temp directory 20 times, since sqlite cannot open it through the
-/// /proc/<pid>/root magic symlink. On a node running 100 containers from ~15
+/// replicas of one image therefore had the same package database read and
+/// parsed 20 times per scan (an rpm Berkeley DB is read by a child process
+/// that can take up to 30 seconds). On a node running 100 containers from ~15
 /// distinct images this collapses that work by roughly 85%.
 ///
 /// Why a fingerprint and not the digest alone: a container CAN write to these
@@ -62,7 +61,7 @@ class ImageContentCache
 
             /// With `complete` false: a read ran past its deadline
             /// (PackageScanResult::timed_out). Retained only on the
-            /// MAX_TIMED_OUT_READS-th consecutive one.
+            /// MAX_TIMED_OUT_READS-th consecutive pass with one, and never with `retry`.
             bool                            timed_out{false};
         };
 
@@ -85,16 +84,31 @@ class ImageContentCache
         /// scanned.
         std::shared_ptr<const Entry> store(const std::string& key, Entry entry);
 
-        /// @brief Consecutive timed-out scans of `key` before one is kept for
+        /// @brief Consecutive passes with a timed-out scan of `key` before one is kept for
         /// good: the images side gives up on an image after the same number of
         /// transient reads.
         static constexpr std::size_t MAX_TIMED_OUT_READS = 3;
 
-        /// @brief Count one more timed-out scan of `key`. The run is per key, not
-        /// per fingerprint: a workload that rewrites its own database between
-        /// scans must not start the count again.
-        /// @return True when that is the MAX_TIMED_OUT_READS-th in a row, and the
-        /// count starts over; false for an empty key, which is never counted.
+        /// @brief Start a pass: the timeouts of `key` noted from now on count once
+        /// in total, however many replicas of the image hang in it, and what
+        /// rememberInPass() kept is forgotten. Called once per baseline pass,
+        /// before its containers.
+        void beginPass();
+
+        /// @brief The incomplete entry the pass already read for `key`, when its
+        /// `fingerprint` matches: the replicas of an image whose read timed out
+        /// would otherwise each wait for the same timeout again.
+        [[nodiscard]] std::shared_ptr<const Entry> findInPass(const std::string& key,
+                                                              const std::string& fingerprint) const;
+
+        /// @brief Keep `entry` for `key` until the next beginPass(). Not for an empty key.
+        void rememberInPass(const std::string& key, std::shared_ptr<const Entry> entry);
+
+        /// @brief Count one more timed-out scan of `key`, at most once per pass.
+        /// The run is per key, not per fingerprint: a workload that rewrites its
+        /// own database between scans must not start the count again.
+        /// @return True when that is the MAX_TIMED_OUT_READS-th pass in a row, and
+        /// the count starts over; false for an empty key, which is never counted.
         bool noteTimedOutRead(const std::string& key);
 
         /// @brief A scan of `key` that did not time out ends the run of timeouts.
@@ -129,16 +143,22 @@ class ImageContentCache
 
         void evictIfNeededLocked();
 
-
-        /// Guards everything below. The cache is shared across whatever calls
-        /// into the scanner now that it outlives one invocation, so it can no
-        /// longer assume the single-threaded lifetime it was written for.
+        /// Guards everything below. The cache is shared by whatever calls into
+        /// the scanner, since it outlives one invocation.
         mutable std::mutex                     m_mutex;
         /// Mutable because a READ is what makes an entry recently used, so
-        /// find() has to record it. The observable state — which rows a key
-        /// maps to — is unchanged by a lookup; only the eviction order moves.
+        /// find() has to record it. The observable state (which rows a key
+        /// maps to) is unchanged by a lookup; only the eviction order moves.
         mutable std::unordered_map<std::string, Slot> m_byKey;
-        std::unordered_map<std::string, std::size_t> m_timedOut;
+        struct TimedOutRun
+        {
+            std::size_t   count{0};
+            std::uint64_t lastPass{0};
+        };
+
+        std::unordered_map<std::string, TimedOutRun> m_timedOut;
+        std::unordered_map<std::string, std::shared_ptr<const Entry>> m_passMemo;
+        std::uint64_t                          m_pass{0};
         mutable std::uint64_t                  m_clock{0};
         mutable std::size_t                    m_hits{0};
         mutable std::size_t                    m_misses{0};
@@ -158,9 +178,10 @@ class ImageContentCache
 ///
 /// Covers the ImageSourceFiles() entries whose classes intersect
 /// `sourceClasses` (IMAGE_SOURCE_*), each file of a source directory, and a
-/// non-empty rpm WAL. A file that is absent contributes a distinct marker, so
-/// "the image gained a package DB" is a fingerprint change rather than a silent
-/// cache hit.
+/// non-empty rpm WAL. Every path is resolved inside `rootfs`, as the readers
+/// do, so an absolute symlink names the container's file and not the host's. A
+/// file that is absent contributes a distinct marker, so "the image gained a
+/// package DB" is a fingerprint change rather than a silent cache hit.
 ///
 /// Exposed for unit testing.
 [[nodiscard]] std::string FingerprintImageSources(pid_t pid, unsigned sourceClasses = ~0u);
@@ -184,14 +205,22 @@ enum class ImagePart
 /// `rootfs` is the container's root (`/proc/<pid>/root`); `scan` fills the
 /// part's vectors of the entry it is handed, and clears `complete` when it could
 /// not read everything. What happens to that entry depends on why:
+///   - `timed_out` set (checked first, so a timeout is counted even with `retry`): not
+///     cached for the first MAX_TIMED_OUT_READS - 1 passes in a row, then cached like
+///     the next case, unless `retry` is also set: a failure of the machine is never kept
+///     (the replicas still read it once per pass, see below).
 ///   - `retry` set (the machine failed): returned, not cached; the next scan reads again.
-///   - `timed_out` set: not cached for the first MAX_TIMED_OUT_READS - 1 scans in a
-///     row, then cached like the next case.
 ///   - otherwise (the image is what it is): cached with `complete` false, so a hit
 ///     does not read the same files again and still reports the gap.
-/// An empty `image_digest` scans every time.
+/// A timed-out entry is also kept until the next ImageContentCache::beginPass(), so the
+/// replicas of an image wait for the timeout once per pass, not once each.
+///
+/// An empty `image_digest` is never cached: it scans every time. Only its timeouts are
+/// counted, under `container_id`, and the entry of the third pass in a row is cached
+/// under that id, so a container that hangs the reader every time stops doing so.
 [[nodiscard]] std::shared_ptr<const ImageContentCache::Entry>
 FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, ImagePart part,
-                    const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan);
+                    const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan,
+                    const std::string& container_id = {});
 
 } // namespace wazuh::container_baseline

@@ -34,10 +34,17 @@ struct ServiceBaselineRow : ContainerScoped
 /// each wins. Exposed for unit testing.
 void ParseUnitFile(const std::string& contents, std::string& description, std::string& executable);
 
-/// @brief Enumerate .service units from the container rootfs
-/// (/proc/<pid>/root/{etc,usr/lib,lib}/systemd/system). Static view: enablement
-/// comes from *.wants symlinks, runtime state is "unknown". A single-process
-/// image with no systemd tree yields an empty result, not an error.
+/// @brief Enumerate .service units from the rootfs of a container
+/// ({etc,usr/lib,lib}/systemd/system), resolved inside that root: a symlink never
+/// leads to the host's files. A unit that resolves to something that is not a
+/// regular file (a masked one points at /dev/null) is a row with an empty
+/// description and executable, and is never opened; a dangling link, or a unit
+/// over MAX_ROOTFS_FILE_SIZE, is skipped. Static view:
+/// enablement comes from *.wants symlinks, runtime state is "unknown". A
+/// single-process image with no systemd tree yields an empty result, not an error.
+[[nodiscard]] std::vector<ServiceBaselineRow> ScanRootfsServices(const std::string& rootfs);
+
+/// @brief ScanRootfsServices() on /proc/<pid>/root for a live PID inside the target container.
 [[nodiscard]] std::vector<ServiceBaselineRow> ScanContainerServices(pid_t pid);
 
 } // namespace wazuh::container_baseline

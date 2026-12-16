@@ -2,7 +2,9 @@
 
 #include "container_context.hpp"
 
+#include <fcntl.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +12,11 @@
 #include <map>
 #include <string>
 #include <vector>
+
+// Missing from the package builders' <fcntl.h>. Kernel ABI since 2.6.39.
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
 
 namespace PackageDb {
 struct Package;
@@ -37,9 +44,15 @@ struct PackageBaselineRow : ContainerScoped
     std::string format;
 };
 
-/// @brief Largest package database file read; a bigger one is a failed read.
-/// Same bound as the images side.
+/// @brief Largest dpkg or apk database file read, and the status.d entries
+/// together; a bigger one is a failed read. The images side (layer_composer.cpp) keeps the same bounds.
 inline constexpr std::uintmax_t MAX_PACKAGE_DB_SIZE = 64ull * 1024 * 1024;
+
+/// @brief Largest rpm database file read (rpmdb.sqlite, Packages.db or a
+/// Berkeley DB Packages): those of a large Red Hat family image outgrow the
+/// bound of the text databases. Keep equal to the rpm bound of layer_composer.cpp, so both features
+/// report the same packages for the same files.
+inline constexpr std::uintmax_t MAX_RPM_DB_SIZE = 256ull * 1024 * 1024;
 
 /// @brief Most entries read from the dpkg status.d directory. The image content
 /// cache fingerprints no more than this many, so a bigger directory is a failed
@@ -56,6 +69,9 @@ enum class ScanLogLevel
 /// default) drops the messages.
 using ScanLogSink = std::function<void(ScanLogLevel, const std::string&)>;
 void SetScanLogSink(ScanLogSink sink);
+
+/// @brief Send `message` to the ScanLogSink, for the scanners of this module.
+void LogScan(ScanLogLevel level, const std::string& message);
 
 /// @brief Tells a package read in progress that the module is shutting down:
 /// the Berkeley DB child is killed at once instead of being waited for.
@@ -78,9 +94,64 @@ enum class FileReadStatus
 /// symlink it has not resolved itself.
 ///
 /// The descriptor is opened O_CLOEXEC | O_NONBLOCK | O_NOCTTY on top of `flags`,
-/// so opening a FIFO a container swapped in does not block.
-/// @return The descriptor, or -1 with `errno` set.
+/// so opening a FIFO a container swapped in does not block./// @return The descriptor, or -1 with `errno` set.
 [[nodiscard]] int OpenInRoot(int root_fd, const std::string& path, int flags, bool walk_only = false);
+
+/// @brief Open `path` inside the container for reading, only when it is a regular file.
+///
+/// The path is resolved by OpenInRoot() with O_PATH, its type checked, and only
+/// then reopened for reading, so a device node or FIFO the container put there
+/// is never opened. Anything that is not a regular file fails with ENOENT, the
+/// same as a missing one; a file replaced between the two steps fails with ESTALE.
+/// @return The descriptor (O_RDONLY | O_CLOEXEC | O_NONBLOCK), or -1 with `errno` set.
+[[nodiscard]] int OpenRegularInRoot(int root_fd, const std::string& path);
+
+/// @brief Largest account, os-release or service unit file read from a container.
+inline constexpr std::uintmax_t MAX_ROOTFS_FILE_SIZE = 16ull * 1024 * 1024;
+
+/// @brief The root directory of a container ("/proc/<pid>/root"), held open for
+/// the in-root reads below.
+class RootDir final
+{
+    public:
+        explicit RootDir(const std::string& rootfs)
+            : m_fd{::open(rootfs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)} {}
+        ~RootDir() { if (m_fd >= 0) ::close(m_fd); }
+        RootDir(const RootDir&) = delete;
+        RootDir& operator=(const RootDir&) = delete;
+
+        [[nodiscard]] int get() const noexcept { return m_fd; }
+        [[nodiscard]] explicit operator bool() const noexcept { return m_fd >= 0; }
+
+    private:
+        int m_fd;
+};
+
+/// @brief How ReadFileInRoot() ended.
+enum class InRootReadStatus
+{
+    Ok,         ///< The whole content was read.
+    Absent,     ///< Nothing is there (or a symlink leads nowhere inside the root).
+    NotRegular, ///< It resolves to a directory, device, FIFO or other special file; nothing was opened.
+    Failed,     ///< Over the cap, or an error opening or reading it.
+};
+
+/// @brief Read the regular file `path` of the container, resolved inside its
+/// root (OpenRegularInRoot()), at most `cap` bytes. `content` is empty unless
+/// the result is Ok.
+[[nodiscard]] InRootReadStatus ReadFileInRoot(int root_fd, const std::string& path, std::uintmax_t cap,
+                                              std::string& content);
+
+/// @brief The entry names of the directory `path` of the container, resolved
+/// inside its root, without "." and "..".
+/// @return False when it is absent, not a directory, cannot be listed, or has
+/// more than `max_entries` entries; `names` is then empty.
+[[nodiscard]] bool ListDirectoryInRoot(int root_fd, const std::string& path, std::size_t max_entries,
+                                       std::vector<std::string>& names);
+
+/// @brief True once the kernel's openat2 is known to be unavailable and OpenInRoot()
+/// resolves with its own walk. For tests.
+[[nodiscard]] bool Openat2LatchedOff();
 
 /// @brief Read an open file whole, at most `cap` bytes.
 ///
@@ -110,10 +181,12 @@ struct CollectedPackageFiles
 /// the shared parser reads.
 ///
 /// Resolved inside the container's root, regular files only, each at most
-/// MAX_PACKAGE_DB_SIZE. Of the locations of one format only the first present is
+/// MAX_PACKAGE_DB_SIZE (MAX_RPM_DB_SIZE for rpm). Of the locations of one format only the first present is
 /// read, in the parser's own order; when that one cannot be read the format is
 /// reported incomplete and no older location stands in for it. The dpkg status.d
-/// entries are read as a group, and dropped as a group on any failure.
+/// entries are read as a group, and dropped as a group on any failure, or when
+/// dpkg's own status could not be read. An rpm sqlite database whose write-ahead
+/// log holds data is reported incomplete and retried.
 [[nodiscard]] CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs);
 
 /// @brief The row for a package the shared parser read.

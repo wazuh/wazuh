@@ -5,8 +5,10 @@
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -30,8 +32,12 @@
 using wazuh::container_baseline::CollectPackageDbFiles;
 using wazuh::container_baseline::FileReadStatus;
 using wazuh::container_baseline::MAX_PACKAGE_DB_SIZE;
+using wazuh::container_baseline::MAX_RPM_DB_SIZE;
 using wazuh::container_baseline::MAX_STATUS_D_ENTRIES;
 using wazuh::container_baseline::OpenInRoot;
+using wazuh::container_baseline::ListDirectoryInRoot;
+using wazuh::container_baseline::Openat2LatchedOff;
+using wazuh::container_baseline::OpenRegularInRoot;
 using wazuh::container_baseline::PackageBaselineRow;
 using wazuh::container_baseline::ReadRegularFile;
 using wazuh::container_baseline::ScanLogLevel;
@@ -157,6 +163,57 @@ PackageDb::BerkeleyDbOptions HangingChild()
     };
     return options;
 }
+
+/// Reports which entries of a directory were opened since the watch started. Opening for reading
+/// raises an event; an O_PATH open does not, which is how the tests tell the two apart.
+class OpenWatcher
+{
+    public:
+        explicit OpenWatcher(const std::string& directory)
+            : m_fd{::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)}
+        {
+            if (m_fd >= 0) m_ok = ::inotify_add_watch(m_fd, directory.c_str(), IN_OPEN) >= 0;
+        }
+
+        ~OpenWatcher()
+        {
+            if (m_fd >= 0) ::close(m_fd);
+        }
+
+        OpenWatcher(const OpenWatcher&) = delete;
+        OpenWatcher& operator=(const OpenWatcher&) = delete;
+
+        [[nodiscard]] bool ok() const { return m_ok; }
+
+        /// Names of the non-directory entries opened so far.
+        [[nodiscard]] std::vector<std::string> opened() const
+        {
+            std::vector<std::string> names;
+            alignas(inotify_event) char buffer[4096];
+
+            for (;;) {
+                const auto count = ::read(m_fd, buffer, sizeof(buffer));
+                if (count <= 0) break;
+
+                for (char* at = buffer; at < buffer + count;) {
+                    const auto* event = reinterpret_cast<const inotify_event*>(at);
+                    if (event->len > 0 && (event->mask & IN_ISDIR) == 0) names.emplace_back(event->name);
+                    at += sizeof(inotify_event) + event->len;
+                }
+            }
+            return names;
+        }
+
+        [[nodiscard]] bool wasOpened(const std::string& name) const
+        {
+            const auto names = opened();
+            return std::find(names.begin(), names.end(), name) != names.end();
+        }
+
+    private:
+        int  m_fd;
+        bool m_ok{false};
+};
 
 std::string ReadAll(int fd)
 {
@@ -294,6 +351,94 @@ TEST_F(OpenInRootTest, AFilterThatRefusesOpenat2WithEpermFallsBackToTheWalk)
 }
 #endif
 
+// An EPERM that belongs to one path (here an open that asks for O_NOATIME on a file of another user) is not the
+// kernel refusing openat2: the next opens still use it.
+TEST_F(OpenInRootTest, AnEpermOfOnePathDoesNotTurnOffOpenat2)
+{
+    if (Openat2LatchedOff()) GTEST_SKIP() << "openat2 is not available here";
+
+    const int rootFd = ::open("/", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(rootFd, 0);
+
+    // A file the test user does not own, and may read.
+    const int fd = OpenInRoot(rootFd, "etc/passwd", O_RDONLY | O_NOATIME);
+    if (fd >= 0) {
+        ::close(fd);
+        ::close(rootFd);
+        GTEST_SKIP() << "O_NOATIME is allowed here (the file is ours, or CAP_FOWNER)";
+    }
+
+    EXPECT_EQ(errno, EPERM);
+    EXPECT_FALSE(Openat2LatchedOff());
+
+    Write("f", "x");
+    const int rootDir = ::open(root_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    const int next = OpenInRoot(rootDir, "f", O_RDONLY);
+    EXPECT_GE(next, 0);
+    if (next >= 0) ::close(next);
+    EXPECT_FALSE(Openat2LatchedOff());
+    ::close(rootDir);
+    ::close(rootFd);
+}
+
+TEST_F(OpenInRootTest, ListDirectoryInRootListsEntriesAndFailsOnACapAnAbsentOrNonDirectoryPath)
+{
+    Write("d/a", "");
+    Write("d/b", "");
+    Write("file", "");
+    const int rootFd = ::open(root_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(rootFd, 0);
+    std::vector<std::string> names;
+
+    ASSERT_TRUE(ListDirectoryInRoot(rootFd, "d", 2, names)) << "exactly the cap";
+    std::sort(names.begin(), names.end());
+    EXPECT_EQ(names, (std::vector<std::string>{"a", "b"}));
+
+    EXPECT_FALSE(ListDirectoryInRoot(rootFd, "d", 1, names)) << "one entry over the cap";
+    EXPECT_TRUE(names.empty()) << "a listing that is not whole is not handed over";
+
+    EXPECT_FALSE(ListDirectoryInRoot(rootFd, "missing", 10, names));
+    EXPECT_FALSE(ListDirectoryInRoot(rootFd, "file", 10, names));
+    ::close(rootFd);
+}
+
+#if defined(__x86_64__) || defined(__aarch64__)
+TEST_F(OpenInRootTest, ListDirectoryInRootFailsWhenTheDirectoryReadFails)
+{
+    Write("d/a", "");
+
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+
+    if (child == 0) {
+        const int rootFd = ::open(root_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+        if (rootFd < 0) ::_exit(3);
+
+        sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<unsigned int>(SYS_getdents64), 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) ::_exit(2);
+        if (::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) ::_exit(2);
+
+        std::vector<std::string> names{"stale"};
+        if (ListDirectoryInRoot(rootFd, "d", 10, names)) ::_exit(4);
+        if (!names.empty()) ::_exit(5);
+        ::_exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 2) GTEST_SKIP() << "seccomp is not available here";
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "exit " << WEXITSTATUS(status);
+}
+#endif
+
 TEST_F(OpenInRootTest, AFifoIsOpenedWithoutBlocking)
 {
     ASSERT_EQ(::mkfifo((root_ + "/fifo").c_str(), 0600), 0);
@@ -307,6 +452,55 @@ TEST_F(OpenInRootTest, AFifoIsOpenedWithoutBlocking)
         EXPECT_EQ(ReadRegularFile(fd, 1024, content), FileReadStatus::NotRegular);
         ::close(fd);
     }
+    ::close(rootFd);
+}
+
+TEST_F(OpenInRootTest, OpenRegularInRootOpensRegularFilesAndNothingElse)
+{
+    Write("etc/os", "inside");
+    ASSERT_EQ(::mkfifo((root_ + "/fifo").c_str(), 0600), 0);
+    std::filesystem::create_directories(std::filesystem::path{root_} / "dir");
+    std::filesystem::create_symlink("/etc/os", std::filesystem::path{root_} / "link");
+    std::filesystem::create_symlink("loop", std::filesystem::path{root_} / "loop");
+    const int rootFd = ::open(root_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(rootFd, 0);
+
+    for (const char* name : {"etc/os", "link"}) {
+        const int fd = OpenRegularInRoot(rootFd, name);
+        ASSERT_GE(fd, 0) << name;
+        EXPECT_EQ(ReadAll(fd), "inside") << name;
+        ::close(fd);
+    }
+
+    for (const char* name : {"fifo", "dir", "missing"}) {
+        EXPECT_EQ(OpenRegularInRoot(rootFd, name), -1) << name;
+        EXPECT_EQ(errno, ENOENT) << name;
+    }
+
+    EXPECT_EQ(OpenRegularInRoot(rootFd, "loop"), -1);
+    EXPECT_EQ(errno, ELOOP);
+    ::close(rootFd);
+}
+
+TEST_F(OpenInRootTest, AnOPathOpenNeverOpensTheFileForReading)
+{
+    ASSERT_EQ(::mkfifo((root_ + "/fifo").c_str(), 0600), 0);
+    const int rootFd = ::open(root_.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC);
+    ASSERT_GE(rootFd, 0);
+
+    OpenWatcher watcher{root_};
+    if (!watcher.ok()) GTEST_SKIP() << "inotify is not available here";
+
+    for (const bool walk : {false, true}) {
+        const int fd = OpenInRoot(rootFd, "fifo", O_PATH, walk);
+        ASSERT_GE(fd, 0) << "walk=" << walk;
+        struct stat st {};
+        ASSERT_EQ(::fstat(fd, &st), 0);
+        EXPECT_TRUE(S_ISFIFO(st.st_mode));
+        ::close(fd);
+    }
+
+    EXPECT_FALSE(watcher.wasOpened("fifo"));
     ::close(rootFd);
 }
 
@@ -424,6 +618,97 @@ TEST_F(CollectPackageDbFilesTest, AFifoWhereADatabaseShouldBeIsNeitherOpenedBloc
     EXPECT_TRUE(collected.complete);
 }
 
+TEST_F(CollectPackageDbFilesTest, ASpecialFileWhereADatabaseShouldBeIsNeverOpened)
+{
+    // Opening a FIFO for reading is observable (an open event), even with O_NONBLOCK; the node must only be looked at.
+    for (const char* path : {"var/lib/dpkg/status", "var/lib/rpm/rpmdb.sqlite", "lib/apk/db/installed"}) {
+        const auto full = std::filesystem::path{root_} / path;
+        std::filesystem::create_directories(full.parent_path());
+        ASSERT_EQ(::mkfifo(full.c_str(), 0600), 0) << path;
+
+        OpenWatcher watcher{full.parent_path().string()};
+        if (!watcher.ok()) GTEST_SKIP() << "inotify is not available here";
+
+        const auto collected = CollectPackageDbFiles(root_);
+
+        EXPECT_FALSE(watcher.wasOpened(full.filename().string())) << path;
+        EXPECT_TRUE(collected.files.empty()) << path;
+        EXPECT_TRUE(collected.complete) << path;
+        EXPECT_FALSE(collected.retry) << path;
+    }
+}
+
+TEST_F(CollectPackageDbFilesTest, AFifoInStatusDIsNeverOpenedAndTheOtherEntriesAreStillRead)
+{
+    Write("var/lib/dpkg/status.d/bash", kBash);
+    ASSERT_EQ(::mkfifo((root_ + "/var/lib/dpkg/status.d/pipe").c_str(), 0600), 0);
+
+    OpenWatcher watcher{root_ + "/var/lib/dpkg/status.d"};
+    if (!watcher.ok()) GTEST_SKIP() << "inotify is not available here";
+
+    const auto collected = CollectPackageDbFiles(root_);
+
+    EXPECT_FALSE(watcher.wasOpened("pipe"));
+    EXPECT_EQ(collected.files.size(), 1u);
+    EXPECT_EQ(collected.files.count("var/lib/dpkg/status.d/bash"), 1u);
+    EXPECT_TRUE(collected.complete);
+}
+
+TEST_F(CollectPackageDbFilesTest, ACharacterDeviceWhereADatabaseShouldBeIsNeverOpened)
+{
+    std::filesystem::create_directories(std::filesystem::path{root_} / "var/lib/dpkg/status.d");
+    const auto status = root_ + "/var/lib/dpkg/status";
+    const auto entry  = root_ + "/var/lib/dpkg/status.d/null";
+
+    if (::mknod(status.c_str(), S_IFCHR | 0600, makedev(1, 3)) != 0) {
+        GTEST_SKIP() << "mknod needs CAP_MKNOD: " << std::strerror(errno);
+    }
+    ASSERT_EQ(::mknod(entry.c_str(), S_IFCHR | 0600, makedev(1, 3)), 0);
+
+    OpenWatcher dpkg{root_ + "/var/lib/dpkg"};
+    OpenWatcher statusD{root_ + "/var/lib/dpkg/status.d"};
+    if (!dpkg.ok() || !statusD.ok()) GTEST_SKIP() << "inotify is not available here";
+
+    const auto collected = CollectPackageDbFiles(root_);
+
+    EXPECT_FALSE(dpkg.wasOpened("status"));
+    EXPECT_FALSE(statusD.wasOpened("null"));
+    EXPECT_TRUE(collected.files.empty());
+    EXPECT_TRUE(collected.complete);
+}
+
+TEST_F(CollectPackageDbFilesTest, AnRpmSqliteDatabaseWithDataInItsWalIsIncompleteAndRetried)
+{
+    Write("var/lib/rpm/rpmdb.sqlite", "sqlite");
+    Write("var/lib/rpm/rpmdb.sqlite-wal", "frames the parser does not apply");
+
+    const auto collected = CollectPackageDbFiles(root_);
+
+    EXPECT_EQ(collected.files.count("var/lib/rpm/rpmdb.sqlite"), 1u) << "the database is still handed over";
+    EXPECT_FALSE(collected.complete);
+    EXPECT_TRUE(collected.retry) << "the log is checkpointed later, so a later read can be complete";
+    EXPECT_TRUE(Logged(ScanLogLevel::Debug, "write-ahead log"));
+}
+
+TEST_F(CollectPackageDbFilesTest, AnEmptyOrMissingRpmSqliteWalIsComplete)
+{
+    Write("var/lib/rpm/rpmdb.sqlite", "sqlite");
+    EXPECT_TRUE(CollectPackageDbFiles(root_).complete) << "no log";
+
+    Write("var/lib/rpm/rpmdb.sqlite-wal", "");
+    const auto collected = CollectPackageDbFiles(root_);
+    EXPECT_TRUE(collected.complete) << "an empty log holds nothing the database lacks";
+    EXPECT_FALSE(collected.retry);
+}
+
+TEST_F(CollectPackageDbFilesTest, AWalNextToAnotherFormatIsNotLookedAt)
+{
+    Write("var/lib/dpkg/status", kBash);
+    Write("var/lib/dpkg/status-wal", "not a thing");
+
+    EXPECT_TRUE(CollectPackageDbFiles(root_).complete);
+}
+
 TEST_F(CollectPackageDbFilesTest, ADatabaseOverTheSizeCapIsAFailedReadAndNoOlderLocationStandsInForIt)
 {
     WriteOverTheCap("lib/apk/db/installed");
@@ -463,7 +748,7 @@ TEST_F(CollectPackageDbFilesTest, ADatabaseTheMachineRefusesToOpenIsAFailedReadT
 
 TEST_F(CollectPackageDbFilesTest, AStaleBerkeleyDatabaseDoesNotStandInForAnUnreadableSqliteOne)
 {
-    WriteOverTheCap("var/lib/rpm/rpmdb.sqlite");
+    WriteOverTheCap("var/lib/rpm/rpmdb.sqlite", MAX_RPM_DB_SIZE + 1);
     Write("var/lib/rpm/Packages", "stale");
 
     const auto collected = CollectPackageDbFiles(root_);
@@ -477,6 +762,127 @@ TEST_F(CollectPackageDbFilesTest, ARootThatCannotBeOpenedIsIncomplete)
     EXPECT_TRUE(collected.files.empty());
     EXPECT_FALSE(collected.complete);
     EXPECT_TRUE(collected.retry) << "the container may be back, or the next one may be readable";
+}
+
+TEST_F(CollectPackageDbFilesTest, AnRpmDatabaseHasALargerCapThanTheTextDatabases)
+{
+    // Sparse files: only the size matters to the cap.
+    WriteOverTheCap("var/lib/rpm/rpmdb.sqlite", MAX_PACKAGE_DB_SIZE + 1);
+    auto collected = CollectPackageDbFiles(root_);
+    EXPECT_EQ(collected.files.count("var/lib/rpm/rpmdb.sqlite"), 1u) << "over the dpkg cap, under the rpm one";
+    EXPECT_TRUE(collected.complete);
+
+    WriteOverTheCap("var/lib/rpm/rpmdb.sqlite", MAX_RPM_DB_SIZE + 1);
+    collected = CollectPackageDbFiles(root_);
+    EXPECT_TRUE(collected.files.empty());
+    EXPECT_FALSE(collected.complete);
+    EXPECT_FALSE(collected.retry);
+    EXPECT_TRUE(Logged(ScanLogLevel::Warning, "larger than the supported size"));
+}
+
+TEST_F(CollectPackageDbFilesTest, ADpkgDatabaseKeepsTheTextDatabaseCap)
+{
+    WriteOverTheCap("var/lib/dpkg/status", MAX_PACKAGE_DB_SIZE + 1);
+
+    const auto collected = CollectPackageDbFiles(root_);
+    EXPECT_TRUE(collected.files.empty());
+    EXPECT_FALSE(collected.complete);
+}
+
+TEST_F(CollectPackageDbFilesTest, StatusDIsNotAddedToADpkgStatusThatCouldNotBeRead)
+{
+    WriteOverTheCap("var/lib/dpkg/status", MAX_PACKAGE_DB_SIZE + 1);
+    Write("var/lib/dpkg/status.d/bash", kBash);
+
+    const auto collected = CollectPackageDbFiles(root_);
+
+    EXPECT_TRUE(collected.files.empty()) << "status.d alone would report the old versions of what status updates";
+    EXPECT_FALSE(collected.complete);
+}
+
+TEST_F(CollectPackageDbFilesTest, StatusDIsReadWhenThereIsNoStatusAtAll)
+{
+    Write("var/lib/dpkg/status.d/bash", kBash);
+
+    const auto collected = CollectPackageDbFiles(root_);
+
+    EXPECT_EQ(collected.files.count("var/lib/dpkg/status.d/bash"), 1u);
+    EXPECT_TRUE(collected.complete);
+}
+
+#if defined(__x86_64__) || defined(__aarch64__)
+// A seccomp profile whose directory reads fail with EIO: a listing cut short must not pass for a short directory.
+TEST_F(CollectPackageDbFilesTest, AFailedListingOfStatusDIsAFailedReadThatIsRetried)
+{
+    Write("var/lib/dpkg/status.d/bash", kBash);
+
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+
+    if (child == 0) {
+        sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, static_cast<unsigned int>(SYS_getdents64), 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EIO),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog program{static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0])), filter};
+
+        if (::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) ::_exit(2);
+        if (::prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) != 0) ::_exit(2);
+
+        const auto collected = CollectPackageDbFiles(root_);
+        if (collected.complete) ::_exit(3);
+        if (!collected.retry) ::_exit(4);
+        if (!collected.files.empty()) ::_exit(5);
+        ::_exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 2) GTEST_SKIP() << "seccomp is not available here";
+    EXPECT_EQ(WEXITSTATUS(status), 0) << "exit " << WEXITSTATUS(status);
+}
+#endif
+
+TEST_F(CollectPackageDbFilesTest, ARootThatIsGoneIsLoggedAtDebugLevelOnly)
+{
+    const auto collected = CollectPackageDbFiles(root_ + "/absent");
+    EXPECT_FALSE(collected.complete);
+    EXPECT_FALSE(Logged(ScanLogLevel::Warning, "could not be opened"));
+    EXPECT_TRUE(Logged(ScanLogLevel::Debug, "could not be opened"));
+}
+
+TEST_F(CollectPackageDbFilesTest, ARootThisProcessMayNotEnterIsWarnedAboutOncePerProcess)
+{
+    std::filesystem::create_directories(std::filesystem::path{root_} / "locked/root");
+    ASSERT_EQ(::chmod((root_ + "/locked").c_str(), 0), 0);
+    const auto unlock = [&] { ::chmod((root_ + "/locked").c_str(), 0700); };
+
+    const auto rootfs = root_ + "/locked/root";
+    const bool allowed = ::access(rootfs.c_str(), F_OK) == 0;
+    if (allowed) {
+        unlock();
+        GTEST_SKIP() << "the directory can be entered whatever its mode (root)";
+    }
+
+    static_cast<void>(CollectPackageDbFiles(rootfs));
+    const auto warnings = std::count_if(logs_.begin(), logs_.end(), [](const auto& log) {
+        return log.first == ScanLogLevel::Warning && log.second.find("could not be opened") != std::string::npos;
+    });
+    logs_.clear();
+
+    static_cast<void>(CollectPackageDbFiles(rootfs));
+    const auto later = std::count_if(logs_.begin(), logs_.end(), [](const auto& log) {
+        return log.first == ScanLogLevel::Warning;
+    });
+    unlock();
+
+    // The first one of the process may have been spent by another test.
+    EXPECT_LE(warnings, 1);
+    EXPECT_EQ(later, 0) << "after that it is a debug line";
+    EXPECT_TRUE(Logged(ScanLogLevel::Debug, "could not be opened"));
 }
 
 TEST_F(CollectPackageDbFilesTest, StatusDOverTheSizeCapIsDroppedAsAWhole)

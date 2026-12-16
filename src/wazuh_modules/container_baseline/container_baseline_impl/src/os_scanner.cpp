@@ -1,8 +1,10 @@
 #include "os_scanner.hpp"
 
+#include "package_scanner.hpp"
+
 #include <sys/utsname.h>
 
-#include <fstream>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 
@@ -55,16 +57,31 @@ bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& va
     return true;
 }
 
-std::vector<OsBaselineRow> ScanContainerOs(pid_t pid)
+std::vector<OsBaselineRow> ScanRootfsOs(const std::string& rootfs)
 {
     std::vector<OsBaselineRow> out;
-    const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
 
-    // os-release(5) precedence: /etc/os-release, then /usr/lib/os-release.
-    std::ifstream file{rootfs + "/etc/os-release"};
-    if (!file) file = std::ifstream{rootfs + "/usr/lib/os-release"};
-    if (!file) return out; // scratch image — nothing to report.
+    // os-release(5) precedence: /etc/os-release, then /usr/lib/os-release. Resolved inside the container's
+    // root, and only a regular file counts.
+    const RootDir root{rootfs};
+    std::string content;
+    if (!root) return out;
 
+    bool found = false;
+    for (const char* path : {"/etc/os-release", "/usr/lib/os-release"}) {
+        const auto status = ReadFileInRoot(root.get(), path, MAX_ROOTFS_FILE_SIZE, content);
+        if (status == InRootReadStatus::Ok) {
+            found = true;
+            break;
+        }
+        if (status != InRootReadStatus::Absent) {
+            LogScan(ScanLogLevel::Debug, std::string{"The file '"} + path + "' of '" + rootfs +
+                    "' was skipped: it is not a regular file, is over the size limit or could not be read.");
+        }
+    }
+    if (!found) return out; // scratch image: nothing to report.
+
+    std::istringstream file{content};
     std::unordered_map<std::string, std::string> kv;
     std::string line, key, value;
     while (std::getline(file, line))
@@ -86,6 +103,11 @@ std::vector<OsBaselineRow> ScanContainerOs(pid_t pid)
 
     out.push_back(std::move(row));
     return out;
+}
+
+std::vector<OsBaselineRow> ScanContainerOs(pid_t pid)
+{
+    return ScanRootfsOs("/proc/" + std::to_string(pid) + "/root");
 }
 
 } // namespace wazuh::container_baseline

@@ -1199,6 +1199,13 @@ class EXPORTED Syscollector final
         // whenever the database they describe is closed, deleted or replaced.
         std::set<std::string>                                                    m_knownContainerIds;
 
+        // Container ids whose packages have been read in full at least once.
+        // Until then the packages table is seeded quietly, whatever
+        // m_knownContainerIds says: the packages a first, incomplete read left
+        // out are not installs when a later read finds them. Guarded by, and
+        // forgotten together with, m_knownContainerIds.
+        std::set<std::string>                                                    m_packagesSeededContainerIds;
+
         // Memo for containerContextBlock(), so a container's context is read
         // once per flush instead of once per row. Rows reach ecsData() grouped
         // by container on every path: the scan flushes one container at a

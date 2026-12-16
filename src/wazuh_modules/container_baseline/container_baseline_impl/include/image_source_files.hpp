@@ -14,7 +14,7 @@ enum class ImageSourceKind
 {
     File,      ///< Read as a whole.
     Directory, ///< The files directly inside it are read.
-    Wal,       ///< A database's write-ahead log, read with it when not empty.
+    Wal,       ///< A database's write-ahead log, not read: when it has data the scan is incomplete.
 };
 
 /// @brief A file, inside the container's rootfs, that packages, users, groups

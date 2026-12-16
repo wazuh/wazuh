@@ -22,7 +22,8 @@ constexpr ImageSourceFile kImageSourceFiles[] = {
     {"/usr/lib/sysimage/rpm/Packages.db", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/var/lib/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
     {"/usr/lib/sysimage/rpm/Packages", IMAGE_SOURCE_PACKAGES, ImageSourceKind::File},
-    // The parser reads the database as of its last checkpoint, so a WAL change only costs a rescan that finds the same packages.
+    // The parser reads the database as of its last checkpoint and does not apply the log: a scan with a non-empty
+    // one is incomplete (and not cached), so the log is fingerprinted for the scan that follows its checkpoint.
     {"/var/lib/rpm/rpmdb.sqlite-wal", IMAGE_SOURCE_PACKAGES, ImageSourceKind::Wal},
     {"/usr/lib/sysimage/rpm/rpmdb.sqlite-wal", IMAGE_SOURCE_PACKAGES, ImageSourceKind::Wal},
 };

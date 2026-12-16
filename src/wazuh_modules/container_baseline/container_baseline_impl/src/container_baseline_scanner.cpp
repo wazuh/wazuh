@@ -492,6 +492,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
     // may scan a single container — so a cache that died with each invocation
     // would give that back exactly when scans became smaller and more frequent.
     auto& imageContent = SharedImageContentCache();
+    imageContent.beginPass();
 
     // Only walks that read ports need it, and it stats every container.
     std::optional<std::unordered_set<std::string>> sharedNetns;
@@ -554,9 +555,9 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         }
 
         // Users, groups, packages and the OS record are image-layer content, so
-        // replicas of one image would otherwise be parsed once per replica —
-        // and for RPM that means copying the whole rpmdb to a temp dir each
-        // time. Each part is keyed by image digest and validated by a stat()
+        // replicas of one image would otherwise be parsed once per replica,
+        // and an rpm Berkeley DB read can take up to 30 seconds. Each part is
+        // keyed by image digest and validated by a stat()
         // fingerprint of its own backing files, so a container that modified
         // one of them in its writable layer re-reads that part only.
         const auto imageDigest = identity.context ? identity.context->image_digest : std::string {};
@@ -569,7 +570,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                                           entry.users  = ScanContainerUsers(pid);
                                                           entry.groups = ScanContainerGroups(pid);
                                                           ResolveAccountMemberships(entry.users, entry.groups);
-                                                      });
+                                                      },
+                                                      identity.container_id);
 
             for (auto row : accounts->users) {
                 ApplyIdentity(row, identity);
@@ -590,7 +592,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                                           entry.complete  = scan.complete;
                                                           entry.retry     = scan.retry;
                                                           entry.timed_out = scan.timed_out;
-                                                      });
+                                                      },
+                                                      identity.container_id);
 
             packagesIncomplete = !packages->complete;
 
@@ -604,7 +607,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
             const auto os = FindOrScanImagePart(imageContent, imageDigest, ImagePart::os, rootfs,
                                                 [pid](ImageContentCache::Entry& entry) {
                                                     entry.os = ScanContainerOs(pid);
-                                                });
+                                                },
+                                                identity.container_id);
 
             for (auto row : os->os) {
                 ApplyIdentity(row, identity);

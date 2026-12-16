@@ -1033,6 +1033,39 @@ TEST_F(PackageExtractionTest, ComposerTriesTheFallbackWhenTheEtcFileStatesNothin
     EXPECT_EQ(composer.operatingSystem().id, "alpine");
 }
 
+TEST_F(PackageExtractionTest, AnRpmDatabaseOverTheTextDatabaseBoundIsStillRead)
+{
+    // The bound of an rpm database is larger than the one of a text database, as it is for the container scan.
+    const std::string database(65 * 1024 * 1024, 'x');
+
+    LayerComposer composer;
+    composer.apply(snapshotOf(tarMember("var/lib/rpm/rpmdb.sqlite", database) + tarEnd()));
+
+    EXPECT_EQ(composer.databases().count("var/lib/rpm/rpmdb.sqlite"), 1U);
+}
+
+TEST_F(PackageExtractionTest, ADpkgDatabaseOverTheBoundIsNotRead)
+{
+    std::vector<std::string> warnings;
+    LoggingHelper::setLogCallback([&warnings](const modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_WARNING)
+        {
+            warnings.push_back(message);
+        }
+    });
+    const LogCallbackGuard logGuard;
+
+    const std::string database(65 * 1024 * 1024, 'x');
+
+    LayerComposer composer;
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, database) + tarEnd()));
+
+    EXPECT_EQ(composer.databases().count(DPKG_STATUS_PATH), 0U);
+    ASSERT_EQ(warnings.size(), 1U);
+    EXPECT_NE(warnings.front().find("is larger than the supported size"), std::string::npos) << warnings.front();
+}
+
 TEST_F(PackageExtractionTest, AStatusDDirectoryOverTheSizeBoundIsDroppedAsAWholeAndReportedOnce)
 {
     std::vector<std::string> warnings;

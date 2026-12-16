@@ -1,8 +1,7 @@
 #include "service_scanner.hpp"
 
-#include <dirent.h>
+#include "package_scanner.hpp"
 
-#include <fstream>
 #include <set>
 #include <sstream>
 
@@ -30,32 +29,27 @@ bool EndsWith(const std::string& s, const std::string& suffix)
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
+// Bounds a unit directory that is not what it claims to be; a systemd tree holds hundreds of units.
+constexpr std::size_t kMaxDirectoryEntries = 65536;
+
 // Units symlinked under any <rootfs>/etc/systemd/system/*.wants directory are the
-// enabled ones — `systemctl enable` creates exactly those links.
-std::set<std::string> EnabledUnits(const std::string& rootfs)
+// enabled ones: `systemctl enable` creates exactly those links.
+std::set<std::string> EnabledUnits(int root_fd)
 {
     std::set<std::string> enabled;
-    const std::string base = rootfs + "/etc/systemd/system";
+    const std::string base = "/etc/systemd/system";
 
-    DIR* d = ::opendir(base.c_str());
-    if (!d) return enabled;
+    std::vector<std::string> names;
+    if (!ListDirectoryInRoot(root_fd, base, kMaxDirectoryEntries, names)) return enabled;
 
-    while (auto* ent = ::readdir(d))
+    for (const auto& name : names)
     {
-        const std::string name = ent->d_name;
         if (!EndsWith(name, ".wants")) continue;
 
-        DIR* wd = ::opendir((base + "/" + name).c_str());
-        if (!wd) continue;
-        while (auto* went = ::readdir(wd))
-        {
-            const std::string unit = went->d_name;
-            if (unit == "." || unit == "..") continue;
-            enabled.insert(unit);
-        }
-        ::closedir(wd);
+        std::vector<std::string> units;
+        if (!ListDirectoryInRoot(root_fd, base + "/" + name, kMaxDirectoryEntries, units)) continue;
+        enabled.insert(units.begin(), units.end());
     }
-    ::closedir(d);
     return enabled;
 }
 
@@ -88,43 +82,51 @@ void ParseUnitFile(const std::string& contents, std::string& description, std::s
     }
 }
 
-std::vector<ServiceBaselineRow> ScanContainerServices(pid_t pid)
+std::vector<ServiceBaselineRow> ScanRootfsServices(const std::string& rootfs)
 {
     std::vector<ServiceBaselineRow> out;
-    const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
-    const auto enabled = EnabledUnits(rootfs);
 
-    std::set<std::string> seen; // a unit may appear in several dirs — highest precedence wins.
+    // Everything is resolved inside the container's root: a symlink never leads to the host's files.
+    const RootDir root{rootfs};
+    if (!root) return out;
+
+    const auto enabled = EnabledUnits(root.get());
+
+    std::set<std::string> seen; // a unit may appear in several dirs: highest precedence wins.
 
     for (const char* dir : kUnitDirs)
     {
-        const std::string path = rootfs + dir;
-        DIR* d = ::opendir(path.c_str());
-        if (!d) continue;
+        std::vector<std::string> names;
+        if (!ListDirectoryInRoot(root.get(), dir, kMaxDirectoryEntries, names)) continue;
 
-        while (auto* ent = ::readdir(d))
+        for (const auto& fname : names)
         {
-            const std::string fname = ent->d_name;
             if (!EndsWith(fname, ".service") || fname.size() <= 8) continue;
             if (!seen.insert(fname).second) continue;
 
-            std::ifstream f{path + "/" + fname};
-            if (!f) continue;
-            std::stringstream buf;
-            buf << f.rdbuf();
+            // A unit that resolves to something that is not a regular file (a masked one points at /dev/null)
+            // is still a unit, with nothing to read: nothing is opened. A dangling link, or a unit that is over
+            // the cap or cannot be read, is skipped.
+            std::string contents;
+            const auto status = ReadFileInRoot(root.get(), std::string(dir) + "/" + fname, MAX_ROOTFS_FILE_SIZE, contents);
+            if (status != InRootReadStatus::Ok && status != InRootReadStatus::NotRegular) continue;
 
             ServiceBaselineRow row;
             row.name = fname.substr(0, fname.size() - 8);
-            ParseUnitFile(buf.str(), row.description, row.executable);
+            ParseUnitFile(contents, row.description, row.executable);
             row.state     = "unknown";
             row.enabled   = enabled.count(fname) ? "enabled" : "disabled";
             row.type      = "systemd";
             row.file_path = std::string(dir) + "/" + fname;
             out.push_back(std::move(row));
         }
-        ::closedir(d);
     }
     return out;
+}
+
+std::vector<ServiceBaselineRow> ScanContainerServices(pid_t pid)
+{
+    return ScanRootfsServices("/proc/" + std::to_string(pid) + "/root");
 }
 
 } // namespace wazuh::container_baseline

@@ -27,6 +27,26 @@ namespace
     // because the size comes from the image being scanned.
     constexpr std::uint64_t MAX_DATABASE_SIZE {64 * 1024 * 1024};
 
+    // The same for an rpm database (rpmdb.sqlite, Packages.db, Berkeley DB Packages), which on a
+    // large Red Hat family image outgrows the text databases. Keep equal to MAX_RPM_DB_SIZE of the
+    // container runtime scan (container_baseline package_scanner.hpp), so both report the same
+    // packages for the same files.
+    constexpr std::uint64_t MAX_RPM_DATABASE_SIZE {256ull * 1024 * 1024};
+
+    /// The size past which `path` is not read: the rpm databases have their own, larger one.
+    std::uint64_t maxDatabaseSize(const std::string& path)
+    {
+        for (const auto& location : PackageDb::databaseLocations())
+        {
+            if (path == location.path)
+            {
+                return std::string {location.format} == PackageDb::FORMAT_RPM ? MAX_RPM_DATABASE_SIZE : MAX_DATABASE_SIZE;
+            }
+        }
+
+        return MAX_DATABASE_SIZE;
+    }
+
     // Ceiling for an os-release file, which is a few hundred bytes. The size comes from the
     // image being scanned, so a file past this is not read.
     constexpr std::uint64_t MAX_OS_RELEASE_SIZE {64 * 1024};
@@ -216,7 +236,7 @@ namespace containerimages
                 return true;
             }
 
-            if (entry.size > MAX_DATABASE_SIZE)
+            if (entry.size > maxDatabaseSize(entry.path))
             {
                 logWarn("Package database '" + entry.path + "' is larger than the supported size, skipping it.");
                 return true;

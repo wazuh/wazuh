@@ -3311,6 +3311,7 @@ void Syscollector::forgetContainerContexts()
 {
     std::lock_guard<std::mutex> lock {m_containerContextMutex};
     m_knownContainerIds.clear();
+    m_packagesSeededContainerIds.clear();
     m_containerContexts.clear();
     m_lastContainerId.clear();
     m_lastContainerBlock = nlohmann::json {};
@@ -3433,6 +3434,7 @@ std::size_t Syscollector::sweepContainerRowsNotIn(const std::set<std::string>& k
         {
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(staleId);
+            m_packagesSeededContainerIds.erase(staleId);
         }
 
         releaseContainerCounts(staleId);
@@ -3512,6 +3514,7 @@ std::size_t Syscollector::sweepContainerRows(const std::vector<std::string>& con
         {
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(containerId);
+            m_packagesSeededContainerIds.erase(containerId);
         }
 
         // Deliberately no prune pass here: this path is told which containers
@@ -3967,20 +3970,31 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             // behaviour; every sync after that follows m_notify normally. Only
             // a walk of every table makes it known: the tables a partial one
             // skipped would otherwise be seeded loudly later.
+            //
+            // The packages are seeded on their own: a package database that
+            // could not be read in full leaves packages out, and the walk that
+            // finally reads them must not report them as installs. Nothing else
+            // waits for it, so a container whose packages never read in full
+            // still alerts on its other tables.
             bool isFirstSync {false};
+            bool packagesSeeded {false};
             {
                 std::lock_guard<std::mutex> lock {self->m_containerContextMutex};
                 isFirstSync = self->m_knownContainerIds.count(current) == 0;
+                packagesSeeded = self->m_packagesSeededContainerIds.count(current) > 0;
 
                 if (isFirstSync && classes == CB_CLASS_ALL)
                 {
                     self->m_knownContainerIds.insert(current);
                 }
+
+                if (!packagesSeeded && (classes & CB_CLASS_PACKAGES) != 0 && !absence.packagesIncomplete)
+                {
+                    self->m_packagesSeededContainerIds.insert(current);
+                }
             }
 
-            const std::optional<bool> notifyOverride =
-                isFirstSync ? std::optional<bool> {false} :
-                std::nullopt;
+            const std::optional<bool> quiet {false};
 
             for (const auto& table : CONTAINER_BASELINE_TABLES)
             {
@@ -3999,7 +4013,9 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     row["checksum"] = getRowChecksum(row);
                 }
 
-                self->updateChanges(table, tableRows, current, notifyOverride,
+                const bool seeding = isFirstSync || (table == PACKAGES_TABLE && !packagesSeeded);
+
+                self->updateChanges(table, tableRows, current, seeding ? quiet : std::nullopt,
                                     detectDeletionsFor(table, absence));
             }
 
@@ -4339,6 +4355,17 @@ bool Syscollector::scan()
     // All scan functions will use this shared vector to collect items to update
     std::vector<std::pair<std::string, nlohmann::json>> itemsToUpdateSync;
     m_itemsToUpdateSync = &itemsToUpdateSync;
+
+    // Both point at locals of this function: an exception must not leave them dangling.
+    struct PointersReset
+    {
+        Syscollector& self;
+        ~PointersReset()
+        {
+            self.m_failedItems = nullptr;
+            self.m_itemsToUpdateSync = nullptr;
+        }
+    } pointersReset {*this};
 
     int64_t firstScanCompleted = 0;
     const bool isFirstScan = !getMetadataValue(SYSCOLLECTOR_FIRST_SCAN_COMPLETED_METADATA_KEY, firstScanCompleted)

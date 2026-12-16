@@ -18,6 +18,7 @@
 #include <deque>
 #include <mutex>
 #include <set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -79,10 +80,6 @@ struct OpenHow
     uint64_t resolve;
 };
 
-#ifndef O_PATH
-#define O_PATH 010000000 // Same reason: missing from the builders' <fcntl.h>. Kernel ABI since 2.6.39.
-#endif
-
 constexpr uint64_t kResolveNoMagicLinks = 0x02;
 constexpr uint64_t kResolveInRoot       = 0x10;
 constexpr long     kSysOpenat2          = 437;
@@ -104,6 +101,17 @@ std::atomic<bool> g_noOpenat2{false};
         if (fd >= 0 || errno != EAGAIN) break;
     }
     return fd;
+}
+
+/// True when openat2 is refused for the root itself, so it is refused for everything. Leaves `errno` alone.
+[[nodiscard]] bool Openat2IsRefused(int root_fd)
+{
+    const int saved = errno;
+    const int fd    = OpenWithOpenat2(root_fd, ".", O_PATH | O_DIRECTORY | O_CLOEXEC);
+    const bool refused = fd < 0 && errno == EPERM;
+    if (fd >= 0) ::close(fd);
+    errno = saved;
+    return refused;
 }
 
 [[nodiscard]] std::deque<std::string> SplitPath(const std::string& path)
@@ -198,17 +206,18 @@ enum class Outcome
     return error == ELOOP || error == ENAMETOOLONG;
 }
 
-[[nodiscard]] Outcome ReadDatabase(int root_fd, const std::string& relative_path, const std::string& name, std::string& content)
+[[nodiscard]] Outcome ReadDatabase(int root_fd, const std::string& relative_path, const std::string& name, std::uintmax_t cap, std::string& content)
 {
-    Fd fd{OpenInRoot(root_fd, relative_path, O_RDONLY)};
+    Fd fd{OpenRegularInRoot(root_fd, relative_path)};
     if (!fd) {
+        // Not a regular file is absent too: nothing was opened for reading.
         if (IsAbsent(errno)) return Outcome::Absent;
         const int error = errno;
         Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be opened: " + std::strerror(error));
         return IsPermanentOpenError(error) ? Outcome::Damaged : Outcome::Failed;
     }
 
-    switch (ReadRegularFile(fd.get(), MAX_PACKAGE_DB_SIZE, content)) {
+    switch (ReadRegularFile(fd.get(), cap, content)) {
         case FileReadStatus::Ok:
             return Outcome::Read;
         case FileReadStatus::NotRegular:
@@ -223,6 +232,33 @@ enum class Outcome
     return Outcome::Failed;
 }
 
+/// An rpm sqlite database with a write-ahead log that holds frames is ahead of what the shared parser
+/// reads (the database as of its last checkpoint), so its packages may be out of date. The log is looked
+/// at, never read: `Read` when it is empty or absent, `Failed` when it has data or cannot be told.
+[[nodiscard]] Outcome CheckSqliteWal(int root_fd, const std::string& database_path, const std::string& name)
+{
+    constexpr std::string_view kSqlite{"rpmdb.sqlite"};
+    if (database_path.size() < kSqlite.size() ||
+        database_path.compare(database_path.size() - kSqlite.size(), kSqlite.size(), kSqlite) != 0) {
+        return Outcome::Read;
+    }
+
+    Fd fd{OpenRegularInRoot(root_fd, database_path + "-wal")};
+    if (!fd) {
+        if (IsAbsent(errno)) return Outcome::Read;
+        Log(ScanLogLevel::Warning, "Package database '" + name + "-wal' could not be opened: " + std::strerror(errno));
+        return Outcome::Failed;
+    }
+
+    struct stat st {};
+    if (::fstat(fd.get(), &st) != 0) return Outcome::Failed;
+    if (st.st_size == 0) return Outcome::Read;
+
+    Log(ScanLogLevel::Debug, "Package database '" + name + "' has changes in its write-ahead log that are not read yet, "
+                             "its packages are reported as incomplete.");
+    return Outcome::Failed;
+}
+
 /// The status.d entries as a group. `Read` when they were all read (or there
 /// are none), in which case they are added to `files`; otherwise the group is
 /// dropped and `files` is left alone.
@@ -231,15 +267,22 @@ enum class Outcome
     const std::string directory{PackageDb::DPKG_STATUS_D_DIRECTORY};
     const auto name = rootfs + "/" + directory;
 
-    Fd dirFd{OpenInRoot(root_fd, directory, O_RDONLY | O_DIRECTORY)};
-    if (!dirFd) {
+    Fd pathFd{OpenInRoot(root_fd, directory, O_PATH | O_DIRECTORY)};
+    if (!pathFd) {
         const int error = errno;
         if (IsAbsent(error)) return Outcome::Read;
         Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be opened: " + std::strerror(error));
         return IsPermanentOpenError(error) ? Outcome::Damaged : Outcome::Failed;
     }
 
+    Fd dirFd{::openat(pathFd.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!dirFd) {
+        Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be listed: " + std::strerror(errno));
+        return Outcome::Failed;
+    }
+
     std::vector<std::string> names;
+    int listError = 0;
     {
         DIR* dir = ::fdopendir(dirFd.get());
         if (dir == nullptr) {
@@ -248,13 +291,25 @@ enum class Outcome
         }
         static_cast<void>(dirFd.release()); // owned by `dir` now.
 
-        while (const dirent* entry = ::readdir(dir)) {
+        for (;;) {
+            errno = 0;
+            const dirent* entry = ::readdir(dir);
+            if (entry == nullptr) {
+                listError = errno;
+                break;
+            }
             const std::string entryName = entry->d_name;
             if (entryName == "." || entryName == "..") continue;
             names.push_back(entryName);
             if (names.size() > MAX_STATUS_D_ENTRIES) break;
         }
         ::closedir(dir);
+    }
+
+    // A listing cut short by an error would pass for a directory with fewer packages.
+    if (listError != 0) {
+        Log(ScanLogLevel::Warning, "Package database '" + name + "' could not be listed: " + std::strerror(listError));
+        return Outcome::Failed;
     }
 
     if (names.size() > MAX_STATUS_D_ENTRIES) {
@@ -270,7 +325,7 @@ enum class Outcome
         if (!PackageDb::isStatusDEntry(key)) continue;
 
         std::string content;
-        const auto outcome = ReadDatabase(root_fd, key, rootfs + "/" + key, content);
+        const auto outcome = ReadDatabase(root_fd, key, rootfs + "/" + key, MAX_PACKAGE_DB_SIZE, content);
         if (outcome == Outcome::Failed || outcome == Outcome::Damaged) return outcome;
         if (outcome == Outcome::Absent) continue;
 
@@ -290,22 +345,71 @@ enum class Outcome
 
 int OpenInRoot(int root_fd, const std::string& path, int flags, bool walk_only)
 {
-    flags |= O_CLOEXEC | O_NONBLOCK | O_NOCTTY;
+    // O_PATH takes no other flags than these; the kernel refuses the rest.
+    if ((flags & O_PATH) != 0) flags &= O_PATH | O_DIRECTORY | O_NOFOLLOW;
+    else flags |= O_NONBLOCK | O_NOCTTY;
+    flags |= O_CLOEXEC;
 
     if (!walk_only && !g_noOpenat2.load()) {
         const int fd = OpenWithOpenat2(root_fd, path, flags);
         if (fd >= 0) return fd;
 
-        // No openat2 here: an old kernel (ENOSYS) or a seccomp filter that refuses it (EPERM, which the
-        // RESOLVE_* flags never produce). The walk resolves the same way, so it stands in for good.
-        if (errno == ENOSYS || errno == EPERM) {
+        // No openat2 here: an old kernel (ENOSYS), or a seccomp filter that refuses it (EPERM, which the
+        // RESOLVE_* flags never produce). The walk resolves the same way, so it stands in for good. An
+        // EPERM that a probe of the root itself does not repeat belongs to this path (a security module),
+        // and only this path takes the walk.
+        if (errno == ENOSYS || (errno == EPERM && Openat2IsRefused(root_fd))) {
             g_noOpenat2.store(true);
-        } else if (errno != EAGAIN) {
+        } else if (errno != EAGAIN && errno != EPERM) {
             return -1;
         }
         // EAGAIN after the retries: the kernel could not vouch for this resolution, the walk can.
     }
     return WalkOpen(root_fd, path, flags);
+}
+
+namespace {
+
+/// OpenRegularInRoot(), also saying when the path resolved to something that is not a regular file.
+[[nodiscard]] int OpenRegular(int root_fd, const std::string& path, bool* not_regular)
+{
+    // Nothing is opened for reading before its type is known: opening a device node or a FIFO a
+    // container planted has effects of its own, whatever is read afterwards.
+    Fd pathFd{OpenInRoot(root_fd, path, O_PATH)};
+    if (!pathFd) return -1;
+
+    struct stat resolved {};
+    if (::fstat(pathFd.get(), &resolved) != 0) return -1;
+    if (!S_ISREG(resolved.st_mode)) {
+        if (not_regular != nullptr) *not_regular = true;
+        errno = ENOENT;
+        return -1;
+    }
+
+    // The descriptor of an O_PATH open cannot be read; reopening it names the same inode.
+    const auto magicLink = "/proc/self/fd/" + std::to_string(pathFd.get());
+    Fd fd{::open(magicLink.c_str(), O_RDONLY | O_CLOEXEC | O_NOCTTY | O_NONBLOCK)};
+    if (!fd) return -1;
+
+    struct stat opened {};
+    if (::fstat(fd.get(), &opened) != 0) return -1;
+    if (opened.st_dev != resolved.st_dev || opened.st_ino != resolved.st_ino || !S_ISREG(opened.st_mode)) {
+        errno = ESTALE;
+        return -1;
+    }
+    return fd.release();
+}
+
+} // namespace
+
+int OpenRegularInRoot(int root_fd, const std::string& path)
+{
+    return OpenRegular(root_fd, path, nullptr);
+}
+
+bool Openat2LatchedOff()
+{
+    return g_noOpenat2.load();
 }
 
 FileReadStatus ReadRegularFile(int fd, std::uintmax_t cap, std::string& content)
@@ -335,6 +439,73 @@ FileReadStatus ReadRegularFile(int fd, std::uintmax_t cap, std::string& content)
     }
 }
 
+InRootReadStatus ReadFileInRoot(int root_fd, const std::string& path, std::uintmax_t cap, std::string& content)
+{
+    content.clear();
+
+    bool notRegular = false;
+    Fd fd{OpenRegular(root_fd, path, &notRegular)};
+    if (!fd) {
+        if (notRegular) return InRootReadStatus::NotRegular;
+        return IsAbsent(errno) ? InRootReadStatus::Absent : InRootReadStatus::Failed;
+    }
+
+    switch (ReadRegularFile(fd.get(), cap, content)) {
+        case FileReadStatus::Ok:
+            return InRootReadStatus::Ok;
+        case FileReadStatus::NotRegular:
+            content.clear();
+            return InRootReadStatus::NotRegular;
+        case FileReadStatus::TooLarge:
+        case FileReadStatus::Failed:
+            break;
+    }
+    content.clear();
+    return InRootReadStatus::Failed;
+}
+
+bool ListDirectoryInRoot(int root_fd, const std::string& path, std::size_t max_entries, std::vector<std::string>& names)
+{
+    names.clear();
+
+    Fd pathFd{OpenInRoot(root_fd, path, O_PATH | O_DIRECTORY)};
+    if (!pathFd) return false;
+
+    Fd dirFd{::openat(pathFd.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+    if (!dirFd) return false;
+
+    DIR* dir = ::fdopendir(dirFd.get());
+    if (dir == nullptr) return false;
+    static_cast<void>(dirFd.release()); // owned by `dir` now.
+
+    bool complete = true;
+    for (;;) {
+        errno = 0;
+        const dirent* entry = ::readdir(dir);
+        if (entry == nullptr) {
+            complete = errno == 0;
+            break;
+        }
+
+        const std::string name = entry->d_name;
+        if (name == "." || name == "..") continue;
+        if (names.size() == max_entries) {
+            complete = false;
+            break;
+        }
+        names.push_back(name);
+    }
+    ::closedir(dir);
+
+    if (!complete) names.clear();
+    return complete;
+}
+
+void LogScan(ScanLogLevel level, const std::string& message)
+{
+    Log(level, message);
+}
+
 void SetScanLogSink(ScanLogSink sink)
 {
     std::lock_guard<std::mutex> lock{g_logMutex};
@@ -352,22 +523,28 @@ CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs)
 
     Fd rootFd{::open(rootfs.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC)};
     if (!rootFd) {
-        // A container that exited meanwhile is the ordinary reason, and says nothing worth a warning.
-        if (errno != ENOENT) {
-            Log(ScanLogLevel::Warning, "The root '" + rootfs + "' could not be opened: " + std::strerror(errno));
-        }
+        // A container that exited meanwhile (or one whose root this process may not enter) is an ordinary
+        // reason, and logging it for every container of every pass is not worth a warning.
+        const int error = errno;
+        static std::atomic<bool> accessWarned{false};
+        // Systematic lack of access to /proc/<pid>/root must stay visible, once per process.
+        const bool ordinary = error == ENOENT || error == ESRCH || (error == EACCES && accessWarned.exchange(true));
+        Log(ordinary ? ScanLogLevel::Debug : ScanLogLevel::Warning,
+            "The root '" + rootfs + "' could not be opened: " + std::strerror(error));
         collected.complete = false;
         collected.retry    = true;
         return collected;
     }
 
     std::set<std::string> formatsSettled;
+    bool dpkgStatusUnread = false;
 
     for (const auto& location : PackageDb::databaseLocations()) {
         if (formatsSettled.count(location.format) > 0) continue; // the parser would skip it.
 
         std::string content;
-        const auto outcome = ReadDatabase(rootFd.get(), location.path, rootfs + "/" + location.path, content);
+        const auto outcome = ReadDatabase(rootFd.get(), location.path, rootfs + "/" + location.path,
+                                     std::strcmp(location.format, PackageDb::FORMAT_RPM) == 0 ? MAX_RPM_DB_SIZE : MAX_PACKAGE_DB_SIZE, content);
         if (outcome == Outcome::Absent) continue;
 
         // A preferred location that cannot be read is not replaced by an older one of the same format.
@@ -376,10 +553,19 @@ CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs)
         if (outcome == Outcome::Failed || outcome == Outcome::Damaged) {
             collected.complete = false;
             if (outcome == Outcome::Failed) collected.retry = true;
+            if (std::strcmp(location.format, PackageDb::FORMAT_DPKG) == 0) dpkgStatusUnread = true;
             continue;
         }
         collected.files[location.path] = std::move(content);
+
+        if (CheckSqliteWal(rootFd.get(), location.path, rootfs + "/" + location.path) == Outcome::Failed) {
+            collected.complete = false;
+            collected.retry    = true;
+        }
     }
+
+    // status.d added to a status that could not be read would report the old versions of its packages.
+    if (dpkgStatusUnread) return collected;
 
     const auto statusD = CollectStatusD(rootFd.get(), rootfs, collected.files);
     if (statusD == Outcome::Failed || statusD == Outcome::Damaged) {
