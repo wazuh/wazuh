@@ -1059,6 +1059,13 @@ Interval in seconds for reloading shared configuration files.
 - **Default value:** `10`
 - **Allowed values:** Integer from `1` to `18000` (seconds)
 - **Note:** How often remoted re-reads `/etc/wazuh-manager/shared/` and regenerates `merged.mg` files
+- **Note:** A group's `merged.mg` is built again, and replaced if its content differs, when one of
+  the group's files was added or removed, or has another modification time (to the nanosecond),
+  size or inode than in the previous scan. Only a node with
+  [`remoted.merge_shared`](#remotedmerge_shared) enabled does it. The content is not read to decide it, so a rewrite that leaves the three unchanged is not noticed
+  until a later change that is noticed or a restart of remoted: a file rewritten in place with the
+  same size within the second a scan already recorded on a filesystem that only stores whole-second
+  modification times, or one whose earlier modification time is restored after the rewrite.
 - **Note:** A multigroup's directory is named by its hash and filled from its groups' directories,
   so remoted takes a multigroup only if the hash is 1 to 32 hexadecimal digits and every group is a
   name made of letters, digits, `_`, `.` and `-` (at most 255 characters, not `.` or `..`) — the

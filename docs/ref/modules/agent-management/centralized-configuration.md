@@ -16,7 +16,11 @@ is added to the local ones.
    `PUT /groups/<GROUP_NAME>/configuration`).
 2. `wazuh-manager-remoted` re-reads the shared directory every
    [`remoted.shared_reload`](../remoted/configuration.md#remotedshared_reload) seconds (10 by
-   default) and, when a file changed, rebuilds the group's `merged.mg`.
+   default) and, when a file changed, rebuilds the group's `merged.mg`. A file changed when it was
+   added or removed, or when its modification time (to the nanosecond), its size or its inode
+   differs from the previous scan, so an edit is picked up even when it lands in the same second
+   as the version the previous scan saw. A rewrite that leaves the three unchanged is not detected
+   (see the note in [`remoted.shared_reload`](../remoted/configuration.md#remotedshared_reload)).
 3. On its next `POST /control` poll the agent learns that its configuration hash changed and
    downloads the new `merged.mg` with `POST /download`.
 4. The agent unpacks it into its shared directory (`etc/shared/agent.conf` and the group's other
