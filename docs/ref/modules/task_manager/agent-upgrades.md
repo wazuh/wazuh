@@ -139,6 +139,9 @@ path. Delivery depends on the agent's version:
 - **Agents below v5.0.0** are served by `remoted`'s own task-polling thread, which pushes the WPK
   over the agent's existing session. See
   [`remoted.legacy_task_polling_interval`](../remoted/configuration.md).
+  Only agents connected over TCP are served: the task of an agent connected over UDP stays `pending`
+  until it expires (see
+  [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
 
 **Who may download the WPK.** `remoted` serves a `wpk` `POST /download` only to an authenticated agent
 that has an open `remote_upgrade` task whose `payload.wpk_file` is exactly the requested name. It asks

@@ -815,6 +815,55 @@ TEST(BuildAssetsOutputs, ProductionUsesOriginSpaceWhenLoadingOutputs)
     EXPECT_NO_THROW((void)factory::buildAssets(policy, cmStoreNSReader, assetBuilder, false));
 }
 
+TEST(BuildAssetsOutputs, ProductionFailsWhenALocalOutputDoesNotBuild)
+{
+    auto policy = dataType::Policy("test_policy",
+                                   true,
+                                   "550e8400-e29b-41d4-a716-446655440003",
+                                   {},
+                                   {},
+                                   {},
+                                   {},
+                                   "standard",
+                                   "",
+                                   false,
+                                   false,
+                                   true);
+
+    auto cmStoreNSReader = std::make_shared<MockICMStoreNSReader>();
+    auto buildCtx = std::make_shared<builder::builders::BuildCtx>();
+    auto registry = builder::mocks::MockMetaRegistry<builder::builders::OpBuilderEntry,
+                                                     builder::builders::StageBuilder,
+                                                     builder::builders::EnrichmentBuilder>::createMock();
+    auto definitionsBuilder = std::make_shared<defs::mocks::MockDefinitionsBuilder>();
+    buildCtx->setRegistry(registry);
+    auto assetBuilder = std::make_shared<AssetBuilder>(buildCtx, definitionsBuilder);
+
+    EXPECT_CALL(*cmStoreNSReader, resolveNameFromUUID("550e8400-e29b-41d4-a716-446655440003"))
+        .WillOnce(testing::Return(std::make_tuple(std::string {"decoder/root/0"}, cm::store::ResourceType::DECODER)));
+
+    // A disabled one, which is skipped, and one without `enabled`, which cannot build
+    json::Json disabled {R"({"name": "output/disabled/0", "enabled": false, "outputs": [{"file": "alerts"}]})"};
+    json::Json noEnabled {R"({"name": "output/no-enabled/0", "outputs": [{"file": "alerts"}]})"};
+    EXPECT_CALL(*cmStoreNSReader, getOutputsForSpace(testing::Eq(std::string_view {"standard"})))
+        .WillOnce(testing::Return(std::vector<json::Json> {disabled, noEnabled}));
+
+    // A local output that does not build fails the policy, as any other asset does, naming the output
+    EXPECT_THROW(
+        {
+            try
+            {
+                (void)factory::buildAssets(policy, cmStoreNSReader, assetBuilder, false);
+            }
+            catch (const std::runtime_error& e)
+            {
+                EXPECT_THAT(e.what(), testing::HasSubstr("output/no-enabled/0"));
+                throw;
+            }
+        },
+        std::runtime_error);
+}
+
 TEST_P(BuildAssets, KVDBAvailability)
 {
     auto [policy, expected] = GetParam();
