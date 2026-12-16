@@ -8,6 +8,11 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed the FIM warning for a `recursion_level` above 320 naming 320 as the depth set, while the agent applies `syscheck.default_max_depth` (256 by default). The warning now names the depth applied, also when `wazuh-agentd` or `verify-agent-conf` check a shared configuration. ([#42623](https://github.com/wazuh/wazuh/pull/42623))
+### Manager
+
+#### Fixed
+
+- Fixed two memory leaks in the `wazuh-analysisd` FIM event decoder: it did not release the fields of events that it does not process, nor the previous value of a field when it replaced it. ([#42613](https://github.com/wazuh/wazuh/pull/42613))
 
 ## [v4.14.13]
 
