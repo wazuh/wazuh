@@ -34,6 +34,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Added the `<active-response><revert_on_stop>` agent option to keep stateful active responses applied across agent restarts. |
 
 #### Changed
 
@@ -62,6 +63,7 @@
 | [#39866](https://github.com/wazuh/wazuh/issues/39866) | Removed trivial compiler warnings from the agent build. |
 | [#40012](https://github.com/wazuh/wazuh/issues/40012) | Reported the CPU name on arm64 and POWER Linux agents, whose `/proc/cpuinfo` has no `model name`, instead of leaving it empty. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Fixed stateful active responses never being reverted after the agent stopped uncleanly. |
 
 ## Prior versions
 

@@ -135,11 +135,98 @@ from an in-process queue and the agent's main thread runs the timeout check ever
 1. **Expiry**: once a second execd walks its timeout list; an entry whose age is greater than its
    timeout is due.
 2. **Re-run**: execd runs the same executable with the stored message, whose `command` is now
-   `disable`. Only stdin is connected: there is no `check_keys` exchange on this path.
-3. **Cleanup**: the entry is removed from the list.
+   `disable`. Only stdin is connected: there is no `check_keys` exchange on this path. The
+   executable runs without the list's lock, so a hung one does not hold up a stop or the responses
+   for other keys; the entry stays in the list, marked as being reverted, so that a response for the
+   same key that arrives meanwhile (on Windows, where responses and timeouts run in separate
+   threads) is applied once the reversal ends, rather than being undone by it.
+3. **Cleanup**: the entry leaves the list and its row is deleted from the database.
 
-Pending reversals are not lost on a clean stop: when execd shuts down (`(1314): Shutdown received.
-Deleting responses.`) it runs every entry still in the list with `disable` straight away.
+### Stop, restart and unclean exit
+
+execd keeps the timeout list in its own SQLite database, `active-response/execd.db` under the
+installation directory, as well as in memory: one row per pending response in the
+`pending_responses` table. Each change is a transaction written to disk (WAL journal, full
+synchronization) before execd goes on: when it adds an entry (before it answers `continue`, so a
+crash before the executable acts still leaves the reversal on disk), and when it reverts an entry.
+When a duplicate restarts an entry's countdown, the change is written without waiting for the disk,
+since it may come with every event of an attack: it survives a crash of the agent, and a power loss
+may undo it, so that the response is reverted at its previous timeout. The database is created, mode `0640`, by the
+first pending response and stays afterwards; execd refuses the database file if it is a symbolic link
+(the `-wal` and `-shm` files SQLite keeps next to it are not checked: the folder is writable by root
+only). Each
+entry also records the boot it was applied in (on Linux the kernel's boot identifier, the network
+namespace and the start time of its first process, so that a restarted container counts as a new
+boot; the boot session UUID on macOS, which a clock change does not move; none on Windows, whose
+firewall rules outlive a reboot).
+
+- **Clean stop**: with [`revert_on_stop`](configuration.md#revert_on_stop) at its default `yes`,
+  execd logs `(1314): Shutdown received. Deleting responses.` and runs every entry with `disable`
+  straight away, whatever time it has left, recording each reversal as it goes: a stop cut short
+  (`wazuh-control` or the service manager sends `SIGKILL` when the stop takes too long) leaves in
+  the database only the entries not reverted yet. The stop first waits, up to 10 seconds, for the
+  executables that are applying a response or reverting one whose timeout ran out (`Shutdown
+  received. <n> active response executables are still running after waiting for them; going on with
+  the stop.`). A response still being applied after that is reverted anyway, and its row stays, so
+  that the next start reverts it again at its timeout in case the executable applied it after the
+  stop; the row of one whose reversal was still running stays too, and the next start reverts it
+  again (a reversal that ends while the stop waits deletes its row as usual). A response received
+  once the stop started gets `abort`. A stop that comes before execd loaded the database (while it
+  starts, or with active response disabled) neither reverts nor rewrites anything: the database stays
+  as it is for the next start.
+  While its executable runs, an entry is not reverted by its timeout either. With `no` execd rewrites
+  the database with the pending entries, including one whose reversal is still running, and leaves
+  them applied, or reverts them if the database cannot be written. On
+  Linux and macOS this is the stop signal, handled in execd's shutdown thread rather than in the
+  signal handler: `wazuh-control stop` and `restart`, every reload (including the ones the agent
+  starts on its own to apply a centralized configuration or new module limits, and the manager's
+  `agent_restart` and `agent_reload` tasks) and upgrades; execd does not start if it cannot create
+  that thread. On Windows it is the stop or restart of the agent service, which does this before it
+  reports itself stopped, so that a restart never runs the new agent while the old one is still
+  reverting; a stop that arrives while the agent starts keeps execd from loading the database, which
+  stays for the next start, as it is. The service reports progress to the service manager before each
+  response it reverts, so a stop with many of them is not taken for a hung one.
+- **Start**: execd loads the database before it waits for the agent's startup gate, and until the gate
+  opens it reverts the entries as they expire, so that the reversals do not depend on reaching the
+  manager. It logs `Resuming <n> pending responses from the previous run.`, reverts at once the
+  entries whose timeout ran out while it was not running (on Windows the agent's main loop does it
+  within a second, so that they do not hold up the agent's start), and keeps the rest with the time
+  they have left. An entry that is malformed or names an executable outside `active-response/bin` is skipped
+  (`Ignoring an invalid entry in the pending active responses database ...`), and so is one whose
+  executable no longer exists (`Pending active response '<key>' cannot be reverted: '<path>' not
+  found.`). An addition time later than now, after the clock was set back, is taken as now. A
+  read error keeps the database as it is for the next start: the rows not read stay, and a stop
+  with `revert_on_stop` at `no` adds to them instead of replacing them. A file that is not a database, or
+  one written by a later version (after a downgrade), or a database found damaged while in use, is
+  renamed `execd.db.invalid` with its WAL,
+  replacing an earlier one, and logged; if it cannot be renamed it is removed, so that the new run
+  can record its responses, and the next change writes every pending entry to the new database, not
+  only its own (at once also when that rewrite is what found the database damaged). A rewrite that
+  fails is tried again a minute later, with or without new events, and its repeated failures are logged
+  at debug level. If it can be neither renamed nor removed, execd records nothing until
+  the agent restarts, instead of failing and logging at every change. The reverted responses are not applied
+  again: only a new matching event does that.
+- **Reboot**: a reboot may undo a response (an `iptables`, `firewalld` runtime, route or `pf` rule)
+  while its entry survives in the database. The first matching event for an entry from before the
+  reboot therefore gets `continue`, so the executable applies the response again, instead of
+  `abort`; the entry keeps a single reversal, with the new timeout. An executable may therefore be
+  told to apply a response that is still in place (a rule set restored at boot, or a container
+  restarted on the host's network): `block-ip` keeps its `iptables` rules in a chain of its own,
+  `wazuh-active-response`, jumped to from the top of `INPUT` and `FORWARD`, checks for its rule
+  there before it inserts one and deletes only from there, so an identical rule an administrator
+  added elsewhere is neither taken for it nor removed; the other methods it uses do not add a
+  second copy. A custom stateful executable needs the same care.
+- **Unclean exit** (a crash, `kill -9`, power loss, a Windows shutdown or reboot, which terminates
+  the agent without its exit process): the database still holds the pending entries, and the next
+  start resumes or reverts them as above. A transaction the exit cut short is rolled back.
+- **Start with active response disabled**: execd reverts every entry of the database, logs
+  `Reverting <n> pending responses from the previous run, since active response is disabled.` and
+  deletes each row as it reverts it, then the rows it skipped as invalid. This runs in a
+  thread of its own, so that the agent's start does not wait for it. A stop meanwhile waits for the
+  executable running, as above, and leaves the rows not reverted yet for the next start.
+
+The count of [`repeated_offenders`](configuration.md#repeated_offenders) is not kept in the database and
+restarts with execd.
 
 ## Manager-side ingestion
 
@@ -486,14 +573,22 @@ and a key is forgotten once its last block ended longer ago than the largest val
 ```
 T=0s    : enable received; block-ip sends check_keys ["192.168.1.100"]
           - execd adds entry block-ip-192.168.1.100 (timeout 600s), answers continue
-          - block-ip runs: iptables -I INPUT -s 192.168.1.100 -j DROP
-                           iptables -I FORWARD -s 192.168.1.100 -j DROP
+          - block-ip creates its chain and checks for its rule there, makes the jump to the
+            chain the first rule of INPUT and FORWARD, then inserts the rule in the chain:
+                           iptables -N wazuh-active-response             (fails if it is there)
+                           iptables -C wazuh-active-response -s 192.168.1.100 -j DROP
+                           iptables -S INPUT                             (is the jump the first rule?)
+                           iptables -I INPUT -j wazuh-active-response    (if missing; the same for FORWARD)
+                           iptables -I wazuh-active-response -s 192.168.1.100 -j DROP
+            A jump below other rules is moved to the top in one iptables-restore --noflush
+            transaction (deleted by its rule and inserted first), never left out meanwhile;
+            if that cannot run, another jump is inserted at the top instead.
 T=300s  : the same response arrives again: execd answers abort and restarts the
           countdown (the entry's time becomes T=300s)
 T=901s  : the entry is older than 600s
           - execd runs block-ip with "command": "disable"
-          - block-ip runs: iptables -D INPUT -s 192.168.1.100 -j DROP
-                           iptables -D FORWARD -s 192.168.1.100 -j DROP
+          - block-ip deletes its rule; the chain and the jumps stay:
+                           iptables -D wazuh-active-response -s 192.168.1.100 -j DROP
           - the entry is removed
 ```
 
@@ -585,6 +680,19 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
 | INFO | `(1350): Active response disabled.` | `<disabled>yes</disabled>`; nothing is executed |
 | INFO | `Adding offenders timeout: <n> (for #<k>)` | one `repeated_offenders` value read at start |
 | INFO | `(1314): Shutdown received. Deleting responses.` | execd is stopping and reverts every pending entry |
+| INFO | `Shutdown received. Keeping <n> pending responses applied until their timeout (revert_on_stop is disabled).` | execd is stopping and leaves the pending entries applied and on disk |
+| INFO | `Resuming <n> pending responses from the previous run.` | execd started and loaded `active-response/execd.db` |
+| INFO | `Reverting <n> pending responses from the previous run, since active response is disabled.` | execd started with `<disabled>yes</disabled>` and pending entries in the database |
+| WARNING | `Could not save the pending active responses to '<file>': <error>. They will not be reverted if the agent stops uncleanly.` | the database could not be written; what it held stays. A failed rewrite of the whole list is retried every minute, and the retries that fail again log it at debug level |
+| WARNING | `The pending active responses database '<file>' is unusable: <error>. The reversals it held are lost; the file is kept as '<file>.invalid'.` | the file is not a database, or one of a later version, found at start or when a change is written; it is renamed for a person to look at |
+| WARNING | `The pending active responses database '<file>' is unusable: <error>. The reversals it held are lost; the file could not be set aside, so it was removed.` | as above, but the file could not be renamed |
+| WARNING | `Shutdown received. The pending responses could not be recorded to be resumed (revert_on_stop is disabled): reverting them.` | with `revert_on_stop` `no`, the database could not be written at the stop |
+| WARNING | `Shutdown received. <n> active response executables are still running after waiting for them; going on with the stop.` | an executable applying or reverting a response did not exit within 10 seconds of the stop; its row stays for the next start |
+| WARNING | `The pending active responses database '<file>' is unusable: <error>. The reversals it held are lost; the file could not be set aside or removed (<error>), so no pending response is recorded until the agent restarts.` | as for the set-aside messages above, but the file could be neither renamed nor removed; logged once |
+| ERROR | `Cannot handle a stop without the shutdown thread, which reverts or records the pending responses.` | execd (Linux, macOS) could not create the shutdown thread's pipe and does not start |
+| ERROR | `Could not read the pending active responses database '<file>': <error>.` | a read error at start; the database is kept for the next start |
+| WARNING | `Ignoring an invalid entry in the pending active responses database '<file>'.` | an entry is malformed or names an executable outside `active-response/bin` |
+| WARNING | `Pending active response '<key>' cannot be reverted: '<path>' not found.` | the executable of a pending entry no longer exists |
 | DEBUG | `Stateful AR '<name>' has timeout value of 0. AR will be treated as stateless.` | stateful with no usable `stateful_timeout` |
 | DEBUG | `Executing command '<path> <message>'` | an enable is starting |
 | DEBUG | `Adding command '<path> <message>' to the timeout list, with a timeout of '<n>s'.` | a stateful response was registered |

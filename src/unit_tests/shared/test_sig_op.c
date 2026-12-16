@@ -22,6 +22,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 
 #include "shared.h"
 
@@ -277,6 +278,32 @@ void test_thread_disarms_handler_on_unusable_pipe(void **state) {
 }
 
 /* The real thread, signal and _exit() in a child: the atexit handlers must not run, the registered work and the PID file removal must */
+void test_thread_not_started_without_pipe(void **state) {
+    (void) state;
+    int status = 0;
+    pid_t pid;
+
+    fflush(NULL);
+    pid = fork();
+    assert_true(pid >= 0);
+
+    if (pid == 0) {
+        // No descriptor left for the pipe
+        struct rlimit limit = {0, 0};
+        real_exit = true;
+        sig_pipe_rd = -1;
+        sig_pipe_wr = -1;
+        setrlimit(RLIMIT_NOFILE, &limit);
+        int result = StartSIGShutdownThread();
+        __real__exit(result == -1 && sig_pipe_wr == -1 ? 0 : 1);
+    }
+
+    assert_int_equal(waitpid(pid, &status, 0), pid);
+    assert_true(WIFEXITED(status));
+    // The caller learns it: the handler keeps its legacy exit() path
+    assert_int_equal(WEXITSTATUS(status), 0);
+}
+
 void test_signal_ends_process_from_thread(void **state) {
     (void) state;
     int status = 0;
@@ -321,6 +348,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_shutdown_without_registered_work, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_thread_runs_shutdown_work_once, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_thread_disarms_handler_on_unusable_pipe, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_thread_not_started_without_pipe, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_signal_ends_process_from_thread, test_setup, test_teardown)
     };
     return cmocka_run_group_tests(tests, group_setup, group_teardown);

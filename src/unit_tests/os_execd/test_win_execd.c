@@ -13,6 +13,7 @@
 #include <cmocka.h>
 #include <stdio.h>
 #include <string.h>
+#include <pthread.h>
 
 #include "shared.h"
 #include "list_op.h"
@@ -29,6 +30,41 @@
 
 extern int test_mode;
 extern OSList *timeout_list;
+extern bool execd_stopping;
+extern bool execd_resumed;
+extern bool execd_db_closed;
+
+/* Persistence of the timeout list (pending.c) */
+static int pending_add_calls;
+static int pending_touch_calls;
+static int pending_delete_calls;
+
+int __wrap_ExecdPendingSave(const OSList *list) {
+    return 0;
+}
+
+int __wrap_ExecdPendingAdd(const timeout_data *entry) {
+    pending_add_calls++;
+    return 0;
+}
+
+int __wrap_ExecdPendingTouch(const timeout_data *entry) {
+    pending_touch_calls++;
+    return 0;
+}
+
+int __wrap_ExecdPendingDelete(const char *rkey) {
+    pending_delete_calls++;
+    return 0;
+}
+
+int __wrap_ExecdPendingSync(const OSList *list) {
+    return 0;
+}
+
+int __wrap_ExecdPendingLoad(OSList *list, time_t now) {
+    return 0;
+}
 
 /* Setup/Teardown */
 
@@ -44,6 +80,12 @@ static int group_teardown(void ** state) {
 
 static int test_setup_file(void **state) {
     wfd_t* wfd = NULL;
+    pending_add_calls = 0;
+    pending_touch_calls = 0;
+    pending_delete_calls = 0;
+    execd_stopping = false;
+    execd_resumed = true;
+    execd_db_closed = false;
     os_calloc(1, sizeof(wfd_t), wfd);
     wfd->file_in = (FILE *)1;
     wfd->file_out = (FILE *)2;
@@ -54,6 +96,12 @@ static int test_setup_file(void **state) {
 
 static int test_setup_file_timeout(void **state) {
     wfd_t* wfd = NULL;
+    pending_add_calls = 0;
+    pending_touch_calls = 0;
+    pending_delete_calls = 0;
+    execd_stopping = false;
+    execd_resumed = true;
+    execd_db_closed = false;
     os_calloc(1, sizeof(wfd_t), wfd);
     wfd->file_in = (FILE *)1;
     wfd->file_out = (FILE *)2;
@@ -472,6 +520,9 @@ static void test_WinExecdRun_timeout_not_repeated(void **state) {
                                                                                     "}' to the timeout list, with a timeout of '10s'.");
 
     ExecdRun(message);
+
+    // The new entry is on disk before the script is told to continue
+    assert_int_equal(pending_add_calls, 1);
 }
 
 static void test_WinExecdRun_timeout_repeated(void **state) {
@@ -600,6 +651,206 @@ static void test_WinExecdRun_timeout_repeated(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, "Command already received, updating time of addition to now.");
 
     ExecdRun(message);
+
+    // The restarted countdown is on disk too, written without waiting for the disk
+    assert_int_equal(pending_touch_calls, 1);
+    assert_int_equal(pending_add_calls, 0);
+}
+
+extern pthread_mutex_t timeout_list_mutex;
+extern int execd_running;
+void ExecdRunningEnd(void);
+
+/* The timeout thread's reversal of the key, ending a while after the response arrived. It only does what
+ * ExecdTimeoutRun() does once the executable exits: cmocka's mocks belong to the test's thread. */
+static timeout_data *reverted_entry;
+static volatile bool reversal_done;
+static time_t reversal_end_time;
+
+static void *end_reversal_later(void *arg) {
+    // Past the next second: the response's timeout must count from the end of the wait
+    Sleep(1100);
+    pthread_mutex_lock(&timeout_list_mutex);
+    reversal_end_time = time(NULL);
+    for (OSListNode *node = timeout_list->first_node; node; node = node->next) {
+        if (node->data == reverted_entry) {
+            OSList_DeleteThisNode(timeout_list, node);
+            break;
+        }
+    }
+    reversal_done = true;
+    ExecdRunningEnd();
+    pthread_mutex_unlock(&timeout_list_mutex);
+    return NULL;
+}
+
+/* The response goes on only after the reversal ended */
+static int continue_after_reversal(const LargestIntegralType value, const LargestIntegralType data) {
+    return reversal_done && strstr((const char *)(uintptr_t)value, "\"command\":\"continue\"") != NULL;
+}
+
+static void test_WinExecdRun_waits_for_reversal_of_same_key(void **state) {
+    wfd_t * wfd = *state;
+    int queue = 1;
+    int now = 123456789;
+    char *message = "{"
+                        "\"wazuh\":{"
+                            "\"active_response\":{"
+                                "\"name\":\"block-ip\","
+                                "\"executable\":\"block-ip\","
+                                "\"type\":\"stateful\","
+                                "\"stateful_timeout\":10,"
+                                "\"location\":\"agent\","
+                                "\"agent_id\":\"001\""
+                            "}"
+                        "},"
+                        "\"event\":{"
+                            "\"original\":\"Test event\","
+                            "\"kind\":\"event\""
+                        "},"
+                        "\"source\":{"
+                            "\"ip\":\"10.0.0.1\""
+                        "},"
+                        "\"user\":{"
+                            "\"name\":\"root\""
+                        "}"
+                    "}";
+
+    // The entry of this key timed out: the timeout thread is reverting it when the response comes
+    reverted_entry = (timeout_data *)timeout_list->first_node->data;
+    reverted_entry->reverting = true;
+    execd_running = 1;
+    reversal_done = false;
+
+    expect_wfopen(AR_BINDIR "/block-ip.exe", "r", (FILE *)1);
+    expect_fclose((FILE *)1, 0);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Executing command '" AR_BINDIR "/block-ip.exe {"
+                                                                                        "\"wazuh\":{"
+                                                                                            "\"active_response\":{"
+                                                                                                "\"name\":\"block-ip\","
+                                                                                                "\"executable\":\"block-ip\","
+                                                                                                "\"type\":\"stateful\","
+                                                                                                "\"stateful_timeout\":10,"
+                                                                                                "\"location\":\"agent\","
+                                                                                                "\"agent_id\":\"001\""
+                                                                                            "}"
+                                                                                        "},"
+                                                                                        "\"event\":{"
+                                                                                            "\"original\":\"Test event\","
+                                                                                            "\"kind\":\"event\""
+                                                                                        "},"
+                                                                                        "\"source\":{"
+                                                                                            "\"ip\":\"10.0.0.1\""
+                                                                                        "},"
+                                                                                        "\"user\":{"
+                                                                                            "\"name\":\"root\""
+                                                                                        "},"
+                                                                                        "\"command\":\"enable\""
+                                                                                    "}'");
+
+    will_return(__wrap_wpopenv, wfd);
+
+    expect_value(wrap_fprintf, __stream, wfd->file_in);
+    expect_string(wrap_fprintf, formatted_msg, "{"
+                                                    "\"wazuh\":{"
+                                                        "\"active_response\":{"
+                                                            "\"name\":\"block-ip\","
+                                                            "\"executable\":\"block-ip\","
+                                                            "\"type\":\"stateful\","
+                                                            "\"stateful_timeout\":10,"
+                                                            "\"location\":\"agent\","
+                                                            "\"agent_id\":\"001\""
+                                                        "}"
+                                                    "},"
+                                                    "\"event\":{"
+                                                        "\"original\":\"Test event\","
+                                                        "\"kind\":\"event\""
+                                                    "},"
+                                                    "\"source\":{"
+                                                        "\"ip\":\"10.0.0.1\""
+                                                    "},"
+                                                    "\"user\":{"
+                                                        "\"name\":\"root\""
+                                                    "},"
+                                                    "\"command\":\"enable\""
+                                                "}\n");
+    will_return(wrap_fprintf, 0);
+
+    expect_value(wrap_fgets, __stream, wfd->file_out);
+    will_return(wrap_fgets, "{"
+                                  "\"version\":1,"
+                                  "\"origin\":{"
+                                      "\"name\":\"block-ip\","
+                                      "\"module\":\"active-response\""
+                                  "},"
+                                  "\"command\":\"check_keys\","
+                                  "\"parameters\":{"
+                                      "\"keys\":[\"10.0.0.1\", \"root\"]"
+                                  "}"
+                              "}\n");
+
+    expect_value(wrap_fprintf, __stream, wfd->file_in);
+    expect_check(wrap_fprintf, formatted_msg, continue_after_reversal, 0);
+    will_return(wrap_fprintf, 0);
+
+    will_return(__wrap_wpclose, 0);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Command for a response being reverted: applied once the reversal ends.");
+    expect_any(__wrap__mdebug1, formatted_msg);
+
+    pthread_t reverter;
+    assert_int_equal(pthread_create(&reverter, NULL, end_reversal_later, NULL), 0);
+
+    ExecdRun(message);
+    pthread_join(reverter, NULL);
+
+    // Applied as a new response once the reversal was done, with an entry and a row of its own
+    assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_touch_calls, 0);
+    assert_int_equal(timeout_list->currently_size, 1);
+    assert_false(((timeout_data *)timeout_list->first_node->data)->reverting);
+    assert_true(((timeout_data *)timeout_list->first_node->data)->time_of_addition >= reversal_end_time);
+    assert_int_equal(execd_running, 0);
+    FreeTimeoutEntry(reverted_entry);
+}
+
+static int stop_progress_calls;
+
+static void count_stop_progress(void) {
+    stop_progress_calls++;
+}
+
+static void test_ExecdServiceStop_reports_progress_per_reversal(void **state) {
+    wfd_t *wfd = *state;
+
+    // Two responses pending at the stop
+    for (int i = 0; i < 2; i++) {
+        timeout_data *entry;
+        os_calloc(1, sizeof(timeout_data), entry);
+        os_calloc(2, sizeof(char *), entry->command);
+        os_strdup(AR_BINDIR "/block-ip.exe", entry->command[0]);
+        os_strdup("{\"command\":\"disable\"}", entry->parameters);
+        os_strdup(i ? "block-ip.exe-10.0.0.2-root" : "block-ip.exe-10.0.0.3-root", entry->rkey);
+        OSList_AddData(timeout_list, entry);
+    }
+    stop_progress_calls = 0;
+
+    expect_string(__wrap__minfo, formatted_msg, "(1314): Shutdown received. Deleting responses.");
+    expect_any_count(__wrap__mdebug2, formatted_msg, 2);
+    for (int i = 0; i < 2; i++) {
+        will_return(__wrap_wpopenv, wfd);
+        expect_value(wrap_fprintf, __stream, wfd->file_in);
+        expect_any(wrap_fprintf, formatted_msg);
+        will_return(wrap_fprintf, 0);
+        will_return(__wrap_wpclose, 0);
+    }
+
+    ExecdServiceStop(count_stop_progress);
+
+    // The service manager hears from the stop before each executable, not once for all of them
+    assert_int_equal(stop_progress_calls, 2);
+    assert_int_equal(timeout_list->currently_size, 0);
 }
 
 static void test_WinExecdRun_wpopenv_err(void **state) {
@@ -901,6 +1152,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_WinExecdRun_ar_reports_failure, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_WinExecdRun_timeout_not_repeated, test_setup_file_timeout, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_WinExecdRun_timeout_repeated, test_setup_file_timeout, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_WinExecdRun_waits_for_reversal_of_same_key, test_setup_file_timeout, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdServiceStop_reports_progress_per_reversal, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_WinExecdRun_wpopenv_err, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_WinExecdRun_fgets_err, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_WinExecdRun_get_command_err, test_setup_file, test_teardown_file),

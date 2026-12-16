@@ -133,13 +133,20 @@ int main(int argc, char **argv)
         exit(0);
     }
 
-    /* Signal manipulation */
-    StartSIG2(ARGV0, ExecdShutdown);
+    /* Signal manipulation: the stop work runs in the shutdown thread, out of signal context */
+    StartSIG(ARGV0);
+    SetSIGShutdownFunc(ExecdShutdown);
 
     if (!run_foreground) {
         /* Going daemon */
         nowDaemon();
         goDaemon();
+    }
+
+    /* After the fork, which the thread would not survive. Without it a stop would exit without reverting
+     * or recording the pending responses. */
+    if (StartSIGShutdownThread() < 0) {
+        merror_exit(EXEC_NO_SHUTDOWN_THREAD);
     }
 
     /* Active response disabled */
@@ -159,11 +166,23 @@ int main(int argc, char **argv)
 
     /* If AR is disabled, do not continue */
     if (c == 1) {
+        /* In its own thread, as on Windows: each reversal runs an executable, and the start does not wait for
+         * them. A stop waits for the one running. */
+        pthread_t revert_thread;
+        bool revert_started = CreateThreadJoinable(&revert_thread, ExecdRevertAllThread, NULL) == 0;
+        if (!revert_started) {
+            ExecdPendingRevertAll();
+        }
+
         // AR-disabled branch never blocks on the startup hash gate, so
         // emit STARTUP_MSG here. The active path emits it after the gate
         // releases (see below).
         minfo(STARTUP_MSG, (int)getpid());
         pthread_join(wcom_thread, NULL);
+        // The request thread ends at once if it cannot bind its socket: the reversals still finish
+        if (revert_started) {
+            pthread_join(revert_thread, NULL);
+        }
         exit(EXIT_SUCCESS);
     }
 
@@ -172,7 +191,21 @@ int main(int argc, char **argv)
         merror_exit(QUEUE_ERROR, EXECQUEUE, strerror(errno));
     }
 
-    if (startup_gate_wait_for_ready(ARGV0) != STARTUP_GATE_READY) {
+    /* Resume the responses a previous run left pending, and revert them as they expire while waiting
+     * for the startup gate, so that their reversal does not depend on reaching the manager */
+    ExecdPendingResume();
+
+    pthread_t timeouts_thread;
+    bool timeouts_started = CreateThreadJoinable(&timeouts_thread, ExecdStartupTimeouts, NULL) == 0;
+
+    startup_gate_wait_result_t gate = startup_gate_wait_for_ready(ARGV0);
+
+    if (timeouts_started) {
+        ExecdStartupTimeoutsStop();
+        pthread_join(timeouts_thread, NULL);
+    }
+
+    if (gate != STARTUP_GATE_READY) {
         mdebug1("'%s' shutdown requested while waiting for the startup gate; exiting without starting.", ARGV0);
         exit(0);
     }

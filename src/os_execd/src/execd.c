@@ -36,11 +36,65 @@ STATIC time_t repeated_window;
 STATIC time_t repeated_last_purge;
 STATIC time_t repeated_last_full_warn;
 
+/* Set by the stop, under the list's lock: responses received afterwards are not applied */
+STATIC bool execd_stopping;
+
+/* Under the list's lock: the list holds what the database had (ExecdPendingResume() ran). Before that, a
+ * stop has nothing to revert nor to record, and leaves the database as it is. */
+STATIC bool execd_resumed;
+
+/* Under the list's lock: the stop closed the database. Nothing of this process writes it afterwards: on
+ * Windows a new agent may already use it. */
+STATIC bool execd_db_closed;
+
+/* Guards the timeout list and its database: the thread that applies responses, the one that expires them
+ * and the stop. Never destroyed: on Windows other threads may still use it while the process exits. */
+STATIC pthread_mutex_t timeout_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Executables of stateful responses running without the list's lock, under that lock: one applying a
+ * response (it got `continue`), or one reverting a timed out entry. The stop waits for them,
+ * up to execd_stop_apply_wait seconds, so that its reversals come after them and a hung one cannot hold
+ * the stop. */
+STATIC int execd_running;
+STATIC int execd_stop_apply_wait = EXECD_STOP_APPLY_WAIT;
+static pthread_cond_t execd_running_cond = PTHREAD_COND_INITIALIZER;
+
+/* Under the list's lock: an executable started or ended without it */
+static void ExecdRunningStart(void)
+{
+    execd_running++;
+}
+
+STATIC void ExecdRunningEnd(void)
+{
+    execd_running--;
+    w_cond_broadcast(&execd_running_cond);
+}
+
+/* Under the list's lock: whether the timeouts are reverting an entry of this key */
+STATIC bool ExecdReverting(const char *rkey)
+{
+    for (OSListNode *node = timeout_list ? timeout_list->first_node : NULL; node; node = node->next) {
+        const timeout_data *entry = (const timeout_data *)node->data;
+        if (entry && entry->reverting && strcmp(entry->rkey, rkey) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#ifndef WIN32
+#include <stdatomic.h>
+static atomic_bool startup_timeouts_stop;
+#else
+/* Set by the service stop: reports to the service manager that the stop goes on, before each reversal */
+static void (*execd_stop_progress)(void);
+#endif
+
 #ifdef WIN32
 #ifdef WAZUH_UNIT_TESTING
     #include "../../unit_tests/wrappers/windows/libc/stdio_wrappers.h"
 #endif
-static pthread_mutex_t timeout_list_mutex;
 extern w_queue_t * winexec_queue;
 DWORD WINAPI win_exec_main(void * args);
 #endif
@@ -101,9 +155,7 @@ void FreeTimeoutEntry(timeout_data *timeout_entry)
 /* Free the timeout list
  */
 void FreeTimeoutList() {
-#ifdef WIN32
     w_mutex_lock(&timeout_list_mutex);
-#endif
     timeout_node = OSList_GetFirstNode(timeout_list);
     while (timeout_node) {
         FreeTimeoutEntry((timeout_data *)timeout_node->data);
@@ -111,9 +163,7 @@ void FreeTimeoutList() {
         timeout_node = OSList_GetCurrentlyNode(timeout_list);
     }
     os_free(timeout_list);
-#ifdef WIN32
     w_mutex_unlock(&timeout_list_mutex);
-#endif
 }
 
 /* Create the repeated offenders table if the option is configured */
@@ -213,51 +263,123 @@ STATIC int RepeatedOffendersCheck(const char *rkey, int timeout_value, time_t cu
     return timeout_value;
 }
 
-#ifdef WIN32
-void ExecdShutdown()
-#else
-void ExecdShutdown(int sig)
-#endif
+/* Run the stored disable command of a timeout entry */
+static void ExecdRunDisable(const timeout_data *entry)
 {
-    /* Remove pending active responses */
-    minfo(EXEC_SHUTDOWN);
+    wfd_t *wfd = wpopenv(entry->command[0], entry->command, W_BIND_STDIN);
+    if (wfd) {
+        /* Send alert to AR script */
+        fprintf(wfd->file_in, "%s\n", entry->parameters);
+        fflush(wfd->file_in);
+        LogArExitStatus(entry->command[0], wpclose(wfd));
+    } else {
+        merror(EXEC_CMD_FAIL, strerror(errno), errno);
+    }
+}
 
-#ifdef WIN32
+/* Stop: revert the pending responses, or keep them. On Unix it runs in the shutdown thread, not in the
+ * signal handler, so it may take the list's lock and write the database. */
+void ExecdShutdown(void)
+{
     w_mutex_lock(&timeout_list_mutex);
-#endif
-    timeout_node = timeout_list ? OSList_GetFirstNode(timeout_list) : NULL;
-    while (timeout_node) {
-        timeout_data *list_entry;
 
-        list_entry = (timeout_data *)timeout_node->data;
-
-        mdebug2("Delete pending AR: '%s' '%s'", list_entry->command[0], list_entry->parameters);
-
-        wfd_t *wfd = wpopenv(list_entry->command[0], list_entry->command, W_BIND_STDIN);
-        if (wfd) {
-            /* Send alert to AR script */
-            fprintf(wfd->file_in, "%s\n", list_entry->parameters);
-            fflush(wfd->file_in);
-            LogArExitStatus(list_entry->command[0], wpclose(wfd));
-        } else {
-            merror(EXEC_CMD_FAIL, strerror(errno), errno);
-        }
-
-        /* Delete current node - already sets the pointer to next */
-        OSList_DeleteCurrentlyNode(timeout_list);
-        timeout_node = OSList_GetCurrentlyNode(timeout_list);
-
-        /* Clear the memory */
-        FreeTimeoutEntry(list_entry);
+    /* Once: on Windows the service stop runs it, and then the exit handler */
+    if (execd_stopping) {
+        w_mutex_unlock(&timeout_list_mutex);
+        return;
     }
 
-#ifndef WIN32
-    HandleSIG(sig);
-#else
-    w_mutex_unlock(&timeout_list_mutex);
-    w_mutex_destroy(&timeout_list_mutex);
+    execd_stopping = true;
+    // A response waiting for the reversal of its key is not applied any more
+    w_cond_broadcast(&execd_running_cond);
+
+    if (execd_running > 0) {
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += execd_stop_apply_wait;
+
+        while (execd_running > 0 &&
+               pthread_cond_timedwait(&execd_running_cond, &timeout_list_mutex, &deadline) != ETIMEDOUT) {}
+
+        if (execd_running > 0) {
+            mwarn(EXEC_SHUTDOWN_RUNNING, execd_running);
+        }
+    }
+
+    /* Nothing loaded yet (active response disabled, or a stop while the agent starts): there is nothing to
+     * revert, and recording the empty list would drop every row. The database is left for the next start. */
+    bool revert = execd_resumed && ar_revert_on_stop;
+
+    if (execd_resumed && !revert) {
+        /* Keep the pending responses applied, for the next start to resume. Rewriting the database also
+         * records any change a failed write left out; if that fails too, they are reverted. */
+        int kept = timeout_list ? ExecdPendingSave(timeout_list) : 0;
+
+        if (kept < 0) {
+            mwarn(EXEC_SHUTDOWN_KEEP_FAIL);
+            revert = true;
+        } else {
+            minfo(EXEC_SHUTDOWN_KEEP, kept);
+        }
+    }
+
+    if (revert) {
+        /* Remove pending active responses */
+        minfo(EXEC_SHUTDOWN);
+
+        timeout_node = timeout_list ? OSList_GetFirstNode(timeout_list) : NULL;
+        while (timeout_node) {
+            timeout_data *list_entry;
+
+            list_entry = (timeout_data *)timeout_node->data;
+
+            /* Still being reverted by the timeouts, whose executable did not exit while the stop waited: left to
+             * that thread, which takes it out of the list. Its row stays, for the next start to revert it again. */
+            if (list_entry->reverting) {
+                timeout_node = OSList_GetNextNode(timeout_list);
+                continue;
+            }
+
+            mdebug2("Delete pending AR: '%s' '%s'", list_entry->command[0], list_entry->parameters);
+
+#ifdef WIN32
+            if (execd_stop_progress) {
+                execd_stop_progress();
+            }
 #endif
+            ExecdRunDisable(list_entry);
+
+            /* Delete current node - already sets the pointer to next */
+            OSList_DeleteCurrentlyNode(timeout_list);
+            timeout_node = OSList_GetCurrentlyNode(timeout_list);
+
+            /* Recorded one by one, so a stop cut short (SIGKILL after the stop timeout) leaves only the
+             * ones not reverted yet. One whose executable is still applying it may be applied after this
+             * reversal: its row stays, for the next start to revert it again at its timeout. */
+            if (!list_entry->applying) {
+                ExecdPendingDelete(list_entry->rkey);
+            }
+
+            /* Clear the memory */
+            FreeTimeoutEntry(list_entry);
+        }
+    }
+
+    /* Nothing of this process writes to the database any more: on Windows a new agent may already use it */
+    execd_db_closed = true;
+    ExecdPendingClose();
+
+    w_mutex_unlock(&timeout_list_mutex);
 }
+
+#ifdef WIN32
+void ExecdServiceStop(void (*progress)(void))
+{
+    /* Also before WinExecdStart() loaded anything: the start then leaves the database for the next one */
+    execd_stop_progress = progress;
+    ExecdShutdown();
+}
+#endif
 
 #ifdef WIN32
 void ExecdTimeoutRun()
@@ -267,61 +389,90 @@ void ExecdTimeoutRun(int *childcount)
 {
     time_t curr_time = time(NULL);
 
-#ifdef WIN32
+    /* A rewrite of the whole list that failed after the database was set aside is tried again from here
+     * too, every second, not only at the next change */
     w_mutex_lock(&timeout_list_mutex);
-#endif
-    /* Check if there is any timed out command to execute */
-    timeout_node = OSList_GetFirstNode(timeout_list);
-    while (timeout_node) {
-        timeout_data *list_entry;
+    if (!execd_stopping) {
+        ExecdPendingSync(timeout_list);
+    }
+    w_mutex_unlock(&timeout_list_mutex);
 
-        list_entry = (timeout_data *)timeout_node->data;
+    for (;;) {
+        timeout_data *expired = NULL;
 
-        /* Timed out */
-        if ((curr_time - list_entry->time_of_addition) > list_entry->time_to_block) {
+        w_mutex_lock(&timeout_list_mutex);
 
-            if (list_entry->command == NULL || list_entry->command[0] == NULL)
-            {
-                merror("Timeout command is null.");
-#ifdef WIN32
-                w_mutex_unlock(&timeout_list_mutex);
-#endif
-                return;
+        /* After the stop the list is not reverted here: the stop did it, or left it for the next start */
+        if (execd_stopping) {
+            w_mutex_unlock(&timeout_list_mutex);
+            return;
+        }
+
+        /* The first one timed out and not being applied: reverted before its executable is done, it would
+         * stay applied */
+        timeout_node = OSList_GetFirstNode(timeout_list);
+        while (timeout_node) {
+            timeout_data *list_entry = (timeout_data *)timeout_node->data;
+
+            if ((curr_time - list_entry->time_of_addition) > list_entry->time_to_block && !list_entry->applying &&
+                !list_entry->reverting) {
+                if (list_entry->command == NULL || list_entry->command[0] == NULL) {
+                    merror("Timeout command is null.");
+                    w_mutex_unlock(&timeout_list_mutex);
+                    return;
+                }
+
+                /* Kept in the list while its executable runs without the lock: a response for the same key
+                 * waits for it, a stop meanwhile waits for it and reverts the others, and a stop that keeps the
+                 * responses records it too */
+                list_entry->reverting = true;
+                expired = list_entry;
+                ExecdRunningStart();
+                break;
             }
 
-            mdebug1("Executing command '%s %s' after a timeout of '%ds'",
-                list_entry->command[0],
-                list_entry->parameters ? list_entry->parameters : "",
-                list_entry->time_to_block
-            );
-
-            wfd_t *wfd = wpopenv(list_entry->command[0], list_entry->command, W_BIND_STDIN);
-            if (wfd) {
-                /* Send alert to AR script */
-                fprintf(wfd->file_in, "%s\n", list_entry->parameters);
-                fflush(wfd->file_in);
-                LogArExitStatus(list_entry->command[0], wpclose(wfd));
-            } else {
-                merror(EXEC_CMD_FAIL, strerror(errno), errno);
-            }
-
-            /* Delete currently node - already sets the pointer to next */
-            OSList_DeleteCurrentlyNode(timeout_list);
-            timeout_node = OSList_GetCurrentlyNode(timeout_list);
-
-            /* Clear the memory */
-            FreeTimeoutEntry(list_entry);
-
-#ifndef WIN32
-            (*childcount)++;
-#endif
-        } else {
             timeout_node = OSList_GetNextNode(timeout_list);
         }
-    }
-#ifdef WIN32
-    w_mutex_unlock(&timeout_list_mutex);
+
+        w_mutex_unlock(&timeout_list_mutex);
+
+        if (!expired) {
+            return;
+        }
+
+        mdebug1("Executing command '%s %s' after a timeout of '%ds'",
+            expired->command[0],
+            expired->parameters ? expired->parameters : "",
+            expired->time_to_block
+        );
+
+        ExecdRunDisable(expired);
+
+        w_mutex_lock(&timeout_list_mutex);
+        for (OSListNode *node = timeout_list->first_node; node; node = node->next) {
+            if (node->data == expired) {
+                OSList_DeleteThisNode(timeout_list, node);
+                break;
+            }
+        }
+        /* Also while a stop waits for this executable: reverted, its row goes before the stop closes the
+         * database. Once closed (on Windows a new agent may already use it) the row stays, and the next start
+         * reverts the response again. */
+        if (!execd_db_closed) {
+            ExecdPendingDelete(expired->rkey);
+        }
+        if (!execd_stopping) {
+            ExecdPendingSync(timeout_list);
+        }
+        ExecdRunningEnd();
+        w_mutex_unlock(&timeout_list_mutex);
+
+        FreeTimeoutEntry(expired);
+
+#ifndef WIN32
+        (*childcount)++;
 #endif
+    }
 }
 
 static bool ar_ip_in(const os_ip *entry, const struct sockaddr *sa)
@@ -626,41 +777,74 @@ void ExecdRun(char *exec_msg, int *childcount)
         }
 
         added_before = 0;
+        int reapplied = 0;
+        bool locked = false;
+        timeout_data *applied_entry = NULL;
 
         /* We don't need to add to the list if the timeout_value == 0 */
         if (timeout_value) {
+            w_mutex_lock(&timeout_list_mutex);
+            locked = true;
+
+            /* A reversal of this key still running would undo this response and delete its row: applied after
+             * it, once the entry is out of the list */
+            if (!execd_stopping && ExecdReverting(rkey)) {
+                mdebug1("Command for a response being reverted: applied once the reversal ends.");
+                while (!execd_stopping && ExecdReverting(rkey)) {
+                    w_cond_wait(&execd_running_cond, &timeout_list_mutex);
+                }
+                // Its timeout counts from now, not from before the wait
+                curr_time = time(NULL);
+            }
+
+            // After the wait, so that the offender's release time matches the entry's timeout
             if (repeated_hash != NULL) {
                 timeout_value = RepeatedOffendersCheck(rkey, timeout_value, curr_time);
             }
 
-#ifdef WIN32
-            w_mutex_lock(&timeout_list_mutex);
-#endif
+            if (execd_stopping) {
+                mdebug1("Stopping: not applying '%s'.", rkey);
+                added_before = 1;
+            }
+
             /* Check if this command was already executed */
-            timeout_node = OSList_GetFirstNode(timeout_list);
+            timeout_node = execd_stopping ? NULL : OSList_GetFirstNode(timeout_list);
             while (timeout_node) {
                 timeout_data *list_entry;
 
                 list_entry = (timeout_data *)timeout_node->data;
                 if (strcmp(list_entry->rkey, rkey) == 0) {
-                    /* Means we executed this command before and we don't need to add it again */
-                    added_before = 1;
+                    if (list_entry->other_boot) {
+                        /* Resumed from before a reboot, which may have undone it (a firewall rule): run it
+                         * again, keeping this entry for its reversal */
+                        mdebug1("Command received for a response applied before a reboot, applying it again.");
+                        list_entry->other_boot = false;
+                        reapplied = 1;
+                        applied_entry = list_entry;
+                    } else {
+                        /* Means we executed this command before and we don't need to add it again */
+                        added_before = 1;
+                        mdebug1("Command already received, updating time of addition to now.");
+                    }
 
-                    /* Update the timeout */
-                    mdebug1("Command already received, updating time of addition to now.");
+                    /* Update the timeout. A countdown restarted by a repeated event is recorded without waiting
+                     * for the disk: it may come with every event of an attack. */
                     list_entry->time_of_addition = curr_time;
                     list_entry->time_to_block = timeout_value;
+                    if (reapplied) {
+                        ExecdPendingAdd(list_entry);
+                    } else {
+                        ExecdPendingTouch(list_entry);
+                    }
                     break;
                 }
 
                 /* Continue with the next entry in timeout list */
                 timeout_node = OSList_GetNextNode(timeout_list);
             }
-#ifdef WIN32
-            w_mutex_unlock(&timeout_list_mutex);
-#endif
+
             /* If it wasn't added before, do it now */
-            if (!added_before) {
+            if (!added_before && !reapplied) {
                 /* Timeout parameters - change command to disable */
                 cJSON *existing_command = cJSON_GetObjectItem(json_root, "command");
                 if (existing_command) {
@@ -686,17 +870,32 @@ void ExecdRun(char *exec_msg, int *childcount)
                     timeout_entry->time_to_block
                 );
 
-#ifdef WIN32
-                w_mutex_lock(&timeout_list_mutex);
-#endif
                 if (!OSList_AddData(timeout_list, timeout_entry)) {
                     merror(LIST_ADD_ERROR);
                     FreeTimeoutEntry(timeout_entry);
+                } else {
+                    /* On disk before the script acts, so a crash in between cannot lose the reversal */
+                    ExecdPendingAdd(timeout_entry);
+                    applied_entry = timeout_entry;
                 }
-#ifdef WIN32
-                w_mutex_unlock(&timeout_list_mutex);
-#endif
             }
+
+            if (!execd_stopping) {
+                ExecdPendingSync(timeout_list);
+            }
+        }
+
+        /* The executable runs without the lock. Until it exits, the timeouts leave the entry alone and a stop
+         * waits for it before reverting it. */
+        bool applying = locked && !added_before;
+        if (applying) {
+            ExecdRunningStart();
+            if (applied_entry) {
+                applied_entry->applying = true;
+            }
+        }
+        if (locked) {
+            w_mutex_unlock(&timeout_list_mutex);
         }
 
         /* If it wasn't added before, continue execution */
@@ -726,6 +925,19 @@ void ExecdRun(char *exec_msg, int *childcount)
         fflush(wfd->file_in);
 
         LogArExitStatus(cmd[0], wpclose(wfd));
+        if (applying) {
+            w_mutex_lock(&timeout_list_mutex);
+            // Found again by its key: a stop that gave up waiting may have reverted and freed it
+            for (OSListNode *node = timeout_list ? timeout_list->first_node : NULL; node; node = node->next) {
+                timeout_data *entry = (timeout_data *)node->data;
+                if (entry && strcmp(entry->rkey, rkey) == 0) {
+                    entry->applying = false;
+                    break;
+                }
+            }
+            ExecdRunningEnd();
+            w_mutex_unlock(&timeout_list_mutex);
+        }
         os_free(cmd_copy);
 #ifndef WIN32
         (*childcount)++;
@@ -737,6 +949,146 @@ void ExecdRun(char *exec_msg, int *childcount)
     os_free(cmd_parameters);
     cJSON_Delete(json_root);
 }
+
+void ExecdPendingResume(void)
+{
+#ifndef WIN32
+    int childcount = 0;
+#endif
+
+    /* Under the lock: a stop waits until the list holds everything the database had */
+    w_mutex_lock(&timeout_list_mutex);
+
+#ifndef WIN32
+    if (!timeout_list && !(timeout_list = OSList_Create())) {
+        merror_exit(LIST_ERROR);
+    }
+#endif
+
+    /* A stop came first (on Windows, while the agent starts): the database is left for the next start */
+    if (execd_stopping) {
+        w_mutex_unlock(&timeout_list_mutex);
+        return;
+    }
+
+    int loaded = ExecdPendingLoad(timeout_list, time(NULL));
+
+    /* Also after a load that failed: the stop then records the list over the rows it read, and keeps the
+     * others if the database is still there (ExecdPendingSave()). One set aside as unusable took them along. */
+    execd_resumed = true;
+
+    /* Keep only what was loaded: the skipped rows go away. Not over a database that could not be read
+     * and is still there. */
+    if (loaded >= 0) {
+        ExecdPendingSave(timeout_list);
+    }
+
+    w_mutex_unlock(&timeout_list_mutex);
+
+    if (loaded > 0) {
+        minfo(EXEC_PENDING_RESUMED, loaded);
+
+#ifndef WIN32
+        /* Revert now the ones whose timeout expired while execd was not running */
+        ExecdTimeoutRun(&childcount);
+#endif
+        /* On Windows the agent's main loop reverts them within a second, without holding up its start */
+    }
+}
+
+#ifndef WIN32
+void *ExecdStartupTimeouts(__attribute__((unused)) void *arg)
+{
+    int childcount = 0;
+
+    while (!atomic_load(&startup_timeouts_stop)) {
+        ExecdTimeoutRun(&childcount);
+        sleep(EXECD_TIMEOUT);
+    }
+
+    return NULL;
+}
+
+void ExecdStartupTimeoutsStop(void)
+{
+    atomic_store(&startup_timeouts_stop, true);
+}
+#endif
+
+void ExecdPendingRevertAll(void)
+{
+    OSList *list = OSList_Create();
+
+    if (!list) {
+        merror(LIST_ERROR);
+        return;
+    }
+
+    /* The database is used under the list's lock, as everywhere: a stop closes it. After the stop nothing
+     * is loaded, and the rows stay for the next start. */
+    w_mutex_lock(&timeout_list_mutex);
+    int loaded = execd_stopping ? -1 : ExecdPendingLoad(list, time(NULL));
+    w_mutex_unlock(&timeout_list_mutex);
+
+    if (loaded > 0) {
+        minfo(EXEC_PENDING_REVERT_ALL, loaded);
+    }
+
+    for (OSListNode *node = list->first_node; node; node = node->next) {
+        timeout_data *entry = (timeout_data *)node->data;
+
+        /* Each executable runs without the lock, and a stop waits for it as for the others */
+        w_mutex_lock(&timeout_list_mutex);
+        bool stopping = execd_stopping;
+        if (!stopping) {
+            ExecdRunningStart();
+        }
+        w_mutex_unlock(&timeout_list_mutex);
+
+        // After a stop its row stays, for the next start
+        if (!stopping) {
+            mdebug2("Delete pending AR: '%s' '%s'", entry->command[0], entry->parameters);
+            ExecdRunDisable(entry);
+
+            /* One by one, as on a stop: a start cut short, or a load that failed part way, leaves only the
+             * ones not reverted */
+            w_mutex_lock(&timeout_list_mutex);
+            if (!execd_db_closed) {
+                ExecdPendingDelete(entry->rkey);
+            }
+            ExecdRunningEnd();
+            w_mutex_unlock(&timeout_list_mutex);
+        }
+
+        FreeTimeoutEntry(entry);
+        node->data = NULL;
+    }
+
+    OSList_Destroy(list);
+
+    /* What is left are the rows the load skipped (invalid, or their executable is gone): they would warn
+     * at every start. Not after a load that failed, whose unread rows stay for the next start, nor after a
+     * stop. */
+    w_mutex_lock(&timeout_list_mutex);
+    if (loaded >= 0 && !execd_stopping) {
+        ExecdPendingSave(NULL);
+    }
+    w_mutex_unlock(&timeout_list_mutex);
+}
+
+#ifdef WIN32
+static DWORD WINAPI ExecdRevertAllThread(__attribute__((unused)) void *args)
+{
+    ExecdPendingRevertAll();
+    return 0;
+}
+#else
+void *ExecdRevertAllThread(__attribute__((unused)) void *args)
+{
+    ExecdPendingRevertAll();
+    return NULL;
+}
+#endif
 
 #ifndef WIN32
 
@@ -754,9 +1106,8 @@ void ExecdStart(int q)
     memset(buffer, '\0', OS_MAXSTR + 1);
 
 #ifndef WAZUH_UNIT_TESTING
-    /* Create list for timeout */
-    timeout_list = OSList_Create();
-    if (!timeout_list) {
+    /* Create list for timeout, unless ExecdPendingResume() already did */
+    if (!timeout_list && !(timeout_list = OSList_Create())) {
         merror_exit(LIST_ERROR);
     }
 #endif
@@ -765,8 +1116,10 @@ void ExecdStart(int q)
 
     /* Main loop */
     while (1) {
-        /* Clean up any children */
-        while (childcount) {
+        /* Clean up any children. Under the list's lock: the stop thread runs its executables meanwhile,
+         * and waits for each one itself. */
+        w_mutex_lock(&timeout_list_mutex);
+        while (childcount && !execd_stopping) {
             int wp;
             wp = waitpid((pid_t) - 1, NULL, WNOHANG);
             if (wp < 0 && errno != ECHILD) {
@@ -782,6 +1135,7 @@ void ExecdStart(int q)
                 childcount--;
             }
         }
+        w_mutex_unlock(&timeout_list_mutex);
 
         ExecdTimeoutRun(&childcount);
 
@@ -837,6 +1191,8 @@ int WinExecdStart()
     /* Active response disabled */
     if (c == 1) {
         minfo(EXEC_DISABLED);
+        /* In its own thread: each reversal runs an executable, and the agent's start does not wait for them */
+        w_create_thread(NULL, 0, ExecdRevertAllThread, NULL, 0, NULL);
         return (0);
     }
 
@@ -848,11 +1204,14 @@ int WinExecdStart()
 
     RepeatedOffendersInit();
 
-    /* Mutex to access timeout list */
-    w_mutex_init(&timeout_list_mutex, NULL);
-
-    /* Delete pending AR at succesfull exit */
+    /* Revert or keep the pending AR: the service stop does it before reporting the service stopped, so that
+     * a restart does not run two execd on the database (ExecdServiceStop). The exit handler covers the
+     * exits that do not go through the service stop. Before loading: a stop meanwhile either reverts what
+     * was loaded or keeps the load from happening. */
     atexit(ExecdShutdown);
+
+    /* Resume the responses a previous run left pending */
+    ExecdPendingResume();
 
     /* Start up message */
     minfo(STARTUP_MSG, getpid());

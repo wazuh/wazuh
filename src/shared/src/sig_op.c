@@ -158,14 +158,14 @@ void StartSIG2(const char *process_name, void (*func)(int))
     atexit(HandleExit);
 }
 
-void StartSIGShutdownThread()
+int StartSIGShutdownThread()
 {
     int fds[2];
     int flags;
 
     if (pipe(fds) < 0) {
         merror("Could not create the shutdown pipe: %s (%d). Termination signals will exit directly.", strerror(errno), errno);
-        return;
+        return -1;
     }
 
     w_descriptor_cloexec(fds[0]);
@@ -180,6 +180,8 @@ void StartSIGShutdownThread()
 
     /* Arm the handler only once the thread is there to wake */
     sig_pipe_wr = fds[1];
+
+    return 0;
 }
 
 void SetSIGShutdownFunc(void (*func)(void))
