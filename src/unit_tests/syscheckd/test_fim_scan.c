@@ -541,6 +541,8 @@ static int teardown_fim_double_scan(void **state) {
     syscheck.database = NULL;
     sd = NULL;
     activate_full_db = false;
+    // A test that fails before the deleted-rows stage would leave its stack buffer behind
+    mock_deleted_rows_max_rows_path = NULL;
 
 #ifdef TEST_WINAGENT
     char *file = state[1];
@@ -563,6 +565,7 @@ static int setup_fim_not_double_scan(void **state) {
 static int teardown_fim_not_double_scan(void **state) {
     free(syscheck.database);
     syscheck.database = NULL;
+    mock_deleted_rows_max_rows_path = NULL;
     return 0;
 }
 
