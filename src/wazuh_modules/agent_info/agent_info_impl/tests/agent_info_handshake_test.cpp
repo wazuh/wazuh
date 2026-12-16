@@ -15,6 +15,7 @@
 #include <vector>
 
 void mock_set_agent_groups(const std::string& groups);
+extern "C" const char* agent_info_get_agent_groups(void);
 
 /**
  * @brief Tests for the live handshake re-query mechanism (#37543).
@@ -400,6 +401,58 @@ TEST_F(AgentInfoHandshakeTest, EmptyLiveGroups_FallBackToMergedMg)
     runSingleIteration();
     EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("test-group")));
     EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("groups from agentd")));
+}
+
+TEST_F(AgentInfoHandshakeTest, StartupGroupsCache_UsedOnceBeforeFirstLiveQuery)
+{
+    // Until a live query succeeds, the startup cache provides the groups for one cycle
+    // and is then cleared, so the next cycle falls back to merged.mg.
+    setupDefaultMocks();
+    mock_set_agent_groups("startup-a,startup-b");
+
+    nlohmann::json osData =
+    {
+        {"os_name", "TestOS"}, {"architecture", "x86_64"}, {"os_type", "linux"},
+        {"os_platform", "ubuntu"}, {"os_version", "22.04"}, {"hostname", "test-host"}
+    };
+
+    EXPECT_CALL(*m_mockSysInfo, os())
+    .WillOnce(::testing::Return(osData))
+    .WillOnce(::testing::Return(osData));
+
+    int callCount = 0;
+    handshake_query_callback_t handshakeFunc =
+        [&callCount](char*, size_t, char*, size_t) -> bool
+    {
+        ++callCount;
+        return false;
+    };
+
+    m_agentInfo = std::make_shared<AgentInfoImpl>(
+                      ":memory:",
+                      m_reportDiffFunc,
+                      m_logFunc,
+                      m_queryModuleFunc,
+                      nullptr, // Real DBSync
+                      m_mockSysInfo,
+                      m_mockFileIO,
+                      m_mockFileSystem,
+                      handshakeFunc
+                  );
+
+    runSingleIteration();
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Using 2 groups from manager handshake"));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("startup-a")));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("startup-b")));
+    EXPECT_STREQ(agent_info_get_agent_groups(), "");
+
+    m_reportedEvents.clear();
+    m_logOutput.clear();
+
+    runSingleIteration();
+    EXPECT_EQ(callCount, 2);
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("groups from manager handshake")));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("test-group")));
 }
 
 TEST_F(AgentInfoHandshakeTest, StartupGroupsCache_NotReusedAfterLiveQuerySucceeded)
