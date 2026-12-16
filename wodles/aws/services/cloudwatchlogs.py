@@ -146,6 +146,8 @@ class AWSCloudWatchLogs(aws_service.AWSService):
                                         sts_endpoint=sts_endpoint, service_endpoint=service_endpoint)
         self.log_group_list = [group for group in aws_log_groups.split(",") if group != ""] if aws_log_groups else []
         self.remove_log_streams = remove_log_streams
+        # lastEventTimestamp of every log stream returned by get_log_streams
+        self.last_event_timestamps = {}
         self.only_logs_after_millis = int(datetime.strptime(only_logs_after, '%Y%m%d').replace(
             tzinfo=timezone.utc).timestamp() * 1000) if only_logs_after else None
         self.default_date_millis = int(self.default_date.timestamp() * 1000)
@@ -182,6 +184,13 @@ class AWSCloudWatchLogs(aws_service.AWSService):
                     start_time = self.only_logs_after_millis if self.only_logs_after_millis else \
                         self.default_date_millis
                     end_time = None
+
+                    if self.log_stream_has_no_new_events(log_stream=log_stream, db_values=db_values,
+                                                         start_time=start_time):
+                        aws_tools.debug('Skipping log stream "{}" in log group "{}": no events after "{}"'.format(
+                            log_stream, log_group, db_values['end_time']), 2)
+                        continue
+
                     token = None
 
                     if db_values:
@@ -215,6 +224,36 @@ class AWSCloudWatchLogs(aws_service.AWSService):
         finally:
             aws_tools.debug("committing changes and closing the DB", 1)
             self.close_db()
+
+    def log_stream_has_no_new_events(self, log_stream, db_values, start_time):
+        """Check whether a log stream can be skipped because it has no events after the last one processed.
+
+        A log group can hold thousands of log streams that no longer receive events. Requesting the events of each
+        of them takes one 'get_log_events' call per stream on every execution. The 'lastEventTimestamp' value that
+        'describe_log_streams' already returns tells which of them have nothing new. It is eventually consistent:
+        an outdated value only postpones the stream to a later execution.
+
+        Parameters
+        ----------
+        log_stream : str
+            Name of the log stream.
+        db_values : dict or None
+            The token, start_time and end_time stored in the DB for the log stream.
+        start_time : int
+            The date, in milliseconds, from which the events are requested.
+
+        Returns
+        -------
+        bool
+            True if the log stream has no events to fetch, False otherwise.
+        """
+        if self.reparse or self.remove_log_streams or not db_values or not db_values['end_time']:
+            return False
+        # The events between only_logs_after and the first event processed are still pending
+        if db_values['start_time'] and db_values['start_time'] > start_time:
+            return False
+        last_event_timestamp = self.last_event_timestamps.get(log_stream)
+        return last_event_timestamp is not None and last_event_timestamp <= db_values['end_time']
 
     def remove_aws_log_stream(self, log_group, log_stream):
         """Remove a log stream from a log group in AWS Cloudwatch Logs.
@@ -490,6 +529,7 @@ class AWSCloudWatchLogs(aws_service.AWSService):
             for log_stream in log_streams:
                 aws_tools.debug('Found "{}" log stream in {}'.format(log_stream['logStreamName'], log_group), 2)
                 result_list.append(log_stream['logStreamName'])
+                self.last_event_timestamps[log_stream['logStreamName']] = log_stream.get('lastEventTimestamp')
 
             if result_list == list():
                 aws_tools.debug('No log streams were found for log group "{}"'.format(log_group), 1)
