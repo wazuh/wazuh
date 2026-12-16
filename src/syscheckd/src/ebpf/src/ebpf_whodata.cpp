@@ -297,6 +297,55 @@ static void apply_monitored_dirs()
     }
 }
 
+/* The BPF program resolves every path in the mount namespace of the task that
+ * performed the operation, so a process in another namespace -- a container,
+ * or anything under `unshare -m` -- can emit a path string textually
+ * identical to a monitored host path while naming a completely different
+ * file. Host whodata's scope is the namespace its configured paths resolve
+ * in, which is this agent's own, so an event from any other namespace is
+ * dropped before the path is looked at.
+ *
+ * `stat()` on the nsfs symlink yields the same inode number the BPF side
+ * reads as `mnt_namespace.ns.inum`, truncated to the contract's width on
+ * both sides.
+ *
+ * Filtering is best effort: a zero on either side means the namespace is
+ * unknown -- the kernel could not read the task's nsproxy
+ * (`get_mnt_ns_inum` in rt_file.bpf.c), or `/proc` is not available here --
+ * and such an event is kept, so an unreadable namespace costs a check rather
+ * than creating a FIM blind spot. The failure to read our own is reported
+ * once, since it disables the check for the whole run.
+ *
+ * Resolved on first use rather than at startup so the unit tests, which
+ * drive the callbacks directly, exercise the same path production does. */
+static unsigned int agent_mnt_ns()
+{
+    static const unsigned int ns = []() -> unsigned int
+    {
+        struct stat st = {};
+
+        if (stat("/proc/self/ns/mnt", &st) != 0)
+        {
+            if (auto logFn = fimebpf::instance().m_loggingFunction)
+            {
+                logFn(LOG_WARNING, FIM_WARN_EBPF_NO_MNT_NS);
+            }
+
+            return 0U;
+        }
+
+        return static_cast<unsigned int>(st.st_ino);
+    }();
+
+    return ns;
+}
+
+static bool is_foreign_mount_namespace(unsigned int event_mnt_ns)
+{
+    const unsigned int own = agent_mnt_ns();
+    return own != 0U && event_mnt_ns != 0U && event_mnt_ns != own;
+}
+
 void handle_event(const struct rt_file_event* e, void* ctx)
 {
     (void)ctx;
@@ -311,6 +360,15 @@ void handle_event(const struct rt_file_event* e, void* ctx)
     if (e->event_type == RT_EV_OP_DONE)
     {
         complete_pending(e->op_id, e->ret);
+        return;
+    }
+
+    /* After the completion branch on purpose. A completion is expanded from a
+     * much smaller record with everything else zeroed (rt_engine.c), so it
+     * carries no namespace of its own and must never be judged on one --
+     * dropping it would strand the pending event it was coming to release. */
+    if (is_foreign_mount_namespace(e->mnt_ns))
+    {
         return;
     }
 
@@ -370,6 +428,14 @@ void healthcheck_event(const struct rt_file_event* e, void* ctx)
         }
 
         handle_event(e, nullptr);
+        return;
+    }
+
+    /* The probe path is matched on the string alone, so a foreign namespace
+     * could otherwise satisfy an action the agent never performed, or claim
+     * the op_id the real probe's completion is waited on. */
+    if (is_foreign_mount_namespace(e->mnt_ns))
+    {
         return;
     }
 

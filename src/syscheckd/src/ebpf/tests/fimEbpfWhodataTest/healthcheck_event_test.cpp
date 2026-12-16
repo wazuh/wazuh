@@ -2,6 +2,7 @@
 #include <gmock/gmock.h>
 #include <optional>
 #include <vector>
+#include <sys/stat.h>
 #include "ebpf_mock_utils.hpp"
 
 namespace
@@ -35,6 +36,14 @@ static __u32 bpf_get_smp_processor_id() { return 0; }
 #undef statfunc
 
 static std::optional<rt_inflight> inflight;
+
+/* The same number the production code compares against, read the same way.
+ * Every event the kernel produces for this process carries it. */
+static unsigned int own_mnt_ns()
+{
+    struct stat st = {};
+    return stat("/proc/self/ns/mnt", &st) == 0 ? static_cast<unsigned int>(st.st_ino) : 0U;
+}
 
 static rt_inflight* bpf_map_lookup_elem(const void*, const __u64*)
 {
@@ -414,4 +423,116 @@ TEST_F(HealthcheckEventTest, RenameHalvesAreIndependentInEitherOrder)
     EXPECT_EQ(copied->filename, "/destination");
     ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
     EXPECT_EQ(copied->filename, "/source");
+}
+
+/* A path string from another mount namespace is resolved against that
+ * namespace's mounts, so it can equal a monitored host path while naming a
+ * different file. See issue #42610. */
+TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsDropped)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_OPEN;
+    event.mnt_ns = own + 1U;
+    ASSERT_NE(event.mnt_ns, 0U);
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace reached host whodata";
+
+    event.mnt_ns = own;
+    handle_event(&event, nullptr);
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_EQ(copied->filename, "/monitored/file");
+}
+
+/* Best effort: zero means the kernel could not read the task's namespace, and
+ * dropping on that would turn an unreadable field into a FIM blind spot. */
+TEST_F(HealthcheckEventTest, UnknownMountNamespaceEventIsKept)
+{
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_OPEN;
+    event.mnt_ns = 0U;
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_EQ(copied->filename, "/monitored/file");
+}
+
+/* Dropped before it is held, so its completion -- which carries no namespace
+ * of its own -- cannot release it later. */
+TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsNeverHeldPending)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_UNLINK;
+    event.op_id = 31;
+    event.mnt_ns = own + 1U;
+    handle_event(&event, nullptr);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 31;
+    done.ret = 0;
+    handle_event(&done, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace was released by its completion";
+
+    flush_pending();
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace was left held";
+}
+
+/* The probe is matched on its filename alone, so without the namespace check
+ * another namespace could report an action the agent never performed, or
+ * claim the op_id the real probe's completion is waited on. */
+TEST_F(HealthcheckEventTest, ForeignMountNamespaceCannotSatisfyOrClaimTheProbe)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_ATTR, 0};
+    rt_file_event event {};
+    strcpy(event.filename, "/tmp/ebpf_hc");
+    event.event_type = RT_EV_FILE_ATTR;
+    event.mnt_ns = own + 1U;
+    healthcheck_event(&event, &expected);
+    EXPECT_FALSE(event_received) << "a foreign namespace passed the healthcheck";
+
+    event.op_id = 33;
+    healthcheck_event(&event, &expected);
+    EXPECT_EQ(expected.op_id, 0ULL) << "a foreign namespace claimed the probe operation";
+
+    /* The agent's own probe still satisfies it. */
+    event.mnt_ns = own;
+    event.op_id = 35;
+    healthcheck_event(&event, &expected);
+    ASSERT_EQ(expected.op_id, 35ULL);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 35;
+    done.ret = 0;
+    healthcheck_event(&done, &expected);
+    EXPECT_TRUE(event_received);
 }

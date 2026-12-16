@@ -31,8 +31,10 @@
 #include <mutex>
 #include <optional>
 #include <pwd.h>
+#include <sched.h>
 #include <string>
 #include <string_view>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -362,8 +364,8 @@ int main(int argc, char** argv)
         }
     }
 
-    /* Two things no single syscall can show, on the first filesystem only:
-     * both are independent of what the file sits on, and each costs a timeout
+    /* Three things no single syscall can show, on the first filesystem only:
+     * all are independent of what the file sits on, and each costs a timeout
      * that is waited out in full. */
     for (const auto& dir : g_dirs.empty() ? std::vector<fs::path> {} : std::vector<fs::path> {g_dirs.front()})
     {
@@ -407,7 +409,49 @@ int main(int argc, char** argv)
         }
         unlink(outside);
 
-        checks += 2;
+        /* And a path resolved in another mount namespace must not match a
+         * monitored host directory. The BPF program builds the string from
+         * the dentry tree of the task that acted, so a private namespace with
+         * its own filesystem over `dir` produces a path textually identical
+         * to a monitored one while naming a completely different file
+         * (#42610). The decoy is only ever visible inside that namespace, so
+         * the mount needs no cleanup: it dies with the child.
+         *
+         * Not run through run_in_child(): unshare() and mount() need the
+         * privileges that body() runs after dropping. */
+        const fs::path decoy = dir / "foreign-ns-decoy";
+        const pid_t decoy_pid = fork();
+        if (decoy_pid == 0)
+        {
+            const bool ok = unshare(CLONE_NEWNS) == 0 &&
+                            mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
+                            mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr) == 0 &&
+                            close(open(decoy.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0;
+            _exit(ok ? 0 : 1);
+        }
+        int decoy_status = 0;
+        pid_t decoy_waited = -1;
+        while (decoy_pid > 0 && (decoy_waited = waitpid(decoy_pid, &decoy_status, 0)) == -1 && errno == EINTR)
+        {
+        }
+
+        /* A runner that cannot create a mount namespace proves nothing either
+         * way, so it is reported and not counted -- a failed operation is
+         * never evidence that the filter worked. A fork or a wait that never
+         * reported the child counts the same way, rather than letting an
+         * absent event stand in for a filtered one. */
+        const bool decoy_ran =
+            decoy_waited == decoy_pid && WIFEXITED(decoy_status) && WEXITSTATUS(decoy_status) == 0;
+        if (!decoy_ran)
+        {
+            printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (!no_event(decoy_pid, decoy.native()))
+        {
+            errors.emplace_back("a write in another mount namespace was reported as a host event");
+        }
+
+        checks += 2 + static_cast<int>(decoy_ran);
         failures += static_cast<int>(errors.size());
         for (const auto& error : errors)
         {
