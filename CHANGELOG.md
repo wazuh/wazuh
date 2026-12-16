@@ -11,6 +11,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42690](https://github.com/wazuh/wazuh/pull/42690))
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42727](https://github.com/wazuh/wazuh/pull/42727))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42682](https://github.com/wazuh/wazuh/pull/42682))
+- Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42680](https://github.com/wazuh/wazuh/pull/42680))
 
 ### Agent
 
