@@ -1098,7 +1098,8 @@ components:
           format: alphanumeric_symbols
           maxLength: 256
         ttl:
-          description: "Lifetime: seconds, or a number followed by `d`, `h`, `m` or `s`. Default: 30 days.
+          description: "Lifetime: seconds, or a number followed by `d`, `h`, `m` or `s`. Default: 30 days, which
+          `0` also takes.
           At most 315360000 seconds (3650 days): the expiry is stored as an absolute time, and a lifetime
           beyond that cannot be represented"
           type: string
@@ -1578,35 +1579,35 @@ components:
     # Security models
     Role_id:
       type: string
-      format: numbers
+      format: security_id
       description: "Role ID"
     Role_id_DELETE:
       type: string
       description: "Role ID|all"
-      format: numbers_or_all
+      format: security_id_or_all
     Security_rule_id:
       type: string
-      format: numbers
+      format: security_id
       description: "Security rule ID"
     Security_rule_id_DELETE:
       type: string
-      format: numbers_or_all
+      format: security_id_or_all
       description: "Security rule ID|all"
     Policy_id:
       type: string
-      format: numbers
+      format: security_id
       description: "Policy ID"
     Policy_id_DELETE:
       type: string
       description: "Policy ID|all"
-      format: numbers_or_all
+      format: security_id_or_all
     User_id:
       type: string
-      format: numbers
+      format: security_id
       description: "User ID"
     User_id_DELETE:
       type: string
-      format: numbers_or_all
+      format: security_id_or_all
       description: "User ID|all"
     PoliciesRequest:
       type: object
