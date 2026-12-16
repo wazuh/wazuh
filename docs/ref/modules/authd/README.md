@@ -388,9 +388,11 @@ address are not kept**: the entry takes the request's `name`, and its address is
 on `POST /enroll` — so a request without `ip` registers `any` again (or the connection's source address
 under [`use_source_ip`](configuration.md#use_source_ip)), even for an agent registered with an address
 or network before. Refusals: `9026`
-(no such agent, or a row without a secret — enrolled over 1515, or a `global.db` rebuilt from
+(no such agent, or a row without a valid secret — enrolled over 1515, or a `global.db` rebuilt from
 `client.keys`), `9027` (malformed, another `kid`, bad signature, or combined with `token_id`, `id` or
 `key`), `9028` (outside the window); a name or IP owned by *another* agent still answers `9008`/`9007`.
+When the agent's row cannot be read at all (wazuh-db answers an error or cannot be reached) the answer is
+`9001` (`500`), not `9026`: the agent keeps its secret and retries.
 
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
