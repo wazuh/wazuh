@@ -26,7 +26,11 @@ static bool startup_gate_ready = true;
 static char startup_gate_reason[OS_SIZE_128] = "disabled";
 static bool startup_gate_download_pending = false;
 
-/* When this process's own gate opened. The other daemons each poll it (via
+/* Every instant below comes from w_get_monotonic_time(): they are only ever
+ * compared with each other, and a wall clock stepped back (NTP, an operator)
+ * would otherwise hold the daemons' tasks for as long as the step.
+ *
+ * When this process's own gate opened. The other daemons each poll it (via
  * startup_gate_wait_for_ready()) on their own STARTUP_GATE_POLL_INTERVAL and
  * then still need a moment to open their own command socket, so "the gate is
  * open" is not the same instant as "every daemon is answering" -- see
@@ -44,7 +48,7 @@ static time_t startup_gate_reload_completed_at = 0;
 
 static void startup_gate_set_locked(bool ready, const char *reason) {
     startup_gate_ready = ready;
-    startup_gate_ready_since = ready ? time(NULL) : 0;
+    startup_gate_ready_since = ready ? w_get_monotonic_time() : 0;
 
     if (reason && reason[0]) {
         snprintf(startup_gate_reason, sizeof(startup_gate_reason), "%s", reason);
@@ -164,7 +168,7 @@ bool startup_gate_release_for_tasks(const char *manager_sha256) {
 
 void startup_gate_note_reload_dispatched(void) {
     w_mutex_lock(&startup_gate_mutex);
-    startup_gate_reload_dispatched_at = time(NULL);
+    startup_gate_reload_dispatched_at = w_get_monotonic_time();
     w_mutex_unlock(&startup_gate_mutex);
 }
 
@@ -177,8 +181,16 @@ void startup_gate_note_reload_not_dispatched(void) {
 void startup_gate_note_reload_completed(void) {
     w_mutex_lock(&startup_gate_mutex);
     startup_gate_reload_dispatched_at = 0;
-    startup_gate_reload_completed_at = time(NULL);
+    startup_gate_reload_completed_at = w_get_monotonic_time();
     w_mutex_unlock(&startup_gate_mutex);
+}
+
+bool startup_gate_reload_in_progress(void) {
+    w_mutex_lock(&startup_gate_mutex);
+    const time_t dispatched_at = startup_gate_reload_dispatched_at;
+    w_mutex_unlock(&startup_gate_mutex);
+
+    return dispatched_at != 0 && w_get_monotonic_time() - dispatched_at < STARTUP_GATE_RELOAD_MAX_WAIT;
 }
 
 bool startup_gate_tasks_ready(void) {
@@ -189,7 +201,7 @@ bool startup_gate_tasks_ready(void) {
     const time_t completed_at = startup_gate_reload_completed_at;
     w_mutex_unlock(&startup_gate_mutex);
 
-    const time_t now = time(NULL);
+    const time_t now = w_get_monotonic_time();
 
     if (!ready) {
         return false;
@@ -293,5 +305,5 @@ bool startup_gate_is_settled(unsigned int margin_seconds)
     ready_since = startup_gate_ready_since;
     w_mutex_unlock(&startup_gate_mutex);
 
-    return ready && ready_since != 0 && (time(NULL) - ready_since) >= (time_t)margin_seconds;
+    return ready && ready_since != 0 && (w_get_monotonic_time() - ready_since) >= (time_t)margin_seconds;
 }

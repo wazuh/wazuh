@@ -107,7 +107,7 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 ${DEBUG_OP_WRAPPERS}")
 
 list(APPEND client-agent_names "test_startup_gate")
-list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File -Wl,--wrap,time ${DEBUG_OP_WRAPPERS}")
+list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File -Wl,--wrap,time -Wl,--wrap,w_get_monotonic_time ${DEBUG_OP_WRAPPERS}")
 
 # POSIX-only: the Windows branch dispatches in-process via control_dispatch(), no
 # socket/retry involved. Wraps the OS_ConnectUnixDomain/sleep boundary controlAgent()
@@ -234,6 +234,8 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,startup_gate_release_for_tasks \
                                 -Wl,--wrap,startup_gate_note_reload_dispatched \
                                 -Wl,--wrap,startup_gate_note_reload_not_dispatched \
+                                -Wl,--wrap,startup_gate_reload_in_progress \
+                                -Wl,--wrap,w_get_monotonic_time \
                                 -Wl,--wrap,os_delwait -Wl,--wrap,os_setwait \
                                 -Wl,--wrap,OS_SHA256_File \
                                 -Wl,--wrap,task_registry_check_and_record \

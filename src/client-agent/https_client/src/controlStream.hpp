@@ -214,6 +214,9 @@ class ControlStream final
         /// not report that work yet; a configuration change on this same Notify waits for the
         /// next one. Reset at the start of every step(). Control thread only.
         bool m_controlTaskDispatchedThisStep {false};
+        /// The durable task registry did not answer during this step, so it is not asked again
+        /// until the next one. Reset at the start of every step(). Control thread only.
+        bool m_registryUnansweredThisStep {false};
         std::atomic<bool> m_upgradeHandedOff {false};
         std::atomic<std::chrono::steady_clock::rep> m_upgradeHandedOffAt {0};
         RescanRequester m_rescanRequester;
