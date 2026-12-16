@@ -79,6 +79,9 @@ void w_validate_bytes_accepted_forms (void **state)
     assert_int_equal(w_validate_bytes("1g"), 1024LL * 1024 * 1024);
     assert_int_equal(w_validate_bytes("512"), 512);
     assert_int_equal(w_validate_bytes("0"), 0);
+    assert_int_equal(w_validate_bytes("1MB "), 1024 * 1024);
+    assert_int_equal(w_validate_bytes("1MB\n"), 1024 * 1024);
+    assert_int_equal(w_validate_bytes(" 512 "), 512);
 }
 
 void w_validate_bytes_typos_are_rejected (void **state)
@@ -91,7 +94,7 @@ void w_validate_bytes_typos_are_rejected (void **state)
     assert_int_equal(w_validate_bytes("1MM"), -1);
     assert_int_equal(w_validate_bytes("10X"), -1);
     assert_int_equal(w_validate_bytes("1.5"), -1);
-    assert_int_equal(w_validate_bytes("1 "), -1);
+    assert_int_equal(w_validate_bytes("1 M"), -1);
     assert_int_equal(w_validate_bytes(""), -1);
     assert_int_equal(w_validate_bytes("-1MB"), -1);
 }

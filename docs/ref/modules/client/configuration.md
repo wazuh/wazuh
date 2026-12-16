@@ -507,6 +507,7 @@ for one `/stateful` session.
 - **Centralized configuration:** `<batch>` is the only `<agent>` option a group's `agent.conf` can set. A limit
   it names overrides the local one; a limit it leaves out keeps the local value (see
   [Centralized configuration](../agent-management/centralized-configuration.md)).
+- **Note:** `1KB` is the smallest size at which the agent's own status events fit in the accumulator. The same value also bounds one synchronization session, which reserves about 8 KiB of overhead and a 64 KiB margin: below about 72 KiB a synchronization item can exceed the session limit, is then sent alone and can be dropped after repeated attempts. Keep the default unless there is a reason to lower it.
 - **Note:** `size` has to stay under the manager's request-body caps, which the agent cannot see.
   Up to `remoted.auth_max_body_size` (5 MiB by default) an oversized batch is answered `413` and the
   agent splits it and resends smaller without losing events. Above `<remote><https><max_body_size>`
