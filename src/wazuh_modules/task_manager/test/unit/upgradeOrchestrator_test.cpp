@@ -79,7 +79,7 @@ namespace
         /// @brief Script the repository for a platform's directory, and the WPK it serves.
         void scriptRepo(const std::string& path, const std::string& file)
         {
-            const std::string base {"https://packages.wazuh.com/5.x/wpk/" + path};
+            const std::string base {"https://packages.wazuh.com/production/5.x/wpk/" + path};
             m_repository.scriptVersions(base + "versions", {true, VERSIONS_BODY, 200, 0});
             m_repository.scriptDownload(base + file, {true, CONTENT, 200, 0, {}, false});
         }
@@ -380,7 +380,7 @@ TEST_F(OrchestratorTest, AVersionMissingFromTheRepositoryIsItsOwnError)
 {
     m_hostOps.agentRows[1] = ubuntuRow();
     // The repository answers, but does not publish the requested version.
-    m_repository.scriptVersions("https://packages.wazuh.com/5.x/wpk/linux/deb/amd64/versions",
+    m_repository.scriptVersions("https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/versions",
                                 {true, "v4.14.0 aaaa1111\n", 200, 0});
 
     const auto outcomes {m_orchestrator->process(requestFor({1}), permissive(), m_stop)};

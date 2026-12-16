@@ -136,10 +136,10 @@ TEST_F(ServiceTest, ShedsOnceTheQueueIsFull)
                                              {"os_minor", "04"},
                                              {"os_arch", "x86_64"},
                                              {"version", "v4.14.0"}};
-    m_repository.scriptVersions("https://packages.wazuh.com/5.x/wpk/linux/deb/amd64/versions",
+    m_repository.scriptVersions("https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/versions",
                                 {true, "v5.0.0 bdac63d27983c405531b56e2cd0eafa54b2f1d42\n", 200, 0});
     m_repository.scriptDownload(
-        "https://packages.wazuh.com/5.x/wpk/linux/deb/amd64/wazuh_agent_v5.0.0_linux_amd64.deb.wpk",
+        "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/wazuh_agent_v5.0.0_linux_amd64.deb.wpk",
         {true, "WPK-CONTENT-A", 200, 0, std::chrono::milliseconds {400}, false});
 
     auto running {std::make_shared<FakeResponder>()};

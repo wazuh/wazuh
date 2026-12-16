@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include <cerrno>
-#include <cstring>
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <shared_mutex>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 
 #include <base/logging.hpp>
 #include <base/utils/stringUtils.hpp>
 
 #include <cmstore/cmstore.hpp>
+#include <cmstore/detail.hpp>
 
 #include "fileutils.hpp"
 #include "storens.hpp"
@@ -19,6 +22,159 @@ namespace cm::store
 
 const std::vector<NamespaceId> FORBIDDEN_NAMESPACES = {
     NamespaceId("output"), NamespaceId("system"), NamespaceId("default")};
+
+namespace
+{
+/// Keys the builder reads by position in an output, in that order
+constexpr std::array<std::string_view, 3> OUTPUT_KEYS_BY_POSITION {"name", "parents", "check"};
+/// Every key an output file may hold at its top level
+constexpr std::array<std::string_view, 8> OUTPUT_KEYS {
+    "name", "enabled", "metadata", "id", "parents", "definitions", "check", "outputs"};
+} // namespace
+
+std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir)
+{
+    std::vector<json::Json> outputs;
+    std::unordered_map<std::string, std::filesystem::path> names;
+
+    for (const auto& entry : std::filesystem::directory_iterator(dir))
+    {
+        const auto ext = entry.path().extension();
+        if (!entry.is_regular_file() || (ext != ".yml" && ext != ".yaml"))
+        {
+            continue;
+        }
+        const auto file = entry.path().string();
+
+        std::ifstream in(entry.path());
+        if (!in)
+        {
+            throw std::runtime_error(fmt::format("Failed to open output file '{}'", file));
+        }
+
+        const std::string ymlContent((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (ymlContent.find_first_not_of(" \t\r\n") == std::string::npos)
+        {
+            throw std::runtime_error(fmt::format("Output file '{}' is empty", file));
+        }
+
+        json::Json document;
+        try
+        {
+            document = json::Json(yml::Converter::loadYMLfromString(ymlContent));
+        }
+        catch (const std::exception& e)
+        {
+            throw std::runtime_error(fmt::format("Failed to parse output file '{}': {}", file, e.what()));
+        }
+
+        if (!document.isObject())
+        {
+            throw std::runtime_error(fmt::format("Output file '{}' does not hold an output definition", file));
+        }
+        if (!document.exists("/name"))
+        {
+            throw std::runtime_error(fmt::format("Output file '{}' has no 'name'", file));
+        }
+
+        // The rules of every other output: a string 'output/<name>/<version>' name and a boolean 'enabled'
+        try
+        {
+            (void)detail::adaptOutput(document);
+        }
+        catch (const std::exception& e)
+        {
+            throw std::runtime_error(fmt::format("Invalid output file '{}': {}", file, e.what()));
+        }
+
+        std::string name;
+        document.getString(name, "/name");
+        if (const auto [it, inserted] = names.emplace(name, entry.path()); !inserted)
+        {
+            throw std::runtime_error(
+                fmt::format("Output files '{}' and '{}' define the same output '{}'", it->second.string(), file, name));
+        }
+
+        // Any other key would reach the builder as a stage it does not have and fail the policy there
+        const auto fields = document.getObject().value();
+        for (const auto& [key, value] : fields)
+        {
+            if (std::find(OUTPUT_KEYS.begin(), OUTPUT_KEYS.end(), key) == OUTPUT_KEYS.end())
+            {
+                throw std::runtime_error(fmt::format("Invalid output file '{}': unknown key '{}'", file, key));
+            }
+        }
+
+        // The builder reads the keys by position: the name, the parents and the check first, in that order.
+        // The file may list its keys in any order; the rest are kept as written
+        json::Json output;
+        output.setObject();
+        for (const auto& first : OUTPUT_KEYS_BY_POSITION)
+        {
+            for (const auto& [key, value] : fields)
+            {
+                if (key == first)
+                {
+                    output.set(json::Json::formatJsonPath(key, true), value);
+                }
+            }
+        }
+        for (const auto& [key, value] : fields)
+        {
+            if (std::find(OUTPUT_KEYS_BY_POSITION.begin(), OUTPUT_KEYS_BY_POSITION.end(), key)
+                == OUTPUT_KEYS_BY_POSITION.end())
+            {
+                output.set(json::Json::formatJsonPath(key, true), value);
+            }
+        }
+        outputs.emplace_back(std::move(output));
+    }
+
+    return outputs;
+}
+
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath)
+{
+    try
+    {
+        // What the store asks of the path when the engine starts
+        if (!outputsPath.is_absolute() || !std::filesystem::is_directory(outputsPath))
+        {
+            return fmt::format("Outputs path '{}' is not an absolute path to a directory", outputsPath.string());
+        }
+
+        // Every space with no directory of its own reads this one
+        const auto defaultDir = outputsPath / pathns::DEFAULT_OUTPUTS_DIR;
+        if (!std::filesystem::is_directory(defaultDir))
+        {
+            return fmt::format("Outputs directory '{}' does not exist", defaultDir.string());
+        }
+
+        for (const auto& dir : std::filesystem::directory_iterator(outputsPath))
+        {
+            if (!dir.is_directory())
+            {
+                continue;
+            }
+
+            if (readLocalOutputs(dir.path()).empty())
+            {
+                return fmt::format("Outputs directory '{}' holds no output file: add one or remove the directory",
+                                   dir.path().string());
+            }
+        }
+    }
+    catch (const std::filesystem::filesystem_error& e)
+    {
+        return fmt::format("Failed to read the outputs in '{}': {}", outputsPath.string(), e.what());
+    }
+    catch (const std::exception& e)
+    {
+        return e.what();
+    }
+
+    return std::nullopt;
+}
 
 CMStore::~CMStore() = default;
 

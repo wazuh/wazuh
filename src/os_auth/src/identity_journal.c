@@ -586,7 +586,7 @@ size_t identity_journal_reconcile(void) {
          *     client.keys says. Writing it means the agent can re-enroll with the secret it
          *     already holds, and the next rotation puts its key back in client.keys: it heals
          *     itself instead of needing a human. */
-        if (OS_IsAllowedID(&keys, node->entry.id) < 0) {
+        if (OS_IsAllowedID(&keys, node->entry.id) < 0 && !OS_IsSkippedKey(&keys, node->entry.id, NULL)) {
             drop = true;
             gone++;
         } else if (identity_superseded_locked(node)) {

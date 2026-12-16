@@ -14,6 +14,9 @@
 #include <string>
 #include <vector>
 
+void mock_set_agent_groups(const std::string& groups);
+extern "C" const char* agent_info_get_agent_groups(void);
+
 /**
  * @brief Tests for the live handshake re-query mechanism (#37543).
  *
@@ -23,6 +26,7 @@
  * populateAgentMetadata() now re-queries a fresh handshake on every cycle via the
  * injected handshake callback, falls back to the cached values on failure, and that
  * the fallback (no-callback) behavior used by the other test suites is unaffected.
+ * The agent groups come from the same live query, with merged.mg only as fallback.
  */
 class AgentInfoHandshakeTest : public ::testing::Test
 {
@@ -59,6 +63,7 @@ class AgentInfoHandshakeTest : public ::testing::Test
 
         void TearDown() override
         {
+            mock_set_agent_groups("");
             m_agentInfo.reset();
             m_mockFileSystem.reset();
             m_mockFileIO.reset();
@@ -223,42 +228,11 @@ TEST_F(AgentInfoHandshakeTest, LiveHandshakeQueryFailure_KeepsLastKnownValue)
     EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("Set sync flag for agent_metadata to 1")));
 }
 
-TEST_F(AgentInfoHandshakeTest, LiveClusterNameChange_DoesNotFreezeGroupsFromHandshake)
+TEST_F(AgentInfoHandshakeTest, LiveHandshakeGroups_TrackChangesWithoutReconnect)
 {
-    // Regression guard for a review finding on #37543: the live re-query is scoped to
-    // cluster_name only. agent_groups must keep tracking merged.mg on every
-    // cycle exactly as before - it must NOT get "frozen" at whatever agent_groups value
-    // the live handshake callback happens to report, even though that callback succeeds
-    // (and reports a non-empty, changing agent_groups string) on every cycle here.
-    EXPECT_CALL(*m_mockFileSystem, exists(::testing::_))
-    .WillRepeatedly(::testing::Return(true));
-
-    // populateAgentMetadata() calls readLineByLine() twice per cycle, always in the same
-    // order: client.keys first (readClientKeys), then merged.mg (readAgentGroups). gmock's
-    // WillOnce chain is consumed strictly in call order regardless of the path argument, so
-    // each action below must match exactly which file that specific call reads - two actions
-    // per cycle (client.keys, then merged.mg), not one action per cycle.
-    EXPECT_CALL(*m_mockFileIO, readLineByLine(::testing::_, ::testing::_))
-    // Cycle 1: client.keys
-    .WillOnce(::testing::Invoke([](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
-    {
-        callback("001 test-agent 10.0.0.1 key");
-    }))
-    // Cycle 1: merged.mg
-    .WillOnce(::testing::Invoke([](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
-    {
-        callback("#group-cycle-1");
-    }))
-    // Cycle 2: client.keys
-    .WillOnce(::testing::Invoke([](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
-    {
-        callback("001 test-agent 10.0.0.1 key");
-    }))
-    // Cycle 2: merged.mg
-    .WillOnce(::testing::Invoke([](const std::filesystem::path&, const std::function<bool(const std::string&)>& callback)
-    {
-        callback("#group-cycle-2");
-    }));
+    // agentd refreshes its group list on every manager Notify, so a membership change
+    // must show up on the next cycle and take precedence over merged.mg.
+    setupDefaultMocks();
 
     nlohmann::json osData =
     {
@@ -270,15 +244,14 @@ TEST_F(AgentInfoHandshakeTest, LiveClusterNameChange_DoesNotFreezeGroupsFromHand
     .WillOnce(::testing::Return(osData))
     .WillOnce(::testing::Return(osData));
 
-    // The live handshake succeeds on BOTH cycles and reports a non-empty (and changing)
-    // agent_groups string each time - if that value leaked into group selection, groups
-    // would stay stuck at "handshake-group-1" forever instead of tracking merged.mg.
+    int callCount = 0;
     handshake_query_callback_t handshakeFunc =
-        [](char* clusterName, size_t clusterNameSize,
-           char* agentGroups, size_t agentGroupsSize) -> bool
+        [&callCount](char* clusterName, size_t clusterNameSize,
+                     char* agentGroups, size_t agentGroupsSize) -> bool
     {
+        ++callCount;
         writeField(clusterName, clusterNameSize, "wazuh");
-        writeField(agentGroups, agentGroupsSize, "handshake-group-1,handshake-group-2");
+        writeField(agentGroups, agentGroupsSize, callCount == 1 ? "live-group-1" : "live-group-1,live-group-2");
         return true;
     };
 
@@ -295,18 +268,247 @@ TEST_F(AgentInfoHandshakeTest, LiveClusterNameChange_DoesNotFreezeGroupsFromHand
                   );
 
     runSingleIteration();
-    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("group-cycle-1")));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("live-group-1")));
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Agent groups populated successfully: 1 groups"));
 
     m_reportedEvents.clear();
     m_logOutput.clear();
 
     runSingleIteration();
-    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("group-cycle-2")));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("live-group-2")));
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Agent groups populated successfully: 2 groups"));
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Set sync flag for agent_groups to 1"));
 
-    // Neither cycle should have used the handshake-reported groups
+    // merged.mg ("#test-group") must not be used while agentd reports groups
     for (const auto& event : m_reportedEvents)
     {
-        EXPECT_THAT(event, ::testing::Not(::testing::HasSubstr("handshake-group")));
+        EXPECT_THAT(event, ::testing::Not(::testing::HasSubstr("test-group")));
+    }
+}
+
+TEST_F(AgentInfoHandshakeTest, SingleHexNamedGroup_IsTakenFromAgentd)
+{
+    // A single group named like a hash: merged.mg's "#deadbeef" header is read as a
+    // multigroup hash and yields no groups, the live list must be used instead.
+    EXPECT_CALL(*m_mockFileSystem, exists(::testing::_))
+    .WillRepeatedly(::testing::Return(true));
+
+    EXPECT_CALL(*m_mockFileIO, readLineByLine(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke([](const std::filesystem::path & path, const std::function<bool(const std::string&)>& callback)
+    {
+        const std::string pathStr = path.string();
+
+        if (pathStr.find("client.keys") != std::string::npos)
+        {
+            callback("001 test-agent 10.0.0.1 key");
+        }
+        else if (pathStr.find("merged.mg") != std::string::npos)
+        {
+            callback("#deadbeef");
+        }
+    }));
+
+    nlohmann::json osData =
+    {
+        {"os_name", "TestOS"}, {"architecture", "x86_64"}, {"os_type", "linux"},
+        {"os_platform", "ubuntu"}, {"os_version", "22.04"}, {"hostname", "test-host"}
+    };
+
+    EXPECT_CALL(*m_mockSysInfo, os())
+    .WillOnce(::testing::Return(osData))
+    .WillOnce(::testing::Return(osData));
+
+    // Cycle 1 succeeds, cycle 2 fails: the last known groups must be kept, not
+    // replaced by merged.mg's empty result.
+    int callCount = 0;
+    handshake_query_callback_t handshakeFunc =
+        [&callCount](char* clusterName, size_t clusterNameSize,
+                     char* agentGroups, size_t agentGroupsSize) -> bool
+    {
+        ++callCount;
+
+        if (callCount == 1)
+        {
+            writeField(clusterName, clusterNameSize, "wazuh");
+            writeField(agentGroups, agentGroupsSize, "deadbeef");
+            return true;
+        }
+
+        return false;
+    };
+
+    m_agentInfo = std::make_shared<AgentInfoImpl>(
+                      ":memory:",
+                      m_reportDiffFunc,
+                      m_logFunc,
+                      m_queryModuleFunc,
+                      nullptr, // Real DBSync
+                      m_mockSysInfo,
+                      m_mockFileIO,
+                      m_mockFileSystem,
+                      handshakeFunc
+                  );
+
+    runSingleIteration();
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("deadbeef")));
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Agent groups populated successfully: 1 groups"));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("Agent groups cleared")));
+
+    m_logOutput.clear();
+
+    runSingleIteration();
+    EXPECT_EQ(callCount, 2);
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Live handshake query failed"));
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Agent groups populated successfully: 1 groups"));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("Agent groups cleared")));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("Set sync flag for agent_groups to 1")));
+}
+
+TEST_F(AgentInfoHandshakeTest, EmptyLiveGroups_FallBackToMergedMg)
+{
+    // agentd with no group list yet: merged.mg stays the source
+    setupDefaultMocks();
+
+    nlohmann::json osData =
+    {
+        {"os_name", "TestOS"}, {"architecture", "x86_64"}, {"os_type", "linux"},
+        {"os_platform", "ubuntu"}, {"os_version", "22.04"}, {"hostname", "test-host"}
+    };
+
+    EXPECT_CALL(*m_mockSysInfo, os()).WillOnce(::testing::Return(osData));
+
+    handshake_query_callback_t handshakeFunc =
+        [](char* clusterName, size_t clusterNameSize,
+           char* agentGroups, size_t agentGroupsSize) -> bool
+    {
+        writeField(clusterName, clusterNameSize, "wazuh");
+        writeField(agentGroups, agentGroupsSize, "");
+        return true;
+    };
+
+    m_agentInfo = std::make_shared<AgentInfoImpl>(
+                      ":memory:",
+                      m_reportDiffFunc,
+                      m_logFunc,
+                      m_queryModuleFunc,
+                      nullptr, // Real DBSync
+                      m_mockSysInfo,
+                      m_mockFileIO,
+                      m_mockFileSystem,
+                      handshakeFunc
+                  );
+
+    runSingleIteration();
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("test-group")));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("groups from agentd")));
+}
+
+TEST_F(AgentInfoHandshakeTest, StartupGroupsCache_UsedOnceBeforeFirstLiveQuery)
+{
+    // Until a live query succeeds, the startup cache provides the groups for one cycle
+    // and is then cleared, so the next cycle falls back to merged.mg.
+    setupDefaultMocks();
+    mock_set_agent_groups("startup-a,startup-b");
+
+    nlohmann::json osData =
+    {
+        {"os_name", "TestOS"}, {"architecture", "x86_64"}, {"os_type", "linux"},
+        {"os_platform", "ubuntu"}, {"os_version", "22.04"}, {"hostname", "test-host"}
+    };
+
+    EXPECT_CALL(*m_mockSysInfo, os())
+    .WillOnce(::testing::Return(osData))
+    .WillOnce(::testing::Return(osData));
+
+    int callCount = 0;
+    handshake_query_callback_t handshakeFunc =
+        [&callCount](char*, size_t, char*, size_t) -> bool
+    {
+        ++callCount;
+        return false;
+    };
+
+    m_agentInfo = std::make_shared<AgentInfoImpl>(
+                      ":memory:",
+                      m_reportDiffFunc,
+                      m_logFunc,
+                      m_queryModuleFunc,
+                      nullptr, // Real DBSync
+                      m_mockSysInfo,
+                      m_mockFileIO,
+                      m_mockFileSystem,
+                      handshakeFunc
+                  );
+
+    runSingleIteration();
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr("Using 2 groups from manager handshake"));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("startup-a")));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("startup-b")));
+    EXPECT_STREQ(agent_info_get_agent_groups(), "");
+
+    m_reportedEvents.clear();
+    m_logOutput.clear();
+
+    runSingleIteration();
+    EXPECT_EQ(callCount, 2);
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("groups from manager handshake")));
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("test-group")));
+}
+
+TEST_F(AgentInfoHandshakeTest, StartupGroupsCache_NotReusedAfterLiveQuerySucceeded)
+{
+    // The startup cache is only a bridge until the first live query: once agentd has
+    // answered, an empty live list must not bring the stale startup groups back.
+    setupDefaultMocks();
+    mock_set_agent_groups("startup-group");
+
+    nlohmann::json osData =
+    {
+        {"os_name", "TestOS"}, {"architecture", "x86_64"}, {"os_type", "linux"},
+        {"os_platform", "ubuntu"}, {"os_version", "22.04"}, {"hostname", "test-host"}
+    };
+
+    EXPECT_CALL(*m_mockSysInfo, os())
+    .WillOnce(::testing::Return(osData))
+    .WillOnce(::testing::Return(osData));
+
+    int callCount = 0;
+    handshake_query_callback_t handshakeFunc =
+        [&callCount](char* clusterName, size_t clusterNameSize,
+                     char* agentGroups, size_t agentGroupsSize) -> bool
+    {
+        ++callCount;
+        writeField(clusterName, clusterNameSize, "wazuh");
+        writeField(agentGroups, agentGroupsSize, callCount == 1 ? "live-group" : "");
+        return true;
+    };
+
+    m_agentInfo = std::make_shared<AgentInfoImpl>(
+                      ":memory:",
+                      m_reportDiffFunc,
+                      m_logFunc,
+                      m_queryModuleFunc,
+                      nullptr, // Real DBSync
+                      m_mockSysInfo,
+                      m_mockFileIO,
+                      m_mockFileSystem,
+                      handshakeFunc
+                  );
+
+    runSingleIteration();
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("live-group")));
+
+    m_reportedEvents.clear();
+    m_logOutput.clear();
+
+    // Empty live list: merged.mg ("#test-group") is the fallback, not the startup cache
+    runSingleIteration();
+    EXPECT_THAT(m_reportedEvents, ::testing::Contains(::testing::HasSubstr("test-group")));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("groups from manager handshake")));
+
+    for (const auto& event : m_reportedEvents)
+    {
+        EXPECT_THAT(event, ::testing::Not(::testing::HasSubstr("startup-group")));
     }
 }
 

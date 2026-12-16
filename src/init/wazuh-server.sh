@@ -17,6 +17,8 @@ CONF_DIR="/etc/wazuh-manager"
 WAZUH_CONF="${WAZUH_CONF:-wazuh-manager.conf}"
 # Reader of the manager configuration: validation and effective values (schema defaults applied).
 MCONF="${DIR}/bin/wazuh-manager-conf -H ${DIR} -f ${CONF_DIR}/${WAZUH_CONF}"
+# Set by log_formats(), never taken from the environment.
+LOG_FORMATS=""
 
 # Installation info
 VERSION="v5.0.1"
@@ -257,24 +259,59 @@ service_write()
     ${DIR}/framework/python/bin/python3 -I -c "${SERVICE_WRITE}" "$1" "$2" 2>/dev/null
 }
 
-# log_lines <level> <text>: each non-empty line of <text> into logs/wazuh-manager.log in the daemons' own
-# format (date, tag, level), so a reason relayed from a tool is dated and attributed like every other line.
-# The credential resolver's own prefixes are folded into that format: "resolve-credentials: WARNING: x"
-# becomes a WARNING and other "resolve-credentials: x" progress an INFO; every other line takes <level>.
-# printf, not echo: a line may quote a configured value, and some shells' echo expands its backslashes.
-log_lines()
+# log_formats: sets LOG_FORMATS to the configured `logging.log_format` (a JSON list of "plain" and "json"),
+# read once per run. A configuration that does not load names no format: the lines then go to the plain file,
+# which is also where a daemon that cannot load it writes.
+log_formats()
 {
-    _log_level=$1
-    [ -n "$2" ] || return 0
-    printf '%s\n' "$2" | while IFS= read -r _log_line; do
+    if [ -z "${LOG_FORMATS}" ]; then
+        LOG_FORMATS=$(${MCONF} --skip-file-checks get logging.log_format 2>/dev/null)
+        case "${LOG_FORMATS}" in
+            *plain*|*json*) ;;
+            *) LOG_FORMATS="plain" ;;
+        esac
+    fi
+}
+
+# log_render <plain|json> <level> <text> <date>: prints each non-empty line of <text> as a log line of the daemons'
+# own shape -- plain: date, tag, level; json: the object the C logger writes (timestamp, tag, level in lower
+# case, description). The credential resolver's own prefixes are folded into it: "resolve-credentials:
+# WARNING: x" becomes a WARNING and other "resolve-credentials: x" progress an INFO; every other line takes
+# <level>. printf, not echo: a line may quote a configured value, and some shells' echo expands its backslashes.
+log_render()
+{
+    printf '%s\n' "$3" | while IFS= read -r _log_line; do
         case "${_log_line}" in
             "") continue ;;
             "resolve-credentials: WARNING: "*) _line_level="WARNING"; _log_line="${_log_line#resolve-credentials: WARNING: }" ;;
             "resolve-credentials: "*) _line_level="INFO"; _log_line="${_log_line#resolve-credentials: }" ;;
-            *) _line_level="${_log_level}" ;;
+            *) _line_level="$2" ;;
         esac
-        printf '%s\n' "$(date '+%Y/%m/%d %H:%M:%S') wazuh-manager-control: ${_line_level}: ${_log_line}"
-    done | service_write ${DIR}/logs/wazuh-manager.log append
+        if [ "$1" = "json" ]; then
+            printf '{"timestamp":"%s","tag":"wazuh-manager-control","level":"%s","description":"%s"}\n' \
+                "$4" "$(printf '%s' "${_line_level}" | tr 'A-Z' 'a-z')" \
+                "$(json_string "${_log_line}")"
+        else
+            printf '%s\n' "$4 wazuh-manager-control: ${_line_level}: ${_log_line}"
+        fi
+    done
+}
+
+# log_lines <level> <text>: each non-empty line of <text> into the manager log, in every configured format
+# (logs/wazuh-manager.log, logs/wazuh-manager.json), so a reason relayed from a tool is dated and attributed
+# like every other line and reaches whichever file the daemons write.
+log_lines()
+{
+    [ -n "$2" ] || return 0
+    log_formats
+    # One date for the call, so both formats carry the same one.
+    _log_date=$(date '+%Y/%m/%d %H:%M:%S')
+    case "${LOG_FORMATS}" in
+        *plain*) log_render plain "$1" "$2" "${_log_date}" | service_write ${DIR}/logs/wazuh-manager.log append ;;
+    esac
+    case "${LOG_FORMATS}" in
+        *json*) log_render json "$1" "$2" "${_log_date}" | service_write ${DIR}/logs/wazuh-manager.json append ;;
+    esac
 }
 
 # clear_verdicts: forgets the verdicts of a previous start (var/run/*.failed), which this run's replaces. A
@@ -367,13 +404,24 @@ check_toggle()
 }
 
 # toggle <enable|disable>: records the debug switch (already validated by check_toggle) in bin/.process_list,
-# which this script sources -- the last line wins.
+# which this script sources. The file keeps one DEBUG_CLI line: the earlier ones are dropped, any other line
+# stays.
 toggle()
 {
+    _tg_kept=""
+    if [ -f "${PLIST}" ]; then
+        while IFS= read -r _tg_line || [ -n "${_tg_line}" ]; do
+            case "${_tg_line}" in
+                DEBUG_CLI=*) ;;
+                *) _tg_kept="${_tg_kept}${_tg_line}
+" ;;
+            esac
+        done < "${PLIST}"
+    fi
     if [ "$1" = "enable" ]; then
-        echo "DEBUG_CLI=\"-d\"" >> ${PLIST};
+        printf '%sDEBUG_CLI="-d"\n' "${_tg_kept}" > ${PLIST};
     else
-        echo "DEBUG_CLI=\"\"" >> ${PLIST};
+        printf '%sDEBUG_CLI=""\n' "${_tg_kept}" > ${PLIST};
     fi
     if [ $USE_JSON = true ]; then
         echo -n '{"error":0,"data":[]}'
@@ -536,6 +584,8 @@ checkcredentials()
     clear_verdicts
 
     if [ ! -x ${DIR}/bin/wazuh-manager-resolve-credentials ]; then
+        # Said once per run, here: resolvecredentials() skips its step for the same reason.
+        log_lines WARNING "bin/wazuh-manager-resolve-credentials is missing or not executable: the credentials are neither checked nor resolved"
         return 0
     fi
 
@@ -857,6 +907,35 @@ wait_for_wazuh_engine_ready()
     return 1
 }
 
+# start_report [<failed daemon>]: the one document a -j start prints, {"error":0,"data":[...]}: an entry per
+# daemon in REPORTED (those launched by this run or found running), each "running" but the failed one, which
+# is "error" and listed once, whether or not it was reported before it died.
+start_report()
+{
+    _sr_first=true
+    _sr_failed_listed=false
+    echo -n '{"error":0,"data":['
+    for _sr_daemon in ${REPORTED}; do
+        if [ $_sr_first = false ]; then
+            echo -n ','
+        fi
+        _sr_first=false
+        if [ "${_sr_daemon}" = "$1" ]; then
+            echo -n '{"daemon":"'${_sr_daemon}'","status":"error"}'
+            _sr_failed_listed=true
+        else
+            echo -n '{"daemon":"'${_sr_daemon}'","status":"running"}'
+        fi
+    done
+    if [ -n "$1" ] && [ $_sr_failed_listed = false ]; then
+        if [ $_sr_first = false ]; then
+            echo -n ','
+        fi
+        echo -n '{"daemon":"'$1'","status":"error"}'
+    fi
+    echo -n ']}'
+}
+
 # Start function
 # start_failed <daemon>: ends a start in which <daemon> did not come up (it refused to launch, or died right
 # after). Reports it, leaves the verdict `status` reads, stops what this run started and exits 1.
@@ -864,8 +943,7 @@ start_failed()
 {
     i=$1
     if [ $USE_JSON = true ]; then
-        # Closes the document: the exit below leaves no later point to do it.
-        echo -n '{"daemon":"'${i}'","status":"error"}]}'
+        start_report ${i}
     else
         echo "${i} did not start correctly.";
     fi
@@ -880,7 +958,10 @@ start_failed()
     # what this run started, the failed daemon included (it may have left a process behind);
     # daemons that were already running (remoted across a reload) stay. With -j its report is
     # dropped: the document above is the only one. stop_service() reuses $i, so it runs last.
-    DAEMONS="${STARTED} ${i}"
+    case " ${STARTED} " in
+        *" ${i} "*) DAEMONS="${STARTED}" ;;
+        *) DAEMONS="${STARTED} ${i}" ;;
+    esac
     MAX_KILL_TRIES=10
     if [ $USE_JSON = true ]; then
         stop_service > /dev/null 2>&1
@@ -920,11 +1001,10 @@ start_service()
 
     # We actually start them now. STARTED lists the daemons this run brought up, so that a failure stops
     # those and only those: a daemon that was already running stays.
-    first=true
+    # REPORTED lists the daemons a -j start answers for; its document is printed once, by start_report(), when
+    # the start is over, so a daemon that dies after its launch is reported as an error and not as running.
     STARTED=""
-    if [ $USE_JSON = true ]; then
-        echo -n '{"error":0,"data":['
-    fi
+    REPORTED=""
     for i in ${SDAEMONS}; do
         ## Only start the API daemon on the master node
         if [ "$i" = "wazuh-manager-apid" ] && [ "$node_type" != "master" ]; then
@@ -934,11 +1014,6 @@ start_service()
         ## If wazuh-manager-authd is disabled (auth.disabled: true), don't try to start it.
         if [ "$i" = "wazuh-manager-authd" ] && auth_disabled; then
             continue
-        fi
-        if [ $USE_JSON = true ] && [ $first = false ]; then
-            echo -n ','
-        else
-            first=false
         fi
 
         pstatus ${i};
@@ -962,15 +1037,13 @@ start_service()
                 start_failed ${i}
             fi
             STARTED="${STARTED} ${i}"
-            if [ $USE_JSON = true ]; then
-                echo -n '{"daemon":"'${i}'","status":"running"}'
-            else
+            REPORTED="${REPORTED} ${i}"
+            if [ $USE_JSON = false ]; then
                 echo "Started ${i}..."
             fi
         else
-            if [ $USE_JSON = true ]; then
-                echo -n '{"daemon":"'${i}'","status":"running"}'
-            else
+            REPORTED="${REPORTED} ${i}"
+            if [ $USE_JSON = false ]; then
                 echo "${i} already running..."
             fi
         fi
@@ -989,8 +1062,8 @@ start_service()
             sleep 1
             waited=`expr $waited + 1`
         done
-        # A last look only for a daemon the loop never saw: one seen running is not looked up again, as a
-        # lookup can miss a daemon that is running. A daemon that exits after it was seen is not caught here.
+        # A last look only for a daemon the loop never saw: one seen running is not looked up again here, as a
+        # lookup can miss a daemon that is running.
         if [ $waited -ge 10 ]; then
             pstatus ${i} quiet
             if [ $? = 0 ]; then
@@ -1003,8 +1076,22 @@ start_service()
     # to internally create their PID files.
     sleep 2;
 
+    # A daemon can write its PID file and then exit on what it finds next (a listener port that is taken):
+    # each one this run launched must still be there. A lookup can miss a daemon that is running, so only one
+    # missed twice, a second apart, has left.
+    for i in ${STARTED}; do
+        pstatus ${i} quiet
+        if [ $? = 0 ]; then
+            sleep 1
+            pstatus ${i} quiet
+            if [ $? = 0 ]; then
+                start_failed ${i}
+            fi
+        fi
+    done
+
     if [ $USE_JSON = true ]; then
-        echo -n ']}'
+        start_report
     else
         echo "Completed."
     fi
@@ -1146,8 +1233,8 @@ stop_service()
                 echo "Killing ${i}...";
             fi
             # The pids pstatus() just found (daemon_pids() vouches for them: digits, one per line), not a
-            # second lookup: clusterd removes its pid file on SIGTERM, which it may already have got, as
-            # start_failed() lists the failed daemon twice. One that exits meanwhile is no error.
+            # second lookup: clusterd removes its pid file on SIGTERM, which it may already have got.
+            # One that exits meanwhile is no error.
             kill ${_ps_pids} 2>/dev/null
         else
             if [ $USE_JSON != true ]

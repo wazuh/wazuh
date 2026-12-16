@@ -118,6 +118,7 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
     logf[pl].ign = DEFAULT_FREQUENCY_SECS;
     logf[pl].exists = 1;
     logf[pl].future = 1;
+    logf[pl].diff_max_size = DIFF_DEFAULT_SIZE;
     logf[pl].reconnect_time = DEFAULT_EVENTCHANNEL_REC_TIME;
     logf[pl].regex_ignore = NULL;
     logf[pl].regex_restrict = NULL;
@@ -132,12 +133,12 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
             merror(XML_VALUENULL, node[i]->element);
             return (OS_INVALID);
         } else if (strcmp(node[i]->element, xml_localfile_future) == 0) {
-            logf[pl].diff_max_size = DIFF_DEFAULT_SIZE;
             if (node[i]->attributes) {
                 for (int j = 0; node[i]->attributes[j]; j++) {
                     if (strcmp(node[i]->attributes[j], xml_localfile_max_size_attr) == 0) {
                         long long value = w_validate_bytes(node[i]->values[j]);
-                        if (value == -1 || value > DIFF_MAX_SIZE) {
+                        // 0 would drop any backlog, and a value that does not fit in a long would wrap to negative
+                        if (value <= 0 || value > DIFF_MAX_SIZE || (long) value != value) {
                             mwarn(LOGCOLLECTOR_INV_VALUE_DEFAULT, node[i]->values[j], \
                                   xml_localfile_max_size_attr, xml_localfile_future);
 

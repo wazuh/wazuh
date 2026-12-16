@@ -249,6 +249,23 @@ def test_get_manager_status_apid(node_type, apid_reported):
         assert ('wazuh-manager-apid' in utils.get_manager_status()) == apid_reported
 
 
+@pytest.mark.parametrize('api_files, apid_reported', [
+    (['/var/run/wazuh-manager-apid-123.pid'], True),
+    ([], False)
+])
+def test_get_manager_status_with_an_invalid_configuration(api_files, apid_reported):
+    """A node whose configuration no longer loads still reports its daemons; the API daemon is told by its files."""
+    def glob_mock(pattern):
+        return api_files if 'wazuh-manager-apid-*.pid' in pattern else []
+
+    with patch('wazuh.core.cluster.utils.read_config', side_effect=WazuhError(3006)), \
+            patch('wazuh.core.cluster.utils.glob', side_effect=glob_mock):
+        status = utils.get_manager_status()
+
+    assert 'wazuh-manager-clusterd' in status
+    assert ('wazuh-manager-apid' in status) == apid_reported
+
+
 @pytest.mark.parametrize('exc', [
     PermissionError,
     FileNotFoundError
