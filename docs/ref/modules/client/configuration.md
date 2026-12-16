@@ -497,7 +497,7 @@ for one `/stateful` session.
 </agent>
 ```
 
-- **`size`** — Default `1MB`. Byte count from `1KB` (1024 bytes) up to `1GB`, with an optional `K`, `M` or `G` suffix (case-insensitive) that may be followed by `B`. Anything else after the number, such as `1.5MB`, `1 MB` or `512 KB`, is rejected with `(1235): Invalid value for element 'size'`, as is a value outside the range.
+- **`size`** — Default `1MB`. Byte count from `1KB` (1024 bytes) up to `1GB`, with an optional `K`, `M` or `G` suffix (case-insensitive) optionally followed by `i`, then `B` (`KiB`, `MiB` and `GiB` mean the same powers of 1024). Surrounding whitespace is ignored. Anything else after the number, such as `1.5MB`, `1 MB` or `512 KB`, is rejected with `(1235): Invalid value for element 'size'`, as is a value outside the range.
 - **`interval`** — Default `10s`. Positive duration, up to one day.
 - **Note:** `1KB` is the smallest size at which the agent's own status events fit in the accumulator. The same value also bounds one synchronization session, which reserves about 8 KiB of overhead and a 64 KiB margin: below about 72 KiB a synchronization item can exceed the session limit, is then sent alone and can be dropped after repeated attempts. Keep the default unless there is a reason to lower it.
 - **Note:** `size` has to stay under the manager's request-body caps, which the agent cannot see.

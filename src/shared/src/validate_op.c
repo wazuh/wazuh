@@ -1377,7 +1377,11 @@ long long w_validate_bytes(const char *content) {
             break;
     }
 
-    // An optional "B" may follow, and nothing else: "1.5MB" or "1 MB" are typos, not 1 byte.
+    // Optional "i" and "B" after K/M/G; anything else is a typo ("1.5MB", "1 MB"), not 1 byte.
+    if (multiplier != 1 && (*end == 'i' || *end == 'I')) {
+        end++;
+    }
+
     if (*end == 'B' || *end == 'b') {
         end++;
     }
