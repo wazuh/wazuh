@@ -18,7 +18,8 @@
 // The answer is scripted per agent name: a grant (id, key and, optionally, a re-enrollment secret), an error
 // code with its text, or no answer at all. Each request is recorded with its `deadline_ms` and the wall clock
 // at which it was read; the requests of a name can be held until the test releases them. Every wait has a
-// deadline.
+// deadline. A payload that is not an `add` request is recorded too, with the reason, and answered with an
+// error reply instead of a script's answer: the responder never throws.
 
 #include "fakeUdsServer.hpp"
 
@@ -91,6 +92,10 @@ namespace remoted::test
         nlohmann::json arguments;
         std::optional<std::int64_t> deadlineMs; ///< `arguments.deadline_ms` when present.
         std::int64_t arrivalWallMs {0};         ///< Wall clock when it was read, ms since the Unix epoch.
+        /// Why the payload is not an `add` request (a JSON object with a string `function` and an object
+        /// `arguments` whose `name` and `ip` are strings); empty when it is. A malformed request is
+        /// answered with kMalformedRequestCode whatever the script says, and is never held.
+        std::string malformed;
         /// Monotonic clock, taken on the connection's thread once the whole reply was written and the
         /// connection closed. Empty while unanswered (and for ever when the script is Silent).
         std::optional<std::chrono::steady_clock::time_point> replyClosedAt;
@@ -99,6 +104,9 @@ namespace remoted::test
     class FakeAuthdServer
     {
     public:
+        /// The error code of the reply to a malformed request.
+        static constexpr int kMalformedRequestCode {9999};
+
         explicit FakeAuthdServer(std::string socketPath)
             : m_server {std::make_unique<FakeUdsServer>(std::move(socketPath),
                                                         [](const std::string&) { return std::string {}; })}
@@ -221,6 +229,18 @@ namespace remoted::test
             return m_requests;
         }
 
+        /// How many of the requests read so far were malformed (see AuthdRequestRecord::malformed).
+        std::size_t malformedRequests() const
+        {
+            std::lock_guard<std::mutex> lock {m_mutex};
+            std::size_t count = 0;
+            for (const auto& request : m_requests)
+            {
+                count += request.malformed.empty() ? 0 : 1;
+            }
+            return count;
+        }
+
         /// Ends every hold for good (teardown); the socket keeps answering.
         void shutdown()
         {
@@ -268,12 +288,23 @@ namespace remoted::test
             record.arrivalWallMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                        std::chrono::system_clock::now().time_since_epoch())
                                        .count();
+            // Runs on a connection thread with no handler above it: nothing here may throw, so every field
+            // is read only after its type was checked, and the record says what was missing.
             const auto parsed = nlohmann::json::parse(raw, nullptr, /*allow_exceptions=*/false);
-            if (parsed.is_object())
+            std::string ip;
+            if (!parsed.is_object())
+            {
+                record.malformed = "the payload is not a JSON object";
+            }
+            else
             {
                 if (const auto it = parsed.find("function"); it != parsed.end() && it->is_string())
                 {
                     record.function = it->get<std::string>();
+                }
+                else
+                {
+                    record.malformed = "`function` is missing or not a string";
                 }
                 if (const auto it = parsed.find("arguments"); it != parsed.end() && it->is_object())
                 {
@@ -282,11 +313,27 @@ namespace remoted::test
                     {
                         record.name = name->get<std::string>();
                     }
+                    else if (record.malformed.empty())
+                    {
+                        record.malformed = "`arguments.name` is missing or not a string";
+                    }
+                    if (const auto address = it->find("ip"); address != it->end() && address->is_string())
+                    {
+                        ip = address->get<std::string>();
+                    }
+                    else if (record.malformed.empty())
+                    {
+                        record.malformed = "`arguments.ip` is missing or not a string";
+                    }
                     if (const auto deadline = it->find("deadline_ms");
                         deadline != it->end() && deadline->is_number_integer())
                     {
                         record.deadlineMs = deadline->get<std::int64_t>();
                     }
+                }
+                else if (record.malformed.empty())
+                {
+                    record.malformed = "`arguments` is missing or not an object";
                 }
             }
 
@@ -296,6 +343,13 @@ namespace remoted::test
             m_requests.push_back(record);
             arrivalOnThisThread() = arrival;
             m_cv.notify_all();
+            if (!record.malformed.empty())
+            {
+                lock.unlock();
+                return nlohmann::json {{"error", kMalformedRequestCode},
+                                       {"message", "ERROR: malformed request: " + record.malformed}}
+                    .dump();
+            }
             if (!m_shutdown && m_holdNames.count(record.name) == 1)
             {
                 m_held.insert(arrival);
@@ -314,10 +368,7 @@ namespace remoted::test
                     return nlohmann::json {{"error", script.code}, {"message", script.message}}.dump();
                 case AuthdScript::Kind::Grant: break;
             }
-            nlohmann::json data {{"id", script.id},
-                                 {"name", record.name},
-                                 {"ip", record.arguments.value("ip", std::string {})},
-                                 {"key", script.key}};
+            nlohmann::json data {{"id", script.id}, {"name", record.name}, {"ip", ip}, {"key", script.key}};
             if (script.reenrollSecret)
             {
                 data["reenroll_secret"] = *script.reenrollSecret;

@@ -23,7 +23,6 @@
 
 #include <sys/socket.h>
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <functional>
@@ -170,15 +169,21 @@ namespace
                     {
                         return;
                     }
-                    m_socket.store(stream.lowest_layer().native_handle());
+                    {
+                        std::lock_guard<std::mutex> lock {m_socketMutex};
+                        m_socket = stream.lowest_layer().native_handle();
+                        if (m_stopping)
+                        {
+                            ::shutdown(m_socket, SHUT_RDWR);
+                        }
+                    }
                     stream.handshake(asio::ssl::stream_base::server, ec);
                     m_handshakeError = ec;
                     if (!ec)
                     {
                         behaviour(stream);
                     }
-                    asio::error_code ignored;
-                    stream.lowest_layer().close(ignored);
+                    closeSocket(stream);
                 });
         }
 
@@ -189,9 +194,13 @@ namespace
         {
             release.set();
             ::shutdown(m_acceptor.native_handle(), SHUT_RDWR);
-            if (const int fd = m_socket.load(); fd >= 0)
             {
-                ::shutdown(fd, SHUT_RDWR);
+                std::lock_guard<std::mutex> lock {m_socketMutex};
+                m_stopping = true;
+                if (m_socket >= 0)
+                {
+                    ::shutdown(m_socket, SHUT_RDWR);
+                }
             }
             m_thread.join();
             asio::error_code ignored;
@@ -203,6 +212,25 @@ namespace
             return m_port;
         }
 
+        /**
+         * @brief Closes the accepted socket -- with a reset (SO_LINGER 0) when @p reset -- under the
+         *        lock the teardown's interrupt takes, and forgets its descriptor: the teardown never
+         *        shuts down a descriptor number that was closed and may since have been reused.
+         *
+         * The only way a behaviour closes the socket.
+         */
+        void closeSocket(Stream& stream, bool reset = false)
+        {
+            std::lock_guard<std::mutex> lock {m_socketMutex};
+            asio::error_code ignored;
+            if (reset)
+            {
+                stream.lowest_layer().set_option(asio::socket_base::linger(true, 0), ignored);
+            }
+            stream.lowest_layer().close(ignored);
+            m_socket = -1;
+        }
+
         /// Set by the test when the behaviour may go on (and at teardown).
         Signal release;
 
@@ -211,7 +239,11 @@ namespace
         asio::ssl::context m_context;
         asio::ip::tcp::acceptor m_acceptor;
         std::uint16_t m_port {0};
-        std::atomic<int> m_socket {-1};
+        /// The accepted socket's descriptor while it is open, -1 otherwise; published, closed and
+        /// read by the teardown only under m_socketMutex, with m_stopping.
+        std::mutex m_socketMutex;
+        int m_socket {-1};
+        bool m_stopping {false};
         asio::error_code m_handshakeError;
         std::thread m_thread;
     };
@@ -257,12 +289,11 @@ TEST_F(WireTlsClientTest, ReportsCloseNotify)
 TEST_F(WireTlsClientTest, ReportsTruncation)
 {
     MiniTlsServer server {{},
-                          [](Stream& stream)
+                          [&](Stream& stream)
                           {
                               readHeads(stream);
                               writeAll(stream, kResponse);
-                              asio::error_code ignored;
-                              stream.lowest_layer().close(ignored); // FIN, no alert
+                              server.closeSocket(stream); // FIN, no alert
                           }};
     ASSERT_NE(server.port(), 0);
 
@@ -279,7 +310,7 @@ TEST_F(WireTlsClientTest, ReportsTruncation)
 TEST_F(WireTlsClientTest, ReportsReset)
 {
     MiniTlsServer server {{},
-                          [](Stream& stream)
+                          [&](Stream& stream)
                           {
                               readHeads(stream);
                               writeAll(stream, kResponse);
@@ -288,8 +319,7 @@ TEST_F(WireTlsClientTest, ReportsReset)
                               char ack[16];
                               asio::error_code ec;
                               stream.read_some(asio::buffer(ack), ec);
-                              stream.lowest_layer().set_option(asio::socket_base::linger(true, 0), ec);
-                              stream.lowest_layer().close(ec);
+                              server.closeSocket(stream, /*reset=*/true);
                           }};
     ASSERT_NE(server.port(), 0);
 
@@ -380,8 +410,7 @@ TEST_F(WireTlsClientTest, ClassifiesACloseWhileTheClientIsStillWriting)
                           [&](Stream& stream)
                           {
                               server.release.wait(Millis {10000});
-                              asio::error_code ignored;
-                              stream.lowest_layer().close(ignored);
+                              server.closeSocket(stream);
                           },
                           /*receiveBufferSize=*/1024};
     ASSERT_NE(server.port(), 0);

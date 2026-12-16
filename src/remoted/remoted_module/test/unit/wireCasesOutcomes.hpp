@@ -878,12 +878,20 @@ namespace remoted::test::wire
                             client.abort();
                             held.mark("client.reset");
                         }
-                        else
+                        else if (client.closeClean())
                         {
-                            client.closeClean();
+                            // Marked only once close_notify was written: a clean close is the client's
+                            // claim, and the claim needs that evidence.
                             held.mark("client.closed");
                         }
-                        held.kind = OutcomeKind::TransportEnd;
+                        else
+                        {
+                            held.failure = "the clean close did not write close_notify: " + client.closeNotifyFailure();
+                        }
+                        if (held.failure.empty())
+                        {
+                            held.kind = OutcomeKind::TransportEnd;
+                        }
                     }
                 }
             }

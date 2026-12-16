@@ -83,14 +83,48 @@ namespace remoted::test::wire
 
     /**
      * @brief One started facade, in a temporary working directory of its own; stop() (or the
-     *        destructor) stops the module and restores the working directory.
+     *        destructor) stops the module and restores the working directory. An instance that did
+     *        not start (error() not empty) has already been stopped.
      */
     class FacadeInstance
     {
     public:
+        /// Never throws: a step that throws is recorded in error(), and what the earlier steps did (the
+        /// working directory, the singleton's ownership, the directory, the scripted authd) is undone
+        /// by stop() before the constructor returns.
         explicit FacadeInstance(bool enrollmentEnabled,
                                 const FacadeAdjust& adjust = {},
                                 FacadeAuthd authd = FacadeAuthd::Absent)
+        {
+            try
+            {
+                start(enrollmentEnabled, adjust, authd);
+            }
+            catch (const std::exception& e)
+            {
+                m_error = std::string("the facade could not be set up: ") + e.what();
+            }
+            catch (...)
+            {
+                m_error = "the facade could not be set up: unknown exception";
+            }
+            if (!m_error.empty() && !stop())
+            {
+                m_error += " (and the previous working directory could not be restored)";
+            }
+        }
+
+        FacadeInstance(const FacadeInstance&) = delete;
+        FacadeInstance& operator=(const FacadeInstance&) = delete;
+
+        ~FacadeInstance()
+        {
+            stop();
+        }
+
+    private:
+        /// The constructor's steps, in order; a step that fails sets m_error and returns.
+        void start(bool enrollmentEnabled, const FacadeAdjust& adjust, FacadeAuthd authd)
         {
             if (active().exchange(true))
             {
@@ -174,14 +208,7 @@ namespace remoted::test::wire
             m_error = "the facade did not start: " + lastError;
         }
 
-        FacadeInstance(const FacadeInstance&) = delete;
-        FacadeInstance& operator=(const FacadeInstance&) = delete;
-
-        ~FacadeInstance()
-        {
-            stop();
-        }
-
+    public:
         /// Empty once started; otherwise why it did not.
         const std::string& error() const
         {

@@ -36,8 +36,11 @@
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl.hpp>
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+
+#include <poll.h>
 
 #include <algorithm>
 #include <cctype>
@@ -715,26 +718,31 @@ namespace remoted::test::wire
          * The quiet interval is measured by running the io_context against a deadline, so it is a
          * predicate with a time bound, not a blind sleep: the wait ends early on any progress.
          *
-         * @return true once stalled; false when the write finished or failed, or @p timeout passed.
+         * @return true once stalled for a whole @p quiet; false when the write finished or failed, or
+         *         when @p timeout passes first -- a quiet interval the deadline would cut short is never
+         *         taken for a stall.
          */
         bool awaitWriteStall(Millis quiet, Millis timeout)
         {
             const auto deadline = SteadyClock::now() + timeout;
-            while (SteadyClock::now() < deadline)
+            while (true)
             {
                 if (!m_writePending)
                 {
                     return false;
                 }
                 const auto before = m_write.bytes;
-                const auto quietEnd = std::min(deadline, SteadyClock::now() + quiet);
+                const auto quietEnd = SteadyClock::now() + quiet;
+                if (quietEnd > deadline)
+                {
+                    return false;
+                }
                 runUntil([&] { return m_write.bytes != before || !m_writePending; }, quietEnd);
                 if (m_writePending && m_write.bytes == before && SteadyClock::now() >= quietEnd)
                 {
                     return true;
                 }
             }
-            return false;
         }
 
         /// Waits for the pending write to finish or fail; true once nothing is pending.
@@ -920,23 +928,66 @@ namespace remoted::test::wire
             m_readEnded = true;
         }
 
-        /// Sends close_notify (bounded by @p timeout), then closes; recorded as a local action. Kept for
-        /// the client-side clean closes of the scenarios built on this harness next.
-        void closeClean(Millis timeout = Millis {1000})
+        /**
+         * @brief Sends close_notify (bounded by @p timeout), then closes; recorded as a local action.
+         *
+         * Only the sending half of the TLS shutdown is performed: the peer's close_notify is not waited
+         * for. The alert is written straight to the socket (the TLS object's write side is pointed at
+         * it), so success means the kernel accepted the whole close_notify record, not that it was
+         * merely queued inside the TLS layer.
+         *
+         * @return true when close_notify was written; false otherwise (no completed handshake, the
+         *         transport already ended, a write still pending, a write error, or @p timeout), with
+         *         the cause in closeNotifyFailure(). The socket is closed either way.
+         */
+        bool closeClean(Millis timeout = Millis {1000})
         {
             m_localClose = true;
-            if (m_handshakeDone && !m_readEnded)
+            m_closeNotifyFailure.clear();
+            if (!m_handshakeDone)
             {
-                // async_shutdown sends close_notify and then waits for the peer's; only the sending half
-                // matters here, so the wait is bounded and the socket closed whatever came back.
-                auto done = std::make_shared<bool>(false);
-                m_stream.async_shutdown([done](const asio::error_code&) { *done = true; });
-                runUntil([&] { return *done; }, SteadyClock::now() + timeout);
+                m_closeNotifyFailure = "no completed handshake";
+            }
+            else if (m_readEnded)
+            {
+                m_closeNotifyFailure = "the transport had already ended";
+            }
+            else if (m_writePending)
+            {
+                // Bytes of that write may still sit in the TLS layer: the alert would overtake them.
+                m_closeNotifyFailure = "a write is still pending";
+            }
+            else
+            {
+                sendCloseNotify(SteadyClock::now() + timeout);
             }
             asio::error_code ignored;
             m_stream.lowest_layer().shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
             m_stream.lowest_layer().close(ignored);
             m_readEnded = true;
+            return m_closeNotifyFailure.empty();
+        }
+
+        /// Why the last closeClean() did not write close_notify; empty when it did.
+        const std::string& closeNotifyFailure() const
+        {
+            return m_closeNotifyFailure;
+        }
+
+        /**
+         * @brief Bytes received and not yet consumed, after running every handler that is ready now:
+         *        what the kernel already holds for the connection is read in first. Never blocks.
+         */
+        std::size_t pollUnread()
+        {
+            if (m_io.stopped())
+            {
+                m_io.restart();
+            }
+            while (m_io.poll() > 0)
+            {
+            }
+            return m_rx.size() - m_consumed;
         }
 
     private:
@@ -956,6 +1007,48 @@ namespace remoted::test::wire
                 SSL_CTX_set_max_proto_version(context.native_handle(), *options.maxTlsVersion);
             }
             return context;
+        }
+
+        /// The sending half of the TLS shutdown, written synchronously to the socket. Sets
+        /// m_closeNotifyFailure unless the whole close_notify record was accepted by the kernel.
+        void sendCloseNotify(SteadyClock::time_point deadline)
+        {
+            SSL* ssl = m_stream.native_handle();
+            const int fd = m_stream.lowest_layer().native_handle();
+            // The stream's own write BIO only reaches the socket through asio's pending operations;
+            // a socket BIO on the same descriptor makes SSL_shutdown()'s result the write's result.
+            BIO* socketBio = BIO_new_socket(fd, BIO_NOCLOSE);
+            if (socketBio == nullptr)
+            {
+                m_closeNotifyFailure = "cannot create a socket BIO";
+                return;
+            }
+            SSL_set0_wbio(ssl, socketBio);
+            while (true)
+            {
+                ERR_clear_error();
+                const int result = SSL_shutdown(ssl);
+                if (result >= 0)
+                {
+                    return; // 0: sent, the peer's not seen yet; 1: both seen
+                }
+                const int error = SSL_get_error(ssl, result);
+                if (error != SSL_ERROR_WANT_WRITE)
+                {
+                    const auto openssl = ERR_get_error();
+                    m_closeNotifyFailure =
+                        "SSL_shutdown failed: SSL_get_error=" + std::to_string(error) +
+                        (openssl != 0 ? std::string(" ") + ERR_error_string(openssl, nullptr) : std::string {});
+                    return;
+                }
+                const auto left = std::chrono::duration_cast<Millis>(deadline - SteadyClock::now()).count();
+                pollfd writable {fd, POLLOUT, 0};
+                if (left <= 0 || ::poll(&writable, 1, static_cast<int>(left)) <= 0)
+                {
+                    m_closeNotifyFailure = "close_notify was not written within the deadline";
+                    return;
+                }
+            }
         }
 
         void record(DirectionRecord& side, const asio::error_code& ec, Operation operation)
@@ -1081,6 +1174,7 @@ namespace remoted::test::wire
         bool m_writePending {false};
         bool m_writeEnded {false};
         std::string m_writeRefusal;
+        std::string m_closeNotifyFailure;
 
         DirectionRecord m_read;
         DirectionRecord m_write;

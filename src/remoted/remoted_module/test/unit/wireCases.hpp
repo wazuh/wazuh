@@ -361,7 +361,14 @@ namespace remoted::test::wire
             observation.duration = std::chrono::duration_cast<Millis>(SteadyClock::now() - started);
         }
 
-        /// Looks at persistence after the responses of a sub-row, as @p mode says.
+        /**
+         * @brief Looks at persistence after the responses of a sub-row, as @p mode says.
+         *
+         * A response to the probe counts only if nothing was waiting before it was sent: bytes already
+         * buffered or readable at that point (a server answering the earlier request twice) fail the
+         * observation as a harness failure, and so does a probe write that does not complete while the
+         * transport is still up. A probe write refused by a transport that has ended is a close.
+         */
         inline void probePersistence(Observation& observation,
                                      WireTlsClient& client,
                                      PersistenceMode mode,
@@ -377,8 +384,27 @@ namespace remoted::test::wire
                 return;
             }
             observation.mark("persistence.probe");
+            if (const auto early = client.pollUnread(); early != 0)
+            {
+                observation.failure = "persistence probe: " + std::to_string(early) +
+                                      " bytes were already waiting before the probe was sent: '" + client.unread() +
+                                      "'";
+                return;
+            }
             const auto sentAt = WallClock::now();
-            client.write(followUp.value_or(probeRequest()));
+            if (!client.write(followUp.value_or(probeRequest())))
+            {
+                if (client.awaitEnd(Millis {5000}) && client.unread().empty())
+                {
+                    observation.persistence = Persistence::Closes;
+                    return;
+                }
+                observation.failure =
+                    "persistence probe: the probe write did not complete (write " + client.writeSide().describe() +
+                    (client.writeRefusal().empty() ? std::string {} : ", refused: " + client.writeRefusal()) +
+                    ", unread '" + client.unread() + "')";
+                return;
+            }
             const auto second = client.readResponse(Millis {5000});
             if (second.status == ReadStatus::Complete)
             {
