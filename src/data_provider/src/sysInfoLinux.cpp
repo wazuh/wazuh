@@ -35,6 +35,7 @@
 #include "packages/packageLinuxDataRetriever.h"
 #include "linuxInfoHelper.h"
 #include "timeHelper.h"
+#include "processNameLinux.h"
 #include "groups_linux.hpp"
 #include "user_groups_linux.hpp"
 #include "auth_failures_linux.hpp"
@@ -82,15 +83,6 @@ static bool getSystemInfo(const std::string& fileName, const std::string& separa
     return ret;
 }
 
-// process->cmd (/proc/<pid>/comm) is capped at TASK_COMM_LEN (15 chars); use the
-// untruncated argv[0] basename instead, falling back to comm for kernel threads,
-// which have no cmdline.
-static std::string getProcessName(const proc_t* process, const std::string& commandLine)
-{
-    const std::string baseName {commandLine.empty() ? std::string {} : std::filesystem::path(commandLine).filename().string()};
-    return baseName.empty() ? process->cmd : baseName;
-}
-
 static std::string getProcessCommandLine(const proc_t* process)
 {
     return process->cmdline && process->cmdline[0] ? process->cmdline[0] : std::string {};
@@ -111,7 +103,7 @@ static nlohmann::json getProcessInfo(const proc_t* process)
     const auto args {ProcessArgs::fromArgv(process->cmdline)};
 
     // cmdline and comm are arbitrary bytes; the inventory JSON must be valid UTF-8.
-    jsProcessInfo["name"]         = Utils::sanitizeUtf8(getProcessName(process, executable));
+    jsProcessInfo["name"]         = Utils::sanitizeUtf8(linuxProcessName(process->cmd, executable));
     jsProcessInfo["command_line"] = Utils::sanitizeUtf8(ProcessArgs::commandLine(executable, args));
     jsProcessInfo["args"]         = ProcessArgs::encode(args);
     jsProcessInfo["args_count"]   = args.size();
@@ -639,7 +631,7 @@ void SysInfo::processNames(std::function<void(const ProcessNames&)> callback)
     ProcpsWrapper::scanProcesses(PROC_FILLSTAT | PROC_FILLARG, [&callback](const proc_t* process)
     {
         const auto commandLine {getProcessCommandLine(process)};
-        callback({getProcessName(process, commandLine), commandLine, process->cmd});
+        callback({linuxProcessName(process->cmd, commandLine), commandLine, process->cmd});
     });
 }
 
