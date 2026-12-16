@@ -1,0 +1,18 @@
+policy:
+  id: single_check
+  file: single_check.yaml
+  name: SCA single check
+  description: Mock policy with one check that passes on any Linux system
+  references:
+    - https://documentation.wazuh.com/current/user-manual/capabilities/sec-config-assessment/index.html
+
+checks:
+
+  - id: 1
+    name: Test_1
+    description: Passes when the kernel reports Linux
+    rationale: Test_1
+    remediation: Test_1
+    condition: all
+    rules:
+      - f:/proc/sys/kernel/ostype -> Linux
