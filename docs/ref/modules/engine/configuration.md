@@ -88,7 +88,7 @@ wazuh-manager-analysisd [-f] [-t] [-d [-d]] [-h] [-V]
 | Option | Effect |
 |--------|--------|
 | `-f` | Run in the foreground instead of daemonizing. |
-| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), and exits `0`, or prints `Error loading configuration: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
+| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), then checks the local [output files](ref-output.md) under `analysisd.output_path` (read as the `wazuh-manager` user with the reader a start uses: `default/` present, every file of every folder valid YAML with an `output/<name>/<version>` `name` and a boolean `enabled`, and no folder without an output file; they are not built), and exits `0`, or prints `Error loading configuration: <reason>` or `Error loading the outputs: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
 | `-d` | Debug logging for this run: once for debug, twice or more for trace. It takes priority over `analysisd.debug` (`analysisd.logging_level` in standalone mode). |
 | `-h` | Print the usage to stdout and exit `0`. An unknown option prints the error and the usage to stderr and exits `1`. |
 | `-V` | Print the version (`Wazuh v<version> - Wazuh Inc.`) to stderr, as the other manager daemons do, and exit `0`. |
@@ -101,10 +101,10 @@ engine stops without reporting a cause (it is killed, or it exits outside its er
 `wazuh-engine: the engine failed to start and reported no reason; see the engine log`. The cause is also written to
 `wazuh-manager.log`, as before. With `-f` there is no fork, so none of this applies.
 
-`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` (with `-d` while debug is enabled with
-`wazuh-manager-control enable debug`) as one of its start checks, then launches the daemon **without any option**.
-The debug level of the running engine is therefore set only by `analysisd.debug`, not by
-`wazuh-manager-control enable debug`.
+`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` as one of its start checks, then launches the
+daemon; while debug is enabled with `wazuh-manager-control enable debug`, both get `-d`. The running engine then
+logs at debug level whatever `analysisd.debug` says, `2` included: the one `-d` takes priority, so trace
+needs the switch disabled and `analysisd.debug=2`. Without the switch, `analysisd.debug` alone sets the level.
 
 The launch blocks until the engine reports that it is ready or has failed, as described above. `start` takes a
 single deadline 120 seconds ahead of the launch, and the three waits that follow share it, so how the time is

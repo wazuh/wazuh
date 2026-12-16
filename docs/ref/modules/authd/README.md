@@ -285,7 +285,10 @@ the CLI and the API:
 
 A refusal is `9025` with the reason (`Enrollment token refused: ttl must be between 1 and 315360000
 seconds (3650 days); 0 takes the default`). The CLI refuses an out-of-range `--ttl` locally, without
-reaching the socket; it also refuses `--ttl 0` (the `0` = default form is the socket's and the API's: omit `--ttl` on the CLI to get the 30 days), and a `--max-uses` above 1000000000.
+reaching the socket; it also refuses `--ttl 0` (the `0` = default form is the socket's and the API's: omit `--ttl` on the CLI to get the 30 days), and a `--max-uses` above 1000000000. The Server API checks the lifetime before it
+asks authd as well: a `ttl` that is not a number with an optional `d`, `h`, `m` or `s`, or one above 3650 days,
+answers `400` with error `1411` (`TimeFrame is not valid`) and not the `9025` text; `0`, with or without a unit,
+is passed on and takes the default.
 
 An entry of the store that cannot be read — a negative `expires` or any other malformed
 field — is **dropped with a warning** and the rest of the file is

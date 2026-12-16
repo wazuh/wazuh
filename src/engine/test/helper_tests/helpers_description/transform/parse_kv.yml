@@ -9,12 +9,16 @@ metadata:
     - `separator` joins a key to its value and `delimiter` separates the pairs; both are literal strings of
       one or more characters and must differ. `quote` and `escape` are literal single characters.
     - The whole input must be a list of pairs with at least one pair. The text between quote characters is
-      one value even when it contains the separator or the delimiter, and an escaped quote is kept as a
-      literal character; unbalanced quotes fail.
+      one value even when it contains the separator or the delimiter; unbalanced quotes fail.
+    - The escape character before the quote, the separator, the delimiter or another escape character is
+      removed and what it escapes is kept as a literal: `\\` gives one `\`, which does not escape what
+      follows it. Before anything else the escape character is kept. When several of them match right after
+      an escape character, the longest one is taken. When `quote` and `escape` are the same character, a
+      doubled quote inside a quoted value stands for one quote instead.
     - Every value is stored as a string with its outer quotes removed; an empty value becomes null.
-    - Keys lose their outer quotes; a key with dots creates nested objects (`a.b=1` gives
-      `{"a": {"b": "1"}}`); a key nested deeper than 256 levels fails; when a key is repeated the last
-      value wins.
+    - Keys lose their outer quotes and nothing else: the escape characters of a key are kept as written. A
+      key with dots creates nested objects (`a.b=1` gives `{"a": {"b": "1"}}`); a key nested deeper than 256
+      levels fails; when a key is repeated the last value wins.
     - Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (the key `a~1b` maps to
       the member `a/b`); a `~` followed by any other character, or at the end of the key, fails the parse.
     - The resulting object replaces the target field.
@@ -23,6 +27,7 @@ metadata:
     - `input` is not a reference, or references a schema field that is not a string.
     - `separator` or `delimiter` is empty, or both are equal.
     - `quote` or `escape` is not a single character.
+    - `separator` starts or ends with the `escape` character, or `delimiter` starts with it.
     - An option is not a literal string, or the number of arguments is not 5.
     - The target field is a schema field that is not an object.
 
@@ -142,6 +147,42 @@ test:
       k2: v2
     description: A quoted value may contain the delimiter and loses its quotes
   - arguments:
+      input: "a=x\\\\ b=z"
+      separator: "="
+      delimiter: " "
+      quote: "\""
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a: "x\\"
+      b: z
+    description: An escaped escape character gives one escape character and does not escape the delimiter
+  - arguments:
+      input: "a=\"C:\\\\Windows\\\\\" b=z"
+      separator: "="
+      delimiter: " "
+      quote: "\""
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a: "C:\\Windows\\"
+      b: z
+    description: An escaped escape character does not escape the closing quote
+  - arguments:
+      input: "a=x\\y\\,z,b=1"
+      separator: "="
+      delimiter: ","
+      quote: "\""
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a: "x\\y,z"
+      b: "1"
+    description: An escaped delimiter is kept and an escape character before any other character is kept as it is
+  - arguments:
       input: "k1= k2=v2"
       separator: "="
       delimiter: " "
@@ -175,6 +216,42 @@ test:
     target_field: any_value
     should_pass: false
     description: Rejected at build time because the separator and the delimiter are equal
+  - arguments:
+      input: "a\\1 b\\2"
+      separator: "\\"
+      delimiter: " "
+      quote: "'"
+      escape: "\\"
+    target_field: any_value
+    should_pass: false
+    description: Rejected at build time because the escape character is equal to the separator
+  - arguments:
+      input: "a:@1,b:@2"
+      separator: ":@"
+      delimiter: ","
+      quote: "'"
+      escape: "@"
+    target_field: any_value
+    should_pass: false
+    description: Rejected at build time because the separator ends with the escape character
+  - arguments:
+      input: "a@:1,b@:2"
+      separator: "@:"
+      delimiter: ","
+      quote: "'"
+      escape: "@"
+    target_field: any_value
+    should_pass: false
+    description: Rejected at build time because the separator starts with the escape character
+  - arguments:
+      input: "a=1@=b=2"
+      separator: "="
+      delimiter: "@="
+      quote: "'"
+      escape: "@"
+    target_field: any_value
+    should_pass: false
+    description: Rejected at build time because the delimiter starts with the escape character
   - arguments:
       input: "a~0b=1 c~1d=2"
       separator: "="

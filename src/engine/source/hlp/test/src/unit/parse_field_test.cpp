@@ -128,6 +128,201 @@ TEST(GetFieldTest, UnquotedFieldAtEndOfInput)
     EXPECT_FALSE(field->isQuoted());
 }
 
+// With an escape character different from the quote, an escaped escape character does not escape the quote.
+TEST(GetFieldTest, EscapedEscapeBeforeClosingQuote)
+{
+    GuardedInput input {R"("a\\",x)"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 5);
+    EXPECT_EQ(field->start(), 1);
+    EXPECT_EQ(field->len(), 3);
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_TRUE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapedQuoteKeepsFieldOpen)
+{
+    GuardedInput input {R"("a\",x")"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 7);
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_TRUE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapedEscapeAloneIsEscaped)
+{
+    GuardedInput input {R"("a\\c")"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 6);
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_TRUE(field->isEscaped());
+}
+
+TEST(GetFieldTest, OtherEscapeIsPlainData)
+{
+    GuardedInput input {R"("a\nc")"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_TRUE(field->isQuoted());
+    EXPECT_FALSE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapeOutsideQuotesIsPlainData)
+{
+    GuardedInput input {R"(a\\,x)"};
+
+    auto field = hlp::getField(input.view(), ',', '"', '\\', true);
+
+    ASSERT_TRUE(field.has_value());
+    EXPECT_EQ(field->end(), 3);
+    EXPECT_FALSE(field->isQuoted());
+    EXPECT_FALSE(field->isEscaped());
+}
+
+TEST(GetFieldTest, EscapedQuoteAtEndLeavesQuoteOpen)
+{
+    GuardedInput input {R"("a\")"};
+
+    EXPECT_FALSE(hlp::getField(input.view(), ',', '"', '\\', true).has_value());
+}
+
+TEST(GetFieldTest, EscapeAtEndOfUnclosedQuote)
+{
+    GuardedInput input {R"("a\)"};
+
+    EXPECT_FALSE(hlp::getField(input.view(), ',', '"', '\\', true).has_value());
+}
+
+TEST(EscapedTokenLen, EscapeBeforeToken)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(a\"b)", 1, {"\\", "\""}), 1);
+}
+
+TEST(EscapedTokenLen, EscapeBeforeEscape)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(a\\b)", 1, {"\\", "\""}), 1);
+}
+
+TEST(EscapedTokenLen, EscapeBeforeOtherByte)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(a\nb)", 1, {"\\", "\""}), 0);
+}
+
+TEST(EscapedTokenLen, EscapeAtEnd)
+{
+    GuardedInput input {R"(ab\)"};
+
+    EXPECT_EQ(hlp::escapedTokenLen(input.view(), 2, {"\\", "\""}), 0);
+}
+
+TEST(EscapedTokenLen, PositionAtOrPastTheEnd)
+{
+    EXPECT_EQ(hlp::escapedTokenLen("ab", 2, {"\\", "\""}), 0);
+    EXPECT_EQ(hlp::escapedTokenLen("ab", 5, {"\\", "\""}), 0);
+    EXPECT_EQ(hlp::escapedTokenLen("", 0, {"\\", "\""}), 0);
+}
+
+TEST(EscapedTokenLen, LongestTokenWins)
+{
+    EXPECT_EQ(hlp::escapedTokenLen(R"(\::=x)", 0, {":", "::="}), 3);
+    EXPECT_EQ(hlp::escapedTokenLen(R"(\::=x)", 0, {"::=", ":"}), 3);
+}
+
+TEST(EscapedTokenLen, MultiCharTokenCutShort)
+{
+    GuardedInput input {R"(\::)"};
+
+    EXPECT_EQ(hlp::escapedTokenLen(input.view(), 0, {"::="}), 0);
+}
+
+namespace
+{
+
+// The value after removing the escapes of an escaped backslash or double quote.
+std::string unescaped(std::string value)
+{
+    hlp::unescapeTokens(value, '\\', {"\\", "\""});
+    return value;
+}
+
+} // namespace
+
+TEST(UnescapeTokens, NoEscapeUntouched)
+{
+    EXPECT_EQ(unescaped("abc"), "abc");
+}
+
+TEST(UnescapeTokens, EmptyValue)
+{
+    EXPECT_EQ(unescaped(""), "");
+}
+
+TEST(UnescapeTokens, EscapedQuoteAndEscape)
+{
+    EXPECT_EQ(unescaped(R"(a\"b\\c)"), R"(a"b\c)");
+}
+
+TEST(UnescapeTokens, OtherEscapesKept)
+{
+    EXPECT_EQ(unescaped(R"(a\nb\"c\td)"), R"(a\nb"c\td)");
+}
+
+TEST(UnescapeTokens, TrailingEscapeKept)
+{
+    EXPECT_EQ(unescaped(R"(ab\)"), R"(ab\)");
+}
+
+// An odd run of escapes escapes the quote after it, an even run does not.
+TEST(UnescapeTokens, EscapeRuns)
+{
+    EXPECT_EQ(unescaped(R"(\")"), R"(")");
+    EXPECT_EQ(unescaped(R"(\\")"), R"(\")");
+    EXPECT_EQ(unescaped(R"(\\\")"), R"(\")");
+    EXPECT_EQ(unescaped(R"(\\\\")"), R"(\\")");
+}
+
+TEST(UnescapeTokens, EscapeRunsAtEnd)
+{
+    EXPECT_EQ(unescaped(R"(x\)"), R"(x\)");
+    EXPECT_EQ(unescaped(R"(x\\)"), R"(x\)");
+    EXPECT_EQ(unescaped(R"(x\\\)"), R"(x\\)");
+    EXPECT_EQ(unescaped(R"(x\\\\)"), R"(x\\)");
+}
+
+TEST(UnescapeTokens, MultiCharToken)
+{
+    std::string value {R"(a\ || b\\c\ |)"};
+
+    hlp::unescapeTokens(value, '\\', {"\\", " || "});
+
+    EXPECT_EQ(value, R"(a || b\c\ |)");
+}
+
+TEST(UnescapeTokens, EscapeNotListedIsNotEscaped)
+{
+    std::string value {R"(a\\"b)"};
+
+    hlp::unescapeTokens(value, '\\', {"\""});
+
+    EXPECT_EQ(value, R"(a\"b)");
+}
+
+TEST(UnescapeTokens, OnlyEscapes)
+{
+    EXPECT_EQ(unescaped(std::string(1024, '\\')), std::string(512, '\\'));
+}
+
 namespace
 {
 

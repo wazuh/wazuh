@@ -4,9 +4,11 @@
 
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <cmstore/icmstore.hpp>
 
@@ -62,6 +64,35 @@ public:
     /** @copydoc ICMStore::existsNamespace */
     bool existsNamespace(const NamespaceId& nsId) const override;
 };
+
+/**
+ * @brief Read the local output files of one directory: the only code that reads them
+ *
+ * Takes every `.yml`/`.yaml` regular file of the directory and applies the rules of every other output
+ * (detail::adaptOutput: a string `output/<name>/<version>` name, a boolean `enabled`), with `name` required and
+ * unique in the directory. An empty file, a document that is not an object and a top-level key an output does
+ * not have (the builder would take it for a stage) are refused. The documents are returned with `name`,
+ * `parents` and `check` first, where the builder expects them, and every other key as written.
+ *
+ * @param dir directory holding the output files
+ * @return the outputs of the directory, empty when it holds no output file
+ * @throw std::runtime_error naming the file that cannot be opened, parsed or accepted
+ * @throw std::filesystem::filesystem_error when the directory cannot be read
+ */
+std::vector<json::Json> readLocalOutputs(const std::filesystem::path& dir);
+
+/**
+ * @brief Check the local output files as the engine will read them, without building them
+ *
+ * Runs readLocalOutputs() on every directory directly under the outputs path, with the caller's own access, so
+ * it must run as the user the engine runs as. Refused: a path that is not an absolute path to a directory (the
+ * store refuses it at start), a missing `default` directory (every space with no directory of its own reads
+ * it), a file the reader refuses, and a directory holding no output file, whether a space reads it or not.
+ *
+ * @param outputsPath the base path for local outputs (contains default/ and the space directories)
+ * @return the first problem found, naming the file or directory, or std::nullopt when there is none
+ */
+std::optional<std::string> checkOutputFiles(const std::filesystem::path& outputsPath);
 
 } // namespace cm::store
 

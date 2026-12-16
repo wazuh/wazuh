@@ -67,7 +67,8 @@ def get_script_arguments() -> argparse.Namespace:
     parser.add_argument("-a", "--agents", nargs='+', help="Agent IDs to upgrade.")
     parser.add_argument("-r", "--repository", type=str,
                         help="Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise "
-                             "packages.wazuh.com/<major>.x/wpk/ for the target version]")
+                             "packages.wazuh.com/production/<major>.x/wpk/ for the target version, "
+                             "packages.wazuh.com/4.x/wpk/ for a 4.x target]")
     parser.add_argument("-v", "--version", type=str, help="Version to upgrade. [Default: the manager's version]")
     parser.add_argument("-F", "--force", action="store_true",
                         help="Forces the agents to upgrade, ignoring version validations.")

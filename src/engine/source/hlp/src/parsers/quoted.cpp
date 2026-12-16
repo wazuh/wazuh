@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -7,6 +6,7 @@
 #include <fmt/format.h>
 
 #include "hlp.hpp"
+#include "parse_field.hpp"
 #include "syntax.hpp"
 
 namespace
@@ -22,12 +22,13 @@ Mapper getMapper(const std::string& parsed, std::string_view targetField)
     };
 }
 
-SemParser getSemParser(const std::string& targetField, char escape)
+SemParser getSemParser(const std::string& targetField, char quote, char escape)
 {
-    return [targetField, escape](std::string_view parsed, bool)
+    return [targetField, quote, escape](std::string_view parsed, bool)
     {
         std::string tr(parsed.begin() + 1, parsed.end() - 1);
-        tr.erase(std::remove(tr.begin(), tr.end(), escape), tr.end());
+        // The syntax parser only accepts the escape character before the quote or another escape character
+        unescapeTokens(tr, escape, {std::string_view {&escape, 1}, std::string_view {&quote, 1}});
         return getMapper(tr, targetField);
     };
 }
@@ -121,7 +122,8 @@ Parser getQuotedParser(const Params& params)
     }
 
     const auto synP = getSynParser(quoteChar, escapeChar);
-    const auto semP = params.targetField.empty() ? noSemParser() : getSemParser(params.targetField, escapeChar);
+    const auto semP =
+        params.targetField.empty() ? noSemParser() : getSemParser(params.targetField, quoteChar, escapeChar);
 
     // The parser
     return [name = params.name, synP, semP](std::string_view txt)
