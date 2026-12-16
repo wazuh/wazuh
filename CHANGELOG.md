@@ -86,6 +86,8 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42523](https://github.com/wazuh/wazuh/issues/42523) | Fixed `<agent><batch><size>` and the `max-size` attribute of `<only-future-events>` reading a typo such as `1.5MB`, `1 MB` or `512 KB` as a few bytes. Anything after the number other than a `K`, `M` or `G` suffix (optionally `i`, then `B`, for example `MiB`) is now rejected, so spelled-out units such as `1MBytes` are no longer valid. |
+| [#42523](https://github.com/wazuh/wazuh/issues/42523) | Fixed the agent spinning at 100% CPU with `Agent buffer is full` lines when `<batch><size>` was too small for its own status events. Sizes below `1KB` are now raised to `1KB` with a warning. |
 | [#42478](https://github.com/wazuh/wazuh/issues/42478) | Fixed logcollector skipping the lines appended to a file it reopens (for example after `age`) when `<only-future-events>` is not set. |
 | [#41420](https://github.com/wazuh/wazuh/issues/41420) | Fixed a restart sent by the manager leaving the agent stopped when its configuration is broken: the agent now tests the configuration first and keeps running if the test fails. |
 | [#42412](https://github.com/wazuh/wazuh/pull/42412) | Fixed the agent logging nothing and reporting `connected` in `wazuh-agentd.state` while the manager refuses its connections with HTTP 403, as `verification_mode` `full` does for a client certificate that does not list the agent's address. The agent now logs a warning with the manager's reason at the first refusal and hourly while it lasts, pauses event production and reports `disconnected` after `agent.https_producer_pause_threshold` refused cycles, and logs when the manager accepts it again. Events are kept and retried. |

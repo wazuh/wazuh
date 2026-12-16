@@ -1349,7 +1349,7 @@ int w_validate_interval(int interval, int force) {
 
 long long w_validate_bytes(const char *content) {
 
-    long long converted_value = 0;
+    long long multiplier = 1;
     char * end;
     long read_value = strtol(content, &end, 10);
 
@@ -1360,20 +1360,40 @@ long long w_validate_bytes(const char *content) {
     switch (*end) {
         case 'K':
         case 'k':
-            converted_value = read_value * 1024LL;
+            multiplier = 1024LL;
+            end++;
             break;
         case 'M':
         case 'm':
-            converted_value = read_value * (1024 * 1024LL);
+            multiplier = 1024 * 1024LL;
+            end++;
             break;
         case 'G':
         case 'g':
-            converted_value = read_value * (1024 * 1024 * 1024LL);
+            multiplier = 1024 * 1024 * 1024LL;
+            end++;
             break;
         default:
-            converted_value = read_value;
             break;
     }
 
-    return converted_value;
+    // Optional "i" and "B" after K/M/G; anything else is a typo ("1.5MB", "1 MB"), not 1 byte.
+    if (multiplier != 1 && (*end == 'i' || *end == 'I')) {
+        end++;
+    }
+
+    if (*end == 'B' || *end == 'b') {
+        end++;
+    }
+
+    // The XML reader keeps raw whitespace around values.
+    while (isspace((unsigned char) *end)) {
+        end++;
+    }
+
+    if (*end != '\0' || read_value > LLONG_MAX / multiplier) {
+        return -1;
+    }
+
+    return read_value * multiplier;
 }

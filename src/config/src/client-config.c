@@ -37,6 +37,9 @@ int w_parse_agent_endpoint(const char *raw, char *host, size_t host_size, int *p
 int Read_Agent_Manager(XML_NODE node, agent *logr);
 int Read_Agent_SSL(XML_NODE node, agent *logr);
 int Read_Agent_Batch(XML_NODE node, agent *logr);
+
+/* Set by w_read_agent_batch so that only agentd, which calls Read_Agent_Batch directly, reports a raised size. */
+static bool batch_read_quiet = false;
 int Read_Agent_Report(XML_NODE node, agent_report *report);
 
 /**
@@ -1017,6 +1020,9 @@ int Read_Agent_Batch(XML_NODE node, agent * logr)
      * takes as "unset". A gigabyte is already far past useful: the stateless
      * accumulator reserves a multiple of this, and one sync session is held to it. */
     const long long max_size = 1024LL * 1024 * 1024;
+    /* Lower bound so the agent's own status events fit in the accumulator, which is capped
+     * at a multiple of this value. Smaller positive sizes are raised to it. */
+    const long long min_size = 1024;
 
     for (int j = 0; node[j]; j++) {
         if (!node[j]->element) {
@@ -1033,7 +1039,15 @@ int Read_Agent_Batch(XML_NODE node, agent * logr)
                 return (OS_INVALID);
             }
 
-            logr->batch.size = size;
+            if (size < min_size) {
+                if (!batch_read_quiet) {
+                    mwarn("Value '%s' of element '%s' is below the minimum of %lld bytes. Using %lld bytes.",
+                          node[j]->content, node[j]->element, min_size, min_size);
+                }
+                logr->batch.size = min_size;
+            } else {
+                logr->batch.size = size;
+            }
         } else if (strcmp(node[j]->element, xml_interval) == 0) {
             const long interval = w_parse_time(node[j]->content);
 
@@ -1165,7 +1179,10 @@ void w_read_agent_batch(const char *cfgfile, const char *sharedcfg, agent_batch 
      * element is invalid has already assigned the first. Nothing is applied unless the
      * read comes back clean: a rejected configuration must leave the caller on its
      * defaults, not on the half of it that happened to parse. */
+    batch_read_quiet = true;
+
     if (cfgfile && read_local_agent_batch(cfgfile, &local) < 0) {
+        batch_read_quiet = false;
         return;
     }
 
@@ -1189,8 +1206,11 @@ void w_read_agent_batch(const char *cfgfile, const char *sharedcfg, agent_batch 
      * Warned about here because ReadConfig stays quiet on the agent: its XML_ERROR is
      * compiled out under CLIENT for centralized reads, so nothing else says why the
      * pushed limits were ignored. */
-    if (sharedcfg && w_is_file(sharedcfg) &&
-            ReadConfig(CCLIENT | CAGENT_CONFIG, sharedcfg, &shared, NULL) < 0) {
+    const bool shared_failed = sharedcfg && w_is_file(sharedcfg) &&
+                               ReadConfig(CCLIENT | CAGENT_CONFIG, sharedcfg, &shared, NULL) < 0;
+    batch_read_quiet = false;
+
+    if (shared_failed) {
         mwarn("Could not read the centralized configuration '%s'. Keeping the local <agent><batch> limits.",
               sharedcfg);
         return;
