@@ -6,6 +6,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42415](https://github.com/wazuh/wazuh/pull/42415) | Added revocation of the manager's TLS leaf certificates with a certificate revocation list: `wazuh-manager-certs revoke` signs the CRL into `crl.pem`, remoted serves it on `GET /crl` and announces its digest as `crl_generation` in the control notify, `wazuh-manager-certs --from-master` imports the master's CRLs on cluster workers, and `wazuh-manager-certs import-crl` imports CRLs signed elsewhere by a CA of the bundle. Agents do not enforce the CRL yet. |
 
 #### Changed
 
