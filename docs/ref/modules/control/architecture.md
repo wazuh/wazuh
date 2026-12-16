@@ -224,7 +224,9 @@ after writing it:
 7. Real, effective and saved uid and gid set to `0`, supplementary groups dropped (umask `0022` when it
    runs `wazuh-manager-control`), then the action is executed as shown in the
    [README](README.md#wazuh-manager-service-control); run from its systemd unit, see
-   [Restart and reload under systemd](README.md#restart-and-reload-under-systemd).
+   [Restart and reload under systemd](README.md#restart-and-reload-under-systemd): with the manager unit
+   `inactive` or `failed` it ignores the request when no manager daemon runs (`manager_running()`), and
+   otherwise runs `systemctl restart` for a restart and `systemctl start` for a reload (`request_step()`).
 
 The `bin/.process_list` check matters because `wazuh-manager-control` sources that file
 (`wazuh-manager-control enable debug` writes to it) and the helper runs `wazuh-manager-control` as
@@ -244,6 +246,7 @@ root.
        └─► wm_control_execute_action("restart", "wazuh-manager")
            ├─► NoNewPrivileges, or helper not setuid: create var/service-control/restart → "ok accepted"
            │   └─► wazuh-manager-service-control@restart.service (root) runs the helper
+           │       └─► unit inactive and no manager daemon running: request ignored
            ├─► otherwise: pipe() + fork()
            │   └─► child: execl("bin/wazuh-manager-service-control", "restart")
            │        ├─► checks pass → write '1' to fd 3
