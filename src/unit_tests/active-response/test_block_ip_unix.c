@@ -663,6 +663,44 @@ static void test_main_lock_busy_falls_back_and_records(void **state) {
     assert_string_equal(read_record(), "iptables 1\nroute 1\n");
 }
 
+static void test_main_iptables_placing_nothing_not_recorded(void **state) {
+    // No permission to change the rules: iptables placed nothing, so only route, which blocked, is recorded.
+    // Recording iptables would make every reversal fail.
+    expect_main("10.0.0.1", "stateful", 600, "10.0.0.1");
+    expect_iptables("iptables");
+    expect_run(3);
+    expect_run(3);
+    expect_no_hosts_deny();
+    expect_no_hosts_deny();
+    expect_binary("route");
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 3);
+    assert_string_equal(read_record(), "route 1\n");
+}
+
+static void test_main_iptables_one_chain_recorded(void **state) {
+    // INPUT blocked, FORWARD not: iptables failed but holds a rule, so it is recorded with route
+    expect_main("10.0.0.1", "stateful", 600, "10.0.0.1");
+    expect_iptables("iptables");
+    expect_run_output(1, CHAIN_EXISTS);
+    expect_run(0);
+    expect_run(1);
+    expect_run(0);
+    expect_run(1);
+    expect_run(1);
+    expect_no_hosts_deny();
+    expect_no_hosts_deny();
+    expect_binary("route");
+    expect_run(0);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_string_equal(read_record(), "iptables 1\nroute 1\n");
+}
+
 static void test_main_timed_block_applied_again_keeps_record(void **state) {
     // Applied again after a reboot: a method recorded before keeps whether the block owns its rule
     write_record("hostsdeny 0\n");
@@ -816,6 +854,49 @@ static void test_main_timed_unblock_empty_record_as_before(void **state) {
     assert_string_equal(runs[0], BLOCK("-D", "INPUT"));
 }
 
+static void test_main_timed_unblock_without_record_failed(void **state) {
+    // No record (it could not be written): the methods are tried as before, and a failure is reported, for
+    // wazuh-execd to try it again
+    expect_main_action(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+    expect_iptables("iptables");
+    expect_run(1);
+    expect_run(1);
+    expect_no_hosts_deny();
+    expect_binary("route");
+    expect_run(1);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_INVALID);
+
+    assert_int_equal(run_count, 3);
+}
+
+static void test_main_timed_block_nothing_applied_recorded(void **state) {
+    // No method blocked it (no permission to change the rules, no hosts.deny, route failing): recorded as such
+    expect_main("10.0.0.1", "stateful", 600, "10.0.0.1");
+    expect_iptables("iptables");
+    expect_run(3);
+    expect_run(3);
+    expect_no_hosts_deny();
+    expect_no_hosts_deny();
+    expect_binary("route");
+    expect_run(1);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_INVALID);
+
+    assert_string_equal(read_record(), "none 1\n");
+}
+
+static void test_main_timed_unblock_nothing_applied(void **state) {
+    // Its reversal removes nothing and succeeds, instead of failing at every attempt
+    write_record("none 1\n");
+    expect_message(DISABLE_COMMAND, "10.0.0.1", "stateful", 600, NULL);
+
+    assert_int_equal(block_ip_unix_main(1, main_argv), OS_SUCCESS);
+
+    assert_int_equal(run_count, 0);
+    assert_string_equal(read_record(), "");
+}
+
 static void test_try_iptables_untimed_unblock(void **state) {
     expect_iptables("iptables");
     expect_run(0);
@@ -856,8 +937,13 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_main_stateless_type_as_before, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_timeout_not_a_number_as_before, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_timed_unblock_same_rule, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_without_record_failed, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_block_nothing_applied_recorded, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_timed_unblock_nothing_applied, setup, teardown),
         cmocka_unit_test_setup_teardown(test_try_iptables_untimed_unblock, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_lock_busy_falls_back_and_records, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_iptables_placing_nothing_not_recorded, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_main_iptables_one_chain_recorded, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_timed_block_applied_again_keeps_record, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_timed_block_own_rule_stays_owned, setup, teardown),
         cmocka_unit_test_setup_teardown(test_main_timed_block_firewalld_rule_there_not_owned, setup, teardown),

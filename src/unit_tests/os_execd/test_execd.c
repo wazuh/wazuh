@@ -1935,6 +1935,7 @@ static void test_ExecdTimeoutRun_expired_records_delete(void **state) {
 }
 
 static int check_disable_then_stop(const LargestIntegralType value, const LargestIntegralType data);
+static int check_disable_then_stop_closed(const LargestIntegralType value, const LargestIntegralType data);
 
 static void test_ExecdTimeoutRun_failed_disable_retried(void **state) {
     wfd_t *wfd = *state;
@@ -2012,6 +2013,7 @@ static void test_ExecdTimeoutRun_failed_disable_while_stopping_keeps_row(void **
     wfd_t *wfd = *state;
     int childcount = 0;
 
+    ar_revert_on_stop = 0;
     OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.9", 1000, 10));
 
     will_return(__wrap_time, 1012);
@@ -2027,9 +2029,64 @@ static void test_ExecdTimeoutRun_failed_disable_while_stopping_keeps_row(void **
 
     ExecdTimeoutRun(&childcount);
 
-    // Left to the next start, through its row; out of the list, which the stop no longer reads
+    // Left in the list for the stop that waits for it, which keeps the responses: its rewrite keeps the row, counted
+    assert_int_equal(timeout_list->currently_size, 1);
+    timeout_data *entry = (timeout_data *)timeout_list->first_node->data;
+    assert_false(entry->reverting);
+    assert_int_equal(entry->failed_reversals, 1);
+    assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_delete_calls, 0);
+    assert_int_equal(execd_running, 0);
+}
+
+static void test_ExecdTimeoutRun_failed_disable_while_stopping_reverting_keeps_row(void **state) {
+    wfd_t *wfd = *state;
+    int childcount = 0;
+
+    OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.9", 1000, 10));
+
+    will_return(__wrap_time, 1012);
+    expect_any(__wrap__mdebug1, formatted_msg);
+    will_return(__wrap_wpopenv, wfd);
+    expect_value(__wrap_fprintf, __stream, wfd->file_in);
+    expect_check(__wrap_fprintf, formatted_msg, check_disable_then_stop, 0);
+    will_return(__wrap_fprintf, 0);
+    expect_any(__wrap__mwarn, formatted_msg);
+    will_return(__wrap_wpclose, 1 << 8);
+    will_return(__wrap_time, 1015);
+    expect_any(__wrap__mwarn, formatted_msg);
+
+    ExecdTimeoutRun(&childcount);
+
+    // A stop that reverts the responses would run it again at once: left to its row, for the next start
     assert_int_equal(timeout_list->currently_size, 0);
     assert_int_equal(pending_add_calls, 1);
+    assert_int_equal(pending_delete_calls, 0);
+    assert_int_equal(execd_running, 0);
+}
+
+static void test_ExecdTimeoutRun_failed_disable_after_close_keeps_row(void **state) {
+    wfd_t *wfd = *state;
+    int childcount = 0;
+
+    OSList_AddData(timeout_list, new_timeout_entry("block-ip-10.0.0.9", 1000, 10));
+
+    will_return(__wrap_time, 1012);
+    expect_any(__wrap__mdebug1, formatted_msg);
+    will_return(__wrap_wpopenv, wfd);
+    expect_value(__wrap_fprintf, __stream, wfd->file_in);
+    expect_check(__wrap_fprintf, formatted_msg, check_disable_then_stop_closed, 0);
+    will_return(__wrap_fprintf, 0);
+    expect_any(__wrap__mwarn, formatted_msg);
+    will_return(__wrap_wpclose, 1 << 8);
+    will_return(__wrap_time, 1015);
+    expect_any(__wrap__mwarn, formatted_msg);
+
+    ExecdTimeoutRun(&childcount);
+
+    // The stop is over: its row, untouched, is tried again at the next start
+    assert_int_equal(timeout_list->currently_size, 0);
+    assert_int_equal(pending_add_calls, 0);
     assert_int_equal(pending_delete_calls, 0);
     assert_int_equal(execd_running, 0);
 }
@@ -2772,6 +2829,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_delays_grow, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_given_up, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_while_stopping_keeps_row, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_while_stopping_reverting_keeps_row, test_setup_file, test_teardown_file),
+        cmocka_unit_test_setup_teardown(test_ExecdTimeoutRun_failed_disable_after_close_keeps_row, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdShutdown_failed_reversal_keeps_row, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdPendingRevertAll_failed_reversal_keeps_row, test_setup_file, test_teardown_file),
         cmocka_unit_test_setup_teardown(test_ExecdPendingRevertAll_failed_reversal_given_up, test_setup_file, test_teardown_file),

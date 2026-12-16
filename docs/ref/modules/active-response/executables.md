@@ -57,10 +57,12 @@ the rule the block added, leaves a rule that was there before, and tries no othe
 identical rule of a block without timeout or of yours elsewhere is not removed. A rule already gone (a
 reboot without a saved rule set) counts as removed. If a rule cannot be removed, or whether it is there
 cannot be told (the xtables lock kept taken), the reversal exits with failure and keeps the record of
-what is left, for wazuh-execd to try again. A response applied again keeps what the record says about
-a method already in it. Without a record (a block made by an earlier version, or a record that could
-not be written, which is logged), the reversal tries the methods in order, as before. A response without
-a timeout is never recorded.
+what is left, for wazuh-execd to try again. iptables is recorded also when it failed with the rule in
+place on one chain only, not when it placed nothing (no permission to change the rules). A block that
+no method applied is recorded as `none`, and its reversal removes nothing. A response applied again
+keeps what the record says about a method already in it. Without a record (one that could not be
+written, which is logged, or read), the reversal tries the methods in order, as before. A response
+without a timeout is never recorded.
 
 pf's `wazuh_fwtable` table, npf's `wazuh_blacklist` table and their block rules are not created by
 `block-ip`; ipfw's table rules are. firewalld, iptables and hosts.deny take a lock directory under `active-response/bin/`

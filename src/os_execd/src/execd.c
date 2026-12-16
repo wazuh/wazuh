@@ -484,8 +484,10 @@ void ExecdTimeoutRun(int *childcount)
         w_mutex_lock(&timeout_list_mutex);
         bool retry = !reverted && ExecdRevertRetry(expired, time(NULL));
 
-        // Tried again from the list, unless the process is stopping: then from its row, at the next start
-        bool keep = retry && !execd_stopping;
+        /* Tried again from the list. While a stop that keeps the responses waits for this executable, also: the
+         * stop records it with the rest. A stop that reverts them would run it again at once, so then, as once the
+         * stop closed the database, it is tried again from its row at the next start. */
+        bool keep = retry && !execd_db_closed && (!execd_stopping || !ar_revert_on_stop);
         if (keep) {
             expired->reverting = false;
         } else {

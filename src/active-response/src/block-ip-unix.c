@@ -258,6 +258,9 @@ firewall_result_t try_firewalld(const char *srcip, int action, int ip_version, c
  * with no match extension or kernel module. */
 #define IPTABLES_CHAIN "wazuh-active-response"
 
+// Whether the last try_iptables() left the address's rule in place on some chain (there already, or inserted)
+static bool iptables_rule_in_place;
+
 /* Exit status of an iptables command (0 success; for -C, 1 the rule is not there), -1 if it could not run.
  * Tried again while the xtables lock is busy (4). */
 static int iptables_status(const char *iptables, char **cmd) {
@@ -328,6 +331,7 @@ firewall_result_t try_iptables(const char *srcip, int action, int ip_version, co
 
     firewall_result_t final_result = FIREWALL_SUCCESS;
     const char *chains[] = {"INPUT", "FORWARD"};
+    iptables_rule_in_place = false;
 
     // A rule jumping to a chain that does not drop would block nothing: none is inserted then
     if (action == ENABLE_COMMAND && iptables_chain_ready(iptables, argv0) != OS_SUCCESS) {
@@ -353,12 +357,15 @@ firewall_result_t try_iptables(const char *srcip, int action, int ip_version, co
             int present = iptables_status(iptables, check_cmd);
 
             if (present == 0) {
+                iptables_rule_in_place = true;
                 char log_msg[OS_MAXSTR];
                 snprintf(log_msg, sizeof(log_msg), "Rule for %s already in %s %s, not added again.", srcip,
                          iptables_name, chains[i]);
                 write_debug_file(argv0, log_msg);
             } else if (present != 1 || execute_command_with_retry(argv0, iptables, insert_cmd) != OS_SUCCESS) {
                 final_result = FIREWALL_EXECUTION_FAILED;
+            } else {
+                iptables_rule_in_place = true;
             }
         }
     }
@@ -1033,9 +1040,9 @@ static firewall_result_t timed_firewalld(const char *srcip, int action, int ip_v
 static firewall_result_t timed_iptables(const char *srcip, int action, int ip_version, const char *argv0) {
     firewall_result_t result = try_iptables(srcip, action, ip_version, argv0);
 
-    /* Also when it failed: it may have blocked on one chain only, or with the xtables lock kept taken the rules
-     * may be there already. The reversal removes whatever of it is there. */
-    if (result != FIREWALL_NOT_AVAILABLE) {
+    /* Also when it failed with the rule in place on one chain only. One that placed nothing (no permission to
+     * change the rules, the lock kept taken) is not recorded: its reversal would fail at every attempt. */
+    if (result == FIREWALL_SUCCESS || (result == FIREWALL_EXECUTION_FAILED && iptables_rule_in_place)) {
         record_add(current_record, "iptables", true);
     }
     return result;
@@ -1132,8 +1139,9 @@ static bool record_remove(const block_record_entry_t *entry, const char *srcip, 
 
 /* A block with a timeout: the methods are tried as for any block, and the ones that applied it are recorded.
  * Its reversal removes exactly those, without going on to other methods, and keeps the record of the ones that
- * could not be removed, for wazuh-execd to try again. Without a record (written by an earlier version, or
- * that could not be written), the methods are tried in order, as before. */
+ * could not be removed, for wazuh-execd to try again. A block no method applied is recorded as such ("none"),
+ * and its reversal removes nothing. Without a record (it could not be written, or read), the methods are tried
+ * in order, as before. */
 int timed_block(const char *srcip, int action, int ip_version, const char *argv0) {
     char log_msg[OS_MAXSTR];
     block_record_t record;
@@ -1153,7 +1161,11 @@ int timed_block(const char *srcip, int action, int ip_version, const char *argv0
         int result = execute_firewall_chain(methods, srcip, action, ip_version, argv0);
         current_record = NULL;
 
-        if (action == ENABLE_COMMAND && record.count > 0 && !record_save(srcip, &record, argv0)) {
+        // Nothing to remove then: tried in vain, the reversal would fail at every attempt
+        if (action == ENABLE_COMMAND && record.count == 0) {
+            record_add(&record, "none", true);
+        }
+        if (action == ENABLE_COMMAND && !record_save(srcip, &record, argv0)) {
             snprintf(log_msg, sizeof(log_msg), "Could not record the block of %s: it will be reverted as before",
                      srcip);
             log_firewall_action(argv0, LOG_LEVEL_WARNING, "record", "save", log_msg);
@@ -1166,7 +1178,10 @@ int timed_block(const char *srcip, int action, int ip_version, const char *argv0
     for (int i = 0; i < record.count; i++) {
         const block_record_entry_t *entry = &record.entries[i];
 
-        if (!entry->owned) {
+        if (strcmp(entry->method, "none") == 0) {
+            snprintf(log_msg, sizeof(log_msg), "No method blocked %s: nothing to unblock", srcip);
+            log_firewall_action(argv0, LOG_LEVEL_INFO, entry->method, "keep", log_msg);
+        } else if (!entry->owned) {
             snprintf(log_msg, sizeof(log_msg), "%s rule for %s was there before the block: left in place",
                      entry->method, srcip);
             log_firewall_action(argv0, LOG_LEVEL_INFO, entry->method, "keep", log_msg);

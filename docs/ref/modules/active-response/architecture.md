@@ -179,7 +179,9 @@ firewall rules outlive a reboot).
   the stop.`). A response still being applied after that is reverted anyway, and its row stays, so
   that the next start reverts it again at its timeout in case the executable applied it after the
   stop; the row of one whose reversal was still running stays too, and the next start reverts it
-  again (a reversal that ends while the stop waits deletes its row as usual). A reversal that fails
+  again (a reversal that ends while the stop waits deletes its row as usual; one that fails then is
+  counted, and a stop with `revert_on_stop` at `no` keeps it with the rest, while one that reverts them
+  leaves it to its row for the next start, instead of running it again at once). A reversal that fails
   at the stop counts as an attempt and keeps its row, so the next start tries it again, as in the
   [disable flow](#disable-flow). A response received
   once the stop started gets `abort`. A stop that comes before execd loaded the database (while it
