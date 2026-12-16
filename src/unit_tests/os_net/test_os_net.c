@@ -602,7 +602,18 @@ void test_send_secure_TCP_cluster_command_size_exceeded(void **state) {
     char req[] = "command size exceeded";
     data->client_socket = 3;
 
-    expect_string(__wrap__merror, formatted_msg, "Command of length 21 exceeds maximum allowed 12");
+    expect_string(__wrap__merror, formatted_msg, "Command of length 21 exceeds maximum allowed 11");
+    assert_int_equal(OS_SendSecureTCPCluster(data->client_socket, req, SENDSTRING, strlen(SENDSTRING)), -1);
+}
+
+void test_send_secure_TCP_cluster_command_fills_field(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+
+    /* A command of exactly COMMAND_SIZE bytes leaves no room for the space that follows it */
+    char req[] = "sendsync1234";
+    data->client_socket = 3;
+
+    expect_string(__wrap__merror, formatted_msg, "Command of length 12 exceeds maximum allowed 11");
     assert_int_equal(OS_SendSecureTCPCluster(data->client_socket, req, SENDSTRING, strlen(SENDSTRING)), -1);
 }
 
@@ -1063,6 +1074,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_cluster_command_null, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_cluster_max_payload_exceeded, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_send_secure_TCP_cluster_command_size_exceeded, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_send_secure_TCP_cluster_command_fills_field, test_setup, test_teardown),
 
         /* Receive secure TCP Cluster message */
         cmocka_unit_test_setup_teardown(test_recv_secure_cluster_TCP_socket_error, test_setup, test_teardown),

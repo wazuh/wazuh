@@ -945,8 +945,12 @@ int OS_SendSecureTCPCluster(int sock, const void * command, const void * payload
 
     cmd_length = strlen(command);
 
-    if(cmd_length > COMMAND_SIZE){
-        merror("Command of length %u exceeds maximum allowed %u", (unsigned)cmd_length, COMMAND_SIZE);
+    /* The command field always carries a space after the command, so a command that fills the
+     * field leaves none for it: the separator below would land on the first payload byte and
+     * the padding length would wrap. The cluster's own sender keeps the same byte back
+     * (framework/wazuh/core/cluster/common.py). */
+    if(cmd_length >= COMMAND_SIZE){
+        merror("Command of length %u exceeds maximum allowed %u", (unsigned)cmd_length, COMMAND_SIZE - 1);
         return -1;
     }
 
