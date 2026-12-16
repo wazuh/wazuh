@@ -485,7 +485,6 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
             continue;
         }
 
-        bool hadValue = false;
         const auto& files = *filesOpt;
 
         // Check if pattern is a regex
@@ -545,9 +544,6 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
 
                 if (patternMatch.has_value())
                 {
-                    const auto hadValueBeforeEntry = hadValue;
-                    hadValue = true;
-
                     if (patternMatch.value())
                     {
                         // If we have content pattern, check file contents; otherwise just return found
@@ -569,8 +565,7 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
 
                             if (result.has_value() && isSymbolicLink)
                             {
-                                // Skipped as if the check above had caught it, so it does not count as evaluated
-                                hadValue = hadValueBeforeEntry;
+                                // Skipped as if the symbolic link check above had caught it
                                 continue;
                             }
 
@@ -609,6 +604,12 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
                             return RuleResult::Found;
                         }
                     }
+                }
+                else
+                {
+                    LoggingHelper::getInstance().log(LOG_DEBUG, "Invalid pattern '" + pattern + "' for directory '" + rootPath.string() + "'");
+                    m_lastUnresolvedReason = "Invalid pattern '" + pattern + "' for directory '" + rootPath.string() + "'";
+                    return RuleResult::Invalid;
                 }
             }
             else if (content.has_value())
@@ -654,13 +655,6 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
                     return RuleResult::Found;
                 }
             }
-        }
-
-        if (isRegex && !hadValue)
-        {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "Invalid pattern '" + pattern + "' for directory '" + rootPath.string() + "'");
-            m_lastUnresolvedReason = "Invalid pattern '" + pattern + "' for directory '" + rootPath.string() + "'";
-            return RuleResult::Invalid;
         }
     }
 
