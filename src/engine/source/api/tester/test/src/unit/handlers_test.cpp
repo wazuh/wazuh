@@ -39,23 +39,18 @@ httpsrv::Response makeOkResponse()
     return userResponse<eEngine::GenericStatus_Response>(protoRes);
 }
 
-httpsrv::Response makeRunPostSuccessResponse(const std::string& jsonBody = R"({})", bool validOutput = true)
+/// Successful answer of a test run without traces whose output event is `outputJson`.
+httpsrv::Response makeRunPostSuccessResponse(const std::string& outputJson = R"({})", bool validOutput = true)
 {
-    eEngine::tester::RunPost_Response protoRes;
-    protoRes.set_status(eEngine::ReturnStatus::OK);
-
-    auto structOrErr = eMessage::eMessageFromJson<google::protobuf::Struct>(jsonBody);
-    if (std::holds_alternative<base::Error>(structOrErr))
-    {
-        throw std::logic_error("Failed to build expected success response payload");
-    }
-
-    *protoRes.mutable_result()->mutable_output() = std::get<google::protobuf::Struct>(structOrErr);
-
-    auto* validation = protoRes.mutable_result()->mutable_validation();
-    validation->set_valid(validOutput);
-
-    return userResponse<eEngine::tester::RunPost_Response>(protoRes);
+    httpsrv::Response response;
+    response.status = 200;
+    response.setContent(
+        fmt::format(
+            R"({{"status":"OK","result":{{"asset_traces":[],"validation":{{"valid":{},"errors":[]}},"output":{}}}}})",
+            validOutput,
+            outputJson),
+        "application/json");
+    return response;
 }
 
 ::router::test::Output makeOutput(const std::string& jsonBody = R"({})")
@@ -386,7 +381,15 @@ TEST_P(LogtestPostTest, Handler)
 
     auto expected = testCase.expectedResponse();
     EXPECT_EQ(res.status, expected.status);
-    EXPECT_EQ(res.body, expected.body);
+    if (200 == expected.status)
+    {
+        // The output event keeps its own key order and number text: compare the JSON values
+        EXPECT_EQ(json::Json(res.body.c_str()), json::Json(expected.body.c_str())) << res.body;
+    }
+    else
+    {
+        EXPECT_EQ(res.body, expected.body);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1384,3 +1387,190 @@ TEST(LogtestDeleteMissingSpace, MissingSpaceReturnsError)
     EXPECT_EQ(res.status, expected.status);
     EXPECT_EQ(res.body, expected.body);
 }
+
+/***********************************************************************
+ * Output event of a test run
+ *
+ * Both run routes return the output event as the pipeline produced it: same numbers, same key order,
+ * any nesting depth the engine holds.
+ **********************************************************************/
+namespace
+{
+enum class RunRoute
+{
+    Logtest,
+    RunPost
+};
+
+/// Answer of the route's handler to a test run whose result is `output`.
+httpsrv::Response runWithOutput(const RunRoute route, const ::router::test::Output& output)
+{
+    auto tester = std::make_shared<MockTesterAPI>();
+    EXPECT_CALL(*tester, ingestTest(testing::_, testing::_))
+        .WillOnce(
+            [output](auto&&, auto&&)
+            {
+                std::promise<base::RespOrError<::router::test::Output>> p;
+                p.set_value(output);
+                return p.get_future();
+            });
+
+    httpsrv::Response res;
+    if (RunRoute::Logtest == route)
+    {
+        eEngine::tester::PublicRunPost_Request protoReq;
+        protoReq.set_queue(1);
+        protoReq.set_location("/var/log/test");
+        protoReq.set_event("some event");
+        protoReq.set_trace_level("NONE");
+        protoReq.set_space("test-session");
+        publicRunPost(tester, base::eventParsers::parsePublicEvent, makeSchemaMock({}))(
+            createRequest<eEngine::tester::PublicRunPost_Request>(protoReq), res);
+    }
+    else
+    {
+        eEngine::tester::RunPost_Request protoReq;
+        protoReq.set_name("test-session");
+        protoReq.set_event("1:/var/log/test:some event");
+        protoReq.set_trace_level(eEngine::tester::TraceLevel::NONE);
+        runPost(tester, base::eventParsers::parseLegacyEvent, makeSchemaMock({}))(
+            createRequest<eEngine::tester::RunPost_Request>(protoReq), res);
+    }
+    return res;
+}
+
+/// The response carries `eventText` as its output, character by character.
+void expectOutputText(const httpsrv::Response& res, const std::string& eventText)
+{
+    EXPECT_EQ(res.status, 200) << res.body;
+    EXPECT_NE(res.body.find(R"("output":)" + eventText), std::string::npos) << res.body;
+}
+
+/// The output of the response holds the same JSON value as `eventText`.
+void expectOutputValue(const httpsrv::Response& res, const std::string& eventText)
+{
+    ASSERT_EQ(res.status, 200) << res.body;
+    const auto output = json::Json(res.body.c_str()).getJson("/result/output");
+    ASSERT_TRUE(output.has_value()) << res.body;
+    EXPECT_EQ(*output, json::Json(eventText.c_str()));
+}
+
+/// `depth` nested objects, the root included.
+std::string nestedObjects(const std::size_t depth)
+{
+    std::string text {R"({"leaf":"v"})"};
+    for (std::size_t i = 1; i < depth; ++i)
+    {
+        text = R"({"a":)" + text + "}";
+    }
+    return text;
+}
+
+/// A root object holding `depth - 1` nested arrays.
+std::string nestedArrays(const std::size_t depth)
+{
+    return R"({"a":)" + std::string(depth - 1, '[') + R"("v")" + std::string(depth - 1, ']') + "}";
+}
+} // namespace
+
+class TestRunOutput : public ::testing::TestWithParam<RunRoute>
+{
+};
+
+TEST_P(TestRunOutput, KeepsIntegersAbove2Pow53)
+{
+    const std::string event {R"({"n":9007199254740993})"};
+    expectOutputText(runWithOutput(GetParam(), makeOutput(event)), event);
+}
+
+TEST_P(TestRunOutput, KeepsUint64Max)
+{
+    const std::string event {R"({"n":18446744073709551615})"};
+    expectOutputText(runWithOutput(GetParam(), makeOutput(event)), event);
+}
+
+TEST_P(TestRunOutput, KeepsInt64Min)
+{
+    const std::string event {R"({"n":-9223372036854775808})"};
+    expectOutputText(runWithOutput(GetParam(), makeOutput(event)), event);
+}
+
+TEST_P(TestRunOutput, KeepsDoubles)
+{
+    const std::string event {R"({"a":1.0,"b":0.5,"c":1e21})"};
+    const auto res = runWithOutput(GetParam(), makeOutput(event));
+    expectOutputValue(res, event);
+    expectOutputText(res, event);
+}
+
+TEST_P(TestRunOutput, KeepsKeyOrder)
+{
+    const std::string event {R"({"zeta":1,"alpha":2,"mid":{"b":1,"a":2},"Beta":3})"};
+    expectOutputText(runWithOutput(GetParam(), makeOutput(event)), event);
+}
+
+TEST_P(TestRunOutput, KeepsStrings)
+{
+    const std::string event {R"({"a":"<tag> & \"q\"","b":"é漢"})"};
+    const auto res = runWithOutput(GetParam(), makeOutput(event));
+    expectOutputValue(res, event);
+    EXPECT_TRUE(std::all_of(res.body.begin(), res.body.end(), [](const unsigned char c) { return c < 0x80; }))
+        << res.body;
+}
+
+TEST_P(TestRunOutput, ReturnsEventNestedBeyondStructLimit)
+{
+    for (const auto& event : {nestedObjects(32), nestedArrays(32)})
+    {
+        expectOutputValue(runWithOutput(GetParam(), makeOutput(event)), event);
+    }
+}
+
+TEST_P(TestRunOutput, ReturnsEventAtEngineDepthLimit)
+{
+    // The response nests two levels above the event, beyond what json::Json parses: compare the text
+    const auto event = nestedObjects(json::Json::MAX_DEPTH);
+    expectOutputText(runWithOutput(GetParam(), makeOutput(event)), event);
+}
+
+TEST_P(TestRunOutput, ReturnsDuplicatedKey)
+{
+    const std::string event {R"({"a":1,"a":2})"};
+    expectOutputText(runWithOutput(GetParam(), makeOutput(event)), event);
+}
+
+TEST_P(TestRunOutput, BodyParsesAsRunPostResponse)
+{
+    auto output = makeOutput(R"({"n":1})");
+    output.traceList().emplace_back("decoder/test/0",
+                                    ::router::test::Output::AssetTrace {true, {"first trace", "second trace"}});
+
+    const auto res = runWithOutput(GetParam(), output);
+    ASSERT_EQ(res.status, 200) << res.body;
+
+    const auto parsed = eMessage::eMessageFromJson<eEngine::tester::RunPost_Response>(std::string {res.body});
+    ASSERT_TRUE(std::holds_alternative<eEngine::tester::RunPost_Response>(parsed)) << res.body;
+    const auto& response = std::get<eEngine::tester::RunPost_Response>(parsed);
+
+    EXPECT_EQ(response.status(), eEngine::ReturnStatus::OK);
+    ASSERT_TRUE(response.result().has_output());
+    EXPECT_EQ(response.result().output().fields().at("n").number_value(), 1);
+
+    ASSERT_EQ(response.result().asset_traces_size(), 1);
+    const auto& trace = response.result().asset_traces(0);
+    EXPECT_EQ(trace.asset(), "decoder/test/0");
+    EXPECT_TRUE(trace.success());
+    ASSERT_EQ(trace.traces_size(), 2);
+    EXPECT_EQ(trace.traces(0), "first trace");
+    EXPECT_EQ(trace.traces(1), "second trace");
+
+    // The mock schema knows no field, so the output is reported as not valid
+    ASSERT_TRUE(response.result().has_validation());
+    EXPECT_FALSE(response.result().validation().valid());
+}
+
+INSTANTIATE_TEST_SUITE_P(Routes,
+                         TestRunOutput,
+                         ::testing::Values(RunRoute::Logtest, RunRoute::RunPost),
+                         [](const testing::TestParamInfo<RunRoute>& info)
+                         { return RunRoute::Logtest == info.param ? "Logtest" : "RunPost"; });
