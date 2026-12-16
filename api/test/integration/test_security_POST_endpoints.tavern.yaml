@@ -1683,3 +1683,77 @@ stages:
       status_code: 400
       json:
         title: Bad Request
+
+---
+test_name: POST /security/user/authenticate/run_as with NOT over an object of several functions
+
+stages:
+  - name: Add a rule whose NOT holds an object of two functions
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/rules"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      method: POST
+      json:
+        name: "test_not_two_functions"
+        rule:
+          NOT:
+            MATCH:
+              tavern_team: "x"
+            FIND:
+              tavern_level: "y"
+    response:
+      status_code: 200
+      json:
+        error: 0
+      save:
+        json:
+          not_rule_id: data.affected_items[0].id
+
+  - name: Link the rule to role 105
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/roles/105/rules"
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      method: POST
+      params:
+        rule_ids: "{not_rule_id}"
+    response:
+      status_code: 200
+      json:
+        error: 0
+
+  - name: A context matching both functions does not get the role
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/user/authenticate/run_as"
+      headers:
+        Authorization: "Basic {basic_auth_context:s}"
+      method: POST
+      json:
+        tavern_team: "x"
+        tavern_level: "y"
+    response:
+      status_code: 200
+      verify_response_with:
+        function: tavern_utils:test_validate_auth_context
+        extra_kwargs:
+          expected_roles: []
+
+  - name: A context matching one function gets the role
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/security/user/authenticate/run_as"
+      headers:
+        Authorization: "Basic {basic_auth_context:s}"
+      method: POST
+      json:
+        tavern_team: "x"
+    response:
+      status_code: 200
+      verify_response_with:
+        function: tavern_utils:test_validate_auth_context
+        extra_kwargs:
+          expected_roles: [105]
