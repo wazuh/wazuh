@@ -12,8 +12,8 @@ metadata:
       the end of the input.
     - Inside the text the escape character must be followed by the quote or by the escape character;
       anything else makes the operation fail.
-    - The stored value is the text between the quotes with every escape character removed: `\"` gives `"`
-      and an escaped escape `\\` disappears instead of giving one `\`.
+    - The stored value is the text between the quotes, where each escape character is removed and the
+      character after it is kept: `\"` gives `"` and an escaped escape `\\` gives one `\`.
     - The string replaces the target field.
 
     Build errors:
@@ -80,8 +80,14 @@ test:
       input: "\"a\\\\b\""
     target_field: any_value
     should_pass: true
-    expected: "ab"
-    description: An escaped escape character disappears entirely
+    expected: "a\\b"
+    description: An escaped escape character gives one escape character
+  - arguments:
+      input: "\"C:\\\\Windows\\\\\""
+    target_field: any_value
+    should_pass: true
+    expected: "C:\\Windows\\"
+    description: An escaped escape character before the closing quote does not escape it
   - arguments:
       input: "'hi'"
       quote: "'"
