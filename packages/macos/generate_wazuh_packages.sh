@@ -290,7 +290,7 @@ function install_deps() {
         brew install binutils autoconf automake libtool cmake
         brew_exit_code=$?
     else
-        brew install cmake
+        command -v cmake &> /dev/null || brew install cmake
         brew_exit_code=$?
     fi
     set -e

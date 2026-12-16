@@ -76,6 +76,7 @@
 | [#42412](https://github.com/wazuh/wazuh/pull/42412) | Changed agent messages that named the wrong cause or used internal terms: error `(1215)` now says the configuration is invalid instead of `No client configured`, an unreadable client certificate or key is named with its path, and the CA bundle refresh, re-enrollment and package upgrade messages use plain words. |
 | [#42478](https://github.com/wazuh/wazuh/issues/42478) | Changed logcollector to reject `<only-future-events max-size="0">`, which used to skip any backlog: it now logs a warning and keeps the 10M default. |
 | [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it no longer says that the packages and OS inventory will be synchronized later, and only states that the synchronization will complete on a later cycle, so the message stays accurate whichever manager version answers. |
+| [#42630](https://github.com/wazuh/wazuh/issues/42630) | Reduced the runner time of the pull request workflows. |
 
 #### Removed
 
