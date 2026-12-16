@@ -304,6 +304,24 @@ void wm_ms_graph_save_first_bookmarks(const wm_ms_graph* ms_graph, const wm_ms_g
     }
 }
 
+// Provisioning only supports strict gt/lt for activityDateTime.
+static bool wm_ms_graph_is_provisioning(const char *resource, const char *relationship) {
+    return !strcmp(resource, "auditLogs") && !strcmp(relationship, "provisioning");
+}
+
+static bool wm_ms_graph_is_directory_audit(const char *resource, const char *relationship) {
+    return !strcmp(resource, "auditLogs") && !strcmp(relationship, "directoryAudits");
+}
+
+static void wm_ms_graph_format_start_time(time_t cursor, bool provisioning, char *buffer, size_t size) {
+    struct tm result = { .tm_sec = 0 };
+    // Provisioning rejects ge; a 100-nanosecond tick before a second-aligned cursor
+    // includes events at that cursor while keeping adjacent windows disjoint.
+    time_t lower = cursor - (provisioning ? 1 : 0);
+    gmtime_r(&lower, &result);
+    strftime(buffer, size, provisioning ? "%Y-%m-%dT%H:%M:%S.9999999Z" : "%Y-%m-%dT%H:%M:%SZ", &result);
+}
+
 void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* auth_config, const bool initial_scan) {
     char url[OS_SIZE_8192] = { '\0' };
     char auth_header[OS_SIZE_8192] = { '\0' };
@@ -319,6 +337,7 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
     bool next_page;
     bool inventory;
     bool activityFilter;
+    bool provisioningFilter;
 
 #ifndef WIN32
     int id = os_random();
@@ -341,7 +360,10 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
         for (unsigned int relationship_num = 0; relationship_num < ms_graph->resources[resource_num].num_relationships && !wm_shutdown_requested; relationship_num++) {
 
             inventory = wm_ms_graph_is_inventory(ms_graph->resources[resource_num].name, ms_graph->resources[resource_num].relationships[relationship_num]);
-            activityFilter = false;
+            provisioningFilter = wm_ms_graph_is_provisioning(ms_graph->resources[resource_num].name,
+                ms_graph->resources[resource_num].relationships[relationship_num]);
+            activityFilter = wm_ms_graph_is_directory_audit(ms_graph->resources[resource_num].name,
+                ms_graph->resources[resource_num].relationships[relationship_num]);
             if (!strcmp(ms_graph->resources[resource_num].name, WM_MS_GRAPH_RESOURCE_DEVICE_MANAGEMENT)) {
                 // auditEvents, the only one that is not inventory, filters by activity date
                 activityFilter = !inventory;
@@ -372,8 +394,8 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
                     continue;
                 }
 
-                gmtime_r(&relationship_state_struc.next_time, &tm_aux);
-                strftime(start_time_str, sizeof(start_time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_aux);
+                wm_ms_graph_format_start_time(relationship_state_struc.next_time, provisioningFilter,
+                    start_time_str, sizeof(start_time_str));
 
                 gmtime_r(&scan_time, &tm_aux);
                 strftime(end_time_str, sizeof(end_time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_aux);
@@ -390,7 +412,9 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
                 ms_graph->resources[resource_num].relationships[relationship_num],
                 ms_graph->page_size);
             } else {
-                snprintf(url, OS_SIZE_8192 - 1, activityFilter ? WM_MS_GRAPH_API_URL_FILTER_ACTIVITY_DATE : WM_MS_GRAPH_API_URL_FILTER_CREATED_DATE,
+                const char *filter_url = provisioningFilter ? WM_MS_GRAPH_API_URL_FILTER_PROVISIONING_DATE :
+                    (activityFilter ? WM_MS_GRAPH_API_URL_FILTER_ACTIVITY_DATE : WM_MS_GRAPH_API_URL_FILTER_CREATED_DATE);
+                snprintf(url, OS_SIZE_8192 - 1, filter_url,
                 auth_config->query_fqdn,
                 ms_graph->version,
                 ms_graph->resources[resource_num].name,
