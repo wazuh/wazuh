@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from functools import lru_cache, wraps
 from grp import getgrnam
-from multiprocessing import Event
+from multiprocessing import Value
 from pwd import getpwnam
 from typing import Any, Dict
 
@@ -157,8 +157,8 @@ _context_cache = dict()
 
 
 # =========================================== Wazuh constants and variables ============================================
-# Token cache clear event.
-token_cache_event = Event()
+# Token cache invalidation counter, shared with forked processes. Only incremented, so no process consumes it.
+token_cache_generation = Value('L', 0)
 _WAZUH_UID = None
 _WAZUH_GID = None
 GROUP_NAME = 'wazuh'

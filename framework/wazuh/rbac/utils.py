@@ -16,8 +16,9 @@ RESOURCES_CACHE = TTLCache(maxsize=100, ttl=10)
 
 
 def clear_tokens_cache():
-    """This function clear the authorization tokens cache."""
-    common.token_cache_event.set()
+    """Invalidate the authorization tokens cache in every process sharing the counter."""
+    with common.token_cache_generation.get_lock():
+        common.token_cache_generation.value += 1
 
 
 def token_cache(cache: TTLCache = TOKENS_CACHE):
@@ -34,13 +35,18 @@ def token_cache(cache: TTLCache = TOKENS_CACHE):
     """
 
     def decorator(func):
+        # Last generation applied to this process's copy of the cache.
+        applied_generation = 0
+
         @wraps(func)
         def wrapper(*args, **kwargs):
+            nonlocal applied_generation
             origin_node_type = kwargs.pop('origin_node_type')
 
-            if common.token_cache_event.is_set():
+            current_generation = common.token_cache_generation.value
+            if current_generation != applied_generation:
                 cache.clear()
-                common.token_cache_event.clear()
+                applied_generation = current_generation
 
             @cached(cache=cache)
             def f(*_args, **_kwargs):
