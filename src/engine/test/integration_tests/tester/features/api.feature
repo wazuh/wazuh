@@ -118,4 +118,5 @@ Feature: Tester API Management
     When I validate a full policy that maps "event.sequence" to the integer 9007199254740993 with load_in_tester enabled
     And I send the event "any text" to logtest
     Then the output field "event.sequence" should be the integer 9007199254740993
-    And I request logtest cleanup
+    When I request logtest cleanup
+    Then the "test" session should not exist
