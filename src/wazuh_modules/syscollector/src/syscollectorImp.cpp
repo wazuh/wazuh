@@ -640,6 +640,18 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
 
     // Check disabled collectors with existing data
     checkDisabledCollectorsIndicesWithData();
+
+    // The cleanup of the tables found above clears their baselines; an empty table gets none.
+    for (const auto& [tableName, index] : INDEX_MAP)
+    {
+        int64_t baseline = 0;
+
+        if (!isCollectorEnabledForTable(tableName) && getMetadataValue(scanBaselineKey(tableName), baseline) &&
+                baseline != 0 && !hasDataInTable(tableName))
+        {
+            updateMetadataValue(scanBaselineKey(tableName), 0);
+        }
+    }
 }
 
 void Syscollector::setAgentdQueryFunction(AgentdQueryFunc queryFunc)
