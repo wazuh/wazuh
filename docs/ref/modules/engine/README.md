@@ -1176,10 +1176,11 @@ instead, so a test call can never delete content a route runs.
 > - building the policy only to validate it (`load_in_tester: false`) checks a file output's channel name but
 >   creates nothing.
 >
-> A test run returns the output event in a response format that nests far less deep than the parsers
-> accept (about 30 levels of objects and arrays). An event deeper than that is still processed, but the run
-> answers a request error whose message starts `The output event cannot be shown in the response`, instead of
-> the event.
+> A test run returns the output event as the pipeline produced it: integers keep their exact value over the
+> whole signed and unsigned 64-bit range, keys keep the event's order, and an event of any depth the engine
+> accepts (256 levels of objects and arrays) is returned. The response is ASCII-only JSON, so a non-ASCII
+> character is written as a `\u` escape. A client that needs integers above 2^53 must read the output with a
+> parser that keeps 64-bit integers.
 >
 > The policies the Wazuh Indexer sends carry no `outputs`, so the dashboard's logtest writes nothing. When you
 > call the API by hand, leave `policy.outputs` empty. The Wazuh dashboard's logtest runs on the engine bundled

@@ -580,6 +580,12 @@ paths:
 
         `result.validation` is only present when the schema validator is available and the
         pipeline produced an output event. Errors are sorted by path, with kind as tiebreaker.
+
+        `result.output` is the output event as the pipeline produced it: integers keep their exact value over
+        the whole signed and unsigned 64-bit range, keys keep the event's order, and an event of any depth the
+        engine accepts (256 levels of objects and arrays) is returned. The response is ASCII-only JSON, so a
+        non-ASCII character is written as a `\u` escape. A client that needs integers above 2^53 must read
+        `result.output` with a parser that keeps 64-bit integers.
       requestBody:
         required: true
         content:
@@ -1371,7 +1377,7 @@ components:
       properties:
         output:
           type: object
-          description: JSON output of the event
+          description: Output event as produced by the pipeline; numbers keep their exact value
         asset_traces:
           type: array
           items:
