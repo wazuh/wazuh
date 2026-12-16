@@ -60,7 +60,9 @@ element is rejected as a duplicate.
     `auth.ssl_manager_cert`/`ssl_manager_key` only; the `indexer.ssl` pair is not paired here — no `.`/`..` segment in
     `remote.https.global_prefix`, distinct listener ports — `remote.legacy.port` counts only when the legacy
     listener is enabled and `auth.port` only while authd's port-1515 listener starts; the Server API port,
-    55000 by default, lives in `api.yaml` and is **not** compared with them) and, unless `--skip-file-checks`, the existence of the
+    55000 by default, lives in `api.yaml` and is **not** compared with them — a `remote.legacy.local_ip` of
+    the address family `remote.legacy.ipv6` selects while the legacy listener is enabled, `0.0.0.0` with
+    `ipv6` meaning every interface) and, unless `--skip-file-checks`, the existence of the
     certificate files the configuration names (`remote.https.certificate`, `key`, `ca`,
     `ca_certificate`, `auth.ssl_agent_ca`, `ssl_manager_cert`, `ssl_manager_key`) and, also unless
     `--skip-file-checks`, that every `indexer.ssl` file (each listed CA, `certificate`, `key`) is named directly in
