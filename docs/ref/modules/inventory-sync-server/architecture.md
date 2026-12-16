@@ -333,8 +333,8 @@ success:
 - The **index refresh interval**, for `wazuh-states-*`: a delete-by-query is a search, so documents
   the agent's last session wrote before the index refreshed are invisible to it. Refreshing each index
   first closed this, but `_refresh` needs the `indices:admin/refresh` privilege that the manager's
-  least-privilege indexer role does not grant — every deletion failed with `403` — so it was removed
-  pending that privilege. **This is why the deletion is delayed**: authd sets the task's first
+  least-privilege indexer role does not grant (every deletion failed with `403`), so it was removed for
+  good. **This is why the deletion is delayed**: authd sets the task's first
   attempt `authd.purge_delay` seconds out, so the refresh (and, in a cluster, the worker nodes'
   `client.keys` reload) has already happened by the time the query runs. See
   [authd's architecture](../authd/architecture.md). The by-id half is not exposed to this window.

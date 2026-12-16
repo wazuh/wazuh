@@ -280,9 +280,10 @@ Repeating the deletion clears it:
   refreshed segments. State documents the agent's last session wrote inside that interval are
   invisible to the query, and with the agent gone nothing overwrites them. Refreshing each index first
   would close this, but `_refresh` requires the `indices:admin/refresh` privilege, which the manager's
-  least-privilege indexer role does not grant — granting it and restoring the refresh is tracked as a
-  follow-up. In practice authd's `authd.purge_delay` (default 120 s) means the refresh has long since
-  happened by the time the query runs. The by-id half is not exposed to this window.
+  least-privilege indexer role does not grant, so the deletion does not refresh. authd's
+  `authd.purge_delay` (default 120 s) means the refresh has long since happened by the time the query
+  runs, and the window is accepted for the cases that delay does not cover. The by-id half is not
+  exposed to this window.
 
 ## On-demand vulnerability scans
 

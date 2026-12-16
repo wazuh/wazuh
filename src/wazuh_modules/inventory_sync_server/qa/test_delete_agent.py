@@ -96,9 +96,9 @@ def test_delete_agent_wipes_config_and_stats_too(client, cluster, indexer, agent
     assert len(indexer.agent_docs(survivor, index=AGENT_STATS_INDEX)) == 1
 
 
-@pytest.mark.skip(reason="KNOWN LIMITATION, not yet fixed: the deletion does not refresh before its "
-                         "delete-by-query, because `_refresh` needs `indices:admin/refresh` and the "
-                         "manager's indexer role does not grant it. See the follow-up to restore it.")
+@pytest.mark.skip(reason="KNOWN LIMITATION, accepted: the deletion does not refresh before its "
+                         "delete-by-query, and authd.purge_delay covers the window in practice. "
+                         "See https://github.com/wazuh/wazuh/issues/42391")
 def test_delete_sees_documents_written_inside_the_refresh_interval(client, cluster, indexer, agent_id):
     """No indexer.refresh() here, deliberately -- this is the window the deletion leaves open.
 
@@ -108,9 +108,11 @@ def test_delete_sees_documents_written_inside_the_refresh_interval(client, clust
     from client.keys, nothing ever overwrites them.
 
     Refreshing each index first closed this, but it made every deletion fail with `403` on a manager
-    whose indexer role lacks `indices:admin/refresh`, so the refresh was removed. Unskip once the
-    privilege is granted and the refresh is restored; repeating the deletion is the recovery
-    meanwhile, and it is idempotent.
+    whose indexer role lacks `indices:admin/refresh`, so the refresh was removed for good. In
+    production authd starts the deletion authd.purge_delay seconds (120 by default) after removing
+    the key, so these writes are refreshed long before; this test calls the route right after the
+    write, which is the case that delay exists to avoid. Repeating the deletion is the recovery, and
+    it is idempotent.
 
     Only the state documents are seeded: they are written synchronously, so the session's 200 means
     they ARE in the indexer, just not searchable yet -- which is exactly the window under test."""
