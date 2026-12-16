@@ -175,7 +175,7 @@ jobs:
       id-token: write
       contents: read
     if: (github.event_name == 'pull_request' && !github.event.pull_request.draft) || inputs.architecture == 'intel64'
-    runs-on: macos-15-large
+    runs-on: macos-15-intel
     timeout-minutes: 90
     name: Build PKG package (intel64)
     outputs:
@@ -210,7 +210,7 @@ jobs:
         id: build
         run: |
           REVISION=${{ inputs.revision || '1' }}
-          FLAGS="-a ${{ env.ARCH }} -j 2 -r $REVISION --verbose "
+          FLAGS="-a ${{ env.ARCH }} -j 4 -r $REVISION --verbose "
           if [ "${{ inputs.checksum }}" == "true" ]; then FLAGS+="--checksum "; fi
           if [ "${{ inputs.debug }}" == "true" ]; then FLAGS+="--debug "; fi
           echo "generate_wazuh_packages.sh $FLAGS"
@@ -259,7 +259,7 @@ jobs:
       id-token: write
       contents: read
     needs: build-macos-intel64
-    runs-on: macos-15-large
+    runs-on: macos-15-intel
     timeout-minutes: 30
     name: Test PKG package (intel64)
 
@@ -291,6 +291,11 @@ jobs:
             echo "The installation could not be completed."
             exit 1
           fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: ".github/workflows/.python-version-it"
 
       - name: Checking files after installation
         run: |
@@ -552,6 +557,11 @@ jobs:
             echo "The installation could not be completed."
             exit 1
           fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: ".github/workflows/.python-version-it"
 
       - name: Checking files after installation
         run: |
