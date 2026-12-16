@@ -137,8 +137,8 @@ Any of these failures ends the start with `wazuh-manager-analysisd did not start
 
 Two bounded overshoots are possible past the deadline: a probe already in flight when it expires adds at most its
 5-second socket timeout, and a launch that failed or timed out adds the cleanup above, bounded by `MAX_KILL_TRIES`. The 120 seconds
-are the engine's share of the unit's `TimeoutStartSec=180`, not the whole of it — the lock wait (up to 40 seconds),
-`testconfig` and the daemons started before `wazuh-manager-analysisd` come out of the same 180 — so a start that is
+are the engine's share of the unit's `TimeoutStartSec=210`, not the whole of it — the lock wait (up to 40 seconds),
+`testconfig`, the stop of daemons started by hand that a start in the unit takes over (up to 30 seconds) and the daemons started before `wazuh-manager-analysisd` come out of the same 210 — so a start that is
 slow in several phases at once can still be cut short by systemd, which reports its own timeout instead of the
 messages above.
 
