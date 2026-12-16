@@ -19020,6 +19020,9 @@ Behavior:
 - The result has the form `YYYY-MM-DDTHH:MM:SS.ffffffZ`, always with 6 fractional digits: `0`
   gives `1970-01-01T00:00:00.000000Z` and `1727218980.597629` gives
   `2024-09-24T23:03:00.597629Z`.
+- The exact value of the number is rounded to the nearest microsecond, an exact half microsecond to
+  the even digit, before and after the epoch. A fraction that rounds up to a whole second carries into
+  the next second, minute and date: `1727218979.9999998` gives `2024-09-24T23:03:00.000000Z`.
 
 Build errors:
 - `epoch` is a literal.
@@ -19163,6 +19166,285 @@ normalize:
 
 ### Example 5
 
+Carry a fraction that rounds up to a whole second into the next minute
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 1727218979.9999998
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 1727218979.9999998,
+  "target_field": "2024-09-24T23:03:00.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 6
+
+Carry a fraction that rounds up to a whole second into a two-digit second
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 1727218929.9999998
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 1727218929.9999998,
+  "target_field": "2024-09-24T23:02:10.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 7
+
+Carry a negative fraction that rounds up to the epoch start
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -1e-07
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -1e-07,
+  "target_field": "1970-01-01T00:00:00.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 8
+
+Round an exact half microsecond to the even digit
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 0.0234375
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 0.0234375,
+  "target_field": "1970-01-01T00:00:00.023438Z"
+}
+```
+
+*The operation was successful*
+
+### Example 9
+
+Keep an exact half microsecond on an even digit
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 0.0390625
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 0.0390625,
+  "target_field": "1970-01-01T00:00:00.039062Z"
+}
+```
+
+*The operation was successful*
+
+### Example 10
+
+Round down a fraction just below a half microsecond
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 1.499999999e-06
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 1.499999999e-06,
+  "target_field": "1970-01-01T00:00:00.000001Z"
+}
+```
+
+*The operation was successful*
+
+### Example 11
+
+Round an exact half microsecond to the even digit before the epoch
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -0.0234375
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -0.0234375,
+  "target_field": "1969-12-31T23:59:59.976562Z"
+}
+```
+
+*The operation was successful*
+
+### Example 12
+
+Round the fraction of a negative number of seconds to the nearest microsecond
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -1.8904395
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -1.8904395,
+  "target_field": "1969-12-31T23:59:58.109560Z"
+}
+```
+
+*The operation was successful*
+
+### Example 13
+
+Carry a negative fraction that rounds up to a whole second
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -0.9999999
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -0.9999999,
+  "target_field": "1969-12-31T23:59:59.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 14
+
 Convert the first instant of year 0000
 
 #### Asset
@@ -19192,7 +19474,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 6
+### Example 15
 
 Convert the last second of year 9999
 
@@ -19223,7 +19505,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 7
+### Example 16
 
 Fail one second after year 9999
 
@@ -19253,7 +19535,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 8
+### Example 17
 
 Fail one second before year 0000
 
@@ -19283,7 +19565,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 9
+### Example 18
 
 Fail on a string, even when it holds a number
 

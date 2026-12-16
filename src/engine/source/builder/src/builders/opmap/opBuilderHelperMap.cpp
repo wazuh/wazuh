@@ -3359,6 +3359,37 @@ namespace
 /// date_to_epoch() convert.
 constexpr double MIN_DATE_EPOCH_SECONDS {-62167219200.0};
 constexpr double MAX_DATE_EPOCH_SECONDS {253402300799.0};
+
+/// The instant `epoch` seconds after the Unix epoch, rounded to the nearest microsecond and an exact half to the even
+/// one. The exact binary value of `epoch` is rounded: splitting it at the whole second loses nothing, and `std::fma`
+/// gives the error of scaling the fraction to microseconds, which decides a product that lands on a half. A fraction
+/// that rounds up to a whole second carries into the seconds, minutes and date when the time point is formatted.
+date::sys_time<std::chrono::microseconds> roundToMicroseconds(double epoch)
+{
+    const double whole = std::trunc(epoch);
+    const double magnitude = std::abs(epoch - whole);
+    const double scaled = magnitude * 1e6;
+
+    double micros = std::floor(scaled);
+    const double rest = scaled - micros;
+    if (rest == 0.5)
+    {
+        // The exact product is above, below or on the half
+        const double scaleError = std::fma(magnitude, 1e6, -scaled);
+        if (scaleError > 0.0 || (scaleError == 0.0 && std::fmod(micros, 2.0) != 0.0))
+        {
+            micros += 1.0;
+        }
+    }
+    else if (rest > 0.5)
+    {
+        micros += 1.0;
+    }
+
+    return date::sys_time<std::chrono::microseconds> {
+        std::chrono::seconds {static_cast<std::chrono::seconds::rep>(whole)}
+        + std::chrono::microseconds {static_cast<std::chrono::microseconds::rep>(std::copysign(micros, epoch))}};
+}
 } // namespace
 
 // field: epoch_to_date($epoch_field_ref)
@@ -3413,8 +3444,9 @@ MapOp opBuilderHelperDateFromEpochTime(const std::vector<OpArg>& opArgs,
             RETURN_FAILURE(isTestMode, json::Json {}, failureTrace4);
         }
 
-        date::sys_time<std::chrono::duration<double>> tp {std::chrono::duration<double> {epoch.value()}};
-        auto result = date::format("%Y-%m-%dT%H:%M:%SZ", tp);
+        // Rounded before formatting: formatting a floating-point time point rounds the seconds field alone and
+        // writes second 60 instead of carrying into the minute
+        auto result = date::format("%Y-%m-%dT%H:%M:%SZ", roundToMicroseconds(epoch.value()));
         if (result.empty())
         {
             RETURN_FAILURE(isTestMode, json::Json {}, failureTrace3);
