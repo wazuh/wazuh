@@ -1774,11 +1774,49 @@ static void test_batch_size_typos_are_rejected(void **state) {
     assert_batch_size_is_rejected("512 KB");
 }
 
-static void test_batch_size_below_the_minimum_is_rejected(void **state) {
-    /* 37 is the largest size whose cap cannot hold the agent's status event; 1023 is the first value below the minimum. */
-    assert_batch_size_is_rejected("32");
-    assert_batch_size_is_rejected("37");
-    assert_batch_size_is_rejected("1023");
+static void assert_batch_size_is_raised_to_the_minimum(const char *size) {
+    OS_XML xml = {0};
+    xml_node **nodes;
+    agent cfg;
+    char xml_str[256];
+    char message[256];
+
+    snprintf(xml_str, sizeof(xml_str),
+             "<manager><endpoint>10.0.0.1:1517</endpoint></manager>"
+             "<batch><size>%s</size></batch>", size);
+    snprintf(message, sizeof(message),
+             "Value '%s' of element 'size' is below the minimum of 1KB. Using 1KB.", size);
+
+    expect_string(__wrap__mwarn, formatted_msg, message);
+
+    assert_int_equal(parse_agent(xml_str, &xml, &nodes, &cfg), 0);
+    assert_int_equal(cfg.batch.size, 1024);
+
+    cleanup(&xml, nodes, &cfg);
+}
+
+static void test_batch_size_below_the_minimum_is_raised(void **state) {
+    /* 37 is the largest size whose cap cannot hold the agent's status event; 1023 is the largest value below the minimum. */
+    assert_batch_size_is_raised_to_the_minimum("1");
+    assert_batch_size_is_raised_to_the_minimum("32");
+    assert_batch_size_is_raised_to_the_minimum("37");
+    assert_batch_size_is_raised_to_the_minimum("40");
+    assert_batch_size_is_raised_to_the_minimum("1023");
+}
+
+static void test_batch_size_mebibytes_are_accepted(void **state) {
+    OS_XML xml = {0};
+    xml_node **nodes;
+    agent cfg;
+
+    const char *xml_str =
+        "<manager><endpoint>10.0.0.1:1517</endpoint></manager>"
+        "<batch><size>4MiB</size></batch>";
+
+    assert_int_equal(parse_agent(xml_str, &xml, &nodes, &cfg), 0);
+    assert_int_equal(cfg.batch.size, 4 * 1024 * 1024);
+
+    cleanup(&xml, nodes, &cfg);
 }
 
 static void test_batch_size_at_the_minimum_is_accepted(void **state) {
@@ -2304,7 +2342,8 @@ int main(void) {
         cmocka_unit_test(test_batch_size_without_a_suffix_is_bytes),
         cmocka_unit_test(test_batch_zero_size_is_rejected),
         cmocka_unit_test(test_batch_size_typos_are_rejected),
-        cmocka_unit_test(test_batch_size_below_the_minimum_is_rejected),
+        cmocka_unit_test(test_batch_size_below_the_minimum_is_raised),
+        cmocka_unit_test(test_batch_size_mebibytes_are_accepted),
         cmocka_unit_test(test_batch_size_at_the_minimum_is_accepted),
         cmocka_unit_test(test_batch_size_beyond_the_cap_is_rejected),
         cmocka_unit_test(test_batch_interval_beyond_a_day_is_rejected),
