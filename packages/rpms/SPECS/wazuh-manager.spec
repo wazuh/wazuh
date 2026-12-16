@@ -972,5 +972,5 @@ rm -fr %{buildroot}
 %files -n wazuh-manager-debuginfo -f debugfiles.list
 
 %changelog
-* Wed Dec 16 2026 support <info@wazuh.com> - 4.14.13
-- More info: https://documentation.wazuh.com/current/release-notes/release-4-14-13.html
+* Wed Feb 10 2027 support <info@wazuh.com> - 4.14.14
+- More info: https://documentation.wazuh.com/current/release-notes/release-4-14-14.html
