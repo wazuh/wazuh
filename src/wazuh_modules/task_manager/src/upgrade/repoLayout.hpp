@@ -24,6 +24,8 @@ namespace task_manager::upgrade
     constexpr const char* WPK_REPO_URL_3_X {"packages.wazuh.com/wpk/"};
     /// @brief Printf-free form of "packages.wazuh.com/%d.x/wpk/"; the major version goes in the gap.
     constexpr const char* WPK_REPO_URL_PREFIX {"packages.wazuh.com/"};
+    /// @brief The same for v5.0.0 and above, whose packages are published under production/.
+    constexpr const char* WPK_REPO_URL_PRODUCTION_PREFIX {"packages.wazuh.com/production/"};
     constexpr const char* WPK_REPO_URL_SUFFIX {".x/wpk/"};
 
     /**
@@ -98,8 +100,8 @@ namespace task_manager::upgrade
      * @brief Resolve the repository base URL, protocol included and slash-terminated.
      *
      * Precedence: the request's `wpk_repo`, then the module's `<wpk_repository>`, then a built-in
-     * default chosen by target version -- "packages.wazuh.com/wpk/" below v4.0.0 and
-     * "packages.wazuh.com/<major>.x/wpk/" at or above it.
+     * default chosen by target version -- "packages.wazuh.com/wpk/" below v4.0.0,
+     * "packages.wazuh.com/4.x/wpk/" for 4.x and "packages.wazuh.com/production/<major>.x/wpk/" from v5.0.0.
      *
      * A scheme is prepended only when the resolved value contains neither "http://" nor "https://",
      * so an operator who wrote a full URL keeps it -- including keeping https when `use_http` is set.
