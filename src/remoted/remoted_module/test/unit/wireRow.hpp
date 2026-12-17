@@ -481,6 +481,7 @@ namespace remoted::test::wire
             {
                 return std::nullopt;
             }
+            static const std::vector<std::string> kDays {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
             static const std::vector<std::string> kMonths {
                 "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
             std::tm tm {};
@@ -490,7 +491,19 @@ namespace remoted::test::wire
             tm.tm_hour = std::stoi(match[5]);
             tm.tm_min = std::stoi(match[6]);
             tm.tm_sec = std::stoi(match[7]);
-            return ::timegm(&tm);
+            const int weekday = static_cast<int>(std::find(kDays.begin(), kDays.end(), match[1].str()) - kDays.begin());
+            // timegm() normalizes out-of-range fields (31 Feb becomes 3 Mar): the date is valid only if
+            // every field survives the round trip, and its day of the week is the one the date falls on.
+            const std::tm given = tm;
+            const std::time_t seconds = ::timegm(&tm);
+            std::tm back {};
+            if (::gmtime_r(&seconds, &back) == nullptr || back.tm_year != given.tm_year ||
+                back.tm_mon != given.tm_mon || back.tm_mday != given.tm_mday || back.tm_hour != given.tm_hour ||
+                back.tm_min != given.tm_min || back.tm_sec != given.tm_sec || back.tm_wday != weekday)
+            {
+                return std::nullopt;
+            }
+            return seconds;
         }
 
         inline void compareJson(const nlohmann::json& actual,
@@ -689,16 +702,12 @@ namespace remoted::test::wire
                               std::string(toString(expected.persistence)))
                         << where << " field=persistence\n"
                         << observation.summary();
-                    const auto connection = observation.responses.front().wire.values("Connection");
+                    // The Connection field itself is the frozen row's, compared with every other header
+                    // by expectOneResponse() above.
                     if (expected.persistence == Persistence::Closes)
                     {
-                        EXPECT_EQ(connection, std::vector<std::string> {"close"}) << where << " field=Connection";
                         EXPECT_EQ(observation.endCause, profile.closeAfterResponse)
                             << where << " field=end-cause " << toString(observation.endCause);
-                    }
-                    else
-                    {
-                        EXPECT_EQ(connection, std::vector<std::string> {"keep-alive"}) << where << " field=Connection";
                     }
                 }
                 break;

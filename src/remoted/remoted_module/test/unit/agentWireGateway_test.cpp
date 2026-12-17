@@ -446,7 +446,9 @@ namespace
             m["G8.config"].inventory = {{"/config", "application/json", R"({"ordinal":1})"}};
             m["G8.stateful"].inventory = {{"/stateful", "application/octet-stream", R"({"ordinal":1})"}};
             m["G8.stateless"].wazuhDb = {"global select-agent-group 1"};
-            // /download: agent A's groups, already held since the /stateless row read them; no new read.
+            // /download: agent A's groups, already held since the /stateless row read them; no new read,
+            // and no request to any other service either.
+            m["G8.download"] = {};
             // /control notify, on a freshly started harness: agent A's groups looked up in wazuh-db
             // (nothing cached yet), then the agent's data to wazuh-db, its pending tasks from the task manager and
             // the feed offset from the vulnerability detector.
@@ -569,6 +571,22 @@ protected:
             };
         };
         runAndAssertCase(profile(), "G8", frozenRows(), record);
+
+        // Every recorded sub-row has an expectation and every expectation a recorded sub-row: a sub-row
+        // missing from the table would otherwise have its traffic go unchecked.
+        std::vector<std::string> recordedIds;
+        std::vector<std::string> expectedIds;
+        for (const auto& entry : recorded)
+        {
+            recordedIds.push_back(entry.first);
+        }
+        for (const auto& entry : expectedTraffic())
+        {
+            expectedIds.push_back(entry.first);
+        }
+        EXPECT_EQ(recordedIds, expectedIds)
+            << "[" << profile().name << "] G8 field=services: recorded sub-rows (" << joinedNames(recordedIds)
+            << ") vs expected traffic (" << joinedNames(expectedIds) << ")";
 
         for (const auto& [id, expected] : expectedTraffic())
         {

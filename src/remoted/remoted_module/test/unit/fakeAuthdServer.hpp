@@ -18,8 +18,9 @@
 // The answer is scripted per agent name: a grant (id, key and, optionally, a re-enrollment secret), an error
 // code with its text, or no answer at all. Each request is recorded with its `deadline_ms` and the wall clock
 // at which it was read; the requests of a name can be held until the test releases them. Every wait has a
-// deadline. A payload that is not an `add` request is recorded too, with the reason, and answered with an
-// error reply instead of a script's answer: the responder never throws.
+// deadline. A payload that is not an `add` request -- the only operation remoted's AuthdClient sends -- is
+// recorded too, with the reason, and answered with an error reply instead of a script's answer: the responder
+// never throws.
 
 #include "fakeUdsServer.hpp"
 
@@ -92,8 +93,8 @@ namespace remoted::test
         nlohmann::json arguments;
         std::optional<std::int64_t> deadlineMs; ///< `arguments.deadline_ms` when present.
         std::int64_t arrivalWallMs {0};         ///< Wall clock when it was read, ms since the Unix epoch.
-        /// Why the payload is not an `add` request (a JSON object with a string `function` and an object
-        /// `arguments` whose `name` and `ip` are strings); empty when it is. A malformed request is
+        /// Why the payload is not an `add` request (a JSON object whose `function` is the string "add" and
+        /// whose object `arguments` has string `name` and `ip`); empty when it is. A malformed request is
         /// answered with kMalformedRequestCode whatever the script says, and is never held.
         std::string malformed;
         /// Monotonic clock, taken on the connection's thread once the whole reply was written and the
@@ -106,6 +107,8 @@ namespace remoted::test
     public:
         /// The error code of the reply to a malformed request.
         static constexpr int kMalformedRequestCode {9999};
+        /// The only `function` a well-formed request carries: the enrollment AuthdClient sends for /enroll.
+        static constexpr const char* kAddFunction {"add"};
 
         explicit FakeAuthdServer(std::string socketPath)
             : m_server {std::make_unique<FakeUdsServer>(std::move(socketPath),
@@ -301,6 +304,10 @@ namespace remoted::test
                 if (const auto it = parsed.find("function"); it != parsed.end() && it->is_string())
                 {
                     record.function = it->get<std::string>();
+                    if (record.function != kAddFunction)
+                    {
+                        record.malformed = "`function` is \"" + record.function + "\", not \"" + kAddFunction + "\"";
+                    }
                 }
                 else
                 {

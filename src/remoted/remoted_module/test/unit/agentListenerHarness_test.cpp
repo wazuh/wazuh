@@ -23,11 +23,17 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -117,6 +123,79 @@ namespace
         request.ip = "any";
         request.arrivalMs = arrivalMs;
         return request;
+    }
+
+    /**
+     * @brief One exchange with a size-header socket, framed as AuthdClient frames it: `[uint32 size][payload]`
+     *        out, the same back. Every read and write has a 5 s deadline.
+     *
+     * @return The reply's payload, or nullopt when the exchange did not complete.
+     */
+    std::optional<std::string> sizeHeaderExchange(const std::string& socketPath, const std::string& payload)
+    {
+        const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+        if (fd < 0)
+        {
+            return std::nullopt;
+        }
+        struct CloseOnExit
+        {
+            int fd;
+            ~CloseOnExit()
+            {
+                ::close(fd);
+            }
+        } closeOnExit {fd};
+        const timeval deadline {5, 0};
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline));
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &deadline, sizeof(deadline));
+        sockaddr_un address {};
+        address.sun_family = AF_UNIX;
+        if (socketPath.size() >= sizeof(address.sun_path))
+        {
+            return std::nullopt;
+        }
+        std::memcpy(address.sun_path, socketPath.data(), socketPath.size());
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0)
+        {
+            return std::nullopt;
+        }
+        const auto size = static_cast<std::uint32_t>(payload.size());
+        std::string frame(reinterpret_cast<const char*>(&size), sizeof(size));
+        frame += payload;
+        for (std::size_t sent = 0; sent < frame.size();)
+        {
+            const auto n = ::send(fd, frame.data() + sent, frame.size() - sent, MSG_NOSIGNAL);
+            if (n <= 0)
+            {
+                return std::nullopt;
+            }
+            sent += static_cast<std::size_t>(n);
+        }
+        const auto readExactly = [fd](char* buffer, std::size_t length)
+        {
+            for (std::size_t got = 0; got < length;)
+            {
+                const auto n = ::recv(fd, buffer + got, length - got, 0);
+                if (n <= 0)
+                {
+                    return false;
+                }
+                got += static_cast<std::size_t>(n);
+            }
+            return true;
+        };
+        std::uint32_t replySize = 0;
+        if (!readExactly(reinterpret_cast<char*>(&replySize), sizeof(replySize)))
+        {
+            return std::nullopt;
+        }
+        std::string reply(replySize, '\0');
+        if (replySize > 0 && !readExactly(reply.data(), reply.size()))
+        {
+            return std::nullopt;
+        }
+        return reply;
     }
 
     /// The transport's own 404 for a path it has no route for: no Server and no Date (T1).
@@ -280,6 +359,43 @@ TEST_P(AgentWireHarnessTest, TheFakeAuthdAnswersByNameAndClosesAfterEachReply)
     EXPECT_EQ(authd.requests().size(), 4U);
     client.stop();
     shortClient.stop();
+}
+
+TEST_P(AgentWireHarnessTest, TheFakeAuthdRefusesEveryFunctionButAdd)
+{
+    const auto socketPath = makeUniqueSocketPath("harness_authd_function");
+    FakeAuthdServer authd {socketPath};
+    const nlohmann::json arguments {{"name", "function-agent"}, {"ip", "any"}};
+
+    // Anything but the operation /enroll sends is malformed, spelling variants included.
+    const std::vector<std::string> refused {"remove", "ADD", "add ", ""};
+    for (const auto& function : refused)
+    {
+        const auto reply =
+            sizeHeaderExchange(socketPath, nlohmann::json {{"function", function}, {"arguments", arguments}}.dump());
+        ASSERT_TRUE(reply.has_value()) << "function='" << function << "'";
+        const auto parsed = nlohmann::json::parse(*reply, nullptr, /*allow_exceptions=*/false);
+        ASSERT_TRUE(parsed.is_object()) << *reply;
+        EXPECT_EQ(parsed.value("error", 0), FakeAuthdServer::kMalformedRequestCode)
+            << "function='" << function << "' reply " << *reply;
+    }
+    const auto added =
+        sizeHeaderExchange(socketPath, nlohmann::json {{"function", "add"}, {"arguments", arguments}}.dump());
+    ASSERT_TRUE(added.has_value());
+    const auto grant = nlohmann::json::parse(*added, nullptr, /*allow_exceptions=*/false);
+    ASSERT_TRUE(grant.is_object()) << *added;
+    EXPECT_EQ(grant.value("error", -1), 0) << *added;
+
+    EXPECT_EQ(authd.malformedRequests(), refused.size());
+    const auto requests = authd.requests();
+    ASSERT_EQ(requests.size(), refused.size() + 1);
+    for (std::size_t i = 0; i < refused.size(); ++i)
+    {
+        EXPECT_EQ(requests[i].function, refused[i]);
+        EXPECT_FALSE(requests[i].malformed.empty()) << "function='" << refused[i] << "' was not marked malformed";
+    }
+    EXPECT_EQ(requests.back().function, "add");
+    EXPECT_TRUE(requests.back().malformed.empty()) << requests.back().malformed;
 }
 
 TEST_P(AgentWireHarnessTest, TheFakeServiceEmitsTheScriptedHeaders)

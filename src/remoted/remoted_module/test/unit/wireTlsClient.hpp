@@ -21,8 +21,10 @@
 //  - A deadline per operation that does NOT close the socket: a read that times out stays pending and
 //    the next call continues it, so a test can observe a window of silence and then keep reading the
 //    same connection.
-//  - Responses delimited by their own framing (Content-Length, chunked, or until the close), so two
-//    responses that arrive back to back are never merged and the TLS buffer survives between them.
+//  - Responses delimited by their own framing (Content-Length, chunked, or until a clean TLS close), so
+//    two responses that arrive back to back are never merged and the TLS buffer survives between them.
+//    A body without a length ends only at the peer's close_notify: cut by a reset, a truncation, an
+//    alert or a local abort, it is incomplete.
 //
 // Single-threaded by construction: every operation drives the client's own io_context from the
 // calling thread, so nothing here needs a lock.
@@ -41,13 +43,17 @@
 #include <openssl/ssl.h>
 
 #include <poll.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -316,10 +322,12 @@ namespace remoted::test::wire
         /**
          * @brief Parses one response at the start of @p data.
          *
-         * @param ended The transport has ended: an until-close body is complete at the end of the data.
+         * @param closedCleanly The peer ended the transport with close_notify: an until-close body is
+         *        complete at the end of the data. Any other end leaves it incomplete (NeedMore).
          * @param consumed Set to the response's length when Complete.
          */
-        inline ParseStatus parseResponse(std::string_view data, bool ended, WireResponse& out, std::size_t& consumed)
+        inline ParseStatus
+        parseResponse(std::string_view data, bool closedCleanly, WireResponse& out, std::size_t& consumed)
         {
             const auto headEnd = data.find("\r\n\r\n");
             if (headEnd == std::string_view::npos)
@@ -448,7 +456,7 @@ namespace remoted::test::wire
             else
             {
                 out.framing = Framing::UntilClose;
-                if (!ended)
+                if (!closedCleanly)
                 {
                     return ParseStatus::NeedMore;
                 }
@@ -479,6 +487,60 @@ namespace remoted::test::wire
         {
             return ec == asio::error::connection_reset || ec == asio::error::broken_pipe;
         }
+
+        /**
+         * @brief While it lives, a write on the calling thread to a peer that is gone fails with EPIPE
+         *        instead of raising SIGPIPE.
+         *
+         * SIGPIPE is blocked for this thread only (other threads keep their own mask); a SIGPIPE the
+         * thread raised meanwhile is consumed before the previous mask is restored. One that was
+         * already pending on entry is left alone.
+         */
+        class SigpipeSuppressor
+        {
+        public:
+            SigpipeSuppressor()
+            {
+                sigemptyset(&m_pipe);
+                sigaddset(&m_pipe, SIGPIPE);
+                sigset_t pending;
+                sigemptyset(&pending);
+                m_wasPending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
+                m_blocked = pthread_sigmask(SIG_BLOCK, &m_pipe, &m_previous) == 0;
+            }
+
+            ~SigpipeSuppressor()
+            {
+                if (!m_blocked)
+                {
+                    return;
+                }
+                const int savedErrno = errno;
+                if (!m_wasPending)
+                {
+                    sigset_t pending;
+                    sigemptyset(&pending);
+                    if (sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1)
+                    {
+                        const timespec zero {0, 0};
+                        while (sigtimedwait(&m_pipe, nullptr, &zero) == -1 && errno == EINTR)
+                        {
+                        }
+                    }
+                }
+                pthread_sigmask(SIG_SETMASK, &m_previous, nullptr);
+                errno = savedErrno;
+            }
+
+            SigpipeSuppressor(const SigpipeSuppressor&) = delete;
+            SigpipeSuppressor& operator=(const SigpipeSuppressor&) = delete;
+
+        private:
+            sigset_t m_pipe {};
+            sigset_t m_previous {};
+            bool m_wasPending {false};
+            bool m_blocked {false};
+        };
     } // namespace detail
 
     class WireTlsClient
@@ -755,7 +817,9 @@ namespace remoted::test::wire
         /**
          * @brief Reads the next whole response, delimited by its framing.
          *
-         * Bytes after it stay buffered for the next call. A timeout leaves the read pending.
+         * Bytes after it stay buffered for the next call. A timeout leaves the read pending. A body
+         * without a length is complete only once the peer's close_notify ended the transport; any other
+         * end makes it Incomplete.
          */
         ReadOutcome readResponse(Millis timeout = Millis {5000})
         {
@@ -766,7 +830,7 @@ namespace remoted::test::wire
                 WireResponse response;
                 std::size_t consumed = 0;
                 const std::string_view pending {m_rx.data() + m_consumed, m_rx.size() - m_consumed};
-                const auto parsed = detail::parseResponse(pending, m_readEnded, response, consumed);
+                const auto parsed = detail::parseResponse(pending, endedByCloseNotify(), response, consumed);
                 if (parsed == detail::ParseStatus::Complete)
                 {
                     response.completedAt = m_lastByteAt;
@@ -1009,10 +1073,19 @@ namespace remoted::test::wire
             return context;
         }
 
+        /// The read side ended with the peer's close_notify (asio reports it as eof on the TLS stream).
+        bool endedByCloseNotify() const
+        {
+            return m_readEnded && m_read.error == asio::error::eof;
+        }
+
         /// The sending half of the TLS shutdown, written synchronously to the socket. Sets
         /// m_closeNotifyFailure unless the whole close_notify record was accepted by the kernel.
+        /// A peer that is already gone makes the write fail with EPIPE, never raise SIGPIPE.
         void sendCloseNotify(SteadyClock::time_point deadline)
         {
+            // The socket BIO writes with write(2), which has no MSG_NOSIGNAL.
+            const detail::SigpipeSuppressor noSigpipe;
             SSL* ssl = m_stream.native_handle();
             const int fd = m_stream.lowest_layer().native_handle();
             // The stream's own write BIO only reaches the socket through asio's pending operations;

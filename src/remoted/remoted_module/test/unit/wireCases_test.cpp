@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <ctime>
 #include <map>
 #include <set>
 #include <string>
@@ -395,4 +396,25 @@ TEST(WireCasesTest, TheZstdFramesDeclareTheirWindowAndSize)
     auto claimsSize = undeclared;
     claimsSize.expectedContentSize = 4096;
     EXPECT_FALSE(checkFrame(claimsSize, makeFrame(undeclared)).ok);
+}
+
+TEST(WireCasesTest, TheImfFixdateParserRejectsWhatDoesNotRoundTrip)
+{
+    // A real date, with the day of the week it falls on.
+    const auto valid = detail::parseImfFixdate("Thu, 17 Dec 2026 10:20:30 GMT");
+    ASSERT_TRUE(valid.has_value());
+    EXPECT_EQ(*valid, static_cast<std::time_t>(1797502830));
+    EXPECT_TRUE(detail::parseImfFixdate("Sun, 06 Nov 1994 08:49:37 GMT").has_value());
+    EXPECT_TRUE(detail::parseImfFixdate("Thu, 29 Feb 2024 23:59:59 GMT").has_value());
+
+    // The wrong day of the week for an otherwise valid date.
+    EXPECT_FALSE(detail::parseImfFixdate("Mon, 17 Dec 2026 10:20:30 GMT").has_value());
+    // Fields timegm() would normalize into another date.
+    EXPECT_FALSE(detail::parseImfFixdate("Wed, 31 Feb 2026 10:20:30 GMT").has_value());
+    EXPECT_FALSE(detail::parseImfFixdate("Thu, 17 Dec 2026 25:00:00 GMT").has_value());
+    EXPECT_FALSE(detail::parseImfFixdate("Thu, 17 Dec 2026 10:60:00 GMT").has_value());
+    EXPECT_FALSE(detail::parseImfFixdate("Thu, 00 Dec 2026 10:20:30 GMT").has_value());
+    EXPECT_FALSE(detail::parseImfFixdate("Thu, 29 Feb 2025 10:20:30 GMT").has_value());
+    // Not the format at all.
+    EXPECT_FALSE(detail::parseImfFixdate("Thu, 17 Dec 2026 10:20:30 UTC").has_value());
 }

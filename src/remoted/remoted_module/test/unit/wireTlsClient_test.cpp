@@ -21,10 +21,17 @@
 #include <asio/ssl.hpp>
 #include <asio/write.hpp>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -247,6 +254,36 @@ namespace
         asio::error_code m_handshakeError;
         std::thread m_thread;
     };
+
+    /// The descriptor of this process's TCP socket connected to 127.0.0.1:@p port, or -1.
+    int connectedSocketTo(std::uint16_t port)
+    {
+        for (int fd = 0; fd < 4096; ++fd)
+        {
+            sockaddr_in peer {};
+            socklen_t length = sizeof(peer);
+            if (::getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &length) == 0 && peer.sin_family == AF_INET &&
+                ntohs(peer.sin_port) == port && ntohl(peer.sin_addr.s_addr) == INADDR_LOOPBACK)
+            {
+                return fd;
+            }
+        }
+        return -1;
+    }
+
+    bool sigpipeIsPending()
+    {
+        sigset_t pending;
+        sigemptyset(&pending);
+        return ::sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE) == 1;
+    }
+
+    bool sigpipeIsBlocked()
+    {
+        sigset_t current;
+        sigemptyset(&current);
+        return ::pthread_sigmask(SIG_BLOCK, nullptr, &current) == 0 && sigismember(&current, SIGPIPE) == 1;
+    }
 
     void requireTls13(asio::ssl::context& context)
     {
@@ -534,4 +571,119 @@ TEST_F(WireTlsClientTest, ReportsAnAlertAfterTheHandshake)
     EXPECT_EQ(client.endCause(), EndCause::AlertAfterHandshake) << client.readSide().describe();
     EXPECT_EQ(client.alertOperation(), Operation::Read);
     EXPECT_EQ(client.readSide().alert, TLS13_AD_CERTIFICATE_REQUIRED) << client.readSide().describe();
+}
+
+TEST_F(WireTlsClientTest, AnUntilCloseBodyIsCompleteOnlyAfterCloseNotify)
+{
+    const std::string head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+
+    // Ended by close_notify: the body runs to the end of the data.
+    {
+        MiniTlsServer server {{},
+                              [&](Stream& stream)
+                              {
+                                  readHeads(stream);
+                                  writeAll(stream, head + "whole body");
+                                  asio::error_code ignored;
+                                  stream.shutdown(ignored);
+                              }};
+        ASSERT_NE(server.port(), 0);
+        WireTlsClient client {server.port()};
+        ASSERT_TRUE(client.connect());
+        ASSERT_TRUE(client.write(kRequest));
+        const auto outcome = client.readResponse(Millis {5000});
+        ASSERT_EQ(outcome.status, ReadStatus::Complete) << toString(outcome.status);
+        EXPECT_EQ(outcome.response->framing, Framing::UntilClose);
+        EXPECT_EQ(outcome.response->body, "whole body");
+        EXPECT_EQ(outcome.response->raw, head + "whole body");
+        EXPECT_EQ(client.endCause(), EndCause::CloseNotify) << client.readSide().describe();
+    }
+
+    // Cut by a reset after part of the body: never a whole response.
+    {
+        MiniTlsServer server {{},
+                              [&](Stream& stream)
+                              {
+                                  readHeads(stream);
+                                  writeAll(stream, head + "partial");
+                                  // The reset only once the client says it holds those bytes.
+                                  char ack[16];
+                                  asio::error_code ec;
+                                  stream.read_some(asio::buffer(ack), ec);
+                                  server.closeSocket(stream, /*reset=*/true);
+                              }};
+        ASSERT_NE(server.port(), 0);
+        WireTlsClient client {server.port()};
+        ASSERT_TRUE(client.connect());
+        ASSERT_TRUE(client.write(kRequest));
+        const auto waiting = client.readResponse(Millis {500});
+        ASSERT_EQ(waiting.status, ReadStatus::Timeout) << toString(waiting.status);
+        ASSERT_EQ(waiting.partial, head + "partial");
+        ASSERT_TRUE(client.write("ack"));
+        const auto outcome = client.readResponse(Millis {5000});
+        EXPECT_EQ(outcome.status, ReadStatus::Incomplete) << toString(outcome.status);
+        EXPECT_FALSE(outcome.response.has_value()) << "a body cut by a reset was read as a whole response";
+        EXPECT_EQ(outcome.partial, head + "partial");
+        EXPECT_EQ(client.endCause(), EndCause::Reset) << client.readSide().describe();
+    }
+
+    // Cut by a TCP FIN without close_notify: incomplete as well.
+    {
+        MiniTlsServer server {{},
+                              [&](Stream& stream)
+                              {
+                                  readHeads(stream);
+                                  writeAll(stream, head + "partial");
+                                  server.closeSocket(stream);
+                              }};
+        ASSERT_NE(server.port(), 0);
+        WireTlsClient client {server.port()};
+        ASSERT_TRUE(client.connect());
+        ASSERT_TRUE(client.write(kRequest));
+        const auto outcome = client.readResponse(Millis {5000});
+        EXPECT_EQ(outcome.status, ReadStatus::Incomplete) << toString(outcome.status);
+        EXPECT_EQ(outcome.partial, head + "partial");
+        EXPECT_EQ(client.endCause(), EndCause::Truncated) << client.readSide().describe();
+    }
+}
+
+TEST_F(WireTlsClientTest, CloseCleanAfterAPeerResetFailsWithoutSigpipe)
+{
+    Signal closed;
+    MiniTlsServer server {{},
+                          [&](Stream& stream)
+                          {
+                              server.release.wait(Millis {10000});
+                              server.closeSocket(stream, /*reset=*/true);
+                              closed.set();
+                          }};
+    ASSERT_NE(server.port(), 0);
+    ASSERT_FALSE(sigpipeIsPending());
+    ASSERT_FALSE(sigpipeIsBlocked());
+
+    WireTlsClient client {server.port()};
+    ASSERT_TRUE(client.connect());
+    const int fd = connectedSocketTo(server.port());
+    ASSERT_GE(fd, 0) << "the client's socket was not found";
+
+    // The client's io_context does not run from here on: nothing of the client sees the reset before
+    // closeClean() does.
+    server.release.set();
+    ASSERT_TRUE(closed.wait(Millis {5000}));
+    pollfd reset {fd, POLLIN, 0};
+    ASSERT_EQ(::poll(&reset, 1, 5000), 1);
+    // Collect the reset's error, as a read that ran first would have: the socket is then shut in both
+    // directions with no error left, so the next write fails with EPIPE -- the case that raises SIGPIPE.
+    int error = 0;
+    socklen_t length = sizeof(error);
+    ASSERT_EQ(::getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length), 0);
+    ASSERT_EQ(error, ECONNRESET);
+
+    // Reaching the next line is the point: the close_notify write did not kill the process.
+    EXPECT_FALSE(client.closeClean(Millis {1000}));
+    EXPECT_FALSE(client.closeNotifyFailure().empty());
+    EXPECT_NE(client.closeNotifyFailure().find("SSL_shutdown failed"), std::string::npos)
+        << client.closeNotifyFailure();
+    EXPECT_FALSE(sigpipeIsPending()) << "a SIGPIPE was left pending";
+    EXPECT_FALSE(sigpipeIsBlocked()) << "the thread's signal mask was not restored";
 }
