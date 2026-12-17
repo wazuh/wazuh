@@ -80,6 +80,7 @@
 | [#41681](https://github.com/wazuh/wazuh/issues/41681) | Fixed FIM logging `Failed to update sync flag ... received callback type: 5` as a warning when the agent stops while a realtime or who-data event is updating its sync flag. The update skipped because the FIM database is stopping is now logged at debug level. |
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
+| [#42717](https://github.com/wazuh/wazuh/pull/42717) | Fixed SCA checks that failed compliant hosts, passed non-compliant ones or were never evaluated in 27 policies: the GRUB 2 paths of the Amazon Linux 2023, Amazon Linux 2 and CentOS 8, 9 and 10 bootloader checks, a missing `r:` prefix in the AlmaLinux and CentOS crypto policy check, the spacing around ` -> ` and ` && `, the IIS request filtering limits, the MaxSessions and umask comparisons of the Oracle Linux 9 and 10 and RHEL 6 policies, regular expressions that never matched or did not compile, backslashes lost inside `sh -c` commands, the Ubuntu 26.04 drop-in globs, the Amazon Linux 2023 LogLevel and faillock checks, and the Amazon Linux 2023 SSH checks, which now accept settings in `/etc/ssh/sshd_config.d`. |
 
 ## Prior versions
 
