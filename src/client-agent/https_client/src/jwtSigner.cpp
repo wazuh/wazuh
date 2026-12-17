@@ -10,14 +10,34 @@
 
 #include "jwtSigner.hpp"
 
+#include "jwt/base64Url.hpp"
 #include "jwt/canonicalAgentId.hpp"
 #include "jwt/jwtRequestTokenSigner.hpp"
 #include "jwt/secureBytes.hpp"
 
+#include <openssl/rand.h>
+
+#include <array>
 #include <chrono>
+
+namespace
+{
+    std::string newInstanceHeader()
+    {
+        std::array<unsigned char, 8> bytes {};
+
+        if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) != 1)
+        {
+            return {};
+        }
+
+        return "agent-instance: " + jwt_profile::v1::base64UrlEncode(bytes.data(), bytes.size());
+    }
+} // namespace
 
 JwtSigner::JwtSigner(std::string agentId, const IKeyProvider& keyProvider)
     : m_agentId(std::move(agentId))
+    , m_instanceHeader(newInstanceHeader())
     , m_keyProvider(keyProvider)
 {
 }
@@ -65,5 +85,6 @@ std::optional<SignedHeaders> JwtSigner::sign(std::time_t timestamp) const
     SignedHeaders headers;
     headers.protocolVersion = "protocol-version: 1";
     headers.authorization = "Authorization: Bearer " + *token;
+    headers.instance = m_instanceHeader;
     return headers;
 }

@@ -26,6 +26,7 @@ remoted_module/
 │   │   ├── credentialRejection.hpp     # isCredentialRejection(): which AuthErrors the throttled
 │   │   │                               #   credential-rejection WARN counts (see Diagnostics)
 │   │   ├── iAgentKeystore.hpp          # key-lookup interface
+│   │   ├── agentInstances.hpp          # agent-instance header: per-agent table, detection rule, line budget
 │   │   ├── keystore.hpp/.cpp           # client.keys reader + hot-reload watcher
 │   │   ├── addressRule.hpp/.cpp        # the client.keys ip column as an address rule
 │   │   ├── passwordKeySource.hpp/.cpp  # /etc/wazuh-manager/authd.pass -> HKDF key of the shared-key wazuh-enroll+jwt, see Agent enrollment below
@@ -2496,10 +2497,21 @@ sets, HS256, time rules, identity — is verified by the shared `JwtRequestToken
 `shared_modules/utils/jwt/` (header-only over jwt-cpp's base64url, rapidjson SAX for a strict
 pre-parse and OpenSSL's `EVP_Q_mac`; the same library the agent signs with and the fake managers
 of the agent's tests verify with). `AuthMiddleware::authenticate(protocolVersion, authorization,
-peerAddress, now)` is a single call: `protocol-version` first, `Bearer` scheme (matched
+peerAddress, now, agentInstance)` is a single call: `protocol-version` first, `Bearer` scheme (matched
 case-insensitively, RFC 7235 §2.1), `peekKid()` to
 resolve the CANDIDATE key from the keystore (and the registered-address verdict in the same pass),
-then the verifier, then `AuthError`. Nothing from the token is trusted before its signature except
+then the verifier, then `AuthError`. The `agent-instance` request header (8 random bytes drawn
+by the agent process at start, sent by 5.0.1 and later agents; `AuthGateway` hands it over, and the
+argument is required so that no caller records a request as one without the header by omission) is
+then recorded with `IAgentKeystore::recordInstance()`: `Keystore` keeps the last eight values per agent
+next to its key (`auth/agentInstances.hpp`, state kept across a `client.keys` reload unless the key
+changes) and answers true on the fifth return of an earlier value inside 300 s, the pattern of two
+running agents that sign with one key, at most once every 300 s per agent id. The middleware then logs
+a WARNING and still serves the request; `takeReportSlot()` bounds those lines to 50 agent ids per
+300 s over all agents and counts the rest. A request without a usable header (a 5.0.0 agent, a tool)
+is recorded as one fixed "no instance" value, so an agent id used with and without the header is
+reported as well. Cases that are missed or reported without a duplicate:
+`docs/ref/modules/remoted/https-events-api.md`, "One key on more than one endpoint". Nothing from the token is trusted before its signature except
 the bounded `kid` used for the lookup, and the algorithm is fixed to HS256 — never read from the
 token. The JSON pre-parse (`StrictJsonObject`) is ASCII-only and length-bounded (rapidjson
 `MemoryStream`, not a NUL-terminated `StringStream`): the profile text never needs anything else, and
@@ -2510,7 +2522,7 @@ Metrics: every client-visible rejection is counted with its pre-collapse cause a
 and the keystore's health as the `remoted.auth.keystore.*` pulls — see the
 [Metrics catalog](#metrics-catalog). `authTypes.hpp` holds the shared contract
 (`AuthenticatedRequest`/`Payload`/`AuthError`/`toAuthError`/`publicErrorFor`/`AuthConfig`) and
-`iAgentKeystore.hpp` the key-lookup interface; `authMiddleware`, `keystore`, `addressRule` are the
+`iAgentKeystore.hpp` the key-lookup interface; `authMiddleware`, `keystore`, `addressRule`, `agentInstances` are the
 implementation. It knows nothing about RESTinio or sockets -- the `AuthGateway` (in `endpoints/`)
 is the only adapter between it and our transport. The token does **not** cover the body: the
 middleware authenticates from the headers alone, the gateway applies the wire-body cap and the

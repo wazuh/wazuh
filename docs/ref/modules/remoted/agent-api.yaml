@@ -255,6 +255,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Accepts a batch of events using the Wazuh H/E wire protocol.
@@ -443,6 +444,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Carries the agent's lifecycle messages and is the channel the manager answers with pending
@@ -655,6 +657,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Carries one whole inventory synchronization session as a FlatBuffer `Message{FullSession}`.
@@ -753,6 +756,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
         - $ref: "#/components/parameters/AcceptEncoding"
       description: |
@@ -923,6 +927,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Receives the aggregated statistics document an agent reports for all of its modules, and
@@ -987,6 +992,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Same pipeline as `POST /stats`, for the agent's configuration document; indexed into
@@ -1047,6 +1053,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         The agent asks for a re-scan once it notices, via `vd_feed_offset` in a `/control` notify
@@ -1561,6 +1568,22 @@ components:
         type: string
         enum: ["1"]
       example: "1"
+
+    AgentInstance:
+      name: agent-instance
+      in: header
+      required: false
+      description: |
+        Sent by agents of 5.0.1 or later: 8 random bytes drawn when the agent process starts, as the
+        11 characters of their canonical unpadded base64url encoding (the last character carries four
+        bits, so it is one of `AEIMQUYcgkosw048`), the same in every request of that process. remoted
+        uses it to report an agent key used by more than one running agent. It is not a credential: a
+        request whose value is missing, does not match the pattern or is all zero bits is served as a
+        request without the header.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]$"
+      example: "q83vEjRWeJA"
 
     ContentEncoding:
       name: Content-Encoding
