@@ -313,36 +313,40 @@ static void apply_monitored_dirs()
  * unknown -- the kernel could not read the task's nsproxy
  * (`get_mnt_ns_inum` in rt_file.bpf.c), or `/proc` is not available here --
  * and such an event is kept, so an unreadable namespace costs a check rather
- * than creating a FIM blind spot. The failure to read our own is reported
- * once, since it disables the check for the whole run.
+ * than creating a FIM blind spot. The failure to read our own disables the
+ * check for the whole run, and is reported once because the lookup is
+ * cached.
  *
  * Resolved on first use rather than at startup so the unit tests, which
  * drive the callbacks directly, exercise the same path production does. */
-static unsigned int agent_mnt_ns()
+unsigned int read_mnt_ns(const char* path)
 {
-    static const unsigned int ns = []() -> unsigned int
+    struct stat st = {};
+
+    if (stat(path, &st) != 0)
     {
-        struct stat st = {};
-
-        if (stat("/proc/self/ns/mnt", &st) != 0)
+        if (auto logFn = fimebpf::instance().m_loggingFunction)
         {
-            if (auto logFn = fimebpf::instance().m_loggingFunction)
-            {
-                logFn(LOG_WARNING, FIM_WARN_EBPF_NO_MNT_NS);
-            }
-
-            return 0U;
+            logFn(LOG_WARNING, FIM_WARN_EBPF_NO_MNT_NS);
         }
 
-        return static_cast<unsigned int>(st.st_ino);
-    }();
+        return 0U;
+    }
 
+    return static_cast<unsigned int>(st.st_ino);
+}
+
+static unsigned int agent_mnt_ns()
+{
+    /* The cache is what makes the warning above a once-per-run line: the
+     * lookup itself runs exactly once, however many events arrive. */
+    static const unsigned int ns = read_mnt_ns("/proc/self/ns/mnt");
     return ns;
 }
 
 /* Pure, so both the drop rule and its three-way fail-open can be exercised
  * without a live /proc. */
-static bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_ns)
+bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_ns)
 {
     return own_mnt_ns != 0U && event_mnt_ns != 0U && event_mnt_ns != own_mnt_ns;
 }

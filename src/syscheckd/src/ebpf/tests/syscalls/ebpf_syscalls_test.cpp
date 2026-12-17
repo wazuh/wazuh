@@ -467,6 +467,32 @@ int main(int argc, char** argv)
             errors.emplace_back("a write in another mount namespace was reported as a host event");
         }
 
+        /* The check above passes if nothing is reported, which a directory
+         * filter that had stopped emitting this path entirely would also
+         * satisfy. So prove the other half: the same write, at the same path,
+         * from this namespace, must still be reported. Without this an
+         * unrelated change could hollow the namespace check out and leave it
+         * green. */
+        if (decoy_ran)
+        {
+            fs::remove(decoy);
+            const auto host_pid =
+                run_in_child(dir, [&]() { return close(open(decoy.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0; });
+
+            if (!host_pid)
+            {
+                errors.emplace_back("could not write the decoy path from this mount namespace");
+            }
+            else if (!wait_event(*host_pid, decoy.native()))
+            {
+                errors.emplace_back("the decoy path is not reported even from this mount namespace, so the "
+                                    "namespace check above proves nothing");
+            }
+
+            fs::remove(decoy);
+            checks++;
+        }
+
         checks += 2 + static_cast<int>(decoy_ran);
         failures += static_cast<int>(errors.size());
         for (const auto& error : errors)

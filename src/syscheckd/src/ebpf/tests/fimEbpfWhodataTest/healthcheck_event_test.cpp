@@ -556,3 +556,44 @@ TEST_F(HealthcheckEventTest, ForeignMountNamespaceCannotSatisfyOrClaimTheProbe)
     healthcheck_event(&done, &expected);
     EXPECT_TRUE(event_received);
 }
+
+
+/* The three-way rule, straight from the predicate: only two namespaces that
+ * are both known and different mean "not ours". Driving this through
+ * handle_event cannot reach the own==0 arm, because the agent's own id is
+ * read once from a live /proc and cached. */
+TEST_F(HealthcheckEventTest, OnlyTwoKnownAndDifferentNamespacesAreForeign)
+{
+    EXPECT_TRUE(is_foreign_mount_namespace(4026531841U, 4026531840U));
+
+    EXPECT_FALSE(is_foreign_mount_namespace(4026531840U, 4026531840U)) << "our own namespace was called foreign";
+
+    /* Fail open on either side being unknown: a namespace nobody could read
+     * must cost a check, never create a blind spot. */
+    EXPECT_FALSE(is_foreign_mount_namespace(0U, 4026531840U)) << "an unreadable event namespace was dropped";
+    EXPECT_FALSE(is_foreign_mount_namespace(4026531841U, 0U)) << "events were dropped with our own namespace unknown";
+    EXPECT_FALSE(is_foreign_mount_namespace(0U, 0U));
+}
+
+/* The fail-open arm above is only reachable in production when this lookup
+ * fails, which is also the only thing that emits 6994. */
+TEST_F(HealthcheckEventTest, UnreadableNamespaceReadsAsZeroAndWarns)
+{
+    static int warnings;
+    warnings = 0;
+    fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_WARNING && strstr(message, "mount namespace"))
+        {
+            ++warnings;
+        }
+    };
+
+    EXPECT_EQ(read_mnt_ns("/proc/self/ns/there-is-no-such-namespace"), 0U);
+    EXPECT_EQ(warnings, 1) << "an unreadable mount namespace was not reported";
+
+    /* And the real one reads as a usable id, so the zero above means the
+     * failure and not the lookup being broken outright. */
+    EXPECT_NE(read_mnt_ns("/proc/self/ns/mnt"), 0U);
+    EXPECT_EQ(warnings, 1) << "a successful read reported a failure";
+}
