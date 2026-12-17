@@ -881,6 +881,30 @@ def getLabelTests(buildDir, label):
         return None
 
 
+def linksAsanRuntime(binary):
+    """
+    Tell whether a test binary loads the AddressSanitizer runtime, which
+    valgrind cannot run.
+
+    Args:
+        - binary(str): Path of the test executable.
+
+    Returns:
+        - bool: True when ldd lists libasan among its libraries.
+
+    Raises:
+        - None
+    """
+    try:
+        out = subprocess.run(["ldd", binary],
+                             stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE,
+                             check=False)
+    except OSError:
+        return False
+    return "libasan" in out.stdout.decode("utf-8", "replace")
+
+
 def runValgrind(moduleName):
     """
     Run every test of the module's CTest label under valgrind, to check
@@ -928,6 +952,11 @@ def runValgrind(moduleName):
         if test["disabled"]:
             utils.printInfo(msg="[{} : SKIPPED - disabled in CTest]".format(test["name"]))
             continue
+        # A test that links the sanitizer runtime whatever the build flags
+        # cannot start under valgrind; runTests still runs it.
+        if linksAsanRuntime(test["command"][0]):
+            utils.printInfo(msg="[{} : SKIPPED - links the ASan runtime]".format(test["name"]))
+            continue
         env = dict(os.environ)
         env.update(entry.split("=", 1) for entry in test["environment"] if "=" in entry)
         try:
@@ -956,7 +985,7 @@ def runValgrind(moduleName):
 
     if not checked:
         utils.printFail(msg="[Memory leak check: FAILED]")
-        raise ValueError("Error Running valgrind: every test of label '{}' is disabled in CTest".format(moduleLabel))
+        raise ValueError("Error Running valgrind: every test of label '{}' is disabled in CTest or links the ASan runtime".format(moduleLabel))
     if failed:
         utils.printFail(msg="[Memory leak check: FAILED]")
         errorString = "Error Running valgrind: {} of {} tests of label '{}' failed: {}".format(
