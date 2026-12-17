@@ -109,7 +109,15 @@ that check. That is why step 2 must run before step 4: a worker can only pull fr
 chains to a CA the worker's bundle already holds. On success it prints `installed N certificate(s) from
 <url>; published generation G`, or `already at generation G; nothing to do`; it refuses a generation
 behind its own (see [the monotonicity limit](#2-the-monotonicity-limit)) and a master bundle that is not
-vouched for (`generation 0`; run `stamp` on the master first). Run on a node whose `cluster.node_type` is
+vouched for (`generation 0`; run `stamp` on the master first). Before it answers `nothing to do` it
+runs the checks of `check` on the local bundle: when they fail — the worker's own certificate was
+reissued under a CA the bundle does not carry, for example — it prints the `check` line, says the
+bundle `does not pass 'check'` and exits 1. When the worker's bundle does not verify the master's
+certificate it exits 2 with `this node's bundle (<path>) does not verify the certificate the master
+presents`: either `--master` does not name the master by a name its certificate carries, or that
+certificate was reissued under the new CA before this worker pulled the bundle carrying it (whether or
+not the old CA is still there). In the second case copy the master's bundle over the worker's by hand
+and run `check`. Run on a node whose `cluster.node_type` is
 not `worker`, it exits 2 and writes nothing.
 
 `--master` is trusted to name the master: the tool installs what the node behind that address serves,

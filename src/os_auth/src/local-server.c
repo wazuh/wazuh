@@ -378,7 +378,7 @@ static void service_local_client(int peer) {
     os_calloc(OS_MAXSTR + 1, sizeof(char), buffer);
     switch (length = OS_RecvSecureTCP(peer, buffer,OS_MAXSTR), length) {
     case OS_SOCKTERR:
-        merror("OS_RecvSecureTCP(): response size is bigger than expected");
+        mwarn("Request on the local socket discarded: it is larger than the limit (%d bytes).", OS_MAXSTR);
         break;
 
     case -1:

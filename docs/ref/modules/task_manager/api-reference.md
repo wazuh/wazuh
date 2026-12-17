@@ -154,7 +154,7 @@ answers `400` `parsing_error` `<field> must be an integer within range`.
 
 Answers `200` `{"result": "created"|"coalesced"|"collided", "task_id": "<id>"}`, or `503` with
 `"result": "queue_full"`. `collided` means a row with that `task_id` already exists and nothing was
-written. On `coalesced` the `task_id` is the **surviving** row's, not the requested one — returning the
+written; a repeated `task_id` answers `collided` also while its type is at its admission bound. On `coalesced` the `task_id` is the **surviving** row's, not the requested one — returning the
 requested one would hand the caller an id with no row behind it. A `created` row is handed to the
 executor immediately — there is no poll interval.
 
@@ -244,7 +244,7 @@ without an `agent`. The per-agent codes:
 | 9 | 1819 | `Direct upgrade to v5.0.0 is not supported. Please upgrade to v4.14.x first` |
 | 10 | 1820 | `Current agent version is greater or equal` |
 | 11 | 1821 | `Upgrading an agent to a version higher than the manager requires the force flag` |
-| 12 | 1822 | `The repository is not reachable` — also when the batch runs out of `upgrade_batch_deadline` |
+| 12 | 1822 | `The repository is not reachable` — also when the batch runs out of `upgrade_batch_deadline`. A failed request to the repository is logged at WARNING, at most once a minute per kind of request (`versions` file, WPK download): `Request to the WPK repository failed for '<url>': <HTTP status or transport error>.`; so is a `versions` file that holds no usable line (`The WPK repository answered for '<url>' but the file holds no usable version line.`). An expired batch deadline is not logged |
 | 13 | 1823 | `The version of the WPK does not exist in the repository` |
 | 14 | 1824 | `The WPK file does not exist` |
 | 15 | 1825 | `The WPK sha1 of the file is not valid` |
