@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 ## [v4.14.14]
 
+### Manager
+
+#### Fixed
+
+- Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42698](https://github.com/wazuh/wazuh/pull/42698))
+
 ### Agent
 
 #### Fixed

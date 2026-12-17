@@ -114,9 +114,11 @@ void *OSSECAlert_Decoder_Exec(Eventinfo *lf, OSHash *rules_hash, __attribute__((
         *tmp_str = '\0';
 
         if (strncmp(oa_val, "srcip: ", 7) == 0) {
+            os_free(lf->srcip);
             os_strdup(oa_val + 7, lf->srcip);
         }
         if(strncmp(oa_val, "user: ", 6) == 0) {
+            os_free(lf->dstuser);
             os_strdup(oa_val + 6, lf->dstuser);
         }
 
