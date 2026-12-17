@@ -95,7 +95,7 @@ void ContainerFreshnessPoller::engineLogTrampoline(int, const char* message, voi
 }
 
 void ContainerFreshnessPoller::openHandle(const struct rt_filter& filter, const std::string& detection,
-                                          const std::string& fallback, bool listeners)
+                                          const std::string& fallback, unsigned tables)
 {
     rt_handle_t handle = m_engine.open(&filter);
 
@@ -140,7 +140,7 @@ void ContainerFreshnessPoller::openHandle(const struct rt_filter& filter, const 
         return;
     }
 
-    m_handles.push_back(Handle {handle, detection, listeners, 0});
+    m_handles.push_back(Handle {handle, detection, tables, 0});
 }
 
 void ContainerFreshnessPoller::closeHandles()
@@ -191,14 +191,21 @@ bool ContainerFreshnessPoller::startEngine()
         files.type_mask = m_config.allFileEvents ? RT_FILE_ALL_BITS : RT_FILE_OPEN_BIT;
         files.skip_mask = RT_SKIP_PROC_CONTEXT;
         files.name_filter = m_config.fileNames.empty() ? nullptr : fileNames.data();
-        openHandle(files, "change detection", "container changes", false);
+        openHandle(files, "change detection", "container changes", CB_CLASS_ALL);
     }
 
     if (m_config.listenerEvents)
     {
         rt_filter listeners = filter;
         listeners.type_mask = RT_SOCKET_LISTEN_BIT;
-        openHandle(listeners, "detection of listening ports", "container ports", true);
+        openHandle(listeners, "detection of listening ports", "container ports", CB_CLASS_PORTS);
+    }
+
+    if (m_config.processEvents)
+    {
+        rt_filter processes = filter;
+        processes.type_mask = RT_PROCESS_BIT;
+        openHandle(processes, "detection of process changes", "container processes", CB_CLASS_PROCESSES);
     }
 
     if (m_handles.empty())
@@ -277,9 +284,9 @@ void ContainerFreshnessPoller::run()
 
             for (const auto& handle : m_handles)
             {
-                if (!m_perCgroupDropsUnavailable &&
-                        m_engine.drainDrops(handle.handle, handle.listeners ? listenerDropTrampoline : dropTrampoline,
-                                            this) < 0)
+                DropContext context {this, handle.tables};
+
+                if (!m_perCgroupDropsUnavailable && m_engine.drainDrops(handle.handle, dropTrampoline, &context) < 0)
                 {
                     // From here on loss is only known in-band, and to no cgroup.
                     m_perCgroupDropsUnavailable = true;
@@ -307,7 +314,7 @@ void ContainerFreshnessPoller::pollHandles()
 {
     const struct rt_sinks sinks
     {
-        eventTrampoline, socketTrampoline
+        eventTrampoline, socketTrampoline, processTrampoline
     };
 
     // Only the first handle waits: the engine gives no descriptor to wait on
@@ -430,6 +437,29 @@ void ContainerFreshnessPoller::syncAllowlist(const container_attribution::Cgroup
 
 void ContainerFreshnessPoller::stopFiltering(unsigned long long cgroupId)
 {
+    // Unfiltered, the process handle would receive every process start and end
+    // on the host.
+    for (auto it = m_handles.begin(); it != m_handles.end();)
+    {
+        if (it->tables == CB_CLASS_PROCESSES)
+        {
+            m_engine.close(it->handle);
+            it = m_handles.erase(it);
+            log(LogLevel::warning,
+                "the kernel event filter is full, so eBPF detection of process changes stopped; container "
+                "processes are picked up by the periodic pass.");
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    if (m_handles.empty())
+    {
+        return;
+    }
+
     // Unfiltered costs CPU; a container left out costs its changes.
     bool unfiltered = true;
 
@@ -531,7 +561,7 @@ void ContainerFreshnessPoller::onSocketEvent(const struct rt_socket_event* event
 {
     if (m_perCgroupDropsUnavailable && (event->flags & RT_F_DROPS_BEFORE) != 0)
     {
-        allListenersChanged();
+        allTablesChanged(CB_CLASS_PORTS);
     }
 
     const auto resolution = m_map.classify(event->cgroup_id);
@@ -543,11 +573,29 @@ void ContainerFreshnessPoller::onSocketEvent(const struct rt_socket_event* event
             "container " + resolution.container_id + ": " + (event->protocol == IPPROTO_TCP ? "tcp" : "udp") +
             (event->family == AF_INET6 ? "6" : "") + "/" + std::to_string(event->port) +
             (event->opened != 0 ? " listening" : " closed") + " (" + comm + ").");
-        m_callbacks.listenerChanged(resolution.container_id);
+        m_callbacks.tablesChanged(resolution.container_id, CB_CLASS_PORTS);
     }
 }
 
-void ContainerFreshnessPoller::onDrops(unsigned long long cgroupId, unsigned int drops, bool listeners)
+void ContainerFreshnessPoller::onProcessEvent(const struct rt_process_event* event)
+{
+    if (m_perCgroupDropsUnavailable && (event->flags & RT_F_DROPS_BEFORE) != 0)
+    {
+        allTablesChanged(CB_CLASS_PROCESSES);
+    }
+
+    // Not logged here: a health check alone is two records every few seconds.
+    const auto resolution = m_map.classify(event->cgroup_id);
+
+    if (resolution.klass == container_attribution::CgroupClass::container)
+    {
+        const std::string comm {event->comm, ::strnlen(event->comm, sizeof(event->comm))};
+        m_callbacks.processEvent(resolution.container_id, event->kind, static_cast<int>(event->pid), event->age_ns,
+                                 comm);
+    }
+}
+
+void ContainerFreshnessPoller::onDrops(unsigned long long cgroupId, unsigned int drops, unsigned tables)
 {
     if (drops == 0)
     {
@@ -563,13 +611,13 @@ void ContainerFreshnessPoller::onDrops(unsigned long long cgroupId, unsigned int
         return;
     }
 
-    if (listeners)
+    if (tables == CB_CLASS_ALL)
     {
-        m_callbacks.listenerChanged(resolution.container_id);
+        m_callbacks.containerChanged(resolution.container_id);
     }
     else
     {
-        m_callbacks.containerChanged(resolution.container_id);
+        m_callbacks.tablesChanged(resolution.container_id, tables);
     }
 }
 
@@ -581,11 +629,11 @@ void ContainerFreshnessPoller::allContainersChanged()
     }
 }
 
-void ContainerFreshnessPoller::allListenersChanged()
+void ContainerFreshnessPoller::allTablesChanged(unsigned tables)
 {
     for (const auto& containerId : m_map.mappedContainerIds())
     {
-        m_callbacks.listenerChanged(containerId);
+        m_callbacks.tablesChanged(containerId, tables);
     }
 }
 
@@ -629,9 +677,9 @@ void ContainerFreshnessPoller::socketTrampoline(const struct rt_socket_event* ev
     }
 }
 
-void ContainerFreshnessPoller::dropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user)
+void ContainerFreshnessPoller::processTrampoline(const struct rt_process_event* event, void* user)
 {
-    if (user == nullptr)
+    if (event == nullptr || user == nullptr)
     {
         return;
     }
@@ -640,7 +688,7 @@ void ContainerFreshnessPoller::dropTrampoline(unsigned long long cgroupId, unsig
 
     try
     {
-        self->onDrops(cgroupId, drops, false);
+        self->onProcessEvent(event);
     }
     catch (const std::exception& e)
     {
@@ -648,22 +696,22 @@ void ContainerFreshnessPoller::dropTrampoline(unsigned long long cgroupId, unsig
     }
 }
 
-void ContainerFreshnessPoller::listenerDropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user)
+void ContainerFreshnessPoller::dropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user)
 {
     if (user == nullptr)
     {
         return;
     }
 
-    auto* self = static_cast<ContainerFreshnessPoller*>(user);
+    const auto* context = static_cast<const DropContext*>(user);
 
     try
     {
-        self->onDrops(cgroupId, drops, true);
+        context->self->onDrops(cgroupId, drops, context->tables);
     }
     catch (const std::exception& e)
     {
-        self->log(LogLevel::error, std::string {"change detection error: "} + e.what());
+        context->self->log(LogLevel::error, std::string {"change detection error: "} + e.what());
     }
 }
 

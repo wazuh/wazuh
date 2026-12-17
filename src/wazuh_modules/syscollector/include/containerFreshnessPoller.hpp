@@ -14,6 +14,7 @@
 #if defined(__linux__)
 
 #include "cgroup_container_map.hpp"
+#include "container_baseline.h"
 #include "container_instances_client.hpp"
 #include "rt_engine.h"
 
@@ -29,11 +30,13 @@
 
 /// Syscollector's own eBPF engine handles: it keeps the kernel allowlist and a
 /// cgroup -> container map in step with container_instances, and reports every
-/// event on a file the name filter lets through, and every listening socket
-/// opened or closed, as the container it happened in.
+/// event on a file the name filter lets through, every listening socket opened
+/// or closed, and every process started, replaced or ended, as the container it
+/// happened in.
 ///
-/// File events and listening-socket events come from two handles, so the
-/// listener one is small and either can fail to load without the other.
+/// File, listening-socket and process events come from three handles, so the
+/// smaller ones carry only their own events, any can fail to load without the
+/// others, and lost events say which tables they concern.
 ///
 /// Everything runs on the thread that calls run(), startup included, so a slow
 /// BPF load or connector never delays the scan thread.
@@ -62,6 +65,9 @@ class ContainerFreshnessPoller
             bool fileEvents {true};
             /// Report a container's listening sockets opening and closing.
             bool listenerEvents {false};
+            /// Report a container's processes starting, replacing their program
+            /// and exiting.
+            bool processEvents {false};
             std::chrono::milliseconds listInterval {15000};
             int pollTimeoutMs {200};
             std::chrono::milliseconds resolveBudget {250};
@@ -76,8 +82,17 @@ class ContainerFreshnessPoller
             fileEvent;
             /// Events of this container may have been lost.
             std::function<void(const std::string& containerId)> containerChanged;
-            /// A listening socket opened or closed inside the container.
-            std::function<void(const std::string& containerId)> listenerChanged;
+            /// These tables (CB_CLASS_*) of the container changed, or their
+            /// events may have been lost: a listening socket opened or closed,
+            /// for its ports.
+            std::function<void(const std::string& containerId, unsigned classes)> tablesChanged;
+            /// A process inside the container started (RT_PROCESS_FORK),
+            /// replaced its program (RT_PROCESS_EXEC) or exited
+            /// (RT_PROCESS_EXIT), `ageNs` after it started. `pid` is in the host
+            /// namespace.
+            std::function<void(const std::string& containerId, unsigned kind, int pid, std::uint64_t ageNs,
+                               const std::string& comm)>
+            processEvent;
         };
 
         /// The engine calls this uses; tests replace them.
@@ -127,18 +142,27 @@ class ContainerFreshnessPoller
             rt_handle_t handle {nullptr};
             /// What it detects, for the logs.
             std::string detection;
-            /// Its lost events can only have been listener changes.
-            bool listeners {false};
+            /// The tables its events concern (CB_CLASS_*), and so its lost ones.
+            unsigned tables {CB_CLASS_ALL};
             int pollErrors {0};
+        };
+
+        /// What a drop callback is given: the poller, and the tables of the
+        /// handle being drained.
+        struct DropContext
+        {
+            ContainerFreshnessPoller* self;
+            unsigned                  tables;
         };
 
         bool startEngine();
         /// Adds the handle to m_handles, or logs why it cannot.
         void openHandle(const struct rt_filter& filter, const std::string& detection, const std::string& fallback,
-                        bool listeners);
+                        unsigned tables);
         void closeHandles();
         void pollHandles();
-        /// Every open handle delivers every event again.
+        /// Every open handle delivers every event again, but the process one,
+        /// which is closed.
         void stopFiltering(unsigned long long cgroupId);
         /// False when the query went unanswered and nothing was applied.
         bool refreshList(bool seeding);
@@ -146,16 +170,17 @@ class ContainerFreshnessPoller
         void resolvePending();
         void onEvent(const struct rt_file_event* event);
         void onSocketEvent(const struct rt_socket_event* event);
-        void onDrops(unsigned long long cgroupId, unsigned int drops, bool listeners);
+        void onProcessEvent(const struct rt_process_event* event);
+        void onDrops(unsigned long long cgroupId, unsigned int drops, unsigned tables);
         void allContainersChanged();
-        void allListenersChanged();
+        void allTablesChanged(unsigned tables);
         void log(LogLevel level, const std::string& message) const;
 
         static void engineLogTrampoline(int level, const char* message, void* user);
         static void eventTrampoline(const struct rt_file_event* event, void* user);
         static void socketTrampoline(const struct rt_socket_event* event, void* user);
+        static void processTrampoline(const struct rt_process_event* event, void* user);
         static void dropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user);
-        static void listenerDropTrampoline(unsigned long long cgroupId, unsigned int drops, void* user);
 
         Config                                    m_config;
         Callbacks                                 m_callbacks;
