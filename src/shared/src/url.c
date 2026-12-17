@@ -58,7 +58,7 @@ int wurl_get(const char * url, const char * dest, const char * header, const cha
     CURLcode res;
     w_openssl_init();
     curl = curl_easy_init();
-    char errbuf[CURL_ERROR_SIZE];
+    char errbuf[CURL_ERROR_SIZE] = {0};
     int old_mask;
 
     if (curl) {
@@ -74,6 +74,11 @@ int wurl_get(const char * url, const char * dest, const char * header, const cha
         }
 
         res = curl_easy_setopt(curl, CURLOPT_URL, url);
+#if LIBCURL_VERSION_NUM >= 0x075500
+        res += curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+        res += curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
         res += curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, NULL);
         res += curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
 
@@ -201,7 +206,7 @@ char * wurl_http_get(const char * url, size_t max_size, const long timeout) {
     CURLcode res;
     w_openssl_init();
     curl = curl_easy_init();
-    char errbuf[CURL_ERROR_SIZE];
+    char errbuf[CURL_ERROR_SIZE] = {0};
 
     struct MemoryStruct chunk;
 
