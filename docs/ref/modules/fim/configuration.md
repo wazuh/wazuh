@@ -278,11 +278,13 @@ Limits the number of files processed per second during a scheduled scan, reducin
 
 ### notify_first_scan
 
-Controls whether the first scan after each agent start sends stateless events for the changes it finds against the FIM database the agent already holds.
+Controls whether the first scan after each agent start sends stateless events for the differences it finds against the FIM database the agent already holds.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** With `yes`, the first scan after a start reports what it finds changed against the stored baseline (`added`, `modified`, `deleted`). Files that did not change produce no event. Every file is reported only when there is no baseline yet (first start, or a newly added directory), which can produce a high event volume. Windows registry keys and values follow the same rule
+- **Note:** With `yes`, the first scan after a start reports only the differences between what it collects and the stored baseline (`added`, `modified`, `deleted`). A file collected with the same attributes as stored produces no event
+- **Note:** With `yes`, a configuration change applied by the restart can also report files that did not change on disk: `deleted` for entries that are no longer monitored (for example a removed directory or a new `ignore` rule), `added` for newly covered ones, and `modified` when a setting changes what is collected (for example enabling a `check_*` attribute)
+- **Note:** With `yes` and no baseline yet (for example, a first start or a newly added directory), each file the scan adds to the database is reported as `added`, which can produce a high event volume. Windows registry keys and values are compared the same way
 - **Note:** With `no`, the first scan after every start sends no stateless event at all, including for files that changed while the agent was stopped. Those changes still reach the indexer through synchronization
 
 ```xml
