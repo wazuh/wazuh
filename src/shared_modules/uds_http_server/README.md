@@ -151,8 +151,8 @@ strands and the self-re-arming accept loop, the bounded shutdown waits, the rese
 headroom and its residual, and the per-route `RouteOptions` overrides — is published in
 [architecture.md](../../../docs/ref/modules/utils/uds-http-server/architecture.md); it is
 not repeated here. The two load-bearing implementation comments behind it are `Session`'s
-(every socket handler re-bound to the session's strand) and `doAccept()`'s (every accept
-chain must re-arm itself), both in `src/asioUdsHttpServer.cpp`.
+(every socket handler re-bound to the session's strand, in `src/session.hpp`) and `doAccept()`'s
+(every accept chain must re-arm itself, in `src/asioUdsHttpServer.cpp`).
 
 ## Layout
 
@@ -163,7 +163,10 @@ chain must re-arm itself), both in `src/asioUdsHttpServer.cpp`.
 | `include/uds_http_server/logThrottle.hpp` | Lock-free per-window log throttle (returns a decision; never logs itself) |
 | `include/uds_http_server/socketPathCheck.hpp` | Bind-feasibility pre-flight for fail-fast startups |
 | `include/uds_http_server/jsonNestingDepth.hpp` | `exceedsNestingDepth()` / `MAX_JSON_NESTING_DEPTH` (256): the raw-bytes nesting check a JSON-parsing route runs before building a DOM (inventory sync, task_manager); not used by the server itself |
-| `src/asioUdsHttpServer.{hpp,cpp}` | The entire implementation: asio + llhttp behind the PImpl |
+| `src/asioUdsHttpServer.{hpp,cpp}` | The facade: acceptor, lifecycle (start/stop), route registry, diagnostics, behind the PImpl |
+| `src/session.{hpp,cpp}` | `Session` (one connection: read, admission, dispatch, write, deadlines) and its `SessionResponder`, plus the weak `interceptInterimWrite` seam |
+| `src/serverState.hpp` | `Runtime`, `Route` and `ServerState`, shared between the facade and the sessions |
+| `src/httpWire.{hpp,cpp}` | Response-head serialization and the canonical error responses (`serializeHead`, `errorResponse`; status phrases and `Date`) |
 | `src/requestParser.{hpp,cpp}` | llhttp wrapper + limits; asio-free and logger-free so tests drive it with byte strings |
 | `src/inFlightBudget.hpp` | Lock-free byte budget with RAII reservations (private: observed through `diagnostics()`) |
 
