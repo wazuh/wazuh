@@ -426,6 +426,26 @@ TEST(Schema, ClusterBindAddrIsAHostAndIndexerHostsNameOne)
     }
 }
 
+TEST(Schema, ClusterNodesRefuseTheAddressesClusterdRefuses)
+{
+    const auto cluster = [](const std::string& node)
+    {
+        return "<wazuh_config><cluster><key>0123456789abcdef0123456789abcdef</key><nodes><node>" + node +
+               "</node></nodes></cluster>" + std::string(INDEXER_SECTION) + "</wazuh_config>";
+    };
+    // clusterd compares the exact text: the enum under `not` takes no part in the case normalization of enums.
+    for (const char* node : {"127.0.0.1", "LOCALHOST", "master.example.com"})
+    {
+        parseOk(cluster(node));
+    }
+    for (const char* node : {"localhost", "0.0.0.0", "127.0.1.1"})
+    {
+        const auto error = parseKo(cluster(node));
+        EXPECT_EQ(error.pointer, "/cluster/nodes/0") << node;
+        EXPECT_NE(error.message.find("value not allowed (does not satisfy 'not')"), std::string::npos) << error.what();
+    }
+}
+
 TEST(Schema, DurationsAndSizesStopWhereTheReadersWould)
 {
     // w_parse_time() and w_parse_size() overflow, and their consumers keep an int, past these spellings; a zero

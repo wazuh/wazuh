@@ -741,13 +741,20 @@
           "type": "array",
           "items": {
             "type": "string",
-            "minLength": 1
+            "minLength": 1,
+            "not": {
+              "enum": [
+                "localhost",
+                "0.0.0.0",
+                "127.0.1.1"
+              ]
+            }
           },
           "minItems": 1,
           "default": [
             "127.0.0.1"
           ],
-          "description": "Master node address(es)."
+          "description": "Master node address(es). localhost, 0.0.0.0 and 127.0.1.1 are refused."
         },
         "hidden": {
           "type": "boolean",
