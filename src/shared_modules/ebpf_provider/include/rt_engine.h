@@ -26,6 +26,7 @@ typedef void* rt_handle_t;
 
 typedef void (*rt_sink_fn)(const struct rt_file_event* ev, void* user);
 typedef void (*rt_socket_sink_fn)(const struct rt_socket_event* ev, void* user);
+typedef void (*rt_process_sink_fn)(const struct rt_process_event* ev, void* user);
 
 /* One sink per record type, for rt_poll_events(). A record whose sink is NULL
  * is consumed and discarded. */
@@ -33,6 +34,7 @@ struct rt_sinks
 {
     rt_sink_fn file;
     rt_socket_sink_fn socket;
+    rt_process_sink_fn process;
 };
 
 /* Severity passed to rt_log_fn. Deliberately its own small enum rather than
@@ -161,6 +163,11 @@ enum rt_cgroup_mode
  * creates none of the maps the file programs use. A name filter needs a file
  * bit. */
 #define RT_SOCKET_LISTEN_BIT (1u << RT_EV_SOCKET_LISTEN)
+
+/* Process starts, new programs and ends, as struct rt_process_event. Its
+ * programs are raw tracepoints, so as with sockets a handle asking only for
+ * this bit never tries the LSM hooks and creates no file map. */
+#define RT_PROCESS_BIT (1u << RT_EV_PROCESS)
 
 /* Loads and attaches only the BPF programs needed to satisfy `filter`,
  * probing kernel capabilities at runtime (does the object load at all —

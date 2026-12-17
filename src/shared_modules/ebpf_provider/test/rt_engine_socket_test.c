@@ -314,7 +314,7 @@ static int unreported_cgroup_operations(unsigned short port)
 
 static void drain(rt_handle_t h, struct counts* c, int rounds)
 {
-    const struct rt_sinks sinks = {on_file, on_socket};
+    const struct rt_sinks sinks = {on_file, on_socket, NULL};
     for (int i = 0; i < rounds; ++i)
     {
         rt_poll_events(h, &sinks, c, 200);

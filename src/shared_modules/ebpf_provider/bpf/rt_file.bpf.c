@@ -6,8 +6,8 @@
  * License (version 2) as published by the FSF - Free Software
  * Foundation.
  *
- * eBPF Module (#37396) — file events, and listening-socket changes at the
- * end of this file. Path-walking logic ported from the retired
+ * eBPF Module (#37396) — file events, then listening-socket changes and
+ * process events at the end of this file. Path-walking logic ported from the retired
  * src/syscheckd/src/ebpf/src/modern.bpf.c (proven logic, now maintained only
  * here). The change here is architectural: this program emits the shared, versioned
  * rt_file_event contract (rt_event_contract.h) instead of FIM's own ad hoc
@@ -1494,6 +1494,101 @@ int kprobe__udp_lib_unhash(struct pt_regs* ctx)
 
     if (sk && socket_protocol(sk) == IPPROTO_UDP && socket_port_locked(sk) && cgroup_wanted(&cgroup_id))
         submit_socket_event(sk, cgroup_id, 0);
+    return 0;
+}
+
+/* ---- processes ----
+ *
+ * Raw tracepoints: they hand over the tracepoint's arguments as they are, so
+ * the programs read the task through CO-RE and never touch the tracepoint's
+ * own record, whose layout differs between kernels. Each program reads only
+ * the arguments it names: 4.18's sched_process_exit has a single one, and the
+ * kernel refuses a raw tracepoint program that reads past the last.
+ *
+ * The cgroup is the current task's, as for every other event: the process's
+ * own at exec and exit, the parent's at fork. The fork record is written
+ * before the child first runs, so a process's records arrive in the order they
+ * happened. */
+
+/* How long the task's process has existed. Both clocks are CLOCK_MONOTONIC,
+ * and the leader's start, because a thread's own start is when the thread
+ * started; a thread that execs takes over the leader's. */
+statfunc __u64 process_age(struct task_struct* task)
+{
+    return bpf_ktime_get_ns() - BPF_CORE_READ(task, group_leader, start_time);
+}
+
+/* Sets every field: ring memory is not zeroed. The comm is the current task's,
+ * which at a fork is also the child's. */
+statfunc void submit_process_event(__u64 cgroup_id, __u32 pid, __u8 kind, __u64 age_ns)
+{
+    struct rt_process_event* evt = bpf_ringbuf_reserve(&rb, sizeof(*evt), 0);
+    if (!evt)
+    {
+        bump_drop_counter(cgroup_id);
+        return;
+    }
+
+    evt->abi_major = RT_ABI_MAJOR;
+    evt->event_type = RT_EV_PROCESS;
+    evt->flags = 0;
+    evt->_reserved0 = 0;
+    evt->timestamp_ns = bpf_ktime_get_boot_ns();
+    evt->cgroup_id = cgroup_id;
+    evt->pid = pid;
+    evt->dropped = take_drop_counter();
+    if (evt->dropped > 0)
+    {
+        evt->flags |= RT_F_DROPS_BEFORE;
+    }
+    evt->age_ns = age_ns;
+    evt->kind = kind;
+    __builtin_memset(evt->_reserved1, 0, sizeof(evt->_reserved1));
+    bpf_get_current_comm(evt->comm, sizeof(evt->comm));
+
+    bpf_ringbuf_submit(evt, 0);
+}
+
+/* args[0]: the task, which is current and already carries the process's pid. */
+SEC("raw_tracepoint/sched_process_exec")
+int raw_tp__sched_process_exec(struct bpf_raw_tracepoint_args* ctx)
+{
+    struct task_struct* task = (struct task_struct*)ctx->args[0];
+    __u64 cgroup_id = 0;
+
+    if (task && cgroup_wanted(&cgroup_id))
+        submit_process_event(cgroup_id, BPF_CORE_READ(task, tgid), RT_PROCESS_EXEC, process_age(task));
+    return 0;
+}
+
+/* args[0]: the exiting task. Reported only for the process's last thread: the
+ * signal struct's live count has already dropped this thread when the
+ * tracepoint fires. */
+SEC("raw_tracepoint/sched_process_exit")
+int raw_tp__sched_process_exit(struct bpf_raw_tracepoint_args* ctx)
+{
+    struct task_struct* task = (struct task_struct*)ctx->args[0];
+    __u64 cgroup_id = 0;
+
+    if (!task || BPF_CORE_READ(task, signal, live.counter) != 0 || !cgroup_wanted(&cgroup_id))
+        return 0;
+    submit_process_event(cgroup_id, BPF_CORE_READ(task, tgid), RT_PROCESS_EXIT, process_age(task));
+    return 0;
+}
+
+/* args[1]: the child. A thread shares its creator's tgid and is not reported. */
+SEC("raw_tracepoint/sched_process_fork")
+int raw_tp__sched_process_fork(struct bpf_raw_tracepoint_args* ctx)
+{
+    struct task_struct* child = (struct task_struct*)ctx->args[1];
+    __u64 cgroup_id = 0;
+
+    if (!child)
+        return 0;
+    const __u32 pid = BPF_CORE_READ(child, pid);
+    const __u32 tgid = BPF_CORE_READ(child, tgid);
+    if (pid == tgid && cgroup_wanted(&cgroup_id))
+        submit_process_event(cgroup_id, tgid, RT_PROCESS_FORK, 0);
     return 0;
 }
 
