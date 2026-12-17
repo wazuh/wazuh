@@ -7763,8 +7763,8 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: any
     rules:
-      - 'f:/etc/rsyslog.conf -> r:^[^#]\s*\S+\s+@'
-      - 'd:/etc/rsyslog.d -> r:\.conf$ -> r:^[^#]\s*\S+\s+@'
+      - 'f:/etc/rsyslog.conf -> r:^\s*[^#\s]\S*\s+@'
+      - 'd:/etc/rsyslog.d -> r:\.conf$ -> r:^\s*[^#\s]\S*\s+@'
 
   # 4.2.1.6 Ensure remote rsyslog messages are only accepted on designated log hosts. (Manual)
   - id: 6138
