@@ -322,7 +322,7 @@ checks:
           - "Exfiltration Over Bluetooth"
     condition: any
     rules:
-      - "c:defaults -currentHost read com.apple.controlcenter.plist Bluetooth -> r:^1$"
+      - "c:defaults -currentHost read com.apple.controlcenter.plist Bluetooth -> r:^18$"
       - 'c:sh -c "profiles -P -o stdout | grep Bluetooth" -> r:Bluetooth\s*=\s*1'
 
   ############################################################
