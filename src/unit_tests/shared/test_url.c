@@ -771,6 +771,111 @@ void test_wurl_http_request_success(void **state)
     os_free(response);
 }
 
+#ifndef TEST_WINAGENT
+void test_wurl_get_restricts_protocols_and_succeeds(void **state)
+{
+    CURL *curl = (CURL *) 1;
+    FILE *fp = (FILE *) 1;
+    const char *url = "https://packages.wazuh.com/test.wpk";
+    const char *dest = "/tmp/test.wpk";
+
+    will_return(__wrap_curl_easy_init, curl);
+    expect_os_find_ca_bundle("/etc/ssl/certs/ca-certificates.crt");
+
+    expect_string(__wrap_wfopen, path, dest);
+    expect_string(__wrap_wfopen, mode, "wb");
+    will_return(__wrap_wfopen, fp);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_URL);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, EXPECTED_PROTOCOLS_OPT);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_WRITEFUNCTION);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_WRITEDATA);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_CAINFO);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_ERRORBUFFER);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_FAILONERROR);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_perform, curl, curl);
+    will_return(__wrap_curl_easy_perform, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+    expect_value(__wrap_fclose, _File, fp);
+    will_return(__wrap_fclose, 0);
+
+    assert_int_equal(wurl_get(url, dest, NULL, NULL, 0), 0);
+}
+
+void test_wurl_get_disallowed_scheme_fails(void **state)
+{
+    CURL *curl = (CURL *) 1;
+    FILE *fp = (FILE *) 1;
+    const char *url = "file:///etc/passwd";
+    const char *dest = "/tmp/test.wpk";
+
+    will_return(__wrap_curl_easy_init, curl);
+    expect_os_find_ca_bundle("/etc/ssl/certs/ca-certificates.crt");
+
+    expect_string(__wrap_wfopen, path, dest);
+    expect_string(__wrap_wfopen, mode, "wb");
+    will_return(__wrap_wfopen, fp);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_URL);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, EXPECTED_PROTOCOLS_OPT);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_WRITEFUNCTION);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_WRITEDATA);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_ERRORBUFFER);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_setopt, option, CURLOPT_FAILONERROR);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+
+    expect_value(__wrap_curl_easy_perform, curl, curl);
+    will_return(__wrap_curl_easy_perform, CURLE_UNSUPPORTED_PROTOCOL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "CURL ERROR: ");
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+    expect_value(__wrap_fclose, _File, fp);
+    will_return(__wrap_fclose, 0);
+    expect_string(__wrap_unlink, __name, dest);
+    will_return(__wrap_unlink, 0);
+
+    assert_int_equal(wurl_get(url, dest, NULL, NULL, 0), OS_CONNERR);
+}
+#endif
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -784,6 +889,11 @@ int main(void)
         cmocka_unit_test(test_wurl_http_request_curl_easy_perform_fail_timeout),
         cmocka_unit_test(test_wurl_http_request_curl_easy_setopt_fail),
         cmocka_unit_test(test_wurl_http_request_success),
+#ifndef TEST_WINAGENT
+        // Tests wurl_get
+        cmocka_unit_test(test_wurl_get_restricts_protocols_and_succeeds),
+        cmocka_unit_test(test_wurl_get_disallowed_scheme_fails),
+#endif
     };
 
     return cmocka_run_group_tests(tests, group_setup, group_teardown);
