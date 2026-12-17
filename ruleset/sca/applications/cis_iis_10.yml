@@ -752,7 +752,7 @@ checks:
       - http://learn.iis.net/page.aspx/143/use-request-filtering/
     condition: all
     rules:
-      - 'c:%systemroot%\system32\inetsrv\appcmd list config /section:requestfiltering -> n:maxAllowedContentLength="(\d)" compare <= 30000000'
+      - 'c:%systemroot%\system32\inetsrv\appcmd list config /section:requestfiltering -> n:maxAllowedContentLength="(\d+)" compare <= 30000000'
 
   - id: 22016
     name: "Ensure 'maxURL request filter' is configured"
@@ -798,7 +798,7 @@ checks:
       - http://learn.iis.net/page.aspx/143/use-request-filtering/
     condition: all
     rules:
-      - 'c:%systemroot%\system32\inetsrv\appcmd list config /section:requestfiltering -> n:maxUrl="(\d)" compare <= 4096'
+      - 'c:%systemroot%\system32\inetsrv\appcmd list config /section:requestfiltering -> n:maxUrl="(\d+)" compare <= 4096'
 
   - id: 22017
     name: "Ensure 'MaxQueryString request filter' is configured"
@@ -844,7 +844,7 @@ checks:
       - http://learn.iis.net/page.aspx/143/use-request-filtering/
     condition: all
     rules:
-      - 'c:%systemroot%\system32\inetsrv\appcmd list config /section:requestfiltering -> n:maxQueryString="(\d)" compare <= 2048'
+      - 'c:%systemroot%\system32\inetsrv\appcmd list config /section:requestfiltering -> n:maxQueryString="(\d+)" compare <= 2048'
 
   - id: 22018
     name: "maxQueryString"
