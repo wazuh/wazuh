@@ -1397,18 +1397,20 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
         with patch("os.rmdir") as rmdir_mock:
             with patch("os.path.commonpath", return_value="queue/testing_mock/"):
                 result_logs = worker_handler.update_master_files_in_worker(
-                    {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+                    {"extra": {"cluster_item_key/dir/filename3": {"cluster_item_key": "cluster_item_key"}}},
+                    "/zip/path",
                     cluster_items=cluster_items)
             rmdir_mock.assert_called_once()
             listdir_mock.assert_called_once()
 
             assert result_logs['error'] == defaultdict(list)
-            assert result_logs['debug2'] == {'filename3': ["Remove file: 'filename3'",
-                                                           "File filename3 doesn't exist."]}
+            assert result_logs['debug2'] == {'cluster_item_key/dir/filename3': [
+                "Remove file: 'cluster_item_key/dir/filename3'",
+                "File cluster_item_key/dir/filename3 doesn't exist."]}
             assert result_logs['generic_errors'] == []
-            local_path_mock.assert_has_calls([call("filename3"),
+            local_path_mock.assert_has_calls([call("cluster_item_key/dir/filename3"),
                                              call("cluster_item_key"),
-                                             call("")])
+                                             call("cluster_item_key/dir")])
             wazuh_uid_mock.assert_not_called()
             wazuh_gid_mock.assert_not_called()
             mkdir_with_mode_mock.assert_not_called()
@@ -1423,28 +1425,32 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
     # A directory that is already gone is skipped, not counted
     with patch("os.path.commonpath", return_value="queue/testing_mock/"):
         result_logs = worker_handler.update_master_files_in_worker(
-            {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+            {"extra": {"cluster_item_key/dir/filename3": {"cluster_item_key": "cluster_item_key"}}},
+            "/zip/path",
             cluster_items=cluster_items)
 
     assert result_logs['error'] == defaultdict(list)
-    assert result_logs['debug2'] == {'filename3': ["Remove file: 'filename3'",
-                                                   "File filename3 doesn't exist."],
-                                     '': ["Directory  doesn't exist."]}
+    assert result_logs['debug2'] == {'cluster_item_key/dir/filename3': [
+                                         "Remove file: 'cluster_item_key/dir/filename3'",
+                                         "File cluster_item_key/dir/filename3 doesn't exist."],
+                                     'cluster_item_key/dir': ["Directory cluster_item_key/dir doesn't exist."]}
     assert result_logs['generic_errors'] == []
 
     # A real failure is counted and logged at error level with the path and the reason
     with patch("os.listdir", side_effect=PermissionError(errno.EACCES, "Permission denied")):
         with patch("os.path.commonpath", return_value="queue/testing_mock/"):
             result_logs = worker_handler.update_master_files_in_worker(
-                {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+                {"extra": {"cluster_item_key/dir/filename3": {"cluster_item_key": "cluster_item_key"}}},
+                "/zip/path",
                 cluster_items=cluster_items)
 
-    assert result_logs['error'] == {'extra': ["Error removing directory '': [Errno 13] Permission denied"]}
+    assert result_logs['error'] == {'extra': ["Error removing directory 'cluster_item_key/dir': "
+                                              "[Errno 13] Permission denied"]}
     assert result_logs['generic_errors'] == ["Found errors: 0 overwriting, 0 creating and 1 removing"]
 
-    local_path_mock.assert_has_calls([call("filename3"),
+    local_path_mock.assert_has_calls([call("cluster_item_key/dir/filename3"),
                                      call("cluster_item_key"),
-                                     call("")])
+                                     call("cluster_item_key/dir")])
     wazuh_uid_mock.assert_not_called()
     wazuh_gid_mock.assert_not_called()
     mkdir_with_mode_mock.assert_not_called()
@@ -1594,6 +1600,35 @@ def test_worker_handler_update_master_files_in_worker_dir_cleanup(os_remove_mock
     assert (missing_file / 'ar.conf').read_text() == 'local'
     assert not empty.exists()
     assert result['generic_errors'] == []
+
+
+def test_worker_handler_update_master_files_in_worker_nested_dir_cleanup(tmp_path):
+    """Verify that a deleted group with nested subdirectories is removed entirely, while the item root and a directory
+    that still holds a file are kept."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'etc/shared/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'excluded_files': [],
+        }
+    }
+    shared = tmp_path / 'shared'
+    nested = ['g1/agent.conf', 'g1/a/b/c/f.txt', 'g2/a/f.txt', 'g2/agent.conf', 'kept/a/f.txt']
+    for name in nested:
+        (shared / name).parent.mkdir(parents=True, exist_ok=True)
+        (shared / name).write_text('x')
+    (shared / 'kept' / 'local.txt').write_text('x')
+    item = {'cluster_item_key': 'etc/shared/'}
+
+    with patch('wazuh.core.common.CONF_PATH', str(tmp_path)):
+        result = worker_handler.update_master_files_in_worker(
+            {'shared': {}, 'missing': {}, 'extra': {f'etc/shared/{name}': item for name in nested}},
+            '/tmp', sec_cluster_items)
+
+    assert result['error'] == {}
+    assert result['generic_errors'] == []
+    assert sorted(p.name for p in shared.iterdir()) == ['kept']
+    assert sorted(p.name for p in (shared / 'kept').iterdir()) == ['local.txt']
 
 
 def test_worker_handler_update_master_files_in_worker_dir_already_removed(tmp_path):

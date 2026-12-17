@@ -1106,9 +1106,18 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         # Once files are deleted, check and remove subdirectories which are now empty, as specified in cluster.json.
         # A directory may already be gone (the worker's remoted removes stale multigroup directories on its own) or
         # hold a file again by the time it is removed: neither leaves the worker out of sync, so neither is an error.
-        directories_to_check = set(os.path.dirname(f) for f, data in validated_extra.items()
-                                   if cluster_items['files'][data['cluster_item_key']]['remove_subdirs_if_empty'])
-        for directory in directories_to_check:
+        # Every ancestor below the item root is a candidate, deepest first: a directory whose only content was
+        # another directory is emptied only once that one is removed.
+        directories_to_check = set()
+        for f, data in validated_extra.items():
+            if not cluster_items['files'][data['cluster_item_key']]['remove_subdirs_if_empty']:
+                continue
+            item_root = data['cluster_item_key'].rstrip('/')
+            directory = os.path.dirname(f)
+            while directory.startswith(item_root + '/'):
+                directories_to_check.add(directory)
+                directory = os.path.dirname(directory)
+        for directory in sorted(directories_to_check, key=lambda d: d.count('/'), reverse=True):
             try:
                 full_path = local_path(directory)
                 if not os.listdir(full_path):
