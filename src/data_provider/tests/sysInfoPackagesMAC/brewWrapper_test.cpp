@@ -76,9 +76,20 @@ TEST_F(BrewWrapperTest, ReceiptIsParsed)
     const auto brew {wrapper()};
 
     EXPECT_EQ(brew.architecture(), "arm64");
-    EXPECT_EQ(brew.install_time(), "1700000000");
+    EXPECT_EQ(brew.install_time(), "2023-11-14T22:13:20.000Z");
     EXPECT_EQ(brew.vendor(), "homebrew/core");
     EXPECT_EQ(brew.version(), "1.0.1");
+}
+
+TEST_F(BrewWrapperTest, ReceiptTimeOfAnotherTypeIsUnknown)
+{
+    writeFile(m_versionDir / "INSTALL_RECEIPT.json",
+              R"({"arch":"arm64","time":"1700000000","source":{"tap":"homebrew/core","version":"1.0.1"}})");
+
+    const auto brew {wrapper()};
+
+    EXPECT_EQ(brew.install_time(), UNKNOWN_VALUE);
+    EXPECT_EQ(brew.vendor(), "homebrew/core");
 }
 
 TEST_F(BrewWrapperTest, ReceiptSymlinkToRegularFileIsRead)
