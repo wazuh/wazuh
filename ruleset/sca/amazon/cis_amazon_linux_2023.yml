@@ -8296,7 +8296,6 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*\t*LogLevel\s+INFO|^\s*\t*LogLevel\s+VERBOSE'
-      - 'not f:/etc/ssh/sshd_config -> r:^\s*\t*LogLevel\s+INFO|^\s*\t*LogLevel\s+VERBOSE'
       - 'not f:/etc/ssh/sshd_config -> r:^\s*\t*LogLevel\s+ && !r:INFO|VERBOSE'
 
   # 5.2.6 Ensure SSH PAM is enabled. (Automated)
@@ -9777,8 +9776,8 @@ checks:
     rules:
       - 'f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*deny\s*\t*=\s*\t*(\d+) compare > 5'
       - 'f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*deny\s*\t*=\s*\t*(\d+) compare == 0'
-      - 'not f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare > 900'
-      - 'not f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare == 0'
+      - 'f:/etc/security/faillock.conf -> !r:^\s*\t*# && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare > 0 && n:^\s*\t*unlock_time\s*\t*=\s*\t*(\d+) compare < 900'
+      - 'not f:/etc/security/faillock.conf -> r:^\s*\t*unlock_time\s*\t*='
 
   # 5.5.3 Ensure password reuse is limited. (Automated)
   - id: 31163
