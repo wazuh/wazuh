@@ -1362,7 +1362,9 @@ The key syntax is `parse|<source_field>: [<expr1>, <expr2>, ...]`.
 - **`map`** *(optional)*: Array of field assignments in the form `{target_field: value_or_expression}`. Maps and transforms values into the event.
 
 Within a block the sub-stages run in this order (`check`, then `parse|<field>`, then `map`): the Engine stores the block
-in that order whatever order it was written in, and drops any other key. A block can hold at most one
+in that order whatever order it was written in. Any other key in a block is refused when the decoder is stored or
+validated through the content API (`Decoder normalize block has the unsupported key '<key>'`); in a whole space loaded
+from the indexer it is dropped. A block can hold at most one
 `parse|<field>`; a second one is refused when the decoder is imported
 (`Decoder normalize block contains multiple parse| keys (<n>). Only one is allowed`), as a second top-level
 `parse|<field>` is.
@@ -1373,7 +1375,7 @@ in that order whatever order it was written in, and drops any other key. A block
 
 **`outputs`** — An array of output operations that deliver the event to external destinations. Each element in the array can be:
 - A **direct output operation** (e.g. `wazuh-indexer:`, `file:`), executed unconditionally.
-- A **`first_of`** block: an ordered list of branches, each with a required `check` condition and a `then` list of output operations. In an output file of the outputs directory a branch must have exactly these two keys, `check` first and `then` second; a missing, extra or reordered key fails the build of the output. An output stored through the content API is stored with these two keys only, in that order, other keys dropped; a missing key still fails the build. The first branch whose `check` passes executes its `then` and the remaining branches are skipped.
+- A **`first_of`** block: an ordered list of branches, each with a required `check` condition and a `then` list of output operations. In an output file of the outputs directory a branch must have exactly these two keys, `check` first and `then` second; a missing, extra or reordered key fails the build of the output. An output stored through the content API is stored with these two keys only, in that order; any other key in a branch, or beside `first_of` in its element, is refused (`Output first_of branch has the unsupported key '<key>'`) and a missing key still fails the build. The first branch whose `check` passes executes its `then` and the remaining branches are skipped.
 
 Cannot modify the event.
 
@@ -2086,6 +2088,17 @@ kanban
 ### Filters
 
 Filters are assets with a single stage (`check`) used to evaluate conditions without modifying the event. They do not support `parse|*` or `normalize` stages.
+
+A key an asset type does not take is refused when a single asset is stored or validated through the content API
+(`POST /content/validate/resource`, a resource upsert, a namespace import without `force`),
+whether it is a stage of another type (a `normalize` in a filter, a top-level `check` in an output) or a
+misspelt one: `<Type> document has the unsupported key '<key>' (supported: ...)`. A decoder takes `name`, `id`,
+`enabled`, `metadata`, `parents`, `definitions`, `check`, `parse|<field>` and `normalize`; a filter `name`, `id`,
+`enabled`, `type`, `metadata`, `parents`, `definitions` and `check`; an output `name`, `id`, `enabled`, `metadata`,
+`parents`, `definitions` and `outputs`. A key longer than 128 characters is cut in the message. A whole space
+loaded from the indexer keeps the tolerant reading, where such a key is dropped: a synchronized space,
+`POST /content/validate/policy` and a namespace import with `force`. An output file of the outputs directory is
+judged as described in [Outputs stage](#output).
 
 A policy lists its filters in its `filters` array. Each filter's `type` places it in the pipeline: `pre-filter`
 filters decide whether an event reaches the decoders, `post-filter` filters whether it reaches the outputs. When a

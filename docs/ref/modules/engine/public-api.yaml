@@ -214,6 +214,9 @@ paths:
       description: |
         Validates a complete **policy JSON document** by importing it into a temporary namespace.
 
+        The assets are read as a synchronized space reads them: a key an asset type does not take is dropped,
+        not refused (`POST /content/validate/resource` refuses it).
+
         The `full_policy` object must have exactly two keys: `policy` (the policy definition) and `resources`
         (an object with the `kvdbs`, `decoders`, `filters`, `outputs` and `integrations` to import). Integrations
         and KVDBs carry their name in `metadata.title`; the policy's own `metadata.title` is optional
@@ -1086,6 +1089,9 @@ paths:
       description: |
         Validates a content resource payload before storing it, without a namespace: a resource is checked
         independently from other assets (referenced decoders and KVDBs need not exist).
+
+        A decoder or filter with a key its type does not take is refused with 400 and
+        `<Type> document has the unsupported key '<key>' (supported: ...)`.
 
         The request body must be a JSON object with a non-empty `type` and a non-empty `resource` object.
         `resource.id` must be present for every type (decoders, filters, integrations and KVDBs); identifiers are
