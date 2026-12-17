@@ -139,12 +139,19 @@ namespace task_manager::upgrade
          */
         static std::string describeFailure(const std::string& url, const std::string& reason, long httpStatus);
 
-    private:
-        /// Whether a failure may be reported now; true at most once per FAILURE_LOG_INTERVAL.
-        bool mayReportFailure();
-        void reportFailure(const std::string& url, const std::string& reason, long httpStatus);
+        /// Whether @p nextLog allows a report now; true at most once per FAILURE_LOG_INTERVAL.
+        static bool mayReportFailure(std::atomic<std::int64_t>& nextLog);
 
-        std::atomic<std::int64_t> m_nextFailureLog {0}; ///< steady_clock seconds.
+    private:
+        /// One throttle per kind of request, as steady_clock seconds: a failed download is a
+        /// different problem from a failed versions file and must not be hidden behind it.
+        using FailureThrottle = std::atomic<std::int64_t>;
+
+        void
+        reportFailure(FailureThrottle& throttle, const std::string& url, const std::string& reason, long httpStatus);
+
+        FailureThrottle m_nextVersionsFailureLog {0};
+        FailureThrottle m_nextDownloadFailureLog {0};
         Options m_options;
         std::string m_caBundle;
     };

@@ -558,7 +558,25 @@ static void test_show_token_from_arg_file_and_stdin(void **state) {
     assert_frozen_description(s.out_buf);
     streams_free(&s);
 
-    // Without that directory the path is tried as given, and the failure names it.
+    // A directory that is unknown, or too long to join, refuses the path: it is never read from
+    // wherever the process happens to be.
+    char deep[PATH_MAX + 1];
+    memset(deep, 'd', sizeof(deep) - 1);
+    deep[0] = '/';
+    deep[sizeof(deep) - 1] = '\0';
+    const char *unusable[] = {"", deep};
+    for (size_t i = 0; i < 2; i++) {
+        streams_open(&s);
+        assert_int_equal(parse_argv(&opts, s.err, 4, relative), 1);
+        opts.caller_cwd = unusable[i];
+        assert_int_equal(w_token_cli_run(&opts, stdin, s.out, s.err), 1);
+        streams_close(&s);
+        assert_string_equal(s.out_buf, "");
+        assert_non_null(strstr(s.err_buf, "cannot resolve"));
+        streams_free(&s);
+    }
+
+    // A directory that does not hold the file: the failure says so.
     streams_open(&s);
     assert_int_equal(parse_argv(&opts, s.err, 4, relative), 1);
     opts.caller_cwd = "/nonexistent-directory";

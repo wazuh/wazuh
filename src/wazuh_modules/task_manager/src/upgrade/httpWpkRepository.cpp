@@ -108,22 +108,25 @@ namespace task_manager::upgrade
         return text.append(".");
     }
 
-    bool HttpWpkRepository::mayReportFailure()
+    bool HttpWpkRepository::mayReportFailure(std::atomic<std::int64_t>& nextLog)
     {
         const auto now {
             std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch())
                 .count()};
-        auto next {m_nextFailureLog.load()};
-        return now >= next && m_nextFailureLog.compare_exchange_strong(next, now + FAILURE_LOG_INTERVAL.count());
+        auto next {nextLog.load()};
+        return now >= next && nextLog.compare_exchange_strong(next, now + FAILURE_LOG_INTERVAL.count());
     }
 
-    void HttpWpkRepository::reportFailure(const std::string& url, const std::string& reason, const long httpStatus)
+    void HttpWpkRepository::reportFailure(FailureThrottle& throttle,
+                                          const std::string& url,
+                                          const std::string& reason,
+                                          const long httpStatus)
     {
         const auto text {describeFailure(url, reason, httpStatus)};
-        if (mayReportFailure())
+        if (mayReportFailure(throttle))
         {
             LOGFN_WARN(upgradeLogFn(),
-                       "%s Further failures are not reported for %jd seconds.",
+                       "%s Further failures of this kind are not reported for %jd seconds.",
                        text.c_str(),
                        static_cast<std::intmax_t>(FAILURE_LOG_INTERVAL.count()));
         }
@@ -151,7 +154,8 @@ namespace task_manager::upgrade
         {
             // Refused rather than sent unverified. See the header: the digest this file carries is
             // the only thing standing between us and an attacker-supplied WPK.
-            reportFailure(url, "no CA bundle was found on this host to verify the repository with", 0);
+            reportFailure(
+                m_nextVersionsFailureLog, url, "no CA bundle was found on this host to verify the repository with", 0);
             return result;
         }
 
@@ -194,7 +198,7 @@ namespace task_manager::upgrade
         }
         else
         {
-            reportFailure(url, reason, result.httpStatus);
+            reportFailure(m_nextVersionsFailureLog, url, reason, result.httpStatus);
         }
 
         return result;
@@ -212,7 +216,8 @@ namespace task_manager::upgrade
 
         if (m_caBundle.empty())
         {
-            reportFailure(url, "no CA bundle was found on this host to verify the repository with", 0);
+            reportFailure(
+                m_nextDownloadFailureLog, url, "no CA bundle was found on this host to verify the repository with", 0);
             return result;
         }
 
@@ -272,7 +277,7 @@ namespace task_manager::upgrade
         }
         else
         {
-            reportFailure(url, reason, result.httpStatus);
+            reportFailure(m_nextDownloadFailureLog, url, reason, result.httpStatus);
         }
 
         return result;

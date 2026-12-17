@@ -810,7 +810,7 @@ TEST(ManagerCertsFromMaster, VerificationFailureNamesTheBundleAndTheRotationOrde
     EXPECT_NE(outcome.err.find(bundlePath.string()), std::string::npos) << outcome.err;
     EXPECT_NE(outcome.err.find("does not verify the certificate the master presents"), std::string::npos)
         << outcome.err;
-    EXPECT_NE(outcome.err.find("before the old CA is removed"), std::string::npos) << outcome.err;
+    EXPECT_NE(outcome.err.find("before the master's certificate is reissued"), std::string::npos) << outcome.err;
     EXPECT_EQ(outcome.err.find("--port"), std::string::npos) << outcome.err;
     EXPECT_NE(outcome.err.find("scp"), std::string::npos) << outcome.err;
     EXPECT_NE(outcome.err.find("wazuh-manager-certs check"), std::string::npos) << outcome.err;

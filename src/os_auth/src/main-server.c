@@ -484,7 +484,8 @@ int main(int argc, char **argv)
          * drops privileges. Access to the socket is what authorises the caller, and the cwd is
          * already the manager home (chdir above), so the relative socket path resolves. */
         if (token_opts.requested) {
-            token_opts.caller_cwd = caller_cwd_known ? caller_cwd : NULL;
+            /* Unknown (the directory was removed): a relative path is refused, never read from the home. */
+            token_opts.caller_cwd = caller_cwd_known ? caller_cwd : "";
             exit(w_token_cli_run(&token_opts, stdin, stdout, stderr));
         }
 

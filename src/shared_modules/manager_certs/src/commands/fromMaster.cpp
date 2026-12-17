@@ -45,10 +45,11 @@ namespace manager_certs
 
         /// What to do when the local bundle does not verify the master: no address or port helps.
         constexpr const char* kUnverifiedHint =
-            "; if the master's certificate was reissued under a CA this node does not have yet (the bundle carrying "
-            "both CAs has to reach the workers before the old CA is removed), copy the master's bundle across with "
-            "scp over this node's bundle (keeping its owner and mode) and run 'wazuh-manager-certs check'; "
-            "otherwise check that --master names the master by a name or address its certificate carries";
+            "; either --master does not name the master by a name or address its certificate carries, or that "
+            "certificate was issued by a CA this node's bundle does not hold (in a rotation every worker pulls the "
+            "bundle carrying the new CA before the master's certificate is reissued): then copy the master's bundle "
+            "across with scp over this node's bundle (keeping its owner and mode) and run 'wazuh-manager-certs "
+            "check'";
 
         /// @p raw with its trailing slashes dropped and a leading one guaranteed, or empty for the
         /// root. Same criterion as remoted's own normalizeGlobalPrefix()

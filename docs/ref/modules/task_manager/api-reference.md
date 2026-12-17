@@ -244,7 +244,7 @@ without an `agent`. The per-agent codes:
 | 9 | 1819 | `Direct upgrade to v5.0.0 is not supported. Please upgrade to v4.14.x first` |
 | 10 | 1820 | `Current agent version is greater or equal` |
 | 11 | 1821 | `Upgrading an agent to a version higher than the manager requires the force flag` |
-| 12 | 1822 | `The repository is not reachable` — also when the batch runs out of `upgrade_batch_deadline`. The cause is logged at WARNING, at most once a minute: `Request to the WPK repository failed for '<url>': <HTTP status or transport error>.` |
+| 12 | 1822 | `The repository is not reachable` — also when the batch runs out of `upgrade_batch_deadline`. A failed request to the repository is logged at WARNING, at most once a minute per kind of request (`versions` file, WPK download): `Request to the WPK repository failed for '<url>': <HTTP status or transport error>.`; so is a `versions` file that holds no usable line (`The WPK repository answered for '<url>' but the file holds no usable version line.`). An expired batch deadline is not logged |
 | 13 | 1823 | `The version of the WPK does not exist in the repository` |
 | 14 | 1824 | `The WPK file does not exist` |
 | 15 | 1825 | `The WPK sha1 of the file is not valid` |
