@@ -179,9 +179,6 @@ LIST(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,cJSON_ParseWithOpts
 LIST(APPEND analysisd_names "test_decoder_winevtchannel_input")
 LIST(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS}")
 
-list(APPEND analysisd_names "test_decoder_ossecalert")
-list(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS}")
-
 
 list(APPEND analysisd_names "test_analysis-state")
 list(APPEND analysisd_flags "-Wl,--wrap,time -Wl,--wrap,rem_get_qsize -Wl,--wrap,rem_get_tsize \
@@ -212,7 +209,7 @@ list(APPEND analysisd_names "test_json_decoder")
 list(APPEND analysisd_flags "-Wl,--wrap,strdup -Wl,--wrap,free")
 
 list(APPEND analysisd_names "test_ossecalert_decoder")
-list(APPEND analysisd_flags "-Wl,--wrap,strdup -Wl,--wrap,free")
+list(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,strdup -Wl,--wrap,free")
 
 list(APPEND analysisd_names "test_decoder")
 list(APPEND analysisd_flags "-Wl,--wrap,malloc -Wl,--wrap,free")
