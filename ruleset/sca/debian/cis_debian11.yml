@@ -10198,7 +10198,7 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^maxsessions\s+(\d+) compare <= 10'
-      - 'not f:/etc/ssh/sshd_config ->  n:^\s*\t*maxsessions\s*\t*(\d+) compare > 10'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxsessions\s*\t*(\d+) compare > 10'
 
   # 5.2.21 Ensure SSH LoginGraceTime is set to one minute or less (Automated)
   - id: 29669

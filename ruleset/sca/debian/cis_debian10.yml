@@ -2748,7 +2748,7 @@ checks:
           - "Credentials In Files"
     condition: any
     rules:
-      - 'c:sh -c "stat -Lc ''%a %A %u %U %g %G'' /etc/motd" -> r:644|600 &&r:-rw-r--r--|-rw------- && r:0 root 0 root'
+      - 'c:sh -c "stat -Lc ''%a %A %u %U %g %G'' /etc/motd" -> r:644|600 && r:-rw-r--r--|-rw------- && r:0 root 0 root'
       - "not f:/etc/motd"
 
   # 1.7.5 Ensure permissions on /etc/issue are configured. (Automated)
@@ -2812,7 +2812,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "stat -Lc ''%a %A %u %U %g %G'' /etc/issue" -> r:644|600 &&r:-rw-r--r--|-rw------- && r:0 root 0 root'
+      - 'c:sh -c "stat -Lc ''%a %A %u %U %g %G'' /etc/issue" -> r:644|600 && r:-rw-r--r--|-rw------- && r:0 root 0 root'
 
   # 1.7.6 Ensure permissions on /etc/issue.net are configured. (Automated)
   - id: 2547
@@ -2875,7 +2875,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "stat -Lc ''%a %A %u %U %g %G'' /etc/issue.net" -> r:644|600 &&r:-rw-r--r--|-rw------- && r:0 root 0 root'
+      - 'c:sh -c "stat -Lc ''%a %A %u %U %g %G'' /etc/issue.net" -> r:644|600 && r:-rw-r--r--|-rw------- && r:0 root 0 root'
 
   # 1.8.1 Ensure GNOME Display Manager is removed. (Automated)
   - id: 2548

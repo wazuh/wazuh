@@ -1538,8 +1538,8 @@ checks:
           - "Pre-OS Boot"
     condition: any
     rules:
-      - "c:/usr/libexec/firmwarecheckers/eficheck/eficheck --integrity-check ->  No changes detected in primary hashes"
-      - 'c:/usr/libexec/firmwarecheckers/eficheck/eficheck --integrity-check ->  MBP133\.'
+      - "c:/usr/libexec/firmwarecheckers/eficheck/eficheck --integrity-check -> r:No changes detected in primary hashes"
+      - 'c:/usr/libexec/firmwarecheckers/eficheck/eficheck --integrity-check -> r:MBP133\.'
       - 'c:sh -c "system_profiler SPiBridgeDataType | grep \"T2\"" -> r:Model Name: Apple T2 Security Chip'
       - 'c:sh -c "launchctl list | grep com.apple.driver.eficheck" -> r:com\.apple\.driver\.eficheck'
 

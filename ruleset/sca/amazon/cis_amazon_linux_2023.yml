@@ -8973,8 +8973,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
-      - 'f:/etc/ssh/sshd_config ->  n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
-      - 'not f:/etc/ssh/sshd_config ->  n:^\s*\t*maxsessions\s+(\d+) compare > 10'
+      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxsessions\s+(\d+) compare > 10'
 
   # 5.2.19 Ensure SSH LoginGraceTime is set to one minute or less. (Automated)
   - id: 31151

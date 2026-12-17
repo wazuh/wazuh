@@ -6940,7 +6940,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - "f:/etc/pam.d/su -> !r:^# && r:auth&& r:required && r:pam_wheel\\.so && r:use_uid && r:group="
+      - "f:/etc/pam.d/su -> !r:^# && r:auth && r:required && r:pam_wheel\\.so && r:use_uid && r:group="
 
   # 5.3.1.1 Ensure latest version of pam is installed. (Automated) - Not Implemented
   # 5.3.1.2 Ensure libpam-modules is installed. (Automated) - Not Implemented
@@ -8204,7 +8204,7 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - 'd:/etc/security/pwquality.conf.d -> r:.*\.conf -> !r:^# &&  r:^\s*\t*enforce_for_root'
+      - 'd:/etc/security/pwquality.conf.d -> r:.*\.conf -> !r:^# && r:^\s*\t*enforce_for_root'
 
   # 5.3.3.3.1 Ensure password history remember is configured. (Automated)
   - id: 28733

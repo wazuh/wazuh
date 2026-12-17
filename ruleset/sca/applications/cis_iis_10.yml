@@ -1266,7 +1266,7 @@ checks:
       - https://tools.ietf.org/html/rfc4217
     condition: all
     rules:
-      - 'c:%systemroot%\system32\inetsrv\appcmd.exe list config -section:system.applicationHost/sites -> r:controlChannelPolicy="SslRequire"&&dataChannelPolicy="SslRequire"'
+      - 'c:%systemroot%\system32\inetsrv\appcmd.exe list config -section:system.applicationHost/sites -> r:controlChannelPolicy="SslRequire" && r:dataChannelPolicy="SslRequire"'
 
   - id: 22028
     name: "Ensure FTP Logon attempt restrictions is enabled"
