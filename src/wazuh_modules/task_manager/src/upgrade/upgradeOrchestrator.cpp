@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <json.hpp>
 
+#include <algorithm>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -100,6 +101,15 @@ namespace task_manager::upgrade
             relative.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
                 std::string::npos)
         {
+            // The error code says only that the file does not exist; this says why. Bytes outside
+            // printable ASCII are masked so the name cannot break the log line.
+            std::string printable {relative};
+            std::replace_if(
+                printable.begin(), printable.end(), [](unsigned char c) { return c < 0x20 || c > 0x7e; }, '?');
+            LOGFN_WARN(upgradeLogFn(),
+                       "Custom WPK '%s' refused: the name must be ASCII letters, digits, '.', '_' or '-', end in "
+                       "'.wpk' and not start with a dot.",
+                       printable.c_str());
             return UpgradeError::WpkFileDoesNotExist;
         }
 
