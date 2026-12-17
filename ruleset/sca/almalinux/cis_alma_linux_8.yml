@@ -9819,7 +9819,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'not f:/etc/sysconfig/sshd -> ^\s*CRYPTO_POLICY='
+      - 'not f:/etc/sysconfig/sshd -> r:^\s*CRYPTO_POLICY='
 
   # 5.2.15 Ensure SSH warning banner is configured. (Automated)
   - id: 32172
