@@ -46,7 +46,8 @@ group. The paths are `CONTROL_SOCK` in `src/shared/include/defs.h`; the framewor
 | anything else | `Err` | Unknown command, including a message too long to be a command (logged as `Unknown command: '<command>'` at `ERROR` level) |
 
 The command is compared byte for byte and read with a single receive: a trailing newline
-(`echo restart | nc -U …`) makes it an unknown command answered `Err`, so send the bare word.
+(`echo restart | nc -U …`) makes it an unknown command answered `Err`, so send the bare word. The
+comparison stops at the first NUL byte: `restart\0`, and whatever follows the NUL, is accepted as `restart`.
 
 A `<command>` is logged as the client sent it, made safe for a one-line log: `\n`, `\r`, `\t` and `\\` stand
 for a newline, carriage return, tab and backslash, any other control or non-ASCII byte is written `\xHH`, and only

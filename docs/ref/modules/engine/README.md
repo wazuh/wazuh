@@ -1532,7 +1532,9 @@ The syntax for calling a helper function is `helper_name(args…)`. Helper funct
 - **Check helpers**: used in `check` stages — in the checklist form or inside a conditional expression — and in `first_of` branches. They test a condition on the target field: the operation succeeds when the condition holds and fails otherwise, and the event is never modified.
 - **Map helpers**: used in `map` operations. They compute a value for the target field; some of them instead read the target field and modify it in place (for example `array_append`, `trim`, `merge` or `delete`).
 
-The complete list of helpers, grouped by topic, is in the [helper functions reference](ref-helper-functions.md). Their names follow one convention:
+The complete list of helpers, grouped by topic, is in the [helper functions reference](ref-helper-functions.md). In its examples `target_field` and the other field names are placeholders, not schema fields: an asset that uses them as written fails to build (`Field 'target_field' is not defined in WCS schema and is not a temporary field`), so replace them with a schema field or a temporary one such as `_target`. The input event printed for an example does not always tell a `null` value from a missing field (a field set to `null` may be printed as absent); the sentence above each example says which case it is.
+
+Helper names follow one convention:
 
 - Names are `snake_case` English words; the only abbreviations are `ip`, `ipv4`, `ipv6`, `cidr`, `json`, `xml`, `csv`, `dsv`, `kv`, `kvdb`, `regex`, `uri`, `fqdn`, `sha1`, `hex`, `iana`, `asn`, `epoch`, `int`, `bool` and the comparison operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`.
 - A check helper reads as a sentence about the target field: `exists($f)`, `contains($f, 'x')`, `one_of($f, [...])`, `is_key_of($f, $table)`, `in_kvdb($f, 'db')`, `in_cidr($f, '10.0.0.0/8')`, `is_string($f)`. A negated check puts `not` right before the verb: `not_exists`, `is_not_string`, `not_in_kvdb`, `regex_not_match`.
@@ -1854,8 +1856,10 @@ kanban
   does not keep it either: a decoder read back from the store (a `GET`) comes without `metadata` (see
   [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.1/src/engine/source/cmstore/README.md#asset-adaptation)
   in the content store README; whether it should be kept is unresolved). The decoder schema
-  (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields; `title`, `author` and
-  `description` are required:
+  (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields and requires `title`,
+  `author` and `description`. The Engine does not apply that schema: it accepts a decoder without
+  `metadata.title` or with other metadata keys, on validation and on a policy build alike. The schema is for the
+  tools that author and validate content before it reaches the Engine:
     - `title` (string): Human-readable label (e.g., `Windows Event Log Decoder`).
     - `author` (string): Author of the decoder (e.g., `Wazuh, Inc.`).
     - `description` (string): Brief description of the decoder.

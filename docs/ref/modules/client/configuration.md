@@ -410,9 +410,10 @@ unattended recovery capability:
 
 - It is **narrower**: it rotates the key of that one agent id and cannot mint a
   new identity. A stolen secret is worth one endpoint, not the fleet.
-- It gets `client.keys`'s protection (mode `0640`, same owner), because it has
-  `client.keys`'s power. A process that can rewrite the key already owns the
-  agent.
+- It gets `client.keys`'s protection (mode `0640`, group `wazuh`), because it
+  has `client.keys`'s power. A process that can rewrite the key already owns the
+  agent. Its owner is the agent user that writes it (`wazuh:wazuh`), while the
+  packaged `client.keys` is `root:wazuh`.
 - It must stay writable by the unprivileged agent user: every rotation is
   performed by the running daemon, after the privilege drop.
 

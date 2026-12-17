@@ -52,6 +52,12 @@ are not available. Do not run a cluster against an indexer with the default 1 GB
 the host the memory for it), more as nodes are added, and expect the first feed load to take tens of minutes per
 node.
 
+One indexer serves one manager cluster. The agents' state documents are identified by the cluster name
+(`cluster.name`, `wazuh` by default) and the agent ID, and each agent's configuration and statistics documents by
+the agent ID alone, while every cluster numbers its agents from `001`. Two manager clusters that write to the same
+indexer therefore overwrite and delete each other's documents for the same agent IDs: give each manager cluster its
+own indexer.
+
 ## Agent
 
 ### Operating System Requirements

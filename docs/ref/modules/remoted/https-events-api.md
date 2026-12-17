@@ -200,7 +200,7 @@ a token is either exactly this profile or it is rejected.
 
 | Part | Value |
 | --- | --- |
-| JOSE header | exactly `{"alg":"HS256","kid":"<agent-id>","typ":"wazuh-agent+jwt"}` — no other member, `kid` in the canonical zero-padded form of the agent id (`001`, not `1`) |
+| JOSE header | exactly these three members, `{"alg":"HS256","kid":"<agent-id>","typ":"wazuh-agent+jwt"}` — no other member and no duplicate; their order and insignificant whitespace are not checked. `kid` in the canonical zero-padded form of the agent id (`001`, not `1`) |
 | Claims | exactly six: `exp`, `iat`, `iss` (`wazuh-agent/<agent-id>`), `jti`, `nbf` (= `iat`), `sub` (= `<agent-id>`). No `aud`: the `typ` fixes the domain of the token, and a fixed audience value would add nothing an operator could vary |
 | `iat`/`nbf`/`exp` | UNIX seconds, integers; the agent always emits `exp - iat` = 60 s, and the verifier accepts `0 < exp - iat <= 60` with `nbf = iat`. A token is accepted while `iat <= now + jwt_clock_skew`, `now <= exp + jwt_clock_skew` and `now - iat <= jwt_max_age + jwt_clock_skew` ([`remoted.jwt_max_age`](configuration.md#remotedjwt_max_age) 60 s, [`remoted.jwt_clock_skew`](configuration.md#remotedjwt_clock_skew) 30 s by default). Because `exp` is at most `iat + 60`, raising `jwt_max_age` above 60 s does not widen the window; only `jwt_clock_skew` does |
 | `jti` | 16 CSPRNG bytes, base64url (22 chars), fresh for every request — the agent never reuses a token, and the manager keeps no replay store (see below) |
@@ -463,6 +463,9 @@ same class ([RFC 6750 §3](https://www.rfc-editor.org/rfc/rfc6750#section-3)). E
 failure keeps the same generic message — the class is the machine-readable part, and it is
 deliberately coarser than the manager's own diagnosis (which stays in its log and in the
 `remoted.auth.reject.*` metrics): it tells the agent **what to do**, not what failed.
+`POST /enroll` carries the same class and message in its own nested envelope,
+`{"error":{"code":"<class>","message":"Invalid client authentication"}}`
+([Enrollment endpoint](#error-handling-2)).
 
 | `code` / `error_description` | `WWW-Authenticate` | Meaning | The agent should |
 |---|---|---|---|

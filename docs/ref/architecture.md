@@ -226,7 +226,7 @@ when the configuration cannot be read at all, `status` lists those two only whil
 | `restart` | Runs the first three pre-start checks **while the manager is still running** (a refusal leaves it up), stops every daemon, resolves credentials, and starts them again; a daemon that fails to start leaves the manager stopped, as `start` does. |
 | `reload` | `restart` for every daemon except `wazuh-manager-remoted`, which keeps running, so agent connections stay up (also when a daemon fails to start: the reload stops the daemons it started, and remoted is left running alone). Its checks still include `wazuh-manager-remoted -t`: remoted reads the configuration at its next restart, so a `remote` change it would refuse is refused now, while the manager is up. |
 | `check` | Runs the first three pre-start checks and nothing else: no daemon is stopped or started, no lock is taken, and the `var/run/<daemon>.failed` verdicts of the last start are left alone. Exits `0` when a start would pass them (`Configuration and credentials checks passed.`, or `{"error":0,"data":[]}` with `-j`) and `1` otherwise, with the same message, `-j` error code (`20`, `21` or `22`) and log lines the start would print. Run it as `root`, like `start`: `wazuh-manager-control` is `root:root 0750`, so any other user gets `Permission denied` (shell exit `126`) and no check runs. Step 4 is not part of it — it opens the keystore, which must not happen while the manager is up — so what only step 4 refuses (an indexer password in neither the keystore nor any source, the resolver's lock held for over 60 seconds) passes the check and still refuses the start that follows. |
-| `status` | Prints `<daemon> is running...` or `<daemon> not running...` per daemon (`refused its configuration...` or `failed to start...` when the last `start` left that verdict in `var/run/<daemon>.failed`), and exits `1` when any daemon is down. A daemon that does not run as `wazuh-manager` counts as not running, with the same `left running` line as `stop`. |
+| `status` | Prints `<daemon> is running...` or `<daemon> not running...` per daemon (`refused its configuration...` or `failed to start...` when the last `start` left that verdict in `var/run/<daemon>.failed`), and exits `1` when any daemon is down. A daemon that does not run as `wazuh-manager` counts as not running, with the same `left running` line as `stop`. The check is on the process (its pid file and that the pid is alive), not on what the daemon does: one that is alive but stuck (stopped with `SIGSTOP`, or hung) is reported `is running...` with exit status `0`. The Server API reads the same pid files, and a request that needs the stuck daemon can end in `500` *Timeout executing API request* (error `3021`) instead. |
 | `enable debug` / `disable debug` | Make every later start pass `-d` to the daemons (or stop doing so), recorded as the one `DEBUG_CLI` line of `bin/.process_list`. `debug` is the only accepted option: a missing or other option prints the usage (one `{"error":1,…}` document with `-j`) and exits `1` before the start lock is taken; success prints nothing, or `{"error":0,"data":[]}` with `-j`. `wazuh-manager-analysisd` gets it too, at its `-t` and at its launch: one `-d` is the engine's debug level and takes priority over the internal option `analysisd.debug` ([Engine configuration](modules/engine/configuration.md)). |
 | `info` | Prints `WAZUH_VERSION`, `WAZUH_REVISION` and `WAZUH_TYPE` (`manager`); `-v`, `-r` and `-t` print one of them alone. With `-j`, `{"error":0,"data":[…]}` holds the three, or the one asked for; an unknown flag is `{"error":1,…}`. |
 
@@ -239,6 +239,10 @@ refuses the command:
    then each daemon's own `-t`: its configuration and internal options (`wazuh.thread_stack_size` included),
    the TLS files it loads, and for `wazuh-manager-authd` the enrollment password and
    `/etc/wazuh-manager/client.keys`, opened as the service user the way the start opens it.
+   A daemon run by hand as another user leaves what it rewrites owned by that user:
+   `wazuh-manager-authd -u root -g root` leaves `client.keys` root-owned, and the next start is refused
+   here (`Unable to open /etc/wazuh-manager/client.keys (key file) … It must be owned by
+   wazuh-manager:wazuh-manager with mode 0660.`) until the owner is restored.
 4. `bin/wazuh-manager-resolve-credentials --prestart`, which completes what it can and refuses what it
    cannot. On `restart` and `reload` it runs after the stop; it is skipped while
    `wazuh-manager-modulesd` is running.
@@ -264,9 +268,9 @@ the configuration is readable again.
 
 An unknown action prints the usage and exits `1`; with `-j` it prints only `{"error":1,"message":"Invalid action: <action>."}` (or `Missing action.`).
 Anything after `start`, `stop`, `restart`, `reload`, `check` or `status` is ignored, not refused:
-`wazuh-manager-control check extra` is `check`. The daemons inherit the command's standard output,
-so redirect `start` to a file rather than piping it: a pipe never sees end-of-file and the command
-appears to hang. On a systemd host the `wazuh-manager` unit drives the same script (`ExecStart`, `ExecStop`, `ExecReload`); its
+`wazuh-manager-control check extra` is `check`. Each daemon redirects its standard input, output and
+error to `/dev/null` when it detaches, so none of them keeps the command's output open: `start` can be
+piped or redirected and returns once the last daemon is up. On a systemd host the `wazuh-manager` unit drives the same script (`ExecStart`, `ExecStop`, `ExecReload`); its
 `TimeoutStartSec=180` bounds `start` and also `reload` (systemd times `ExecReload` with the start timeout), which
 covers the engine wait in both. A `systemctl stop` or `restart` runs `wazuh-manager-control stop` twice, as
 `ExecStop` and then as `ExecStopPost` (the second finds nothing left to stop), and `TimeoutSec=45` bounds each

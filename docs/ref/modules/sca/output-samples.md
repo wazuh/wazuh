@@ -74,6 +74,12 @@ so that rule is satisfied, and that is what fails the check. `reason` lists it u
 `Rules satisfied (condition 'none')`. The other four rules were not satisfied and are not listed.
 See [Reading `reason`](architecture.md#reading-reason).
 
+`check.result` is not only `Passed` or `Failed`. A check is `Not applicable` when its policy's
+requirements are not met on the host or when a rule could not be evaluated there (a file that does
+not exist, an invalid rule); on a default agent a large share of the documents has this result, and
+`check.reason` says why. `Not run` is the result of a check that has not been evaluated yet or whose
+command timed out (see [Result values](database-schema.md)).
+
 ---
 
 ## Stateless Event
@@ -144,6 +150,15 @@ Check 28667 from the same scan, an `all` check that went from `Passed` to `Faile
 An `all` check passes only when every rule is satisfied. The first rule, a warning of at least 7
 days, no longer is, so it is listed under `Rules not satisfied (condition 'all')`. The second rule
 still holds and is not listed.
+
+`previous` holds the old value of every field that changed, and `changed_fields` names them. The
+reason of a `Passed` check is empty, so it is not listed here; when the previous result had a reason
+(`Failed`, `Not applicable`), `changed_fields` is `["check.reason", "check.result", "check.version"]`
+and `previous` also carries the old `reason`.
+
+The engine indexes the event in the `wazuh-events-v5-security` data stream with
+`wazuh.integration.name` `wazuh-sca` and `event.action` `policy-check-evaluated`; `event.type`
+contains `change`.
 
 ### Policy changed
 
