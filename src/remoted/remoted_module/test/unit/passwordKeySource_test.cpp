@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <ctime>
 #include <functional>
 #include <memory>
 #include <thread>
@@ -431,6 +432,60 @@ namespace
 
         ASSERT_TRUE(waitFor([&] { return source.currentKey().has_value(); }));
         EXPECT_EQ(*source.currentKey(), *originalKey);
+    }
+
+    // Process-wide CPU time in seconds (summed over all threads).
+    static double processCpuSeconds()
+    {
+        timespec ts {};
+        clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts);
+        return static_cast<double>(ts.tv_sec) + static_cast<double>(ts.tv_nsec) / 1.0e9;
+    }
+
+    // Regression guard for wazuh/wazuh#42625 (same pattern as the client.keys watcher): the
+    // watched file is moved aside and straight back, so the watch stays alive on the moved
+    // inode and the drain re-arms on IN_MOVE_SELF. The re-arm's inotify_rm_watch() synchronously
+    // queues an IN_IGNORED for the watch it just removed; if that event is treated as a fresh
+    // invalidation, the loop re-arms again, whose rm_watch() queues the next IN_IGNORED, and so
+    // on forever: one thread pinned at 100% CPU re-arming thousands of times per second while
+    // authd.pass sits untouched.
+    TEST_F(PasswordKeySourceTest, WatcherSettlesAfterTheFileIsMovedAsideAndRecreated)
+    {
+        writeFile("MyEnrollmentSecret123\n");
+        PasswordKeySource source(m_path, /*refreshIntervalSeconds=*/1);
+        const auto originalKey = source.currentKey();
+        ASSERT_TRUE(originalKey.has_value());
+
+        const std::string asidePath = m_path + ".aside";
+        // Two renames back-to-back -- aside and straight back, a ~1-syscall gap -- so the
+        // re-arm's add_watch() always finds the path present. Recreating the path with a write
+        // instead would leave a ~10 us gap that the watcher's wake-up + drain + re-arm fits
+        // inside: add_watch() would fail with ENOENT, the watch would die, and the queued
+        // IN_IGNORED would quietly re-arm it -- the pre-fix watcher would never spin, and the
+        // test would miss the bug.
+        ASSERT_EQ(rename(m_path.c_str(), asidePath.c_str()), 0);
+        ASSERT_EQ(rename(asidePath.c_str(), m_path.c_str()), 0);
+
+        // Give the watcher time to process the events and -- if buggy -- to enter the
+        // rm_watch -> IN_IGNORED -> rm_watch feedback loop.
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+        // From here the file is never touched: the watcher must be asleep in poll(), so the
+        // process burns no measurable CPU. A spinning watcher consumes essentially the whole
+        // window on one core; require less than a third of it.
+        const double cpuBefore = processCpuSeconds();
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        const double cpuDelta = processCpuSeconds() - cpuBefore;
+        EXPECT_LT(cpuDelta, 0.15) << "the watcher thread is spinning after a single file replacement";
+
+        // And the watch must still be functional: a subsequent rewrite hot-reloads.
+        writeFile("SomeOtherSecret456\n");
+        EXPECT_TRUE(waitFor(
+            [&]
+            {
+                const auto key = source.currentKey();
+                return key.has_value() && *key != *originalKey;
+            }));
     }
 
 } // namespace
