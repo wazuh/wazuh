@@ -1405,6 +1405,32 @@ void test_os_trimcrlf_NULL(void **state) {
     assert_null(str);
 }
 
+void test_w_parse_time_valid(void **state) {
+    assert_int_equal(w_parse_time("0"), 0);
+    assert_int_equal(w_parse_time("10"), 10);
+    assert_int_equal(w_parse_time("10s"), 10);
+    assert_int_equal(w_parse_time("5m"), 5 * 60);
+    assert_int_equal(w_parse_time("2h"), 2 * 3600);
+    assert_int_equal(w_parse_time("1d"), 86400);
+    assert_int_equal(w_parse_time("1w"), 604800);
+}
+
+void test_w_parse_time_invalid(void **state) {
+    assert_int_equal(w_parse_time(NULL), -1);
+    assert_int_equal(w_parse_time(""), -1);
+    assert_int_equal(w_parse_time("m"), -1);
+    assert_int_equal(w_parse_time("-5"), -1);
+    assert_int_equal(w_parse_time("-5s"), -1);
+    assert_int_equal(w_parse_time("1.5m"), -1);
+    assert_int_equal(w_parse_time("10 s"), -1);
+    assert_int_equal(w_parse_time("500ms"), -1);
+    assert_int_equal(w_parse_time("1mo"), -1);
+    assert_int_equal(w_parse_time("5min"), -1);
+    assert_int_equal(w_parse_time("10sec"), -1);
+    assert_int_equal(w_parse_time("10s "), -1);
+    assert_int_equal(w_parse_time("99999999999999999999w"), -1);
+}
+
 /* Tests */
 
 int main(void) {
@@ -1547,7 +1573,10 @@ int main(void) {
         cmocka_unit_test(test_os_strcnt),
         // Test os_trimcrlf
         cmocka_unit_test(test_os_trimcrlf),
-        cmocka_unit_test(test_os_trimcrlf_NULL)
+        cmocka_unit_test(test_os_trimcrlf_NULL),
+        // Test w_parse_time
+        cmocka_unit_test(test_w_parse_time_valid),
+        cmocka_unit_test(test_w_parse_time_invalid)
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

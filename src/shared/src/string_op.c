@@ -765,35 +765,55 @@ int w_parse_bool(const char * string) {
 // Parse positive time string into seconds
 
 long w_parse_time(const char * string) {
+    if (string == NULL) {
+        return -1;
+    }
+
     char * end;
+    errno = 0;
     long seconds = strtol(string, &end, 10);
 
-    if (seconds < 0 || (seconds == LONG_MAX && errno == ERANGE)) {
+    if (end == string || seconds < 0 || (seconds == LONG_MAX && errno == ERANGE)) {
+        return -1;
+    }
+
+    if (*end != '\0' && *(end + 1) != '\0') {
         return -1;
     }
 
     switch (*end) {
     case '\0':
+    case 's':
         break;
     case 'w':
+        if (seconds > LONG_MAX / W_WEEK_SECONDS) {
+            return -1;
+        }
         seconds *= W_WEEK_SECONDS;
         break;
     case 'd':
+        if (seconds > LONG_MAX / W_DAY_SECONDS) {
+            return -1;
+        }
         seconds *= W_DAY_SECONDS;
         break;
     case 'h':
+        if (seconds > LONG_MAX / W_HOUR_SECONDS) {
+            return -1;
+        }
         seconds *= W_HOUR_SECONDS;
         break;
     case 'm':
+        if (seconds > LONG_MAX / W_MINUTE_SECONDS) {
+            return -1;
+        }
         seconds *= W_MINUTE_SECONDS;
-        break;
-    case 's':
         break;
     default:
         return -1;
     }
 
-    return seconds >= 0 ? seconds : -1;
+    return seconds;
 }
 
 // Parse positive size string into bytes
