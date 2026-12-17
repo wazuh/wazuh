@@ -2828,8 +2828,8 @@ static std::vector<PersistedPort> runPortsAgent(const nlohmann::json& ports, con
         t.join();
     }
 
-    // The first destroy() can race the end of the scan and leave the database open; this one
-    // releases it, so the caller can open the file.
+    // The first destroy() can find the scan mutex still held and skip closing the database; t is
+    // joined now, so no scan or callback runs any more, and this one closes it.
     Syscollector::instance().destroy();
 
     EXPECT_EQ(std::future_status::ready, scanResult);
@@ -2942,6 +2942,9 @@ TEST_F(SyscollectorImpTest, PortsListeningOnlyWithoutInodeReportEveryListener)
     ports.push_back(portRow(0, "tcp", "0.0.0.0", 5355, "0.0.0.0", 0, 10, "listening"));
     ports.push_back(portRow(0, "tcp", "0.0.0.0", 5355, "0.0.0.0", 0, 20, "listening"));
     ports.push_back(portRow(0, "tcp", "10.0.0.5", 5355, "10.0.0.20", 50001, 10, "established"));
+    // UDP is reported whatever the setting.
+    ports.push_back(portRow(0, "udp", "0.0.0.0", 5454, "0.0.0.0", 0, 30, ""));
+    ports.push_back(portRow(0, "udp", "0.0.0.0", 5454, "0.0.0.0", 0, 40, ""));
 
     const auto persisted {runPortsAgent(ports, false)};
 
@@ -2952,8 +2955,10 @@ TEST_F(SyscollectorImpTest, PortsListeningOnlyWithoutInodeReportEveryListener)
         summaries.insert(portSummary(doc.data));
     }
 
-    EXPECT_EQ(persisted.size(), 2u);
-    EXPECT_EQ(summaries, (std::set<std::string> {"tcp:0.0.0.0:5355:0.0.0.0:0:10", "tcp:0.0.0.0:5355:0.0.0.0:0:20"}));
+    const std::set<std::string> expected {"tcp:0.0.0.0:5355:0.0.0.0:0:10", "tcp:0.0.0.0:5355:0.0.0.0:0:20",
+                                          "udp:0.0.0.0:5454:0.0.0.0:0:30", "udp:0.0.0.0:5454:0.0.0.0:0:40"};
+    EXPECT_EQ(persisted.size(), 4u);
+    EXPECT_EQ(summaries, expected);
 }
 
 TEST_F(SyscollectorImpTest, PortsWithInodeKeepTheirIdentity)
@@ -3070,7 +3075,9 @@ TEST_F(SyscollectorImpTest, PortsUpgradeReplacesRowsKeyedAgainUnderTheirOldId)
             "sync, checksum, version FROM dbsync_ports;");
     execSql(db, "DROP TABLE dbsync_ports;");
     execSql(db, "ALTER TABLE dbsync_ports_old RENAME TO dbsync_ports;");
+    execSql(db, "UPDATE dbsync_ports SET version = 7;");
     execSql(db, "PRAGMA user_version = 2;");
+    const auto checksumsBefore {selectSql(db, "SELECT checksum FROM dbsync_ports WHERE source_port IN (22, 3389) ORDER BY source_port;")};
     sqlite3_close(db);
 
     const auto persisted {runPortsAgent(ports, true)};
@@ -3095,7 +3102,38 @@ TEST_F(SyscollectorImpTest, PortsUpgradeReplacesRowsKeyedAgainUnderTheirOldId)
     const Rows keys {{"0", "3389", ""}, {"0", "445", "10.0.0.20:50001"}, {"11", "22", ""}};
     EXPECT_EQ(selectSql(db, "PRAGMA user_version;"), latestVersion);
     EXPECT_EQ(selectSql(db, "SELECT file_inode, source_port, port_key FROM dbsync_ports ORDER BY file_inode, source_port DESC;"), keys);
+    // Rows that keep their ID are copied as they were.
+    const Rows keptVersions {{"7"}, {"7"}};
+    EXPECT_EQ(selectSql(db, "SELECT checksum FROM dbsync_ports WHERE source_port IN (22, 3389) ORDER BY source_port;"), checksumsBefore);
+    EXPECT_EQ(selectSql(db, "SELECT version FROM dbsync_ports WHERE source_port IN (22, 3389) ORDER BY source_port;"), keptVersions);
     sqlite3_close(db);
+}
+
+// Linux lists half-open (syn_recv) and orphaned sockets with no inode: like Windows and macOS
+// sessions, they are told apart by the remote address.
+TEST_F(SyscollectorImpTest, PortsInOtherStatesWithoutInodeReportEverySession)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(7, "tcp", "10.0.0.5", 443, "0.0.0.0", 0, 100, "listening"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.20", 50001, 0, "syn_recv"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.21", 50002, 0, "syn_recv"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.22", 50003, 0, "fin_wait2"));
+
+    const auto persisted {runPortsAgent(ports, true)};
+
+    std::set<std::string> ids;
+
+    for (const auto& doc : persisted)
+    {
+        ids.insert(doc.id);
+    }
+
+    const std::set<std::string> expected {portsHashId("7:tcp:10.0.0.5:443"),
+                                          portsHashId("0:tcp:10.0.0.5:443:10.0.0.20:50001"),
+                                          portsHashId("0:tcp:10.0.0.5:443:10.0.0.21:50002"),
+                                          portsHashId("0:tcp:10.0.0.5:443:10.0.0.22:50003")};
+    EXPECT_EQ(persisted.size(), 4u);
+    EXPECT_EQ(ids, expected);
 }
 
 // TIME_WAIT sockets have no inode on any platform and keep the identity they had: one row per
