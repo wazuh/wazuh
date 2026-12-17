@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 
 #### Fixed
 
+- Fixed logcollector cutting `command` output, and ending the command, at the file check or `max_lines`. ([#42704](https://github.com/wazuh/wazuh/pull/42704))
 - Fixed the FIM warning for a `recursion_level` above 320 naming 320 as the depth set, while the agent applies `syscheck.default_max_depth` (256 by default). The warning now names the depth applied, also when `wazuh-agentd` or `verify-agent-conf` check a shared configuration. ([#42623](https://github.com/wazuh/wazuh/pull/42623))
 
 ## [v4.14.13]
