@@ -39,9 +39,10 @@ A group name may contain `a-z`, `A-Z`, `0-9`, `_`, `-` and `.`, up to 128 charac
 creates it and up to 255 when `agent_groups` does (the API still lists, assigns and deletes a longer
 group made with `agent_groups`; the agents' `POST /download` accepts a wider set when it looks a group up,
 adding `:` `;` `=` `+` `!` `@` `(` `)`, but the API and `agent_groups` never create such a name);
-`.`, `..` and `all` are refused, and so is `default`, which always exists
+`.`, `..`, `all` and `null` are refused, and so is `default`, which always exists
 and cannot be deleted; creating `default` is refused in any letter case (`Default`, `DEFAULT`) with
-`1711`. Other names are case-sensitive: `Web` and `web` are two groups, with their own directories
+`1711`. A `null` group created before the name was reserved can only be deleted
+(`DELETE /groups?groups_list=null` or `agent_groups -r -g null`). Other names are case-sensitive: `Web` and `web` are two groups, with their own directories
 and configurations, and looking up a group's agents (`GET /groups/{group_id}/agents`, `GET /agents?group=`,
 `agent_groups -l -g`) matches the name exactly. A new group directory is created `wazuh-manager:wazuh-manager`, mode `0700`,
 with its `agent.conf` at mode `0660`.

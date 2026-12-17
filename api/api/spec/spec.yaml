@@ -1363,7 +1363,7 @@ components:
       type: object
       properties:
         group_id:
-          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.' and '..' are restricted."
+          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.', '..', 'all' and 'null' are restricted."
           type: string
           format: group_names
           maxLength: 128

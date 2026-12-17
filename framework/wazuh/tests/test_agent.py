@@ -578,6 +578,16 @@ def test_agent_get_agents_in_group_unbalanced_q(mock_get_groups, mock_get_agents
     mock_get_agents.assert_not_called()
 
 
+@patch('wazuh.agent.get_agents')
+@patch('wazuh.agent.get_groups', return_value=['default', 'null'])
+def test_agent_get_agents_in_group_reserved_name(mock_get_groups, mock_get_agents):
+    """A group named `null` is rejected: `group=null` would select the agents with no group."""
+    with pytest.raises(WazuhError, match='.* 1722 .*'):
+        get_agents_in_group(group_list=['null'])
+
+    mock_get_agents.assert_not_called()
+
+
 @pytest.mark.parametrize('agent_list, expected_items', [
     (['001', '002', '003'], ['001', '002', '003']),
     (['001', '400', '002', '500'], ['001', '002'])
