@@ -542,11 +542,15 @@ int main(int argc, char** argv)
                 errors.emplace_back("a real change to a monitored host file was dropped because the writer "
                                     "was in another mount namespace");
             }
-            checks++;
         }
         fs::remove(inherited);
 
-        checks += 2 + static_cast<int>(decoy_ran);
+        /* A namespace this runner could not build is skipped and counts
+         * nothing. One it did build counts its check either way: a write that
+         * failed inside it is a failed check, not an absent one, and leaving
+         * it out would report one more failure than there were checks. */
+        checks += 2 + static_cast<int>(decoy_result != DECOY_NO_NAMESPACE) +
+                  static_cast<int>(inherited_result != DECOY_NO_NAMESPACE);
         failures += static_cast<int>(errors.size());
         for (const auto& error : errors)
         {

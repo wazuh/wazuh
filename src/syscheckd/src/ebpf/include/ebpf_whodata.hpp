@@ -130,6 +130,10 @@ unsigned int read_mnt_ns(const char* path);
  * instead of looking it up, so every branch is reachable from a test. */
 bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_ns);
 
+/* Clears the one-shot that makes the drop notice a once-per-run line, so a
+ * test can observe it whatever order the tests run in. */
+void reset_foreign_mnt_ns_report();
+
 
 /* Releases every event still waiting for a completion that is not coming.
  * Called when the ring goes idle, and on teardown. */

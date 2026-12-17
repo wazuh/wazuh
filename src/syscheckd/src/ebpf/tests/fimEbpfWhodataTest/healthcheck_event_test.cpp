@@ -84,6 +84,7 @@ class HealthcheckEventTest : public ::testing::Test
             MockFimebpf::mock_fim_conf = mock_fim_conf_success;
             MockFimebpf::SetMockFunctions();
             kernelEventQueue.setMaxSize(16);
+            reset_foreign_mnt_ns_report();
         }
         void TearDown() override
         {
@@ -440,10 +441,8 @@ TEST_F(HealthcheckEventTest, ForeignNamespaceEventNamingNoFileHereIsDropped)
     }
 
     /* The drop is announced once per run, so an operator can tell "nothing
-     * changed" from "we discarded it". Like WarnsOnceWhenBypassingThePendingLimit
-     * above, this counts on being the first test in the binary to reach its
-     * one-shot flag; a later reordering fails here loudly rather than quietly
-     * dropping the check. */
+     * changed" from "we discarded it". SetUp() clears that one-shot, so this
+     * holds whatever order the tests run in. */
     static int notices;
     notices = 0;
     fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
