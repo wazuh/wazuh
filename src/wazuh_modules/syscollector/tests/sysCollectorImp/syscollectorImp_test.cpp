@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sqlite3.h>
 #include <thread>
 
@@ -25,6 +26,7 @@
 #include "module_query_errors.h"
 #include "syscollectorTablesDef.hpp"
 #include "schemaValidator.hpp"
+#include "hashHelper.h"
 
 #include <mock_sysinfo.hpp>
 #include "mock_agent_sync_protocol.hpp"
@@ -2753,6 +2755,361 @@ TEST_F(SyscollectorImpTest, PortsAllNewTimeWaitSetReportsNoChange)
 
     runPortsScan(true, firstWalk, {"created:tcp:22:sshd"}, SYSCOLLECTOR_TEST_DB_PATH);
     runPortsScan(true, secondWalk, {}, SYSCOLLECTOR_TEST_DB_PATH);
+}
+
+struct PersistedPort
+{
+    Operation_t operation;
+    std::string id;
+    nlohmann::json data;
+};
+
+// One agent run with only ports enabled: a single scan, then stop. Returns what was persisted.
+static std::vector<PersistedPort> runPortsAgent(const nlohmann::json& ports, const bool portsAll)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+    EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(ports));
+
+    std::mutex persistedMutex;
+    std::vector<PersistedPort> persisted;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&persistedMutex, &persisted](const std::string & id, Operation_t operation, const std::string&, const std::string & data, uint64_t)
+        {
+            std::lock_guard<std::mutex> lock{persistedMutex};
+            persisted.push_back({operation, id, nlohmann::json::parse(data)});
+        }
+    };
+
+    std::function<void(const std::string&)> callbackData
+    {
+        [](const std::string&) {}
+    };
+
+    std::promise<void> portsScanned;
+    std::once_flag portsScannedOnce;
+    std::function<void(const modules_log_level_t, const std::string&)> logCallback
+    {
+        [&portsScanned, &portsScannedOnce](const modules_log_level_t /*level*/, const std::string & log)
+        {
+            if (log == "Ending ports scan")
+            {
+                std::call_once(portsScannedOnce, [&portsScanned]()
+                {
+                    portsScanned.set_value();
+                });
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &logCallback, portsAll]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackData,
+                                          callbackDataPersist,
+                                          logCallback,
+                                          SYSCOLLECTOR_TEST_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, true, portsAll, false, false, false, false, false, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    const auto scanResult {portsScanned.get_future().wait_for(std::chrono::seconds{30})};
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    // The first destroy() can race the end of the scan and leave the database open; this one
+    // releases it, so the caller can open the file.
+    Syscollector::instance().destroy();
+
+    EXPECT_EQ(std::future_status::ready, scanResult);
+
+    std::lock_guard<std::mutex> lock{persistedMutex};
+    return persisted;
+}
+
+static nlohmann::json portRow(const int64_t inode,
+                              const std::string& transport,
+                              const std::string& sourceIp,
+                              const int64_t sourcePort,
+                              const std::string& destinationIp,
+                              const int64_t destinationPort,
+                              const int64_t pid,
+                              const std::string& state,
+                              const std::string& processName = "proc")
+{
+    return {{"file_inode", inode},
+        {"network_transport", transport},
+        {"source_ip", sourceIp},
+        {"source_port", sourcePort},
+        {"destination_ip", destinationIp},
+        {"destination_port", destinationPort},
+        {"host_network_egress_queue", 0},
+        {"host_network_ingress_queue", 0},
+        {"interface_state", state},
+        {"process_pid", pid},
+        {"process_name", processName}};
+}
+
+// transport:source:destination:pid of a persisted port document.
+static std::string portSummary(const nlohmann::json& doc)
+{
+    return doc.at("network").at("transport").get<std::string>() + ":" +
+           doc.at("source").at("ip").at(0).get<std::string>() + ":" +
+           std::to_string(doc.at("source").at("port").get<int64_t>()) + ":" +
+           (doc.at("destination").at("ip").is_null() ? std::string {} : doc.at("destination").at("ip").at(0).get<std::string>()) + ":" +
+           std::to_string(doc.at("destination").at("port").get<int64_t>()) + ":" +
+           std::to_string(doc.at("process").at("pid").get<int64_t>());
+}
+
+// Lowercase hex of the SHA-1, written here rather than with a library helper so the expected IDs
+// do not depend on the helper the code under test uses.
+static std::string portsHashId(const std::string& primaryKey)
+{
+    const std::string key {std::string {"dbsync_ports:"} + primaryKey};
+    Utils::HashData hash(Utils::HashType::Sha1);
+    hash.update(key.c_str(), key.size());
+
+    std::string hex;
+    char byteHex[3];
+
+    for (const auto byte : hash.hash())
+    {
+        std::snprintf(byteHex, sizeof(byteHex), "%02x", static_cast<unsigned int>(byte));
+        hex += byteHex;
+    }
+
+    return hex;
+}
+
+TEST_F(SyscollectorImpTest, PortsWithoutInodeReportEverySessionAndProcess)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(0, "tcp", "0.0.0.0", 445, "0.0.0.0", 0, 4, "listening"));
+    // A server's sessions on one local address, one per client.
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 445, "10.0.0.20", 50001, 4, "established"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 445, "10.0.0.21", 50002, 4, "established"));
+    // The same session read twice, or held by a second process, is still one row.
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 445, "10.0.0.20", 50001, 4, "established"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 445, "10.0.0.20", 50001, 5, "established"));
+    // Several processes bound to one UDP address.
+    ports.push_back(portRow(0, "udp", "0.0.0.0", 5353, "", 0, 100, ""));
+    ports.push_back(portRow(0, "udp", "0.0.0.0", 5353, "", 0, 200, ""));
+    // Addresses whose fields run together the same way are different sockets.
+    ports.push_back(portRow(0, "tcp", "10.0.0.1", 22, "0.0.0.0", 0, 300, "listening"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.12", 2, "0.0.0.0", 0, 300, "listening"));
+
+    const auto persisted {runPortsAgent(ports, true)};
+
+    std::set<std::string> summaries;
+    std::set<std::string> ids;
+
+    for (const auto& doc : persisted)
+    {
+        EXPECT_EQ(OPERATION_CREATE, doc.operation);
+        summaries.insert(portSummary(doc.data));
+        ids.insert(doc.id);
+    }
+
+    EXPECT_EQ(persisted.size(), 7u);
+    EXPECT_EQ(ids.size(), 7u);
+    const std::set<std::string> expected
+    {
+        "tcp:0.0.0.0:445:0.0.0.0:0:4",
+        "tcp:10.0.0.5:445:10.0.0.20:50001:4",
+        "tcp:10.0.0.5:445:10.0.0.21:50002:4",
+        "udp:0.0.0.0:5353::0:100",
+        "udp:0.0.0.0:5353::0:200",
+        "tcp:10.0.0.1:22:0.0.0.0:0:300",
+        "tcp:10.0.0.12:2:0.0.0.0:0:300"
+    };
+    EXPECT_EQ(summaries, expected);
+}
+
+TEST_F(SyscollectorImpTest, PortsListeningOnlyWithoutInodeReportEveryListener)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(0, "tcp", "0.0.0.0", 5355, "0.0.0.0", 0, 10, "listening"));
+    ports.push_back(portRow(0, "tcp", "0.0.0.0", 5355, "0.0.0.0", 0, 20, "listening"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 5355, "10.0.0.20", 50001, 10, "established"));
+
+    const auto persisted {runPortsAgent(ports, false)};
+
+    std::set<std::string> summaries;
+
+    for (const auto& doc : persisted)
+    {
+        summaries.insert(portSummary(doc.data));
+    }
+
+    EXPECT_EQ(persisted.size(), 2u);
+    EXPECT_EQ(summaries, (std::set<std::string> {"tcp:0.0.0.0:5355:0.0.0.0:0:10", "tcp:0.0.0.0:5355:0.0.0.0:0:20"}));
+}
+
+TEST_F(SyscollectorImpTest, PortsWithInodeKeepTheirIdentity)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(11, "tcp", "10.0.0.1", 22, "10.0.0.2", 5000, 100, "established", "sshd"));
+    // A second process holding the same socket is still the same row.
+    ports.push_back(portRow(11, "tcp", "10.0.0.1", 22, "10.0.0.2", 5000, 101, "established", "sshd"));
+
+    auto persisted {runPortsAgent(ports, true)};
+
+    ASSERT_EQ(persisted.size(), 1u);
+    EXPECT_EQ(OPERATION_CREATE, persisted[0].operation);
+    EXPECT_EQ(persisted[0].id, portsHashId("11:tcp:10.0.0.1:22"));
+    EXPECT_EQ(persisted[0].data.at("process").at("pid"), 100);
+
+    // The socket moving to another process is a change of that row, under the same ID.
+    ports.erase(0);
+    persisted = runPortsAgent(ports, true);
+
+    ASSERT_EQ(persisted.size(), 1u);
+    EXPECT_EQ(OPERATION_MODIFY, persisted[0].operation);
+    EXPECT_EQ(persisted[0].id, portsHashId("11:tcp:10.0.0.1:22"));
+    EXPECT_EQ(persisted[0].data.at("process").at("pid"), 101);
+}
+
+TEST_F(SyscollectorImpTest, PortsWithoutInodeKeepTheirIdAcrossScans)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 3389, "10.0.0.20", 50001, 900, "established", "svchost"));
+
+    auto persisted {runPortsAgent(ports, true)};
+
+    ASSERT_EQ(persisted.size(), 1u);
+    EXPECT_EQ(OPERATION_CREATE, persisted[0].operation);
+    EXPECT_EQ(persisted[0].id, portsHashId("0:tcp:10.0.0.5:3389:10.0.0.20:50001"));
+
+    // Nothing changed: no event.
+    EXPECT_TRUE(runPortsAgent(ports, true).empty());
+
+    ports[0]["host_network_egress_queue"] = 5;
+    persisted = runPortsAgent(ports, true);
+
+    ASSERT_EQ(persisted.size(), 1u);
+    EXPECT_EQ(OPERATION_MODIFY, persisted[0].operation);
+    EXPECT_EQ(persisted[0].id, portsHashId("0:tcp:10.0.0.5:3389:10.0.0.20:50001"));
+}
+
+static void execSql(sqlite3* db, const std::string& sql)
+{
+    char* errMsg {nullptr};
+
+    if (SQLITE_OK != sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &errMsg))
+    {
+        const std::string msg {errMsg ? errMsg : "unknown error"};
+        sqlite3_free(errMsg);
+        FAIL() << sql << ": " << msg;
+    }
+}
+
+using Rows = std::vector<std::vector<std::string>>;
+
+static Rows selectSql(sqlite3* db, const std::string& sql)
+{
+    Rows rows;
+    sqlite3_stmt* stmt {nullptr};
+
+    if (SQLITE_OK != sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr))
+    {
+        ADD_FAILURE() << sql << ": " << sqlite3_errmsg(db);
+        return rows;
+    }
+
+    while (SQLITE_ROW == sqlite3_step(stmt))
+    {
+        std::vector<std::string> row;
+
+        for (int i = 0; i < sqlite3_column_count(stmt); ++i)
+        {
+            const auto text {sqlite3_column_text(stmt, i)};
+            row.emplace_back(text ? reinterpret_cast<const char*>(text) : "NULL");
+        }
+
+        rows.push_back(std::move(row));
+    }
+
+    sqlite3_finalize(stmt);
+    return rows;
+}
+
+// A database written by an agent from before port_key. Every row is kept with an empty port_key,
+// which is its old ID: rows with an inode, and TIME_WAIT rows, report nothing; a row now keyed by
+// its remote address is reported deleted under the old ID and added under the new one.
+TEST_F(SyscollectorImpTest, PortsUpgradeReplacesRowsKeyedAgainUnderTheirOldId)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(11, "tcp", "10.0.0.1", 22, "0.0.0.0", 0, 100, "listening", "sshd"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 445, "10.0.0.20", 50001, 4, "established", "System"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 3389, "10.0.0.21", 50002, 0, "time_wait", "System Idle Process"));
+
+    ASSERT_EQ(runPortsAgent(ports, true).size(), 3u);
+
+    sqlite3* db {nullptr};
+    ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr));
+
+    // Back to the schema before port_key, as version 2 of the database.
+    execSql(db, R"(CREATE TABLE dbsync_ports_old (
+       network_transport TEXT, source_ip TEXT, source_port BIGINT, destination_ip TEXT, destination_port BIGINT,
+       host_network_egress_queue BIGINT, host_network_ingress_queue BIGINT, file_inode BIGINT, interface_state TEXT,
+       process_pid BIGINT, process_name TEXT, sync INTEGER DEFAULT 0, checksum TEXT, version INTEGER NOT NULL DEFAULT 1,
+       PRIMARY KEY (file_inode, network_transport, source_ip, source_port)) WITHOUT ROWID;)");
+    execSql(db, "INSERT INTO dbsync_ports_old SELECT network_transport, source_ip, source_port, destination_ip, destination_port, "
+            "host_network_egress_queue, host_network_ingress_queue, file_inode, interface_state, process_pid, process_name, "
+            "sync, checksum, version FROM dbsync_ports;");
+    execSql(db, "DROP TABLE dbsync_ports;");
+    execSql(db, "ALTER TABLE dbsync_ports_old RENAME TO dbsync_ports;");
+    execSql(db, "PRAGMA user_version = 2;");
+    sqlite3_close(db);
+
+    const auto persisted {runPortsAgent(ports, true)};
+
+    std::set<std::pair<Operation_t, std::string>> events;
+
+    for (const auto& doc : persisted)
+    {
+        events.emplace(doc.operation, doc.id);
+    }
+
+    const std::set<std::pair<Operation_t, std::string>> expected
+    {
+        {OPERATION_DELETE, portsHashId("0:tcp:10.0.0.5:445")},
+        {OPERATION_CREATE, portsHashId("0:tcp:10.0.0.5:445:10.0.0.20:50001")}
+    };
+    EXPECT_EQ(persisted.size(), 2u);
+    EXPECT_EQ(events, expected);
+
+    ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READONLY, nullptr));
+    const Rows latestVersion {{std::to_string(UPGRADE_SQL_STATEMENTS.size() + 1)}};
+    const Rows keys {{"0", "3389", ""}, {"0", "445", "10.0.0.20:50001"}, {"11", "22", ""}};
+    EXPECT_EQ(selectSql(db, "PRAGMA user_version;"), latestVersion);
+    EXPECT_EQ(selectSql(db, "SELECT file_inode, source_port, port_key FROM dbsync_ports ORDER BY file_inode, source_port DESC;"), keys);
+    sqlite3_close(db);
+}
+
+// TIME_WAIT sockets have no inode on any platform and keep the identity they had: one row per
+// local address.
+TEST_F(SyscollectorImpTest, PortsTimeWaitKeepTheirIdentity)
+{
+    nlohmann::json ports = nlohmann::json::array();
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.20", 50001, 0, "time_wait"));
+    ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.21", 50002, 0, "time_wait"));
+
+    const auto persisted {runPortsAgent(ports, true)};
+
+    ASSERT_EQ(persisted.size(), 1u);
+    EXPECT_EQ(persisted[0].id, portsHashId("0:tcp:10.0.0.5:443"));
 }
 
 TEST_F(SyscollectorImpTest, sanitizeJsonValues)
