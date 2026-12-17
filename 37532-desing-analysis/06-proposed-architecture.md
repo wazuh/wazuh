@@ -298,12 +298,15 @@ Listed so that nobody plans from §6.3 as written.
 
 Both were found by running the engine against real containers, not by reading it.
 
-**A rename is a deletion nobody reports** ([C21](03-findings-correctness.md)). The rename hook
-submits the **destination** path only; the source is never named by any event, before or after. So
-`mv /etc/passwd /etc/passwd.bak` inside a container would have §6.3 reconcile the new name and leave
-the row for `/etc/passwd` asserting a file that no longer exists. A rename now escalates its
-container to a re-walk — which is cheap, not expensive, because Suspect is a set keyed by container,
-so a thousand renames coalesce into one.
+**A rename is a deletion nobody reports** ([C21](03-findings-correctness.md)). Both halves of a
+rename now arrive as independent events, but neither says which half it is, so
+`mv /etc/passwd /etc/passwd.bak` inside a container would still have §6.3 reconcile the new name and
+leave the row for `/etc/passwd` asserting a file that no longer exists. Each rename path is
+therefore staged for *verification* rather than as a plain re-read: it is re-read in the same
+connector call as that container's ordinary paths, and its row is removed only where that re-read
+proves the path absent. Where the proof is not available — the connector is down, the scan reports
+itself incomplete, or the walker's account of what it looked at does not add up — the container
+falls back to the re-walk that every rename used to cost.
 
 **An attribute change on the rootfs carries a host path** ([C22](03-findings-correctness.md)). A
 `touch` emits two events, the second naming

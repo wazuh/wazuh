@@ -301,8 +301,8 @@ flowchart TD
 
 | Mode | Triggered by | What it does | May delete? |
 | --- | --- | --- | --- |
-| `rereadPaths` | a known, complete set of changed paths in a known container | re-reads exactly those paths | **no** (D15) |
-| `rewalkContainer` | reported loss for one cgroup, a rename, staging overflow, or a container identified *after* its events arrived | walks the container | yes, if the walk reports complete |
+| `rereadPaths` | a known, complete set of changed paths in a known container | re-reads exactly those paths | only a path a RENAME named, and only where the re-read PROVES it absent (#42607); never for an ordinary path (D15) |
+| `rewalkContainer` | reported loss for one cgroup, a rename whose path could not be verified, staging overflow, or a container identified *after* its events arrived | walks the container | yes, if the walk reports complete |
 | `deletePaths` | `RT_EV_FILE_UNLINK` — the kernel named the removed file | deletes exactly those rows | yes, that path only |
 | `rebaselineAll` | unattributable loss, or the unknown-cgroup queue overflowed | re-runs the whole-node baseline | yes, per container, if complete |
 
