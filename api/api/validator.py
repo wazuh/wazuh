@@ -38,6 +38,9 @@ _search_param = re.compile(r'^[^;|&^*>\x00-\x1f\x7f]+\Z')
 _sort_param = re.compile(r'^[\w_\-,\s+.]+$')
 _timeframe_type = re.compile(r'^(\d+[dhms]?)$', re.ASCII)
 _wpk_path = re.compile(r'^[\w\-.\\/:\s]*[^\/]\.wpk$')
+# The file name remoted delivers to agents: ASCII letters, digits, '.', '_' and '-', no leading dot, ending in
+# '.wpk', at most 255 characters.
+_wpk_name = re.compile(r'^[\w-][\w.-]{0,250}\.wpk\Z', re.ASCII)
 
 security_config_schema = {
     "type": "object",
@@ -417,7 +420,7 @@ def format_path(value):
 def format_wpk_path(value):
     if not is_safe_path(value, relative=False):
         return False
-    return check_exp(value, _wpk_path)
+    return check_exp(value, _wpk_path) and check_exp(value.rsplit('/', 1)[-1], _wpk_name)
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("search")

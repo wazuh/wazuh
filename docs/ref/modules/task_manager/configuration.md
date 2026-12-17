@@ -461,7 +461,8 @@ version gates are listed under
 
 **WPK downloads fail.** Confirm outbound HTTPS access to `<wpk_repository>`, or place the WPK under
 `/var/wazuh-manager/var/upgrade/` and use the custom-upgrade endpoint. A custom WPK **must** be
-inside that directory; anything else is refused with *The WPK file does not exist*.
+inside that directory, with a name of ASCII letters, digits, `.`, `_` and `-`; anything else is
+refused with *The WPK file does not exist*.
 Both the `versions` fetch and the WPK download send `User-Agent: wazuh-manager/<version>` (for
 example `wazuh-manager/5.0.0`); a repository behind a WAF or proxy that filters on that header must
 allow it.

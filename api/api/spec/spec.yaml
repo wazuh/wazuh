@@ -4017,7 +4017,9 @@ components:
       directly in the <code>var/upgrade/</code> directory of the installation (by default,
       <code>/var/wazuh-manager/var/upgrade/</code>), not in a subdirectory of it; a bare file name is looked up
       there, and a symbolic link that resolves outside that directory is refused. Any other path fails with
-      error 1824"
+      error 1824. The file name may contain only ASCII letters, digits, <code>.</code>, <code>_</code> and
+      <code>-</code>, must not start with a dot and has at most 255 characters: any other name is refused with
+      a 400 error, or with error 1824 when it is the name a symbolic link resolves to"
       required: True
       schema:
         type: string
