@@ -44,7 +44,10 @@ def update_security_conf(new_config: dict):
     """
     if new_config:
         try:
-            with open(SECURITY_CONFIG_PATH, 'w+') as f:
+            # Created for the service user and its group only, and brought back to that if it was wider.
+            fd = os.open(SECURITY_CONFIG_PATH, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o640)
+            with os.fdopen(fd, 'w+') as f:
+                os.fchmod(fd, 0o640)
                 yaml.dump(new_config, f)
         except IOError:
             raise WazuhInternalError(1005)

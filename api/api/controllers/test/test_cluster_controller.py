@@ -553,6 +553,7 @@ async def test_put_restart_reload_master_not_sent_to_workers(mock_dapi, nodes_li
 
     with patch('api.controllers.cluster_controller.get_system_nodes',
                new=AsyncMock(return_value=['master-node', 'worker-node'])), \
+            patch('api.controllers.cluster_controller.holds_action_on_any_node', return_value=True), \
             patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
                   new=AsyncMock(side_effect=[workers_result, master_result])):
         response = await endpoint(nodes_list=nodes_list)
@@ -712,3 +713,148 @@ async def test_update_configuration(mock_exc, mock_dapi, mock_remove, mock_dfunc
                 assert mock_exc.call_count == 2
                 mock_remove.assert_called_once_with(f_kwargs)
                 assert isinstance(result, ConnexionResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@pytest.mark.parametrize('endpoint', [put_restart, put_reload])
+@pytest.mark.parametrize('nodes_list', [['nonode'], ['worker-node', 'nonode'], ['master-node', 'nonode']])
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_put_restart_reload_unknown_node_without_permission(mock_dapi, nodes_list, endpoint, mock_request):
+    """A caller entitled to restart no node is denied when it names a node the cluster does not have, as it is
+    for a node that exists; nothing is sent to any node."""
+    from connexion.exceptions import ProblemException
+
+    with patch('api.controllers.cluster_controller.get_system_nodes',
+               new=AsyncMock(return_value=['master-node', 'worker-node'])), \
+            patch('api.controllers.cluster_controller.holds_action_on_any_node', return_value=False) as mock_holds, \
+            patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
+                  new=AsyncMock()) as mock_distribute:
+        with pytest.raises(ProblemException) as exc_info:
+            await endpoint(nodes_list=nodes_list)
+
+    assert exc_info.value.status == 403
+    assert exc_info.value.ext['code'] == 4000
+    mock_holds.assert_called_once_with('cluster:restart', ['master-node', 'worker-node'],
+                                       mock_request.context['token_info']['rbac_policies'])
+    mock_distribute.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@pytest.mark.parametrize('endpoint', [put_restart, put_reload])
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_put_restart_reload_known_nodes_are_judged_by_the_nodes(mock_dapi, endpoint, mock_request):
+    """A request naming only nodes of the cluster is not judged by the controller: each node answers for itself."""
+    from wazuh.core.results import AffectedItemsWazuhResult
+
+    with patch('api.controllers.cluster_controller.get_system_nodes',
+               new=AsyncMock(return_value=['master-node', 'worker-node'])), \
+            patch('api.controllers.cluster_controller.holds_action_on_any_node') as mock_holds, \
+            patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
+                  new=AsyncMock(return_value=AffectedItemsWazuhResult(none_msg='none'))):
+        await endpoint(nodes_list=['worker-node', 'master-node'])
+
+    mock_holds.assert_not_called()
+
+
+def _clusterd_down():
+    """get_system_nodes() as it fails while the cluster daemon of the node is not running."""
+    from wazuh.core.exception import WazuhInternalError
+    return AsyncMock(side_effect=WazuhInternalError(3009, 'Connection refused'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+async def test_cluster_route_names_the_error_when_clusterd_is_down(mock_request):
+    """A route that needs the cluster daemon answers the error with its code and logs it, not a bare 500."""
+    from connexion.exceptions import ProblemException
+
+    with patch('api.controllers.cluster_controller.get_system_nodes', new=_clusterd_down()), \
+            patch('api.controllers.cluster_controller.logger') as mock_logger:
+        with pytest.raises(ProblemException) as exc_info:
+            await get_cluster_nodes()
+
+    assert exc_info.value.status == 500
+    assert exc_info.value.ext['code'] == 3009
+    assert 'Connection refused' in exc_info.value.detail
+    mock_logger.error.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@pytest.mark.parametrize('endpoint, operation', [(put_restart, 'restart'), (put_reload, 'reload')])
+@pytest.mark.parametrize('nodes_list, failed', [('*', []), (['master-node', 'worker-node'], ['worker-node'])])
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_put_restart_reload_without_clusterd(mock_dapi, endpoint, operation, nodes_list, failed, mock_request):
+    """With the cluster daemon down the node still restarts or reloads itself; a worker asked for by name is a failed
+    item carrying the reason."""
+    from wazuh.core.results import AffectedItemsWazuhResult
+
+    with patch('api.controllers.cluster_controller.get_system_nodes', new=_clusterd_down()), \
+            patch('api.controllers.cluster_controller.get_node', return_value={'node': 'master-node'}), \
+            patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
+                  new=AsyncMock(return_value=AffectedItemsWazuhResult(affected_items=['master-node']))):
+        response = await endpoint(nodes_list=nodes_list)
+
+    mock_dapi.assert_called_once_with(f=getattr(manager, operation),
+                                      request_type='local_master',
+                                      logger=ANY,
+                                      rbac_permissions=mock_request.context['token_info']['rbac_policies'],
+                                      nodes=['master-node'])
+    body = json.loads(response.body)
+    assert response.status_code == 202
+    assert body['data']['affected_items'] == ['master-node']
+    assert [item['id'] for item in body['data']['failed_items']] == ([failed] if failed else [])
+    if failed:
+        assert body['data']['failed_items'][0]['error']['code'] == 3009
+    else:
+        assert body['message'] == (f'{operation.capitalize()} request sent to this node only: its cluster daemon '
+                                   f'is not running, so the other nodes could not be reached')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@pytest.mark.parametrize('endpoint', [put_restart, put_reload])
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_put_restart_reload_of_a_worker_without_clusterd(mock_dapi, endpoint, mock_request):
+    """A request that names only workers cannot be served without the cluster daemon: it answers the error."""
+    from connexion.exceptions import ProblemException
+
+    with patch('api.controllers.cluster_controller.get_system_nodes', new=_clusterd_down()), \
+            patch('api.controllers.cluster_controller.get_node', return_value={'node': 'master-node'}):
+        with pytest.raises(ProblemException) as exc_info:
+            await endpoint(nodes_list=['worker-node'])
+
+    assert exc_info.value.ext['code'] == 3009
+    mock_dapi.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["cluster_controller"], indirect=True)
+@patch('api.controllers.cluster_controller.DistributedAPI.__init__', return_value=None)
+async def test_get_status_node_without_clusterd(mock_dapi, mock_request):
+    """The status of the node itself is answered locally; another node's is the error."""
+    from connexion.exceptions import ProblemException
+    from wazuh.core.results import AffectedItemsWazuhResult
+
+    with patch('api.controllers.cluster_controller.get_system_nodes', new=_clusterd_down()), \
+            patch('api.controllers.cluster_controller.get_node', return_value={'node': 'master-node'}), \
+            patch('api.controllers.cluster_controller.DistributedAPI.distribute_function',
+                  new=AsyncMock(return_value=AffectedItemsWazuhResult(affected_items=[{'ready': False}]))):
+        with patch('api.controllers.cluster_controller.logger') as mock_logger:
+            response = await get_status_node(node_id='master-node')
+        # Served by this node: the unreachable cluster daemon is not an error of this request.
+        mock_logger.error.assert_not_called()
+        mock_dapi.assert_called_once_with(f=manager.get_status,
+                                          request_type='local_master',
+                                          is_async=False,
+                                          wait_for_complete=False,
+                                          logger=ANY,
+                                          rbac_permissions=mock_request.context['token_info']['rbac_policies'],
+                                          nodes=['master-node'])
+        assert json.loads(response.body)['data']['affected_items'] == [{'ready': False}]
+
+        with pytest.raises(ProblemException) as exc_info:
+            await get_status_node(node_id='worker-node')
+        assert exc_info.value.ext['code'] == 3009

@@ -347,7 +347,7 @@
           field: field 3A
           ignore_if_missing: false
       filters_disabled: false
-      max-size: '0'
+      max-size: '10485760'
       target:
       - agent
 

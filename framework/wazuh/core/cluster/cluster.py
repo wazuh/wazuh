@@ -107,7 +107,39 @@ def get_node():
     data["cluster"] = config_cluster["name"]
     data["type"] = config_cluster["node_type"]
 
+    global _known_node
+    _known_node = dict(data)
+
     return data
+
+
+# What get_node() answered the last time the configuration could be read.
+_known_node = None
+
+
+def get_known_node() -> dict:
+    """Get the node information, as last read when the configuration cannot be read now.
+
+    A node keeps the name and role it started with until it restarts, whatever happens to its configuration file
+    meanwhile. What must keep working while the file is invalid (telling which node a permission is checked
+    against, so that the file can be repaired) asks here.
+
+    Raises
+    ------
+    WazuhError(3006)
+        The configuration cannot be read and never was in this process.
+
+    Returns
+    -------
+    dict
+        Dict containing current node_name, node_type and cluster_name.
+    """
+    try:
+        return get_node()
+    except WazuhError:
+        if _known_node is None:
+            raise
+        return dict(_known_node)
 
 #
 # Files

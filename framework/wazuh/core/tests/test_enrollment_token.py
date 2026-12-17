@@ -69,6 +69,18 @@ def test_create_token_ttl_above_the_ceiling(mock_socket, ttl):
     mock_socket.return_value.send.assert_not_called()
 
 
+@pytest.mark.parametrize('ttl', ['0', '0d'])
+@patch('wazuh.core.enrollment_token.WazuhSocketJSON')
+def test_create_token_ttl_zero_is_sent(mock_socket, ttl):
+    """A lifetime of 0 is authd's to read (its default), so it travels as 0."""
+    mock_socket.return_value.receive.return_value = dict(CREATED)
+
+    enrollment_token.create_token('wazuh-master', ttl=ttl)
+
+    mock_socket.return_value.send.assert_called_once_with(
+        {'function': 'token_create', 'arguments': {'address': 'wazuh-master', 'ttl': 0}})
+
+
 @patch('wazuh.core.enrollment_token.WazuhSocketJSON')
 def test_create_token_ttl_at_the_ceiling_is_sent(mock_socket):
     """The ceiling itself is a lifetime like any other: what is refused is what cannot be stored."""

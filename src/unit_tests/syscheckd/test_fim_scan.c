@@ -705,6 +705,76 @@ static void test_fim_epoch_to_iso8601_buffer_too_small(void **state) {
     assert_false(fim_epoch_to_iso8601(1570184223, buffer, sizeof(buffer)));
 }
 
+/* fim_add_mtime_json / fim_add_mtime_json_item */
+#ifdef WIN32
+// time_t is 32 bits in the Windows agent and gmtime_s() rejects negative values.
+#define UNCONVERTIBLE_MTIME     ((time_t)-1)
+#define UNCONVERTIBLE_MTIME_STR "-1"
+#else
+// The year does not fit in struct tm, so gmtime_r() fails. Exact as a double, like a cJSON number.
+#define UNCONVERTIBLE_MTIME     ((time_t)100000000000000000LL)
+#define UNCONVERTIBLE_MTIME_STR "100000000000000000"
+#endif
+
+static void test_fim_add_mtime_json_converted(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+
+    assert_true(fim_add_mtime_json(object, 1570184223));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "2019-10-04T10:17:03.000Z");
+
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_not_converted(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6385): The modification time '" UNCONVERTIBLE_MTIME_STR "' cannot be written as a date, so it is not sent.");
+
+    assert_false(fim_add_mtime_json(object, UNCONVERTIBLE_MTIME));
+    assert_null(cJSON_GetObjectItem(object, "mtime"));
+
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_number(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateNumber(123456789);
+
+    assert_true(fim_add_mtime_json_item(object, mtime));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "1973-11-29T21:33:09.000Z");
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_string(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateString("2019-10-04T10:17:03.000Z");
+
+    assert_true(fim_add_mtime_json_item(object, mtime));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "2019-10-04T10:17:03.000Z");
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_null(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateNull();
+
+    assert_false(fim_add_mtime_json_item(object, mtime));
+    assert_null(cJSON_GetObjectItem(object, "mtime"));
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
 static void test_fim_attributes_json(void **state) {
     fim_data_t *fim_data = *state;
     directory_t configuration = { .options = -1 };
@@ -5506,6 +5576,49 @@ static void test_fim_attributes_json_inode_number(void **state) {
 
 /* Same fix, "changed/old" path: numeric inode must become a string in
  * old_attributes and "file.inode" must be reported as a changed field. */
+static void test_fim_calculate_dbsync_difference_mtime_not_converted(void **state) {
+    (void)state;
+    directory_t configuration = { .options = CHECK_MTIME };
+    cJSON* old_data = cJSON_CreateObject();
+    cJSON* old_attributes = cJSON_CreateObject();
+    cJSON* changed_attributes = cJSON_CreateArray();
+
+    cJSON_AddNumberToObject(old_data, "mtime", (double)UNCONVERTIBLE_MTIME);
+
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6385): The modification time '" UNCONVERTIBLE_MTIME_STR "' cannot be written as a date, so it is not sent.");
+
+    fim_calculate_dbsync_difference(&configuration, old_data, changed_attributes, old_attributes);
+
+    // Still listed as changed, so the modified event is not dropped.
+    assert_int_equal(cJSON_GetArraySize(changed_attributes), 1);
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetArrayItem(changed_attributes, 0)), "file.mtime");
+    assert_null(cJSON_GetObjectItem(old_attributes, "mtime"));
+
+    cJSON_Delete(old_data);
+    cJSON_Delete(old_attributes);
+    cJSON_Delete(changed_attributes);
+}
+
+static void test_fim_calculate_dbsync_difference_mtime_null(void **state) {
+    (void)state;
+    directory_t configuration = { .options = CHECK_MTIME };
+    cJSON* old_data = cJSON_CreateObject();
+    cJSON* old_attributes = cJSON_CreateObject();
+    cJSON* changed_attributes = cJSON_CreateArray();
+
+    cJSON_AddNullToObject(old_data, "mtime");
+
+    fim_calculate_dbsync_difference(&configuration, old_data, changed_attributes, old_attributes);
+
+    assert_int_equal(cJSON_GetArraySize(changed_attributes), 0);
+    assert_null(cJSON_GetObjectItem(old_attributes, "mtime"));
+
+    cJSON_Delete(old_data);
+    cJSON_Delete(old_attributes);
+    cJSON_Delete(changed_attributes);
+}
+
 static void test_fim_calculate_dbsync_difference_inode_number(void **state) {
     (void) state;
     directory_t configuration = { .options = CHECK_INODE };
@@ -5532,12 +5645,60 @@ static void test_fim_calculate_dbsync_difference_inode_number(void **state) {
     cJSON_Delete(changed_attributes);
 }
 
+/* Sizes >= 2 GiB must not be clamped to INT_MAX (cJSON valueint) in the deleted event attributes. */
+static void test_fim_attributes_json_size_above_int_max(void **state) {
+    (void) state;
+    directory_t configuration = { .options = CHECK_SIZE };
+    const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        cJSON *dbsync_event = cJSON_Parse(sizes[i]);
+        cJSON *attributes = fim_attributes_json(dbsync_event, NULL, &configuration);
+
+        assert_non_null(attributes);
+        cJSON *size = cJSON_GetObjectItem(attributes, "size");
+        assert_non_null(size);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
+
+        cJSON_Delete(dbsync_event);
+        cJSON_Delete(attributes);
+    }
+}
+
+/* Sizes >= 2 GiB must not be clamped to INT_MAX (cJSON valueint) in the previous size of modified events. */
+static void test_fim_calculate_dbsync_difference_size_above_int_max(void **state) {
+    (void) state;
+    directory_t configuration = { .options = CHECK_SIZE };
+    const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        cJSON *changed_data_json = cJSON_Parse(sizes[i]);
+        cJSON *old_attributes = cJSON_CreateObject();
+        cJSON *changed_attributes = cJSON_CreateArray();
+
+        fim_calculate_dbsync_difference(&configuration, changed_data_json, changed_attributes, old_attributes);
+
+        assert_int_equal(cJSON_GetArraySize(changed_attributes), 1);
+        assert_string_equal(cJSON_GetArrayItem(changed_attributes, 0)->valuestring, "file.size");
+        cJSON *size = cJSON_GetObjectItem(old_attributes, "size");
+        assert_non_null(size);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
+
+        cJSON_Delete(changed_data_json);
+        cJSON_Delete(old_attributes);
+        cJSON_Delete(changed_attributes);
+    }
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         /* fim_attributes_json */
         cmocka_unit_test_teardown(test_fim_attributes_json, teardown_delete_json),
         cmocka_unit_test_setup_teardown(test_dbsync_attributes_json, setup_json_event_attributes, teardown_json_event_attributes),
         cmocka_unit_test(test_fim_attributes_json_inode_number),
+        cmocka_unit_test(test_fim_attributes_json_size_above_int_max),
 
         /* fim_audit_json */
         cmocka_unit_test_teardown(test_fim_audit_json, teardown_delete_json),
@@ -5726,10 +5887,13 @@ int main(void) {
         /* fim_calculate_dbsync_difference */
         cmocka_unit_test(test_fim_calculate_dbsync_difference),
         cmocka_unit_test(test_fim_calculate_dbsync_difference_no_changed_data),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_mtime_not_converted),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_mtime_null),
         cmocka_unit_test_setup_teardown(test_create_unix_who_data_events, setup_fim_data, teardown_fim_data),
         cmocka_unit_test_setup_teardown(test_fim_db_remove_entry, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test_setup_teardown(test_fim_db_process_missing_entry, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test(test_fim_calculate_dbsync_difference_inode_number),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_size_above_int_max),
     };
     const struct CMUnitTest fim_regex_tests[] = {
         /* fim_check_ignore */
@@ -5752,6 +5916,11 @@ int main(void) {
         cmocka_unit_test(test_fim_epoch_to_iso8601_known_date),
         cmocka_unit_test(test_fim_epoch_to_iso8601_epoch_zero),
         cmocka_unit_test(test_fim_epoch_to_iso8601_buffer_too_small),
+        cmocka_unit_test(test_fim_add_mtime_json_converted),
+        cmocka_unit_test(test_fim_add_mtime_json_not_converted),
+        cmocka_unit_test(test_fim_add_mtime_json_item_number),
+        cmocka_unit_test(test_fim_add_mtime_json_item_string),
+        cmocka_unit_test(test_fim_add_mtime_json_item_null),
     };
     int retval;
 

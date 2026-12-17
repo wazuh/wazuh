@@ -15,14 +15,20 @@ const char* agent_info_get_cluster_name()
     return g_mock_cluster_name.c_str();
 }
 
+// Startup handshake groups cache; empty by default so tests read merged.mg
+static std::string g_mock_agent_groups;
+
+void mock_set_agent_groups(const std::string& groups)
+{
+    g_mock_agent_groups = groups;
+}
+
 const char* agent_info_get_agent_groups()
 {
-    // Return empty string so tests fall back to reading groups from merged.mg,
-    // This preserves the original test behavior
-    return "";
+    return g_mock_agent_groups.c_str();
 }
 
 void agent_info_clear_agent_groups()
 {
-    // No-op mock implementation
+    g_mock_agent_groups.clear();
 }

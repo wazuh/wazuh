@@ -12,6 +12,7 @@
 #define _REMOTED_MODULE_FACADE_HPP
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdarg>
@@ -685,11 +686,10 @@ private:
         // batch to the engine's event ingress over UDS, and replies from the downstream result (202
         // accepted / 400 bad batch / 413 / 503). The payload + byte budget are freed once the send
         // completes. The 400/401/413 auth rejections are produced by the gateway.
-        m_authGateway->addAuthenticatedRoute(
-            *m_httpServer,
-            remoted::http::Method::Post,
-            "/stateless",
-            remoted::endpoints::stateless::makeHandler(*m_forwarder, eventsSocketPath, &m_statelessHttpMetrics));
+        //
+        // The route itself is registered further down, next to /download: the handler also sends
+        // the engine the agent's name and groups as this manager holds them, and the group source it
+        // shares with /download exists only once the control configuration has been built.
 
         // /download: streams merged.mg and WPK packages with chunked transfer encoding. Registered
         // ResponseMode::Streamable because the transport fixes a response's output mode when the
@@ -799,17 +799,42 @@ private:
             controlConfig.taskSocketPath,
             controlConfig.tmDeadlineMs,
             static_cast<uint32_t>(remoted::control::kTaskConnectTimeoutMs));
+        auto agentGroupSource = std::make_shared<remoted::control::RegistryAgentGroupSource>(
+            agentRegistry, m_registryLookup, controlConfig.groupsRefreshIntervalSec);
         m_authGateway->addAuthenticatedRoute(
             *m_httpServer,
             remoted::http::Method::Post,
             "/download",
-            remoted::endpoints::download::makeHandler(
-                {},
-                m_downloadMetrics,
-                std::make_shared<remoted::control::RegistryAgentGroupSource>(
-                    agentRegistry, m_registryLookup, controlConfig.groupsRefreshIntervalSec),
-                m_wpkAuthorizer),
+            remoted::endpoints::download::makeHandler({}, m_downloadMetrics, agentGroupSource, m_wpkAuthorizer),
             remoted::http::ResponseMode::Streamable);
+
+        // /stateless (described above). The name is the client.keys one and the groups the
+        // membership /control and /download work from: the engine writes both over what the batch
+        // header states. The keystore is weak-pointed, as its health pulls do: the route table may
+        // outlive stop()'s reset of m_keystore, and a batch forwarded then simply carries no name.
+        remoted::endpoints::stateless::RegistrySources statelessSources;
+        statelessSources.nameOf =
+            [weakKeystore = std::weak_ptr<remoted::auth::Keystore>(keystore)](const std::string& agentId)
+        {
+            std::string name;
+            remoted::auth::AgentId id = 0;
+            const auto [end, ec] = std::from_chars(agentId.data(), agentId.data() + agentId.size(), id);
+            if (ec == std::errc {} && end == agentId.data() + agentId.size())
+            {
+                if (const auto strong = weakKeystore.lock())
+                {
+                    name = strong->name(id).value_or(std::string {});
+                }
+            }
+            return name;
+        };
+        statelessSources.groups = agentGroupSource;
+        m_authGateway->addAuthenticatedRoute(
+            *m_httpServer,
+            remoted::http::Method::Post,
+            "/stateless",
+            remoted::endpoints::stateless::makeHandler(
+                *m_forwarder, eventsSocketPath, &m_statelessHttpMetrics, std::move(statelessSources)));
         // The WPK lookup's worst case is the connect timeout plus the write and the response deadlines.
         warnIfBudgetExceedsRequestTimeout("/download",
                                           "control_tm_deadline",

@@ -126,11 +126,17 @@ static int log_line_contains(const LargestIntegralType value, const LargestInteg
 
 /* setup/teardown */
 
+/* The password file some tests write in the working directory; teardown_test() removes it. */
+#define TEST_PASSWORD_FILE "test_enrollment_password.tmp"
+
 static int setup_test(void **state) {
     (void)state;
     agt = (agent *)calloc(1, sizeof(agent));
     memset(&keys, 0, sizeof(keys));
     w_enrollment_clear_outcome_unknown();
+    /* The refusal throttle is process-wide: without this, whether a refusal logs an ERROR or a
+     * debug line would depend on which test ran before. */
+    w_enrollment_refusal_reset();
 
     /* Every build_request test configures an explicit agent_name: sidesteps
      * gethostname()/OS_ConvertToValidAgentName() (no shared cmocka wrapper
@@ -142,6 +148,8 @@ static int setup_test(void **state) {
 
 static int teardown_test(void **state) {
     (void)state;
+    /* Here rather than at the end of the tests that write it: a failed assert returns before that. */
+    unlink(TEST_PASSWORD_FILE);
     if (agt) {
         os_free(agt->enrollment.agent_name);
         os_free(agt->enrollment.groups);
@@ -488,18 +496,190 @@ static void test_process_response_401_invalid_signature_retries_without_re_enrol
     assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
 }
 
+/* An agent removed on the manager tries its own re-enrollment secret first and is told it is
+ * unknown. That is the first step of an ordinary recovery -- the agent drops the secret and enrolls
+ * again right after -- so it is a warning in plain words, not an ERROR. */
+static void test_process_response_401_unknown_agent_with_reenroll_kid_is_a_warning(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+    set_error_body(&result, 401, "\"unknown_agent\"", "agent not found");
+
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "The manager does not recognize this agent's re-enrollment credential (agent not "
+                  "found); usually the agent was removed on the manager. The agent discards its stored "
+                  "re-enrollment credential and enrolls again.");
+
+    assert_int_equal(w_enrollment_process_response(&result, "001", NULL), W_ENROLL_ERR_IDENTITY_GONE);
+}
+
+/* With a password file, a refused signature is a password mismatch: the line names the file this
+ * agent read, which is the one an operator is most likely to have got wrong. */
+static void test_process_response_401_invalid_signature_with_password_names_the_file(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+    const char *path = "test_enrollment_password.tmp";
+    FILE *fp = fopen(path, "w");
+
+    assert_non_null(fp);
+    fprintf(fp, "s3cr3tpass\n");
+    fclose(fp);
+    os_strdup(path, agt->enrollment.authorization_pass_path);
+
+    set_error_body(&result, 401, "\"invalid_signature\"", "Invalid client authentication");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: the enrollment password in "
+                  "'test_enrollment_password.tmp' does not match the manager's (Invalid client "
+                  "authentication). Set the same enrollment password on this agent and on the "
+                  "manager.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+
+    /* The retry ramp repeats it every minute at most: only the first is an ERROR. */
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Enrollment still rejected by the manager: the enrollment password in "
+                  "'test_enrollment_password.tmp' does not match the manager's; retrying.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+/* A manager that requires a password, asked by an agent that has none: an ERROR naming where the
+ * password goes, not an INFO "Retrying". */
+static void test_process_response_401_invalid_request_without_credential_names_the_file(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+
+    os_strdup("/nonexistent/authd.pass", agt->enrollment.authorization_pass_path);
+    set_error_body(&result, 401, "\"invalid_request\"", "Invalid client authentication");
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: it requires an enrollment password or token, "
+                  "and this agent has neither (Invalid client authentication). Put the manager's "
+                  "enrollment password in '/nonexistent/authd.pass', or enroll with an enrollment "
+                  "token.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+/* A password file the agent skipped (too short here; unreadable takes the same branch) is not
+ * "no password": the line says the file is there and cannot be used. It is its own refusal, so an
+ * operator who answers "no password" with such a file gets that ERROR at once, not in an hour. */
+static void test_process_response_401_invalid_request_with_unusable_password_file(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+    FILE *fp = NULL;
+
+    unlink(TEST_PASSWORD_FILE);
+    os_strdup(TEST_PASSWORD_FILE, agt->enrollment.authorization_pass_path);
+    set_error_body(&result, 401, "\"invalid_request\"", "Invalid client authentication");
+
+    /* No file yet: the "neither" ERROR starts its own hour. */
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: it requires an enrollment password or token, "
+                  "and this agent has neither (Invalid client authentication). Put the manager's "
+                  "enrollment password in 'test_enrollment_password.tmp', or enroll with an "
+                  "enrollment token.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+
+    fp = fopen(TEST_PASSWORD_FILE, "w");
+    assert_non_null(fp);
+    fprintf(fp, "a\n"); /* Two bytes with the newline: too short for w_enrollment_load_password(). */
+    fclose(fp);
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: it requires an enrollment password or token, "
+                  "and the agent could not use its password file 'test_enrollment_password.tmp' "
+                  "(Invalid client authentication). The file cannot be read by the agent, or it is too "
+                  "short to hold a password. Fix its permissions or its contents, or enroll with an "
+                  "enrollment token.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Enrollment still rejected by the manager: it requires an enrollment password or "
+                  "token, and the agent could not use its password file; retrying.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
+}
+
+/* authd's 9014 names no group: the agent names the ones it asked for. The first refusal is an
+ * ERROR, the retries in between are debug lines, and a stored key starts the count again. */
+static void test_process_response_400_unknown_group_names_the_configured_groups(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+    static const char *const first =
+        "Enrollment rejected by the manager: a group in <enrollment><groups> ('web,db') does not "
+        "exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the "
+        "group on the manager, or fix <groups> in this agent's configuration.";
+
+    os_strdup("web,db", agt->enrollment.groups);
+    set_error_body(&result, 400, "9014", "Invalid Group(s) Name(s)");
+
+    expect_string(__wrap__merror, formatted_msg, first);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_INVALID_REQUEST);
+
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "Enrollment still rejected by the manager: a group in <enrollment><groups> "
+                  "('web,db') does not exist on the manager, or its name is not valid there; "
+                  "retrying.");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_INVALID_REQUEST);
+
+    /* What a stored key does: the next refusal is new, and reported as one. */
+    w_enrollment_refusal_reset();
+    expect_string(__wrap__merror, formatted_msg, first);
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_INVALID_REQUEST);
+}
+
+/* Any other 400 keeps the generic line, and so does a 9014 to a request that named no group. */
+static void test_process_response_400_other_codes_keep_the_generic_line(void **state) {
+    (void)state;
+    hc_enroll_result_t result = {0};
+
+    set_error_body(&result, 400, "9014", "Invalid Group(s) Name(s)");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: invalid request. Invalid Group(s) Name(s)");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_INVALID_REQUEST);
+
+    os_strdup("web", agt->enrollment.groups);
+    set_error_body(&result, 400, "9001", "Invalid request");
+    expect_string(__wrap__merror, formatted_msg,
+                  "Enrollment rejected by the manager: invalid request. Invalid request");
+    assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_INVALID_REQUEST);
+}
+
+/* The reminder: the same refusal is due again an hour after it was last logged, at once when it
+ * changes, and at once after the clock goes back. */
+static void test_refusal_is_due_once_an_hour_per_kind(void **state) {
+    (void)state;
+
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 60));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3599));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3600));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3601));
+
+    /* Another kind is news the first time, whatever the time; after that each keeps its own hour,
+     * so two kinds that alternate do not report each other as new. */
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3602));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 10000 + 3603));
+    assert_false(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3604));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 10000 + 3602 + 3600));
+
+    /* A clock set back must not hold the reminder off for the time it went back. */
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 500));
+
+    w_enrollment_refusal_reset();
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_GROUP, 501));
+    assert_true(w_enrollment_refusal_is_due(W_ENROLL_REFUSAL_PASSWORD, 502));
+}
+
 /* Only the 401s that refuse the token itself stop the loop; no other class does. */
 static void test_process_response_no_other_401_class_is_fatal(void **state) {
     (void)state;
-    /* The two that report at ERROR say something an operator has to act on; the rest are ordinary
-     * retries and report at INFO. Queued per class rather than queueing both, because a cmocka
+    /* The ones that report at ERROR say something an operator has to act on (an invalid_request
+     * does when the attempt carried no credential at all, as here); the rest are ordinary retries
+     * and report at INFO. Queued per class rather than queueing both, because a cmocka
      * expectation nothing consumes fails the run on its own. */
     static const struct {
         const char *name;
         bool logs_error;
     } classes[] = {
         {"unknown_agent", true},  {"invalid_signature", true},
-        {"stale_token", false},   {"invalid_request", false},
+        {"stale_token", false},   {"invalid_request", true},
         {"enrollment_key_unavailable", false}, {"token_unknown", false},
     };
     size_t i;
@@ -535,7 +715,12 @@ static void test_process_response_401_other_classes_are_retryable(void **state) 
         snprintf(quoted, sizeof(quoted), "\"%s\"", classes[i]);
         set_error_body(&result, 401, quoted, "refused");
 
-        expect_any(__wrap__minfo, formatted_msg);
+        /* Without any credential, invalid_request is the manager asking for one: an ERROR. */
+        if (strcmp(classes[i], "invalid_request") == 0) {
+            expect_any(__wrap__merror, formatted_msg);
+        } else {
+            expect_any(__wrap__minfo, formatted_msg);
+        }
         assert_int_equal(w_enrollment_process_response(&result, NULL, NULL), W_ENROLL_ERR_AUTH_RETRY);
     }
 }
@@ -2109,6 +2294,13 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_process_response_401_reads_the_class_from_the_nested_envelope, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_unknown_agent_is_identity_gone, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_invalid_signature_retries_without_re_enrolling, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_401_unknown_agent_with_reenroll_kid_is_a_warning, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_401_invalid_signature_with_password_names_the_file, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_401_invalid_request_without_credential_names_the_file, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_401_invalid_request_with_unusable_password_file, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_400_unknown_group_names_the_configured_groups, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_process_response_400_other_codes_keep_the_generic_line, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_refusal_is_due_once_an_hour_per_kind, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_no_other_401_class_is_fatal, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_other_classes_are_retryable, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_process_response_401_token_expired_or_revoked_is_fatal, setup_test, teardown_test),

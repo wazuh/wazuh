@@ -53,7 +53,7 @@ Responsibilities:
 * Monitors configured directories for changes (create, modify, delete, move)
 * Triggers `fim_checker()` which leads to database transactions and `transaction_callback()`
 * Runs continuously in background thread launched at FIM startup
-* **Respects pause state** - the inotify loop reads the inotify descriptor under `fim_realtime_mutex`, so it is held off while a completed pause owns that mutex
+* **Respects pause state** - the inotify loop reads the inotify descriptor under `fim_realtime_mutex`, so it is held off while a completed pause owns that mutex, and while the sync thread runs the integrity checks and recoveries (see [Realtime monitoring during a recovery](#realtime-monitoring-during-a-recovery))
 
 ### **Integrity Scanning Thread**
 
@@ -746,6 +746,17 @@ Any table recovered? ──► One Delta Sync for all of them ──► asp_sync
                          (regular agent.sync_max_blocks_per_cycle limit; whatever is
                           left is sent by the next cycles and the log says so)
 ```
+
+### Realtime monitoring during a recovery
+
+The sync thread holds `fim_realtime_mutex` from the lock to the unlock in the flow above, so realtime monitoring waits for the whole pass:
+
+* **Linux**: the realtime thread reads the inotify descriptor under that mutex. Changes keep arriving in the kernel's inotify queue, which holds `fs.inotify.max_queued_events` events (16384 by default). Once it is full, the kernel drops further events and FIM logs `Real-time inotify kernel queue is full. Some events may be lost. Next scheduled scan will recover lost data.`
+* **Windows**: `RTCallBack()` handles each directory notification under that mutex. A watched directory whose buffer overflows in the meantime is logged as `(6906): Real time process: no data. Probably buffer overflow.`
+
+How long the pass lasts depends on the manager. Each checksum comparison and each DataClean is a round trip that waits for the manager's answer, so a slow or unreachable manager stretches it. An agent that comes back with a new agent ID recovers every table in the same pass.
+
+Realtime does not report the changes the kernel dropped. The next scheduled scan (`frequency`, 12 hours by default) finds them and reports them. See [Real-time changes missed during a recovery](configuration.md#real-time-changes-missed-during-a-recovery) for how to reduce the loss.
 
 ---
 

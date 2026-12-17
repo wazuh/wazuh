@@ -393,8 +393,6 @@ class AgentInfoImpl
 
         /// @brief Function to query agentd for fresh handshake data (cluster_name,
         /// agent_groups) on every populateAgentMetadata() cycle, instead of a one-time cached copy.
-        /// Only cluster_name is tracked from it - see populateAgentMetadata() for why
-        /// agent_groups deliberately keeps its own, separate one-shot-at-startup handling.
         handshake_query_callback_t m_handshakeQueryFunction;
 
         /// @brief True once a live handshake query has succeeded at least once. Until then,
@@ -405,6 +403,9 @@ class AgentInfoImpl
 
         /// @brief Last successfully live-queried cluster_name
         std::string m_lastLiveClusterName;
+
+        /// @brief Last successfully live-queried agent groups (CSV, empty when agentd has none)
+        std::string m_lastLiveAgentGroups;
 
     protected:
         /// @brief Sync protocol for agent synchronization

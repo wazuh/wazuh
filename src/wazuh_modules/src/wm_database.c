@@ -275,7 +275,9 @@ void sync_keys_with_wdb(keystore *keys) {
     for (i = 0; ids[i] != NULL; i++) {
         int agent_id = atoi(ids[i]);
 
-        if (agent_id && (OS_IsAllowedID(keys, ids[i]) == -1)) {
+        /* An agent whose client.keys line was left out for its address is still registered: its row and
+         * its artifacts stay until the line is fixed or removed */
+        if (agent_id && (OS_IsAllowedID(keys, ids[i]) == -1) && !OS_IsSkippedKey(keys, ids[i], NULL)) {
             if (wdb_remove_agent(agent_id, &wdb_wmdb_sock) < 0) {
                 mtdebug1(WM_DATABASE_LOGTAG, "Couldn't remove agent '%s' from the database.", ids[i]);
                 continue;

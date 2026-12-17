@@ -65,7 +65,8 @@ typedef enum auth_local_err {
     ETOKENSTOREFAILED,
     EREENROLLINPROGRESS,
     EIDENTITYUNRECORDED,
-    EREENROLLLATE
+    EREENROLLLATE,
+    EIDEXHAUSTED
 } auth_local_err;
 
 
@@ -96,8 +97,8 @@ static const struct {
     // A caller-supplied key that is not 64 lowercase hex chars (the 32-byte key remoted's bearer
     // profile requires). Distinct from 9009, which is the manager failing to GENERATE a key.
     { 9019, "Invalid agent key" },
-    // A caller-supplied id outside [1, AGENT_ID_MAX] -- an agent id has at most eight digits -- or "0",
-    // which is reserved for the manager itself. See OS_IsValidAgentInsertID().
+    // A caller-supplied id outside [1, AGENT_INSERT_ID_MAX] -- seven digits, one below AGENT_ID_MAX --
+    // or "0", which is reserved for the manager itself. See OS_IsValidAgentInsertID().
     { 9020, "Invalid agent ID" },
     // Too many deletions are already waiting to reach the indexer. Distinct from 9018, which is
     // about ONE id being unusable: this one refuses the DELETION rather than an insertion, and the
@@ -117,8 +118,8 @@ static const struct {
     // local_token_create(): the operator needs the reason, the code alone is not actionable.
     { 9025, "Enrollment token refused" },
     // Re-enrollment (#38993): the agent's own bearer, verified here on the master against the secret in its
-    // global.db row. 9026 folds "no such agent" and "no secret on record" because the agent's remedy is the
-    // same for both: its stored secret is unusable and only a fresh enrollment recovers it. This is not an
+    // global.db row. 9026 folds "no such agent" and "no valid secret on record" (never a failed read: 9001)
+    // as the agent's remedy is one: its stored secret is unusable and only a fresh enrollment recovers it. Not an
     // anti-probing measure -- 9026 vs 9027 still tells an existing id from a missing one, by design, since
     // the agent must learn which it is without proving anything (remoted README, "401 classes"). remoted
     // answers all three with its uniform 401.
@@ -141,7 +142,10 @@ static const struct {
     /* The caller's deadline had already passed when this manager got to apply the request.
      * Nothing was mutated: the agent keeps the credentials it holds and may try again. A
      * transient outcome, not a verdict on the credential -- remoted maps it accordingly. */
-    { 9032, "Enrollment deadline expired" }
+    { 9032, "Enrollment deadline expired" },
+    // No automatic id is left: the counter reached AGENT_ID_MAX. Distinct from 9013, which is the
+    // operator's max_agents: ids are never reused, so this one does not clear by removing agents.
+    { 9033, "No agent ID left" }
 };
 
 // Dispatch local request. STATIC: the unit tests drive the token verbs and `add` through it.
@@ -945,7 +949,7 @@ STATIC cJSON* local_add_ex(const char *id,
     char _ip[IPSIZE + 1] = {0};
     char peer_ip[IPSIZE + 1] = {0};
     char reenroll_secret[AGENT_REENROLL_SECRET_HEX_CHARS + 1] = {0};
-    char canonical_id[12] = {0}; /* INT32_MAX has 10 digits */
+    char canonical_id[12] = {0}; /* fits any int, AGENT_INSERT_ID_MAX included */
     long long journal_seq = 0;
     bool warn = false;
 
@@ -958,9 +962,10 @@ STATIC cJSON* local_add_ex(const char *id,
     holders.peer_ip = w_auth_peer_ip(source, peer_ip, sizeof(peer_ip));
 
     /* FIRST, ahead of the purge check below and of mutex_keys: a caller-supplied id must be within
-     * [1, AGENT_ID_MAX] -- at most eight digits, like every id the manager assigns -- and rejecting a
-     * malformed one costs nothing. Reaching purge_is_pending() with it would spend a wazuh-db round
-     * trip -- on the request thread -- to ask whether an id that cannot exist owes a deletion.
+     * [1, AGENT_INSERT_ID_MAX], and rejecting one outside it costs nothing. Reaching
+     * purge_is_pending() with it would spend a wazuh-db round trip -- on the request thread -- to
+     * ask whether an id that cannot be inserted owes a deletion. The cap keeps an inserted id from
+     * pushing the id counter, which never goes back, past the eight-digit ids agents accept.
      *
      * Returns rather than `goto fail`, like the purge check: fail: unlocks mutex_keys, which is not
      * held yet. */
@@ -1074,6 +1079,15 @@ again:
         goto fail;
     }
 
+    /* Nor the id of an agent whose client.keys line was left out for its address: that agent is still
+     * registered, and its state would be purged as the new owner's. */
+    if (id && OS_IsSkippedKey(&keys, id, NULL)) {
+        mwarn("Duplicate ID '%s', rejecting the insertion: it belongs to an agent registered with an address "
+              "that is not valid. Fix or remove its line in the keys file first.", id);
+        ierror = EDUPID;
+        goto fail;
+    }
+
     /* The address in the form it is registered in: the IP tree is keyed by the bare address, so a host
      * written "/32", "/128" or "/255.255.255.255" has to be looked up (and stored, and answered) without
      * its mask, or it would land next to the agent already there. */
@@ -1151,7 +1165,7 @@ again:
      * there: removing them does not give an ID back. */
     if (!id && (ip_holder || name_holder) && OS_AUTOMATIC_ID_EXHAUSTED(&keys)) {
         merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
-        ierror = EAGLIM;
+        ierror = EIDEXHAUSTED;
         goto fail;
     }
 
@@ -1173,10 +1187,8 @@ again:
         goto fail;
     }
     if (index == OS_ADDAGENT_ID_EXHAUSTED) {
-        /* Answered with the code of the agent limit: the registry takes no more agents either way.
-         * The log names the cause, which no option raises. */
         merror("Unable to add agent: %s. No automatic agent ID is left (the last one is %d).", name, AGENT_ID_MAX);
-        ierror = EAGLIM;
+        ierror = EIDEXHAUSTED;
         goto fail;
     }
     if (index < 0) {
@@ -1301,9 +1313,21 @@ static cJSON* local_reenroll(const char *kid, const char *bearer, const char *na
      * row without one (a worker's mirror of client.keys, an agent enrolled over 1515, a global.db rebuilt
      * from client.keys -- see wm_database), and there is nothing to verify against: 9026. */
     agent_info = wdb_get_agent_info(atoi(kid), NULL);
-    if (agent_info) {
-        j_secret = cJSON_GetObjectItem(agent_info->child, "reenroll_secret");
+
+    /* NULL is the query failing (wazuh-db answered an error, could not be reached, or sent something
+     * unparsable), not a missing row: a missing row comes back as an empty array and is judged below.
+     * 9026 is a verdict on the agent's identity, and the agent discards its secret on it, so a failure of
+     * this manager must not be answered with it: 9001 (500) leaves the credential untouched and the agent
+     * retries. wdbc_fail() like the read itself: debug during a shutdown, when wazuh-db closing under
+     * the request is expected, error otherwise. */
+    if (agent_info == NULL) {
+        w_reenroll_abandon(kid);
+        wdbc_fail("Re-enrollment of agent '%s' failed: its record could not be read from wazuh-db. Nothing was "
+                  "rotated; the agent keeps its credentials and may retry.", kid);
+        return local_create_error_response(ERRORS[EINTERNAL].code, ERRORS[EINTERNAL].message);
     }
+
+    j_secret = cJSON_GetObjectItem(agent_info->child, "reenroll_secret");
     if (j_secret == NULL || !cJSON_IsString(j_secret) || !OS_IsValidReenrollSecret(j_secret->valuestring)) {
         cJSON_Delete(agent_info);
         w_reenroll_abandon(kid);
@@ -1555,9 +1579,27 @@ cJSON* local_remove(const char *id, int purge) {
 
     w_mutex_lock(&mutex_keys);
 
-    if (index = OS_IsAllowedID(&keys, id), index < 0) {
+    if (index = OS_IsAllowedID(&keys, id), index < 0 && !OS_IsSkippedKey(&keys, id, NULL)) {
         mdebug1("Error %d: %s.", ERRORS[ENOAGENT].code, ERRORS[ENOAGENT].message);
         response = local_create_error_response(ERRORS[ENOAGENT].code, ERRORS[ENOAGENT].message);
+    } else if (index < 0 && purge_backlog_full()) {
+        mwarn("Error %d: %s.", ERRORS[EDELETEBACKLOG].code, ERRORS[EDELETEBACKLOG].message);
+        response = local_create_error_response(ERRORS[EDELETEBACKLOG].code, ERRORS[EDELETEBACKLOG].message);
+    } else if (index < 0) {
+        /* An agent whose client.keys line was left out for its address: it is not in the key store, yet
+         * it is registered, listed and holds state, so it is deleted like any other. Its line goes and
+         * the same removal is queued, built from what the line says. */
+        char name[OS_SIZE_512] = "";
+        char ip[OS_SIZE_512] = "";
+        os_ip skipped_ip = { .ip = ip };
+        keyentry skipped = { .id = (char *)id, .name = name, .ip = &skipped_ip };
+
+        OS_DeleteSkippedKey(&keys, id, purge, name, sizeof(name), ip, sizeof(ip));
+        minfo("Agent '%s' (%s) deleted (requested locally)", id, name);
+        add_remove(&skipped);
+        write_pending = 1;
+        w_cond_signal(&cond_pending);
+        response = local_create_agent_delete_response();
     } else if (purge_backlog_full()) {
         /* PHASE 0, and it has to be here rather than anywhere later.
          *

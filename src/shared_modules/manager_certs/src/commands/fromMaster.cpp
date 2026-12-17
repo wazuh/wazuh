@@ -212,6 +212,14 @@ namespace manager_certs
         // this download was authenticated with between the handshake and the write, and we would
         // install material vouched for by a CA this node had just stopped trusting.
         const std::string bundlePath = request.bundlePath.string();
+        // A worker refuses `stamp`: without a bundle there is nothing to verify the master's
+        // certificate with, and the way out is the one the empty bundle below is given.
+        if (request.missingBundleHint.empty())
+        {
+            request.missingBundleHint =
+                "there is nothing to verify the master's certificate with (copy the master's bundle to that path "
+                "and run 'wazuh-manager-certs check')";
+        }
         PrepareOutcome prepared = prepareWrite(std::move(request));
         if (!prepared.context)
         {

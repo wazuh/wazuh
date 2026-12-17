@@ -12,6 +12,7 @@
 #define _REMOTED_ENDPOINTS_I_AGENT_GROUP_SOURCE_HPP
 
 #include <functional>
+#include <optional>
 #include <string>
 
 namespace remoted::endpoints
@@ -65,6 +66,25 @@ namespace remoted::endpoints
          *       and a read older than a change is never served.
          */
         virtual void resolveSelector(const std::string& agentId, std::function<void(GroupVerdict)> done) const = 0;
+
+        /**
+         * @brief The selector of the membership the source already holds for this agent, answered
+         *        from memory: it never waits and never reads the membership's store on the caller's
+         *        thread.
+         *
+         * For a caller that labels with the membership and must not be slowed down for it (the
+         * event path). It is NOT an authorization: the membership may be older than a change, so a
+         * caller that grants anything on it uses resolveSelector().
+         *
+         * @param agentId Verified agent id, as for resolveSelector().
+         * @return The selector of the last established membership, or nullopt when none is held.
+         *         A source may start refreshing what it holds, off the caller's thread.
+         */
+        virtual std::optional<std::string> knownSelector(const std::string& agentId) const
+        {
+            (void)agentId;
+            return std::nullopt;
+        }
     };
 } // namespace remoted::endpoints
 

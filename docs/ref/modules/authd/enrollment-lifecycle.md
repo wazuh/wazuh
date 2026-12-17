@@ -518,8 +518,10 @@ reason it exists:
 | wazuh-db write | insert | update |
 
 The master reads the agent's `reenroll_secret` from wazuh-db *before* taking the keystore lock,
-verifies the bearer against it (`9026` no such agent or no secret on record, `9027` invalid, `9028`
-outside the window), and rotates the entry under the lock. Only one rotation per agent may be in
+verifies the bearer against it (`9026` no such agent or no valid secret on record, `9027` invalid, `9028`
+outside the window), and rotates the entry under the lock. A read that fails — wazuh-db answers an
+error or cannot be reached — is answered `9001` (`500`), not `9026`: nothing is rotated, the agent
+keeps its secret and retries, while `9026` would make it discard a secret that is still valid. Only one rotation per agent may be in
 flight; a second concurrent one is answered `9030`, which means *retry*, not *bad credential*.
 The generation must still match, the id must still exist in the keystore, the IP must be valid, and
 the requested name/IP must not belong to another agent.

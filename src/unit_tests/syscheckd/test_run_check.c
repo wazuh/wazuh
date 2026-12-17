@@ -33,6 +33,9 @@
 #include "syscheck.h"
 #include "../syscheckd/src/db/include/db.h"
 #include "syscheck-config.h"
+#ifndef TEST_WINAGENT
+#include "rootcheck.h"
+#endif
 
 #ifdef TEST_WINAGENT
 #include "../wrappers/windows/processthreadsapi_wrappers.h"
@@ -1816,6 +1819,54 @@ void test_persist_syscheck_msg_destroyed_sync_handle(void **state) {
     syscheck.enable_synchronization = original_enable_synchronization;
 }
 
+#ifndef TEST_WINAGENT
+/* notify_rk: a queue lost because the agent is stopping is not a fatal error (1211) */
+
+static int setup_notify_rk(void **state) {
+    (void) state;
+    rootcheck.notify = QUEUE;
+    rootcheck.queue = 3;
+    return 0;
+}
+
+static int teardown_notify_rk(void **state) {
+    (void) state;
+    is_fim_shutdown = false;
+    return 0;
+}
+
+void test_notify_rk_reconnect_aborted_on_shutdown(void **state) {
+    (void) state;
+    is_fim_shutdown = true;
+
+    expect_SendMSG_call("rootkit found", ROOTCHECK, ROOTCHECK_MQ, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, QUEUE_SEND);
+    expect_StartMQPredicated_call(DEFAULTQUEUE, WRITE, fim_shutdown_process_on, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, "Rootcheck queue unavailable during shutdown. Skipping notification.");
+
+    assert_int_equal(notify_rk(ALERT_ROOTKIT_FOUND, "rootkit found"), 0);
+}
+
+void test_notify_rk_resend_fails_on_shutdown(void **state) {
+    (void) state;
+    is_fim_shutdown = true;
+
+    expect_SendMSG_call("rootkit found", ROOTCHECK, ROOTCHECK_MQ, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, QUEUE_SEND);
+    expect_StartMQPredicated_call(DEFAULTQUEUE, WRITE, fim_shutdown_process_on, 4);
+    expect_SendMSG_call("rootkit found", ROOTCHECK, ROOTCHECK_MQ, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, "Rootcheck queue unavailable during shutdown. Skipping notification.");
+
+    assert_int_equal(notify_rk(ALERT_ROOTKIT_FOUND, "rootkit found"), 0);
+    /* The failed send closed the descriptor: it must not be reused */
+    assert_int_equal(rootcheck.queue, -1);
+}
+#endif
+
 int main(void) {
 #ifndef WIN_WHODATA
     const struct CMUnitTest tests[] = {
@@ -1878,6 +1929,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_link_silent_scan, setup_symbolic_links, teardown_symbolic_links),
         cmocka_unit_test_setup_teardown(test_fim_link_reload_broken_link_already_monitored, setup_symbolic_links, teardown_symbolic_links),
         cmocka_unit_test_setup_teardown(test_fim_link_reload_broken_link_reload_broken, setup_symbolic_links, teardown_symbolic_links),
+        cmocka_unit_test_setup_teardown(test_notify_rk_reconnect_aborted_on_shutdown, setup_notify_rk, teardown_notify_rk),
+        cmocka_unit_test_setup_teardown(test_notify_rk_resend_fails_on_shutdown, setup_notify_rk, teardown_notify_rk),
 #else
         cmocka_unit_test_setup_teardown(test_fim_run_realtime_w_first_timeout, setup_hash, teardown_hash),
         cmocka_unit_test_setup_teardown(test_fim_run_realtime_w_wait_success, setup_hash, teardown_hash),

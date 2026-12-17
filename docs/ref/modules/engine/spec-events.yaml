@@ -48,6 +48,17 @@ paths:
         The `Content-Type` header is not checked. The manager's own senders (remoted, the vulnerability
         scanner) send `application/x-wev1`.
 
+        ## Registry metadata
+
+        A producer that relays a header written by the agent may send one `X-Wazuh-Agent-Metadata`
+        header: a JSON object with the agent's `name` (string) and `groups` (array of strings) as
+        the producer's own registry holds them, either member optional. When it is present,
+        `wazuh.agent.name` and `wazuh.agent.groups` of the events are that object's members, and a
+        member it lacks is removed from the header: the header's own values for those two fields
+        are never used. A repeated header, or a value that is not such an object, is answered 400
+        like an identity failure. Without the header the two fields are kept as the producer wrote
+        them. remoted's HTTPS path always sends it; its legacy dispatcher writes the H line itself.
+
         ## Trusted identity
 
         Every local producer must send exactly one `X-Wazuh-Agent-Id` header. Its value is the
@@ -139,6 +150,16 @@ paths:
             maxLength: 10
             pattern: '^(?:[0-9]{3}|[1-9][0-9]{3,9})$'
           example: '001'
+        - in: header
+          name: X-Wazuh-Agent-Metadata
+          required: false
+          description: >-
+            Locally authored JSON object with the agent's `name` and `groups` as the producer's registry holds
+            them. When present, they replace `wazuh.agent.name` and `wazuh.agent.groups` of the H line, and a
+            member left out removes the field. At most one field is allowed.
+          schema:
+            type: string
+          example: '{"name":"web-01","groups":["default","dmz"]}'
       requestBody:
         required: true
         content:

@@ -165,7 +165,9 @@ rejected and the manager will not start; there is no automatic migration.
 > `local_ip` keeps its 4.x effective default: an absent `<local_ip>` means `0.0.0.0` (accept agent
 > connections from any IPv4 interface; with `<ipv6>yes</ipv6>` remoted listens on every IPv6
 > interface instead). If your 4.x configuration set `<local_ip>`, move that value under `<legacy>`
-> as shown below. See
+> as shown below. The address must be of the family `<ipv6>` selects: 4.x accepted an IPv4 `<local_ip>`
+> with `<ipv6>yes</ipv6>`, or an IPv6 one without it, and listened on every interface; the
+> configuration check now refuses that combination. See
 > [`legacy.local_ip`](../../ref/modules/remoted/configuration.md#legacylocal_ip) for details.
 
 **4.x:**

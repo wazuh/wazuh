@@ -13,6 +13,7 @@
 
 #include <dlfcn.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <agentcache/agentMetadataCache.hpp>
 #include <api/event/ingestServer.hpp>
@@ -264,6 +265,20 @@ int main(int argc, char* argv[])
                     api::event::validateIngestLimits(ingestLimitsFrom(testConf));
                     agentcache::validateCleanInterval(
                         testConf.get<std::size_t>(conf::key::AGENT_METADATA_CACHE_CLEAN_INTERVAL));
+                }
+
+                // Local output files: one the engine cannot load leaves its space without a route, and the
+                // events of that space are then discarded, so it is refused here as well. They are read as the
+                // start reads them, as the service user: -t ends here, so the privileges are dropped for good
+                if (!base::process::isStandaloneModeEnable() && geteuid() == 0)
+                {
+                    base::process::dropToGroup(base::process::lookupGid(base::process::WAZUH_GROUP));
+                    base::process::dropToUser(base::process::lookupUid(base::process::WAZUH_USER));
+                }
+                if (const auto error = cm::store::checkOutputFiles(testConf.get<std::string>(conf::key::OUTPUTS_PATH)))
+                {
+                    fprintf(stderr, "Error loading the outputs: %s\n", error->c_str());
+                    return EXIT_FAILURE;
                 }
             }
             catch (const std::exception& e)

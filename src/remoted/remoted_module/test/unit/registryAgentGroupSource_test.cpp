@@ -357,3 +357,102 @@ TEST(RegistryAgentGroupSourceTest, UnavailableWhenWazuhDbRefuses)
     EXPECT_EQ(verdict.kind, GroupVerdictKind::Unavailable);
     EXPECT_LT(std::chrono::steady_clock::now() - start, 2s);
 }
+
+// -----------------------------------------------------------------------------
+// knownSelector(): the membership at hand, never waited for
+// -----------------------------------------------------------------------------
+
+namespace
+{
+    /// Polls until the fake wazuh-db has served @p expected selects (the background read is not waited for).
+    bool selectsReach(const LookupFixture& wdb, int expected)
+    {
+        for (int i = 0; i < 500 && wdb.selects->load() < expected; ++i)
+        {
+            std::this_thread::sleep_for(10ms);
+        }
+        return wdb.selects->load() == expected;
+    }
+} // namespace
+
+TEST(RegistryAgentGroupSourceTest, KnownSelectorAnswersAnEstablishedMembershipWithoutReading)
+{
+    // Older than the /control freshness, younger than the background refresh age.
+    const auto registry = registryWith(1, {"web", "db"}, RegistryAgentGroupSource::kKnownRefreshSec / 2);
+    LookupFixture wdb(registry, "ok [{\"group\":\"other\"}]");
+    const RegistryAgentGroupSource source {registry, wdb.lookup, 1};
+
+    for (int i = 0; i < 50; ++i)
+    {
+        EXPECT_EQ(source.knownSelector("001"), std::optional<std::string> {"web,db"});
+    }
+    EXPECT_EQ(wdb.lookup->stats().queries, 0U);
+    EXPECT_EQ(wdb.lookup->stats().coalesced, 0U);
+}
+
+TEST(RegistryAgentGroupSourceTest, KnownSelectorServesAnOldMembershipAndRefreshesItOnce)
+{
+    const auto registry = registryWith(1, {"old"}, 2 * RegistryAgentGroupSource::kKnownRefreshSec);
+    LookupFixture wdb(registry, "ok [{\"group\":\"new\"}]");
+    const RegistryAgentGroupSource source {registry, wdb.lookup, 1};
+
+    // The answer is what is held; the read it starts is for a later call, and is started once.
+    EXPECT_EQ(source.knownSelector("1"), std::optional<std::string> {"old"});
+    ASSERT_TRUE(selectsReach(wdb, 1));
+    for (int i = 0; i < 500 && registry->get(1)->groups != std::vector<std::string> {"new"}; ++i)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    for (int i = 0; i < 20; ++i)
+    {
+        EXPECT_EQ(source.knownSelector("1"), std::optional<std::string> {"new"});
+    }
+    EXPECT_EQ(wdb.selects->load(), 1);
+}
+
+TEST(RegistryAgentGroupSourceTest, KnownSelectorWithoutAMembershipAnswersNothingAtOnce)
+{
+    // The database answers late: the call returns before it does, and repeated calls within the
+    // retry interval start no second read.
+    const auto registry = std::make_shared<AgentRegistry>();
+    LookupFixture wdb(registry, "ok [{\"group\":\"web\"}]", 2000, [] { std::this_thread::sleep_for(300ms); });
+    const RegistryAgentGroupSource source {registry, wdb.lookup, 1};
+
+    const auto before = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i)
+    {
+        EXPECT_EQ(source.knownSelector("001"), std::nullopt);
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - before, 250ms);
+
+    ASSERT_TRUE(selectsReach(wdb, 1));
+    for (int i = 0; i < 500 && registry->get(1) == nullptr; ++i)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    EXPECT_EQ(source.knownSelector("001"), std::optional<std::string> {"web"});
+    EXPECT_EQ(wdb.lookup->stats().queries, 1U);
+}
+
+TEST(RegistryAgentGroupSourceTest, KnownSelectorDoesNotServeAnInvalidatedMembership)
+{
+    const auto registry = registryWith(1, {"web"});
+    const RegistryAgentGroupSource source {registry, nullptr, 1};
+    ASSERT_EQ(source.knownSelector("1"), std::optional<std::string> {"web"});
+
+    registry->invalidateGroups(1);
+
+    EXPECT_EQ(source.knownSelector("1"), std::nullopt);
+}
+
+TEST(RegistryAgentGroupSourceTest, KnownSelectorAnswersNothingForWhatItCannotName)
+{
+    const auto registry = registryWithUnestablishedEntry(1, {"web"});
+    const RegistryAgentGroupSource source {registry, nullptr, 1};
+    const RegistryAgentGroupSource noRegistry {nullptr, nullptr, 1};
+
+    EXPECT_EQ(source.knownSelector("1"), std::nullopt);    // never established
+    EXPECT_EQ(source.knownSelector("2"), std::nullopt);    // no entry, no lookup wired
+    EXPECT_EQ(source.knownSelector("../1"), std::nullopt); // not an agent id
+    EXPECT_EQ(noRegistry.knownSelector("1"), std::nullopt);
+}

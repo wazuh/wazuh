@@ -26,11 +26,92 @@ Mapper getMapper(const json::Json& doc, std::string_view targetField)
     };
 }
 
-SemParser
-getSemParser(const std::string& targetField, const std::string& delim, const std::string& sep, char quote, char esc)
+// The tokens and characters of a key-value parser.
+struct KvSyntax
 {
-    return [=](std::string_view input, bool enableTrace) -> std::variant<Mapper, base::Error>
+    std::string sep;
+    std::string delim;
+    char quote;
+    char esc;
+
+    // Length of what the escape character at text[pos] escapes: the quote, the escape character, the separator
+    // or the delimiter. 0 if none of them follows, and the escape character is then plain data.
+    size_t escapedLen(std::string_view text, size_t pos) const
     {
+        return escapedTokenLen(text, pos, {std::string_view {&esc, 1}, std::string_view {&quote, 1}, sep, delim});
+    }
+
+    void unescape(std::string& value) const
+    {
+        unescapeTokens(value, esc, {std::string_view {&esc, 1}, std::string_view {&quote, 1}, sep, delim});
+    }
+};
+
+// Position of the first target at or after pos that is neither escaped nor inside quotes, npos if there is none.
+// The text is read left to right and an escape character is skipped together with what it escapes, so an escaped
+// escape character never escapes what follows it. inQuotes is the quoting state at pos and is left as it is at
+// the position returned, or at the end of the text.
+size_t findToken(std::string_view text, size_t pos, std::string_view target, const KvSyntax& kv, bool& inQuotes)
+{
+    // When the quote is also the escape character, only a doubled quote is an escape
+    const bool quoteIsEscape = kv.quote == kv.esc;
+
+    for (size_t i = pos; i < text.size(); ++i)
+    {
+        if (!quoteIsEscape && text[i] == kv.esc)
+        {
+            if (const auto escaped = kv.escapedLen(text, i); escaped > 0)
+            {
+                i += escaped;
+                continue;
+            }
+        }
+
+        if (text[i] == kv.quote)
+        {
+            if (quoteIsEscape && i + 1 < text.size() && text[i + 1] == kv.quote)
+            {
+                ++i;
+            }
+            else
+            {
+                inQuotes = !inQuotes;
+            }
+        }
+        else if (!inQuotes && text.compare(i, target.size(), target) == 0)
+        {
+            return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+// Whether the quote that ends value is escaped. value ends with the quote and has at least two characters.
+bool endsWithEscapedQuote(std::string_view value, const KvSyntax& kv)
+{
+    if (kv.quote == kv.esc)
+    {
+        return value[value.size() - 2] == kv.esc;
+    }
+
+    // Read left to right, as findToken does: the quote is escaped when an escape character before it takes it
+    const size_t last = value.size() - 1;
+    size_t i = 1;
+    while (i < last)
+    {
+        i += 1 + (value[i] == kv.esc ? kv.escapedLen(value, i) : 0);
+    }
+    return i > last;
+}
+
+SemParser getSemParser(const std::string& targetField, const KvSyntax& kv)
+{
+    return [targetField, kv](std::string_view input, bool enableTrace) -> std::variant<Mapper, base::Error>
+    {
+        const auto& sep = kv.sep;
+        const auto& delim = kv.delim;
+        const char quote = kv.quote;
+        const char esc = kv.esc;
         json::Json doc {};
         json::PathWriter writer(doc);
         size_t start = 0;
@@ -39,44 +120,12 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
         // Set to the first key that is not a valid JSON Pointer token sequence
         std::optional<std::string_view> invalidKey;
 
-        // Search for target respecting quotes and escapes
-        auto findNext = [&](std::string_view text, size_t pos, const std::string& target) -> size_t
-        {
-            bool inQuotes = false;
-            for (size_t i = pos; i < text.size(); ++i)
-            {
-                bool isQuote = text[i] == quote;
-                bool isEscaped = (i > 0 && text[i - 1] == esc && esc != quote);
-                bool isDoubleQuoteEscape =
-                    (quote == esc && i + 1 < text.size() && text[i] == quote && text[i + 1] == quote);
-
-                if (isQuote && !isEscaped)
-                {
-                    if (isDoubleQuoteEscape)
-                    {
-                        ++i;
-                    }
-                    else
-                    {
-                        inQuotes = !inQuotes;
-                    }
-                }
-                else if (text.compare(i, target.size(), target) == 0 && !inQuotes && !isEscaped)
-                {
-                    return i;
-                }
-            }
-            return std::string_view::npos;
-        };
-
         // Process and normalize key/value before inserting into JSON
         auto processKeyValue = [&](std::string_view rawKey, std::string_view rawValue)
         {
             // Strip outer quotes if they exist
-            bool escapedEndQuote =
-                rawValue.size() >= 2 && rawValue.back() == quote && rawValue[rawValue.size() - 2] == esc;
-            bool quoted =
-                (rawValue.size() >= 2 && rawValue.front() == quote && rawValue.back() == quote && !escapedEndQuote);
+            bool quoted = rawValue.size() >= 2 && rawValue.front() == quote && rawValue.back() == quote
+                          && !endsWithEscapedQuote(rawValue, kv);
             if (quoted)
             {
                 rawValue.remove_prefix(1), rawValue.remove_suffix(1);
@@ -87,9 +136,18 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
                 rawKey.remove_prefix(1), rawKey.remove_suffix(1);
             }
 
-            // Detect internal escapes
+            // With a quote that is also the escape character, updateDoc removes the escape characters if one of
+            // them escapes something. Otherwise only the ones that escape something are removed, here.
             bool hasEscape = false;
-            for (size_t i = 0; i + 1 < rawValue.size(); ++i)
+            std::string unescaped;
+            if (quote != esc && rawValue.find(esc) != std::string_view::npos)
+            {
+                unescaped = rawValue;
+                kv.unescape(unescaped);
+                rawValue = unescaped;
+            }
+
+            for (size_t i = 0; quote == esc && i + 1 < rawValue.size(); ++i)
             {
                 if (rawValue[i] != esc)
                 {
@@ -126,7 +184,8 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
         while (start < input.size())
         {
             // key–value separation is sought
-            size_t sepPos = findNext(input, start, sep);
+            bool inQuotes = false;
+            size_t sepPos = findToken(input, start, sep, kv, inQuotes);
             if (sepPos == std::string_view::npos)
                 break;
 
@@ -134,7 +193,8 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
             size_t valStart = sepPos + sep.size();
 
             // The end of the value is sought
-            size_t delimPos = findNext(input, valStart, delim);
+            inQuotes = false;
+            size_t delimPos = findToken(input, valStart, delim, kv, inQuotes);
             std::string_view value = (delimPos == std::string_view::npos) ? input.substr(valStart)
                                                                           : input.substr(valStart, delimPos - valStart);
 
@@ -172,10 +232,13 @@ getSemParser(const std::string& targetField, const std::string& delim, const std
     };
 }
 
-syntax::Parser getSynParser(const std::string& delim, const std::string& sep, char quote, char esc)
+syntax::Parser getSynParser(const KvSyntax& kv)
 {
-    return [=](std::string_view input) -> syntax::Result
+    return [kv](std::string_view input) -> syntax::Result
     {
+        const auto& sep = kv.sep;
+        const auto& delim = kv.delim;
+
         if (input.empty())
             return abs::makeFailure<syntax::ResultT>(input, {});
 
@@ -185,41 +248,12 @@ syntax::Parser getSynParser(const std::string& delim, const std::string& sep, ch
         std::string_view key, value;
         bool inQuotes = false;
 
-        // Search for target respecting quotes and escapes
-        auto findNext = [&](std::string_view text, size_t start, const std::string& target) -> size_t
-        {
-            for (size_t i = start; i < text.size(); ++i)
-            {
-                bool isEscaped = (i > 0 && text[i - 1] == esc && esc != quote);
-                bool isQuote = (text[i] == quote) && !isEscaped;
-                bool isDoubleQuoteEscape =
-                    (quote == esc && i + 1 < text.size() && text[i] == quote && text[i + 1] == quote);
-
-                if (isQuote)
-                {
-                    if (isDoubleQuoteEscape)
-                    {
-                        ++i;
-                    }
-                    else
-                    {
-                        inQuotes = !inQuotes;
-                    }
-                }
-                else if (text.compare(i, target.size(), target) == 0 && !inQuotes && !isEscaped)
-                {
-                    return i;
-                }
-            }
-            return std::string_view::npos;
-        };
-
-        // Validates a key=value pair using findNext
+        // Validates a key=value pair. Both searches share the quoting state
         auto validateKeyValue =
             [&](std::string_view text, size_t& pos, std::string_view& key, std::string_view& value) -> bool
         {
-            size_t sepPos = findNext(text, pos, sep);
-            size_t delimPos = findNext(text, pos, delim);
+            size_t sepPos = findToken(text, pos, sep, kv, inQuotes);
+            size_t delimPos = findToken(text, pos, delim, kv, inQuotes);
             if (delimPos != std::string_view::npos && (sepPos == std::string_view::npos || delimPos < sepPos))
             {
                 return false;
@@ -301,10 +335,30 @@ Parser getKVParser(const Params& params)
         throw std::runtime_error("KV parser: separator and delimiter must be different");
     }
 
+    // A separator that ends with the escape character is ambiguous: its last character would be read as escaping
+    // the first character of the value, so a quoted or empty value would be taken as part of its key
+    if (sep.back() == esc)
+    {
+        throw std::runtime_error("KV parser: separator must not end with the escape character");
+    }
+
+    // A separator or a delimiter that starts with the escape character is ambiguous: when what follows is
+    // something the escape character escapes, it would be read as an escape and never be found
+    if (sep.front() == esc)
+    {
+        throw std::runtime_error("KV parser: separator must not start with the escape character");
+    }
+
+    if (delim.front() == esc)
+    {
+        throw std::runtime_error("KV parser: delimiter must not start with the escape character");
+    }
+
     const auto targetField = params.targetField;
 
-    const auto synP = getSynParser(delim, sep, quote, esc);
-    const auto semP = getSemParser(targetField, delim, sep, quote, esc);
+    const KvSyntax kv {sep, delim, quote, esc};
+    const auto synP = getSynParser(kv);
+    const auto semP = getSemParser(targetField, kv);
 
     return [name = params.name, synP, semP](std::string_view txt)
     {

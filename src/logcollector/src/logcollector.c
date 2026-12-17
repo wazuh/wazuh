@@ -113,7 +113,8 @@ STATIC int w_update_hash_node(char * path, int64_t pos);
 /**
  * @brief Whether a file that was just opened starts from its bookmark instead of its end
  *
- * It does, unless only future events are wanted and startup is not over: then only if its last run left it delayed
+ * It does, unless only future events are wanted and startup is not over: then only if its last run left it delayed.
+ * A bookmark found at startup is no longer treated as the last run's, so a later reopen resumes from it
  * @param lf logreader to check
  * @return true to start from the bookmark, false to start from the end
  */
@@ -561,7 +562,7 @@ void LogCollectorStart()
 #endif
     set_can_read(1);
     atomic_int_set(&_startup_completed, 1);
-    minfo("Startup completed. Runtime-discovered files will be read from beginning.");
+    minfo("Startup completed. Runtime-discovered files with no bookmark will be read from beginning.");
     /* Daemon loop */
     while (1) {
 
@@ -3224,6 +3225,8 @@ int w_update_file_status(const char * path, int64_t pos, EVP_MD_CTX * context) {
     data->offset = pos;
     old = OSHash_Get_ex(files_status, path);
     data->delayed = old ? old->delayed : false;
+    data->from_last_run = false;
+    data->startup_size = -1;
     w_set_file_head(path, data, old, NULL);
 
     if (OSHash_Update_ex(files_status, path, data) != 1) {
@@ -3419,6 +3422,8 @@ STATIC void w_load_files_status(cJSON * global_json) {
         memcpy(data->hash, hash_str, sizeof(os_sha1));
         data->offset = value_offset;
         data->delayed = cJSON_IsTrue(cJSON_GetObjectItem(localfile_item, OS_LOGCOLLECTOR_JSON_DELAYED));
+        data->from_last_run = true;
+        data->startup_size = stat_fd.st_size;
 
         EVP_MD_CTX *context = EVP_MD_CTX_new();
         os_sha1 output;
@@ -3578,9 +3583,6 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         return -1;
     }
 
-    /* Without an <only-future-events> element the limit is not set: a delayed file is still given the default one */
-    long max_size = data->delayed && lf->diff_max_size <= 0 ? DIFF_DEFAULT_SIZE : lf->diff_max_size;
-
     if (strcmp(output, data->hash)) {
         if (data->delayed) {
             mwarn("File '%s' was replaced while the agent was stopped, with lines from the last run still waiting in it. "
@@ -3588,22 +3590,50 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         }
 
         result = w_set_to_pos(lf, 0, SEEK_SET);
-    } else if (stat_fd.st_size - data->offset > max_size) {
-        if (data->delayed) {
-            mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the only-future-events "
-                  "max-size (" FTELL_TT " byte(s)). They will not be collected.",
-                  lf->file, FTELL_INT64 (stat_fd.st_size - data->offset), FTELL_INT64 max_size);
+    } else {
+        int64_t start = data->offset;
+
+        if (lf->future && data->from_last_run && !data->delayed) {
+            /* With only future events, what was written while the agent was stopped is skipped, as at startup */
+            start = data->startup_size < 0 ? stat_fd.st_size : data->startup_size;
+            start = start < data->offset ? data->offset : start > stat_fd.st_size ? stat_fd.st_size : start;
+
+            if (start > data->offset) {
+                mwarn("File '%s' was first opened after startup: " FTELL_TT " byte(s) written to it while the agent "
+                      "was stopped will not be collected.", lf->file, FTELL_INT64 (start - data->offset));
+            }
         }
 
-        result = w_set_to_pos(lf, 0, SEEK_END);
-    } else {
-        EVP_MD_CTX_free(context);
-        /* The lines the last run left waiting are still after the bookmark */
-        lf->delayed = data->delayed;
-        return w_set_to_pos(lf, data->offset, SEEK_SET);
+        if (stat_fd.st_size - start > lf->diff_max_size) {
+            const char * limit = lf->diff_max_size == DIFF_DEFAULT_SIZE ? "default limit" : "only-future-events max-size";
+
+            if (data->delayed) {
+                mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the %s "
+                      "(" FTELL_TT " byte(s)). They will not be collected.",
+                      lf->file, FTELL_INT64 (stat_fd.st_size - start), limit, FTELL_INT64 lf->diff_max_size);
+            } else {
+                mwarn("File '%s' grew " FTELL_TT " byte(s) since it was last read, more than the %s "
+                      "(" FTELL_TT " byte(s)). They will not be collected.",
+                      lf->file, FTELL_INT64 (stat_fd.st_size - start), limit, FTELL_INT64 lf->diff_max_size);
+            }
+
+            result = w_set_to_pos(lf, 0, SEEK_END);
+        } else if (start == data->offset) {
+            EVP_MD_CTX_free(context);
+            /* The lines the last run left waiting are still after the bookmark */
+            lf->delayed = data->delayed;
+            data->from_last_run = false;
+            return w_set_to_pos(lf, data->offset, SEEK_SET);
+        } else {
+            /* The hash context covers only up to the bookmark: the new position needs a new one */
+            result = w_set_to_pos(lf, start, SEEK_SET);
+        }
     }
 
     if (result >= 0) {
+        /* Positioned in this run: if the new bookmark cannot be written, a reopen must not skip again */
+        data->from_last_run = false;
+
         if (w_update_hash_node(lf->file, result) == -1) {
             merror(HUPDATE_ERROR, lf->file, files_status_name);
         }
@@ -3625,6 +3655,8 @@ STATIC int w_update_hash_node(char * path, int64_t pos) {
 
     data->offset = pos;
     data->delayed = false;
+    data->from_last_run = false;
+    data->startup_size = -1;
 
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     os_sha1 output;
@@ -3651,7 +3683,7 @@ STATIC int w_update_hash_node(char * path, int64_t pos) {
 }
 
 STATIC bool w_start_from_bookmark(logreader * lf) {
-    const os_file_status_t * data;
+    os_file_status_t * data;
 
     if (lf->future == 0 || atomic_int_get(&_startup_completed)) {
         return true;
@@ -3661,9 +3693,14 @@ STATIC bool w_start_from_bookmark(logreader * lf) {
         return false;
     }
 
-    data = OSHash_Get_ex(files_status, lf->file);
+    if (data = OSHash_Get_ex(files_status, lf->file), data == NULL) {
+        return false;
+    }
 
-    return data != NULL && data->delayed;
+    /* The file is opened in this run: a later reopen resumes from its bookmark */
+    data->from_last_run = false;
+
+    return data->delayed;
 }
 
 STATIC void w_update_delayed(logreader * lf, bool reached_eof) {

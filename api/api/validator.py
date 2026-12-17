@@ -369,13 +369,41 @@ def format_numbers_or_all(value):
     return check_exp(value, _numbers_or_all)
 
 
-# The largest agent id: an explicit agent id has at most eight digits, like every id the manager assigns.
-_AGENT_ID_MAX = 99999999
+# The ids of the security resources (users, roles, rules, policies) are SQLite row ids: one that does not fit a
+# signed 64-bit integer cannot be bound to a query, and none can exist. The length bound keeps int() under
+# Python's integer string conversion limit.
+_SECURITY_ID_MAX = 2 ** 63 - 1
+_SECURITY_ID_MAX_LENGTH = 32
+
+
+def _is_security_id(value) -> bool:
+    return (isinstance(value, str) and len(value) <= _SECURITY_ID_MAX_LENGTH and check_exp(value, _numbers)
+            and int(value) <= _SECURITY_ID_MAX)
+
+
+@Draft4Validator.FORMAT_CHECKER.checks("security_id")
+def format_security_id(value):
+    return _is_security_id(value)
+
+
+@Draft4Validator.FORMAT_CHECKER.checks("security_id_or_all")
+def format_security_id_or_all(value):
+    return value == 'all' or _is_security_id(value)
+
+
+# An inserted id above the id counter raises it, the counter never goes down, and the ids that follow must fit the 8
+# digits agents accept. Mirrors AGENT_INSERT_ID_MAX in src/shared/include/agent_validate_op.h and in
+# tools/migration/wazuh-migrate-identity.py.
+_AGENT_INSERT_ID_MAX = 9999999
+_AGENT_INSERT_ID_MAX_LENGTH = 32
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("agent_id")
 def format_agent_id(value):
-    return isinstance(value, str) and check_exp(value, _numbers) and 0 < int(value) <= _AGENT_ID_MAX
+    # Leading zeros are allowed, as authd accepts them. The length bound keeps the request within what
+    # authd reads (OS_MAXSTR) and int() under Python's integer string conversion limit.
+    return (isinstance(value, str) and len(value) <= _AGENT_INSERT_ID_MAX_LENGTH and check_exp(value, _numbers)
+            and 0 < int(value) <= _AGENT_INSERT_ID_MAX)
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("path")

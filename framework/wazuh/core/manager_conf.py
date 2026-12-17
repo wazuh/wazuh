@@ -206,7 +206,11 @@ def schema() -> dict:
 
 
 def write_manager_conf(new_conf: str, conf_file: str = None):
-    """Replace the manager configuration file atomically, keeping its owner and mode.
+    """Replace the manager configuration file atomically, keeping its mode.
+
+    The file is replaced, not rewritten, so that no reader ever sees part of it. Its owner is kept only when
+    this runs as root: the API daemon cannot give a file to another user, so after an upload the file belongs
+    to the service account, group and mode unchanged. Nothing reads the owner.
 
     Parameters
     ----------

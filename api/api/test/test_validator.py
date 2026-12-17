@@ -170,6 +170,13 @@ def test_format_agent_id_rejects_non_string(value):
     assert format_agent_id(value) is False
 
 
+@pytest.mark.parametrize("value, expected", [("1" * 5000, False), ("0" * 5000 + "1", False),
+                                             ("0" * 31 + "1", True), ("0" * 32 + "1", False)])
+def test_format_agent_id_bounds_long_digit_strings(value, expected):
+    """format_agent_id() refuses an id longer than 32 characters, leading zeros included, instead of raising."""
+    assert format_agent_id(value) is expected
+
+
 @pytest.mark.parametrize(
     "value, format",
     [
@@ -183,9 +190,13 @@ def test_format_agent_id_rejects_non_string(value):
         ("AB0264EA00FD9BCDCF1A5B88BC1BDEA4", "hash"),
         ("file_test-33.xml", "names"),
         ("651403650840", "numbers"),
+        ("1", "security_id"),
+        ("9223372036854775807", "security_id"),
+        ("9223372036854775807", "security_id_or_all"),
+        ("all", "security_id_or_all"),
         ("001", "agent_id"),
-        ("99999999", "agent_id"),
-        ("000099999999", "agent_id"),
+        ("9999999", "agent_id"),
+        ("09999999", "agent_id"),
         ("/var/wazuh/test", "path"),
         ("test,.", "search"),
         ("+field", "sort"),
@@ -221,9 +232,18 @@ def test_validation_json_ok(value, format):
         ("AB0264EA00FD9BCDCF1A5B88BC1BDEA4.", "hash"),
         ("../../file_test-33.xml", "names"),
         ("a651403650840", "numbers"),
+        # One more than a row id can hold
+        ("9223372036854775808", "security_id"),
+        ("9223372036854775808", "security_id_or_all"),
+        ("1" * 33, "security_id"),
+        ("all", "security_id"),
+        ("-1", "security_id"),
+        ("ALL", "security_id_or_all"),
         ("0", "agent_id"),
         ("000", "agent_id"),
-        # An explicit agent id has at most eight digits
+        # Above the 7-digit bound: an insert up to 99999999 could leave no automatic id the agent accepts
+        ("10000000", "agent_id"),
+        ("99999999", "agent_id"),
         ("100000000", "agent_id"),
         ("2147483647", "agent_id"),
         ("2147483648", "agent_id"),

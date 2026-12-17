@@ -1280,6 +1280,7 @@ predefined, and locale-aware parsing. Automatically applied to schema fields def
   database does not hold (for example `CEST`) makes the parse fail. When the format carries no time zone information,
   the time is taken as UTC.
 - Standardization: Successfully parsed dates are written as `YYYY-MM-DDTHH:MM:SS.sssZ`.
+- Range: the date, once converted to UTC, must be in the years 0000 to 9999; outside them the parse fails.
 - Custom Field Applicability: Can be manually applied to temporary fields where specific date parsing is required.
 - Does not require a specific end token: it consumes what the format matches.
 
@@ -1604,7 +1605,9 @@ The `quoted` parser is designed to extract sequences of characters that are encl
 - The input must start with the delimiter; the parser consumes up to the first unescaped delimiter and stores the
   content between both delimiters. There is no nesting.
 - Inside the string, the escape character may only precede the delimiter or another escape character; any other
-  character after it makes the parse fail. Every escape character is removed from the stored value.
+  character after it makes the parse fail. In the stored value each escape character is removed and the character
+  after it is kept: an escaped delimiter gives the delimiter and an escaped escape character gives one escape
+  character, which does not escape what follows it (`"C:\\dir\\"` stores `C:\dir\`).
 - By default, the parser uses a double quotation mark (`"`) as the delimiter and a backslash (`\`) as the escape character, but both can be customized to fit different data formats
 - Each argument must be a single character, and the delimiter and the escape character must differ; at most two
   arguments are accepted. Otherwise the asset fails to build.
@@ -1618,8 +1621,8 @@ The `quoted` parser is designed to extract sequences of characters that are encl
 
 - `delim_char`: The character used to denote the beginning and end of the quoted string. The default is the double
     quotation mark (").
-- `esc_char`: The character used to escape the delimiter within the string, allowing the delimiter to be used as part of
-    the string content. The default is the backslash (`\`).
+- `esc_char`: The character used to escape the delimiter or itself within the string, allowing both to be used as part
+    of the string content. The default is the backslash (`\`).
 
 ### Examples with default delimiter and escape character
 
@@ -1695,6 +1698,26 @@ Output after parse
 }
 ```
 
+**Example 3**
+
+Input event
+```json
+{
+  "event.original": "msg='C:\\\\Windows\\\\'"
+}
+```
+
+Output after parse
+```json
+{
+  "event.original": "msg='C:\\\\Windows\\\\'",
+  "_temp_quoted": "C:\\Windows\\"
+}
+```
+
+The input holds `'C:\\Windows\\'` (each backslash is doubled in JSON): every escaped backslash gives one backslash, and
+the last one does not escape the closing delimiter.
+
 ## DSV
 
 The `dsv` (Delimiter-Separated Values) Parser is engineered to parse structured text data where elements are separated
@@ -1706,6 +1729,12 @@ CSV files or similar structured data streams.
 
 - The parser splits the input based on the specified delimiter while respecting quoted sections and recognizing
     escape characters.
+- Inside a quoted element the escape character escapes the quote character and itself, read left to right: it is
+  removed and the character after it is kept as a literal. An escaped escape character gives one escape character
+  and does not escape the quote after it, so with `'` as quote and `\` as escape `'C:\\dir\\'` stores `C:\dir\`.
+  Before any other character, and outside quoted elements, the escape character is kept as it is. When the quote
+  and the escape are the same character, a doubled quote inside a quoted element stands for one quote, as in the
+  `csv` parser.
 - Supports a wide range of delimiter characters, including commas, tabs, and custom characters.
 - Ensures all expected elements are present; fails if the count of extracted values does not match the expected number.
 - Values are stored as strings, an empty value as `null`; a `.` in an output name nests the value (`a.b` stores
@@ -1730,8 +1759,8 @@ CSV files or similar structured data streams.
 - `delim_char`: The character used to separate individual elements within the input string.
 - `quote_char`: The character used to enclose elements, allowing delimiters within the quoted text to be ignored as
     separators.
-- `esc_char`: The character used to escape the quote character within quoted elements, facilitating the inclusion of
-    quote characters as part of the field data.
+- `esc_char`: The character used to escape the quote character or itself within quoted elements, facilitating the
+    inclusion of both as part of the field data.
 - `out[i]`: The specific field names within the output object where the parsed values will be stored. This argument is
     variadic, allowing multiple fields to be defined for extraction. Each field corresponds to a column in the DSV data.
 
@@ -1808,6 +1837,37 @@ Output after parse
   }
 }
 ```
+
+**Example 3**
+
+With a backslash as escape character, the parser configuration is:
+```yaml
+parse|input:
+- <_outField/dsv/|/'/\\/out1/out2/out3>
+```
+
+Input event
+```json
+{
+  "input": "'it\\'s'|'C:\\\\dir\\\\'|'a\\nb'"
+}
+```
+
+Output after parse
+```json
+{
+  "input": "'it\\'s'|'C:\\\\dir\\\\'|'a\\nb'",
+  "_outField": {
+    "out1": "it's",
+    "out2": "C:\\dir\\",
+    "out3": "a\\nb"
+  }
+}
+```
+
+The input holds `'it\'s'|'C:\\dir\\'|'a\nb'` (each backslash is doubled in JSON). The escaped quote and the escaped
+backslashes lose their escape character, the last backslash of the second element does not escape its closing
+quote, and the backslash of `\n` is kept because `n` is not a character it escapes.
 
 ## CSV
 
@@ -2235,9 +2295,16 @@ nested delimiters or escape sequences.
   - Each key-value pair is split from others, given the `delimiter` token (may be multi‑character).
   - All the characters contained between the `quote` characters will be considered part of a single value,
     even the `separator` and `delimiter` tokens
+- The input is read left to right. The escape character before the quote, the separator, the delimiter or another
+  escape character is removed from the value and what it escapes is kept as a literal. An escaped escape character
+  gives one escape character and does not escape what follows it: with `\` as escape, `a=x\\ b=z` stores `x\` in `a`
+  and `z` in `b`, and `a="C:\\dir\\" b=z` stores `C:\dir\` in `a`. Before any other character the escape character
+  is kept as it is (`a=x\y` stores `x\y`). When several of them match right after an escape character, the longest
+  one is taken, which matters for separators and delimiters of more than one character. Keys are not unescaped:
+  they are stored as written, without their outer quotes.
 - Customizable delimiters and separator tokens. Exactly four arguments are required: the separator and the delimiter
-  must be non-empty and different, the quote and the escape must be single characters; otherwise the asset fails to
-  build.
+  must be non-empty and different, the quote and the escape must be single characters, the separator must not start
+  or end with the escape character and the delimiter must not start with it; otherwise the asset fails to build.
 - Values are stored as strings with the outer quotes removed; a key with an empty value is stored as `null`.
 - Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
   For every key, with or without a value, each `.` in the key creates one nested level in the output (`a.b=` maps to
@@ -2258,8 +2325,8 @@ nested delimiters or escape sequences.
 - `sep_token`: Token that separates keys from their corresponding values.
 - `delim_token`: Token that delimits one key-value pair from another.
 - `quote_char`: Character used for quoting complex values that may contain delimiters or separators as literal content.
-- `esc_char`: Character used to escape the quote character, the separator or the delimiter within values, allowing
-  them to be included as part of the data. When `esc_char` is the backslash it is written `\\` (see
+- `esc_char`: Character used to escape the quote character, the separator, the delimiter or itself within values,
+  allowing them to be included as part of the data. When `esc_char` is the backslash it is written `\\` (see
   [Literal](#literal)). When it equals `quote_char`, a doubled quote inside a quoted value stands for one quote.
 
 ### Examples: Simple Key-Value Pair Extraction
@@ -2318,6 +2385,31 @@ Output after parse
   }
 }
 ```
+
+An escaped escape character is one escape character, so a value can end with it:
+
+Input event
+```json
+{
+  "input": "path=C:\\\\Windows\\\\,name='x\\\\',other=a\\b"
+}
+```
+
+Output after parse
+```json
+{
+  "input": "path=C:\\\\Windows\\\\,name='x\\\\',other=a\\b",
+  "_outField": {
+    "path": "C:\\Windows\\",
+    "name": "x\\",
+    "other": "a\\b"
+  }
+}
+```
+
+The input holds `path=C:\\Windows\\,name='x\\',other=a\b` (each backslash is doubled in JSON). The last backslash of
+`path` and of `name` does not escape the delimiter or the closing quote, and the backslash of `other` is kept
+because `b` is not a character it escapes.
 
 ### Example: Multi-character separator and delimiter
 

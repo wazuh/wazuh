@@ -188,7 +188,7 @@ cmsync/
 struct SpaceStatus
 {
     std::string name;                 // "standard", "custom"
-    bool available {false};           // a route exists for the space
+    bool available {false};           // an enabled route exists for the space
     bool enabled {false};             // remote policy enabled flag
     base::SyncStatus status {base::SyncStatus::READY};
     std::string hash;                 // hash of the deployed route

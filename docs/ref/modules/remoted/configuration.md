@@ -152,6 +152,9 @@ Communication protocol(s) to accept from agents.
 
 - **Default value:** `tcp`
 - **Allowed values:** `tcp`, `udp`, or both (`tcp,udp`)
+- **Note:** The remote upgrade of a 4.x agent is delivered only over TCP. An agent connected over UDP
+  keeps its events, keepalives and centralized configuration, but never receives a `remote_upgrade`
+  task. See [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)
 
 ### legacy.queue_size
 
@@ -194,7 +197,9 @@ Enable IPv6 support for agent connections.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** Allows agents to connect using IPv6 addresses
+- **Note:** With `yes` the listener's socket is IPv6, so agents can connect using IPv6 addresses
+- **Note:** A [`legacy.local_ip`](#legacylocal_ip), when set, must then be an IPv6 address. `0.0.0.0` is
+  accepted and means every interface
 
 ### legacy.local_ip
 
@@ -206,6 +211,21 @@ Bind remoted to a specific local IP address.
 - **Note:** Restricts remoted to listen only on the specified interface. The installer writes the
   `0.0.0.0` default explicitly (and leaves the option out when it is told to enable `ipv6` without
   an address); set a specific address (or `127.0.0.1`) to accept agents only through that interface.
+- **Note:** The address must be of the listener's family, which [`legacy.ipv6`](#legacyipv6) selects:
+  an IPv6 address (any address containing `:`, the `::ffff:a.b.c.d` form included) needs `ipv6` set to
+  `yes`, and with `ipv6` set to `yes` an IPv4 address other than `0.0.0.0` is refused. remoted cannot
+  bind an address of the other family, so the configuration check
+  (`wazuh-manager-conf validate`, and with it the start of the manager) refuses the combination while
+  the legacy listener is enabled:
+
+  ```
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4.
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface.
+  ```
+
+  Earlier versions accepted such a configuration and listened on **every** interface instead of the
+  configured one. A manager that carries it does not start after the upgrade until `local_ip` or
+  `ipv6` is corrected.
 
 ### legacy.rids_closing_time
 
@@ -376,7 +396,8 @@ Path to the TLS private key (PEM) matching `certificate`.
   service user.
 - **Note:** `certificate` and `key` must be set together or not at all: setting only one is
   rejected (`certificate and key must be set together`), so a custom certificate cannot silently
-  pair with the default key.
+  pair with the default key. An empty element (`<key></key>`) is refused as well, alone or beside
+  an empty partner (`does not satisfy 'minLength'`): leave the element out to keep the default.
 
 ### https.ca
 
@@ -432,6 +453,13 @@ Client-certificate verification strictness.
     IP entry in that certificate's Subject Alternative Name. A connection whose certificate is
     valid but lists a different address is answered `403` on every route, including the
     unauthenticated health probe, and a throttled warning naming the address is logged.
+    The agent logs a warning with the manager's reason at the first refused `/control` cycle
+    (then at most once an hour while it lasts), and after `agent.https_producer_pause_threshold`
+    refused `/control` cycles it pauses event production (`Manager refuses this agent's
+    connections (HTTP 403). Pausing module event production.`) and its
+    `wazuh-agentd.state` file reports `disconnected`. Events are kept and retried; the first
+    accepted `/control` cycle lifts the pause (`Manager accepts this agent again. Resuming
+    module event production.`).
 - **What these modes authenticate:** whoever **opens the connection**. On a direct
   agent-to-manager connection that is the agent. Behind a TLS-terminating reverse proxy or
   load balancer it is the **proxy**, because the agent's TLS session ends there and a new one
@@ -747,8 +775,8 @@ Agent metadata cache expiration time in seconds.
 ### remoted.legacy_task_polling_interval
 
 Interval in seconds between polls of the Task Manager's pending tasks on behalf of connected
-agents older than v5.0.0. Every cycle, `remoted` checks each connected agent's self-reported
-version and, for agents confirmed below v5.0.0, asks the Task Manager for pending tasks and
+agents older than v5.0.0. Every cycle, `remoted` checks the self-reported version of each agent
+connected over TCP and, for agents confirmed below v5.0.0, asks the Task Manager for pending tasks and
 delivers any `remote_upgrade` (WPK) one over the agent's existing session — see
 [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md) for the full delivery flow.
 
@@ -767,6 +795,8 @@ delivers any `remote_upgrade` (WPK) one over the agent's existing session — se
   step by step and is still not through after that time is stopped (`the transfer of '<file>' took
   over 1800 seconds, deferring it`, `WARNING`) and retried in a later cycle like a delivery the
   agent did not answer, so one slow agent does not hold the others' upgrades back.
+- **Note:** Agents connected over UDP are not polled: their `remote_upgrade` tasks stay `pending`
+  until they expire. See [`legacy.protocol`](#legacyprotocol)
 
 ### remoted.keyupdate_interval
 
@@ -1354,6 +1384,22 @@ well-behaved clients included (they get in by retrying); other addresses are not
   same instant, for example after a manager restart, and
   [`remoted.server.handshake.rejected_per_source.total`](metrics.md#public-transport-backpressure--remotedserverbudget)
   moves while no attack is under way.
+- **Note:** The cap separates addresses from each other; it does not separate the clients that share
+  one. While an address keeps more connections than this in the handshake, by not completing them
+  and opening new ones as the old ones are disconnected, every other client behind that address is
+  refused too, for as long as that lasts. When the listener only ever sees the address of a balancer
+  or NAT gateway, that address is the whole fleet, and the cap then lowers the number of unfinished
+  connections needed to keep agents out from the listener's own limit
+  ([`remoted.max_parallel_connections`](#remotedmax_parallel_connections)) to this value, without
+  protecting anyone. For such a listener:
+  - Set `remoted.max_handshakes_per_source=0`. The handshake deadline and the unauthenticated half
+    of `remoted.max_parallel_connections` (see above) still bound connections that never complete a
+    handshake, for all addresses together.
+  - Limit connections per client where the client address is still known: on the balancer or the
+    firewall in front of it.
+  - Or keep the default and make the manager see the client addresses (a balancer in transparent or
+    direct-server-return mode, or routing without source NAT). The listener does not read the PROXY
+    protocol, so a balancer cannot pass the address that way.
 
 #### remoted.max_deferred_requests
 

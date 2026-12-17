@@ -515,6 +515,7 @@ def _prepare_start(apid):
     apid.Unauthorized = type('Unauthorized', (Exception,), {})
     apid.HTTPException = type('HTTPException', (Exception,), {})
     apid.ProblemException = type('ProblemException', (Exception,), {})
+    apid.WazuhException = type('WazuhException', (Exception,), {})
     apid.api_path = ['/tmp/api']  # nosec B108
     apid.api_conf = {'https': {'enabled': True}}
     apid.security_conf = {}

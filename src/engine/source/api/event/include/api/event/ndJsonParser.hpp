@@ -8,6 +8,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -121,6 +122,8 @@ inline std::string unindentContinuation(std::string_view indented)
  * @param limits Events per batch and bytes per event. A batch with more events than allowed throws before the hook
  * sees any of them (BatchTooLarge), so nothing of it is queued; an event over the byte limit and an `E ` line without
  * an event are skipped and counted, and the rest of the batch is processed.
+ * @param registryMetadata What the producer's agent registry holds for the agent (see
+ * agentcache::AgentMetadataCache::getOrParse()), or nullopt when the producer authored the header itself.
  * @return How many events went to the hook and how many were skipped, by reason.
  */
 inline ParseStats parseNDJson(std::string_view batch,
@@ -128,7 +131,8 @@ inline ParseStats parseNDJson(std::string_view batch,
                               const EventHook& hook,
                               const std::shared_ptr<agentcache::AgentMetadataCache>& agentMetadataCache,
                               const std::function<int64_t()>& stamp = defaultReceptionStamp(),
-                              const BatchLimits& limits = {})
+                              const BatchLimits& limits = {},
+                              std::optional<std::string_view> registryMetadata = std::nullopt)
 {
     ParseStats stats;
     if (!agentMetadataCache)
@@ -173,7 +177,7 @@ inline ParseStats parseNDJson(std::string_view batch,
             }
         }
 
-        auto header = agentMetadataCache->getOrParse(trustedAgentId, headerJson).first;
+        auto header = agentMetadataCache->getOrParse(trustedAgentId, headerJson, registryMetadata).first;
         // What every event of the batch is charged for the header it keeps alive.
         const auto headerBytes =
             static_cast<uint32_t>(std::min<std::size_t>(headerJson.size(), std::numeric_limits<uint32_t>::max()));

@@ -12,6 +12,7 @@
 
 #include "common/jsonMemberNames.hpp"
 #include "common/jsonNestingDepth.hpp"
+#include "common/logText.hpp"
 #include "common/utf8.hpp"
 #include "sync/stateIndexAllowlist.hpp"
 #include "sync/syncQueryBuilder.hpp"
@@ -59,43 +60,7 @@ namespace
         return value ? value->string_view() : std::string_view {};
     }
 
-    /// Longest prefix of a session-supplied string a log line carries.
-    constexpr std::size_t MAX_LOGGED_NAME_BYTES {64};
-
-    /**
-     * @brief A session-supplied string made safe for a log line.
-     *
-     * The agent controls these strings, so they are never written raw: every byte outside printable
-     * ASCII, and the backslash, is written as \xNN (no forged line through a newline, no terminal
-     * escape, no invalid UTF-8 in the log), and the text is cut at MAX_LOGGED_NAME_BYTES.
-     */
-    std::string forLog(std::string_view text)
-    {
-        static constexpr char HEX[] {"0123456789abcdef"};
-
-        std::string out;
-        const auto shown = text.substr(0, MAX_LOGGED_NAME_BYTES);
-        out.reserve(shown.size() + 3);
-        for (const char raw : shown)
-        {
-            const auto c = static_cast<unsigned char>(raw);
-            if (c >= 0x20 && c < 0x7f && c != '\\')
-            {
-                out.push_back(raw);
-            }
-            else
-            {
-                out.append("\\x");
-                out.push_back(HEX[c >> 4]);
-                out.push_back(HEX[c & 0x0f]);
-            }
-        }
-        if (text.size() > shown.size())
-        {
-            out.append("...");
-        }
-        return out;
-    }
+    using invsync::common::forLog;
 
     /**
      * @brief Lets each kind of per-document warning be logged once per session.

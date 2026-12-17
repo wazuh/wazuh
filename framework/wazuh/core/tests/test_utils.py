@@ -1441,7 +1441,7 @@ def test_WazuhDBQuery_parse_filters(mock_query, mock_filter, mock_socket_conn, m
     ('status', 'field', {'value': 'active', 'operator': 'LIKE', 'field': 'status$0'}),
     ('date1', None, {'value': '1', 'operator': None}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'}),
-    ('os.name', None, {'value': None, 'operator': 'LIKE', 'field': 'status$0'}),
+    ('os.name', None, {'value': None, 'operator': '=', 'field': 'status$0'}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'})
 ])
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
@@ -1462,6 +1462,45 @@ def test_WazuhDBQuery_protected_process_filter(mock_date, mock_status, mock_sock
     mock_conn_db.assert_called_once_with()
     if field_name in ['date1', 'date2']:
         mock_date.assert_any_call(q_filter, field_name)
+
+
+@pytest.mark.parametrize('field_name, operator, expected', [
+    ('os.name', '=', 'os_name IS null'),
+    ('os.name', '!=', 'os_name IS NOT null'),
+    # A date field holds no value either: the date branch, which reads the value as text, is not taken
+    ('date1', '=', 'date_add IS null'),
+    ('date1', '!=', 'date_add IS NOT null'),
+])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_process_filter_null(mock_socket_conn, mock_conn_db, field_name, operator, expected):
+    """`null` is "no value" for any field: `=` is IS null, `!=` is IS NOT null, and nothing is bound."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'os.name': 'os_name', 'date1': 'date_add'}, default_sort_field=None,
+                               query=None, backend=utils.WazuhDBBackend(query_format='global'), count=5,
+                               get_data=None, date_fields=['date1'])
+    query.query = ''
+
+    query._process_filter(field_name, 'field', {'value': None, 'operator': operator, 'field': f'{field_name}$0'})
+
+    assert query.query == expected
+    assert query.request == {}
+
+
+@pytest.mark.parametrize('operator, used', [('<', '<'), ('>', '>'), ('LIKE', '~')])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_process_filter_null_refuses_other_operators(mock_socket_conn, mock_conn_db,
+                                                                             operator, used):
+    """An order or a substring of "no value" has no meaning: 1409, naming the operator as the caller wrote it."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'os.name': 'os_name', 'date1': 'date_add'}, default_sort_field=None,
+                               query=None, backend=utils.WazuhDBBackend(query_format='global'), count=5,
+                               get_data=None, date_fields=['date1'])
+
+    for field_name in ('os.name', 'date1'):
+        with pytest.raises(exception.WazuhError, match=f'.* 1409 .*Used operator: {used}'):
+            query._process_filter(field_name, 'field', {'value': None, 'operator': operator, 'field': 'x$0'})
 
 
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')

@@ -533,12 +533,14 @@ namespace remoted::auth
                                "agent's requests will be rejected. Re-enroll it.",
                                lineNumber,
                                *agentId);
-                    loaded.insert_or_assign(*agentId, AgentEntry {std::move(decoded), std::move(*addressRule)});
+                    loaded.insert_or_assign(*agentId,
+                                            AgentEntry {std::move(decoded), std::move(*addressRule), std::move(name)});
                     ++skipped;
                     continue;
                 }
 
-                loaded.insert_or_assign(*agentId, AgentEntry {std::move(decoded), std::move(*addressRule)});
+                loaded.insert_or_assign(*agentId,
+                                        AgentEntry {std::move(decoded), std::move(*addressRule), std::move(name)});
                 ++count;
             }
             file.close();
@@ -552,7 +554,18 @@ namespace remoted::auth
             {
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    m_keys = std::move(loaded);
+                    // A new key is a new enrollment: what was seen with the old one says nothing
+                    // about it.
+                    for (auto& [id, entry] : loaded)
+                    {
+                        const auto previous = m_keys.find(id);
+                        if (previous != m_keys.end() && previous->second.key == entry.key)
+                        {
+                            entry.instances = previous->second.instances;
+                        }
+                    }
+                    // The previous table stays in `loaded` and is destroyed after the lock is released.
+                    m_keys.swap(loaded);
                 }
                 m_hasBaseline = true;
                 m_lastHash = *preHash;
@@ -594,6 +607,24 @@ namespace remoted::auth
         // Key copied and rule evaluated under the same lock, so the two answers always describe the
         // same entry and no reference into the table escapes.
         return AgentLookup {it->second.key, it->second.address.matches(peerIp)};
+    }
+
+    std::optional<std::string> Keystore::name(AgentId agentId) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_keys.find(agentId);
+        if (it == m_keys.end())
+        {
+            return std::nullopt;
+        }
+        return it->second.name;
+    }
+
+    bool Keystore::recordInstance(AgentId agentId, std::uint64_t instance, std::int64_t nowSec)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_keys.find(agentId);
+        return it != m_keys.end() && remoted::auth::recordInstance(it->second.instances, instance, nowSec);
     }
 
 } // namespace remoted::auth

@@ -1,0 +1,37 @@
+[Unit]
+Description=Wazuh manager service control (%i)
+# No start rate limit: a start it refused would fail the path unit, and no later request would run.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+# Consumed before the action, so a request written while it runs triggers it once more, unless a
+# restart is under way: the manager's own ExecStartPre drops it.
+ExecStartPre=-/bin/rm -rf WAZUH_HOME_TMP/var/service-control/%i
+ExecStart=/usr/bin/env WAZUH_HOME_TMP/bin/wazuh-manager-service-control %i
+# Started through env, which would otherwise name the journal entries.
+SyslogIdentifier=wazuh-manager-service-control
+# The check (up to 40 s for the control lock, then testconfig), a reload's wait of up to 60 s for the
+# manager to settle, then the stop (45 s, twice) and the start (180 s).
+TimeoutStartSec=420
+
+# The sandbox of wazuh-manager.service (see its comments): the check runs as root on input the service
+# account writes (wazuh-manager.conf), and the helper did run under these limits when it was set-user-ID.
+NoNewPrivileges=yes
+ProtectSystem=full
+ReadWritePaths=WAZUH_HOME_TMP -/etc/wazuh-manager
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_SETUID CAP_SETGID CAP_KILL CAP_NET_BIND_SERVICE
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

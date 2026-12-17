@@ -246,7 +246,7 @@ class WazuhException(Exception):
         1764: {'message': 'Vulnerability scanning requires agent version 5.0 or higher.'
                },
         1765: {'message': 'The agent ID is not valid',
-               'remediation': 'The agent ID must be a positive integer of at most eight digits (no greater than 99999999), '
+               'remediation': 'The agent ID must be a positive integer no greater than 9999999 (seven digits), '
                               'and other than 0, which is reserved for the manager'
                },
         1766: {'message': 'The agent was not deleted: too many deletions are still pending',
@@ -301,16 +301,26 @@ class WazuhException(Exception):
                'remediation': 'The agent has not reported its operative system yet. Please, use `GET /agents?select='
                               'id,name,status` to check whether it has ever connected'
                },
+        1777: {'message': 'The maximum number of agents has been reached',
+               'remediation': 'Remove agents that are no longer needed, or raise `authd.max_agents` in the '
+                              'internal options'
+               },
+        1778: {'message': 'No agent ID is left to assign: the agent ID counter has reached its maximum',
+               'remediation': 'Agent IDs are never reused, so removing agents does not free any. An agent can '
+                              'still be added with an unused ID no greater than 9999999 through '
+                              '`POST /agents/insert`'
+               },
 
         # Manager:
         1901: {'message': 'Control socket has not been created'
                },
         1902: {'message': 'Connection to control socket failed'
                },
-        1903: {'message': 'The manager service-control helper could not be run',
+        1903: {'message': 'The manager service-control request could not be made or its helper could not be run',
                'remediation': 'Check that `bin/wazuh-manager-service-control` is installed as `root:wazuh-manager` '
-                              'with mode 4750, or restart the manager on the node with `systemctl restart '
-                              'wazuh-manager`'
+                              'with mode 4750 or, on a systemd host, that the manager runs under `systemctl start '
+                              'wazuh-manager` and `var/service-control` is a `wazuh-manager` directory; or restart '
+                              'the manager on the node with `systemctl restart wazuh-manager`'
                },
         1904: {'message': 'The manager service-control helper refused the {action} request ({detail})',
                'remediation': 'Run `wazuh-manager-control check` as root on the node to see why, fix the cause and '

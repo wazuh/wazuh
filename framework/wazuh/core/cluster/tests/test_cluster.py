@@ -120,6 +120,22 @@ def test_get_node():
         assert get_node["type"] == test_dict["node_type"]
 
 
+def test_get_known_node():
+    """The node information survives a configuration that can no longer be read; it is an error only when it never
+    was read."""
+    test_dict = {"node_name": "worker1", "name": "wazuh", "node_type": "worker"}
+    expected = {"node": "worker1", "cluster": "wazuh", "type": "worker"}
+
+    with patch('wazuh.core.cluster.cluster.read_config', return_value=test_dict):
+        assert cluster.get_known_node() == expected
+
+    with patch('wazuh.core.cluster.cluster.read_config', side_effect=WazuhError(3006)):
+        assert cluster.get_known_node() == expected
+        with patch('wazuh.core.cluster.cluster._known_node', None):
+            with pytest.raises(WazuhError, match='.* 3006 .*'):
+                cluster.get_known_node()
+
+
 @pytest.mark.parametrize('filename, expected', [
     ('ossec.conf', True),
     ('x.swp', True),

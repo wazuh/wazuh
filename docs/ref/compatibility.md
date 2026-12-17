@@ -22,7 +22,7 @@ The supported operating systems and architectures are listed once, per package:
   agent below 5.0.0 is refused with `1764`). See
   [What the legacy channel still carries](../guide/migration/agent-manager-protocol.md#what-the-legacy-channel-still-carries)
   and [Requesting an on-demand scan](modules/vulnerability-scanner/api-reference.md#response). A 4.x agent upgrades to 5.x
-  only from 4.14.0 or later, by package or remotely (see [Agent upgrades](modules/task_manager/agent-upgrades.md));
+  only from 4.14.0 or later, by package or remotely (see [Agent upgrades](modules/task_manager/agent-upgrades.md)); the remote upgrade needs the agent connected over TCP, not UDP;
   an older one has to reach 4.14 first.
 - **An agent newer than the manager** (a higher major or minor; a higher patch is always accepted) is
   refused unless

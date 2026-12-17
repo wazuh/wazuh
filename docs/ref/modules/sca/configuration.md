@@ -45,7 +45,7 @@ Run a security assessment scan immediately when the agent starts.
 Time interval between security configuration assessment scans.
 
 - **Default value:** `12h` as shipped in the generated agent configuration (the built-in fallback when the option is absent is `1d`)
-- **Allowed values:** A number with an optional `s`, `m`, `h` or `d` suffix (a bare number is seconds)
+- **Allowed values:** A decimal number with an optional `s`, `m`, `h` or `d` suffix (a bare number is seconds). Leading zeros do not change the base (`010m` is ten minutes), and nothing may follow the suffix
 - **Note:** Any positive value up to `4294967294` seconds. `0`, larger values and any other suffix (the 4.x `w` and `M` included) are rejected with `Invalid interval at module 'sca'`, a configuration error: in the agent's `ossec.conf` it stops `wazuh-modulesd` from starting. Examples: `12h`, `30m`, `1d`
 
 ### max_eps

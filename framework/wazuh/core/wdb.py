@@ -228,7 +228,7 @@ class WazuhDBConnection:
             if not check:
                 raise WazuhError(2004, error_text)
 
-    def _send(self, msg: str, raw: bool = False) -> dict:
+    def _send(self, msg: str, raw: bool = False, error_log_level: int = logging.ERROR) -> dict:
         """Send a message to the wdb socket.
 
         Parameters
@@ -237,6 +237,9 @@ class WazuhDBConnection:
             Message to send.
         raw : bool
             Respond in raw format.
+        error_log_level : int
+            Level a refusal of wazuh-manager-db is logged at. A caller for which a refusal is an expected, retried
+            condition lowers it and reports only the retries that run out.
 
         Raises
         ------
@@ -273,7 +276,7 @@ class WazuhDBConnection:
             raise WazuhInternalError(2009)
 
         if data[0] == "err":
-            logger.error(f"wazuh-db returned an error: {data[1]}")
+            logger.log(error_log_level, f"wazuh-db returned an error: {data[1]}")
             raise WazuhError(2003)
         elif raw:
             return data
@@ -355,7 +358,7 @@ class WazuhDBConnection:
 
         return new_query
 
-    def send(self, query: str, raw: bool = True) -> Union[str, dict]:
+    def send(self, query: str, raw: bool = True, error_log_level: int = logging.ERROR) -> Union[str, dict]:
         """Send a message to the wdb socket.
 
         Parameters
@@ -364,13 +367,16 @@ class WazuhDBConnection:
             Query to be executed in wazuh-manager-db.
         raw : bool
             Whether to process the response.
+        error_log_level : int
+            Level a refusal of wazuh-manager-db is logged at. A caller for which a refusal is an expected, retried
+            condition lowers it and reports only the retries that run out.
 
         Returns
         -------
         str or dict
             Result of the query.
         """
-        return self._send(query, raw)
+        return self._send(query, raw, error_log_level)
 
     def execute(self, query, count=False):
         """

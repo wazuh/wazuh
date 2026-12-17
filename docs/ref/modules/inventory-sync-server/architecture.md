@@ -419,7 +419,8 @@ Every per-request failure condition keeps one throttled log line (90 s window; t
 occurrence always emits, so transitions are visible immediately): handler throws (answered
 `500`), limit rejections (`413`/`414`/`431`, and `411` for a chunked request without `Content-Length`), unknown routes (`404`/`405` — the trace that
 catches a route mismatch with remoted), malformed HTTP, budget and connection-cap rejections,
-identity mismatches (`403` on an authenticated channel is operator-relevant), feed-not-ready and
+identity mismatches (`403` on an authenticated channel is operator-relevant; an agent id mismatch
+and a cluster name mismatch each have their own line and window), feed-not-ready and
 scan-capacity rejections, accept and session-bring-up failures, response write failures, and
 per-phase timeouts.
 
@@ -453,7 +454,7 @@ per process and never reset), so totals read across a retry are cumulative.
 ## Design decisions
 
 The decisions that shape the module, and what each one buys. This is the narrative distillation;
-the complete numbered catalog (D1–D39, plus the functional and non-functional requirements it
+the complete numbered catalog (D1–D40, plus the functional and non-functional requirements it
 answers to) lives in the module's in-tree developer README,
 `src/wazuh_modules/inventory_sync_server/README.md`:
 

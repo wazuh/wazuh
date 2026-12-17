@@ -187,6 +187,99 @@ static void test_Test_WModule_sca_error_uses_program_tag(void **state) {
     assert_int_equal(ret, -1);
 }
 
+/* Reads <sca><interval>content</interval></sca> through the XML parser. agent_cfg = 1 skips the default ruleset
+ * folder. */
+static int read_sca_interval(const char *content, unsigned int *interval) {
+    char block[256];
+    OS_XML xml = {0};
+    xml_node **nodes = NULL;
+    xml_node **children = NULL;
+    wmodule module = {0};
+
+    snprintf(block, sizeof(block), "<sca><interval>%s</interval></sca>", content);
+
+    if (OS_ReadXMLString(block, &xml) != 0 || !(nodes = OS_GetElementsbyNode(&xml, NULL)) ||
+        !(children = OS_GetElementsbyNode(&xml, nodes[0]))) {
+        fail();
+    }
+
+    const int ret = wm_sca_read(&xml, children, &module, 1);
+
+    if (ret == 0) {
+        *interval = ((wm_sca_t *)module.data)->interval;
+    }
+    os_free(module.tag);
+    os_free(module.data);
+    OS_ClearNode(children);
+    OS_ClearNode(nodes);
+    OS_ClearXML(&xml);
+
+    return ret;
+}
+
+static void test_wm_sca_read_interval_valid(void **state) {
+    const struct {
+        const char *content;
+        unsigned int seconds;
+    } cases[] = {
+        {"9", 9},
+        {"09", 9},
+        {"0100", 100},
+        {"010m", 600},
+        {"10s", 10},
+        {"30m", 1800},
+        {"12h", 43200},
+        {"1d", 86400},
+        {"4294967294", 4294967294U},
+        {"49710d", 4294944000U},
+        {"\n    12h\n  ", 43200},
+        {"\t12h\t", 43200},
+        {"12h\r\n", 43200},
+        {"\n    12\n  ", 12},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        unsigned int interval = 0;
+
+        assert_int_equal(read_sca_interval(cases[i].content, &interval), 0);
+        assert_int_equal(interval, cases[i].seconds);
+    }
+}
+
+static void test_wm_sca_read_interval_invalid(void **state) {
+    const char *cases[] = {
+        "",
+        " \n ",
+        "0",
+        "00m",
+        "0x10",
+        "0X10",
+        "1.5h",
+        "100mxyz",
+        "12hh",
+        "12 h",
+        "12h 1",
+        "1w",
+        "1M",
+        "-1",
+        "-18446744073709551615",
+        "+12",
+        "h",
+        "4294967295",
+        "49711d",
+        "18446744073709551616",
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        unsigned int interval = 0;
+
+        expect_any(__wrap__mterror, tag);
+        expect_string(__wrap__mterror, formatted_msg, "Invalid interval at module 'sca'");
+
+        assert_int_equal(read_sca_interval(cases[i], &interval), OS_INVALID);
+    }
+}
+
 /* When the manager parses its own configuration (agent_cfg = 0), the warning
  * must still be raised: syscollector genuinely does not belong there. */
 static void test_Read_WModule_syscollector_warns_without_agent_cfg(void **state) {
@@ -224,6 +317,8 @@ int main(void) {
         cmocka_unit_test_teardown(test_Test_WModule_sca_invalid_content_is_reported, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_sca_error_uses_program_tag, teardown_conf_file),
         cmocka_unit_test_teardown(test_Test_WModule_sca_agent_policy_path_no_warning, teardown_conf_file),
+        cmocka_unit_test(test_wm_sca_read_interval_valid),
+        cmocka_unit_test(test_wm_sca_read_interval_invalid),
         cmocka_unit_test(test_Read_WModule_syscollector_warns_without_agent_cfg),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
