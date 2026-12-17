@@ -77,8 +77,7 @@ def read_cluster_config(config_file=None) -> typing.Dict:
     except Exception as e:
         raise WazuhError(3006, extra_message=str(e))
 
-    # Types and ranges (port, node_type, key...) are guaranteed by the schema; check_cluster_config() keeps only
-    # what the schema cannot express (reserved addresses).
+    # Types, ranges (port, node_type, key...) and the reserved node addresses are guaranteed by the schema.
     return config_cluster
 
 

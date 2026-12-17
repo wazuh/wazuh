@@ -104,6 +104,8 @@ def constraints(node, schema, required):
         parts.append('items not empty')
     elif 'minLength' in items:
         parts.append(f'items at least {items["minLength"]} characters')
+    if 'enum' in items.get('not', {}):
+        parts.append('items none of ' + ', '.join(f'`{value}`' for value in items['not']['enum']))
     if 'minimum' in node and 'maximum' in node:
         parts.append(f'{node["minimum"]}-{node["maximum"]}')
     elif 'minimum' in node:
