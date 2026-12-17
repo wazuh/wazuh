@@ -2729,7 +2729,7 @@ TEST_F(SyscollectorImpTest, PortsAllSkipsTimeWait)
     });
 }
 
-TEST_F(SyscollectorImpTest, PortsListeningOnlySkipsTimeWait)
+TEST_F(SyscollectorImpTest, PortsListeningOnlyReportsListenersOnly)
 {
     auto ports = nlohmann::json::array();
     ports.push_back(tcpPortRow(10, 80, 0, "listening", "nginx"));
