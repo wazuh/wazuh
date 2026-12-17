@@ -156,6 +156,37 @@ mergeIntoField(const base::Event& event, std::string_view targetPath, const json
 }
 
 /**
+ * @brief Get the validator for the values a helper writes into an object target field.
+ *
+ * @param targetField Target field of the operation.
+ * @param validator Schema validator.
+ * @return schemf::ValueValidator The validator of the schema subtree of the target, or nullptr when the target is
+ * not a schema field of type object or nested.
+ * @throws std::runtime_error if the target field cannot be validated.
+ */
+inline schemf::ValueValidator objectTargetValidator(const Reference& targetField, const schemf::IValidator& validator)
+{
+    if (!validator.hasField(targetField.dotPath()))
+    {
+        return nullptr;
+    }
+
+    const auto type = validator.getType(targetField.dotPath());
+    if (type != schemf::Type::OBJECT && type != schemf::Type::NESTED)
+    {
+        return nullptr;
+    }
+
+    auto res = validator.validate(targetField.dotPath(), schemf::runtimeValidation());
+    if (base::isError(res))
+    {
+        throw std::runtime_error(base::getError(res).message);
+    }
+
+    return base::getResponse<schemf::ValidationResult>(res).getValidator();
+}
+
+/**
  * @brief Parse the optional trailing mode literal of a helper that accepts `'deep'`.
  *
  * @param args Arguments vector.

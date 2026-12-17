@@ -17,6 +17,32 @@ auto customRefExpected()
     };
 }
 
+/**
+ * @brief Make "target" an object field of the schema whose subtree only declares the member "known".
+ */
+auto objectTargetExpected()
+{
+    return [](const BuildersMocks& mocks)
+    {
+        const schemf::ValueValidator subtree = [](const json::Json& value) -> base::OptError
+        {
+            if (value.exists("/unknown"))
+            {
+                return base::Error {"Field 'target.unknown' is not defined in WCS schema"};
+            }
+            return base::noError();
+        };
+
+        ON_CALL(*mocks.validator, hasField(DotPath("target"))).WillByDefault(testing::Return(true));
+        ON_CALL(*mocks.validator, getType(DotPath("target"))).WillByDefault(testing::Return(schemf::Type::OBJECT));
+        ON_CALL(*mocks.validator, validate(testing::_, testing::An<const schemf::ValidationToken&>()))
+            .WillByDefault(testing::Return(schemf::ValidationResult()));
+        ON_CALL(*mocks.validator, validate(DotPath("target"), testing::An<const schemf::ValidationToken&>()))
+            .WillByDefault(testing::Return(schemf::ValidationResult(subtree)));
+        return None {};
+    };
+}
+
 } // namespace
 
 namespace transformbuildtest
@@ -452,6 +478,43 @@ INSTANTIATE_TEST_SUITE_P(
                    "target",
                    {makeRef("ref")},
                    FAILURE()),
+        // An object renamed into an object field of the schema must fit the subtree of the field
+        TransformT(R"({"ref": {"known": 1}})",
+                   opBuilderHelperRenameField,
+                   "target",
+                   {makeRef("ref")},
+                   SUCCESS(
+                       [](const BuildersMocks& mocks)
+                       {
+                           objectTargetExpected()(mocks);
+                           return makeEvent(R"({"target": {"known": 1}})");
+                       })),
+        TransformT(R"({"ref": {"known": 1, "unknown": 2}})",
+                   opBuilderHelperRenameField,
+                   "target",
+                   {makeRef("ref")},
+                   FAILURE(objectTargetExpected())),
+        // The members merged into an object field of the schema must fit the subtree of the field
+        TransformT(R"({"target": {"known": 1}, "ref": {"known": 2}})",
+                   opBuilderHelperMerge,
+                   "target",
+                   {makeRef("ref")},
+                   SUCCESS(
+                       [](const BuildersMocks& mocks)
+                       {
+                           objectTargetExpected()(mocks);
+                           return makeEvent(R"({"target": {"known": 2}})");
+                       })),
+        TransformT(R"({"target": {"known": 1}, "ref": {"unknown": 2}})",
+                   opBuilderHelperMerge,
+                   "target",
+                   {makeRef("ref")},
+                   FAILURE(objectTargetExpected())),
+        TransformT(R"({"target": {"known": 1}, "ref": {"unknown": 2}})",
+                   opBuilderHelperMerge,
+                   "target",
+                   {makeRef("ref"), makeValue(R"("deep")")},
+                   FAILURE(objectTargetExpected())),
         /*** merge($source) ***/
         TransformT(R"({"target": [1, 3], "ref": [2, 4]})",
                    opBuilderHelperMerge,
