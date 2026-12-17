@@ -1991,6 +1991,7 @@ nlohmann::json Syscollector::getPortsData()
 {
     nlohmann::json ret;
     constexpr auto PORT_LISTENING_STATE { "listening" };
+    constexpr auto PORT_TIME_WAIT_STATE { "time_wait" };
     constexpr auto TCP_PROTOCOL { "tcp" };
     constexpr auto UDP_PROTOCOL { "udp" };
     auto data(m_spInfo->ports());
@@ -2009,9 +2010,14 @@ nlohmann::json Syscollector::getPortsData()
 
             if (Utils::startsWith(protocol, TCP_PROTOCOL))
             {
-                // All ports.
+                // All ports but TIME_WAIT: closed connections, a new set on every walk.
                 if (m_portsAll)
                 {
+                    if (item.at("interface_state") == PORT_TIME_WAIT_STATE)
+                    {
+                        continue;
+                    }
+
                     const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
 
                     if (seenItemIds.insert(itemId).second)
