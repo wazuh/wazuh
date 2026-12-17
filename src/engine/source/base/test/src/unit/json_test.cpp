@@ -5117,3 +5117,15 @@ TEST(JsonMemberNames, VisitsOnlySelectedObjectNamesWithoutTruncatingThem)
     EXPECT_FALSE(value.anyMemberName([](std::string_view) { return true; }, PointerPath {"/scalar"}));
     EXPECT_FALSE(Json {R"([])"}.anyMemberName([](std::string_view) { return true; }));
 }
+
+TEST(JsonMemberNames, GetObjectReturnsNamesWithoutTruncatingThem)
+{
+    const Json value {R"({"a\u0000b":1,"plain":2,"":3})"};
+
+    const auto members = value.getObject();
+    ASSERT_TRUE(members.has_value());
+    ASSERT_EQ(members->size(), 3);
+    EXPECT_EQ(std::get<0>(members->at(0)), std::string("a\0b", 3));
+    EXPECT_EQ(std::get<0>(members->at(1)), "plain");
+    EXPECT_EQ(std::get<0>(members->at(2)), "");
+}

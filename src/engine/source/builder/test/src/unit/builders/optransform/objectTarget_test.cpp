@@ -1,0 +1,218 @@
+#include <gtest/gtest.h>
+
+#include <schemf/schema.hpp>
+
+#include "builders/baseBuilders_test.hpp"
+#include "builders/opmap/opBuilderHelperMap.hpp"
+#include "builders/optransform/hlp.hpp"
+
+using namespace builder::builders;
+
+namespace
+{
+using ST = schemf::Type;
+
+/**
+ * @brief Transform helpers that write a whole value into an object field, built against a real schema: "dns" is an
+ * object with declared members, "dns.answers" a nested one and "labels" an object without declared members.
+ */
+class ObjectTargetTest : public BaseBuilderTest
+{
+protected:
+    schemf::Schema m_schema;
+
+    void SetUp() override
+    {
+        BaseBuilderTest::SetUp();
+        m_schema.addField("dns.question.name", schemf::Field::Parameters {.type = ST::KEYWORD});
+        m_schema.addField("dns.question.type", schemf::Field::Parameters {.type = ST::KEYWORD});
+        m_schema.addField("dns.resolved_ip", schemf::Field::Parameters {.type = ST::IP});
+        m_schema.addField("dns.answers", schemf::Field::Parameters {.type = ST::NESTED});
+        m_schema.addField("dns.answers.ttl", schemf::Field::Parameters {.type = ST::LONG});
+        m_schema.addField("labels", schemf::Field::Parameters {.type = ST::OBJECT});
+
+        EXPECT_CALL(*mocks->ctx, validator()).WillRepeatedly(testing::ReturnRef(m_schema));
+        EXPECT_CALL(*mocks->ctx, context()).Times(testing::AnyNumber());
+        EXPECT_CALL(*mocks->ctx, allowedFieldsPtr()).Times(testing::AnyNumber());
+        EXPECT_CALL(*mocks->ctx, allowedFields()).Times(testing::AnyNumber());
+        EXPECT_CALL(*mocks->allowedFields, check(testing::_, testing::_)).Times(testing::AnyNumber());
+        EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
+    }
+
+    TransformOp build(const TransformBuilder& builder, const std::string& target, std::vector<OpArg> args)
+    {
+        return builder(Reference(target), args, mocks->ctx);
+    }
+
+    /** @brief Run the operation and expect it to fail with the trace, leaving the event as it was. */
+    static void expectRefused(const TransformOp& op, const char* event, const std::string& trace)
+    {
+        const json::Json original {event};
+        auto result = op(std::make_shared<json::Json>(event));
+
+        EXPECT_FALSE(result.success());
+        EXPECT_THAT(result.trace(), testing::HasSubstr(trace));
+        EXPECT_EQ(*result.payload(), original);
+    }
+
+    static void expectMapped(const TransformOp& op, const char* event, const char* expected)
+    {
+        auto result = op(std::make_shared<json::Json>(event));
+
+        EXPECT_TRUE(result.success()) << result.trace();
+        EXPECT_EQ(*result.payload(), json::Json {expected});
+    }
+};
+
+TEST_F(ObjectTargetTest, RenameIntoObjectField)
+{
+    auto op = build(opBuilderHelperRenameField, "dns", {makeRef("_t")});
+
+    expectMapped(op, R"({"_t":{"question":{"name":"a"}}})", R"({"dns":{"question":{"name":"a"}}})");
+    expectRefused(op, R"({"_t":{"resolved_data":"x"}})", "Field 'dns.resolved_data' is not defined in WCS schema");
+    expectRefused(
+        op, R"({"_t":{"resolved_ip":"not-an-ip"}})", "Field 'dns.resolved_ip' of type 'ip' is not valid: Invalid IP");
+    expectRefused(op, R"({"_t":"text"})", "Value is not an object");
+}
+
+TEST_F(ObjectTargetTest, RenameIntoNestedField)
+{
+    auto op = build(opBuilderHelperRenameField, "dns.answers", {makeRef("_t")});
+
+    expectMapped(op, R"({"_t":[{"ttl":1},{"ttl":2}]})", R"({"dns":{"answers":[{"ttl":1},{"ttl":2}]}})");
+    expectMapped(op, R"({"_t":[]})", R"({"dns":{"answers":[]}})");
+    expectRefused(op, R"({"_t":[{"ttl":1},{"bogus":2}]})", "Field 'dns.answers.bogus' is not defined in WCS schema");
+    expectRefused(
+        op, R"({"_t":{"ttl":"abc"}})", "Field 'dns.answers.ttl' of type 'long' is not valid: Value is not a long");
+}
+
+TEST_F(ObjectTargetTest, RenameIntoObjectFieldWithoutDeclaredMembers)
+{
+    auto op = build(opBuilderHelperRenameField, "labels", {makeRef("_t")});
+
+    expectMapped(op, R"({"_t":{"any":{"deep":1}}})", R"({"labels":{"any":{"deep":1}}})");
+    expectRefused(op, R"({"_t":"text"})", "Value is not an object");
+}
+
+TEST_F(ObjectTargetTest, MergeIntoObjectField)
+{
+    for (const auto& args :
+         {std::vector<OpArg> {makeRef("_t")}, std::vector<OpArg> {makeRef("_t"), makeValue(R"("deep")")}})
+    {
+        auto op = build(opBuilderHelperMerge, "dns", args);
+
+        expectMapped(op,
+                     R"({"dns":{"question":{"name":"a"}},"_t":{"resolved_ip":"192.0.2.10"}})",
+                     R"({"dns":{"question":{"name":"a"},"resolved_ip":"192.0.2.10"}})");
+        expectRefused(op,
+                      R"({"dns":{"question":{"name":"a"}},"_t":{"question":{"bogus":1}}})",
+                      "schema validation failed: Field 'dns.question.bogus' is not defined in WCS schema");
+        expectRefused(op,
+                      R"({"dns":{"question":{"name":"a"}},"_t":{"resolved_ip":"not-an-ip"}})",
+                      "schema validation failed: Field 'dns.resolved_ip' of type 'ip' is not valid: Invalid IP");
+    }
+}
+
+TEST_F(ObjectTargetTest, MergeIntoNestedArray)
+{
+    auto op = build(opBuilderHelperMerge, "dns.answers", {makeRef("_t")});
+
+    expectMapped(
+        op, R"({"dns":{"answers":[{"ttl":1}]},"_t":[{"ttl":2}]})", R"({"dns":{"answers":[{"ttl":1},{"ttl":2}]}})");
+    expectMapped(op, R"({"dns":{"answers":[{"ttl":1}]},"_t":[]})", R"({"dns":{"answers":[{"ttl":1}]}})");
+    expectRefused(op,
+                  R"({"dns":{"answers":[{"ttl":1}]},"_t":[{"bogus":1},{"ttl":2}]})",
+                  "schema validation failed: Field 'dns.answers.bogus' is not defined in WCS schema");
+    expectRefused(op,
+                  R"({"dns":{"answers":[{"ttl":1}]},"_t":[{"ttl":2},{"bogus":1}]})",
+                  "schema validation failed: Field 'dns.answers.bogus' is not defined in WCS schema");
+}
+
+TEST_F(ObjectTargetTest, ParseIntoObjectField)
+{
+    auto op = build(optransform::jsonParseBuilder, "dns", {makeRef("_j")});
+
+    expectMapped(op,
+                 R"({"_j":"{\"question\":{\"name\":\"a\"}}"})",
+                 R"({"_j":"{\"question\":{\"name\":\"a\"}}","dns":{"question":{"name":"a"}}})");
+    expectRefused(op,
+                  R"({"_j":"{\"resolved_data\":\"x\"}"})",
+                  "schema validation failed: Field 'dns.resolved_data' is not defined in WCS schema");
+    // What the target held before the parse is kept
+    expectRefused(op,
+                  R"({"_j":"{\"resolved_data\":\"x\"}","dns":{"question":{"name":"kept"}}})",
+                  "schema validation failed: Field 'dns.resolved_data' is not defined in WCS schema");
+}
+
+TEST_F(ObjectTargetTest, ParseIntoNestedField)
+{
+    auto op = build(optransform::jsonParseBuilder, "dns.answers", {makeRef("_j")});
+
+    expectMapped(op, R"({"_j":"[{\"ttl\":1}]"})", R"({"_j":"[{\"ttl\":1}]","dns":{"answers":[{"ttl":1}]}})");
+    // Nothing is written: no target, no parent created for it, and a parent of any shape keeps its value
+    const std::string trace = "schema validation failed: Field 'dns.answers.bogus' is not defined in WCS schema";
+    expectRefused(op, R"({"_j":"[{\"ttl\":1},{\"bogus\":2}]"})", trace);
+    expectRefused(op, R"({"_j":"[{\"bogus\":2}]","dns":{"question":{"name":"kept"}}})", trace);
+    expectRefused(op, R"({"_j":"[{\"bogus\":2}]","dns":{"answers":[{"ttl":9}]}})", trace);
+    expectRefused(op, R"({"_j":"[{\"bogus\":2}]","dns":null})", trace);
+    expectRefused(op, R"({"_j":"[{\"bogus\":2}]","dns":"text"})", trace);
+    expectRefused(op, R"({"_j":"[{\"bogus\":2}]","dns":[{"question":{"name":"kept"}}]})", trace);
+}
+
+TEST_F(ObjectTargetTest, ParseWhoseSourceIsInsideTheTarget)
+{
+    auto op = build(optransform::jsonParseBuilder, "dns", {makeRef("dns.question.name")});
+
+    expectRefused(op,
+                  R"({"dns":{"question":{"name":"{\"resolved_data\":\"x\"}"}}})",
+                  "schema validation failed: Field 'dns.resolved_data' is not defined in WCS schema");
+    expectMapped(op,
+                 R"({"dns":{"question":{"name":"{\"resolved_ip\":\"192.0.2.10\"}"}}})",
+                 R"({"dns":{"resolved_ip":"192.0.2.10"}})");
+}
+
+TEST_F(ObjectTargetTest, ParseThatFailsLeavesTheEventAsItWas)
+{
+    auto op = build(optransform::jsonParseBuilder, "dns", {makeRef("_j")});
+
+    expectRefused(op, R"({"_j":"not json","dns":{"question":{"name":"kept"}}})", " -> ");
+}
+
+TEST_F(ObjectTargetTest, MergeAndParseIntoObjectFieldWithoutDeclaredMembers)
+{
+    auto merge = build(opBuilderHelperMerge, "labels", {makeRef("_t")});
+    expectMapped(merge, R"({"labels":{"a":1},"_t":{"any":{"deep":1}}})", R"({"labels":{"a":1,"any":{"deep":1}}})");
+
+    auto parse = build(optransform::jsonParseBuilder, "labels", {makeRef("_j")});
+    expectMapped(
+        parse, R"({"_j":"{\"any\":{\"deep\":1}}"})", R"({"_j":"{\"any\":{\"deep\":1}}","labels":{"any":{"deep":1}}})");
+    expectRefused(parse, R"({"_j":"\"text\"","labels":{"a":1}})", "schema validation failed: Value is not an object");
+}
+
+TEST_F(ObjectTargetTest, DeepMergeOfOverlappingObjects)
+{
+    auto deep = build(opBuilderHelperMerge, "dns", {makeRef("_t"), makeValue(R"("deep")")});
+    expectMapped(deep,
+                 R"({"dns":{"question":{"name":"a"}},"_t":{"question":{"type":"A"}}})",
+                 R"({"dns":{"question":{"name":"a","type":"A"}}})");
+
+    auto shallow = build(opBuilderHelperMerge, "dns", {makeRef("_t")});
+    expectMapped(shallow,
+                 R"({"dns":{"question":{"name":"a"}},"_t":{"question":{"type":"A"}}})",
+                 R"({"dns":{"question":{"type":"A"}}})");
+}
+
+TEST_F(ObjectTargetTest, KeyValueParseIntoObjectField)
+{
+    auto op =
+        build(optransform::keyValueParseBuilder,
+              "dns",
+              {makeRef("_kv"), makeValue(R"("=")"), makeValue(R"(" ")"), makeValue(R"("\"")"), makeValue(R"("\\")")});
+
+    expectMapped(op,
+                 R"({"_kv":"resolved_ip=192.0.2.10"})",
+                 R"({"_kv":"resolved_ip=192.0.2.10","dns":{"resolved_ip":"192.0.2.10"}})");
+    expectRefused(
+        op, R"({"_kv":"bogus=1"})", "schema validation failed: Field 'dns.bogus' is not defined in WCS schema");
+}
+} // namespace

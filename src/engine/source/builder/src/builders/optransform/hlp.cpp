@@ -138,9 +138,10 @@ TransformOp specificHLPBuilder(const Reference& targetField,
     // Get the source
     const auto& source = *std::static_pointer_cast<Reference>(opArgs[0]);
 
-    if (buildCtx->validator().hasField(source.dotPath()))
+    const auto& validator = buildCtx->validator();
+    if (validator.hasField(source.dotPath()))
     {
-        auto jType = buildCtx->validator().getJsonType(source.dotPath());
+        auto jType = validator.getJsonType(source.dotPath());
         if (jType != json::Json::Type::String)
         {
             throw std::runtime_error(
@@ -156,10 +157,17 @@ TransformOp specificHLPBuilder(const Reference& targetField,
     const auto failureTrace1 = fmt::format("{} -> Reference '{}' doesn't exist", traceName, source.dotPath());
     const auto failureTrace2 = fmt::format("{} -> Reference '{}' is not a string", traceName, source.dotPath());
     const auto failureTrace3 = fmt::format("{} -> There is still text to analyze after parsing", traceName);
+    const auto failureTrace4 = fmt::format("{} -> schema validation failed: ", traceName);
+
+    // An object parsed into an object target must fit the schema subtree of the target
+    const auto runValidator = utils::objectTargetValidator(targetField, validator);
 
     // Return Op
-    return [=, source = source.jsonPath(), isTestMode = buildCtx->isTestMode(), parser = std::move(parser)](
-               base::Event event) -> TransformResult
+    return [=,
+            source = source.jsonPath(),
+            target = targetField.jsonPath(),
+            isTestMode = buildCtx->isTestMode(),
+            parser = std::move(parser)](base::Event event) -> TransformResult
     {
         // Check if source is a reference
         // HLP mappers retain views into the source while mutating the event. MemoryPoolAllocator
@@ -168,6 +176,25 @@ TransformOp specificHLPBuilder(const Reference& targetField,
         if (auto ret = event->getString(sourceValue, source); ret != json::RetGet::Success)
         {
             RETURN_FAILURE(isTestMode, event, ret == json::RetGet::NotFound ? failureTrace1 : failureTrace2);
+        }
+
+        // What goes into an object target of the schema is parsed apart and validated first, so a value that does
+        // not fit never reaches the event
+        if (runValidator != nullptr)
+        {
+            json::Json staged;
+            if (auto error = hlp::parser::run(parser, sourceValue, staged, isTestMode); error)
+            {
+                RETURN_FAILURE(isTestMode, event, failureTrace + error.value().message);
+            }
+
+            if (const auto parsed = staged.getJson(target); parsed.has_value())
+            {
+                if (auto invalid = runValidator(parsed.value()); base::isError(invalid))
+                {
+                    RETURN_FAILURE(isTestMode, event, failureTrace4 + invalid.value().message);
+                }
+            }
         }
 
         // Parse source
