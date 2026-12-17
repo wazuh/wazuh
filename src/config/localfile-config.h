@@ -256,6 +256,7 @@ typedef struct _logreader {
 
     FILE *fp;
     fpos_t position; // Pointer offset when closed
+    FILE *cmd_output; ///< Output of a running command, kept open until it is read to the end
 } logreader;
 
 typedef struct _logreader_glob {

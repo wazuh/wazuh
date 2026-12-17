@@ -17,21 +17,22 @@ void *read_command(logreader *lf, int *rc, int drop_it) {
     size_t cmd_size = 0;
     char *p;
     char str[OS_MAXSTR + 1];
-    FILE *cmd_output;
     int lines = 0;
 
     str[OS_MAXSTR] = '\0';
     *rc = 0;
 
-    mdebug2("Running command '%s'", lf->command);
+    if (!lf->cmd_output) {
+        mdebug2("Running command '%s'", lf->command);
 
-    cmd_output = popen(lf->command, "r");
-    if (!cmd_output) {
-        merror("Unable to execute command: '%s'.",
-               lf->command);
+        lf->cmd_output = popen(lf->command, "r");
+        if (!lf->cmd_output) {
+            merror("Unable to execute command: '%s'.",
+                   lf->command);
 
-        lf->command = NULL;
-        return (NULL);
+            lf->command = NULL;
+            return (NULL);
+        }
     }
 
     snprintf(str, 256, "ossec: output: '%s': ",
@@ -40,7 +41,12 @@ void *read_command(logreader *lf, int *rc, int drop_it) {
              : lf->command);
     cmd_size = strlen(str);
 
-    while (can_read() && (!maximum_lines || lines < maximum_lines) && fgets(str + cmd_size, OS_MAXSTR - OS_LOG_HEADER - 256, cmd_output)) {
+    while (can_read() && (!maximum_lines || lines < maximum_lines)) {
+        if (!fgets(str + cmd_size, OS_MAXSTR - OS_LOG_HEADER - 256, lf->cmd_output)) {
+            pclose(lf->cmd_output);
+            lf->cmd_output = NULL;
+            break;
+        }
 
         lines++;
         /* Get the last occurrence of \n in the command output */
@@ -72,8 +78,6 @@ void *read_command(logreader *lf, int *rc, int drop_it) {
 
         continue;
     }
-
-    pclose(cmd_output);
 
     mdebug2("Read %d lines from command '%s'", lines, lf->command);
     return (NULL);
