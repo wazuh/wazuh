@@ -132,8 +132,9 @@ The address of the master node, in a `<node>` element. Workers connect to it, on
 
 - **Default value:** `127.0.0.1`
 - **Allowed values:** One or more non-empty strings (IP address or DNS name). `localhost`,
-  `0.0.0.0` and `127.0.1.1` are refused by `wazuh-manager-clusterd` at start (error `3004`,
-  `Invalid elements in node fields`).
+  `0.0.0.0` and `127.0.1.1`, spelled exactly so, are refused by the configuration check
+  (`'/cluster/nodes/<index>': value not allowed`), so `wazuh-manager-conf validate` and the Server API's
+  configuration upload and validation reject them before any daemon starts.
 - **Note:** Only one master is allowed. If more elements are found, the first one is used and a
   warning is logged.
 
