@@ -1631,6 +1631,34 @@ def test_worker_handler_update_master_files_in_worker_nested_dir_cleanup(tmp_pat
     assert sorted(p.name for p in (shared / 'kept').iterdir()) == ['local.txt']
 
 
+def test_worker_handler_update_master_files_in_worker_item_root_kept(tmp_path):
+    """Verify that the item root is kept even when removing its last files leaves it empty, as happens to
+    var/multigroups/ when its last multigroup is removed."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'etc/shared/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'excluded_files': [],
+        }
+    }
+    shared = tmp_path / 'shared'
+    removed = ['root.txt', 'g/f.txt']
+    for name in removed:
+        (shared / name).parent.mkdir(parents=True, exist_ok=True)
+        (shared / name).write_text('x')
+    item = {'cluster_item_key': 'etc/shared/'}
+
+    with patch('wazuh.core.common.CONF_PATH', str(tmp_path)):
+        result = worker_handler.update_master_files_in_worker(
+            {'shared': {}, 'missing': {}, 'extra': {f'etc/shared/{name}': item for name in removed}},
+            '/tmp', sec_cluster_items)
+
+    assert result['error'] == {}
+    assert result['generic_errors'] == []
+    assert shared.is_dir()
+    assert list(shared.iterdir()) == []
+
+
 def test_worker_handler_update_master_files_in_worker_dir_already_removed(tmp_path):
     """Verify that group files and directories removed before the sync, as the worker's remoted does with stale
     multigroups, are not reported as removal errors."""
