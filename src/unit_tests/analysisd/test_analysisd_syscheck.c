@@ -42,6 +42,7 @@ size_t fim_generate_comment(char * str, long size, const char * format, const ch
 int fim_generate_alert(Eventinfo *lf, syscheck_event_t event_type, cJSON *attributes, cJSON *old_attributes, cJSON *audit);
 int fim_process_alert(_sdb *sdb, Eventinfo *lf, cJSON *event);
 int decode_fim_event(_sdb *sdb, Eventinfo *lf);
+int DecodeSyscheck(Eventinfo *lf, _sdb *sdb);
 char *perm_json_to_old_format(cJSON *perm_json);
 void fim_adjust_checksum(sk_sum_t *newsum, char **checksum);
 
@@ -4071,6 +4072,263 @@ static void test_fim_adjust_checksum_all_possible_data(void **state) {
 }
 
 
+/* Rejected/discarded events free their fields (set nfields before the first copy) */
+
+static void test_fim_process_alert_reject_frees_copied_fields(void **state) {
+    fim_data_t *input = *state;
+    _sdb sdb = {.socket = 10};
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attributes = cJSON_GetObjectItem(data, "attributes");
+    cJSON_DeleteItemFromObject(attributes, "type");
+
+    if(input->lf->agent_id = strdup("007"), input->lf->agent_id == NULL)
+        fail();
+
+    // Start from the value a freshly zeroed event carries into the decoder.
+    input->lf->nfields = 0;
+
+    expect_string(__wrap__mdebug1, formatted_msg, "No member 'type' in Syscheck attributes JSON payload");
+
+    ret = fim_process_alert(&sdb, input->lf, data);
+
+    assert_int_equal(ret, -1);
+    // nfields must cover the fields already copied so Free_Eventinfo() releases them.
+    assert_int_equal(input->lf->nfields, FIM_NFIELDS);
+    assert_non_null(input->lf->fields[FIM_FILE].value);
+}
+
+static void test_fim_process_alert_invalid_event_type_frees_copied_fields(void **state) {
+    fim_data_t *input = *state;
+    _sdb sdb = {.socket = 10};
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON_DeleteItemFromObject(data, "type");
+    cJSON_AddStringToObject(data, "type", "invalid_event_type");
+
+    if(input->lf->agent_id = strdup("007"), input->lf->agent_id == NULL)
+        fail();
+
+    input->lf->nfields = 0;
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Invalid 'type' value 'invalid_event_type' in JSON payload.");
+
+    ret = fim_process_alert(&sdb, input->lf, data);
+
+    assert_int_equal(ret, -1);
+    assert_int_equal(input->lf->nfields, FIM_NFIELDS);
+    assert_non_null(input->lf->fields[FIM_FILE].value);
+}
+
+static void test_DecodeSyscheck_rejected_event_frees_copied_fields(void **state) {
+    fim_data_t *input = *state;
+    _sdb sdb = {.socket = 10};
+    const char *result = "This is a mock query result, it wont go anywhere";
+    int ret;
+
+    if(input->lf->agent_id = strdup("007"), input->lf->agent_id == NULL)
+        fail();
+    if(input->lf->log = strdup("checksum file\nsome diff"), input->lf->log == NULL)
+        fail();
+
+    input->lf->nfields = 0;
+
+    // Loading the stored checksum fails, so the event is rejected before the field keys are filled.
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, "agent 007 syscheck load file");
+    expect_any(__wrap_wdbc_query_ex, len);
+    will_return(__wrap_wdbc_query_ex, result);
+    will_return(__wrap_wdbc_query_ex, -1);
+
+    ret = DecodeSyscheck(input->lf, &sdb);
+
+    assert_int_equal(ret, -1);
+    assert_int_equal(input->lf->nfields, FIM_NFIELDS);
+    assert_string_equal(input->lf->fields[FIM_DIFF].value, "some diff");
+
+    os_free(input->lf->log);
+}
+
+static void test_DecodeSyscheck_discarded_event_frees_copied_fields(void **state) {
+    fim_data_t *input = *state;
+    _sdb sdb = {.socket = 10};
+    const char *same_check_sum = "0:0:0:0:md5:sha1:uname:gname:0:0:sha256";
+    const char *load_response = "ok 0:0:0:0:md5:sha1:uname:gname:0:0:sha256";
+    const char *update_response = "This is a mock query result, it wont go anywhere";
+    int ret;
+
+    if(input->lf->agent_id = strdup("007"), input->lf->agent_id == NULL)
+        fail();
+    if(input->lf->log = (char *) calloc(OS_MAXSTR, sizeof(char)), input->lf->log == NULL)
+        fail();
+    snprintf(input->lf->log, OS_MAXSTR, "%s file\nsome diff", same_check_sum);
+
+    input->lf->nfields = 0;
+
+    // Stored checksum matches the new one, so the event is discarded (exit_ok).
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, "agent 007 syscheck load file");
+    expect_any(__wrap_wdbc_query_ex, len);
+    will_return(__wrap_wdbc_query_ex, load_response);
+    will_return(__wrap_wdbc_query_ex, 0);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Agent '007' File 'file'");
+    expect_string(__wrap__mdebug2, formatted_msg, "Agent '007' Old checksum '0:0:0:0:md5:sha1:uname:gname:0:0:sha256'");
+    expect_string(__wrap__mdebug2, formatted_msg, "Agent '007' New checksum '0:0:0:0:md5:sha1:uname:gname:0:0:sha256'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Agent '007' Alert discarded 'file' same check_sum");
+
+    // Inside fim_update_date
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, "agent 007 syscheck updatedate file");
+    expect_any(__wrap_wdbc_query_ex, len);
+    will_return(__wrap_wdbc_query_ex, update_response);
+    will_return(__wrap_wdbc_query_ex, 1);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "FIM Agent '007' file file update timestamp for last event");
+
+    ret = DecodeSyscheck(input->lf, &sdb);
+
+    assert_int_equal(ret, 0);
+    assert_int_equal(input->lf->nfields, FIM_NFIELDS);
+    assert_string_equal(input->lf->fields[FIM_DIFF].value, "some diff");
+
+    os_free(input->lf->log);
+}
+
+/* Repeated JSON keys: the previous field value is released before being overwritten */
+
+static void test_fim_fetch_attributes_state_duplicate_perm_string(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    cJSON_AddStringToObject(attr, "perm", "last_perm");
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_PERM].value, "last_perm");
+}
+
+static void test_fim_fetch_attributes_state_perm_string_then_object(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    // Append an (empty) perm object after the existing perm string; the object write wins.
+    cJSON_AddItemToObject(attr, "perm", cJSON_CreateObject());
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_null(input->lf->fields[FIM_PERM].value);
+}
+
+static void test_fim_fetch_attributes_state_duplicate_size(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    cJSON_AddNumberToObject(attr, "size", 1111);
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_SIZE].value, "1111");
+}
+
+static void test_fim_fetch_attributes_state_inode_number_then_string(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attr = cJSON_GetObjectItem(data, "attributes");
+    // The existing inode is a number; a later string inode overwrites it.
+    cJSON_AddStringToObject(attr, "inode", "inode_as_string");
+
+    ret = fim_fetch_attributes_state(attr, input->lf, 1);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_INODE].value, "inode_as_string");
+}
+
+static void test_fim_fetch_attributes_duplicate_value_type(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *new_attrs = cJSON_GetObjectItem(data, "attributes");
+    cJSON *old_attrs = cJSON_GetObjectItem(data, "old_attributes");
+    // value_type is written to the same field for both states; the old state wins.
+    cJSON_AddStringToObject(new_attrs, "value_type", "new_value_type");
+    cJSON_AddStringToObject(old_attrs, "value_type", "old_value_type");
+
+    ret = fim_fetch_attributes(new_attrs, old_attrs, input->lf);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_REGISTRY_VALUE_TYPE].value, "old_value_type");
+}
+
+static void test_fim_generate_alert_duplicate_audit_fields(void **state) {
+    fim_data_t *input = *state;
+    int ret;
+    syscheck_event_t event_type = FIM_ADDED;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON *attributes = cJSON_GetObjectItem(data, "attributes");
+    cJSON *old_attributes = cJSON_GetObjectItem(data, "old_attributes");
+    cJSON *audit = cJSON_GetObjectItem(data, "audit");
+
+    cJSON_AddStringToObject(audit, "user_id", "last_user_id");
+    cJSON_AddNumberToObject(audit, "ppid", 99999);
+
+    os_strdup(SYSCHECK_EVENT_STRINGS[FIM_ADDED], input->lf->fields[FIM_EVENT_TYPE].value);
+    os_strdup("/a/file", input->lf->fields[FIM_FILE].value);
+    os_strdup("fim_mode", input->lf->fields[FIM_MODE].value);
+    os_strdup("file", input->lf->fields[FIM_ENTRY_TYPE].value);
+
+    ret = fim_generate_alert(input->lf, event_type, attributes, old_attributes, audit);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_USER_ID].value, "last_user_id");
+    assert_string_equal(input->lf->fields[FIM_PPID].value, "99999");
+}
+
+static void test_fim_process_alert_duplicate_path_mode(void **state) {
+    fim_data_t *input = *state;
+    _sdb sdb = {.socket = 10};
+    const char *result = "This is a mock query result, it wont go anywhere";
+    int ret;
+
+    cJSON *data = cJSON_GetObjectItem(input->event, "data");
+    cJSON_AddStringToObject(data, "path", "/a/last_path");
+    cJSON_AddStringToObject(data, "mode", "last_mode");
+
+    if(input->lf->agent_id = strdup("007"), input->lf->agent_id == NULL)
+        fail();
+
+    /* Inside fim_send_db_save (duplicate keys change the serialized event, so accept any query) */
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_any(__wrap_wdbc_query_ex, query);
+    expect_any(__wrap_wdbc_query_ex, len);
+    will_return(__wrap_wdbc_query_ex, result);
+    will_return(__wrap_wdbc_query_ex, 0);
+
+    expect_string(__wrap_wdbc_parse_result, result, result);
+    will_return(__wrap_wdbc_parse_result, WDBC_OK);
+
+    ret = fim_process_alert(&sdb, input->lf, data);
+
+    assert_int_equal(ret, 0);
+    assert_string_equal(input->lf->fields[FIM_FILE].value, "/a/last_path");
+    assert_string_equal(input->lf->fields[FIM_MODE].value, "last_mode");
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         /* fim_send_db_query */
@@ -4188,6 +4446,21 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_adjust_checksum_no_attributes_no_second_part, setup_fim_adjust_checksum, teardown_fim_adjust_checksum),
         cmocka_unit_test_setup_teardown(test_fim_adjust_checksum_no_attributes, setup_fim_adjust_checksum, teardown_fim_adjust_checksum),
         cmocka_unit_test_setup_teardown(test_fim_adjust_checksum_all_possible_data, setup_fim_adjust_checksum, teardown_fim_adjust_checksum),
+
+        /* rejected/discarded events free their copied fields */
+        cmocka_unit_test_setup_teardown(test_fim_process_alert_reject_frees_copied_fields, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_process_alert_invalid_event_type_frees_copied_fields, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_DecodeSyscheck_rejected_event_frees_copied_fields, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_DecodeSyscheck_discarded_event_frees_copied_fields, setup_fim_data, teardown_fim_data),
+
+        /* repeated JSON keys release the previous field value */
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_duplicate_perm_string, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_perm_string_then_object, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_duplicate_size, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_state_inode_number_then_string, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_fetch_attributes_duplicate_value_type, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_generate_alert_duplicate_audit_fields, setup_fim_data, teardown_fim_data),
+        cmocka_unit_test_setup_teardown(test_fim_process_alert_duplicate_path_mode, setup_fim_data, teardown_fim_data),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
