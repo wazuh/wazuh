@@ -323,8 +323,10 @@ static int ensure_libbpf_loaded(const struct rt_log_target* log, const char* lib
 /* Upper bound on attached programs. rt_file.bpf.c defines a handful of hooks
  * and select_programs() can only ever keep a subset of them, so a fixed array
  * avoids a heap allocation on the attach path; the assert-like guard below
- * turns a future overflow into a refused open rather than memory corruption. */
-#define RT_MAX_LINKS 16
+ * turns a future overflow into a refused open rather than memory corruption.
+ * A handle asking for every event type attaches 17 today: 6 file, 8 socket and
+ * 3 process programs. */
+#define RT_MAX_LINKS 24
 
 struct rt_engine_handle
 {
@@ -447,6 +449,10 @@ static unsigned int type_bit_for_section(const char* sec)
     {
         return RT_SOCKET_LISTEN_BIT;
     }
+    if (strstr(sec, "sched_process_"))
+    {
+        return RT_PROCESS_BIT;
+    }
     return 0;
 }
 
@@ -541,8 +547,8 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
     }
 }
 
-/* Whether this build decodes the type as a packed file record. A socket record
- * is fixed-size and is checked against sizeof(struct rt_socket_event) instead. */
+/* Whether this build decodes the type as a packed file record. A socket or
+ * process record is fixed-size and is checked against its own struct instead. */
 static int is_file_event(unsigned int event_type)
 {
     switch (event_type)
@@ -655,7 +661,8 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
      *               only bound on the three paths inside it: one too short to
      *               hold the head, or whose paths are truncated or
      *               unterminated, is refused rather than walked past. A socket
-     *               record is fixed-size, so its own struct is the bound.
+     *               or process record is fixed-size, so its own struct is the
+     *               bound.
      *
      * abi_major and event_type are read only once the record is known to be
      * long enough to contain them; a shorter sample stays 0 and is rejected.
@@ -666,8 +673,10 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
             ? 1
             : (event_type == RT_EV_SOCKET_LISTEN
                    ? size < sizeof(struct rt_socket_event)
-                   : (!is_file_event(event_type) ||
-                      decode_packed((const struct rt_file_event_packed*)data, size, &h->decoded) != 0));
+                   : (event_type == RT_EV_PROCESS
+                          ? size < sizeof(struct rt_process_event)
+                          : (!is_file_event(event_type) ||
+                             decode_packed((const struct rt_file_event_packed*)data, size, &h->decoded) != 0)));
 
     if (bad_record)
     {
@@ -678,10 +687,11 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
             rt_log(&h->log, RT_LOG_ERROR,
                    "rejecting events from an incompatible BPF object: got abi_major=%u type=%u record=%zu "
                    "bytes, this build expects abi_major=%d, a known type, and either a file record of "
-                   "%zu..%zu bytes or a socket record of %zu. Rebuild rt_file.bpf.o. Further occurrences "
-                   "will not be logged.",
+                   "%zu..%zu bytes, a socket record of %zu or a process record of %zu. Rebuild rt_file.bpf.o. "
+                   "Further occurrences will not be logged.",
                    (unsigned)abi_major, (unsigned)event_type, size, RT_ABI_MAJOR, (size_t)RT_PACKED_MIN_SIZE,
-                   sizeof(struct rt_file_event_packed), sizeof(struct rt_socket_event));
+                   sizeof(struct rt_file_event_packed), sizeof(struct rt_socket_event),
+                   sizeof(struct rt_process_event));
         }
         return 0;
     }
@@ -691,6 +701,13 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
         if (h->current_sinks.socket)
         {
             h->current_sinks.socket((const struct rt_socket_event*)data, h->current_user);
+        }
+    }
+    else if (event_type == RT_EV_PROCESS)
+    {
+        if (h->current_sinks.process)
+        {
+            h->current_sinks.process((const struct rt_process_event*)data, h->current_user);
         }
     }
     else if (h->current_sinks.file)
@@ -805,21 +822,28 @@ static const char* file_hooks_name(int prefer_lsm, int prefer_dpath)
     return prefer_dpath ? "LSM d_path" : "LSM walk";
 }
 
-/* What the logs call this handle's hooks: the file hooks variant, or the socket
- * kprobes when it has no file event type. */
+/* What the logs call this handle's hooks: the file hooks variant, or the
+ * socket and process programs when it has no file event type. */
 static const char* hooks_name(unsigned int type_mask, int prefer_lsm, int prefer_dpath)
 {
     if ((type_mask & RT_FILE_ALL_BITS) == 0)
     {
-        return "socket kprobe";
+        if ((type_mask & RT_PROCESS_BIT) == 0)
+        {
+            return "socket kprobe";
+        }
+        return (type_mask & RT_SOCKET_LISTEN_BIT) ? "socket kprobe and process tracepoint" : "process tracepoint";
     }
     return file_hooks_name(prefer_lsm, prefer_dpath);
 }
 
-/* Ring size for a handle with no file event type. A socket record is 72 bytes,
- * so this holds about 200; an overflow is counted per cgroup like any other
- * drop. */
-#define RT_SOCKET_RING_SIZE (16 * 1024)
+/* Ring sizes for a handle with no file event type; an overflow is counted per
+ * cgroup like any other drop. A socket record is 72 bytes, so the socket ring
+ * holds about 200. A process record is 80 bytes and the process ring holds
+ * about 740: a build or a script inside a container can start hundreds of
+ * processes a second. */
+#define RT_SOCKET_RING_SIZE  (16 * 1024)
+#define RT_PROCESS_RING_SIZE (64 * 1024)
 
 static void skip_maps(struct rt_engine_handle* h, const char* const* names, size_t count)
 {
@@ -835,9 +859,10 @@ static void skip_maps(struct rt_engine_handle* h, const char* const* names, size
 
 /* Every handle loads its own copy of the object, and by default that creates
  * every map in it. This leaves out the maps no program of the handle's event
- * types uses, so a socket-only handle does not carry the file programs' per-CPU
- * path buffers or an 8 MiB ring, and a file handle does not carry the socket
- * programs' map. A program that is loaded must not use a map left out here. */
+ * types uses, so a socket or process handle does not carry the file programs'
+ * per-CPU path buffers or an 8 MiB ring, and a handle without sockets does not
+ * carry the socket programs' map. A program that is loaded must not use a map
+ * left out here. */
 static void configure_maps(struct rt_engine_handle* h, unsigned int type_mask)
 {
     static const char* const file_maps[] = {"heaps_map", "dpath_map", "write_mnt_map", "name_filter_map"};
@@ -855,7 +880,7 @@ static void configure_maps(struct rt_engine_handle* h, unsigned int type_mask)
 
         /* A ring is a power-of-two multiple of the page size. */
         const long page = sysconf(_SC_PAGESIZE);
-        unsigned int size = RT_SOCKET_RING_SIZE;
+        unsigned int size = (type_mask & RT_PROCESS_BIT) ? RT_PROCESS_RING_SIZE : RT_SOCKET_RING_SIZE;
         if (page > 0 && (unsigned long)page > size)
         {
             size = (unsigned int)page;
@@ -863,7 +888,7 @@ static void configure_maps(struct rt_engine_handle* h, unsigned int type_mask)
         struct bpf_map* rb = g_libbpf.find_map_by_name(h->obj, "rb");
         if (rb && g_libbpf.map_set_max_entries(rb, size) != 0)
         {
-            rt_log(&h->log, RT_LOG_DEBUG, "could not shrink the ring buffer to %u bytes", size);
+            rt_log(&h->log, RT_LOG_DEBUG, "could not size the ring buffer to %u bytes", size);
         }
     }
     if ((type_mask & RT_SOCKET_LISTEN_BIT) == 0)
@@ -883,7 +908,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         log.user = filter->log_user;
     }
 
-    if (!filter || (filter->type_mask & (RT_FILE_ALL_BITS | RT_SOCKET_LISTEN_BIT)) == 0)
+    if (!filter || (filter->type_mask & (RT_FILE_ALL_BITS | RT_SOCKET_LISTEN_BIT | RT_PROCESS_BIT)) == 0)
     {
         rt_log(&log, RT_LOG_ERROR, "rt_open: empty/invalid filter");
         return NULL;
@@ -1175,23 +1200,24 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
     return (rt_handle_t)h;
 }
 
-/* Names what kept every file-hook variant from loading or attaching. The
- * checks are the engine's hard requirements; only when they all hold is the
- * kernel left as the reason. The probes answer 0 for any failed map create, so
- * an ARRAY map, which every BPF kernel has, tells a missing ring buffer apart
- * from a process that may not create maps at all. The failed step is always
- * the kprobe one, the last that rt_open() tries; the earlier ones are logged
- * at debug level. */
+/* Names what kept every hook variant from loading or attaching. The checks are
+ * the engine's hard requirements; only when they all hold is the kernel left as
+ * the reason. The probes answer 0 for any failed map create, so an ARRAY map,
+ * which every BPF kernel has, tells a missing ring buffer apart from a process
+ * that may not create maps at all. The failed step is always the last that
+ * rt_open() tries, the kprobe one for file event types; the earlier ones are
+ * logged at debug level. */
 static void report_open_failure(const struct rt_filter* filter, int failure, const char* failed_prog)
 {
     const struct rt_log_target log = {filter->log, filter->log_user};
+    const char* hooks = hooks_name(filter->type_mask, 0, 0);
     struct stat btf;
 
     /* First: a program that failed to attach was already loaded, so BTF and the
      * maps were there, whatever the checks below would say. */
     if (failure == 2)
     {
-        rt_log(&log, RT_LOG_ERROR, "the eBPF engine cannot start: failed to attach the kprobe program '%s'",
+        rt_log(&log, RT_LOG_ERROR, "the eBPF engine cannot start: failed to attach the %s program '%s'", hooks,
                failed_prog);
     }
     else if (stat(KERNEL_BTF_FILE, &btf) != 0)
@@ -1216,8 +1242,9 @@ static void report_open_failure(const struct rt_filter* filter, int failure, con
     {
         rt_log(&log,
                RT_LOG_ERROR,
-               "the eBPF engine cannot start: the kernel rejected the kprobe programs, or this process lacks "
-               "the privilege to load them");
+               "the eBPF engine cannot start: the kernel rejected the %s programs, or this process lacks "
+               "the privilege to load them",
+               hooks);
     }
 }
 
@@ -1225,7 +1252,8 @@ rt_handle_t rt_open(const struct rt_filter* filter)
 {
     int failure = 0;
     char failed_prog[RT_PROG_NAME_MAX] = "";
-    /* The socket programs are kprobes, so only file event types try the LSM hooks. */
+    /* The socket and process programs are not LSM hooks, so only file event
+     * types try those. */
     const int use_lsm = filter && (filter->type_mask & RT_FILE_ALL_BITS) && is_bpf_lsm_active();
     rt_handle_t handle = open_attempt(filter, use_lsm, use_lsm, &failure, failed_prog);
 
@@ -1791,7 +1819,7 @@ int rt_set_dir_filter(rt_handle_t handle, const char* const* paths)
 
 int rt_poll(rt_handle_t handle, rt_sink_fn sink, void* user, int timeout_ms)
 {
-    const struct rt_sinks sinks = {sink, NULL};
+    const struct rt_sinks sinks = {sink, NULL, NULL};
     return rt_poll_events(handle, &sinks, user, timeout_ms);
 }
 

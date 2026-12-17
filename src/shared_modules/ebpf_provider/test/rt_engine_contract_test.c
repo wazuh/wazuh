@@ -206,10 +206,41 @@ static void test_filter_cfg_contract(void)
     CHECK(RT_DIR_FILTER_MAX == (1 << 14), "RT_DIR_FILTER_MAX is %d", RT_DIR_FILTER_MAX);
 }
 
+static void test_process_event_abi_layout(void)
+{
+    CHECK(sizeof(struct rt_process_event) == 80, "sizeof(struct rt_process_event) is %zu, expected 80",
+          sizeof(struct rt_process_event));
+    CHECK(RT_EV_PROCESS == 7, "RT_EV_PROCESS is %d, expected 7", RT_EV_PROCESS);
+    CHECK(RT_PROCESS_BIT == (1u << 7), "RT_PROCESS_BIT is 0x%x", RT_PROCESS_BIT);
+    CHECK((RT_PROCESS_BIT & (RT_FILE_ALL_BITS | RT_SOCKET_LISTEN_BIT)) == 0, "RT_PROCESS_BIT overlaps another bit");
+    CHECK(RT_PROCESS_FORK == 1 && RT_PROCESS_EXEC == 2 && RT_PROCESS_EXIT == 3, "process kinds renumbered");
+
+    /* The header the engine reads before it knows which record it holds. */
+    CHECK(offsetof(struct rt_process_event, abi_major) == offsetof(struct rt_file_event, abi_major),
+          "abi_major differs between the records");
+    CHECK(offsetof(struct rt_process_event, event_type) == offsetof(struct rt_file_event, event_type),
+          "event_type differs between the records");
+    CHECK(offsetof(struct rt_process_event, flags) == offsetof(struct rt_file_event, flags),
+          "flags differs between the records");
+    CHECK(offsetof(struct rt_process_event, timestamp_ns) == offsetof(struct rt_file_event, timestamp_ns),
+          "timestamp_ns differs between the records");
+
+    CHECK(offsetof(struct rt_process_event, cgroup_id) == 16, "cgroup_id moved to %zu",
+          offsetof(struct rt_process_event, cgroup_id));
+    CHECK(offsetof(struct rt_process_event, pid) == 24, "pid moved to %zu", offsetof(struct rt_process_event, pid));
+    CHECK(offsetof(struct rt_process_event, dropped) == 28, "dropped moved to %zu",
+          offsetof(struct rt_process_event, dropped));
+    CHECK(offsetof(struct rt_process_event, age_ns) == 32, "age_ns moved to %zu",
+          offsetof(struct rt_process_event, age_ns));
+    CHECK(offsetof(struct rt_process_event, kind) == 40, "kind moved to %zu", offsetof(struct rt_process_event, kind));
+    CHECK(offsetof(struct rt_process_event, comm) == 48, "comm moved to %zu",
+          offsetof(struct rt_process_event, comm));
+}
+
 static void test_abi_accessors(void)
 {
     CHECK(rt_abi_major() == RT_ABI_MAJOR, "rt_abi_major() = %d, header says %d", rt_abi_major(), RT_ABI_MAJOR);
-    CHECK(rt_abi_minor() == 0, "rt_abi_minor() = %d, expected 0", rt_abi_minor());
+    CHECK(rt_abi_minor() == 1, "rt_abi_minor() = %d, expected 1", rt_abi_minor());
     CHECK(rt_abi_minor() == RT_ABI_MINOR, "rt_abi_minor() = %d, header says %d", rt_abi_minor(), RT_ABI_MINOR);
 }
 
@@ -790,6 +821,7 @@ int main(void)
     test_socket_event_abi_layout();
     test_packed_wire_layout();
     test_filter_cfg_contract();
+    test_process_event_abi_layout();
     test_abi_accessors();
     test_rt_open_rejects_useless_filters();
     test_rt_open_validates_name_filter();
