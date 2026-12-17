@@ -31,6 +31,11 @@
 // secure.c fills in production (enrollment disabled, every rate, timeout and pool size at 0, i.e. the
 // module's own fallback). A sub-row that depends on one of those defaults sets it explicitly.
 //
+// Forced deviation: the four thread pools whose 0 the module resolves from the host's CPU count (the
+// transport's I/O threads and handler workers, the downstream I/O and post-processing threads) are
+// fixed small in baseModuleConfig(), so every harness runs the same pools on any host. A sub-row that
+// needs another size sets it.
+//
 // The services behind the listener are the existing fakes, a scripted HTTP-over-UDS one for the
 // engine and inventory sync, and a scripted authd (fakeAuthdServer.hpp); each records the request it
 // received, and the engine, inventory sync and authd ones hold the requests the test selects. Each
@@ -558,9 +563,9 @@ namespace remoted::test::wire
      * @brief The module configuration every sub-row starts from: a zeroed struct (not secure.c's
      *        defaults: see the declared deviation at the top) plus the forced deviations -- the
      *        loopback bind address, the certificates of the shared PKI, the cluster and manager
-     *        version /control needs -- and the two switches a
-     *        zeroed struct would turn OFF but remoted always resolves ON (request and response content
-     *        coding).
+     *        version /control needs, the four host-sized thread pools fixed (see the forced deviation
+     *        at the top) -- and the two switches a zeroed struct would turn OFF but remoted always
+     *        resolves ON (request and response content coding).
      */
     inline remoted_module_config_t baseModuleConfig()
     {
@@ -578,6 +583,13 @@ namespace remoted::test::wire
         // ControlConfig with a fixed manager version; allow_higher_versions stays false.
         std::snprintf(config.manager_version, sizeof(config.manager_version), "%s", "5.0.0");
         config.allow_higher_versions = false;
+        // Forced deviation: thread pools (0 resolves to the host's CPU count, the handler workers to
+        // twice that). Fixed at the member defaults of HttpServerConfig and DownstreamConfig: the
+        // number of threads of a harness does not depend on the host.
+        config.io_threads = 2;
+        config.http_worker_threads = 4;
+        config.downstream_io_threads = 1;
+        config.downstream_post_process_threads = 4;
         config.http_content_encoding_enabled = true;
         config.http_response_content_encoding_enabled = true;
         return config;

@@ -477,6 +477,23 @@ TEST_P(AgentWireHarnessTest, TheFakeServiceEmitsTheScriptedHeaders)
     EXPECT_TRUE(headerValues(*plain, "Retry-After").empty());
 }
 
+TEST_P(AgentWireHarnessTest, TheBaseConfigurationFixesTheHostSizedThreadPools)
+{
+    // A 0 in any of these is resolved from the host's CPU count: the base fixes all four.
+    const auto config = baseModuleConfig();
+    EXPECT_GT(config.io_threads, 0);
+    EXPECT_GT(config.http_worker_threads, 0);
+    EXPECT_GT(config.downstream_io_threads, 0);
+    EXPECT_GT(config.downstream_post_process_threads, 0);
+
+    // And the transport runs exactly those, not a host-derived size.
+    auto harness = startHarness(config);
+    ASSERT_NE(harness, nullptr);
+    const auto release = harness->releaseOnExit();
+    EXPECT_EQ(harness->httpConfig().ioThreads, static_cast<std::size_t>(config.io_threads));
+    EXPECT_EQ(harness->httpConfig().workerThreads, static_cast<std::size_t>(config.http_worker_threads));
+}
+
 TEST_P(AgentWireHarnessTest, CountedRequestsInFlightFollowTheBudgetHold)
 {
     auto harness = startHarness(baseModuleConfig());

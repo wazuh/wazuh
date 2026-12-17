@@ -526,6 +526,7 @@ namespace remoted::test::wire::manifest
             "AgentWireHarnessTest.TheFakeAuthdAnswersByNameAndClosesAfterEachReply",
             "AgentWireHarnessTest.TheFakeAuthdRefusesEveryFunctionButAdd",
             "AgentWireHarnessTest.TheFakeServiceEmitsTheScriptedHeaders",
+            "AgentWireHarnessTest.TheBaseConfigurationFixesTheHostSizedThreadPools",
             "AgentWireHarnessTest.CountedRequestsInFlightFollowTheBudgetHold",
             "AgentWireHarnessTest.TheAuthdQueueDepthCountsAWaitingEnrollment",
             "AgentWireHarnessTest.TheBlockedWorkerMarksTheEndOfItsHandler",

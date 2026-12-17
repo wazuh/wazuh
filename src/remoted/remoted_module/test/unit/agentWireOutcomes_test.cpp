@@ -260,7 +260,7 @@ namespace
             for (const auto* variant : {"reset", "clean_close"})
             {
                 m[std::string("O3.") + variant + ".b_refused"] =
-                    persists(unavailable(), then(kPersistsMilestones, "service.held"));
+                    persists(unavailable(), before("listener.a_closed", then(kPersistsMilestones, "service.held")));
                 m[std::string("O3.") + variant + ".a_after_release"] =
                     persists(accepted(), before("counters.zero", kPersistsMilestones));
             }

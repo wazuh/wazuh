@@ -870,6 +870,13 @@ namespace remoted::test::wire
                                        "request (unread '" +
                                        client.unread() + "', end=" + toString(client.endCause()) + ")";
                     }
+                    else if (!harness->awaitOpenConnections(1, Millis {5000}))
+                    {
+                        // From a stable count of A's connection alone, so the wait for zero below can
+                        // only be the listener processing A's departure.
+                        held.failure = "the listener never held A's connection alone (" +
+                                       std::to_string(harness->openConnections()) + " open)";
+                    }
                     else
                     {
                         held.mark("service.held");
@@ -913,7 +920,20 @@ namespace remoted::test::wire
                 return out;
             }
 
+            // B is sent only once the listener has processed A's departure, with the engine still
+            // holding A's request: B's refusal then shows A's slot outlives A's connection, not that the
+            // listener served B before it noticed A had gone.
+            if (!harness->awaitOpenConnections(0, Millis {5000}))
+            {
+                const auto reason = "the listener never processed A's departure (" +
+                                    std::to_string(harness->openConnections()) + " connections open)";
+                out.push_back(detail::failed(refusedRow.id, reason));
+                out.push_back(detail::failed(afterRow.id, reason));
+                return out;
+            }
+            const auto aClosedAt = SteadyClock::now();
             auto refused = runSubrow(*harness, refusedRow, modeOf(refusedRow.id));
+            refused.milestones.insert(refused.milestones.begin(), Milestone {"listener.a_closed", aClosedAt});
             markHeldAfter(refused, "service.held", harness->engine().heldCount());
             if (const auto ordinal = requestOrdinal(refusedRow))
             {
@@ -984,9 +1004,11 @@ namespace remoted::test::wire
                                    "service.held",
                                    variant == "reset" ? "client.reset" : "client.closed"};
                 auto refused = outcomeRow("O3." + variant + ".b_refused",
-                                          "with the engine still holding A's request, a valid POST /stateless of B",
+                                          "with the engine still holding A's request and A's connection already "
+                                          "closed by the listener, a valid POST /stateless of B",
                                           cap1Deferred1,
                                           [] { return agentRequest(agentB(), "/stateless", statelessBody(102)); });
+                refused.milestones.insert(refused.milestones.begin(), "listener.a_closed");
                 auto after = outcomeRow("O3." + variant + ".a_after_release",
                                         "the engine released and both counters back to zero; a valid POST /stateless "
                                         "of A on a new connection",
