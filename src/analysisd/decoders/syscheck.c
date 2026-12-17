@@ -302,6 +302,9 @@ int DecodeSyscheck(Eventinfo *lf, _sdb *sdb)
     //Change in Windows paths all slashes for backslashes for compatibility agent<3.4 with manager>=3.4
     normalize_path(f_name);
 
+    // Free_Eventinfo() releases fields up to nfields, so set it before the first copy to cover rejected events
+    lf->nfields = FIM_NFIELDS;
+
     // Get diff
     char *diff = strchr(f_name, '\n');
     if (diff) {
@@ -1269,6 +1272,9 @@ static int fim_process_alert(_sdb * sdb, Eventinfo *lf, cJSON * event) {
     fim_decoders_t *decoder = NULL;
     syscheck_event_t event_type;
 
+    // Free_Eventinfo() releases fields up to nfields, so set it before the first copy to cover rejected events
+    lf->nfields = FIM_NFIELDS;
+
     cJSON_ArrayForEach(object, event) {
         if (object->string == NULL) {
             mdebug1("FIM event contains an item with no key.");
@@ -1278,20 +1284,28 @@ static int fim_process_alert(_sdb * sdb, Eventinfo *lf, cJSON * event) {
         switch (object->type) {
         case cJSON_String:
             if (strcmp(object->string, "path") == 0) {
+                os_free(lf->fields[FIM_FILE].value);
                 os_strdup(object->valuestring, lf->fields[FIM_FILE].value);
             } else if (strcmp(object->string, "mode") == 0) {
+                os_free(lf->fields[FIM_MODE].value);
                 os_strdup(object->valuestring, lf->fields[FIM_MODE].value);
             } else if (strcmp(object->string, "type") == 0) {
+                os_free(lf->fields[FIM_EVENT_TYPE].value);
                 os_strdup(object->valuestring, lf->fields[FIM_EVENT_TYPE].value);
             } else if (strcmp(object->string, "tags") == 0) {
+                os_free(lf->fields[FIM_TAG].value);
                 os_strdup(object->valuestring, lf->fields[FIM_TAG].value);
             } else if (strcmp(object->string, "content_changes") == 0) {
+                os_free(lf->fields[FIM_DIFF].value);
                 os_strdup(object->valuestring, lf->fields[FIM_DIFF].value);
             } else if (strcmp(object->string, "arch") == 0) {
+                os_free(lf->fields[FIM_REGISTRY_ARCH].value);
                 os_strdup(object->valuestring, lf->fields[FIM_REGISTRY_ARCH].value);
             } else if (strcmp(object->string, "value_name") == 0) {
+                os_free(lf->fields[FIM_REGISTRY_VALUE_NAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_REGISTRY_VALUE_NAME].value);
             } else if (strcmp(object->string, "index") == 0) {
+                os_free(lf->fields[FIM_REGISTRY_HASH].value);
                 os_strdup(object->valuestring, lf->fields[FIM_REGISTRY_HASH].value);
             }
 
@@ -1305,6 +1319,7 @@ static int fim_process_alert(_sdb * sdb, Eventinfo *lf, cJSON * event) {
                     wm_strcat(&lf->fields[FIM_CHFIELDS].value, item->valuestring, ',');
                 }
             } else if (strcmp(object->string, "hard_links") == 0) {
+                os_free(lf->fields[FIM_HARD_LINKS].value);
                 lf->fields[FIM_HARD_LINKS].value = cJSON_PrintUnformatted(object);
             }
 
@@ -1512,9 +1527,11 @@ static int fim_generate_alert(Eventinfo *lf, syscheck_event_t event_type, cJSON 
         switch (object->type) {
         case cJSON_Number:
             if (strcmp(object->string, "ppid") == 0) {
+                os_free(lf->fields[FIM_PPID].value);
                 os_calloc(OS_SIZE_32, sizeof(char), lf->fields[FIM_PPID].value);
                 snprintf(lf->fields[FIM_PPID].value, OS_SIZE_32, "%ld", (long)object->valuedouble);
             } else if (strcmp(object->string, "process_id") == 0) {
+                os_free(lf->fields[FIM_PROC_ID].value);
                 os_calloc(OS_SIZE_32, sizeof(char), lf->fields[FIM_PROC_ID].value);
                 snprintf(lf->fields[FIM_PROC_ID].value, OS_SIZE_32, "%ld", (long)object->valuedouble);
             }
@@ -1523,28 +1540,40 @@ static int fim_generate_alert(Eventinfo *lf, syscheck_event_t event_type, cJSON 
 
         case cJSON_String:
             if (strcmp(object->string, "user_id") == 0) {
+                os_free(lf->fields[FIM_USER_ID].value);
                 os_strdup(object->valuestring, lf->fields[FIM_USER_ID].value);
             } else if (strcmp(object->string, "user_name") == 0) {
+                os_free(lf->fields[FIM_USER_NAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_USER_NAME].value);
             } else if (strcmp(object->string, "group_id") == 0) {
+                os_free(lf->fields[FIM_GROUP_ID].value);
                 os_strdup(object->valuestring, lf->fields[FIM_GROUP_ID].value);
             } else if (strcmp(object->string, "group_name") == 0) {
+                os_free(lf->fields[FIM_GROUP_NAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_GROUP_NAME].value);
             } else if (strcmp(object->string, "process_name") == 0) {
+                os_free(lf->fields[FIM_PROC_NAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_PROC_NAME].value);
             } else if (strcmp(object->string, "parent_name") == 0) {
+                os_free(lf->fields[FIM_PROC_PNAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_PROC_PNAME].value);
             } else if (strcmp(object->string, "cwd") == 0) {
+                os_free(lf->fields[FIM_AUDIT_CWD].value);
                 os_strdup(object->valuestring, lf->fields[FIM_AUDIT_CWD].value);
             } else if (strcmp(object->string, "parent_cwd") == 0) {
+                os_free(lf->fields[FIM_AUDIT_PCWD].value);
                 os_strdup(object->valuestring, lf->fields[FIM_AUDIT_PCWD].value);
             }else if (strcmp(object->string, "audit_uid") == 0) {
+                os_free(lf->fields[FIM_AUDIT_ID].value);
                 os_strdup(object->valuestring, lf->fields[FIM_AUDIT_ID].value);
             } else if (strcmp(object->string, "audit_name") == 0) {
+                os_free(lf->fields[FIM_AUDIT_NAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_AUDIT_NAME].value);
             } else if (strcmp(object->string, "effective_uid") == 0) {
+                os_free(lf->fields[FIM_EFFECTIVE_UID].value);
                 os_strdup(object->valuestring, lf->fields[FIM_EFFECTIVE_UID].value);
             } else if (strcmp(object->string, "effective_name") == 0) {
+                os_free(lf->fields[FIM_EFFECTIVE_NAME].value);
                 os_strdup(object->valuestring, lf->fields[FIM_EFFECTIVE_NAME].value);
             }
         }
@@ -1715,14 +1744,18 @@ int fim_fetch_attributes_state(cJSON *attr, Eventinfo *lf, char new_state) {
             assert(lf->fields != NULL);
             if (strcmp(attr_it->string, "size") == 0) {
                 if (new_state) {
+                    os_free(lf->fields[FIM_SIZE].value);
                     lf->fields[FIM_SIZE].value = w_long_str((long) attr_it->valuedouble);
                 } else {
+                    os_free(lf->fields[FIM_SIZE_BEFORE].value);
                     lf->fields[FIM_SIZE_BEFORE].value = w_long_str((long) attr_it->valuedouble);
                 }
             } else if (strcmp(attr_it->string, "inode") == 0) {
                 if (new_state) {
+                    os_free(lf->fields[FIM_INODE].value);
                     lf->fields[FIM_INODE].value = w_long_str((long) attr_it->valuedouble);
                 } else {
+                    os_free(lf->fields[FIM_INODE_BEFORE].value);
                     lf->fields[FIM_INODE_BEFORE].value = w_long_str((long) attr_it->valuedouble);;
                 }
             } else if (strcmp(attr_it->string, "mtime") == 0) {
@@ -1730,8 +1763,10 @@ int fim_fetch_attributes_state(cJSON *attr, Eventinfo *lf, char new_state) {
                 time_string = ctime_r(&aux_time, buf_ptr);
                 time_string[strlen(time_string) - 1] = '\0';
                 if (new_state) {
+                    os_free(lf->fields[FIM_MTIME].value);
                     lf->fields[FIM_MTIME].value = w_long_str((long) attr_it->valuedouble);
                 } else {
+                    os_free(lf->fields[FIM_MTIME_BEFORE].value);
                     lf->fields[FIM_MTIME_BEFORE].value = w_long_str((long) attr_it->valuedouble);
                 }
             }
@@ -1763,13 +1798,16 @@ int fim_fetch_attributes_state(cJSON *attr, Eventinfo *lf, char new_state) {
             }
 
             if (dst_data) {
+                os_free(*dst_data);
                 os_strdup(attr_it->valuestring, *dst_data);
             }
         } else if (attr_it->type == cJSON_Object) {
             if (strcmp(attr_it->string, "perm") == 0) {
                 if (new_state) {
+                    os_free(lf->fields[FIM_PERM].value);
                     lf->fields[FIM_PERM].value = perm_json_to_old_format(attr_it);
                 } else {
+                    os_free(lf->fields[FIM_PERM_BEFORE].value);
                     lf->fields[FIM_PERM_BEFORE].value = perm_json_to_old_format(attr_it);
                 }
             }
