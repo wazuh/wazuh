@@ -26,6 +26,7 @@
 #include "../wrappers/libc/stdio_wrappers.h"
 #include "../wrappers/posix/unistd_wrappers.h"
 #include "../wrappers/posix/time_wrappers.h"
+#include "../wrappers/wazuh/shared/pthreads_op_wrappers.h"
 #include "ferror_wrapper.h"
 #include "sha256_op.h"
 #include "metadata_provider.h"
@@ -208,6 +209,44 @@ bool __wrap_startup_gate_is_ready(void)
     return mock();
 }
 
+/* /control task readiness: the gate's own timing is covered by test_startup_gate.c. */
+bool __wrap_startup_gate_tasks_ready(void)
+{
+    return mock();
+}
+
+bool __wrap_startup_gate_reload_in_progress(void)
+{
+    return mock();
+}
+
+/* The upgrade hand-off is timed on the monotonic clock. */
+time_t __wrap_w_get_monotonic_time(void)
+{
+    return mock();
+}
+
+bool __wrap_startup_gate_release_for_tasks(const char *manager_sha256)
+{
+    check_expected(manager_sha256);
+    return mock();
+}
+
+/* Counted rather than expected: every test that reaches a reload would
+ * otherwise have to expect them. setup_test() resets both. */
+static unsigned int g_reload_dispatched_notes = 0;
+static unsigned int g_reload_not_dispatched_notes = 0;
+
+void __wrap_startup_gate_note_reload_dispatched(void)
+{
+    g_reload_dispatched_notes++;
+}
+
+void __wrap_startup_gate_note_reload_not_dispatched(void)
+{
+    g_reload_not_dispatched_notes++;
+}
+
 /* WAIT_FILE producer lock: no pre-existing wrapper for either ABI. */
 void __wrap_os_delwait(void)
 {
@@ -316,7 +355,7 @@ int __wrap_getDefine_Int(const char *high_name, const char *low_name, int min, i
 /* Trail of what the bridge resolved, as "name:min:max;" entries. Needed for the two
  * enrollment-retry options: their range is enforced by the real getDefine_Int_default(), not by
  * this wrapper, so the only thing observable here is that the read happens with the right bounds. */
-static char g_resolved_options[512] = {0};
+static char g_resolved_options[1024] = {0};
 
 /* What agent.https_enroll_timeout is set to; 0 leaves the default. */
 static int g_enroll_timeout_override = 0;
@@ -333,6 +372,10 @@ int __wrap_getDefine_Int_default(const char *high_name, const char *low_name, in
         if (strcmp(low_name, "https_enroll_timeout") == 0 && g_enroll_timeout_override > 0) {
             return g_enroll_timeout_override;
         }
+
+        if (strcmp(low_name, "https_config_defer_max") == 0) {
+            return 120;
+        }
     }
 
     return default_val;
@@ -345,6 +388,13 @@ int __wrap_getDefine_Int_default(const char *high_name, const char *low_name, in
  * called by the tests that invoke bridge_reenroll_thread directly. */
 extern void *bridge_reenroll_thread(void *arg);
 extern bool g_https_client_stopping;
+
+/* The task work bookkeeping is not static for the same reason: setup_test()
+ * resets it, since thread creation is mocked and the threads tests do run are
+ * called directly. */
+extern int g_bridge_control_tasks_running;
+extern int g_bridge_upgrades_running;
+extern time_t g_bridge_upgrade_handed_off_at;
 
 /* bridge_control_task_thread/bridge_upgrade_thread are
  * likewise non-static so tests can call them directly, bypassing
@@ -465,6 +515,11 @@ static int setup_test(void **state)
     g_identity_frees_the_keystore = false;
     g_https_client_stopping = false;
     g_populate_metadata_calls = 0;
+    g_reload_dispatched_notes = 0;
+    g_reload_not_dispatched_notes = 0;
+    g_bridge_control_tasks_running = 0;
+    g_bridge_upgrades_running = 0;
+    g_bridge_upgrade_handed_off_at = 0;
     g_resolved_options[0] = '\0';
     g_enroll_timeout_override = 0;
 
@@ -701,6 +756,29 @@ static void test_compression_defaults_to_enabled(void **state)
 
     assert_true(g_captured_config_valid);
     assert_true(g_captured_config.https_compression_enabled);
+
+    w_https_client_stop();
+}
+
+/* agent.https_config_defer_max reaches the module as read, within its bounds. */
+static void test_bridge_passes_the_config_defer_max_option(void **state)
+{
+    (void)state;
+
+    expect_string(__wrap__minfo, formatted_msg, "https_client: starting.");
+    expect_string(__wrap_OS_SHA256_File, fname, SHAREDCFG_FILE);
+    expect_value(__wrap_OS_SHA256_File, mode, OS_BINARY);
+    will_return(__wrap_OS_SHA256_File, NULL);
+    expect_any(__wrap_hc_create, callbacks);
+    will_return(__wrap_hc_create, FAKE_HANDLE);
+    expect_value(__wrap_hc_start, handle, FAKE_HANDLE);
+    will_return(__wrap_hc_start, true);
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+
+    w_https_client_start();
+
+    assert_non_null(strstr(g_resolved_options, "https_config_defer_max:60:3600;"));
+    assert_int_equal(g_captured_config.config_defer_max_s, 120);
 
     w_https_client_stop();
 }
@@ -2781,20 +2859,19 @@ static void test_check_and_record_task_duplicate_returns_zero_and_counts_it(void
     w_https_client_stop();
 }
 
-/* A registry ERROR (agent-info unreachable/malformed reply) must be
- * counted as a real failure, not silently folded into the duplicate-discard metric --
- * the two are otherwise indistinguishable (both were "false" as a plain bool). */
-static void test_check_and_record_task_error_returns_zero_and_counts_failed_not_duplicate(void **state)
+/* A registry ERROR (agent-info not answering yet, or a malformed reply) is not
+ * a duplicate, and not a failure yet either: the module keeps the task and asks
+ * again later, and only a task it finally gives up on is counted as failed
+ * (through on_task_failed). So nothing is counted here. */
+static void test_check_and_record_task_error_returns_minus_one_and_counts_nothing(void **state)
 {
     (void)state;
     start_client_successfully();
 
     expect_string(__wrap_task_registry_check_and_record, task_id, "t1");
     will_return(__wrap_task_registry_check_and_record, TASK_REGISTRY_RESULT_ERROR);
-    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_FAILED);
-    expect_value(__wrap_w_agentd_state_update, data, NULL);
 
-    assert_int_equal(g_captured_callbacks.check_and_record_task("t1", g_captured_callbacks.user_data), 0);
+    assert_int_equal(g_captured_callbacks.check_and_record_task("t1", g_captured_callbacks.user_data), -1);
 
     expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
     w_https_client_stop();
@@ -3016,8 +3093,8 @@ static void test_on_task_active_response_execd_send_failure_counts_failed(void *
     expect_string(__wrap_OS_SendUnix, msg, "{\"wazuh\":{\"active_response\":{}}}");
     expect_value(__wrap_OS_SendUnix, size, 0);
     will_return(__wrap_OS_SendUnix, -1);
-    expect_string(__wrap__mdebug1, formatted_msg,
-                  "https_client: active_response task t1: error communicating with execd.");
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "https_client: active_response task t1 dropped: error communicating with wazuh-execd.");
     expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_FAILED);
     expect_value(__wrap_w_agentd_state_update, data, NULL);
 
@@ -3103,8 +3180,31 @@ static void test_on_task_no_execd_queue_counts_failed(void **state)
 
     /* No OS_SendUnix expectation: guarded before the call. */
     expect_string(__wrap__mdebug1, formatted_msg, "https_client task received: id=t1 type=active_response");
-    expect_string(__wrap__mdebug1, formatted_msg,
-                  "https_client: active_response task t1 dropped: execd queue not available.");
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "https_client: active_response task t1 dropped: the active response queue is not "
+                  "available (active response disabled, or wazuh-execd not running).");
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_FAILED);
+    expect_value(__wrap_w_agentd_state_update, data, NULL);
+
+    g_captured_callbacks.on_task("t1", "active_response", "{\"wazuh\":{\"active_response\":{}}}", g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* 0 is the descriptor agentd starts with, before it ever connects to execd:
+ * writing to it would write to the agent's standard input. */
+static void test_on_task_execd_queue_never_connected_is_not_written_to(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    agt->execdq = 0;
+
+    /* No OS_SendUnix expectation: guarded before the call. */
+    expect_string(__wrap__mdebug1, formatted_msg, "https_client task received: id=t1 type=active_response");
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "https_client: active_response task t1 dropped: the active response queue is not "
+                  "available (active response disabled, or wazuh-execd not running).");
     expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_FAILED);
     expect_value(__wrap_w_agentd_state_update, data, NULL);
 
@@ -3485,6 +3585,66 @@ static void expect_lock_restart_success(void)
     will_return(__wrap_OS_SendSecureTCP, 0);
 }
 
+/* A staged WPK hands the upgrade to its worker, which counts as an upgrade in
+ * progress from then on: no restart, reload or configuration may interrupt it. */
+static void test_on_remote_upgrade_ready_staged_counts_an_upgrade_in_progress(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    test_mode = 1; /* See test_on_remote_upgrade_ready_stage_source_open_failure_counts_failed. */
+    FILE *fsrc = (FILE *)1111;
+    FILE *fdst = (FILE *)2222;
+    __wrap_CreateThread_last_function = NULL;
+    __wrap_CreateThread_last_data = NULL;
+
+    expect_string(__wrap_w_is_bare_filename, filename, "agent.wpk");
+    will_return(__wrap_w_is_bare_filename, 1);
+    expect_string(__wrap_unlink, file, INCOMING_DIR "/agent.wpk");
+    will_return(__wrap_unlink, 0);
+    expect_string(__wrap_wfopen, path, "/tmp/wpk");
+    expect_string(__wrap_wfopen, mode, "rb");
+    will_return(__wrap_wfopen, fsrc);
+    expect_string(__wrap_w_fopen_nofollow, basedir, INCOMING_DIR);
+    expect_string(__wrap_w_fopen_nofollow, filename, "agent.wpk");
+    expect_string(__wrap_w_fopen_nofollow, mode, "wb");
+    will_return(__wrap_w_fopen_nofollow, fdst);
+    will_return(__wrap_w_fopen_nofollow, 0);
+    expect_fread("some-wpk-bytes", 14);
+    will_return(__wrap_fwrite, 14);
+    expect_fread("", 0);
+    expect_ferror(fsrc, 0);
+    expect_fclose(fsrc, 0);
+    expect_fclose(fdst, 0);
+
+    g_captured_callbacks.on_remote_upgrade_ready("t1", "agent.wpk", "/tmp/wpk", "upgrade.sh",
+                                                 g_captured_callbacks.user_data);
+    test_mode = 0;
+
+    assert_int_equal(g_bridge_upgrades_running, 1);
+    assert_true(__wrap_CreateThread_last_function == bridge_upgrade_thread);
+    will_return(__wrap_startup_gate_is_ready, true);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data),
+                     HC_CONFIG_APPLY_BLOCKED_BY_UPGRADE);
+
+    /* The worker the mocked thread creation never started: the upgrade module
+     * cannot be reached, so nothing is handed off and the upgrade is over. */
+    expect_lock_restart_success();
+    expect_string(__wrap_OS_ConnectUnixDomain, path, AGENT_UPGRADE_SOCK);
+    expect_value(__wrap_OS_ConnectUnixDomain, type, SOCK_STREAM);
+    expect_value(__wrap_OS_ConnectUnixDomain, max_msg_size, OS_MAXSTR);
+    will_return(__wrap_OS_ConnectUnixDomain, -1);
+    expect_any(__wrap__merror, formatted_msg);
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_FAILED);
+    expect_value(__wrap_w_agentd_state_update, data, NULL);
+    bridge_upgrade_thread(__wrap_CreateThread_last_data);
+    assert_int_equal(g_bridge_upgrades_running, 0);
+    assert_int_equal(g_bridge_upgrade_handed_off_at, 0);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+
 static void test_upgrade_thread_socket_unreachable_counts_failed(void **state)
 {
     (void)state;
@@ -3508,7 +3668,10 @@ static void test_upgrade_thread_socket_unreachable_counts_failed(void **state)
     os_strdup("agent.wpk", ctx->wpk_file);
     os_strdup("upgrade.sh", ctx->installer);
 
+    g_bridge_upgrades_running = 1; /* As the dispatch left it. */
     bridge_upgrade_thread(ctx);
+    assert_int_equal(g_bridge_upgrades_running, 0);
+    assert_int_equal(g_bridge_upgrade_handed_off_at, 0); /* Nothing was handed off. */
 }
 
 static void test_upgrade_thread_module_accepts_counts_dispatched(void **state)
@@ -3537,6 +3700,7 @@ static void test_upgrade_thread_module_accepts_counts_dispatched(void **state)
                   "sent.");
     expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_DISPATCHED);
     expect_value(__wrap_w_agentd_state_update, data, NULL);
+    will_return(__wrap_w_get_monotonic_time, 1000); /* The hand-off is timed: an upgrade is now in progress. */
 
     struct bridge_upgrade_ctx_mirror *ctx;
     os_malloc(sizeof(*ctx), ctx);
@@ -3544,7 +3708,10 @@ static void test_upgrade_thread_module_accepts_counts_dispatched(void **state)
     os_strdup("agent.wpk", ctx->wpk_file);
     os_strdup("upgrade.sh", ctx->installer);
 
+    g_bridge_upgrades_running = 1; /* As the dispatch left it. */
     bridge_upgrade_thread(ctx);
+    assert_int_equal(g_bridge_upgrades_running, 0);
+    assert_int_equal(g_bridge_upgrade_handed_off_at, 1000);
 }
 
 /* lock_restart: a failed connect/send to COM_LOCAL_SOCK only logs a warning -- it must
@@ -3580,6 +3747,7 @@ static void test_upgrade_thread_lock_restart_connect_failure_still_dispatches(vo
                   "sent.");
     expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_DISPATCHED);
     expect_value(__wrap_w_agentd_state_update, data, NULL);
+    will_return(__wrap_w_get_monotonic_time, 1000); /* The hand-off is timed: an upgrade is now in progress. */
 
     struct bridge_upgrade_ctx_mirror *ctx;
     os_malloc(sizeof(*ctx), ctx);
@@ -3588,6 +3756,7 @@ static void test_upgrade_thread_lock_restart_connect_failure_still_dispatches(vo
     os_strdup("upgrade.sh", ctx->installer);
 
     bridge_upgrade_thread(ctx);
+    assert_int_equal(g_bridge_upgrade_handed_off_at, 1000);
 }
 
 static void test_upgrade_thread_lock_restart_send_failure_still_dispatches(void **state)
@@ -3624,6 +3793,7 @@ static void test_upgrade_thread_lock_restart_send_failure_still_dispatches(void 
                   "sent.");
     expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_DISPATCHED);
     expect_value(__wrap_w_agentd_state_update, data, NULL);
+    will_return(__wrap_w_get_monotonic_time, 1000); /* The hand-off is timed: an upgrade is now in progress. */
 
     struct bridge_upgrade_ctx_mirror *ctx;
     os_malloc(sizeof(*ctx), ctx);
@@ -3632,6 +3802,317 @@ static void test_upgrade_thread_lock_restart_send_failure_still_dispatches(void 
     os_strdup("upgrade.sh", ctx->installer);
 
     bridge_upgrade_thread(ctx);
+    assert_int_equal(g_bridge_upgrade_handed_off_at, 1000);
+}
+
+/* Reloads and restarts go through the startup gate's bookkeeping, so /control
+ * tasks wait while the daemons restart; a reload that could not be dispatched
+ * stops counting at once. The worker also stops counting as running work. */
+static void test_control_task_thread_notes_the_reload_and_ends_its_work(void **state)
+{
+    (void)state;
+    g_bridge_control_tasks_running = 1;
+    will_return(__wrap_reloadAgent, true);
+    expect_string(__wrap__minfo, formatted_msg, "https_client: task t-reload (agent_reload) dispatched.");
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_DISPATCHED);
+    expect_value(__wrap_w_agentd_state_update, data, NULL);
+
+    struct bridge_control_task_ctx_mirror *ctx;
+    os_malloc(sizeof(*ctx), ctx);
+    os_strdup("t-reload", ctx->task_id);
+    ctx->restart = false;
+
+    bridge_control_task_thread(ctx);
+
+    assert_int_equal(g_reload_dispatched_notes, 1);
+    assert_int_equal(g_reload_not_dispatched_notes, 0);
+    assert_int_equal(g_bridge_control_tasks_running, 0);
+}
+
+static void test_control_task_thread_withdraws_a_restart_that_was_not_dispatched(void **state)
+{
+    (void)state;
+    will_return(__wrap_restartAgent, false);
+    expect_string(__wrap__merror, formatted_msg, "https_client: task t-restart (agent_restart) failed to dispatch.");
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_FAILED);
+    expect_value(__wrap_w_agentd_state_update, data, NULL);
+
+    struct bridge_control_task_ctx_mirror *ctx;
+    os_malloc(sizeof(*ctx), ctx);
+    os_strdup("t-restart", ctx->task_id);
+    ctx->restart = true;
+
+    bridge_control_task_thread(ctx);
+
+    assert_int_equal(g_reload_dispatched_notes, 1);
+    assert_int_equal(g_reload_not_dispatched_notes, 1);
+    assert_int_equal(g_bridge_control_tasks_running, 0); /* Never below zero. */
+}
+
+static void test_task_readiness_waits_for_the_startup_gate(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    agt->execdq = 5;
+
+    will_return(__wrap_startup_gate_tasks_ready, false);
+    assert_int_equal(g_captured_callbacks.task_readiness("active_response", g_captured_callbacks.user_data), 0);
+    will_return(__wrap_startup_gate_tasks_ready, false);
+    assert_int_equal(g_captured_callbacks.task_readiness("agent_restart", g_captured_callbacks.user_data), 0);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* agentd connects to the execd queue on its own loop after start and after
+ * every reload: an active response waits for its first attempt (the 0 the
+ * descriptor starts with). Once agentd has tried, the task goes: -1 means
+ * execd has no queue (active response disabled there), which the dispatch
+ * reports at once rather than holding the task and any configuration behind
+ * it. It does not wait for an upgrade -- it restarts nothing. */
+static void test_task_readiness_active_response_needs_the_execd_queue_only(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    g_bridge_upgrades_running = 1;
+
+    agt->execdq = 0;
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    assert_int_equal(g_captured_callbacks.task_readiness("active_response", g_captured_callbacks.user_data), 0);
+
+    agt->execdq = -1;
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    assert_int_equal(g_captured_callbacks.task_readiness("active_response", g_captured_callbacks.user_data), 1);
+
+    agt->execdq = 5;
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    assert_int_equal(g_captured_callbacks.task_readiness("active_response", g_captured_callbacks.user_data), 1);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* A restart, a reload or another upgrade would interrupt an upgrade: from the
+ * WPK hand-off, through the grace period that covers the installer's launcher,
+ * until its lock file goes away (none exists here). */
+static void test_task_readiness_holds_other_tasks_while_an_upgrade_runs(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    g_bridge_upgrades_running = 1;
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    assert_int_equal(g_captured_callbacks.task_readiness("agent_restart", g_captured_callbacks.user_data), 0);
+
+    g_bridge_upgrades_running = 0;
+    g_bridge_upgrade_handed_off_at = 1000;
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    will_return(__wrap_w_get_monotonic_time, 1029);
+    assert_int_equal(g_captured_callbacks.task_readiness("agent_reload", g_captured_callbacks.user_data), 0);
+
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    will_return(__wrap_w_get_monotonic_time, 1030);
+    assert_int_equal(g_captured_callbacks.task_readiness("remote_upgrade", g_captured_callbacks.user_data), 1);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* A closed gate means the daemons wait for the very configuration being
+ * applied and no task was handed to them yet, so nothing blocks it; an open
+ * one reports an upgrade before running task work. */
+static void test_config_apply_blocker_reports_upgrade_then_tasks_with_the_gate_open(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    g_bridge_upgrades_running = 1;
+    g_bridge_control_tasks_running = 1;
+
+    will_return(__wrap_startup_gate_is_ready, false);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data), HC_CONFIG_APPLY_FREE);
+
+    will_return(__wrap_startup_gate_is_ready, true);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data),
+                     HC_CONFIG_APPLY_BLOCKED_BY_UPGRADE);
+
+    g_bridge_upgrades_running = 0;
+    will_return(__wrap_startup_gate_is_ready, true);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data),
+                     HC_CONFIG_APPLY_BLOCKED_BY_TASKS);
+
+    g_bridge_control_tasks_running = 0;
+    will_return(__wrap_startup_gate_is_ready, true);
+    will_return(__wrap_startup_gate_reload_in_progress, false);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data), HC_CONFIG_APPLY_FREE);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* The worker of an agent_reload ends as soon as the reload is sent, while the
+ * daemons are still restarting: a configuration applied then would start a
+ * second reload over the first, and the first one's completion would release
+ * the /control tasks while the second is still restarting the daemons. */
+static void test_config_apply_blocker_waits_for_a_reload_in_progress(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    will_return(__wrap_startup_gate_is_ready, true);
+    will_return(__wrap_startup_gate_reload_in_progress, true);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data),
+                     HC_CONFIG_APPLY_BLOCKED_BY_TASKS);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* What the dispatch itself counts: the restart's worker is running work from
+ * the moment it is handed over until it ends, and the configuration waits for
+ * it all that time. */
+static void test_dispatched_restart_counts_as_running_work_until_its_worker_ends(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    __wrap_CreateThread_last_function = NULL;
+    __wrap_CreateThread_last_data = NULL;
+
+    expect_string(__wrap__mdebug1, formatted_msg, "https_client task received: id=t-restart type=agent_restart");
+    g_captured_callbacks.on_task("t-restart", "agent_restart", "{}", g_captured_callbacks.user_data);
+
+    assert_int_equal(g_bridge_control_tasks_running, 1);
+    assert_true(__wrap_CreateThread_last_function == bridge_control_task_thread);
+    will_return(__wrap_startup_gate_is_ready, true);
+    assert_int_equal(g_captured_callbacks.config_apply_blocker(g_captured_callbacks.user_data),
+                     HC_CONFIG_APPLY_BLOCKED_BY_TASKS);
+
+    /* The worker the mocked thread creation never started. */
+    will_return(__wrap_restartAgent, true);
+    expect_string(__wrap__minfo, formatted_msg, "https_client: task t-restart (agent_restart) dispatched.");
+    expect_value(__wrap_w_agentd_state_update, type, INCREMENT_TASK_DISPATCHED);
+    expect_value(__wrap_w_agentd_state_update, data, NULL);
+    bridge_control_task_thread(__wrap_CreateThread_last_data);
+    assert_int_equal(g_bridge_control_tasks_running, 0);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+static void test_release_gate_for_tasks_forwards_to_the_startup_gate(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_string(__wrap_startup_gate_release_for_tasks, manager_sha256, "abc");
+    will_return(__wrap_startup_gate_release_for_tasks, true);
+    assert_int_equal(g_captured_callbacks.release_gate_for_tasks("abc", g_captured_callbacks.user_data), 1);
+
+    expect_string(__wrap_startup_gate_release_for_tasks, manager_sha256, "abc");
+    will_return(__wrap_startup_gate_release_for_tasks, false);
+    assert_int_equal(g_captured_callbacks.release_gate_for_tasks("abc", g_captured_callbacks.user_data), 0);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* The installer's lock file, in a scratch working directory laid out like the
+ * agent's (the bridge reads it by its relative path). */
+static char g_lock_dir[] = "/tmp/wz-bridge-lock-XXXXXX";
+static char g_lock_saved_cwd[PATH_MAX];
+
+static time_t write_upgrade_lock(long pid)
+{
+    struct stat lock_stat;
+
+    assert_non_null(mkdtemp(g_lock_dir));
+    assert_non_null(getcwd(g_lock_saved_cwd, sizeof(g_lock_saved_cwd)));
+    assert_int_equal(chdir(g_lock_dir), 0);
+    assert_int_equal(mkdir("var", 0700), 0);
+    assert_int_equal(mkdir("var/upgrade", 0700), 0);
+
+    FILE *lock = fopen("var/upgrade/upgrade_in_progress_pid", "w");
+    assert_non_null(lock);
+
+    if (pid > 0) {
+        char line[32];
+        snprintf(line, sizeof(line), "%ld\n", pid);
+        assert_true(fputs(line, lock) >= 0);
+    }
+
+    fclose(lock);
+    assert_int_equal(stat("var/upgrade/upgrade_in_progress_pid", &lock_stat), 0);
+    return lock_stat.st_mtime;
+}
+
+static void remove_upgrade_lock(void)
+{
+    remove("var/upgrade/upgrade_in_progress_pid");
+    remove("var/upgrade");
+    remove("var");
+    assert_int_equal(chdir(g_lock_saved_cwd), 0);
+    remove(g_lock_dir);
+    strcpy(g_lock_dir, "/tmp/wz-bridge-lock-XXXXXX");
+}
+
+/* An installer that is still alive holds every task but an active response.
+ * PID 1 always exists; the installer runs as root, so EPERM counts as alive. */
+static void test_upgrade_lock_file_of_a_live_installer_holds_tasks(void **state)
+{
+    (void)state;
+    start_client_successfully();
+    const time_t written_at = write_upgrade_lock(1);
+
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    will_return(__wrap_time, written_at + 10);
+    const int ready = g_captured_callbacks.task_readiness("agent_restart", g_captured_callbacks.user_data);
+
+    remove_upgrade_lock();
+    assert_int_equal(ready, 0);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* A lock file whose installer is gone, or one older than an upgrade can take,
+ * is left behind by an installer that died: it holds nothing. */
+static void test_upgrade_lock_file_left_behind_holds_nothing(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    pid_t child = fork();
+    assert_true(child >= 0);
+
+    if (child == 0) {
+        _exit(0);
+    }
+
+    assert_int_equal(waitpid(child, NULL, 0), child);
+
+    time_t written_at = write_upgrade_lock(child);
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    will_return(__wrap_time, written_at + 10);
+    const int dead_installer = g_captured_callbacks.task_readiness("agent_restart", g_captured_callbacks.user_data);
+    remove_upgrade_lock();
+
+    written_at = write_upgrade_lock(1);
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    will_return(__wrap_time, written_at + 3600);
+    const int stale_lock = g_captured_callbacks.task_readiness("agent_restart", g_captured_callbacks.user_data);
+    remove_upgrade_lock();
+
+    written_at = write_upgrade_lock(0);
+    will_return(__wrap_startup_gate_tasks_ready, true);
+    will_return(__wrap_time, written_at + 10);
+    const int no_pid = g_captured_callbacks.task_readiness("agent_restart", g_captured_callbacks.user_data);
+    remove_upgrade_lock();
+
+    assert_int_equal(dead_installer, 1);
+    assert_int_equal(stale_lock, 1);
+    assert_int_equal(no_pid, 1);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
 }
 
 /* bridge_on_buffer_level: the same wazuh-agent.buffer event the leaky bucket
@@ -3684,6 +4165,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_compression_defaults_to_enabled, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_bridge_does_not_resolve_the_enrollment_retry_ramp, setup_test,
                                         teardown_test),
+        cmocka_unit_test_setup_teardown(test_bridge_passes_the_config_defer_max_option, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_client_cert_key_and_ciphers_are_copied, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_configured_endpoint_reaches_the_module, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_absent_endpoint_leaves_the_field_empty, setup_test, teardown_test),
@@ -3775,8 +4257,19 @@ int main(void)
         // Durable check-and-record callback
         cmocka_unit_test_setup_teardown(test_check_and_record_task_new_returns_one, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_check_and_record_task_duplicate_returns_zero_and_counts_it, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_check_and_record_task_error_returns_zero_and_counts_failed_not_duplicate, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_check_and_record_task_error_returns_minus_one_and_counts_nothing, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_check_and_record_task_null_id_returns_minus_one, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_control_task_thread_notes_the_reload_and_ends_its_work, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_control_task_thread_withdraws_a_restart_that_was_not_dispatched, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_task_readiness_waits_for_the_startup_gate, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_task_readiness_active_response_needs_the_execd_queue_only, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_task_readiness_holds_other_tasks_while_an_upgrade_runs, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_apply_blocker_reports_upgrade_then_tasks_with_the_gate_open, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_apply_blocker_waits_for_a_reload_in_progress, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_dispatched_restart_counts_as_running_work_until_its_worker_ends, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_release_gate_for_tasks_forwards_to_the_startup_gate, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_upgrade_lock_file_of_a_live_installer_holds_tasks, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_upgrade_lock_file_left_behind_holds_nothing, setup_test, teardown_test),
 
         cmocka_unit_test_setup_teardown(test_vd_offset_observe_forwards_changed_pending_and_offset, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_vd_offset_observe_reports_no_change_when_not_newer, setup_test, teardown_test),
@@ -3793,6 +4286,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_on_task_active_response_at_execq_limit_forwards, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_on_task_active_response_over_execq_limit_dropped, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_on_task_no_execd_queue_counts_failed, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_on_task_execd_queue_never_connected_is_not_written_to, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_on_task_unknown_type_counts_failed, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_on_task_missing_id_or_type_counts_failed, setup_test, teardown_test),
 
@@ -3810,6 +4304,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_on_remote_upgrade_ready_stage_symlink_rejected_counts_failed, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_on_remote_upgrade_ready_stage_write_failure_counts_failed, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_on_remote_upgrade_ready_stage_close_failure_counts_failed, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_on_remote_upgrade_ready_staged_counts_an_upgrade_in_progress, setup_test, teardown_test),
         cmocka_unit_test(test_upgrade_thread_socket_unreachable_counts_failed),
         cmocka_unit_test(test_upgrade_thread_module_accepts_counts_dispatched),
         cmocka_unit_test(test_upgrade_thread_lock_restart_connect_failure_still_dispatches),

@@ -384,6 +384,10 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
             // module does not start a moment before the reload restarts it.
             startup_gate_release_from_https_apply();
 
+            // /control tasks held while the daemons restarted can run once
+            // they have had a moment to open their sockets again.
+            startup_gate_note_reload_completed();
+
             // Same reasoning: the config is only actually running from here on.
             // Linux/macOS only -- agentd.c is excluded from the Windows build.
             w_https_client_notify_config_reload_completed();

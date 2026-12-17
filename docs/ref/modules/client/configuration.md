@@ -286,7 +286,9 @@ changed module limits.
   `Agent must restart to apply the new shared configuration; auto_restart is disabled.`
 - **Note:** Not consulted for the configuration the modules are waiting for at startup: a freshly enrolled agent
   reloads once to apply its group configuration whatever this option says (see
-  [After enrollment](README.md#after-enrollment))
+  [After enrollment](README.md#after-enrollment)). The exception is an agent that starts with manager tasks
+  waiting: it starts with the configuration it already has to run them, and this option then applies to the new
+  one as on a running agent (see [Manager Tasks](#manager-tasks))
 
 ### crypto_method
 
@@ -689,6 +691,33 @@ agent.https_download_attempts=2
 # persistent 503s never reach this threshold. The pause warning names the cause, and is
 # logged again if the cause changes while paused.
 agent.https_producer_pause_threshold=2
+```
+
+### Manager Tasks
+
+The manager marks a task (active response, restart, reload, upgrade) as delivered when a `/control`
+response carries it, and does not send it again. The agent therefore keeps each task until it can
+run it: until its daemons have started, while a reload or restart is in progress, and, except for
+active responses, while an upgrade is running.
+
+A changed shared configuration is applied after the tasks that arrived with it or before it, because
+applying it reloads the daemons those tasks are handed to. When the agent starts with tasks waiting
+and the manager reports a different configuration, it starts with the configuration it already has,
+runs the tasks, and then applies the new configuration. With `<auto_restart>` disabled, that new
+configuration is written to disk and takes effect at the next restart, as for any configuration
+change on a running agent. An agent with no validated configuration on disk, such as a new
+installation, applies the configuration first.
+
+```ini
+# Longest a task waits for the agent to be ready to run it before it is
+# dropped and counted as failed, and longest a changed shared configuration
+# waits for those tasks (or for a restart or reload still in progress)
+# before it is applied anyway. On Windows, where applying it restarts the
+# agent, tasks still waiting then are dropped as failed; on Linux and macOS
+# they keep waiting, each up to its own limit. An upgrade in progress holds
+# the configuration until it finishes, and the wait for the tasks counts from
+# then. In seconds (default: 300, range 60-3600).
+agent.https_config_defer_max=300
 ```
 
 ### Enrollment Retry
