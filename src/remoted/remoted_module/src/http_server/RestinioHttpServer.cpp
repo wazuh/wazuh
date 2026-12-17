@@ -2218,7 +2218,9 @@ namespace remoted::http
             .incoming_http_msg_limits(restinio::incoming_http_msg_limits_t {}
                                           .max_url_size(config.maxUrlSize)
                                           .max_field_name_size(config.maxHeaderNameSize)
-                                          .max_field_value_size(config.maxHeaderValueSize)
+                                          // RESTinio refuses a value that reaches its limit, while a URL or
+                                          // a header name may equal theirs: one more makes this one inclusive.
+                                          .max_field_value_size(config.maxHeaderValueSize + 1)
                                           .max_field_count(config.maxHeaderCount)
                                           .max_body_size(config.maxBodySize));
 

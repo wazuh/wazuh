@@ -175,6 +175,7 @@ TEST(ScanVdMetricsTest, DefaultConstructedCountsNothing)
     incAccepted(m);
     incVdError(m);
     incIndexerUnavailable(m);
+    incInvalidRequest(m);
     EXPECT_EQ(m.requests, nullptr);
     EXPECT_EQ(m.vdError, nullptr);
     EXPECT_EQ(m.indexerUnavailable, nullptr);
@@ -195,7 +196,8 @@ TEST(ScanVdMetricsTest, MakeRegistersFamilyAndIncHelpersEachTouchOneCounter)
         {incInvalidAgent, METRIC_INVALID_AGENT},
         {incAccepted, METRIC_ACCEPTED},
         {incVdError, METRIC_VD_ERROR},
-        {incIndexerUnavailable, METRIC_INDEXER_UNAVAILABLE}};
+        {incIndexerUnavailable, METRIC_INDEXER_UNAVAILABLE},
+        {incInvalidRequest, METRIC_INVALID_REQUEST}};
     EXPECT_EQ(manager.count(), pairs.size());
 
     uint64_t expected = 0;

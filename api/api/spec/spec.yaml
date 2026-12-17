@@ -2525,6 +2525,10 @@ components:
                       type: integer
                       format: int64
                       description: "Scan requests naming an agent that could not be resolved"
+                    invalid_request:
+                      type: integer
+                      format: int64
+                      description: "Scan requests refused because their body was not valid"
                     vd_error:
                       type: integer
                       format: int64
@@ -7308,6 +7312,7 @@ paths:
                             version_mismatch: 0
                             queue_full: 0
                             invalid_agent: 0
+                            invalid_request: 0
                             vd_error: 0
                             indexer_unavailable: 0
                     - status: OK
