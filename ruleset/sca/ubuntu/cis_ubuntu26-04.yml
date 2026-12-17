@@ -9551,6 +9551,7 @@ checks:
     rules:
       - "c:dpkg -s sudo -> r:install ok installed"
       - "c:dpkg -s sudo-ldap -> r:install ok installed"
+      - "c:dpkg -s sudo-rs -> r:install ok installed"
 
   # 5.2.2 Ensure sudo commands use pty. (Automated)
   - id: 41663
@@ -9622,6 +9623,7 @@ checks:
     rules:
       - 'f:/etc/sudoers -> r:^\s*\t*Defaults\s*\t*use_pty'
       - 'd:/etc/sudoers.d -> r:.* -> r:^\s*\t*Defaults\s*\t*use_pty'
+      - 'c:sudo --version -> r:sudo-rs'
 
   # 5.2.3 Ensure sudo log file exists. (Automated)
   - id: 41664
@@ -9691,6 +9693,7 @@ checks:
     rules:
       - 'f:/etc/sudoers -> r:^\s*\t*Defaults\s*\t*logfile=\S+\.log'
       - 'd:/etc/sudoers.d -> \.* -> r:^\s*\t*Defaults\s*\t*logfile=\S+\.log'
+      - 'c:sudo --version -> r:sudo-rs'
 
   # 5.2.4 Ensure users must provide password for privilege escalation. (Automated)
   - id: 41665
