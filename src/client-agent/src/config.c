@@ -479,7 +479,6 @@ cJSON *getAgentConfig(void) {
 
     if (agt->profile) cJSON_AddStringToObject(agent_config,"config-profile",agt->profile);
     cJSON_AddNumberToObject(agent_config,"notify_time",agt->notify_time);
-    cJSON_AddNumberToObject(agent_config,"time-reconnect",agt->max_time_reconnect_try);
     if (agt->flags.auto_restart) cJSON_AddStringToObject(agent_config,"auto_restart","yes"); else cJSON_AddStringToObject(agent_config,"auto_restart","no");
     if (agt->flags.remote_conf) cJSON_AddStringToObject(agent_config,"remote_conf","yes"); else cJSON_AddStringToObject(agent_config,"remote_conf","no");
     if (agt->server) {
@@ -494,9 +493,6 @@ cJSON *getAgentConfig(void) {
 
             if (agt->server[i].scope_id)
                 cJSON_AddNumberToObject(server, "scope_id", agt->server[i].scope_id);
-
-            cJSON_AddNumberToObject(server, "max_retries", agt->server[i].max_retries);
-            cJSON_AddNumberToObject(server, "retry_interval", agt->server[i].retry_interval);
 
             cJSON_AddItemToArray(servers,server);
         }
