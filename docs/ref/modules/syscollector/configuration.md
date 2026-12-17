@@ -100,7 +100,7 @@ Collect open network ports.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Accepts an optional `all` attribute (`yes` or `no`, default `no`). With `no`, only TCP ports in the listening state are collected; with `yes`, every TCP port. UDP ports are always collected
+- **Note:** Accepts an optional `all` attribute (`yes` or `no`, default `no`). With `no`, only TCP ports in the listening state are collected; with `yes`, TCP ports in every state except `time_wait`, which only holds connections that already closed (for 60 s on Linux) and would be added and removed on every scan. UDP ports are always collected
 
 #### processes
 
