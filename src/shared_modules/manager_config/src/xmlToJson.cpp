@@ -66,21 +66,81 @@ namespace manager_config::detail
             return Error {"", "invalid XML: " + std::move(message)};
         }
 
-        /// pugixml tolerates two things strict XML forbids: an unescaped '&' that is not a valid reference
-        /// (left as-is by parse_escapes) and "--" inside a comment. Scan the raw text for both, skipping
-        /// CDATA sections, processing instructions and DOCTYPE (whose content legally carries them).
+        /// The characters XML 1.0 allows in a document (production Char): tab, line feed, carriage return and
+        /// everything from U+0020 on but the surrogates, U+FFFE and U+FFFF.
+        bool isXmlChar(unsigned long code)
+        {
+            return code == 0x9 || code == 0xA || code == 0xD || (code >= 0x20 && code <= 0xD7FF) ||
+                   (code >= 0xE000 && code <= 0xFFFD) || (code >= 0x10000 && code <= 0x10FFFF);
+        }
+
+        /// The offset of the '>' that closes the tag opened at `from`, quoted attribute values skipped.
+        std::size_t tagEnd(std::string_view t, std::size_t from)
+        {
+            char quote = '\0';
+            for (std::size_t j = from; j < t.size(); ++j)
+            {
+                if (quote != '\0')
+                {
+                    quote = (t[j] == quote) ? '\0' : quote;
+                }
+                else if (t[j] == '"' || t[j] == '\'')
+                {
+                    quote = t[j];
+                }
+                else if (t[j] == '>')
+                {
+                    return j;
+                }
+            }
+            return t.size();
+        }
+
+        /// pugixml tolerates what strict XML forbids: an unescaped '&' that is not a valid reference (left
+        /// as-is by parse_escapes), "--" inside a comment, a character or a character reference outside the
+        /// XML character set (a NUL silently ends the value it is in) and text outside the root element
+        /// (dropped). Scan the raw text for them, skipping the content of comments, CDATA sections,
+        /// processing instructions and DOCTYPE where it legally carries a '&' or a "--". Runs on a text
+        /// pugixml already accepted, so every tag is closed and balanced.
         std::optional<Error> scanRawText(std::string_view t)
         {
             static const std::regex ENTITY {R"(^&(amp|lt|gt|apos|quot|#[0-9]{1,7}|#x[0-9a-fA-F]{1,6});)"};
             const std::size_t n = t.size();
-            std::size_t i = 0;
+            for (std::size_t k = 0; k < n; ++k)
+            {
+                if (const auto byte = static_cast<unsigned char>(t[k]); byte < 0x20 && !isXmlChar(byte))
+                {
+                    return xmlError((byte == 0 ? std::string {"a NUL byte is not allowed; the file must be UTF-8 text"}
+                                               : "the control character " + std::to_string(byte) + " is not allowed") +
+                                    atLine(t, static_cast<std::ptrdiff_t>(k)));
+                }
+            }
+            // A UTF-8 byte order mark may precede the document.
+            std::size_t i = (t.compare(0, 3, "\xEF\xBB\xBF") == 0) ? 3 : 0;
+            std::size_t depth = 0;     // open elements at t[i]
+            std::size_t insideTag = 0; // offset of the '>' closing the tag t[i] is in, 0 outside a tag
             const auto startsWith = [&](const char* s)
             {
                 return t.compare(i, std::strlen(s), s) == 0;
             };
+            const auto strayText = [&](std::size_t at)
+            {
+                return xmlError("text outside the <wazuh_config> root element" +
+                                atLine(t, static_cast<std::ptrdiff_t>(at)));
+            };
             while (i < n)
             {
-                if (t[i] == '<')
+                if (insideTag != 0 && i >= insideTag)
+                {
+                    insideTag = 0;
+                    ++i;
+                    continue;
+                }
+                if (insideTag == 0 && depth == 0 && t[i] != '<' && std::isspace(static_cast<unsigned char>(t[i])) == 0)
+                {
+                    return strayText(i);
+                }
+                if (t[i] == '<' && insideTag == 0)
                 {
                     if (startsWith("<!--"))
                     {
@@ -99,6 +159,10 @@ namespace manager_config::detail
                     }
                     if (startsWith("<![CDATA["))
                     {
+                        if (depth == 0)
+                        {
+                            return strayText(i);
+                        }
                         const auto j = t.find("]]>", i + 9);
                         i = (j == std::string_view::npos) ? n : j + 3;
                         continue;
@@ -111,11 +175,26 @@ namespace manager_config::detail
                     }
                     if (startsWith("<!DOCTYPE"))
                     {
+                        // Ends at the first '>' outside the internal subset; a ']' or a '>' inside a quoted
+                        // literal, a comment or a processing instruction of the subset is content, not
+                        // structure, and so is a quote inside the last two. A construct left open is not
+                        // skipped: the scan goes on, so the rest of the file is still judged.
                         int bracket = 0;
                         std::size_t j = i;
                         for (; j < n; ++j)
                         {
-                            if (t[j] == '[')
+                            const bool comment = t.compare(j, 4, "<!--") == 0;
+                            if (comment || t.compare(j, 2, "<?") == 0)
+                            {
+                                const auto close = t.find(comment ? "-->" : "?>", j + (comment ? 4 : 2));
+                                j = (close == std::string_view::npos) ? j : close + (comment ? 2 : 1);
+                            }
+                            else if (t[j] == '"' || t[j] == '\'')
+                            {
+                                const auto close = t.find(t[j], j + 1);
+                                j = (close == std::string_view::npos) ? j : close;
+                            }
+                            else if (t[j] == '[')
                             {
                                 ++bracket;
                             }
@@ -131,6 +210,16 @@ namespace manager_config::detail
                         i = (j < n) ? j + 1 : n;
                         continue;
                     }
+                    // An element tag: its attribute values are scanned for references like any other text.
+                    insideTag = tagEnd(t, i + 1);
+                    if (t.compare(i, 2, "</") == 0)
+                    {
+                        depth -= (depth > 0) ? 1 : 0;
+                    }
+                    else if (insideTag >= n || t[insideTag - 1] != '/')
+                    {
+                        ++depth;
+                    }
                     ++i;
                     continue;
                 }
@@ -142,6 +231,15 @@ namespace manager_config::detail
                     {
                         return xmlError("raw '&' must be escaped as '&amp;'" +
                                         atLine(t, static_cast<std::ptrdiff_t>(i)));
+                    }
+                    if (const auto reference = match[1].str(); reference[0] == '#')
+                    {
+                        const bool hex = reference[1] == 'x';
+                        if (!isXmlChar(std::strtoul(reference.c_str() + (hex ? 2 : 1), nullptr, hex ? 16 : 10)))
+                        {
+                            return xmlError("the character reference '" + match[0].str() + "' is not an XML character" +
+                                            atLine(t, static_cast<std::ptrdiff_t>(i)));
+                        }
                     }
                     i += static_cast<std::size_t>(match[0].length());
                     continue;

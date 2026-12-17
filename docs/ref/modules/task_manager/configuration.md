@@ -20,9 +20,9 @@ upgrade path is an internal option.
 The `<task-manager>` block accepts the four queue options below and the two
 [agent-upgrade options](#xml-options). The four below are non-negative integers (seconds unless noted);
 a value of `0` — or omitting the option — makes the module fall back to its built-in default. The
-largest accepted value is `2147483647`: a larger one is logged as an error, the module keeps its
-default, and `wazuh-manager-control check` (and so `start`) refuses the configuration. They are read
-once, when `wazuh-manager-modulesd` starts.
+largest accepted value is `2147483647`: a larger one is refused by the validation of the file
+(`does not satisfy 'maximum'`), so by `wazuh-manager-conf validate`, an upload through the API and
+`wazuh-manager-control check` and `start` alike. They are read once, when `wazuh-manager-modulesd` starts.
 
 ### task_ttl
 
