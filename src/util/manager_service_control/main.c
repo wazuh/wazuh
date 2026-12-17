@@ -35,6 +35,8 @@
 #define REQUEST_UNIT "wazuh-manager-service-control@"
 #define STATUS_FD 3
 #define ACTIVE_WAIT_SECONDS 60
+/* TimeoutStartSec of wazuh-manager.service: the longest its start or reload can take. */
+#define START_WAIT_SECONDS 210
 
 typedef enum
 {
@@ -402,6 +404,16 @@ static request_step_t request_step(const char *action, service_state_t state, bo
     }
 }
 
+/*
+ * Seconds a request waits for the manager unit to settle. A reload in the request unit was already answered as
+ * accepted, and it waits for a unit that is starting or reloading: it gets as long as that job can take, so it
+ * is not dropped while the job is still running.
+ */
+static int wait_seconds(const char *action, bool request_unit)
+{
+    return request_unit && strcmp(action, "reload") == 0 ? START_WAIT_SECONDS : ACTIVE_WAIT_SECONDS;
+}
+
 static void become_root(void)
 {
     if (setgroups(0, NULL) != 0 || setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0) {
@@ -678,7 +690,8 @@ int main(int argc, char **argv)
 
     if (use_systemd) {
         const bool request_unit = in_request_unit();
-        for (int attempt = 0; attempt < ACTIVE_WAIT_SECONDS; ++attempt) {
+        const int wait_limit = wait_seconds(argv[1], request_unit);
+        for (int attempt = 0; attempt < wait_limit; ++attempt) {
             const service_state_t state = service_state(request_unit);
             const bool running = request_unit && state == SERVICE_INACTIVE && manager_running(home_path, allowed_uid);
             switch (request_step(argv[1], state, request_unit, running)) {

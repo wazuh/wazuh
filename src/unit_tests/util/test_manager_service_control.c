@@ -408,6 +408,17 @@ static void test_manager_running_finds_a_python_daemon(void **state)
     remove_home(home);
 }
 
+/* A reload in the request unit outwaits a start of the manager unit; every other request keeps the short wait. */
+static void test_reload_in_request_unit_waits_as_long_as_a_start(void **state)
+{
+    (void)state;
+    assert_int_equal(wait_seconds("reload", true), START_WAIT_SECONDS);
+    assert_int_equal(wait_seconds("reload", false), ACTIVE_WAIT_SECONDS);
+    assert_int_equal(wait_seconds("restart", true), ACTIVE_WAIT_SECONDS);
+    assert_int_equal(wait_seconds("restart", false), ACTIVE_WAIT_SECONDS);
+    assert_true(START_WAIT_SECONDS > ACTIVE_WAIT_SECONDS);
+}
+
 /* After the check: an active unit (no home to look at) goes on, a manager stopped by hand meanwhile does not. */
 static void test_still_running_after_the_check(void **state)
 {
@@ -490,6 +501,7 @@ int main(void)
         cmocka_unit_test(test_manager_running_ignores_garbage_and_other_files),
         cmocka_unit_test(test_manager_running_finds_a_daemon_of_the_service_account),
         cmocka_unit_test(test_manager_running_finds_a_python_daemon),
+        cmocka_unit_test(test_reload_in_request_unit_waits_as_long_as_a_start),
         cmocka_unit_test(test_still_running_after_the_check),
         cmocka_unit_test(test_install_paths_are_derived_independently),
         cmocka_unit_test(test_check_verdict_requires_a_clean_exit),

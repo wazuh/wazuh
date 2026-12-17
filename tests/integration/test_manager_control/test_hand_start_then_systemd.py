@@ -66,7 +66,7 @@ REMOTED = 'wazuh-manager-remoted'
 PIDFILE = re.compile(r'^(wazuh-manager-[a-z]+)-(\d+)\.pid$')
 START_TIMEOUT_SECONDS = 210
 # The request unit's own budget (TimeoutStartSec of wazuh-manager-service-control@.service).
-REQUEST_TIMEOUT_SECONDS = 420
+REQUEST_TIMEOUT_SECONDS = 480
 REQUEST_DIR = Path(WAZUH_PATH, 'var', 'service-control')
 
 

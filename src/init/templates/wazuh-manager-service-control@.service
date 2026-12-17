@@ -11,9 +11,10 @@ ExecStartPre=-/bin/rm -rf WAZUH_HOME_TMP/var/service-control/%i
 ExecStart=/usr/bin/env WAZUH_HOME_TMP/bin/wazuh-manager-service-control %i
 # Started through env, which would otherwise name the journal entries.
 SyslogIdentifier=wazuh-manager-service-control
-# The check (testconfig; it takes no lock), a wait of up to 60 s for the manager to settle, then the
-# stop (45 s, twice) and the start (210 s).
-TimeoutStartSec=420
+# The check (testconfig; it takes no lock), then the longer of the two actions. A reload waits for a
+# manager that is starting or reloading (up to that job's 210 s) and then reloads it (210 s). A restart
+# waits up to 60 s for one that is stopping, then the stop (45 s, twice) and the start (210 s).
+TimeoutStartSec=480
 
 # The sandbox of wazuh-manager.service (see its comments): the check runs as root on input the service
 # account writes (wazuh-manager.conf), and the helper did run under these limits when it was set-user-ID.

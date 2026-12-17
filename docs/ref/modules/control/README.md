@@ -149,7 +149,7 @@ modulesd and becomes `root` before running:
 | Action | systemd is PID 1 | No systemd |
 |--------|------------------|------------|
 | `restart` | `bin/wazuh-manager-control check`, then `/usr/bin/systemctl restart wazuh-manager.service`; in `wazuh-manager-service-control@restart.service` it first looks at the unit's state: it waits out a unit that is stopping, and ignores the request when the unit is not active and no manager daemon runs ([below](#restart-and-reload-under-systemd)) | `bin/wazuh-manager-control restart` (it runs the same checks before stopping anything) |
-| `reload` | polls `systemctl is-active wazuh-manager.service` once a second, up to 60 times: `active` → `bin/wazuh-manager-control check`, then `systemctl reload wazuh-manager.service`; `inactive` or `failed` → `bin/wazuh-manager-control reload`, or, when it runs in `wazuh-manager-service-control@reload.service`, `systemctl start wazuh-manager.service` after the check if a manager daemon runs and nothing otherwise ([below](#restart-and-reload-under-systemd)); any other state, or a failed query → wait | `bin/wazuh-manager-control reload` (it runs the same checks before stopping anything) |
+| `reload` | polls `systemctl is-active wazuh-manager.service` once a second, up to 60 times (210 in `wazuh-manager-service-control@reload.service`): `active` → `bin/wazuh-manager-control check`, then `systemctl reload wazuh-manager.service`; `inactive` or `failed` → `bin/wazuh-manager-control reload`, or, when it runs in `wazuh-manager-service-control@reload.service`, `systemctl start wazuh-manager.service` after the check if a manager daemon runs and nothing otherwise ([below](#restart-and-reload-under-systemd)); any other state, or a failed query → wait | `bin/wazuh-manager-control reload` (it runs the same checks before stopping anything) |
 
 The unit's `ExecStop` stops every daemon before its `ExecStart` checks anything, so before handing a
 restart or reload to systemd the helper runs [`wazuh-manager-control check`](../../architecture.md#wazuh-manager-control)
@@ -181,7 +181,7 @@ exception is a host without systemd where the API runs the helper itself (module
 4 seconds after acceptance, a refusal in that time comes back as error `1904`, and a later one is logged in
 `logs/api.log` (`The manager restart run by wazuh-manager-service-control failed (exit code 1): …`). Any
 other failure after acceptance (for example `cannot determine a safe manager service state` when the unit
-never settles during the 60 seconds) leaves no trace in `logs/wazuh-manager.log`; check
+never settles during the wait) leaves no trace in `logs/wazuh-manager.log`; check
 `systemctl status wazuh-manager` or `wazuh-manager-control status`. A daemon that passes the check but then
 does not start (an engine that dies on an out-of-range internal option, for example) fails the start, and the
 start stops every daemon it had already launched: a failed restart leaves the manager stopped, a failed reload
@@ -235,10 +235,11 @@ which systemd kills when the oneshot ends. What it does depends on the state of 
 | `inactive` or `failed` | yes | check, `systemctl restart` | check, `systemctl start` |
 | `inactive` or `failed` | no | ignored | ignored |
 
-A wait looks at the state again once a second, for up to 60 s; a unit still in that state after that makes the
-helper fail (`cannot determine a safe manager service state`, in the oneshot's journal) and the request is
-dropped. A restart does not wait for a unit that is starting or reloading, because a start can take longer than
-that and systemd restarts the unit from either state. It does wait for a unit that is stopping: the stop ends
+A wait looks at the state again once a second, for up to 60 s for a restart and 210 s for a reload, which is
+the longest a start or reload of the unit can take (its `TimeoutStartSec`); a unit still in that state after
+that makes the helper fail (`cannot determine a safe manager service state`, in the oneshot's journal) and the
+request is dropped. A restart does not wait for a unit that is starting or reloading, because systemd restarts
+the unit from either state. It does wait for a unit that is stopping: the stop ends
 with the unit `inactive` and no daemon running, and the request is then ignored instead of undoing the stop.
 
 A manager daemon runs when a `var/run/<daemon>-<pid>.pid` of a manager daemon holds the pid of a live process
