@@ -6,6 +6,7 @@
 
 import argparse
 import logging
+import re
 import warnings
 from asyncio import run
 from os.path import abspath, basename, dirname, isfile, join
@@ -49,7 +50,35 @@ except Exception as e:
     exit(1)
 
 
+_WAZUH_VERSION_RE = re.compile(r'^(?:wazuh |)v?\d+\.\d+\.\d+$', re.IGNORECASE | re.ASCII)
+
+
 # Functions
+def validate_version(value: str) -> str:
+    """Validate that a -v/--version argument matches the API wazuh_version format.
+
+    Parameters
+    ----------
+    value : str
+        Version string passed to -v/--version.
+
+    Returns
+    -------
+    str
+        The validated version string.
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        If the version does not match ``[wazuh ][v]X.Y.Z``.
+    """
+    if not _WAZUH_VERSION_RE.match(value):
+        raise argparse.ArgumentTypeError(
+            f"invalid version '{value}': must match the '[wazuh ][v]X.Y.Z' format (e.g. '5.0.0' or 'v5.0.0')"
+        )
+    return value
+
+
 def signal_handler(n_signal, frame):
     print("")
     exit(1)
@@ -69,7 +98,8 @@ def get_script_arguments() -> argparse.Namespace:
                         help="Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise "
                              "packages.wazuh.com/production/<major>.x/wpk/ for the target version, "
                              "packages.wazuh.com/4.x/wpk/ for a 4.x target]")
-    parser.add_argument("-v", "--version", type=str, help="Version to upgrade. [Default: the manager's version]")
+    parser.add_argument("-v", "--version", type=validate_version,
+                        help="Version to upgrade. [Default: the manager's version]")
     parser.add_argument("-F", "--force", action="store_true",
                         help="Forces the agents to upgrade, ignoring version validations.")
     parser.add_argument("-s", "--silent", action="store_true", help="Do not show output.")
@@ -86,7 +116,8 @@ def get_script_arguments() -> argparse.Namespace:
     parser.add_argument("--http", action="store_true",
                         help="Uses http protocol instead of https. Accepted only when the manager's configured WPK "
                              "repository is already an http:// URL.")
-    parser.add_argument("--package_type", type=str, help="Use rpm or deb packages for linux platforms.")
+    parser.add_argument("--package_type", type=str, choices=['rpm', 'deb'],
+                        help="Use rpm or deb packages for linux platforms.")
 
     return parser
 

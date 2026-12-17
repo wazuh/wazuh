@@ -40,7 +40,8 @@ def test_get_script_arguments(mock_ArgumentParser):
              help='Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise '
                   'packages.wazuh.com/production/<major>.x/wpk/ for the target version, '
                   'packages.wazuh.com/4.x/wpk/ for a 4.x target]'),
-        call('-v', '--version', type=str, help="Version to upgrade. [Default: the manager's version]"),
+        call('-v', '--version', type=agent_upgrade.validate_version,
+             help="Version to upgrade. [Default: the manager's version]"),
         call('-F', '--force', action='store_true', help='Forces the agents to upgrade, ignoring version validations.'),
         call('-s', '--silent', action='store_true', help='Do not show output.'),
         call('-l', '--list_outdated', action='store_true', help='Generates a list with all outdated agents.'),
@@ -54,8 +55,51 @@ def test_get_script_arguments(mock_ArgumentParser):
                                                'for Windows agents, upgrade.sh otherwise]'),
         call('--http', action='store_true',
              help="Uses http protocol instead of https. Accepted only when the manager's configured WPK "
-                  "repository is already an http:// URL.")
+                  "repository is already an http:// URL."),
+        call('--package_type', type=str, choices=['rpm', 'deb'],
+             help='Use rpm or deb packages for linux platforms.')
     ])
+
+
+@pytest.mark.parametrize('version', ['5.0.0', 'v5.0.0', 'wazuh 5.0.0', 'wazuh v5.0.0', 'WAZUH V5.1.0'])
+def test_get_script_arguments_valid_version(version):
+    """Valid -v/--version formats accepted by the API are accepted by the CLI."""
+    parser = agent_upgrade.get_script_arguments()
+    parsed = parser.parse_args(['-a', '001', '-v', version])
+    assert parsed.version == version
+
+
+@pytest.mark.parametrize('version', ['5.0', '5.0.0-rc3', 'garbage', '', '5.0.\u0660'])
+def test_get_script_arguments_invalid_version(capfd, version):
+    """Invalid -v/--version values fail at argument parsing without reaching the framework."""
+    parser = agent_upgrade.get_script_arguments()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(['-a', '001', '-v', version])
+    assert exc_info.value.code == 2
+    err = capfd.readouterr().err
+    assert '--version' in err
+    assert 'Traceback' not in err
+
+
+@pytest.mark.parametrize('package_type', ['rpm', 'deb'])
+def test_get_script_arguments_valid_package_type(package_type):
+    """Valid --package_type choices are accepted by the CLI."""
+    parser = agent_upgrade.get_script_arguments()
+    parsed = parser.parse_args(['-a', '001', '--package_type', package_type])
+    assert parsed.package_type == package_type
+
+
+@pytest.mark.parametrize('package_type', ['exe', 'apk', 'RPM'])
+def test_get_script_arguments_invalid_package_type(capfd, package_type):
+    """Unsupported --package_type values fail at argument parsing with a choice error."""
+    parser = agent_upgrade.get_script_arguments()
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(['-a', '001', '--package_type', package_type])
+    assert exc_info.value.code == 2
+    err = capfd.readouterr().err
+    assert '--package_type' in err
+    assert 'invalid choice' in err
+    assert 'Traceback' not in err
 
 
 @pytest.mark.parametrize('api_response, total_affected_items', [
