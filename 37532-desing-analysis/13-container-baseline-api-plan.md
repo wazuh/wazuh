@@ -26,9 +26,8 @@ C-API test target and inventing one was outside this plan. They were verified ad
 → `-1`, null and empty container id → `0`, unreachable socket → `-1` end to end through
 `DiscoverContainers()`. Worth a target if the C surface grows further.
 
-**Not measured yet:** the `/proc` sweep cost in §13.6. `ResolvePidsForContainer()` shipped as planned
-because it is correct and already tested; whether it needs the `cgroup.procs` optimisation is still
-an open question that only a re-walk storm on a real node will answer.
+**Measured since:** the `/proc` sweep cost in §13.6. It is small enough that the `cgroup.procs`
+optimisation was turned down; the numbers and the reasons are at the end of §13.6.
 
 ## 13.1 What the consumer needs, and what exists
 
@@ -174,6 +173,29 @@ directly in one file read — but it needs the cgroup *path*, and the consumer h
 Recommendation: ship `ResolvePidsForContainer()` first because it is correct and already tested, and
 **measure it** before optimising; note that `cgroup.procs` is the known answer if the measurement says
 it matters.
+
+**Measured, and turned down.** On a 7.0 host with 354 processes, `PidIndex::Build()` (built `-O2`)
+takes 1.19 ms, against 0.82 ms for a bare C loop reading every `/proc/<pid>/cgroup`; one container's
+`cgroup.procs` (9 processes) reads in 3.9 µs. The sweep grows by about 3.4 µs per host process, so
+roughly 10 ms on a 3,000-process node. The `cgroup.procs` read was designed in full and dropped,
+because it cannot return the same set as the sweep and costs more than it saves:
+
+- A zombie is listed in its cgroup through `/proc/<pid>/cgroup`, so the sweep attributes it and the
+  process scanner reports it (state `Z`, as the host table does), but it is absent from
+  `cgroup.procs`. The two methods agree only if container tables stop reporting zombies, or if
+  zombies are found another way (each process's children list).
+- The directory is not available. container_instances builds it and does not publish it; deriving
+  it in the scanner needs the selected `/proc/<pid>/cgroup` line's mount directory (the v1
+  controller list, or `unified` on a hybrid host), which `SelectCgroupPathFromProcCgroup` does not
+  return.
+- The read must recurse, because a container whose pid 1 is an init system keeps its processes in
+  child cgroups, and prune children named like a container id exactly as
+  `ExtractContainerIdFromCgroupPath` would, or nested containers' pids land in the outer one.
+- Ports need every container's pids to find pods that share a network namespace
+  (`SharedNetnsContainers`), so any refresh that reads ports keeps the sweep. That includes a
+  container's first walk, lifecycle refreshes and rescans, which read every table.
+
+Revisit only if a large node shows the sweep mattering; the zombie question has to be settled first.
 
 ## 13.7 What this deliberately does not do
 

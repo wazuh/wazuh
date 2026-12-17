@@ -228,10 +228,19 @@ class EXPORTED Syscollector final
         /// without waiting for any holder.
         void noteContainerChanged(const std::string& containerId);
 
-        /// A listening socket opened or closed inside a container. Its ports are
-        /// handed over once the file wait ends, so a service opening several
-        /// listeners, or restarting, is one walk.
-        void noteContainerListenerChange(const std::string& containerId);
+        /// These tables (CB_CLASS_*) of a container changed, or their events
+        /// were lost. Its processes are handed over as for a process change;
+        /// any other table once the file wait ends, so a service opening
+        /// several listeners, or restarting, is one walk.
+        void noteContainerTablesChanged(const std::string& containerId, unsigned classes);
+
+        /// A process inside a container started (RT_PROCESS_FORK), replaced its
+        /// program (RT_PROCESS_EXEC) or exited (RT_PROCESS_EXIT), `ageNs` after
+        /// it started. One that has run for the settle time, or a young one
+        /// still running when it reaches it, hands the container's processes
+        /// over; others are forgotten. Never waits on a scan.
+        void noteContainerProcessEvent(const std::string& containerId, unsigned kind, int pid, std::uint64_t ageNs,
+                                       const std::string& comm);
 
         /// Which containers may report. Marks for any other container are
         /// dropped instead of refreshed. Until called, every container counts.
@@ -459,9 +468,12 @@ class EXPORTED Syscollector final
         /// Hands the containers that are due to the scan thread.
         void freshnessTick();
         /// Runs freshnessTick() every m_freshnessBusyTick while a lock has
-        /// holders, otherwise when the earliest file wait ends and on each
-        /// event or change mark, until m_stopping.
+        /// holders, otherwise when the earliest wait ends and on each event or
+        /// change mark that is due sooner, until m_stopping.
         void freshnessLoop();
+        /// Whether something due at `due` is due before the control thread
+        /// wakes. Under m_freshnessMutex.
+        bool wakesFreshness(const std::optional<LockHolders::Clock::time_point>& due) const;
         void syncLoop(std::unique_lock<std::mutex>& scan_lock);
         bool pause();
         void resume();
@@ -1054,6 +1066,9 @@ class EXPORTED Syscollector final
         LockHolders                                                              m_lockHolders;
         std::optional<std::set<std::string>>                                     m_freshnessAdmission;
         bool                                                                     m_freshnessWake;
+        // When the control thread wakes on its own; unset while it runs a tick
+        // or waits only for a wake-up.
+        std::optional<LockHolders::Clock::time_point>                            m_freshnessSleepUntil;
         LockHolders::Clock::duration                                             m_freshnessBusyTick;
         LockHolders::Clock::duration                                             m_freshnessFileWait;
         // Reads a process's start time from /proc; unit tests replace it.

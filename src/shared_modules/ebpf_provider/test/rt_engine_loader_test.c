@@ -85,8 +85,12 @@ static struct fake_program g_programs[] = {
     {"kprobe/inet6_bind", "bind6", 0},
     {"kretprobe/inet6_bind", "bind6_ret", 0},
     {"kprobe/udp_lib_unhash", "udp_unhash", 0},
+    {"raw_tracepoint/sched_process_exec", "process_exec", 0},
+    {"raw_tracepoint/sched_process_exit", "process_exit", 0},
+    {"raw_tracepoint/sched_process_fork", "process_fork", 0},
 };
 #define FIRST_SOCKET_PROGRAM 15
+#define FIRST_PROCESS_PROGRAM 23
 
 struct fake_map { const char* name; int autocreate; unsigned int max_entries; };
 static struct fake_map g_maps[] = {
@@ -126,8 +130,10 @@ static struct bpf_program* fake_next(const struct bpf_object* obj, struct bpf_pr
 {
     (void)obj;
     struct fake_program* next = prev ? (struct fake_program*)prev + 1 : g_programs;
-    /* Ladder 11: an object built before the socket programs existed. */
+    /* Ladder 11: an object built before the socket programs existed; 14:
+     * before the process programs existed. */
     if (g_ladder == 11 && next >= g_programs + FIRST_SOCKET_PROGRAM) return NULL;
+    if (g_ladder == 14 && next >= g_programs + FIRST_PROCESS_PROGRAM) return NULL;
     return next < g_programs + sizeof(g_programs) / sizeof(*g_programs) ? (struct bpf_program*)next : NULL;
 }
 static const char* fake_section(const struct bpf_program* prog) { return ((const struct fake_program*)prog)->sec; }
@@ -144,7 +150,7 @@ static int fake_load(struct bpf_object* obj)
         RT_FILE_OPEN_BIT, RT_FILE_OPEN_BIT, RT_FILE_UNLINK_BIT, RT_FILE_UNLINK_BIT, RT_FILE_RENAME_BIT, RT_FILE_RENAME_BIT, 0,
         RT_FILE_RENAME_BIT, RT_FILE_RENAME_BIT, RT_FILE_RENAME_BIT, RT_SOCKET_LISTEN_BIT, RT_SOCKET_LISTEN_BIT,
         RT_SOCKET_LISTEN_BIT, RT_SOCKET_LISTEN_BIT, RT_SOCKET_LISTEN_BIT, RT_SOCKET_LISTEN_BIT, RT_SOCKET_LISTEN_BIT,
-        RT_SOCKET_LISTEN_BIT};
+        RT_SOCKET_LISTEN_BIT, RT_PROCESS_BIT, RT_PROCESS_BIT, RT_PROCESS_BIT};
     for (unsigned int i = 0; i < sizeof(g_programs) / sizeof(*g_programs); ++i)
     {
         int expected = (bits[i] & g_mask) != 0;
@@ -153,6 +159,7 @@ static int fake_load(struct bpf_object* obj)
             expected &= !kprobe && ((i % 2 == 0) == walk);
         else if (i == 1 || i == 3 || i == 4 || i == 12) expected &= kprobe;
         if (g_ladder == 11 && i >= FIRST_SOCKET_PROGRAM) expected = 0;
+        if (g_ladder == 14 && i >= FIRST_PROCESS_PROGRAM) expected = 0;
         CHECK(g_programs[i].enabled == expected, "rung %d program %s selection", g_rung, g_programs[i].name);
     }
     g_attach_count = 0;
@@ -179,19 +186,23 @@ static void* g_sample_ctx;
 static struct ring_buffer* fake_rb(int fd, ring_buffer_sample_fn cb, void* ctx, const struct ring_buffer_opts* opts)
 { (void)fd; (void)opts; g_sample = cb; g_sample_ctx = ctx; return (struct ring_buffer*)1; }
 
-/* Hands the handle one record of each kind, then four it must refuse. */
+/* Hands the handle one record of each kind, then five it must refuse. */
 static int fake_poll(struct ring_buffer* rb, int timeout_ms)
 {
     (void)rb;
     (void)timeout_ms;
     static struct rt_file_event file;
     struct rt_socket_event sock;
+    struct rt_process_event proc;
     memset(&file, 0, sizeof(file));
     memset(&sock, 0, sizeof(sock));
+    memset(&proc, 0, sizeof(proc));
     file.abi_major = RT_ABI_MAJOR;
     file.event_type = RT_EV_FILE_OPEN;
     sock.abi_major = RT_ABI_MAJOR;
     sock.event_type = RT_EV_SOCKET_LISTEN;
+    proc.abi_major = RT_ABI_MAJOR;
+    proc.event_type = RT_EV_PROCESS;
     struct rt_socket_event unknown = sock;
     unknown.event_type = 99;
     struct rt_socket_event stale = sock;
@@ -199,11 +210,13 @@ static int fake_poll(struct ring_buffer* rb, int timeout_ms)
 
     g_sample(g_sample_ctx, &file, sizeof(file));
     g_sample(g_sample_ctx, &sock, sizeof(sock));
+    g_sample(g_sample_ctx, &proc, sizeof(proc));
     g_sample(g_sample_ctx, &sock, sizeof(sock) - 1);
+    g_sample(g_sample_ctx, &proc, sizeof(proc) - 1);
     g_sample(g_sample_ctx, &unknown, sizeof(unknown));
     g_sample(g_sample_ctx, &stale, sizeof(stale));
     g_sample(g_sample_ctx, &sock, 2);
-    return 6;
+    return 8;
 }
 static void fake_free(struct ring_buffer* rb) { (void)rb; CHECK(g_live == 0, "ring freed with live links"); }
 static int fake_probe(int type, const void* opts) { (void)type; (void)opts; return 1; }
@@ -412,12 +425,21 @@ static int ladder_scenario(int ladder, unsigned int mask)
     return g_failures != 0;
 }
 
-struct sink_counts { int file; int socket; };
-static void count_file(const struct rt_file_event* ev, void* user) { (void)ev; ++((struct sink_counts*)user)->file; }
+struct sink_counts { int file; int socket; int process; };
+static void count_file(const struct rt_file_event* ev, void* user)
+{
+    CHECK(ev->event_type == RT_EV_FILE_OPEN, "file sink got type %u", ev->event_type);
+    ++((struct sink_counts*)user)->file;
+}
 static void count_socket(const struct rt_socket_event* ev, void* user)
 {
     CHECK(ev->event_type == RT_EV_SOCKET_LISTEN, "socket sink got type %u", ev->event_type);
     ++((struct sink_counts*)user)->socket;
+}
+static void count_process(const struct rt_process_event* ev, void* user)
+{
+    CHECK(ev->event_type == RT_EV_PROCESS, "process sink got type %u", ev->event_type);
+    ++((struct sink_counts*)user)->process;
 }
 
 /* A socket-only handle. 10: as shipped; 11: an object with no socket programs;
@@ -450,19 +472,63 @@ static int socket_scenario(int ladder)
 
     if (ladder == 10)
     {
-        struct sink_counts n = {0, 0};
-        const struct rt_sinks both = {count_file, count_socket};
-        const struct rt_sinks file_only = {count_file, NULL};
-        CHECK(rt_poll_events(handle, &both, &n, 0) == 6, "rt_poll_events return");
+        struct sink_counts n = {0, 0, 0};
+        const struct rt_sinks both = {count_file, count_socket, NULL};
+        const struct rt_sinks file_only = {count_file, NULL, NULL};
+        CHECK(rt_poll_events(handle, &both, &n, 0) == 8, "rt_poll_events return");
         CHECK(n.file == 1 && n.socket == 1, "dispatch: %d file, %d socket record(s)", n.file, n.socket);
-        CHECK(g_all_errors == 1, "four refused records must log exactly once, got %d", (int)g_all_errors);
+        CHECK(g_all_errors == 1, "five refused records must log exactly once, got %d", (int)g_all_errors);
         rt_poll_events(handle, &file_only, &n, 0);
         rt_poll(handle, count_file, &n, 0);
         rt_poll_events(handle, NULL, &n, 0);
-        CHECK(n.file == 3 && n.socket == 1, "sinkless records: %d file, %d socket record(s)", n.file, n.socket);
+        CHECK(n.file == 3 && n.socket == 1 && n.process == 0, "sinkless records: %d file, %d socket, %d process "
+              "record(s)", n.file, n.socket, n.process);
     }
     rt_close(handle);
     CHECK(g_live == 0 && g_obj_closed == g_rung, "socket ladder %d: cleanup leaked", ladder);
+    return g_failures != 0;
+}
+
+/* A process-only handle. 13: as shipped; 14: an object with no process
+ * programs. */
+static int process_scenario(int ladder)
+{
+    g_ladder = ladder;
+    g_mask = RT_PROCESS_BIT;
+    g_release = 1;
+    struct rt_filter filter = {0};
+    filter.type_mask = RT_PROCESS_BIT;
+    filter.log = capture_log;
+    rt_handle_t handle = rt_open(&filter);
+    CHECK((handle != NULL) == (ladder == 13), "process ladder %d: open %s", ladder,
+          handle ? "succeeded" : "failed");
+    CHECK(g_rung == 1, "process ladder %d: a process-only handle tried %d rungs", ladder, g_rung);
+    CHECK(g_all_errors == (ladder == 14 ? 1 : 0), "process ladder %d logged %d ERROR line(s)", ladder,
+          (int)g_all_errors);
+
+    const long page = sysconf(_SC_PAGESIZE);
+    const unsigned int ring = page > 65536 ? (unsigned int)page : 65536;
+    for (unsigned int i = 0; i < sizeof(g_file_maps) / sizeof(*g_file_maps); ++i)
+        CHECK(!map_named(g_file_maps[i])->autocreate, "process ladder %d: created file map %s", ladder,
+              g_file_maps[i]);
+    CHECK(!map_named("socket_call_map")->autocreate, "process ladder %d: created the socket map", ladder);
+    CHECK(map_named("cgroup_allow_map")->autocreate, "process ladder %d: left out the allowlist", ladder);
+    CHECK(map_named("cgroup_drops_map")->autocreate, "process ladder %d: left out the drop map", ladder);
+    CHECK(map_named("rb")->max_entries == ring, "process ladder %d: ring %u", ladder, map_named("rb")->max_entries);
+
+    if (ladder == 13)
+    {
+        struct sink_counts n = {0, 0, 0};
+        const struct rt_sinks all = {count_file, count_socket, count_process};
+        const struct rt_sinks file_only = {count_file, NULL, NULL};
+        CHECK(rt_poll_events(handle, &all, &n, 0) == 8, "rt_poll_events return");
+        CHECK(n.file == 1 && n.socket == 1 && n.process == 1, "dispatch: %d file, %d socket, %d process record(s)",
+              n.file, n.socket, n.process);
+        rt_poll_events(handle, &file_only, &n, 0);
+        CHECK(n.file == 2 && n.process == 1, "a process record reached the file sink: %d file record(s)", n.file);
+    }
+    rt_close(handle);
+    CHECK(g_live == 0 && g_obj_closed == g_rung, "process ladder %d: cleanup leaked", ladder);
     return g_failures != 0;
 }
 
@@ -514,6 +580,19 @@ int main(void)
         int status = 0;
         CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
               "socket ladder %d failed (status %d)", ladder, status);
+    }
+    for (int ladder = 13; ladder <= 14; ++ladder)
+    {
+        fflush(stdout);
+        const pid_t child = fork();
+        if (child == 0)
+        {
+            alarm(15);
+            exit(process_scenario(ladder));
+        }
+        int status = 0;
+        CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "process ladder %d failed (status %d)", ladder, status);
     }
     puts(g_failures ? "loader checks FAILED" : "all loader checks passed");
     return g_failures != 0;

@@ -27,6 +27,7 @@
 // body, and Windows has none of these headers. Same guard, same reason, as the
 // notification include in syscollectorImp.cpp.
 #include "container_baseline.h"
+#include "rt_event_contract.h"
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -10146,8 +10147,8 @@ TEST_F(SyscollectorImpTest, AListenerChangeIsRequestedOnceItsWaitEnds)
                 true, 0);
     static_cast<void>(module.takeRefreshPending());
 
-    module.noteContainerListenerChange("abc");
-    module.noteContainerListenerChange("abc");
+    module.noteContainerTablesChanged("abc", CB_CLASS_PORTS);
+    module.noteContainerTablesChanged("abc", CB_CLASS_PORTS);
     module.freshnessTick();
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "a service often opens several listeners";
 
@@ -10159,13 +10160,117 @@ TEST_F(SyscollectorImpTest, AListenerChangeIsRequestedOnceItsWaitEnds)
 
     // A listener change joins a file change already waiting.
     module.noteContainerFileEvent("def", "/etc/passwd", 10, LATE_EVENT_NS);
-    module.noteContainerListenerChange("def");
+    module.noteContainerTablesChanged("def", CB_CLASS_PORTS);
     std::this_thread::sleep_for(std::chrono::milliseconds{150});
     module.freshnessTick();
     EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_ACCOUNTS | CB_CLASS_PORTS}}));
 
     module.destroy();
     module.m_freshnessFileWait = std::chrono::seconds{2};
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
+TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
+{
+#if defined(__linux__)
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.m_freshnessFileWait = std::chrono::milliseconds{50};
+    // Processes only: enough for container freshness.
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, false, false, false, true, false, false, false, false, false, false,
+                true, 0);
+    module.m_lockHolders.setProcessTimes(std::chrono::milliseconds{100}, std::chrono::milliseconds{400});
+    static_cast<void>(module.takeRefreshPending());
+
+    constexpr std::uint64_t YOUNG_NS {50000000ULL};
+    constexpr std::uint64_t SETTLED_NS {10000000000ULL};
+
+    // A health check.
+    module.noteContainerProcessEvent("abc", RT_PROCESS_EXEC, 10, YOUNG_NS, "sh");
+    module.noteContainerProcessEvent("abc", RT_PROCESS_EXIT, 10, YOUNG_NS + 1, "sh");
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "it never was a row";
+
+    // A worker that keeps running.
+    module.noteContainerProcessEvent("abc", RT_PROCESS_FORK, 20, 0, "worker");
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty());
+    std::this_thread::sleep_for(std::chrono::milliseconds{150});
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "settled; the wait has not ended";
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PROCESSES}}));
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "once";
+
+    // A long-running process exiting, then another within the gap.
+    module.noteContainerProcessEvent("def", RT_PROCESS_EXIT, 30, SETTLED_NS, "nginx");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_PROCESSES}}));
+    module.noteContainerProcessEvent("def", RT_PROCESS_EXIT, 31, SETTLED_NS, "nginx");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty()) << "held until the gap ends";
+    std::this_thread::sleep_for(std::chrono::milliseconds{400});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_PROCESSES}}));
+
+    // Lost process records.
+    module.noteContainerTablesChanged("abc", CB_CLASS_PROCESSES);
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.freshnessTick();
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PROCESSES}}));
+
+    // A container that may not report.
+    module.setFreshnessAdmission({"abc"});
+    module.noteContainerProcessEvent("ghi", RT_PROCESS_EXIT, 40, SETTLED_NS, "nginx");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.freshnessTick();
+    EXPECT_TRUE(module.takeRefreshPending().empty());
+
+    module.destroy();
+    module.m_freshnessFileWait = std::chrono::seconds{2};
+#else
+    GTEST_SKIP() << "Container freshness is Linux-only";
+#endif
+}
+
+TEST_F(SyscollectorImpTest, AProcessRecordWakesTheFreshnessThreadOnlyWhenDueSooner)
+{
+#if defined(__linux__)
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, false, false, false, true, false, false, false, false, false, false,
+                true, 0);
+
+    constexpr std::uint64_t SETTLED_NS {10000000000ULL};
+    module.m_freshnessSleepUntil = LockHolders::Clock::now() + std::chrono::seconds{3};
+
+    module.noteContainerProcessEvent("abc", RT_PROCESS_FORK, 10, 0, "worker");
+    EXPECT_FALSE(module.m_freshnessWake) << "due at 5 s, after the thread wakes anyway";
+
+    module.noteContainerProcessEvent("abc", RT_PROCESS_EXIT, 11, SETTLED_NS, "nginx");
+    EXPECT_TRUE(module.m_freshnessWake) << "due at 2 s";
+
+    module.m_freshnessWake = false;
+    module.noteContainerProcessEvent("abc", RT_PROCESS_EXIT, 12, SETTLED_NS, "nginx");
+    module.noteContainerProcessEvent("abc", RT_PROCESS_EXIT, 10, 1000, "worker");
+    EXPECT_FALSE(module.m_freshnessWake) << "already due, and an exit that only removes a process";
+
+    module.m_freshnessSleepUntil.reset();
+    module.noteContainerProcessEvent("def", RT_PROCESS_FORK, 20, 0, "worker");
+    EXPECT_TRUE(module.m_freshnessWake) << "the thread sleeps until woken";
+
+    module.destroy();
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif

@@ -54,6 +54,31 @@ namespace
         unsigned short flags {0};
     };
 
+    struct FakeProcessEvent
+    {
+        unsigned long long cgroupId;
+        unsigned char kind;
+        unsigned int pid;
+        unsigned long long ageNs;
+        unsigned short flags {0};
+    };
+
+    /// What the process callback was given.
+    struct ProcessCall
+    {
+        std::string containerId;
+        unsigned kind;
+        int pid;
+        std::uint64_t ageNs;
+        std::string comm;
+
+        bool operator==(const ProcessCall& other) const
+        {
+            return containerId == other.containerId && kind == other.kind && pid == other.pid &&
+                   ageNs == other.ageNs && comm == other.comm;
+        }
+    };
+
     // The engine's state. Plain functions read it, because the engine seam is
     // a table of function pointers.
     struct FakeEngineState
@@ -97,6 +122,10 @@ namespace
         std::deque<std::vector<std::pair<unsigned long long, unsigned int>>> drops;
         // What each drain of a listener handle reports lost.
         std::deque<std::vector<std::pair<unsigned long long, unsigned int>>> listenerDrops;
+        // What each poll of a process handle delivers.
+        std::deque<std::vector<FakeProcessEvent>> processEvents;
+        // What each drain of a process handle reports lost.
+        std::deque<std::vector<std::pair<unsigned long long, unsigned int>>> processDrops;
 
         // Raises the poller's list-refresh flag during this poll, as a
         // lifecycle notification would.
@@ -165,6 +194,33 @@ namespace
         return static_cast<int>(batch.size());
     }
 
+    int FakeProcessPoll(const struct rt_sinks* sinks, void* user)
+    {
+        if (g_engine.processEvents.empty())
+        {
+            return 0;
+        }
+
+        const auto batch = g_engine.processEvents.front();
+        g_engine.processEvents.pop_front();
+
+        for (const auto& fake : batch)
+        {
+            struct rt_process_event event;
+            std::memset(&event, 0, sizeof(event));
+            event.event_type = RT_EV_PROCESS;
+            event.cgroup_id = fake.cgroupId;
+            event.kind = fake.kind;
+            event.pid = fake.pid;
+            event.age_ns = fake.ageNs;
+            event.flags = fake.flags;
+            std::strncpy(event.comm, "nginx", sizeof(event.comm) - 1);
+            sinks->process(&event, user);
+        }
+
+        return static_cast<int>(batch.size());
+    }
+
     int FakePoll(rt_handle_t handle, const struct rt_sinks* sinks, void* user, int timeoutMs)
     {
         ++g_engine.polls;
@@ -185,6 +241,11 @@ namespace
         if ((g_engine.handleTypes[id] & RT_SOCKET_LISTEN_BIT) != 0)
         {
             return FakeSocketPoll(sinks, user);
+        }
+
+        if ((g_engine.handleTypes[id] & RT_PROCESS_BIT) != 0)
+        {
+            return FakeProcessPoll(sinks, user);
         }
 
         if (g_engine.events.empty())
@@ -251,7 +312,9 @@ namespace
         }
 
         const auto id = reinterpret_cast<std::uintptr_t>(handle);
-        auto& drops = (g_engine.handleTypes[id] & RT_SOCKET_LISTEN_BIT) != 0 ? g_engine.listenerDrops : g_engine.drops;
+        const auto types = g_engine.handleTypes[id];
+        auto& drops = (types & RT_SOCKET_LISTEN_BIT) != 0 ? g_engine.listenerDrops
+                      : (types & RT_PROCESS_BIT) != 0 ? g_engine.processDrops : g_engine.drops;
 
         if (drops.empty())
         {
@@ -344,6 +407,7 @@ namespace
                 config.allFileEvents = allFileEvents;
                 config.fileEvents = fileEventsOn;
                 config.listenerEvents = listenerEventsOn;
+                config.processEvents = processEventsOn;
                 config.listInterval = std::chrono::hours {1};
                 config.resolveBudget = std::chrono::seconds {5};
 
@@ -363,9 +427,25 @@ namespace
                 {
                     changed.push_back(id);
                 };
-                callbacks.listenerChanged = [this](const std::string & id)
+                callbacks.tablesChanged = [this](const std::string & id, unsigned classes)
                 {
-                    listenerChanges.push_back(id);
+                    if (classes == CB_CLASS_PORTS)
+                    {
+                        listenerChanges.push_back(id);
+                    }
+                    else if (classes == CB_CLASS_PROCESSES)
+                    {
+                        processChanges.push_back(id);
+                    }
+                    else
+                    {
+                        ADD_FAILURE() << "unexpected tables " << classes;
+                    }
+                };
+                callbacks.processEvent = [this](const std::string & id, unsigned kind, int pid, std::uint64_t ageNs,
+                                                const std::string & comm)
+                {
+                    processCalls.push_back({id, kind, pid, ageNs, comm});
                 };
 
                 ContainerFreshnessPoller::Connector connector;
@@ -427,12 +507,15 @@ namespace
             bool allFileEvents {false};
             bool fileEventsOn {true};
             bool listenerEventsOn {false};
+            bool processEventsOn {false};
 
             int listRequests {0};
             std::vector<std::pair<std::string, std::string>> fileEvents;
             std::vector<std::pair<int, std::uint64_t>> fileEventProcesses;
             std::vector<std::string> changed;
             std::vector<std::string> listenerChanges;
+            std::vector<std::string> processChanges;
+            std::vector<ProcessCall> processCalls;
     };
 } // namespace
 
@@ -728,6 +811,94 @@ TEST_F(ContainerFreshnessPollerTest, AHandleThatKeepsFailingIsClosedAndTheOtherG
 
     EXPECT_EQ(g_engine.closedHandles, (std::vector<std::uintptr_t> {2, 1}));
     EXPECT_EQ(fileEvents, (std::vector<std::pair<std::string, std::string>> {{"a", "/var/lib/dpkg/lock"}}));
+}
+
+TEST_F(ContainerFreshnessPollerTest, ProcessEventsComeFromAThirdHandleThatSharesTheAllowlist)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    listenerEventsOn = true;
+    processEventsOn = true;
+    g_engine.maxPolls = 3;
+    run();
+
+    ASSERT_EQ(g_engine.opens, 3);
+    EXPECT_EQ(g_engine.handleTypes[3], RT_PROCESS_BIT);
+    EXPECT_EQ(g_engine.allowedBy[3], (std::vector<unsigned long long> {11}));
+    EXPECT_EQ(g_engine.pollTimeouts, (std::vector<int> {200, 0, 0}));
+    EXPECT_EQ(g_engine.closes, 3);
+}
+
+TEST_F(ContainerFreshnessPollerTest, AProcessEventReportsItsContainer)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    fileEventsOn = false;
+    processEventsOn = true;
+    g_engine.processEvents.push_back({{11, RT_PROCESS_EXEC, 4242, 50000000ULL}, {99, RT_PROCESS_EXIT, 7, 1}});
+    g_engine.processEvents.push_back({{11, RT_PROCESS_EXIT, 4242, 6000000000ULL}});
+    g_engine.maxPolls = 2;
+    run();
+
+    ASSERT_EQ(g_engine.opens, 1);
+    EXPECT_EQ(g_engine.openedTypes, RT_PROCESS_BIT);
+    EXPECT_EQ(processCalls, (std::vector<ProcessCall> {{"a", RT_PROCESS_EXEC, 4242, 50000000ULL, "nginx"},
+        {"a", RT_PROCESS_EXIT, 4242, 6000000000ULL, "nginx"}
+    })) << "cgroup 99 resolved to no container";
+    EXPECT_TRUE(processChanges.empty());
+    EXPECT_TRUE(changed.empty());
+}
+
+TEST_F(ContainerFreshnessPollerTest, LostProcessEventsAskOnlyForAProcessesRefresh)
+{
+    lists.push_back(FullList({Container("a", 11), Container("b", 21)}));
+    listenerEventsOn = true;
+    processEventsOn = true;
+    g_engine.processDrops.push_back({{11, 40}});
+    g_engine.maxPolls = 3;
+    run();
+    EXPECT_EQ(processChanges, (std::vector<std::string> {"a"}));
+    EXPECT_TRUE(listenerChanges.empty());
+    EXPECT_TRUE(changed.empty()) << "the process handle carries no other table's events";
+
+    g_engine = {};
+    processChanges.clear();
+    lists.push_back(FullList({Container("a", 11), Container("b", 21)}));
+    fileEventsOn = false;
+    listenerEventsOn = false;
+    g_engine.dropsUnavailable = true;
+    g_engine.processEvents.push_back({});
+    g_engine.processEvents.push_back({{11, RT_PROCESS_FORK, 50, 0, RT_F_DROPS_BEFORE}});
+    g_engine.maxPolls = 2;
+    run();
+    EXPECT_EQ(std::set<std::string>(processChanges.begin(), processChanges.end()), (std::set<std::string> {"a", "b"}))
+            << "loss no cgroup can be charged with could have been any container's processes";
+    EXPECT_TRUE(changed.empty());
+}
+
+TEST_F(ContainerFreshnessPollerTest, AFullAllowlistClosesTheProcessHandle)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    processEventsOn = true;
+    g_engine.allowFails = true;
+    g_engine.events.push_back({});
+    g_engine.events.push_back({{11, "/var/lib/dpkg/lock", 0}});
+    g_engine.maxPolls = 2;
+    run();
+
+    EXPECT_EQ(g_engine.closedHandles, (std::vector<std::uintptr_t> {2, 1})) << "closed at once, not at the end";
+    EXPECT_EQ(g_engine.modes, (std::vector<int> {RT_CGROUP_MODE_ALL})) << "the file handle goes unfiltered";
+    EXPECT_EQ(fileEvents, (std::vector<std::pair<std::string, std::string>> {{"a", "/var/lib/dpkg/lock"}}));
+
+    // Alone, the process handle closing ends the poller.
+    g_engine = {};
+    lists.push_back(FullList({Container("a", 11)}));
+    fileEventsOn = false;
+    g_engine.allowFails = true;
+    g_engine.maxPolls = 5;
+    run();
+
+    EXPECT_EQ(g_engine.closedHandles, (std::vector<std::uintptr_t> {1}));
+    EXPECT_TRUE(g_engine.modes.empty());
+    EXPECT_LT(g_engine.polls, 5);
 }
 
 #endif // __linux__
