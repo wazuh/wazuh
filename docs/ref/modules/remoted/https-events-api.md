@@ -122,13 +122,16 @@ Without a usable pair the manager **fails closed**, in four layers, from the out
    which the resolver does not follow, and any other way the service user is denied a file that root
    can read, since the validator runs as root and cannot tell. `wazuh-manager-authd` fails the same way on the same files (`SSL context
    setup failed (certificate '…', key '…'). authd reuses the HTTPS agent listener's pair, …`).
-4. **The module itself** fails to load a pair that passed both probes but is unusable (corrupt PEM,
+4. **`wazuh-manager-remoted`** then loads the files with the listener's own code, still before it
+   writes its PID file, and exits on a pair that passed the probes but is unusable (corrupt PEM,
    key/certificate mismatch): the error names the file it could not load, followed by OpenSSL's
    reason (`Cannot start the HTTPS agent listener: The configured TLS certificate '<c>' cannot be
    loaded (use_certificate_chain_file: no start line (PEM routines))`, and the same with `TLS private key
    '<k>'`, where a key that does not belong to the certificate reads `key values mismatch …`; the
    parenthesised OpenSSL library name at the end varies with the failure) and, as with
-   every other startup failure, `remoted` does not start.
+   every other startup failure, `remoted` does not start. `wazuh-manager-remoted -t` runs the same
+   load, so `wazuh-manager-control check` and the checks before a start report it first when they
+   run.
 
 `remote.https.ca_certificate` must be readable at start, since 5.x agents bootstrap their trust from
 `GET /cacerts`: the credential resolver's check (step 1) refuses it when it is not

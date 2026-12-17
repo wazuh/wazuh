@@ -4220,3 +4220,15 @@ TEST(HttpServerTest, TlsInventoryFollowsTheCaFileButNotTheLeafFile)
 
     server->stop();
 }
+
+// The header value limit is inclusive, like the URL and header name ones: a value of exactly
+// maxHeaderValueSize bytes is served, one more byte closes the connection without a response.
+TEST_F(CompressionWiringTest, AHeaderValueOfExactlyTheLimitIsAccepted)
+{
+    auto config = baseConfig();
+    config.maxHeaderValueSize = 1024;
+    startStreaming(config);
+
+    expectPlain(post(config, "X-Probe: " + std::string(config.maxHeaderValueSize, 'a') + "\r\n"));
+    EXPECT_TRUE(post(config, "X-Probe: " + std::string(config.maxHeaderValueSize + 1, 'a') + "\r\n").empty());
+}
