@@ -20,7 +20,9 @@ from api.util import parse_api_param, raise_if_exc, remove_nones_to_dict
 from wazuh import agent, vulnerability_scan
 from wazuh.core.cluster.dapi.dapi import DistributedAPI
 from wazuh.core.common import DATABASE_LIMIT
+from wazuh.core.exception import WazuhError
 from wazuh.core.results import AffectedItemsWazuhResult
+from wazuh.core.utils import validate_query
 
 logger = logging.getLogger('wazuh-api')
 
@@ -1513,6 +1515,13 @@ async def get_agent_no_group(pretty: bool = False, wait_for_complete: bool = Fal
     ConnexionResponse
         API response.
     """
+    if q:
+        # A ')' in q closing a group it never opened would close the wrapper and escape the group=null condition
+        try:
+            validate_query(q)
+        except WazuhError as e:
+            raise_if_exc(e)
+
     f_kwargs = {'offset': offset,
                 'limit': limit,
                 'select': select,

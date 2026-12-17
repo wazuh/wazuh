@@ -6,6 +6,7 @@ import sys
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
+from connexion.exceptions import ProblemException
 from connexion.lifecycle import ConnexionResponse
 
 from api.controllers.test.utils import CustomAffectedItems
@@ -1107,6 +1108,20 @@ async def test_get_agent_no_group(mock_exc, mock_dapi, mock_remove, mock_dfunc, 
     mock_exc.assert_called_once_with(mock_dfunc.return_value)
     mock_remove.assert_called_once_with(f_kwargs)
     assert isinstance(result, ConnexionResponse)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mock_request", ["agent_controller"], indirect=True)
+@patch('api.controllers.agent_controller.DistributedAPI.__init__', return_value=None)
+@pytest.mark.parametrize('q', ['id=001),(id!=000', 'id=001)', '(id=001'])
+async def test_get_agent_no_group_unbalanced_q(mock_dapi, q, mock_request):
+    """A q with unbalanced parentheses is refused before it is wrapped, so it cannot escape group=null."""
+    with pytest.raises(ProblemException) as exc_info:
+        await get_agent_no_group(q=q)
+
+    assert exc_info.value.status == 400
+    assert exc_info.value.ext['code'] == 1407
+    mock_dapi.assert_not_called()
 
 
 @pytest.mark.asyncio
