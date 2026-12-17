@@ -45,13 +45,13 @@ struct PackageBaselineRow : ContainerScoped
 };
 
 /// @brief Largest dpkg or apk database file read, and the status.d entries
-/// together; a bigger one is a failed read. The images side (layer_composer.cpp) keeps the same bounds.
+/// together; a bigger one is a failed read. The images side (layer_composer.cpp) uses it for every format, rpm included.
 inline constexpr std::uintmax_t MAX_PACKAGE_DB_SIZE = 64ull * 1024 * 1024;
 
 /// @brief Largest rpm database file read (rpmdb.sqlite, Packages.db or a
 /// Berkeley DB Packages): those of a large Red Hat family image outgrow the
-/// bound of the text databases. Keep equal to the rpm bound of layer_composer.cpp, so both features
-/// report the same packages for the same files.
+/// bound of the text databases. Only the one location the parser uses is held per container; the images
+/// side (layer_composer.cpp) holds every database of every layer, so its bound stays 64 MiB for every format.
 inline constexpr std::uintmax_t MAX_RPM_DB_SIZE = 256ull * 1024 * 1024;
 
 /// @brief Most entries read from the dpkg status.d directory. The image content

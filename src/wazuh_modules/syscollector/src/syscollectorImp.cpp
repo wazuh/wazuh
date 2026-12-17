@@ -3982,7 +3982,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             // still alerts on its other tables. A gap that is the image's own
             // (every walk meets it) seeds too, or the container would never
             // alert a package change; deletions stay suppressed meanwhile. Such a
-            // seed is partial, so the first complete read after it is quiet too.
+            // seed is partial, so the reads after it are quiet until a complete one.
             bool isFirstSync {false};
             bool packagesSeeded {false};
             bool packagesQuiet {false};
@@ -3996,7 +3996,13 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     self->m_knownContainerIds.insert(current);
                 }
 
-                packagesQuiet = !packagesSeeded;
+                // After a seed on a gap the list is partial until a complete read: whatever a read finds
+                // that the seed lacked is not an install, so the reads are quiet, a complete one included,
+                // unless they meet the same permanent gap as the seed (then the rows are as partial as it
+                // was, and an install alerts). Only a complete read ends this.
+                const bool gapSeeded = packagesSeeded && self->m_packagesGapSeededContainerIds.count(current) > 0;
+                const bool permanentGap = absence.packagesIncomplete && absence.packagesGapPermanent;
+                packagesQuiet = !packagesSeeded || (gapSeeded && !permanentGap);
 
                 if ((classes & CB_CLASS_PACKAGES) != 0)
                 {
@@ -4009,10 +4015,9 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                             self->m_packagesGapSeededContainerIds.insert(current);
                         }
                     }
-                    else if (packagesSeeded && !absence.packagesIncomplete &&
-                             self->m_packagesGapSeededContainerIds.erase(current) > 0)
+                    else if (gapSeeded && !absence.packagesIncomplete)
                     {
-                        packagesQuiet = true;
+                        self->m_packagesGapSeededContainerIds.erase(current);
                     }
                 }
             }

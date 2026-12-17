@@ -1207,9 +1207,10 @@ class EXPORTED Syscollector final
         std::set<std::string>                                                    m_packagesSeededContainerIds;
 
         // The subset of m_packagesSeededContainerIds that was seeded on a permanent gap:
-        // the packages it holds are partial, so the first complete read after it is
-        // quiet too (the packages the gap left out are not installs). Erased by that
-        // read, and forgotten together with m_packagesSeededContainerIds.
+        // the packages it holds are partial, so the reads after it are quiet until a
+        // complete one, which is quiet too (the packages the gap left out are not
+        // installs); a read that meets a permanent gap again still alerts. Erased by
+        // the complete read, and forgotten together with m_packagesSeededContainerIds.
         std::set<std::string>                                                    m_packagesGapSeededContainerIds;
 
         // Memo for containerContextBlock(), so a container's context is read

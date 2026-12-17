@@ -10399,9 +10399,9 @@ TEST_F(SyscollectorImpTest, APermanentPackageGapSeedsTheContainerSoLaterInstalls
 #endif
 }
 
-// The packages a permanent gap left out are not installs when a later read finds them: the first complete read after a
-// gap-seeded state is quiet, and the walk after that alerts as usual.
-TEST_F(SyscollectorImpTest, TheFirstCompleteReadAfterAPermanentPackageGapIsQuiet)
+// The packages a permanent gap left out are not installs when a later read finds them: after a gap-seeded state the reads
+// are quiet (a read with another transient gap included) until a complete one, and the walk after that alerts as usual.
+TEST_F(SyscollectorImpTest, TheReadsAfterAPermanentPackageGapAreQuietUntilACompleteOne)
 {
 #if defined(__linux__)
     struct ResetHooks
@@ -10478,10 +10478,16 @@ TEST_F(SyscollectorImpTest, TheFirstCompleteReadAfterAPermanentPackageGapIsQuiet
     EXPECT_TRUE(reported("pkg-installed-later")) << "with the gap still there, an install alerts";
     reports.clear();
 
-    // The gap is gone and the read is complete: it finds packages the gapped reads left out.
+    // A read with another gap, one that may pass, sees packages the seed lacked: still no installs.
     permanent = false;
+    incomplete = true;
+    packages = {"pkg-first", "pkg-installed-later", "pkg-left-out-0"};
+    module.runContainerBaselinePass();
+    EXPECT_FALSE(reported("pkg-left-out-0")) << "a read with a transient gap does not end the seed";
+
+    // The gap is gone and the read is complete: it finds packages the gapped reads left out.
     incomplete = false;
-    packages = {"pkg-first", "pkg-installed-later", "pkg-left-out-1", "pkg-left-out-2", "pkg-left-out-3"};
+    packages = {"pkg-first", "pkg-installed-later", "pkg-left-out-0", "pkg-left-out-1", "pkg-left-out-2", "pkg-left-out-3"};
     module.runContainerBaselinePass();
     EXPECT_FALSE(reported("pkg-left-out-1")) << "the first complete read after the gap is part of the seed";
     EXPECT_FALSE(reported("pkg-left-out-3"));

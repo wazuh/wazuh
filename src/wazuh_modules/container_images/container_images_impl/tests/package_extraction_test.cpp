@@ -1033,85 +1033,40 @@ TEST_F(PackageExtractionTest, ComposerTriesTheFallbackWhenTheEtcFileStatesNothin
     EXPECT_EQ(composer.operatingSystem().id, "alpine");
 }
 
-TEST_F(PackageExtractionTest, AnRpmDatabaseOverTheTextDatabaseBoundIsStillRead)
+TEST_F(PackageExtractionTest, AnRpmDatabaseOverTheBoundIsNotReadLikeAnyOther)
 {
-    // The bound of an rpm database is larger than the one of a text database, as it is for the container scan.
+    // Whatever the format, an image database over 64 MiB is skipped: the image holds every database of every layer.
     const std::string database(65 * 1024 * 1024, 'x');
 
     LayerComposer composer;
     composer.apply(snapshotOf(tarMember("var/lib/rpm/rpmdb.sqlite", database) + tarEnd()));
 
-    EXPECT_EQ(composer.databases().count("var/lib/rpm/rpmdb.sqlite"), 1U);
+    EXPECT_EQ(composer.databases().count("var/lib/rpm/rpmdb.sqlite"), 0U);
 }
 
-namespace
+TEST_F(PackageExtractionTest, ADatabaseOverTheBoundInALaterLayerDropsTheOlderCopyAndIsReportedUnreadable)
 {
-    /// The bytes of rpm database content a composer holds.
-    std::size_t rpmBytesHeld(const LayerComposer& composer)
-    {
-        std::size_t bytes {0};
-
-        for (const auto& [path, content] : composer.databases())
-        {
-            bytes += content.size();
-        }
-
-        return bytes;
-    }
-
-    constexpr auto RPM_SQLITE_VAR {"var/lib/rpm/rpmdb.sqlite"};
-    constexpr auto RPM_SQLITE_USR {"usr/lib/sysimage/rpm/rpmdb.sqlite"};
-    constexpr std::size_t MIB {1024 * 1024};
-} // namespace
-
-TEST_F(PackageExtractionTest, AnImageHoldsAtMostOneRpmCapOfRpmDatabasesWithinALayer)
-{
-    const auto snapshot {snapshotOf(tarMember(RPM_SQLITE_VAR, std::string(200 * MIB, 'x')) +
-                                    tarMember(RPM_SQLITE_USR, std::string(60 * MIB, 'y')) + tarEnd())};
-
-    EXPECT_EQ(snapshot.databases.count(RPM_SQLITE_USR), 0U) << "the layer does not even keep what is over the bound";
-    EXPECT_EQ(snapshot.oversizedDatabases.count(RPM_SQLITE_USR), 1U);
+    const auto small {dpkgStanza("old", "1")};
+    const std::string database(65 * 1024 * 1024, 'x');
 
     LayerComposer composer;
-    composer.apply(snapshot);
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, small) + tarEnd()));
+    ASSERT_EQ(composer.databases().count(DPKG_STATUS_PATH), 1U);
 
-    EXPECT_LE(rpmBytesHeld(composer), 256 * MIB) << "each is under the cap of one database, together they are not";
-    EXPECT_EQ(composer.databases().count(RPM_SQLITE_VAR), 1U);
-    EXPECT_EQ(composer.databases().count(RPM_SQLITE_USR), 0U);
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, database) + tarEnd()));
+
+    EXPECT_EQ(composer.databases().count(DPKG_STATUS_PATH), 0U) << "the earlier layer's copy is not the image's";
 
     bool unreadable {false};
-    composer.packages("image", nullptr, nullptr, nullptr, &unreadable);
-    EXPECT_TRUE(unreadable) << "the one that was left out is reported, not taken for an image without it";
-}
+    EXPECT_TRUE(composer.packages("image", nullptr, nullptr, nullptr, &unreadable).empty());
+    EXPECT_TRUE(unreadable);
 
-TEST_F(PackageExtractionTest, AnImageHoldsAtMostOneRpmCapOfRpmDatabasesAcrossLayers)
-{
-    LayerComposer composer;
-    composer.apply(snapshotOf(tarMember(RPM_SQLITE_VAR, std::string(200 * MIB, 'x')) + tarEnd()));
-    composer.apply(snapshotOf(tarMember(RPM_SQLITE_USR, std::string(60 * MIB, 'y')) + tarEnd()));
+    // A later layer that provides the database again at that path replaces the one that was too large.
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, small) + tarEnd()));
 
-    EXPECT_LE(rpmBytesHeld(composer), 256 * MIB);
-    EXPECT_EQ(composer.databases().count(RPM_SQLITE_VAR), 1U);
-    EXPECT_EQ(composer.databases().count(RPM_SQLITE_USR), 0U);
-
-    // What a later layer deletes frees its share, and the path that was left out is read once it is added again.
-    LayerSnapshot deleted;
-    deleted.whiteouts.insert(RPM_SQLITE_VAR);
-    deleted.whiteouts.insert(RPM_SQLITE_USR);
-    composer.apply(deleted);
-    composer.apply(snapshotOf(tarMember(RPM_SQLITE_USR, std::string(60 * MIB, 'y')) + tarEnd()));
-
-    EXPECT_EQ(composer.databases().count(RPM_SQLITE_USR), 1U);
-}
-
-TEST_F(PackageExtractionTest, ALayerThatReplacesAnRpmDatabaseDoesNotCountTheOldOneAgainstTheBound)
-{
-    LayerComposer composer;
-    composer.apply(snapshotOf(tarMember(RPM_SQLITE_VAR, std::string(150 * MIB, 'x')) + tarEnd()));
-    composer.apply(snapshotOf(tarMember(RPM_SQLITE_VAR, std::string(150 * MIB, 'y')) + tarEnd()));
-
-    ASSERT_EQ(composer.databases().count(RPM_SQLITE_VAR), 1U);
-    EXPECT_EQ(composer.databases().at(RPM_SQLITE_VAR).front(), 'y');
+    unreadable = false;
+    EXPECT_EQ(packageNames(composer.packages("image", nullptr, nullptr, nullptr, &unreadable)), std::vector<std::string>({"old"}));
+    EXPECT_FALSE(unreadable);
 }
 
 TEST_F(PackageExtractionTest, ADpkgDatabaseOverTheBoundIsNotRead)

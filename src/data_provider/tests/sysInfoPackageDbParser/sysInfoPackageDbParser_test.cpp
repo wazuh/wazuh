@@ -1129,18 +1129,18 @@ TEST_F(SysInfoPackageDbParserTest, AReplyLargerThanTheLimitIsRefused)
 
     PackageDb::parseRpmBerkeleyDb(berkeleyDatabase({rpmBlob("bash", "4.2.46")}), RPM_BDB, error, childThat([](const std::string&, const std::string&)
     {
-        return std::string(PackageDb::detail::BERKELEY_REPLY_LIMIT + 1, 'x');
+        // Just over 64 MiB, whatever the cap on the database the reply comes from.
+        return std::string(64UL * 1024 * 1024 + 1, 'x');
     }, std::chrono::seconds { 20 }));
 
     EXPECT_EQ(error, "the reply was larger than the supported size");
     EXPECT_TRUE(noChildLeft());
 }
 
-TEST_F(SysInfoPackageDbParserTest, AReplyPastTheFormerLimitIsReadWhileUnderTheCurrentOne)
+TEST_F(SysInfoPackageDbParserTest, AReplyJustUnderTheLimitIsRead)
 {
-    // The readers take rpm databases up to 256 MiB, so a reply past 64 MiB is no longer refused.
-    constexpr std::size_t DESCRIPTION_SIZE { 70UL * 1024 * 1024 };
-    static_assert(DESCRIPTION_SIZE > 64UL * 1024 * 1024 && DESCRIPTION_SIZE < PackageDb::detail::BERKELEY_REPLY_LIMIT, "");
+    // The limit is on the reply, 64 MiB, whatever the size of the database.
+    constexpr std::size_t DESCRIPTION_SIZE { 64UL * 1024 * 1024 - 1024 };
 
     std::string error;
     const auto packages { PackageDb::parseRpmBerkeleyDb(berkeleyDatabase({rpmBlob("bash", "4.2.46")}), RPM_BDB, error, childThat([](const std::string&, const std::string&)
