@@ -234,9 +234,13 @@ Highest PID probed by the hidden process check. Linux only.
 At startup, when `check_pids` is enabled, the limit in use is logged:
 
 ```
-wazuh-rootcheck: INFO: Hidden process check: checking PIDs up to 32768 (default, 'rootcheck.max_pid' not set).
+wazuh-rootcheck: INFO: Hidden process check: checking PIDs up to 32768 ('rootcheck.max_pid').
 wazuh-rootcheck: INFO: Hidden process check: PIDs from 32769 to 4194303 are not checked. Raise 'rootcheck.max_pid' up to 4194304 to check them.
 ```
+
+The installed `internal_options.conf` sets `rootcheck.max_pid=32768`, so this is the line of a default
+agent. When the option is in neither file, the first line ends with
+`(default, 'rootcheck.max_pid' not set).` instead.
 
 **Example:**
 ```

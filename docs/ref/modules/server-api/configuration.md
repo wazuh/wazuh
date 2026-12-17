@@ -178,7 +178,11 @@ checks and the SAN discovery are in [Server pairs](../../getting-started/credent
 `wazuh-manager-apid` generates no certificate. When `enabled` is `true` and the configured pair is
 missing, not readable by `wazuh-manager`, or the key does not match the certificate — or `use_ca` is
 `true` and `ca` is missing, or `ssl_ciphers` selects no cipher even uppercased — it logs error
-`2003` naming the files in `logs/api.log` and does not start.
+`2003` naming the files in `logs/api.log` and does not start. A start through `systemctl start wazuh-manager`
+or `wazuh-manager-control start` rarely gets that far: the credential check runs before any daemon and
+refuses the whole start for a pair it finds wrong (`INVALID <certificate>: half a pair (<key> is missing)`,
+`INVALID <certificate>: its key <key> does not match it`, `UNSAFE <file>: group is root, not wazuh-manager`),
+so no daemon starts and `logs/api.log` gets no line ([When the manager does not start](../../getting-started/credentials.md#when-the-manager-does-not-start)).
 
 A connection the HTTP server cannot read a request from (a TLS probe such as `openssl s_client` that sends
 no valid request, a scanner) is logged by the HTTP server as `WARNING: Invalid HTTP request received.`,

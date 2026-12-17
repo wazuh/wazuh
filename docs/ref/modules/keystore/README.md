@@ -89,7 +89,10 @@ written. Run the command again.` and exits 1.
 
 Operations take milliseconds, so running the CLI while the manager starts or runs is safe. A heavy
 burst of reads through `keystore.sock` (hundreds at once) can still outlast a wait: nothing is
-changed when that happens, so retry the command, or the request, on exit 1.
+changed when that happens, so retry the command, or the request, on exit 1. Such a burst can also
+be refused before any request is read: the socket's pending-connection queue is the system's
+(`SOMAXCONN`, capped by `net.core.somaxconn`), and a connection beyond it fails at `connect` with
+`EAGAIN`. The store is not touched; connect again.
 
 A held lock is never treated as damage. The database is repaired (RocksDB `RepairDB`, which may not
 recover every value) only when opening it reports corruption; any other open error is reported

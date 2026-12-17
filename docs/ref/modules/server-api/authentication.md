@@ -147,9 +147,13 @@ unchanged keeps working: a key equal to the mask `*****` is replaced with the no
 before the text is written, so `cluster:update_config` alone still edits every other
 option, cluster membership (`node_type`, `nodes`, `bind_addr`, `port`) included — without the key those
 grant nothing. The key is put back only where the parsed configuration holds `<cluster><key>`
-itself: a mask the parser drops (inside a comment) is written back as the mask, and a mask that would
-land anywhere else (another section's `<key>`, a CDATA section) is refused with `1132`, whatever the
-caller's permissions.
+itself: a mask the parser drops (inside a comment) is written back as the mask, and a mask anywhere
+else is refused, whatever the caller's permissions. A text built so that the cluster key's mask would
+land in another option (a comment that opens or closes `<cluster>` around another section's `<key>`, a
+`<key>` written inside a CDATA section of another option) is refused with `1132`. A mask simply written
+as another option's value is validated as that value and refused with `1130`: in `<remote><https><key>`
+it names a file that does not exist, and a cluster key written as a CDATA section holding the mask does
+not match the key's pattern.
 
 It also guards the **indexer section**, which is not a secret but chooses where one goes. Every
 indexer client of the manager (clusterd, modulesd, the engine) authenticates to each `indexer.hosts`

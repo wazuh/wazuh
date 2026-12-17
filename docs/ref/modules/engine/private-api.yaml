@@ -833,8 +833,8 @@ paths:
       - Geo
       summary: List all geolocation databases
       description: |
-        Lists the geolocation databases currently loaded in the geo manager: file name, path, MD5 hash,
-        creation timestamp and type (`city` or `asn`). The databases live in `analysisd.geo_db_path`
+        Lists the geolocation databases currently loaded in the geo manager: file name, path, manifest
+        MD5 hash, creation timestamp and type (`city` or `asn`). The databases live in `analysisd.geo_db_path`
         (default `/var/wazuh-manager/data/mmdb`) as `GeoLite2-City.mmdb` and `GeoLite2-ASN.mmdb`.
       requestBody:
         required: false
@@ -1428,7 +1428,7 @@ components:
           description: Path of the MMDB database file
         hash:
           type: string
-          description: MD5 hash of the database file
+          description: MD5 hash the downloaded manifest declares for the database's compressed archive (not the MD5 of the `.mmdb` file at `path`)
         createdAt:
           type: string
           description: Database creation timestamp in seconds since the epoch (a 64-bit integer, serialized as a JSON string)

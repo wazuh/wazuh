@@ -51,7 +51,8 @@ These apply to every route on `engine-api-http.sock`:
 - One request per connection: a request pipelined behind another on the same connection is not answered, so send each
   request on its own connection (clients that do not pipeline, such as `curl` and `httpx`, open a new one after
   `Connection: close` on their own). Do not half-close the connection (`shutdown(SHUT_WR)`) after sending a request:
-  the server then sends no answer.
+  the server takes a half-close it sees while the response is still pending as the peer giving up and closes
+  without answering, so the answer arrives only when it was written first.
 - Send `Content-Type: application/json`. The server does not require it, but `curl -d` otherwise labels the body
   `application/x-www-form-urlencoded`.
 

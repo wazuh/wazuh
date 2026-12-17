@@ -506,8 +506,8 @@ A request is a single-line JSON object:
   315360000), `max_uses` (`0` = unlimited), `description`, `embed_ca`, `no_credential` (booleans).
   `ttl` out of range, an `address` over 253 characters, and a `description` or `prefix` over 256
   characters, or any of the three carrying a control character, answer `9025` with the reason; a
-  missing `address` answers `9004`, and an argument of the wrong type or a `max_uses` above
-  4294967295 answers `9002`. Answers
+  missing or empty `address`, or one that is not a string, answers `9004`, and any other argument
+  of the wrong type or a `max_uses` above 4294967295 answers `9002`. Answers
   `{"error": 0, "data": {"token": "<token>", "id": "<id>", "adr": "<endpoint>", "expires": <epoch>, "pin_hex": "<sha256>"}}`
   (`pin_hex` only when the token pins rather than embeds the CA)
 - **`token_list`** — no arguments. Answers `{"error": 0, "data": [{"id", "adr", "created", "expires",
@@ -558,7 +558,9 @@ request and the master applies its own `<force>` block.
 The socket also accepts a small set of plain-text (non-JSON) administrative commands, handled
 separately from the JSON API above: `getconfig auth` returns the daemon's current effective
 `auth` section as JSON (`ok {"auth": {...}}`, schema defaults applied; the internal options are not
-included); any other section name or unrecognized command returns an `err <message>` response.
+included); any other section name or unrecognized command returns an `err <message>` response. Any
+input that is not a JSON object takes this path, so a malformed JSON request answers
+`err Unrecognized command`, not `9002`.
 
 ## Manager certificate
 

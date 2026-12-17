@@ -1960,9 +1960,10 @@ components:
       description: |
         Statistics of the `wazuh-manager-remoted` daemon, covering both of its agent channels.
 
-        The keys directly under `metrics` count the **legacy** TCP/UDP channel, which is
-        disabled unless `remote.legacy.enabled` is set — on a default installation they all
-        report `0`. Everything the HTTPS agent server does is reported under
+        The keys directly under `metrics` count the **legacy** TCP/UDP channel, which listens
+        only while `remote.legacy.enabled` is set. The installer writes it enabled, so on a
+        default installation they report `0` until a 4.x agent or any other client connects to
+        that port. Everything the HTTPS agent server does is reported under
         `metrics.http_server` instead.
       properties:
         uptime:

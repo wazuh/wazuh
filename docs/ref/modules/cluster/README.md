@@ -235,6 +235,8 @@ command-line options, for running it by hand:
 | `-c <file>` | Configuration file to read the `<cluster>` section from (default `/etc/wazuh-manager/wazuh-manager.conf`) |
 | `-h` | Print the help and exit |
 
+An unknown option, or `-c` with no file name, prints the usage and the reason on standard error and exits `2`.
+
 The debug level can also be set with the `wazuh_clusterd.debug` internal option (see
 [Internal Options](configuration.md#internal-options)); when it is non-zero it takes precedence over
 `-d`. When the option is absent or `0`, the `-d` level applies, so `wazuh-manager-control enable debug`

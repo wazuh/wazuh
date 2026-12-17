@@ -177,6 +177,10 @@ the legacy channel, with the `INFO` line `legacy_task_delivery: task type 'activ
 supported for legacy agents, not delivered (task '<id>', agent '<agent>')` in
 `logs/wazuh-manager.log`.
 
+`local` and `defined-agent` do not check that the target is still registered either. A response
+that names an agent already deleted still creates a task: no agent collects it, and it stays
+pending until the Task Manager expires it.
+
 `AR_SCHEMA` is the first thing a document meets, and it states the contract above: `event.index`
 matching `EVENT_INDEX_PATTERN` and `event.doc_id` a non-empty string; `wazuh.active_response` with `executable`,
 `extra_arguments`, `location`, `name` and `type`, typed and enumerated as above (`extra_arguments` is a
