@@ -143,7 +143,7 @@ The Server API passwords are seeded into `rbac.db` and published, generated or s
 value it reads there. Only root can read the file:
 
 ```text
-# Published by wazuh-manager. Read by the dashboard on this host. Do not edit.
+# Published by wazuh-manager for a dashboard on this host, if one is installed. Do not edit.
 WAZUH_MANAGER_API_PASSWORD=<32 characters>
 WAZUH_MANAGER_WUI_PASSWORD=<32 characters>
 ```

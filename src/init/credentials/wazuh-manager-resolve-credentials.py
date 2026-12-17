@@ -96,7 +96,7 @@ PASSWORD_ALPHABET = CHARS_UPPER + CHARS_LOWER + CHARS_DIGITS + CHARS_SYMBOLS
 PASSWORD_LENGTH = 32
 PASSWORD_MIN_LENGTH = 12
 PASSWORD_MAX_LENGTH = 64
-PUBLISHED_HEADER = "# Published by wazuh-manager. Read by the dashboard on this host. Do not edit."
+PUBLISHED_HEADER = "# Published by wazuh-manager for a dashboard on this host, if one is installed. Do not edit."
 
 CA_CERT = "root-ca.pem"
 CA_KEY = "root-ca.key"

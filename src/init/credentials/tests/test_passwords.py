@@ -93,7 +93,7 @@ def test_fresh_install(resolver, sandbox, calls):
     code, out, err = run(resolver, sandbox, "--install", environ={IDX: GOOD_IDX})
     assert code == 0 and err == ""
     header, values = published(sandbox)
-    assert header == "# Published by wazuh-manager. Read by the dashboard on this host. Do not edit."
+    assert header == "# Published by wazuh-manager for a dashboard on this host, if one is installed. Do not edit."
     assert set(values) == {API, WUI} and all(resolver.password_problem(v) is None for v in values.values())
     st = os.lstat(os.path.join(sandbox.conf, "export", "credentials.env"))
     assert stat.S_IMODE(st.st_mode) == 0o600 and (st.st_uid, st.st_gid) == (0, 0)

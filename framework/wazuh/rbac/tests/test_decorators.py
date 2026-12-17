@@ -110,6 +110,7 @@ def test_expose_resources(db_setup, decorator_params, function_params, rbac, fak
             for allowed_resource in allowed_resources:
                 assert (len(allowed_resource) == 0)
             assert (e.code == 4000)
+            assert f"action: {', '.join(decorator_params['actions'])}" in e.message
 
 
 @pytest.mark.parametrize('decorator_params, rbac, allowed, mode',
@@ -1378,6 +1379,64 @@ def test_list_handler_keeps_1701_for_explicit_ids(db_setup):
 
     dropped = db_setup.list_handler(node_result(), add_denied=False, exclude_codes=[1701, 1703])
     assert not dropped.failed_items
+
+
+def test_list_handler_names_the_action_of_a_denied_item(db_setup):
+    """A denied item's 4000 names the action the request needed, not only the resource type."""
+    result = db_setup.list_handler(AffectedItemsWazuhResult(), original={'agent_list': ['001']},
+                                   allowed={'agent:id': set()}, target={'agent:id': 'agent_list'}, add_denied=True,
+                                   actions=['agent:upgrade'])
+
+    error = next(iter(result.failed_items))
+    assert error.code == 4000
+    assert error.message == 'Permission denied: Resource type: agent:id, action: agent:upgrade'
+
+
+def test_expose_resources_names_the_action_of_denied_items(db_setup):
+    """The denied items expose_resources adds through list_handler name the decorator's action."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'agent:upgrade': {'agent:id:001': 'allow'}})
+
+    def mock_expand_resource(resource):
+        return {'001', '002'} if resource == 'agent:id:*' else {resource.split(':')[-1]}
+
+    with patch('wazuh.rbac.decorators._expand_resource', side_effect=mock_expand_resource):
+        @db_setup.expose_resources(actions=['agent:upgrade'], resources=['agent:id:{agent_list}'])
+        def framework_dummy(agent_list=None):
+            result = AffectedItemsWazuhResult()
+            result.affected_items.extend(agent_list)
+            return result
+
+        result = framework_dummy(agent_list=['001', '002'])
+
+    assert result.affected_items == ['001']
+    error = next(iter(result.failed_items))
+    assert error.message == 'Permission denied: Resource type: agent:id, action: agent:upgrade'
+
+
+def test_require_every_role_update_names_the_action(db_setup):
+    """Without an allow over role:id:* in white mode, the 4000 names security:update."""
+    db_setup.rbac.set({'rbac_mode': 'white', 'security:update': {}})
+    roles_manager = MagicMock()
+    roles_manager.__enter__.return_value.get_roles.return_value = []
+
+    with patch.object(db_setup, 'RolesManager', return_value=roles_manager), \
+            pytest.raises(WazuhError) as raised:
+        db_setup.require_every_role_update()
+
+    assert raised.value.message == \
+        'Permission denied: Resource type: role:id, action: security:update, resource: role:id:*'
+
+
+def test_require_role_action_names_the_action_it_was_given(db_setup):
+    """The 4000 of a role check names the action it checked, not a fixed one."""
+    db_setup.rbac.set({'rbac_mode': 'black', 'security:delete': {'role:id:5': 'deny'}})
+
+    with pytest.raises(WazuhError) as raised:
+        db_setup.require_role_action('security:delete', [5])
+
+    assert raised.value.code == 4000
+    assert raised.value.message == \
+        'Permission denied: Resource type: role:id, action: security:delete, resources: role:id:5'
 
 
 # ---------------------------------------------------------------------------
